@@ -29,7 +29,7 @@ use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::module::ExportDecl;
 use erek_ir::{CallKind, ClassId, Const, FuncId, Module, Op, Sym, ValueDef, ValueId};
 
-use crate::platform::PlatformNameRules;
+use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
 
 /// Per-root safety step cap on `resolve_iterative` and `resolve_namespace_classes`
 /// so cyclic cross-module `StoreModuleVar` / `Phi` webs where `had_cycle`
@@ -67,6 +67,7 @@ pub struct ClassPropStores {
     by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>>,
     callee_memo: RefCell<CalleeMemoMap>,
     callee_memo_rules_id: Cell<Option<RulesCacheKey>>,
+    param_sdk_receivers: RefCell<Option<CalleeMemoMap>>,
     ns_memo: RefCell<NsMemoMap>,
     empty_strings: Rc<[String]>,
     empty_classes: Rc<[ClassId]>,
@@ -78,6 +79,7 @@ impl Default for ClassPropStores {
             by_class_prop: HashMap::new(),
             callee_memo: RefCell::new(HashMap::new()),
             callee_memo_rules_id: Cell::new(None),
+            param_sdk_receivers: RefCell::new(None),
             ns_memo: RefCell::new(HashMap::new()),
             empty_strings: Rc::from(&[][..]),
             empty_classes: Rc::from(&[][..]),
@@ -91,6 +93,7 @@ impl Clone for ClassPropStores {
             by_class_prop: self.by_class_prop.clone(),
             callee_memo: RefCell::new(self.callee_memo.borrow().clone()),
             callee_memo_rules_id: Cell::new(self.callee_memo_rules_id.get()),
+            param_sdk_receivers: RefCell::new(self.param_sdk_receivers.borrow().clone()),
             ns_memo: RefCell::new(self.ns_memo.borrow().clone()),
             empty_strings: Rc::clone(&self.empty_strings),
             empty_classes: Rc::clone(&self.empty_classes),
@@ -103,6 +106,10 @@ impl fmt::Debug for ClassPropStores {
         f.debug_struct("ClassPropStores")
             .field("class_props", &self.by_class_prop.len())
             .field("callee_memo_len", &self.callee_memo.borrow().len())
+            .field(
+                "param_sdk_receivers_len",
+                &self.param_sdk_receivers.borrow().as_ref().map(HashMap::len),
+            )
             .field("ns_memo_len", &self.ns_memo.borrow().len())
             .finish()
     }
@@ -156,6 +163,7 @@ impl ClassPropStores {
     fn sync_rules_memo(&self, rules_id: RulesCacheKey) {
         if self.callee_memo_rules_id.get() != Some(rules_id) {
             self.callee_memo.borrow_mut().clear();
+            *self.param_sdk_receivers.borrow_mut() = None;
             self.callee_memo_rules_id.set(Some(rules_id));
         }
     }
@@ -216,6 +224,17 @@ pub fn callee_name_candidates_with_links_and_rules(
     caller: FuncId,
     callee: ValueId,
 ) -> Vec<String> {
+    if name_rules.is_some() {
+        let ps = ClassPropStores::build(module);
+        return callee_name_candidates_indexed_with_rules(
+            module,
+            links,
+            Some(&ps),
+            name_rules,
+            caller,
+            callee,
+        );
+    }
     callee_name_candidates_indexed_with_rules(module, links, None, name_rules, caller, callee)
 }
 
@@ -242,7 +261,13 @@ pub fn callee_name_candidates_indexed_with_rules(
     caller: FuncId,
     callee: ValueId,
 ) -> Vec<String> {
-    resolve_iterative(module, Some(links), prop_stores, name_rules, caller, callee)
+    let (cands, needs_param_init) =
+        resolve_iterative(module, Some(links), prop_stores, name_rules, caller, callee);
+    if needs_param_init && let (Some(ps), Some(rules)) = (prop_stores, name_rules) {
+        init_param_sdk_receivers(module, Some(links), ps, rules);
+        return resolve_iterative(module, Some(links), Some(ps), Some(rules), caller, callee).0;
+    }
+    cands
 }
 
 /// Fast `O(1)` pre-check returning `Some(sym)` when every candidate name
@@ -382,15 +407,15 @@ fn resolve_iterative(
     name_rules: Option<&dyn PlatformNameRules>,
     root_func: FuncId,
     root_value: ValueId,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let share_memo = links.is_some();
-    if share_memo && let Some(ps) = prop_stores {
+    if let Some(ps) = prop_stores {
         ps.sync_rules_memo(rules_cache_id(name_rules));
-        if let Some(cached) = ps.callee_memo.borrow().get(&(root_func, root_value)) {
+        if share_memo && let Some(cached) = ps.callee_memo.borrow().get(&(root_func, root_value)) {
             return if cached.is_empty() {
-                Vec::new()
+                (Vec::new(), false)
             } else {
-                cached.to_vec()
+                (cached.to_vec(), false)
             };
         }
     }
@@ -399,6 +424,7 @@ fn resolve_iterative(
     let mut local_memo: CalleeMemoMap = HashMap::new();
     let mut bufs: Vec<Vec<String>> = vec![Vec::new()];
     let mut had_cycle: Vec<bool> = vec![false];
+    let mut needs_param_init = false;
     let mut steps = 0usize;
     let mut stack: Vec<ResolveStep> = vec![ResolveStep::Enter {
         func: root_func,
@@ -444,13 +470,39 @@ fn resolve_iterative(
                     continue;
                 };
                 let ValueDef::Inst(iid) = v.def else {
-                    if let ValueDef::Const(c) = v.def
-                        && let Some(Const::MethodRef { func: f, .. }) = module.consts.get(c)
-                        && let Some(fd) = module.func(*f)
-                        && let Some(s) = module.sym.resolve(fd.name)
-                        && let Some(out) = bufs.last_mut()
-                    {
-                        push_unique(out, s.to_owned());
+                    match v.def {
+                        ValueDef::Const(c) => {
+                            if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(c)
+                                && let Some(fd) = module.func(*f)
+                                && let Some(s) = module.sym.resolve(fd.name)
+                                && let Some(out) = bufs.last_mut()
+                            {
+                                push_unique(out, s.to_owned());
+                            }
+                        }
+                        ValueDef::Param(_) => {
+                            if let (Some(ps), Some(_)) = (prop_stores, name_rules) {
+                                let guard = ps.param_sdk_receivers.borrow();
+                                match guard.as_ref() {
+                                    Some(map) => {
+                                        if let Some(rc) = map.get(&(func, value))
+                                            && let Some(out) = bufs.last_mut()
+                                        {
+                                            for cand in rc.iter() {
+                                                push_unique(out, cand.clone());
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        needs_param_init = true;
+                                        if let Some(hc) = had_cycle.last_mut() {
+                                            *hc = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ValueDef::Inst(_) | ValueDef::ExceptionParam(_) => {}
                     }
                     continue;
                 };
@@ -724,6 +776,11 @@ fn resolve_iterative(
                     {
                         if let Some(out) = bufs.last_mut() {
                             push_unique(out, alias.to_owned());
+                            if let Some(prop_ty) =
+                                name_rules.and_then(|r| r.property_return_type(alias))
+                            {
+                                push_unique(out, prop_ty.to_owned());
+                            }
                         }
                     } else if name_rules.is_some()
                         && let Some(cid) = links
@@ -748,7 +805,12 @@ fn resolve_iterative(
                         {
                             push_unique(out, canon.to_owned());
                         }
-                        push_unique(out, format!("{base}.{leaf}"));
+                        let joined = format!("{base}.{leaf}");
+                        let prop_ty = name_rules.and_then(|r| r.property_return_type(&joined));
+                        push_unique(out, joined);
+                        if let Some(prop_ty) = prop_ty {
+                            push_unique(out, prop_ty.to_owned());
+                        }
                     }
                 }
             }
@@ -808,7 +870,253 @@ fn resolve_iterative(
         }
     }
 
-    bufs.pop().unwrap_or_default()
+    (bufs.pop().unwrap_or_default(), needs_param_init)
+}
+
+const MAX_CB_PEEL_STEPS: usize = 256;
+
+fn collect_local_callback_funcs(module: &Module, arg_val: ValueId) -> Vec<FuncId> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![arg_val];
+    let mut steps = 0usize;
+    let push_fid = |out: &mut Vec<FuncId>, fid: FuncId| {
+        if module.func(fid).is_some_and(|fd| !fd.is_external) && !out.contains(&fid) {
+            out.push(fid);
+        }
+    };
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > MAX_CB_PEEL_STEPS || !visited.insert(cur) {
+            continue;
+        }
+        let Some(v) = module.value(cur) else {
+            continue;
+        };
+        match v.def {
+            ValueDef::Const(c) => {
+                if let Some(Const::MethodRef { func, .. }) = module.consts.get(c) {
+                    push_fid(&mut out, *func);
+                }
+            }
+            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
+                Some(Op::Mov { src })
+                | Some(Op::AllocClosure { func: src })
+                | Some(Op::CreateGenerator { func: src })
+                | Some(Op::CreateAsyncGenerator { func: src })
+                | Some(Op::DefineMethod { func: src, .. }) => {
+                    stack.push(*src);
+                }
+                Some(Op::Phi { entries }) => {
+                    for (_, incoming) in entries.iter().rev() {
+                        stack.push(*incoming);
+                    }
+                }
+                Some(Op::DefineFunc { body, .. }) => {
+                    push_fid(&mut out, *body);
+                }
+                Some(Op::LoadConst(c)) => {
+                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(*c) {
+                        push_fid(&mut out, *func);
+                    }
+                }
+                _ => {}
+            },
+            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => {}
+        }
+    }
+    out
+}
+
+struct ParamFactorySite {
+    caller: FuncId,
+    callee: ValueId,
+    trailing_cbs: Vec<FuncId>,
+    then_target: Option<(ValueId, Vec<FuncId>)>,
+}
+
+fn init_param_sdk_receivers(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    ps: &ClassPropStores,
+    rules: &dyn PlatformNameRules,
+) {
+    if ps.param_sdk_receivers.borrow().is_some() {
+        return;
+    }
+    *ps.param_sdk_receivers.borrow_mut() = Some(HashMap::new());
+
+    let mut sites: Vec<ParamFactorySite> = Vec::new();
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.is_external || fd.blocks.is_empty() {
+            continue;
+        }
+        let caller = FuncId::new(fi as u32);
+        for &bid in &fd.blocks {
+            let Some(bb) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                let Op::Call {
+                    callee, args, kind, ..
+                } = &inst.op
+                else {
+                    continue;
+                };
+                if matches!(kind, CallKind::New | CallKind::NewSpread) {
+                    continue;
+                }
+                let trailing_cbs = args
+                    .last()
+                    .map(|&last| collect_local_callback_funcs(module, last))
+                    .unwrap_or_default();
+                let peeled_callee = peel_movs_fast(module, *callee);
+                let then_target = match (
+                    module.value(peeled_callee).and_then(|v| match v.def {
+                        ValueDef::Inst(ciid) => module.inst(ciid).map(|i| &i.op),
+                        _ => None,
+                    }),
+                    args.first(),
+                ) {
+                    (
+                        Some(Op::LoadProp {
+                            object: prom_val,
+                            name,
+                        }),
+                        Some(&first_arg),
+                    ) if module.sym.resolve(*name) == Some("then") => {
+                        let cbs = collect_local_callback_funcs(module, first_arg);
+                        (!cbs.is_empty()).then_some((*prom_val, cbs))
+                    }
+                    _ => None,
+                };
+                if !trailing_cbs.is_empty() || then_target.is_some() {
+                    sites.push(ParamFactorySite {
+                        caller,
+                        callee: *callee,
+                        trailing_cbs,
+                        then_target,
+                    });
+                }
+            }
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+
+    let func_cid = |fid: FuncId| -> Option<ClassId> {
+        links
+            .and_then(|l| l.func_class(fid))
+            .or_else(|| module.func(fid).map(|f| f.class_id))
+            .filter(|&cid| cid != ClassId::new(u32::MAX))
+    };
+
+    let mut raw_map: HashMap<(FuncId, ValueId), Vec<String>> = HashMap::new();
+    let mut dirty_funcs: HashSet<FuncId> = HashSet::new();
+    let mut dirty_classes: HashSet<ClassId> = HashSet::new();
+    let max_rounds = 8usize;
+    for round in 0..max_rounds {
+        let mut next_dirty_funcs: HashSet<FuncId> = HashSet::new();
+        let mut next_dirty_classes: HashSet<ClassId> = HashSet::new();
+        for site in &sites {
+            if round > 0
+                && !dirty_funcs.contains(&site.caller)
+                && !func_cid(site.caller).is_some_and(|cid| dirty_classes.contains(&cid))
+            {
+                continue;
+            }
+            if !site.trailing_cbs.is_empty() {
+                let callee_cands = resolve_iterative(
+                    module,
+                    links,
+                    Some(ps),
+                    Some(rules),
+                    site.caller,
+                    site.callee,
+                )
+                .0;
+                for cn in &callee_cands {
+                    let Some(ret_ty) = rules.factory_return_type(cn) else {
+                        continue;
+                    };
+                    for &cb_fid in &site.trailing_cbs {
+                        let Some(cb_fd) = module.func(cb_fid) else {
+                            continue;
+                        };
+                        let implicit = cb_fd.frame_abi.slots.implicit_count();
+                        let visible = cb_fd.params.len().saturating_sub(implicit);
+                        let formal_idx = match rules.factory_callback_payload_formal(cn, visible) {
+                            CallbackPayloadSlot::Formal(idx) => idx,
+                            CallbackPayloadSlot::None => continue,
+                            CallbackPayloadSlot::Unknown => {
+                                if visible >= 2 {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        if formal_idx < visible
+                            && let Some(&p_vid) = cb_fd.params.get(implicit + formal_idx)
+                        {
+                            let vec = raw_map.entry((cb_fid, p_vid)).or_default();
+                            let prev_len = vec.len();
+                            push_unique(vec, ret_ty.to_owned());
+                            if vec.len() != prev_len {
+                                next_dirty_funcs.insert(cb_fid);
+                                if let Some(cid) = func_cid(cb_fid) {
+                                    next_dirty_classes.insert(cid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((prom_val, ref then_cbs)) = site.then_target {
+                let prom_cands =
+                    resolve_iterative(module, links, Some(ps), Some(rules), site.caller, prom_val)
+                        .0;
+                for cand in prom_cands {
+                    if !rules.is_sdk_receiver_candidate(&cand) {
+                        continue;
+                    }
+                    for &cb_fid in then_cbs {
+                        let Some(cb_fd) = module.func(cb_fid) else {
+                            continue;
+                        };
+                        let implicit = cb_fd.frame_abi.slots.implicit_count();
+                        if let Some(&p_vid) = cb_fd.params.get(implicit) {
+                            let vec = raw_map.entry((cb_fid, p_vid)).or_default();
+                            let prev_len = vec.len();
+                            push_unique(vec, cand.clone());
+                            if vec.len() != prev_len {
+                                next_dirty_funcs.insert(cb_fid);
+                                if let Some(cid) = func_cid(cb_fid) {
+                                    next_dirty_classes.insert(cid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if next_dirty_funcs.is_empty() {
+            break;
+        }
+        let built_map: CalleeMemoMap = raw_map
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(&k, v)| (k, Rc::<[String]>::from(v.as_slice())))
+            .collect();
+        *ps.param_sdk_receivers.borrow_mut() = Some(built_map);
+        ps.callee_memo.borrow_mut().clear();
+        dirty_funcs = next_dirty_funcs;
+        dirty_classes = next_dirty_classes;
+    }
 }
 
 fn owner_func_of_value(module: &Module, links: &ModuleLinkTable, val: ValueId) -> Option<FuncId> {
@@ -2033,5 +2341,1023 @@ mod tests {
             v_gobj_method,
         );
         assert_eq!(cands_gobj, vec!["ExtBridge.Foo.openLink".to_owned()]);
+    }
+
+    #[test]
+    fn property_return_type_resolves_direct_and_field_stored_sdk_handles() {
+        #[derive(Debug)]
+        struct PropHandleRules;
+
+        impl PlatformNameRules for PropHandleRules {
+            fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
+                match prop_leaf {
+                    "context" => Some("HostContext"),
+                    "shortcutHub" => Some("HostContext.eventHub"),
+                    _ => None,
+                }
+            }
+
+            fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+                match qualified_prop {
+                    "HostContext.eventHub" | "@sdk.app.HostContext.eventHub" => {
+                        Some("@sdk.app.common.EventHub")
+                    }
+                    _ => None,
+                }
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("@sdk.") || cand == "HostContext"
+            }
+        }
+
+        static PROP_RULES: PropHandleRules = PropHandleRules;
+
+        let mut m = Module::new();
+        let d0 = m.sym.intern("LAbilityPage;");
+        let n0 = m.sym.intern("AbilityPage");
+        let s_init = m.sym.intern("onCreate");
+        let s_send = m.sym.intern("sendTelemetry");
+        let s_context = m.sym.intern("context");
+        let s_shortcut = m.sym.intern("shortcutHub");
+        let s_event_hub = m.sym.intern("eventHub");
+        let s_hub = m.sym.intern("hub");
+        let s_emit = m.sym.intern("emit");
+        m.classes.push(ClassData::new(d0, n0));
+
+        // Method 0 (`onCreate`): `this.context.eventHub.emit(...)` and `this.hub = this.context.eventHub`.
+        let b_init = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let f_init = FuncId::new(m.functions.len() as u32);
+        let mut fd_init = FunctionData::new(ClassId::new(0), s_init, FunctionKind::Function);
+        fd_init.modifiers = Modifiers::PUBLIC;
+        fd_init.blocks.push(b_init);
+        for i in 0..3 {
+            let pv = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i),
+                ty: Ty::Any,
+            });
+            fd_init.params.push(pv);
+        }
+        let this_init = fd_init.params[2];
+        m.functions.push(fd_init);
+        m.classes[0].methods.push(f_init);
+
+        let v_ctx = emit_val(
+            &mut m,
+            b_init,
+            Op::LoadProp {
+                object: this_init,
+                name: s_context,
+            },
+        );
+        let v_event_hub = emit_val(
+            &mut m,
+            b_init,
+            Op::LoadProp {
+                object: v_ctx,
+                name: s_event_hub,
+            },
+        );
+        let v_direct_emit = emit_val(
+            &mut m,
+            b_init,
+            Op::LoadProp {
+                object: v_event_hub,
+                name: s_emit,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_init,
+            Op::StoreProp {
+                object: this_init,
+                name: s_hub,
+                value: v_event_hub,
+            },
+        );
+        let v_shortcut_hub = emit_val(
+            &mut m,
+            b_init,
+            Op::LoadProp {
+                object: this_init,
+                name: s_shortcut,
+            },
+        );
+        let v_shortcut_emit = emit_val(
+            &mut m,
+            b_init,
+            Op::LoadProp {
+                object: v_shortcut_hub,
+                name: s_emit,
+            },
+        );
+        emit_void(&mut m, b_init, Op::Return { value: None });
+
+        // Method 1 (`sendTelemetry`): `this.hub.emit(...)`.
+        let b_send = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let f_send = FuncId::new(m.functions.len() as u32);
+        let mut fd_send = FunctionData::new(ClassId::new(0), s_send, FunctionKind::Function);
+        fd_send.modifiers = Modifiers::PUBLIC;
+        fd_send.blocks.push(b_send);
+        for i in 0..3 {
+            let pv = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i),
+                ty: Ty::Any,
+            });
+            fd_send.params.push(pv);
+        }
+        let this_send = fd_send.params[2];
+        m.functions.push(fd_send);
+        m.classes[0].methods.push(f_send);
+
+        let v_stored_hub = emit_val(
+            &mut m,
+            b_send,
+            Op::LoadProp {
+                object: this_send,
+                name: s_hub,
+            },
+        );
+        let v_stored_emit = emit_val(
+            &mut m,
+            b_send,
+            Op::LoadProp {
+                object: v_stored_hub,
+                name: s_emit,
+            },
+        );
+        emit_void(&mut m, b_send, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build(&m);
+
+        let direct_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&PROP_RULES),
+            f_init,
+            v_direct_emit,
+        );
+        assert!(
+            direct_cands.contains(&"HostContext.eventHub.emit".to_owned()),
+            "direct_cands must preserve existing qualified candidate: {direct_cands:?}"
+        );
+        assert!(
+            direct_cands.contains(&"@sdk.app.common.EventHub.emit".to_owned()),
+            "direct_cands must include property_return_type handle: {direct_cands:?}"
+        );
+
+        let shortcut_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&PROP_RULES),
+            f_init,
+            v_shortcut_emit,
+        );
+        assert!(
+            shortcut_cands.contains(&"@sdk.app.common.EventHub.emit".to_owned()),
+            "this_prop_receiver_alias + property_return_type must chain: {shortcut_cands:?}"
+        );
+
+        let stored_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&PROP_RULES),
+            f_send,
+            v_stored_emit,
+        );
+        assert!(
+            stored_cands.contains(&"@sdk.app.common.EventHub.emit".to_owned()),
+            "this.hub = this.context.eventHub must propagate SDK handle across methods: {stored_cands:?}"
+        );
+    }
+
+    #[test]
+    fn factory_return_type_propagates_to_callbacks_override_formals_and_promise_then() {
+        #[derive(Debug)]
+        struct FactoryHandleRules;
+
+        impl PlatformNameRules for FactoryHandleRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                match callee_cand {
+                    "@sdk.data.relationalStore.getRdbStore" => {
+                        Some("@sdk.data.relationalStore.RdbStore")
+                    }
+                    "@sdk.custom.openWithMeta" => Some("@sdk.custom.Session"),
+                    "@sdk.watcher.createWatcher" => Some("@sdk.watcher.Watcher"),
+                    _ => None,
+                }
+            }
+
+            fn factory_callback_payload_formal(
+                &self,
+                callee_cand: &str,
+                declared_visible_formals: usize,
+            ) -> CallbackPayloadSlot {
+                if callee_cand == "@sdk.watcher.createWatcher" {
+                    CallbackPayloadSlot::None
+                } else if callee_cand == "@sdk.custom.openWithMeta" && declared_visible_formals == 2
+                {
+                    CallbackPayloadSlot::Formal(0)
+                } else {
+                    CallbackPayloadSlot::Unknown
+                }
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("@sdk.")
+            }
+        }
+
+        #[derive(Debug)]
+        struct EmptyFactoryRules;
+        impl PlatformNameRules for EmptyFactoryRules {}
+
+        static FACTORY_RULES: FactoryHandleRules = FactoryHandleRules;
+        static EMPTY_RULES: EmptyFactoryRules = EmptyFactoryRules;
+
+        let mut m = Module::new();
+        let d0 = m.sym.intern("Ldb_mod;");
+        let n0 = m.sym.intern("db_mod");
+        let s_req_rdb = m.sym.intern("@sdk.data.relationalStore");
+        let s_req_cust = m.sym.intern("@sdk.custom");
+        let s_get_store = m.sym.intern("getRdbStore");
+        let s_open_meta = m.sym.intern("openWithMeta");
+        let s_exec = m.sym.intern("exec");
+        let s_then = m.sym.intern("then");
+        let mut c0 = ClassData::new(d0, n0);
+        c0.role = ClassRole::ModuleRecord;
+        m.classes.push(c0);
+        m.add_module_record(ModuleRecord {
+            name: n0,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: s_get_store,
+                        import_name: s_get_store,
+                        module_request: s_req_rdb,
+                    },
+                    ImportDecl::Regular {
+                        local_name: s_open_meta,
+                        import_name: s_open_meta,
+                        module_request: s_req_cust,
+                    },
+                ],
+                exports: Vec::new(),
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: s_req_rdb,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: s_req_cust,
+                        lazy: false,
+                    },
+                ],
+            }),
+        });
+
+        let add_arrow = |m: &mut Module, name: &str, visible_formals: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Arrow);
+            fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            fd.blocks.push(bid);
+            for i in 0..(3 + visible_formals) {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            (fid, bid)
+        };
+
+        // 1. 2-arg AsyncCallback `(err, db) => db.exec(...)` (emitted BEFORE `func_main_0`).
+        let (f_async_cb, b_async) = add_arrow(&mut m, "cb_async", 2);
+        let p_async_err = m.functions[f_async_cb.index()].params[3];
+        let p_async_db = m.functions[f_async_cb.index()].params[4];
+        let v_err_exec = emit_val(
+            &mut m,
+            b_async,
+            Op::LoadProp {
+                object: p_async_err,
+                name: s_exec,
+            },
+        );
+        let v_async_db_exec = emit_val(
+            &mut m,
+            b_async,
+            Op::LoadProp {
+                object: p_async_db,
+                name: s_exec,
+            },
+        );
+        emit_void(&mut m, b_async, Op::Return { value: None });
+
+        // 2. 1-arg callback `(db) => db.exec(...)`.
+        let (f_one_cb, b_one) = add_arrow(&mut m, "cb_one", 1);
+        let p_one_db = m.functions[f_one_cb.index()].params[3];
+        let v_one_db_exec = emit_val(
+            &mut m,
+            b_one,
+            Op::LoadProp {
+                object: p_one_db,
+                name: s_exec,
+            },
+        );
+        emit_void(&mut m, b_one, Op::Return { value: None });
+
+        // 3. Explicit `factory_callback_payload_formal -> Some(0)` override `(sess, meta) => sess.exec(...)`.
+        let (f_ovr_cb, b_ovr) = add_arrow(&mut m, "cb_ovr", 2);
+        let p_ovr_sess = m.functions[f_ovr_cb.index()].params[3];
+        let p_ovr_meta = m.functions[f_ovr_cb.index()].params[4];
+        let v_ovr_sess_exec = emit_val(
+            &mut m,
+            b_ovr,
+            Op::LoadProp {
+                object: p_ovr_sess,
+                name: s_exec,
+            },
+        );
+        let v_ovr_meta_exec = emit_val(
+            &mut m,
+            b_ovr,
+            Op::LoadProp {
+                object: p_ovr_meta,
+                name: s_exec,
+            },
+        );
+        emit_void(&mut m, b_ovr, Op::Return { value: None });
+
+        // 4. Promise `.then(onFulfilled, onRejected)` callbacks.
+        let (f_then_ok, b_tok) = add_arrow(&mut m, "cb_then_ok", 1);
+        let p_then_db = m.functions[f_then_ok.index()].params[3];
+        let v_then_db_exec = emit_val(
+            &mut m,
+            b_tok,
+            Op::LoadProp {
+                object: p_then_db,
+                name: s_exec,
+            },
+        );
+        emit_void(&mut m, b_tok, Op::Return { value: None });
+
+        let (f_then_rej, b_trej) = add_arrow(&mut m, "cb_then_rej", 1);
+        let p_then_err = m.functions[f_then_rej.index()].params[3];
+        let v_then_err_exec = emit_val(
+            &mut m,
+            b_trej,
+            Op::LoadProp {
+                object: p_then_err,
+                name: s_exec,
+            },
+        );
+        emit_void(&mut m, b_trej, Op::Return { value: None });
+
+        // 5. `func_main_0` invoking all 4 factory shapes.
+        let (f_main, b_main) = add_arrow(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+        let v_get_store = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let v_open_meta = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let df_async = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_async_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        let cl_async = emit_val(&mut m, b_main, Op::AllocClosure { func: df_async });
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_get_store,
+                this: None,
+                args: vec![cl_async],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let df_one = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_one_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_get_store,
+                this: None,
+                args: vec![df_one],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let df_ovr = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_ovr_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_open_meta,
+                this: None,
+                args: vec![df_ovr],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let v_prom = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_get_store,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        let v_prom_then = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: v_prom,
+                name: s_then,
+            },
+        );
+        let v_prom_then_mov = emit_val(&mut m, b_main, Op::Mov { src: v_prom_then });
+        let df_tok = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_then_ok,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let df_trej = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_then_rej,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_prom_then_mov,
+                this: Some(v_prom),
+                args: vec![df_tok, df_trej],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build(&m);
+
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_async_cb,
+                v_async_db_exec,
+            ),
+            vec!["@sdk.data.relationalStore.RdbStore.exec".to_owned()],
+        );
+        assert!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_async_cb,
+                v_err_exec,
+            )
+            .is_empty(),
+            "AsyncCallback formal 0 (`err`) must not receive SDK handle"
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_one_cb,
+                v_one_db_exec,
+            ),
+            vec!["@sdk.data.relationalStore.RdbStore.exec".to_owned()],
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_ovr_cb,
+                v_ovr_sess_exec,
+            ),
+            vec!["@sdk.custom.Session.exec".to_owned()],
+        );
+        assert!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_ovr_cb,
+                v_ovr_meta_exec,
+            )
+            .is_empty(),
+            "overridden payload formal 0 must leave formal 1 unbound"
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_then_ok,
+                v_then_db_exec,
+            ),
+            vec!["@sdk.data.relationalStore.RdbStore.exec".to_owned()],
+        );
+        assert!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&FACTORY_RULES),
+                f_then_rej,
+                v_then_err_exec,
+            )
+            .is_empty(),
+            "Promise .then onRejected (`args[1]`) must not receive SDK handle"
+        );
+
+        // Unindexed convenience entry point also resolves callback handle params.
+        assert_eq!(
+            callee_name_candidates_with_rules(&m, v_then_db_exec, Some(&FACTORY_RULES)),
+            vec!["@sdk.data.relationalStore.RdbStore.exec".to_owned()],
+        );
+
+        // Switching `PlatformNameRules` on the same `ClassPropStores` resets `param_sdk_receivers`.
+        assert!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&EMPTY_RULES),
+                f_then_ok,
+                v_then_db_exec,
+            )
+            .is_empty(),
+            "sync_rules_memo must reset param_sdk_receivers when rules change"
+        );
+    }
+
+    #[test]
+    fn callback_payload_slot_none_and_six_hop_dirty_caller_propagation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct MultiHopRules;
+
+        static BYSTANDER_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+        impl PlatformNameRules for MultiHopRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                if callee_cand == "bystanderGlobal.noopFactory" {
+                    BYSTANDER_QUERIES.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                match callee_cand {
+                    "@sdk.hop.open0" => Some("@sdk.hop.H0"),
+                    "@sdk.hop.H0.open1" => Some("@sdk.hop.H1"),
+                    "@sdk.hop.H1.open2" => Some("@sdk.hop.H2"),
+                    "@sdk.hop.H2.open3" => Some("@sdk.hop.H3"),
+                    "@sdk.hop.H3.open4" => Some("@sdk.hop.H4"),
+                    "@sdk.hop.H4.open5" => Some("@sdk.hop.H5"),
+                    "@sdk.watcher.createWatcher" => Some("@sdk.watcher.Watcher"),
+                    _ => None,
+                }
+            }
+
+            fn factory_callback_payload_formal(
+                &self,
+                callee_cand: &str,
+                declared_visible_formals: usize,
+            ) -> CallbackPayloadSlot {
+                if callee_cand == "@sdk.watcher.createWatcher" {
+                    CallbackPayloadSlot::None
+                } else if callee_cand == "@sdk.hop.H1.open2" && declared_visible_formals == 2 {
+                    CallbackPayloadSlot::Formal(0)
+                } else {
+                    CallbackPayloadSlot::Unknown
+                }
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("@sdk.")
+            }
+        }
+
+        static MULTI_RULES: MultiHopRules = MultiHopRules;
+        BYSTANDER_QUERIES.store(0, Ordering::Relaxed);
+
+        let mut m = Module::new();
+        let d_main = m.sym.intern("Lhop_mod;");
+        let n_main = m.sym.intern("hop_mod");
+        let mut c_main = ClassData::new(d_main, n_main);
+        c_main.role = ClassRole::ModuleRecord;
+        m.classes.push(c_main);
+
+        // Separate bystander class so dirty-class invalidation on `ClassId(0)` leaves
+        // `ClassId(1)` clean after round 0.
+        let d_bys = m.sym.intern("Lbystander_mod;");
+        let n_bys = m.sym.intern("bystander_mod");
+        let mut c_bys = ClassData::new(d_bys, n_bys);
+        c_bys.role = ClassRole::ModuleRecord;
+        m.classes.push(c_bys);
+
+        let s_req_hop = m.sym.intern("@sdk.hop");
+        let s_req_watch = m.sym.intern("@sdk.watcher");
+        let s_open0 = m.sym.intern("open0");
+        let s_create_watcher = m.sym.intern("createWatcher");
+        m.add_module_record(ModuleRecord {
+            name: n_main,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: s_open0,
+                        import_name: s_open0,
+                        module_request: s_req_hop,
+                    },
+                    ImportDecl::Regular {
+                        local_name: s_create_watcher,
+                        import_name: s_create_watcher,
+                        module_request: s_req_watch,
+                    },
+                ],
+                exports: Vec::new(),
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: s_req_hop,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: s_req_watch,
+                        lazy: false,
+                    },
+                ],
+            }),
+        });
+
+        let add_fn_in =
+            |m: &mut Module, cid: ClassId, name: &str, visible_formals: u16| -> (FuncId, BlockId) {
+                let sym = m.sym.intern(name);
+                let bid = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block::default());
+                let fid = FuncId::new(m.functions.len() as u32);
+                let mut fd = FunctionData::new(cid, sym, FunctionKind::Arrow);
+                fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+                fd.blocks.push(bid);
+                for i in 0..(3 + visible_formals) {
+                    let pv = ValueId::new(m.values.len() as u32);
+                    m.values.push(Value {
+                        def: ValueDef::Param(i),
+                        ty: Ty::Any,
+                    });
+                    fd.params.push(pv);
+                }
+                m.functions.push(fd);
+                m.classes[cid.index()].methods.push(fid);
+                (fid, bid)
+            };
+
+        let s_open1 = m.sym.intern("open1");
+        let s_open2 = m.sym.intern("open2");
+        let s_open3 = m.sym.intern("open3");
+        let s_open4 = m.sym.intern("open4");
+        let s_open5 = m.sym.intern("open5");
+        let s_finish = m.sym.intern("finish");
+        let s_start = m.sym.intern("start");
+        let s_bystander_glob = m.sym.intern("bystanderGlobal");
+        let s_noop_factory = m.sym.intern("noopFactory");
+
+        // Unrelated bystander function in `ClassId(1)` with a trailing callback site.
+        let (f_bys_cb, b_bys_cb) = add_fn_in(&mut m, ClassId::new(1), "cb_bystander", 1);
+        emit_void(&mut m, b_bys_cb, Op::Return { value: None });
+        let (_f_bys_caller, b_bys) = add_fn_in(&mut m, ClassId::new(1), "bystander_caller", 0);
+        let v_bg = emit_val(
+            &mut m,
+            b_bys,
+            Op::TryGetGlobal {
+                name: s_bystander_glob,
+                default: None,
+            },
+        );
+        let v_nf = emit_val(
+            &mut m,
+            b_bys,
+            Op::LoadProp {
+                object: v_bg,
+                name: s_noop_factory,
+            },
+        );
+        let df_bys_cb = emit_val(
+            &mut m,
+            b_bys,
+            Op::DefineFunc {
+                body: f_bys_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_bys,
+            Op::Call {
+                callee: v_nf,
+                this: Some(v_bg),
+                args: vec![df_bys_cb],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_bys, Op::Return { value: None });
+
+        // Watcher listener callback `(evt, extra) => evt.start()` — `CallbackPayloadSlot::None`
+        // must suppress binding `@sdk.watcher.Watcher` onto both `evt` and `extra`!
+        let (f_watch_cb, b_watch_cb) = add_fn_in(&mut m, ClassId::new(0), "cb_watcher_evt", 2);
+        let p_evt0 = m.functions[f_watch_cb.index()].params[3];
+        let p_evt1 = m.functions[f_watch_cb.index()].params[4];
+        let v_evt0_start = emit_val(
+            &mut m,
+            b_watch_cb,
+            Op::LoadProp {
+                object: p_evt0,
+                name: s_start,
+            },
+        );
+        let v_evt1_start = emit_val(
+            &mut m,
+            b_watch_cb,
+            Op::LoadProp {
+                object: p_evt1,
+                name: s_start,
+            },
+        );
+        emit_void(&mut m, b_watch_cb, Op::Return { value: None });
+
+        // 6-hop callback chain: cb5 <- cb4 <- cb3 <- cb2 <- cb1 <- cb0 <- func_main_0
+        // (emitted bottom-up so reverse order requires 6 fixed-point rounds > old cap 4).
+        let (f_cb5, b_cb5) = add_fn_in(&mut m, ClassId::new(0), "cb5", 1);
+        let p_h5 = m.functions[f_cb5.index()].params[3];
+        let v_h5_finish = emit_val(
+            &mut m,
+            b_cb5,
+            Op::LoadProp {
+                object: p_h5,
+                name: s_finish,
+            },
+        );
+        emit_void(&mut m, b_cb5, Op::Return { value: None });
+
+        let emit_hop = |m: &mut Module,
+                        cb_name: &str,
+                        visible: u16,
+                        param_slot: usize,
+                        method_sym: Sym,
+                        next_cb: FuncId|
+         -> FuncId {
+            let (fid, bid) = add_fn_in(m, ClassId::new(0), cb_name, visible);
+            let p_h = m.functions[fid.index()].params[3 + param_slot];
+            let v_open = emit_val(
+                m,
+                bid,
+                Op::LoadProp {
+                    object: p_h,
+                    name: method_sym,
+                },
+            );
+            let df_next = emit_val(
+                m,
+                bid,
+                Op::DefineFunc {
+                    body: next_cb,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            emit_void(
+                m,
+                bid,
+                Op::Call {
+                    callee: v_open,
+                    this: Some(p_h),
+                    args: vec![df_next],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            emit_void(m, bid, Op::Return { value: None });
+            fid
+        };
+
+        let f_cb4 = emit_hop(&mut m, "cb4", 1, 0, s_open5, f_cb5);
+        let f_cb3 = emit_hop(&mut m, "cb3", 2, 1, s_open4, f_cb4);
+        // `H1.open2` uses `CallbackPayloadSlot::Formal(0)` on a 2-arg callback:
+        let f_cb2 = emit_hop(&mut m, "cb2", 2, 0, s_open3, f_cb3);
+        let f_cb1 = emit_hop(&mut m, "cb1", 1, 0, s_open2, f_cb2);
+        let f_cb0 = emit_hop(&mut m, "cb0", 2, 1, s_open1, f_cb1);
+
+        let (f_main, b_main) = add_fn_in(&mut m, ClassId::new(0), "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+
+        let v_open0 = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let df_cb0 = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_cb0,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_open0,
+                this: None,
+                args: vec![df_cb0],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let v_cw = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let df_wcb = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_watch_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        let v_watcher = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_cw,
+                this: None,
+                args: vec![df_wcb],
+                kind: CallKind::Dynamic,
+            },
+        );
+        let v_watcher_start = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: v_watcher,
+                name: s_start,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build(&m);
+
+        // 1. Direct return value of `createWatcher(cb)` still resolves to `@sdk.watcher.Watcher`.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&MULTI_RULES),
+                f_main,
+                v_watcher_start,
+            ),
+            vec!["@sdk.watcher.Watcher.start".to_owned()],
+        );
+
+        // 2. `CallbackPayloadSlot::None` suppresses binding on trailing listener callback formals.
+        assert!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&MULTI_RULES),
+                f_watch_cb,
+                v_evt0_start,
+            )
+            .is_empty(),
+            "CallbackPayloadSlot::None must suppress binding on formal 0"
+        );
+        assert!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&MULTI_RULES),
+                f_watch_cb,
+                v_evt1_start,
+            )
+            .is_empty(),
+            "CallbackPayloadSlot::None must suppress binding on formal 1"
+        );
+
+        // 3. 6-hop nested callback chain resolves cleanly across `Formal` and `Unknown` slots.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&MULTI_RULES),
+                f_cb5,
+                v_h5_finish,
+            ),
+            vec!["@sdk.hop.H5.finish".to_owned()],
+        );
+
+        // 4. Incremental dirty-caller tracking evaluated the clean bystander caller ONLY in round 0!
+        assert_eq!(
+            BYSTANDER_QUERIES.load(Ordering::Relaxed),
+            1,
+            "non-dirty bystander caller must be inspected only in round 0"
+        );
     }
 }

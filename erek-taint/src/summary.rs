@@ -64,9 +64,12 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_ir::{Sym, SymbolTable};
+
+use crate::platform::TaintPlatformModel;
 
 /// A flow endpoint of a summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,11 +377,15 @@ pub struct SummaryRegistry {
     by_name: HashMap<String, Sym>,
     by_key: HashMap<(Sym, Option<usize>), Summary>,
     builtin_keys: HashSet<(Sym, Option<usize>)>,
+    framework_keys: HashSet<(Sym, Option<usize>)>,
     callback_leaves: HashSet<String>,
+    platform: Option<Arc<dyn TaintPlatformModel>>,
     syms: RefCell<SymbolTable>,
-    /// Unregistered candidate names already known to miss (zero-interning cache).
+    /// Unregistered candidate names already known to miss across all arities (zero-interning cache).
     neg_names: RefCell<HashSet<Box<str>>>,
-    /// Registered `(sym, argc)` pairs known to miss both `Some(argc)` and `None`.
+    /// Platform-served names that missed at specific argument counts without interning `Sym`.
+    neg_platform_arity: RefCell<HashMap<Box<str>, Vec<usize>>>,
+    /// Registered `(sym, argc)` pairs known to miss across all three summary tiers.
     neg_arity: RefCell<HashSet<(Sym, usize)>>,
     stats: RefCell<RegistryStats>,
 }
@@ -394,12 +401,30 @@ impl SummaryRegistry {
             by_name: HashMap::new(),
             by_key: HashMap::new(),
             builtin_keys: HashSet::new(),
+            framework_keys: HashSet::new(),
             callback_leaves: HashSet::new(),
+            platform: None,
             syms: RefCell::new(SymbolTable::new()),
             neg_names: RefCell::new(HashSet::new()),
+            neg_platform_arity: RefCell::new(HashMap::new()),
             neg_arity: RefCell::new(HashSet::new()),
             stats: RefCell::new(RegistryStats::default()),
         }
+    }
+
+    /// A registry with no core ECMAScript builtins, attaching `platform` so its
+    /// framework summaries (both eager [`TaintPlatformModel::framework_summaries`]
+    /// and zero-allocation [`TaintPlatformModel::lookup_framework_summary`]) remain active.
+    #[must_use]
+    pub fn with_platform(platform: Option<Arc<dyn TaintPlatformModel>>) -> Self {
+        let mut r = Self::new();
+        if let Some(model) = platform.as_deref() {
+            for (name, arity, summary) in model.framework_summaries() {
+                r.register_framework(name, arity, summary);
+            }
+        }
+        r.platform = platform;
+        r
     }
 
     /// The registry preloaded with the top-20 corpus builtins.
@@ -408,6 +433,22 @@ impl SummaryRegistry {
         for (name, arity, summary) in builtin_summaries() {
             r.register_builtin(name, arity, summary);
         }
+        r
+    }
+
+    /// The registry preloaded with standard ECMAScript builtins plus any
+    /// framework summaries exposed by `platform` (both eager
+    /// [`TaintPlatformModel::framework_summaries`] and zero-allocation
+    /// [`TaintPlatformModel::lookup_framework_summary`]).
+    #[must_use]
+    pub fn with_builtins_and_platform(platform: Option<Arc<dyn TaintPlatformModel>>) -> Self {
+        let mut r = Self::with_builtins();
+        if let Some(model) = platform.as_deref() {
+            for (name, arity, summary) in model.framework_summaries() {
+                r.register_framework(name, arity, summary);
+            }
+        }
+        r.platform = platform;
         r
     }
 
@@ -420,17 +461,26 @@ impl SummaryRegistry {
 
     /// Register a framework/SDK summary supplied by a [`crate::platform::TaintPlatformModel`].
     ///
-    /// Shares the same precedence tier as [`Self::with_builtins`]: concrete internal
-    /// function bodies take precedence over framework summaries unless overridden
-    /// via [`Self::register`].
+    /// Framework summaries take precedence over core ECMAScript builtins while yielding
+    /// to concrete internal function bodies and user [`Self::register`] overrides.
     pub fn register_framework(&mut self, name: &str, arity: Option<usize>, summary: Summary) {
-        self.register_builtin(name, arity, summary);
+        if let Some(&sym) = self.by_name.get(name) {
+            let key = (sym, arity);
+            if self.by_key.contains_key(&key) && self.is_user_key(&key) {
+                return;
+            }
+        }
+        self.register(name, arity, summary);
+        if let Some(&sym) = self.by_name.get(name) {
+            self.framework_keys.insert((sym, arity));
+        }
     }
 
     /// Register a summary under `(name, arity)` (`None` = variadic).
     ///
-    /// User registrations override preloaded builtins at `(name, arity)` and
-    /// therefore take precedence over resolved function bodies when `exclusive`.
+    /// User registrations override platform framework summaries and preloaded builtins
+    /// at `(name, arity)` and therefore take precedence over resolved function bodies
+    /// when `exclusive`.
     pub fn register(&mut self, name: &str, arity: Option<usize>, summary: Summary) {
         if summary.callback.is_some() {
             self.callback_leaves.insert(name.to_owned());
@@ -443,64 +493,174 @@ impl SummaryRegistry {
         match arity {
             Some(argc) => {
                 self.neg_arity.get_mut().remove(&(sym, argc));
+                if let Some(arities) = self.neg_platform_arity.get_mut().get_mut(name) {
+                    arities.retain(|&a| a != argc);
+                }
             }
             None => {
                 self.neg_arity.get_mut().retain(|&(s, _)| s != sym);
+                self.neg_platform_arity.get_mut().remove(name);
             }
         }
         self.builtin_keys.remove(&(sym, arity));
+        self.framework_keys.remove(&(sym, arity));
         self.by_key.insert((sym, arity), summary);
     }
 
-    /// Whether the summary matching `(name, argc)` comes from [`Self::with_builtins`]
-    /// rather than a user [`Self::register`] override (counter-free).
-    pub(crate) fn is_builtin_hit(&self, name: &str, argc: usize) -> bool {
-        let Some(&sym) = self.by_name.get(name) else {
-            return false;
-        };
-        if self.by_key.contains_key(&(sym, Some(argc))) {
-            self.builtin_keys.contains(&(sym, Some(argc)))
-        } else if self.by_key.contains_key(&(sym, None)) {
-            self.builtin_keys.contains(&(sym, None))
-        } else {
-            false
+    #[inline]
+    fn is_user_key(&self, key: &(Sym, Option<usize>)) -> bool {
+        !self.builtin_keys.contains(key) && !self.framework_keys.contains(key)
+    }
+
+    #[inline]
+    fn lookup_user_by_sym(&self, sym: Sym, argc: usize) -> Option<&Summary> {
+        let exact = (sym, Some(argc));
+        if self.is_user_key(&exact)
+            && let Some(s) = self.by_key.get(&exact)
+        {
+            return Some(s);
         }
+        let var = (sym, None);
+        if self.is_user_key(&var)
+            && let Some(s) = self.by_key.get(&var)
+        {
+            return Some(s);
+        }
+        None
     }
 
-    /// Whether any registered callback-bearing summary matches `leaf`
-    /// (either as a full name or as its final `.`-delimited segment).
-    pub fn has_callback_leaf(&self, leaf: &str) -> bool {
-        self.callback_leaves.contains(leaf)
-    }
-
-    /// Look up `name` at argument count `argc`: exact arity first, then
-    /// the variadic entry. Negative results are cached without interning
-    /// unknown names (repeat lookups of the same name are `O(1)` and
-    /// zero-allocation); MISS COUNTING is the caller's job
-    /// ([`SummaryRegistry::record_miss`]) — only the problem knows
-    /// whether some LATER candidate (direct or prototype-qualified)
-    /// rescued the site, and a rescued name is not backlog.
-    pub fn lookup(&self, name: &str, argc: usize) -> Option<&Summary> {
-        let mut stats = self.stats.borrow_mut();
-        stats.lookups += 1;
-        if let Some(&sym) = self.by_name.get(name) {
-            if let Some(s) = self
-                .by_key
-                .get(&(sym, Some(argc)))
-                .or_else(|| self.by_key.get(&(sym, None)))
+    #[inline]
+    fn lookup_framework_tier(&self, sym: Option<Sym>, name: &str, argc: usize) -> Option<&Summary> {
+        if let Some(sym) = sym {
+            let exact = (sym, Some(argc));
+            if self.framework_keys.contains(&exact)
+                && let Some(s) = self.by_key.get(&exact)
             {
                 return Some(s);
             }
-            if !self.neg_arity.borrow_mut().insert((sym, argc)) {
-                stats.negative_cache_hits += 1;
+        }
+        if let Some(s) = self
+            .platform
+            .as_deref()
+            .and_then(|p| p.lookup_framework_summary(name, argc))
+        {
+            return Some(s);
+        }
+        if let Some(sym) = sym {
+            let var = (sym, None);
+            if self.framework_keys.contains(&var)
+                && let Some(s) = self.by_key.get(&var)
+            {
+                return Some(s);
             }
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_core_builtin_by_sym(&self, sym: Sym, argc: usize) -> Option<&Summary> {
+        let exact = (sym, Some(argc));
+        if self.builtin_keys.contains(&exact)
+            && let Some(s) = self.by_key.get(&exact)
+        {
+            return Some(s);
+        }
+        let var = (sym, None);
+        if self.builtin_keys.contains(&var)
+            && let Some(s) = self.by_key.get(&var)
+        {
+            return Some(s);
+        }
+        None
+    }
+
+    /// Whether the summary matching `(name, argc)` comes from the platform framework
+    /// tier ([`TaintPlatformModel::lookup_framework_summary`] / [`Self::register_framework`])
+    /// or core ECMAScript builtins ([`Self::with_builtins`]) rather than a user
+    /// [`Self::register`] override (counter-free).
+    pub(crate) fn is_builtin_hit(&self, name: &str, argc: usize) -> bool {
+        let sym = self.by_name.get(name).copied();
+        if sym.and_then(|s| self.lookup_user_by_sym(s, argc)).is_some() {
+            return false;
+        }
+        if self.lookup_framework_tier(sym, name, argc).is_some() {
+            return true;
+        }
+        sym.and_then(|s| self.lookup_core_builtin_by_sym(s, argc))
+            .is_some()
+    }
+
+    /// Whether any registered or platform-served callback-bearing summary matches
+    /// `leaf` (either as a full name or as its final `.`-delimited segment).
+    pub fn has_callback_leaf(&self, leaf: &str) -> bool {
+        self.callback_leaves.contains(leaf)
+            || self
+                .platform
+                .as_deref()
+                .is_some_and(|p| p.has_framework_callback_leaf(leaf))
+    }
+
+    /// Look up `name` at argument count `argc` across the 3-tier hierarchy:
+    /// 1. User-registered summaries (`(sym, Some(argc))` then `(sym, None)`)
+    /// 2. Platform framework summaries (`lookup_framework_summary` / `register_framework`)
+    /// 3. Core ECMAScript builtin summaries (`(sym, Some(argc))` then `(sym, None)`).
+    ///
+    /// Negative results are cached without interning unknown names (repeat lookups
+    /// of the same name are `O(1)` and zero-allocation); MISS COUNTING is the
+    /// caller's job ([`SummaryRegistry::record_miss`]) — only the problem knows
+    /// whether some LATER candidate (direct or prototype-qualified) rescued the
+    /// site, and a rescued name is not backlog.
+    pub fn lookup(&self, name: &str, argc: usize) -> Option<&Summary> {
+        self.stats.borrow_mut().lookups += 1;
+        if let Some(&sym) = self.by_name.get(name) {
+            if self.neg_arity.borrow().contains(&(sym, argc)) {
+                self.stats.borrow_mut().negative_cache_hits += 1;
+                return None;
+            }
+            if let Some(s) = self.lookup_user_by_sym(sym, argc) {
+                return Some(s);
+            }
+            if let Some(s) = self.lookup_framework_tier(Some(sym), name, argc) {
+                return Some(s);
+            }
+            if let Some(s) = self.lookup_core_builtin_by_sym(sym, argc) {
+                return Some(s);
+            }
+            self.neg_arity.borrow_mut().insert((sym, argc));
             return None;
         }
         if self.neg_names.borrow().contains(name) {
-            stats.negative_cache_hits += 1;
-        } else {
-            self.neg_names.borrow_mut().insert(name.into());
+            self.stats.borrow_mut().negative_cache_hits += 1;
+            return None;
         }
+        if self
+            .neg_platform_arity
+            .borrow()
+            .get(name)
+            .is_some_and(|arities| arities.contains(&argc))
+        {
+            self.stats.borrow_mut().negative_cache_hits += 1;
+            return None;
+        }
+        if let Some(s) = self.lookup_framework_tier(None, name, argc) {
+            return Some(s);
+        }
+        if self
+            .platform
+            .as_deref()
+            .is_some_and(|p| p.has_any_framework_summary(name))
+        {
+            let mut map = self.neg_platform_arity.borrow_mut();
+            if let Some(arities) = map.get_mut(name) {
+                if !arities.contains(&argc) {
+                    arities.push(argc);
+                }
+            } else {
+                map.insert(name.into(), vec![argc]);
+            }
+            return None;
+        }
+        self.neg_names.borrow_mut().insert(name.into());
         None
     }
 
@@ -508,10 +668,14 @@ impl SummaryRegistry {
     /// mutation) — the eager gap scan ([`crate::gap`]) must not perturb the
     /// fallback-ladder counters, which classify only solver-processed sites.
     pub fn peek(&self, name: &str, argc: usize) -> Option<&Summary> {
-        let sym = *self.by_name.get(name)?;
-        self.by_key
-            .get(&(sym, Some(argc)))
-            .or_else(|| self.by_key.get(&(sym, None)))
+        let sym = self.by_name.get(name).copied();
+        if let Some(s) = sym.and_then(|s| self.lookup_user_by_sym(s, argc)) {
+            return Some(s);
+        }
+        if let Some(s) = self.lookup_framework_tier(sym, name, argc) {
+            return Some(s);
+        }
+        sym.and_then(|s| self.lookup_core_builtin_by_sym(s, argc))
     }
 
     /// Record a named miss (the backlog log) — called by the problem
@@ -1205,5 +1369,328 @@ mod tests {
         assert!(Endpoint::parse("any_param_from:").is_err());
         assert!(Endpoint::parse("any_param_from:-1").is_err());
         assert!(Endpoint::parse("any_param_from:70000").is_err());
+    }
+
+    #[test]
+    fn platform_lookup_framework_summary_arity_precedence_and_non_poisoning_neg_cache() {
+        use crate::platform::AnalysisPlatform;
+
+        #[derive(Debug)]
+        struct ZeroAllocPlatform {
+            exact_two: Summary,
+            overload_one: Summary,
+            overload_var: Summary,
+            cb_sub: Summary,
+            legacy_fw: Summary,
+        }
+
+        impl ZeroAllocPlatform {
+            fn new() -> Self {
+                Self {
+                    exact_two: Summary::new("sdk-exact-2")
+                        .flow(Endpoint::Param(0), Endpoint::Return),
+                    overload_one: Summary::new("sdk-overload-1").exclusive(),
+                    overload_var: Summary::new("sdk-overload-var")
+                        .flow(Endpoint::AnyParamFrom(0), Endpoint::Return),
+                    cb_sub: Summary::new("sdk-cb-sub")
+                        .callback(0)
+                        .gap_enter(Endpoint::Param(1), 0),
+                    legacy_fw: Summary::new("legacy-fw").exclusive(),
+                }
+            }
+        }
+
+        impl AnalysisPlatform for ZeroAllocPlatform {}
+
+        impl TaintPlatformModel for ZeroAllocPlatform {
+            fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
+                vec![("Sdk.legacy", Some(1), self.legacy_fw.clone())]
+            }
+
+            fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+                match (name, argc) {
+                    ("Sdk.exact2", 2) => Some(&self.exact_two),
+                    ("Sdk.overload", 1) => Some(&self.overload_one),
+                    ("Sdk.overload", _) => Some(&self.overload_var),
+                    ("Sdk.bus.onTopic", 2) => Some(&self.cb_sub),
+                    _ => None,
+                }
+            }
+
+            fn has_any_framework_summary(&self, name: &str) -> bool {
+                matches!(name, "Sdk.exact2" | "Sdk.overload" | "Sdk.bus.onTopic")
+            }
+
+            fn has_framework_callback_leaf(&self, leaf: &str) -> bool {
+                matches!(leaf, "Sdk.bus.onTopic" | "onTopic")
+            }
+        }
+
+        let mut r =
+            SummaryRegistry::with_builtins_and_platform(Some(Arc::new(ZeroAllocPlatform::new())));
+        let initial_syms = r.syms.borrow().len();
+
+        // Legacy `framework_summaries()` still registers as builtin-tier.
+        assert_eq!(
+            r.peek("Sdk.legacy", 1).map(|s| s.doc.as_str()),
+            Some("legacy-fw")
+        );
+        assert!(r.is_builtin_hit("Sdk.legacy", 1));
+
+        // `peek` resolves exact and variadic platform entries with zero stats/interning.
+        assert!(r.peek("Sdk.exact2", 1).is_none());
+        assert_eq!(
+            r.peek("Sdk.exact2", 2).map(|s| s.doc.as_str()),
+            Some("sdk-exact-2")
+        );
+        assert_eq!(
+            r.peek("Sdk.overload", 1).map(|s| s.doc.as_str()),
+            Some("sdk-overload-1")
+        );
+        assert_eq!(
+            r.peek("Sdk.overload", 4).map(|s| s.doc.as_str()),
+            Some("sdk-overload-var")
+        );
+        assert_eq!(r.stats().lookups, 0);
+        assert_eq!(r.syms.borrow().len(), initial_syms);
+
+        // Callback leaf queries include platform callback leaves alongside builtin leaves.
+        assert!(r.has_callback_leaf("forEach"));
+        assert!(r.has_callback_leaf("onTopic"));
+        assert!(r.has_callback_leaf("Sdk.bus.onTopic"));
+        assert!(!r.has_callback_leaf("unknownLeaf"));
+
+        // Non-poisoning negative cache: missing `Sdk.exact2` at arity 1 caches `(name, 1)`
+        // without poisoning `neg_names` across arities or interning into `syms`.
+        assert!(r.lookup("Sdk.exact2", 1).is_none());
+        assert_eq!(r.stats().lookups, 1);
+        assert_eq!(r.stats().negative_cache_hits, 0);
+        assert_eq!(r.syms.borrow().len(), initial_syms);
+
+        // Repeat miss at `(Sdk.exact2, 1)` hits the per-arity negative cache.
+        assert!(r.lookup("Sdk.exact2", 1).is_none());
+        assert_eq!(r.stats().lookups, 2);
+        assert_eq!(r.stats().negative_cache_hits, 1);
+        assert_eq!(r.syms.borrow().len(), initial_syms);
+
+        // Subsequent call at matching arity 2 MUST hit cleanly!
+        assert_eq!(
+            r.lookup("Sdk.exact2", 2).map(|s| s.doc.as_str()),
+            Some("sdk-exact-2")
+        );
+        assert!(r.is_builtin_hit("Sdk.exact2", 2));
+        assert!(!r.is_builtin_hit("Sdk.exact2", 1));
+        assert_eq!(r.syms.borrow().len(), initial_syms);
+
+        // Truly absent names still populate `neg_names` across all arities.
+        assert!(r.lookup("Absent.fn", 1).is_none());
+        assert_eq!(r.stats().negative_cache_hits, 1);
+        assert!(r.lookup("Absent.fn", 2).is_none());
+        assert_eq!(r.stats().negative_cache_hits, 2);
+        assert_eq!(r.syms.borrow().len(), initial_syms);
+
+        // User `register` overrides platform entries and clears `is_builtin_hit` ONLY for the
+        // overridden arity while preserving platform fallback at non-overridden arities.
+        r.register(
+            "Sdk.overload",
+            Some(1),
+            Summary::new("user-override-1").exclusive(),
+        );
+        assert_eq!(
+            r.lookup("Sdk.overload", 1).map(|s| s.doc.as_str()),
+            Some("user-override-1")
+        );
+        assert!(!r.is_builtin_hit("Sdk.overload", 1));
+        assert_eq!(
+            r.lookup("Sdk.overload", 3).map(|s| s.doc.as_str()),
+            Some("sdk-overload-var")
+        );
+        assert!(r.is_builtin_hit("Sdk.overload", 3));
+
+        r.register(
+            "Sdk.exact2",
+            Some(2),
+            Summary::new("user-override-exact2").exclusive(),
+        );
+        assert_eq!(
+            r.peek("Sdk.exact2", 2).map(|s| s.doc.as_str()),
+            Some("user-override-exact2")
+        );
+        assert!(!r.is_builtin_hit("Sdk.exact2", 2));
+    }
+
+    #[test]
+    fn default_has_any_framework_summary_and_with_platform_never_poison_valid_arity() {
+        use crate::platform::AnalysisPlatform;
+
+        #[derive(Debug)]
+        struct LookupOnlyPlatform {
+            only_two: Summary,
+        }
+
+        impl AnalysisPlatform for LookupOnlyPlatform {}
+
+        // Deliberately implements ONLY `lookup_framework_summary`, relying on default
+        // `has_any_framework_summary() == true`!
+        impl TaintPlatformModel for LookupOnlyPlatform {
+            fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+                match (name, argc) {
+                    ("Custom.onlyTwo", 2) => Some(&self.only_two),
+                    _ => None,
+                }
+            }
+        }
+
+        let model: Arc<dyn TaintPlatformModel> = Arc::new(LookupOnlyPlatform {
+            only_two: Summary::new("custom-only-two")
+                .flow(Endpoint::Param(0), Endpoint::Return)
+                .exclusive(),
+        });
+        assert!(model.has_any_framework_summary("Custom.onlyTwo"));
+
+        let r = SummaryRegistry::with_platform(Some(model));
+        // Core JS builtins must be absent under `with_platform`.
+        assert!(r.peek("Object.is", 2).is_none());
+        assert!(r.lookup("Object.is", 2).is_none());
+
+        // Wrong-arity miss at arity 1 must NOT poison `Custom.onlyTwo` at arity 2!
+        assert!(r.lookup("Custom.onlyTwo", 1).is_none());
+        let neg_before = r.stats().negative_cache_hits;
+        assert!(r.lookup("Custom.onlyTwo", 1).is_none());
+        assert_eq!(r.stats().negative_cache_hits, neg_before + 1);
+
+        assert_eq!(
+            r.lookup("Custom.onlyTwo", 2).map(|s| s.doc.as_str()),
+            Some("custom-only-two")
+        );
+        assert_eq!(
+            r.peek("Custom.onlyTwo", 2).map(|s| s.doc.as_str()),
+            Some("custom-only-two")
+        );
+        assert!(r.is_builtin_hit("Custom.onlyTwo", 2));
+        assert!(!r.is_builtin_hit("Custom.onlyTwo", 1));
+    }
+
+    #[test]
+    fn three_tier_summary_precedence_user_over_platform_over_builtins() {
+        use crate::platform::AnalysisPlatform;
+
+        #[derive(Debug)]
+        struct TierPlatform {
+            raw_two: Summary,
+            obj_is_one: Summary,
+            obj_is_two: Summary,
+        }
+
+        impl AnalysisPlatform for TierPlatform {}
+
+        impl TaintPlatformModel for TierPlatform {
+            fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+                match (name, argc) {
+                    // Exact-arity 2 override on a name where core JS builtins has variadic `(sym, None)`!
+                    ("String.raw", 2) => Some(&self.raw_two),
+                    // Arity 1 & 2 entries on a name where core JS builtins only has `Some(2)`!
+                    ("Object.is", 1) => Some(&self.obj_is_one),
+                    ("Object.is", 2) => Some(&self.obj_is_two),
+                    _ => None,
+                }
+            }
+        }
+
+        let mut r = SummaryRegistry::with_builtins_and_platform(Some(Arc::new(TierPlatform {
+            raw_two: Summary::new("platform-string-raw-2").exclusive(),
+            obj_is_one: Summary::new("platform-object-is-1")
+                .flow(Endpoint::Param(0), Endpoint::Return),
+            obj_is_two: Summary::new("platform-object-is-2")
+                .flow(Endpoint::Param(0), Endpoint::Return),
+        })));
+
+        // 1. Platform exact-arity 2 beats core JS builtin variadic `("String.raw", None)`!
+        assert_eq!(
+            r.peek("String.raw", 2).map(|s| s.doc.as_str()),
+            Some("platform-string-raw-2")
+        );
+        assert_eq!(
+            r.lookup("String.raw", 2).map(|s| s.doc.as_str()),
+            Some("platform-string-raw-2")
+        );
+        assert!(r.is_builtin_hit("String.raw", 2));
+
+        // Non-overridden arities of `String.raw` still fall through Tier 2 to Tier 3 builtin variadic!
+        let b_doc = r
+            .peek("String.raw", 1)
+            .map(|s| s.doc.clone())
+            .expect("core builtin String.raw variadic");
+        assert_ne!(b_doc, "platform-string-raw-2");
+        assert_eq!(
+            r.lookup("String.raw", 1).map(|s| s.doc.as_str()),
+            Some(b_doc.as_str())
+        );
+        assert!(r.is_builtin_hit("String.raw", 1));
+
+        // 2. `Object.is` is in `by_name` from builtin `Some(2)`:
+        //    - arity 3 misses all 3 tiers and populates `neg_arity` without affecting arity 1 or 2;
+        //    - arity 1 hits platform `platform-object-is-1`;
+        //    - arity 2 hits platform `platform-object-is-2` (beating core JS builtin `Some(2)`).
+        assert!(r.lookup("Object.is", 3).is_none());
+        let neg_before = r.stats().negative_cache_hits;
+        assert!(r.lookup("Object.is", 3).is_none());
+        assert_eq!(r.stats().negative_cache_hits, neg_before + 1);
+
+        assert_eq!(
+            r.peek("Object.is", 1).map(|s| s.doc.as_str()),
+            Some("platform-object-is-1")
+        );
+        assert_eq!(
+            r.lookup("Object.is", 1).map(|s| s.doc.as_str()),
+            Some("platform-object-is-1")
+        );
+        assert!(r.is_builtin_hit("Object.is", 1));
+
+        assert_eq!(
+            r.peek("Object.is", 2).map(|s| s.doc.as_str()),
+            Some("platform-object-is-2")
+        );
+        assert_eq!(
+            r.lookup("Object.is", 2).map(|s| s.doc.as_str()),
+            Some("platform-object-is-2")
+        );
+        assert!(r.is_builtin_hit("Object.is", 2));
+
+        // 3. User `register` (both exact and variadic) beats BOTH platform and core JS builtins!
+        r.register(
+            "String.raw",
+            Some(2),
+            Summary::new("user-string-raw-2").exclusive(),
+        );
+        assert_eq!(
+            r.peek("String.raw", 2).map(|s| s.doc.as_str()),
+            Some("user-string-raw-2")
+        );
+        assert_eq!(
+            r.lookup("String.raw", 2).map(|s| s.doc.as_str()),
+            Some("user-string-raw-2")
+        );
+        assert!(!r.is_builtin_hit("String.raw", 2));
+        // `String.raw` at arity 3 still falls through to core JS builtin variadic (`is_builtin_hit == true`).
+        assert!(r.is_builtin_hit("String.raw", 3));
+
+        // Variadic user override beats exact platform AND exact core JS builtin!
+        r.register(
+            "Object.is",
+            None,
+            Summary::new("user-object-is-var").exclusive(),
+        );
+        for argc in [1, 2, 3] {
+            assert_eq!(
+                r.peek("Object.is", argc).map(|s| s.doc.as_str()),
+                Some("user-object-is-var")
+            );
+            assert_eq!(
+                r.lookup("Object.is", argc).map(|s| s.doc.as_str()),
+                Some("user-object-is-var")
+            );
+            assert!(!r.is_builtin_hit("Object.is", argc));
+        }
     }
 }

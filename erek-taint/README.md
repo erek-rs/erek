@@ -19,10 +19,10 @@ tabulation solver over `erek_ir::Module`:
 | Module | Responsibility |
 | :--- | :--- |
 | [`fact`](src/fact.rs) | `Fact = Zero \| Taint(TaintFact)` access-path lattice (`TaintBase` + `k`-capped `FieldChain`, default `k = 5`). |
-| [`platform`](src/platform.rs) | Cold-path platform extension traits (`TaintPlatformModel: AnalysisPlatform`, `PlatformNameRules`, `EmptyPlatformNameRules`), dynamic `ChannelRegistry` binding (`bind_channels`) & nested flattening (`leaf_models`), cross-VM composition (`CompositePlatform`, `CompositePlatform::link_bridge_modules`, `CompositeNameRules`), and config mergers (`apply_taint_config`, `compose_taint_configs`, `JsBridgeRegistrationSpec`, `ReactiveTaintBuildCtx`, `ReactiveTaintViewCtx`). |
+| [`platform`](src/platform.rs) | Cold-path platform extension traits (`TaintPlatformModel: AnalysisPlatform`, `PlatformNameRules`, `CallbackPayloadSlot`, `EmptyPlatformNameRules`), zero-allocation framework summary hooks (`lookup_framework_summary`, `has_any_framework_summary`, `has_framework_callback_leaf`), dynamic `ChannelRegistry` binding (`bind_channels`) & nested flattening (`leaf_models`), cross-VM composition (`CompositePlatform`, `CompositePlatform::link_bridge_modules`, `CompositeNameRules`), and config mergers (`apply_taint_config`, `compose_taint_configs`, `JsBridgeRegistrationSpec`, `ReactiveTaintBuildCtx`, `ReactiveTaintViewCtx`). |
 | [`reactive`](src/reactive.rs) | Zero-vtable pre-indexed reactive component, cell wrapper, lazy iterator, render/watch callback, and 16-domain cross-component channel tables (`ReactiveTaintIndex` + `ReactiveTaintIndex::merge`, `ChannelDomain`, `ChannelHandleInfo`, `LazyIterCreateInfo`, `LazyIterPopInfo`, `DeclareWatchInfo`, `RenderClosureInfo`, `ForEachUpdateInfo`, `ParamSyncCallInfo`, synthetic channel `Sym` encoders `0xA000_0000` and 25-bit-stride `0xE000_0000..=0xFFFF_FFFB` across `16` `ChannelDomain` slots, `prune_pure_wrapper_channel_reads`, and generic thin-wrapper constant-key specialization). |
-| [`names`](src/names.rs) | Cycle-guarded, DAG-memoized callee-name resolution across `TryGetGlobal`, `LoadProp`, ES / CJS / Metro `ModuleRecord`s (`ModuleLinkTable`, `GetModuleNamespace`, `export * as ns`, `Op::RequireModule`), and optional `PlatformNameRules` specifier/import/factory/owned-global aliases (`TypeId`-keyed ZST-safe memo invalidation). |
-| [`summary`](src/summary.rs) | `(Sym, Option<usize>)` summary registry with `Endpoint::parse` validation, endpoint flows, clears, `is_alias`, `exclusive` call-edge kills, declarative `returns_primitive` and `json_stringify_like` flags, negative caching, and miss telemetry. |
+| [`names`](src/names.rs) | Cycle-guarded, DAG-memoized callee-name resolution across `TryGetGlobal`, `LoadProp`, ES / CJS / Metro `ModuleRecord`s (`ModuleLinkTable`, `GetModuleNamespace`, `export * as ns`, `Op::RequireModule`), and optional `PlatformNameRules` specifier/import/factory/property/callback-parameter/owned-global aliases (`TypeId`-keyed ZST-safe memo invalidation). |
+| [`summary`](src/summary.rs) | 3-tier `(Sym, Option<usize>)` summary registry (`user > platform framework > core JS builtins`, `SummaryRegistry::{with_platform, with_builtins_and_platform}`) with `Endpoint::parse` validation, endpoint flows, clears, `is_alias`, `exclusive` call-edge kills, declarative `returns_primitive` and `json_stringify_like` flags, per-arity platform negative caching, and miss telemetry. |
 | [`gap`](src/gap.rs) | Eager callback-gap propagator (`GapCallGraph`) materializing synthetic IFDS call edges into user closures and `DefineMethod` / `MethodRef` callbacks passed to higher-order builtins and modeled reactive callbacks. |
 | [`prototype`](src/prototype.rs) | DAG-memoized receiver prototype-family resolver (`Array`, `Object`, `RegExp`, `Function`, `String`, `Number`, `Boolean`, `Iterator`, `Promise`) backed by `erek_analysis::builtins::builtin_ctor_family` and optional `PlatformNameRules` async-Promise rules. |
 | [`oracle`](src/oracle.rs) | Uniform point-aware adapter (`Oracle`) over Alias Oracle Rungs `0`, `1`, and `2`, `ClosedDispatchOracle`, and `SingletonSiteClassifier` concrete-singleton gating. |
@@ -56,16 +56,19 @@ lexical slots) with one of five bases:
 
 ### Fallback Ladder, Summaries, Callback Gaps & Receiver Prototype Resolver
 Each call site is classified once in strict precedence order:
-1. **Direct-name user / framework summary** (`TaintConfig::extra_summaries`, `TaintPlatformModel::framework_summaries`, `SummaryRegistry::register`) —
-   overrides both preloaded builtins and resolved function bodies; `exclusive` summaries kill the
-   callee-body call edge while preserving caller operand facts on `call_to_return_flow` unless
-   explicitly listed in `Summary::clears`.
+1. **Direct-name user summary** (`TaintConfig::extra_summaries`, `SummaryRegistry::register`) —
+   overrides platform framework summaries, preloaded builtins, and resolved function bodies;
+   `exclusive` summaries kill the callee-body call edge while preserving caller operand facts on
+   `call_to_return_flow` unless explicitly listed in `Summary::clears`.
 2. **Resolved user body** — steps into non-external `FunctionData` bodies via normal
-   IFDS call/return edges (concrete user code takes precedence over preloaded builtin summaries
-   and receiver heuristics; incomplete or mixed external/body call edges additionally retain
-   conservative caller bypass and `native_identity` flows unless sealed by `ClosedDispatchIndex`).
-3. **Direct-name builtin summary** (`SummaryRegistry::with_builtins`) — applies preloaded
-   ECMA-262 propagation rules when no user/framework summary or concrete body overrides the site.
+   IFDS call/return edges (concrete user code takes precedence over platform framework summaries,
+   preloaded builtin summaries, and receiver heuristics; incomplete or mixed external/body call
+   edges additionally retain conservative caller bypass and `native_identity` flows unless sealed
+   by `ClosedDispatchIndex`).
+3. **Direct-name platform framework & builtin summaries** (`TaintPlatformModel::lookup_framework_summary` /
+   `TaintPlatformModel::framework_summaries` / `SummaryRegistry::with_platform` > `SummaryRegistry::with_builtins`) —
+   applies platform SDK propagation rules ahead of preloaded ECMA-262 builtin rules when no user
+   summary or concrete body overrides the site.
 4. **Receiver prototype summary** — `PrototypeResolver` infers receiver families from
    `Alloc*` ops, literal constants, global-store provenance, builtin `GetIterator`,
    `new` builtin constructors, and `Promise`/`async` chains to apply

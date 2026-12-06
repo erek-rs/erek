@@ -114,9 +114,17 @@ impl<'m> TestTaintInspector<'m> {
         let (_, tables2, stats2) =
             analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables2, stats2));
-        let mut reg = SummaryRegistry::with_builtins();
-        for (name, arity, sum) in OhosPlatformModel::new().framework_summaries() {
-            reg.register(name, arity, sum);
+        let mut reg = if cfg.builtin_summaries {
+            SummaryRegistry::with_builtins_and_platform(
+                cfg.platform_model
+                    .clone()
+                    .or_else(|| Some(ohos_platform_model())),
+            )
+        } else {
+            SummaryRegistry::new()
+        };
+        for (name, arity, sum) in &cfg.extra_summaries {
+            reg.register(name, *arity, sum.clone());
         }
         let prob = TaintProblem::new_with_harness(m, links, &cg, oracle, &reg, cfg, harness_fid);
 

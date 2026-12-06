@@ -14,8 +14,8 @@ use erek_ir::op::{CallKind, ModuleVarKind, Op};
 use erek_ir::ty::Ty;
 
 use super::{
-    AnalysisPlatform, ChannelRegistry, JsBridgeRegistrationSpec, PlatformNameRules,
-    TaintPlatformModel,
+    AnalysisPlatform, CallbackPayloadSlot, ChannelRegistry, JsBridgeRegistrationSpec,
+    PlatformNameRules, TaintPlatformModel,
 };
 use crate::driver::{PreparedModule, SinkSpec, SourceSpec, TaintConfig, run_taint};
 use crate::summary::{Endpoint, Summary};
@@ -3371,4 +3371,1028 @@ fn composite_platform_flattens_nested_composites_binds_channels_shares_lex_env_a
     assert_eq!(link_rep.rewritten_import_sites, 1);
     assert!(link_rep.synthesized_init_func.is_some());
     assert!(!linked.functions.is_empty());
+}
+
+#[test]
+fn composite_platform_forwards_zero_alloc_summaries_and_handle_rules_end_to_end() {
+    use erek_analysis::dataflow::heap::FieldChain;
+    use erek_ir::module::FuncRole;
+    use erek_ir::op::EnvBase;
+
+    use super::CompositePlatform;
+
+    #[derive(Debug)]
+    struct AlphaRules;
+
+    impl PlatformNameRules for AlphaRules {
+        fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
+            (prop_leaf == "context").then_some("HostContext")
+        }
+
+        fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+            match qualified_prop {
+                "HostContext.bus" => Some("@alpha.EventBus"),
+                "Shared.prop" => Some("@alpha.SharedHandle"),
+                _ => None,
+            }
+        }
+
+        fn factory_callback_payload_formal(
+            &self,
+            callee_cand: &str,
+            declared_visible_formals: usize,
+        ) -> CallbackPayloadSlot {
+            if callee_cand == "@shared.watch" {
+                CallbackPayloadSlot::None
+            } else if callee_cand == "@shared.open" && declared_visible_formals == 2 {
+                CallbackPayloadSlot::Formal(0)
+            } else {
+                CallbackPayloadSlot::Unknown
+            }
+        }
+
+        fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+            cand.starts_with("@alpha.") || cand == "HostContext"
+        }
+    }
+
+    #[derive(Debug)]
+    struct AlphaModel {
+        pipe_with: Summary,
+        shared_sum: Summary,
+    }
+
+    impl AlphaModel {
+        fn build() -> Self {
+            Self {
+                pipe_with: Summary::new("alpha-pipe-with")
+                    .callback(1)
+                    .gap_enter(Endpoint::Param(0), 0)
+                    .gap_return(FieldChain::new())
+                    .exclusive(),
+                shared_sum: Summary::new("alpha-shared-sum").exclusive(),
+            }
+        }
+    }
+
+    impl AnalysisPlatform for AlphaModel {}
+
+    impl TaintPlatformModel for AlphaModel {
+        fn name_rules(&self) -> &dyn PlatformNameRules {
+            &AlphaRules
+        }
+
+        fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+            match (name, argc) {
+                ("@alpha.EventBus.pipeWith", 2) => Some(&self.pipe_with),
+                ("@shared.sum", 1) => Some(&self.shared_sum),
+                _ => None,
+            }
+        }
+
+        fn has_any_framework_summary(&self, name: &str) -> bool {
+            matches!(name, "@alpha.EventBus.pipeWith" | "@shared.sum")
+        }
+
+        fn has_framework_callback_leaf(&self, leaf: &str) -> bool {
+            matches!(leaf, "@alpha.EventBus.pipeWith" | "pipeWith")
+        }
+    }
+
+    #[derive(Debug)]
+    struct BetaRules;
+
+    impl PlatformNameRules for BetaRules {
+        fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+            match qualified_prop {
+                "GuestContext.channel" => Some("@beta.Channel"),
+                "Shared.prop" => Some("@beta.SharedHandle"),
+                _ => None,
+            }
+        }
+
+        fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+            (callee_cand == "@beta.openStore").then_some("@beta.Store")
+        }
+
+        fn factory_callback_payload_formal(
+            &self,
+            callee_cand: &str,
+            declared_visible_formals: usize,
+        ) -> CallbackPayloadSlot {
+            match (callee_cand, declared_visible_formals) {
+                ("@beta.openStore", 2) => CallbackPayloadSlot::Formal(0),
+                ("@shared.open", 2) => CallbackPayloadSlot::Formal(1),
+                ("@shared.watch", _) => CallbackPayloadSlot::Formal(0),
+                _ => CallbackPayloadSlot::Unknown,
+            }
+        }
+
+        fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+            cand.starts_with("@beta.")
+        }
+    }
+
+    #[derive(Debug)]
+    struct BetaModel {
+        open_store: Summary,
+        on_item: Summary,
+        only_two: Summary,
+        shared_sum: Summary,
+    }
+
+    impl BetaModel {
+        fn build() -> Self {
+            Self {
+                open_store: Summary::new("beta-open-store")
+                    .spawn_callback(0)
+                    .exclusive(),
+                on_item: Summary::new("beta-store-on-item")
+                    .callback(1)
+                    .gap_enter(Endpoint::Param(0), 0)
+                    .exclusive(),
+                only_two: Summary::new("beta-only-two")
+                    .flow(Endpoint::Param(0), Endpoint::Return)
+                    .exclusive(),
+                shared_sum: Summary::new("beta-shared-sum").exclusive(),
+            }
+        }
+    }
+
+    impl AnalysisPlatform for BetaModel {}
+
+    impl TaintPlatformModel for BetaModel {
+        fn name_rules(&self) -> &dyn PlatformNameRules {
+            &BetaRules
+        }
+
+        fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+            match (name, argc) {
+                ("@beta.openStore", 1) => Some(&self.open_store),
+                ("@beta.Store.onItem", 2) => Some(&self.on_item),
+                ("@beta.onlyTwo", 2) => Some(&self.only_two),
+                ("@shared.sum", 1) => Some(&self.shared_sum),
+                _ => None,
+            }
+        }
+
+        fn has_any_framework_summary(&self, name: &str) -> bool {
+            matches!(
+                name,
+                "@beta.openStore" | "@beta.Store.onItem" | "@beta.onlyTwo" | "@shared.sum"
+            )
+        }
+
+        fn has_framework_callback_leaf(&self, leaf: &str) -> bool {
+            matches!(
+                leaf,
+                "@beta.openStore" | "openStore" | "@beta.Store.onItem" | "onItem"
+            )
+        }
+    }
+
+    let composite = CompositePlatform::arc(vec![
+        Arc::new(AlphaModel::build()),
+        Arc::new(BetaModel::build()),
+    ]);
+
+    // 1. Direct forwarding & left-to-right leaf precedence on `CompositeNameRules` / `CompositePlatform`.
+    assert!(composite.framework_summaries().is_empty());
+    let rules = composite.name_rules();
+    assert_eq!(
+        rules.property_return_type("HostContext.bus"),
+        Some("@alpha.EventBus")
+    );
+    assert_eq!(
+        rules.property_return_type("GuestContext.channel"),
+        Some("@beta.Channel")
+    );
+    assert_eq!(
+        rules.property_return_type("Shared.prop"),
+        Some("@alpha.SharedHandle")
+    );
+    assert_eq!(rules.property_return_type("Missing.prop"), None);
+
+    assert_eq!(
+        rules.factory_callback_payload_formal("@beta.openStore", 2),
+        CallbackPayloadSlot::Formal(0)
+    );
+    assert_eq!(
+        rules.factory_callback_payload_formal("@shared.open", 2),
+        CallbackPayloadSlot::Formal(0)
+    );
+    assert_eq!(
+        rules.factory_callback_payload_formal("@shared.watch", 2),
+        CallbackPayloadSlot::None
+    );
+    assert_eq!(
+        rules.factory_callback_payload_formal("@beta.openStore", 1),
+        CallbackPayloadSlot::Unknown
+    );
+
+    assert_eq!(
+        composite
+            .lookup_framework_summary("@alpha.EventBus.pipeWith", 2)
+            .map(|s| s.doc.as_str()),
+        Some("alpha-pipe-with")
+    );
+    assert_eq!(
+        composite
+            .lookup_framework_summary("@beta.onlyTwo", 2)
+            .map(|s| s.doc.as_str()),
+        Some("beta-only-two")
+    );
+    assert!(
+        composite
+            .lookup_framework_summary("@beta.onlyTwo", 1)
+            .is_none()
+    );
+    assert_eq!(
+        composite
+            .lookup_framework_summary("@shared.sum", 1)
+            .map(|s| s.doc.as_str()),
+        Some("alpha-shared-sum")
+    );
+
+    assert!(composite.has_any_framework_summary("@alpha.EventBus.pipeWith"));
+    assert!(composite.has_any_framework_summary("@beta.onlyTwo"));
+    assert!(!composite.has_any_framework_summary("@missing.api"));
+
+    assert!(composite.has_framework_callback_leaf("pipeWith"));
+    assert!(composite.has_framework_callback_leaf("onItem"));
+    assert!(composite.has_framework_callback_leaf("@beta.Store.onItem"));
+    assert!(!composite.has_framework_callback_leaf("onlyTwo"));
+
+    // 2. End-to-end `run_taint` with `extra_summaries` empty and `framework_summaries()` empty:
+    //    - `this.context.bus.pipeWith(SECRET, cb)` flows through `property_return_type` +
+    //      `lookup_framework_summary` callback-gap (`gap_enter` + `gap_return`) into `sink`;
+    //    - `openStore((store, meta) => ...)` binds `store` (formal 0 via `factory_callback_payload_formal`)
+    //      to `@beta.Store`, so `store.onItem(SECRET, cb)` enters `cb` and hits `sink`, while
+    //      `meta.onItem(SECRET, cb)` stays clean.
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lcomp_gap;");
+    let mut cls = ClassData::new(d_rec, d_rec);
+    cls.role = ClassRole::ModuleRecord;
+    let cid = ClassId::new(0);
+    m.classes.push(cls);
+
+    let s_req_beta = m.sym.intern("@beta");
+    let s_open_store = m.sym.intern("openStore");
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_beta,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                module_request: s_req_beta,
+                import_name: s_open_store,
+                local_name: s_open_store,
+            }],
+            exports: Vec::new(),
+        }),
+    });
+
+    let add_fn =
+        |m: &mut Module, name: &str, kind: FunctionKind, visible: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, kind);
+            fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            if name == "func_main_0" {
+                fd.role = FuncRole::ModuleInit;
+                m.module_records[0].entry_func = Some(fid);
+            }
+            for i in 0..(3 + visible) {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            (fid, bid)
+        };
+    let push = |m: &mut Module, bid: BlockId, op: Op, has_res: bool| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let rv = has_res.then(|| {
+            let v = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            v
+        });
+        m.insts.push(Inst {
+            op,
+            result: rv,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[bid.index()].insts.push(iid);
+        (iid, rv.unwrap_or(ValueId::new(0)))
+    };
+
+    let s_secret = m.sym.intern("SECRET");
+    let s_sink = m.sym.intern("sink");
+    let s_context = m.sym.intern("context");
+    let s_bus = m.sym.intern("bus");
+    let s_pipe_with = m.sym.intern("pipeWith");
+    let s_on_item = m.sym.intern("onItem");
+    let s_clean_lit = m.sym.intern("benign");
+    let c_clean = m.consts.push(Const::String(s_clean_lit));
+
+    // Callback `(x) => x` used by `bus.pipeWith(...)`.
+    let (f_pipe_id, b_pid) = add_fn(&mut m, "cb_pipe_id", FunctionKind::Arrow, 1);
+    let p_pid_x = m.functions[f_pipe_id.index()].params[3];
+    let _ = push(
+        &mut m,
+        b_pid,
+        Op::Return {
+            value: Some(p_pid_x),
+        },
+        false,
+    );
+
+    // Callback `(item) => sink(item)` for `store.onItem(SECRET, cb)` (positive).
+    let (f_store_cb, b_scb) = add_fn(&mut m, "cb_store_hit", FunctionKind::Arrow, 1);
+    let p_scb_item = m.functions[f_store_cb.index()].params[3];
+    let (_, v_sink_s) = push(
+        &mut m,
+        b_scb,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (store_hit_iid, _) = push(
+        &mut m,
+        b_scb,
+        Op::Call {
+            callee: v_sink_s,
+            this: None,
+            args: vec![p_scb_item],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push(&mut m, b_scb, Op::Return { value: None }, false);
+
+    // Callback `(item) => sink(item)` for `meta.onItem(SECRET, cb)` (negative: `meta` is formal 1).
+    let (f_meta_cb, b_mcb) = add_fn(&mut m, "cb_meta_clean", FunctionKind::Arrow, 1);
+    let p_mcb_item = m.functions[f_meta_cb.index()].params[3];
+    let (_, v_sink_m) = push(
+        &mut m,
+        b_mcb,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (meta_clean_iid, _) = push(
+        &mut m,
+        b_mcb,
+        Op::Call {
+            callee: v_sink_m,
+            this: None,
+            args: vec![p_mcb_item],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push(&mut m, b_mcb, Op::Return { value: None }, false);
+
+    // Factory callback `(store, meta) => { store.onItem(SECRET, cb_store); meta.onItem(SECRET, cb_meta); }`.
+    let (f_open_cb, b_ocb) = add_fn(&mut m, "cb_open_store", FunctionKind::Arrow, 2);
+    let p_store = m.functions[f_open_cb.index()].params[3];
+    let p_meta = m.functions[f_open_cb.index()].params[4];
+    let (_, v_sec_ocb) = push(
+        &mut m,
+        b_ocb,
+        Op::TryGetGlobal {
+            name: s_secret,
+            default: None,
+        },
+        true,
+    );
+    let (_, fn_store_on) = push(
+        &mut m,
+        b_ocb,
+        Op::LoadProp {
+            object: p_store,
+            name: s_on_item,
+        },
+        true,
+    );
+    let (_, v_scb) = push(
+        &mut m,
+        b_ocb,
+        Op::DefineFunc {
+            body: f_store_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push(
+        &mut m,
+        b_ocb,
+        Op::Call {
+            callee: fn_store_on,
+            this: Some(p_store),
+            args: vec![v_sec_ocb, v_scb],
+            kind: CallKind::Dynamic,
+        },
+        false,
+    );
+    let (_, fn_meta_on) = push(
+        &mut m,
+        b_ocb,
+        Op::LoadProp {
+            object: p_meta,
+            name: s_on_item,
+        },
+        true,
+    );
+    let (_, v_mcb) = push(
+        &mut m,
+        b_ocb,
+        Op::DefineFunc {
+            body: f_meta_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push(
+        &mut m,
+        b_ocb,
+        Op::Call {
+            callee: fn_meta_on,
+            this: Some(p_meta),
+            args: vec![v_sec_ocb, v_mcb],
+            kind: CallKind::Dynamic,
+        },
+        false,
+    );
+    let _ = push(&mut m, b_ocb, Op::Return { value: None }, false);
+
+    // `func_main_0`: exercises `this.context.bus.pipeWith(...)` and `openStore(...)`.
+    let (f_main, b_main) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+    let this_main = m.functions[f_main.index()].params[2];
+    let (_, v_sec) = push(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_secret,
+            default: None,
+        },
+        true,
+    );
+    let (_, v_clean) = push(&mut m, b_main, Op::LoadConst(c_clean), true);
+    let (_, v_ctx) = push(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: this_main,
+            name: s_context,
+        },
+        true,
+    );
+    let (_, v_bus) = push(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: v_ctx,
+            name: s_bus,
+        },
+        true,
+    );
+    let (_, fn_pipe) = push(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: v_bus,
+            name: s_pipe_with,
+        },
+        true,
+    );
+    let (_, v_pid_cb) = push(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_pipe_id,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let (_, v_piped_tainted) = push(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: fn_pipe,
+            this: Some(v_bus),
+            args: vec![v_sec, v_pid_cb],
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    let (_, v_piped_clean) = push(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: fn_pipe,
+            this: Some(v_bus),
+            args: vec![v_clean, v_pid_cb],
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    let (_, v_sink_main) = push(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (pipe_hit_iid, _) = push(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_sink_main,
+            this: None,
+            args: vec![v_piped_tainted],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let (pipe_clean_iid, _) = push(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_sink_main,
+            this: None,
+            args: vec![v_piped_clean],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    let (_, fn_open_store) = push(
+        &mut m,
+        b_main,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+        true,
+    );
+    let (_, v_ocb) = push(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_open_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 2,
+        },
+        true,
+    );
+    let _ = push(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: fn_open_store,
+            this: None,
+            args: vec![v_ocb],
+            kind: CallKind::Dynamic,
+        },
+        false,
+    );
+    let _ = push(&mut m, b_main, Op::Return { value: None }, false);
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SECRET".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        platform_model: Some(composite),
+        ..TaintConfig::default()
+    };
+    assert!(cfg.extra_summaries.is_empty());
+
+    let rep = run_taint(&m, &cfg);
+    assert!(
+        rep.hits.iter().any(|h| h.call == pipe_hit_iid),
+        "bus.pipeWith(SECRET, cb) gap return must reach sink: {:?}",
+        rep.hits
+    );
+    assert!(
+        !rep.hits.iter().any(|h| h.call == pipe_clean_iid),
+        "bus.pipeWith(clean, cb) must stay clean: {:?}",
+        rep.hits
+    );
+    assert!(
+        rep.hits.iter().any(|h| h.call == store_hit_iid),
+        "store.onItem(SECRET, cb) on formal 0 must reach sink: {:?}",
+        rep.hits
+    );
+    assert!(
+        !rep.hits.iter().any(|h| h.call == meta_clean_iid),
+        "meta.onItem(SECRET, cb) on formal 1 must stay clean when payload formal is overridden to 0: {:?}",
+        rep.hits
+    );
+    assert_eq!(rep.gap_sites_resolved, 3);
+    assert_eq!(rep.summary_hits.get("@alpha.EventBus.pipeWith"), Some(&2));
+    assert_eq!(rep.summary_hits.get("@beta.openStore"), Some(&1));
+    assert_eq!(rep.summary_hits.get("@beta.Store.onItem"), Some(&1));
+}
+
+#[test]
+fn builtin_summaries_false_keeps_platform_and_three_tier_precedence_in_driver() {
+    use erek_ir::module::FuncRole;
+
+    #[derive(Debug)]
+    struct DriverTierPlatform {
+        sdk_pipe: Summary,
+        sdk_sanitize: Summary,
+        raw_two_only_second: Summary,
+    }
+
+    impl DriverTierPlatform {
+        fn build() -> Self {
+            Self {
+                sdk_pipe: Summary::new("sdk-pipe")
+                    .flow(Endpoint::Param(0), Endpoint::Return)
+                    .exclusive(),
+                sdk_sanitize: Summary::new("sdk-sanitize").exclusive(),
+                // Core JS builtin `String.raw` (variadic `None`) taints return from ANY param (`AnyParamFrom(0)`).
+                // Platform overrides exact-arity 2 to propagate ONLY `Param(1) -> Return`!
+                raw_two_only_second: Summary::new("platform-raw-2-param1-only")
+                    .flow(Endpoint::Param(1), Endpoint::Return)
+                    .exclusive(),
+            }
+        }
+    }
+
+    impl AnalysisPlatform for DriverTierPlatform {}
+
+    // Relies on default `has_any_framework_summary() == true`!
+    impl TaintPlatformModel for DriverTierPlatform {
+        fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+            match (name, argc) {
+                ("@ext.codec.pipe", 1) => Some(&self.sdk_pipe),
+                ("@ext.codec.sanitize", 1) => Some(&self.sdk_sanitize),
+                ("String.raw", 2) => Some(&self.raw_two_only_second),
+                _ => None,
+            }
+        }
+    }
+
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Ldriver_tiers;");
+    let mut cls = ClassData::new(d_rec, d_rec);
+    cls.role = ClassRole::ModuleRecord;
+    let cid = ClassId::new(0);
+    m.classes.push(cls);
+
+    let s_req = m.sym.intern("@ext.codec");
+    let s_pipe = m.sym.intern("pipe");
+    let s_sanitize = m.sym.intern("sanitize");
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_req,
+                lazy: false,
+            }],
+            imports: vec![
+                ImportDecl::Regular {
+                    module_request: s_req,
+                    import_name: s_pipe,
+                    local_name: s_pipe,
+                },
+                ImportDecl::Regular {
+                    module_request: s_req,
+                    import_name: s_sanitize,
+                    local_name: s_sanitize,
+                },
+            ],
+            exports: Vec::new(),
+        }),
+    });
+
+    let fname = m.sym.intern("func_main_0");
+    let fid = FuncId::new(0);
+    let mut fd = FunctionData::new(cid, fname, FunctionKind::Function);
+    fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    fd.role = FuncRole::ModuleInit;
+    m.module_records[0].entry_func = Some(fid);
+    let bid = BlockId::new(0);
+    m.blocks.push(Block::default());
+    fd.blocks.push(bid);
+    for i in 0..3 {
+        let pv = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(i),
+            ty: Ty::Any,
+        });
+        fd.params.push(pv);
+    }
+    m.functions.push(fd);
+    m.classes[0].methods.push(fid);
+
+    let push = |m: &mut Module, op: Op, has_res: bool| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let rv = has_res.then(|| {
+            let v = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            v
+        });
+        m.insts.push(Inst {
+            op,
+            result: rv,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[0].insts.push(iid);
+        (iid, rv.unwrap_or(ValueId::new(0)))
+    };
+
+    let s_secret = m.sym.intern("SECRET");
+    let s_sink = m.sym.intern("sink");
+    let s_isnan = m.sym.intern("isNaN");
+    let s_string = m.sym.intern("String");
+    let s_raw = m.sym.intern("raw");
+    let s_lit = m.sym.intern("ok");
+    let c_lit = m.consts.push(Const::String(s_lit));
+
+    let (_, v_sec) = push(
+        &mut m,
+        Op::TryGetGlobal {
+            name: s_secret,
+            default: None,
+        },
+        true,
+    );
+    let (_, v_clean) = push(&mut m, Op::LoadConst(c_lit), true);
+    let (_, v_sink) = push(
+        &mut m,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+
+    // 1. `@ext.codec.pipe` called FIRST at wrong arity 2 (miss), THEN at valid arity 1!
+    let (_, fn_pipe) = push(
+        &mut m,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+        true,
+    );
+    let _ = push(
+        &mut m,
+        Op::Call {
+            callee: fn_pipe,
+            this: None,
+            args: vec![v_clean, v_clean],
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    let (_, v_piped) = push(
+        &mut m,
+        Op::Call {
+            callee: fn_pipe,
+            this: None,
+            args: vec![v_sec],
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    let (pipe_sink_iid, _) = push(
+        &mut m,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_piped],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    // 2. `@ext.codec.sanitize(SECRET)` (exclusive no-flow platform summary).
+    let (_, fn_san) = push(
+        &mut m,
+        Op::LoadModuleVar {
+            index: 1,
+            kind: ModuleVarKind::External,
+        },
+        true,
+    );
+    let (_, v_san) = push(
+        &mut m,
+        Op::Call {
+            callee: fn_san,
+            this: None,
+            args: vec![v_sec],
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    let (san_sink_iid, _) = push(
+        &mut m,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_san],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    // 3. Core JS builtin `isNaN(SECRET)`: clean when `builtin_summaries: true`, tainted via
+    //    `native_identity` when `builtin_summaries: false`!
+    let (_, fn_isnan) = push(
+        &mut m,
+        Op::TryGetGlobal {
+            name: s_isnan,
+            default: None,
+        },
+        true,
+    );
+    let (_, v_isnan_res) = push(
+        &mut m,
+        Op::Call {
+            callee: fn_isnan,
+            this: None,
+            args: vec![v_sec],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (isnan_sink_iid, _) = push(
+        &mut m,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_isnan_res],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    // 4. `String.raw(SECRET, "ok")`: core JS builtin variadic taints from param 0,
+    //    platform exact-arity 2 overrides to param 1 ONLY (so result stays clean unless
+    //    user `extra_summaries` overrides `String.raw` to taint from param 0 again!).
+    let (_, v_str_ns) = push(
+        &mut m,
+        Op::TryGetGlobal {
+            name: s_string,
+            default: None,
+        },
+        true,
+    );
+    let (_, fn_raw) = push(
+        &mut m,
+        Op::LoadProp {
+            object: v_str_ns,
+            name: s_raw,
+        },
+        true,
+    );
+    let (_, v_raw_res) = push(
+        &mut m,
+        Op::Call {
+            callee: fn_raw,
+            this: Some(v_str_ns),
+            args: vec![v_sec, v_clean],
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    let (raw_sink_iid, _) = push(
+        &mut m,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_raw_res],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push(&mut m, Op::Return { value: None }, false);
+
+    let model: Arc<dyn TaintPlatformModel> = Arc::new(DriverTierPlatform::build());
+
+    // Run A: `builtin_summaries: false` + `platform_model: Some(...)`
+    // - Platform summaries (`@ext.codec.pipe`, `@ext.codec.sanitize`, `String.raw` arity 2) ARE active!
+    // - Core JS builtin `isNaN` is NOT active (`native_identity` taints `v_isnan_res`)!
+    let cfg_no_builtins = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SECRET".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        builtin_summaries: false,
+        native_identity: true,
+        platform_model: Some(Arc::clone(&model)),
+        ..TaintConfig::default()
+    };
+    let rep_no_builtins = run_taint(&m, &cfg_no_builtins);
+    assert!(
+        rep_no_builtins.hits.iter().any(|h| h.call == pipe_sink_iid),
+        "platform lookup_framework_summary(@ext.codec.pipe, 1) must apply with builtin_summaries=false even after arity-2 miss"
+    );
+    assert!(
+        !rep_no_builtins.hits.iter().any(|h| h.call == san_sink_iid),
+        "platform exclusive sanitizer summary must apply with builtin_summaries=false"
+    );
+    assert!(
+        rep_no_builtins
+            .hits
+            .iter()
+            .any(|h| h.call == isnan_sink_iid),
+        "core JS builtin `isNaN` must be disabled when builtin_summaries=false"
+    );
+    assert!(!rep_no_builtins.summary_hits.contains_key("isNaN"));
+    assert_eq!(
+        rep_no_builtins.summary_hits.get("@ext.codec.pipe"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep_no_builtins.summary_hits.get("@ext.codec.sanitize"),
+        Some(&1)
+    );
+
+    // Run B: `builtin_summaries: true` + `platform_model: Some(...)` (no user override)
+    // - Core JS `isNaN` is active (clean);
+    // - Platform `String.raw` arity-2 beats core JS variadic `String.raw` (clean because param 1 is clean)!
+    let cfg_with_builtins = TaintConfig {
+        builtin_summaries: true,
+        ..cfg_no_builtins.clone()
+    };
+    let rep_with_builtins = run_taint(&m, &cfg_with_builtins);
+    assert!(
+        !rep_with_builtins
+            .hits
+            .iter()
+            .any(|h| h.call == isnan_sink_iid),
+        "core JS builtin `isNaN` must suppress taint when builtin_summaries=true"
+    );
+    assert!(
+        !rep_with_builtins
+            .hits
+            .iter()
+            .any(|h| h.call == raw_sink_iid),
+        "platform exact-arity `String.raw` must beat core JS variadic `String.raw`"
+    );
+
+    // Run C: User `extra_summaries` overrides platform `String.raw` arity-2 (`Param(0) -> Return`)!
+    let cfg_user_override = TaintConfig {
+        extra_summaries: vec![(
+            "String.raw".to_owned(),
+            Some(2),
+            Summary::new("user-raw-param0")
+                .flow(Endpoint::Param(0), Endpoint::Return)
+                .exclusive(),
+        )],
+        ..cfg_with_builtins
+    };
+    let rep_user_override = run_taint(&m, &cfg_user_override);
+    assert!(
+        rep_user_override
+            .hits
+            .iter()
+            .any(|h| h.call == raw_sink_iid),
+        "user extra_summaries must beat platform lookup_framework_summary"
+    );
 }

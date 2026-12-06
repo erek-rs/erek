@@ -123,8 +123,11 @@ pub struct TaintConfig {
     pub sources: Vec<SourceSpec>,
     /// Sinks.
     pub sinks: Vec<SinkSpec>,
-    /// Register standard ECMAScript builtins and any active [`Self::platform_model`]
-    /// framework summaries (default `true`).
+    /// Register standard core ECMAScript builtin summaries (default `true`).
+    ///
+    /// When `false`, core ECMAScript builtins are disabled while framework summaries
+    /// from an attached [`Self::platform_model`] remain active via
+    /// [`SummaryRegistry::with_platform`].
     pub builtin_summaries: bool,
     /// Additional user summaries `(name, arity, summary)`.
     pub extra_summaries: Vec<(String, Option<usize>, Summary)>,
@@ -623,15 +626,9 @@ fn run_taint_prepared_full_inner(
         unreachable!("either refined or base_graph is always populated");
     };
     let mut registry = if config.builtin_summaries {
-        let mut reg = SummaryRegistry::with_builtins();
-        if let Some(model) = config.platform_model.as_deref() {
-            for (name, arity, summary) in model.framework_summaries() {
-                reg.register_framework(name, arity, summary);
-            }
-        }
-        reg
+        SummaryRegistry::with_builtins_and_platform(config.platform_model.clone())
     } else {
-        SummaryRegistry::new()
+        SummaryRegistry::with_platform(config.platform_model.clone())
     };
     for (name, arity, summary) in &config.extra_summaries {
         registry.register(name, *arity, summary.clone());

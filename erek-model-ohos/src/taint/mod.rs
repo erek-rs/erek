@@ -8,6 +8,7 @@ mod ohos_sdk;
 pub mod preset;
 mod reactive_index;
 mod reactive_props;
+mod sdk_catalog;
 mod storage;
 mod view;
 
@@ -25,13 +26,14 @@ use erek_taint::platform::{
     PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx, TaintPlatformModel,
 };
 use erek_taint::reactive::ReactiveTaintIndex;
-use erek_taint::summary::{Endpoint, Summary};
+use erek_taint::summary::Summary;
 
 use crate::bridge::OhosAnalysisModel;
 use crate::reactive::OhosChannelDomains;
 pub use names::{
-    OhosBridgeHostNameRules, OhosNameRules, kit_canonical_alias, normalize_sdk_specifier,
-    sdk_factory_return_type,
+    OhosBridgeHostNameRules, OhosNameRules, canonicalize_kit_callee, kit_canonical_alias,
+    normalize_sdk_specifier, sdk_factory_callback_payload_formal, sdk_factory_return_type,
+    sdk_property_return_type,
 };
 pub use preset::{
     OHOS_PRESET_VERSION, apply_ohos_preset, attach_ohos_model, ohos_bridge_host_platform_model,
@@ -166,66 +168,19 @@ impl TaintPlatformModel for OhosPlatformModel {
     }
 
     fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
-        use Endpoint::{Param, Return};
-        vec![
-            (
-                "@ohos.util.json.stringify",
-                None,
-                Summary::new("canonical; value taint → JSON string")
-                    .flow(Param(0), Return)
-                    .exclusive()
-                    .with_returns_primitive()
-                    .with_json_stringify_like(),
-            ),
-            (
-                "@kit.ArkTS.JSON.stringify",
-                None,
-                Summary::new("canonical; value taint → JSON string")
-                    .flow(Param(0), Return)
-                    .exclusive()
-                    .with_returns_primitive()
-                    .with_json_stringify_like(),
-            ),
-            (
-                "ViewPU.create",
-                Some(1),
-                Summary::new("ArkUI ViewPU component creation; void"),
-            ),
-            (
-                "ViewV2.create",
-                Some(1),
-                Summary::new("ArkUI ViewV2 component creation; void"),
-            ),
-            (
-                "View.create",
-                Some(1),
-                Summary::new("ArkUI View component creation; void"),
-            ),
-            (
-                "BaseCustomDialog.create",
-                Some(1),
-                Summary::new("ArkUI BaseCustomDialog creation; void"),
-            ),
-            (
-                "SubscriberManager.Get",
-                Some(0),
-                Summary::new("ArkUI SubscriberManager singleton; pure bookkeeping"),
-            ),
-            (
-                "Context.animateTo",
-                None,
-                Summary::new("ArkUI Context.animateTo closure")
-                    .spawn_callback(1)
-                    .gap_prop_callback(0, "onFinish"),
-            ),
-            (
-                "Context.animateToImmediately",
-                None,
-                Summary::new("ArkUI Context.animateToImmediately closure")
-                    .spawn_callback(1)
-                    .gap_prop_callback(0, "onFinish"),
-            ),
-        ]
+        Vec::new()
+    }
+
+    fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+        sdk_catalog::catalog().lookup(name, argc)
+    }
+
+    fn has_any_framework_summary(&self, name: &str) -> bool {
+        sdk_catalog::catalog().has_any(name)
+    }
+
+    fn has_framework_callback_leaf(&self, leaf: &str) -> bool {
+        sdk_catalog::has_callback_leaf(leaf)
     }
 
     fn build_reactive_taint(&self, ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {

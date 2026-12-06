@@ -37,8 +37,8 @@ use crate::reactive::{DeclareWatchInfo, ReactiveTaintIndex, channel_sym_or_any};
 use crate::summary::Summary;
 
 use super::{
-    JsBridgeRegistrationSpec, PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx,
-    TaintPlatformModel,
+    CallbackPayloadSlot, JsBridgeRegistrationSpec, PlatformNameRules, ReactiveTaintBuildCtx,
+    ReactiveTaintViewCtx, TaintPlatformModel,
 };
 
 static NEXT_COMPOSITE_RULES_ID: AtomicU64 = AtomicU64::new(1);
@@ -102,6 +102,28 @@ impl PlatformNameRules for CompositeNameRules {
         self.models
             .iter()
             .find_map(|m| m.name_rules().factory_return_type(callee_cand))
+    }
+
+    fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+        self.models
+            .iter()
+            .find_map(|m| m.name_rules().property_return_type(qualified_prop))
+    }
+
+    fn factory_callback_payload_formal(
+        &self,
+        callee_cand: &str,
+        declared_visible_formals: usize,
+    ) -> CallbackPayloadSlot {
+        for m in &self.models {
+            let slot = m
+                .name_rules()
+                .factory_callback_payload_formal(callee_cand, declared_visible_formals);
+            if slot != CallbackPayloadSlot::Unknown {
+                return slot;
+            }
+        }
+        CallbackPayloadSlot::Unknown
     }
 
     fn global_alias(&self, global_name: &str) -> Option<&'static str> {
@@ -576,6 +598,24 @@ impl TaintPlatformModel for CompositePlatform {
             }
         }
         out
+    }
+
+    fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+        self.models
+            .iter()
+            .find_map(|m| m.lookup_framework_summary(name, argc))
+    }
+
+    fn has_any_framework_summary(&self, name: &str) -> bool {
+        self.models
+            .iter()
+            .any(|m| m.has_any_framework_summary(name))
+    }
+
+    fn has_framework_callback_leaf(&self, leaf: &str) -> bool {
+        self.models
+            .iter()
+            .any(|m| m.has_framework_callback_leaf(leaf))
     }
 
     fn build_reactive_taint(&self, ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {

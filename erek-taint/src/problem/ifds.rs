@@ -1840,6 +1840,11 @@ impl IfdsProblem for TaintProblem<'_> {
                     if self.applied_seen.borrow_mut().insert(call) {
                         self.applied.borrow_mut().push((call, name.to_string()));
                     }
+                } else {
+                    if !is_handler_site {
+                        self.apply_reactive_call_to_return(call, result, fact, out);
+                    }
+                    self.pass_through_at_sink(source, return_site, out);
                 }
             }
             SiteClass::BodyStep => {

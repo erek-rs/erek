@@ -32,6 +32,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 import hermes_codegen
+import ohos_sdk_codegen
 import panda_codegen
 from typing import Dict, List, Optional, Tuple
 
@@ -39,6 +40,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 VENDOR_DIR = REPO_ROOT / "vendor"
 SNAPSHOT_DIR = VENDOR_DIR / "arkcompiler_runtime_core"
 HERMES_DIR = VENDOR_DIR / "hermes"
+OHOS_SDK_DIR = VENDOR_DIR / "ohos-sdk"
 UPSTREAM_TOML = VENDOR_DIR / "UPSTREAM.toml"
 VENDOR_GEN_DIR = VENDOR_DIR / "generated"
 
@@ -46,6 +48,7 @@ ABC_CPP_ORACLE_ROOT = REPO_ROOT / "oracles" / "abc-cpp"
 ISA_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-isa-sys"
 ABC_DIR = REPO_ROOT / "erek-abc"
 HBC_DIR = REPO_ROOT / "erek-hbc"
+MODEL_OHOS_DIR = REPO_ROOT / "erek-model-ohos"
 FILE_SYS_DIR = ABC_CPP_ORACLE_ROOT / "erek-abc-file-sys"
 ORACLE_CRATE_DIR = ABC_CPP_ORACLE_ROOT / "abc-cpp-oracle"
 
@@ -1436,6 +1439,7 @@ class CodegenTargets:
     file_src_gen: pathlib.Path
     file_pandasm_gen: pathlib.Path
     hbc_isa_src_gen: pathlib.Path
+    ohos_sdk_src_gen: pathlib.Path
 
 
 def default_targets() -> CodegenTargets:
@@ -1449,6 +1453,7 @@ def default_targets() -> CodegenTargets:
         file_src_gen=ABC_DIR / "src" / "generated",
         file_pandasm_gen=ABC_DIR / "src" / "pandasm" / "generated",
         hbc_isa_src_gen=HBC_DIR / "src" / "isa" / "generated",
+        ohos_sdk_src_gen=MODEL_OHOS_DIR / "src" / "generated",
     )
 
 
@@ -1467,6 +1472,7 @@ def run_codegen_into(targets: CodegenTargets) -> None:
         targets.file_src_gen,
         targets.file_pandasm_gen,
         targets.hbc_isa_src_gen,
+        targets.ohos_sdk_src_gen,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -1582,6 +1588,16 @@ def run_codegen_into(targets: CodegenTargets) -> None:
                 HERMES_DIR,
                 targets.hbc_isa_src_gen,
                 HBC_DIR / "spec" / "overlay.toml",
+            )
+        except RuntimeError as exc:
+            fail(str(exc))
+
+    # 6. Pure-Rust erek-model-ohos generated OpenHarmony SDK tables (from vendor/ohos-sdk/)
+    if OHOS_SDK_DIR.is_dir():
+        try:
+            ohos_sdk_codegen.generate_ohos_sdk_rust(
+                OHOS_SDK_DIR,
+                targets.ohos_sdk_src_gen,
             )
         except RuntimeError as exc:
             fail(str(exc))
@@ -1718,12 +1734,18 @@ def cmd_sync(args: argparse.Namespace) -> None:
             ).stdout.strip()
             populate_snapshot(clone_dir, args.repo, args.tag or "", resolved)
 
+    if args.ohos_sdk:
+        ohos_sdk_codegen.sync_ohos_sdk()
+
     run_codegen_into(default_targets())
     print("Codegen complete.")
 
 
 def cmd_codegen(_args: argparse.Namespace) -> None:
-    run_codegen_into(default_targets())
+    try:
+        run_codegen_into(default_targets())
+    except RuntimeError as exc:
+        fail(str(exc))
     print("Codegen complete.")
 
 
@@ -1736,6 +1758,14 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             fail(str(exc))
         print(
             f"Hermes snapshot verified: {f_cnt} files across {v_cnt} versions match vendor/hermes/UPSTREAM.toml"
+        )
+    if OHOS_SDK_DIR.is_dir():
+        try:
+            u_cnt, s_cnt = ohos_sdk_codegen.verify_ohos_sdk_snapshot(OHOS_SDK_DIR)
+        except RuntimeError as exc:
+            fail(str(exc))
+        print(
+            f"OHOS SDK snapshot verified: {u_cnt} upstream files locked, {s_cnt} summaries match vendor/ohos-sdk/UPSTREAM.toml"
         )
     committed = default_targets()
     with tempfile.TemporaryDirectory(prefix="erek-vendor-verify-") as tmp:
@@ -1750,8 +1780,12 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             file_src_gen=root / "file_src_gen",
             file_pandasm_gen=root / "file_pandasm_gen",
             hbc_isa_src_gen=root / "hbc_isa_src_gen",
+            ohos_sdk_src_gen=root / "ohos_sdk_src_gen",
         )
-        run_codegen_into(fresh)
+        try:
+            run_codegen_into(fresh)
+        except RuntimeError as exc:
+            fail(str(exc))
         errs: List[str] = []
         for want_d, got_d, lbl in [
             (fresh.vendor_gen, committed.vendor_gen, "vendor/generated"),
@@ -1763,6 +1797,7 @@ def cmd_verify(_args: argparse.Namespace) -> None:
             (fresh.file_src_gen, committed.file_src_gen, "erek-abc/src/generated"),
             (fresh.file_pandasm_gen, committed.file_pandasm_gen, "erek-abc/src/pandasm/generated"),
             (fresh.hbc_isa_src_gen, committed.hbc_isa_src_gen, "erek-hbc/src/isa/generated"),
+            (fresh.ohos_sdk_src_gen, committed.ohos_sdk_src_gen, "erek-model-ohos/src/generated"),
         ]:
             errs.extend(compare_dirs(want_d, got_d, lbl))
         if errs:
@@ -1785,6 +1820,11 @@ def handle_cli() -> None:
         "--from-local",
         default="",
         help="Populate snapshot from an existing local upstream checkout",
+    )
+    p_sync.add_argument(
+        "--ohos-sdk",
+        action="store_true",
+        help="Also sync vendor/ohos-sdk from upstream openharmony/interface_sdk-js",
     )
     p_sync.set_defaults(func=cmd_sync)
 

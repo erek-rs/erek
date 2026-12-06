@@ -46,6 +46,20 @@ pub struct JsBridgeRegistrationSpec {
     pub method_list_arg: Option<usize>,
 }
 
+/// Formal-parameter binding rule for a two-step SDK factory invoked with a
+/// trailing callback `factory(..., cb)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallbackPayloadSlot {
+    /// No explicit platform rule — fall back to `if visible >= 2 { 1 } else { 0 }`.
+    #[default]
+    Unknown,
+    /// Explicitly suppress binding the factory return type onto any callback formal
+    /// (e.g. listener or element callbacks whose parameters do not receive the factory handle).
+    None,
+    /// Bind the factory return type onto the `0`-based visible user formal at index `0..visible`.
+    Formal(usize),
+}
+
 /// Cold-path specifier normalization, SDK alias, factory return-type, and
 /// non-escaping call classification rules supplied by a [`TaintPlatformModel`].
 pub trait PlatformNameRules: Debug + Send + Sync + 'static {
@@ -75,6 +89,31 @@ pub trait PlatformNameRules: Debug + Send + Sync + 'static {
     fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
         let _ = callee_cand;
         None
+    }
+
+    /// Map a qualified SDK property access (e.g. `"HostContext.eventHub"` or
+    /// `"@sdk.app.HostContext.eventHub"`) onto its canonical returned
+    /// SDK handle prefix (e.g. `"@sdk.app.EventHub"`).
+    fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+        let _ = qualified_prop;
+        None
+    }
+
+    /// For a two-step SDK factory invoked with a trailing callback `factory(..., cb)`,
+    /// select which `0`-based visible user formal receives the created SDK handle:
+    /// - [`CallbackPayloadSlot::Formal`]`(1)` for `(err, handle)` `AsyncCallback<T>`,
+    ///   or [`CallbackPayloadSlot::Formal`]`(0)` for `(handle)` `Callback<T>`;
+    /// - [`CallbackPayloadSlot::None`] to explicitly suppress callback-formal binding
+    ///   (e.g. when the trailing callback is an event listener or element callback);
+    /// - [`CallbackPayloadSlot::Unknown`] (the default) to apply the fallback heuristic
+    ///   `if declared_visible_formals >= 2 { 1 } else { 0 }`.
+    fn factory_callback_payload_formal(
+        &self,
+        callee_cand: &str,
+        declared_visible_formals: usize,
+    ) -> CallbackPayloadSlot {
+        let _ = (callee_cand, declared_visible_formals);
+        CallbackPayloadSlot::Unknown
     }
 
     /// Map a synthetic or host global name onto a canonical SDK receiver type name.
@@ -377,10 +416,42 @@ pub trait TaintPlatformModel: AnalysisPlatform + Debug + Send + Sync {
         self.build_reactive_model(module, links)
     }
 
-    /// Additional framework/SDK [`Summary`] entries registered when `builtin_summaries` is enabled
-    /// (lower precedence than user `extra_summaries` and concrete internal function bodies).
+    /// Additional framework/SDK [`Summary`] entries registered when this platform model
+    /// is attached (higher precedence than core ECMAScript builtins, lower precedence
+    /// than user `extra_summaries` and concrete internal function bodies).
     fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
         Vec::new()
+    }
+
+    /// Zero-allocation lookup for a framework-tier [`Summary`] matching
+    /// `(name, Some(argc))` with fallback to `(name, None)`.
+    ///
+    /// Framework summaries take precedence over core ECMAScript builtins (even when
+    /// core builtins register a same-name exact or variadic entry), while concrete
+    /// internal function bodies and user [`crate::driver::TaintConfig::extra_summaries`]
+    /// ([`SummaryRegistry::register`]) override them.
+    fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+        let _ = (name, argc);
+        None
+    }
+
+    /// Whether `name` **may** exist at any arity in [`Self::lookup_framework_summary`].
+    ///
+    /// Defaults conservatively to `true` so a custom [`TaintPlatformModel`] that
+    /// implements only [`Self::lookup_framework_summary`] routes misses into the
+    /// per-arity negative cache rather than poisoning `name` across all arities.
+    /// Models with fast domain membership sets override this with an exact check.
+    fn has_any_framework_summary(&self, name: &str) -> bool {
+        let _ = name;
+        true
+    }
+
+    /// Fast pre-filter reporting whether any callback-bearing summary served by
+    /// [`Self::lookup_framework_summary`] has full name `== leaf` or trailing
+    /// `.`-segment `== leaf`.
+    fn has_framework_callback_leaf(&self, leaf: &str) -> bool {
+        let _ = leaf;
+        false
     }
 
     /// Phase 1 pre-indexing hook: construct the initial [`ReactiveTaintIndex`] (bridges,

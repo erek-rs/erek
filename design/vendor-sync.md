@@ -19,7 +19,8 @@
 | `erek-abc/src/generated/`, `erek-abc/src/pandasm/generated/` | Pre-generated pure-Rust upstream enum/flag constants (`vendor_enums.rs`) and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
 | `vendor/hermes/v{84,85,89,90,94,96,98,99}/`, `vendor/hermes/UPSTREAM.toml` | Verbatim MIT-licensed upstream Hermes header/def snapshots (`BytecodeList.def`, `Builtins.def`, `BytecodeFileFormat.h`, `BytecodeVersion.h`, `StringKind.h`, `DebugInfo.h`, `RegexBytecode.h`, `SHLocals.h`, `LICENSE`) and SHA-256 manifest; **never hand-edit** |
 | `erek-hbc/src/isa/generated/`, `erek-hbc/spec/overlay.toml` | Pre-generated pure-Rust `v84`–`v99` `HbcOp` (`202` ops) / `HbcBuiltin` (`66` builtins) decode/encode tables and crate-owned semantic overlay verified by `vendor-gen.py` |
-| `scripts/vendor-gen.py`, `scripts/panda_codegen.py`, `scripts/hermes_codegen.py` | Zero-recursion pure-Python offline maintenance & YAML/def/ISA codegen tools (`sync`, `codegen`, `verify` — zero Ruby, zero `bindgen`) |
+| `vendor/ohos-sdk/`, `erek-model-ohos/src/generated/` | Apache-2.0 `openharmony/interface_sdk-js` (`OpenHarmony-v7.0-Release`) per-file SHA-256 manifest (`UPSTREAM.toml`), extracted compact structural surface (`surface.json`), declarative semantic archetypes + clean-room `@hms.*` overlay (`semantics.toml`), and pre-generated pure-Rust SDK alias/factory/property/Promise/ArkUI/summary tables (`sdk_tables.rs`, `#130`) |
+| `scripts/vendor-gen.py`, `scripts/panda_codegen.py`, `scripts/hermes_codegen.py`, `scripts/ohos_sdk_codegen.py` | Zero-recursion pure-Python offline maintenance & YAML/def/`.d.ts` codegen tools (`sync`, `codegen`, `verify` — zero Ruby, zero `bindgen`, zero `node`/`tsc`) |
 
 ---
 
@@ -40,7 +41,8 @@ python3 scripts/vendor-gen.py verify
 ### Syncing to a Newer Upstream OpenHarmony Release
 1. Point `scripts/vendor-gen.py sync` at a local checkout of the target `arkcompiler_runtime_core` tag:
    ```sh
-   python3 scripts/vendor-gen.py sync --upstream /path/to/arkcompiler_runtime_core --ref OpenHarmony-vX.Y-Release
+   python3 scripts/vendor-gen.py sync --from-local /path/to/arkcompiler_runtime_core --tag OpenHarmony-vX.Y-Release
+   python3 scripts/ohos_sdk_codegen.py sync --tag OpenHarmony-vX.Y-Release
    python3 scripts/vendor-gen.py codegen
    python3 scripts/vendor-gen.py verify
    ```
