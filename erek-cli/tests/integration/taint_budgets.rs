@@ -3,6 +3,7 @@
 
 use crate::common;
 use crate::taint::{TAINT_TO_PRINT, run};
+use erek::{abc as erek_abc, model_ohos as erek_model_ohos, pkg as erek_pkg};
 use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
 use erek_abc::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
 use erek_cli::input;

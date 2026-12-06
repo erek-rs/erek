@@ -1,21 +1,36 @@
 //! **EREK** (**E**CMAScript **R**everse **E**ngineering **K**it) — unified
-//! pure-Rust foundation for mobile ECMAScript / TypeScript / ArkTS bytecode
-//! inspection, SSA intermediate representation, static taint analysis, and
-//! decompilation.
+//! zero-feature Safe Rust SDK facade for OpenHarmony ArkCompiler (`.abc`) and
+//! Meta Hermes / React Native (`.hbc` `v84`–`v99`) bytecode inspection, SSA
+//! intermediate representation, static taint analysis, rewriting, and
+//! decompilation (`ADR-27`, `#125`).
 //!
-//! This top-level facade crate re-exports the 100% Safe Rust foundational
-//! layers of the EREK workspace alongside zero-copy magic-byte payload
-//! classification:
+//! # Crate Re-Exports
 //!
 //! - [`pkg`] (`erek-pkg`) — hardened in-memory PKZIP / `.hap` / `.hsp` / `.app` /
 //!   `.apk` / `.aab` / `.ipa` container unpacker, stored ZIP builder, and module partitioner.
 //! - [`abc`] / [`abc_isa`] (`erek-abc`) — pure Safe Rust ArkCompiler (`.abc`) container
 //!   reader/writer, `.pa` `pandasm` layer, and `isa` (`0.0.0.2` and `9.0.0.0`–`24.0.0.0`)
-//!   bytecode decoder, Fenwick branch-relaxing encoder, and entity relocator.
+//!   bytecode codec.
 //! - [`hbc`] / [`hbc_isa`] (`erek-hbc`) — pure Safe Rust Meta Hermes (`.hbc` `v84`–`v99`)
-//!   container reader, `v99` `HbcBuilder`, `.hasm` disassembler, and `isa` bytecode/switch codec.
-//! - [`ir`] (`erek-ir`) — self-contained SSA intermediate representation, Semi-NCA
-//!   dominators, `ssa_build`, `regalloc`, two-tier JS `Effects`, and SSA verifier.
+//!   container reader, `v99` `HbcBuilder`, `.hasm` disassembler, and `isa` codec.
+//! - [`ir`] (`erek-ir`) — self-contained SSA IR, Semi-NCA dominators, `ssa_build`,
+//!   `regalloc`, two-tier JS `Effects`, `query`, and SSA verifier.
+//! - [`abc_ir`] (`erek-abc-ir`) — bidirectional `.abc` <-> `erek-ir` lift & lower bridge.
+//! - [`hbc_ir`] (`erek-hbc-ir`) — bidirectional `.hbc` (`v84`–`v99` -> `v99`) <-> `erek-ir` bridge.
+//! - [`opt`] (`erek-opt`) — fixed-point SSA optimization passes (`sccp`, `simplify_cfg`, `gvn`, `dce`, `inline`).
+//! - [`decompile`] (`erek-decompile`) — structured JS / TS / ArkTS AST recovery & source emitter.
+//! - [`analysis`] (`erek-analysis`) — interprocedural call graph, Rung 0/1/2 PTA, `ChannelRegistry`, and cross-VM bridge wiring.
+//! - [`taint`] (`erek-taint`) — RHS/IFDS interprocedural taint engine and `CompositePlatform`.
+//! - [`model_ohos`] (`erek-model-ohos`) — OpenHarmony / HarmonyOS NEXT (`@ohos.*` / `@kit.*` / ArkUI) semantic pack.
+//! - [`model_rn`] (`erek-model-rn`) — React Native / Metro / Hermes semantic pack.
+//!
+//! # High-Level Terminal-Free SDK
+//!
+//! - [`input`] — magic-byte container/bytecode loading, case-folded module disambiguation, and safe path containment.
+//! - [`lift`] — lazy `.abc` / `.hbc` decoding, forensic stubbing, and SSA lifting with eager backing-buffer release.
+//! - [`preset`] — built-in `"ohos"` / `"rn"` / `"rnoh"` taint presets, shared [`preset::rnoh_composite_platform`], and `taint.toml` parser.
+//! - [`observer`] — structured [`ForensicWarning`] / [`PhaseTiming`] [`PipelineObserver`] and caller-owned [`PoolConfig`].
+//! - [`pipeline`] — terminal-free `info`, `dis`, `asm`, `decompile`, `analyze`, `taint`, and `rewrite` pipelines.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -23,10 +38,33 @@
 
 pub use erek_abc as abc;
 pub use erek_abc::isa as abc_isa;
+pub use erek_abc_ir as abc_ir;
+pub use erek_analysis as analysis;
+pub use erek_decompile as decompile;
 pub use erek_hbc as hbc;
 pub use erek_hbc::isa as hbc_isa;
+pub use erek_hbc_ir as hbc_ir;
 pub use erek_ir as ir;
+pub use erek_model_ohos as model_ohos;
+pub use erek_model_rn as model_rn;
+pub use erek_opt as opt;
 pub use erek_pkg as pkg;
+pub use erek_taint as taint;
+
+pub mod error;
+pub mod input;
+pub mod lift;
+pub mod observer;
+pub mod pipeline;
+pub mod preset;
+
+pub use error::{ErekError, ErrorKind, Result};
+pub use input::{ExtractedModule, InputModule, ModuleSelection};
+pub use observer::{
+    CollectedDiagnostics, DEFAULT_WORKER_STACK_BYTES, ExecOptions, ForensicWarning, NoopObserver,
+    PhaseTiming, PipelineObserver, PoolConfig,
+};
+pub use preset::TaintPreset;
 
 /// Magic header bytes of an OpenHarmony / Panda `.abc` container (`"PANDA\0\0\0"`).
 pub const ABC_MAGIC: [u8; 8] = pkg::PANDA_MAGIC;
@@ -64,11 +102,6 @@ pub enum PayloadFormat {
 }
 
 /// Classify a raw byte slice by its wire magic header without trusting file extensions.
-///
-/// Real-world mobile bundles frequently ship bytecode under `.bundle` or `.js` filenames
-/// (such as `index.android.bundle`, `main.jsbundle`, or `resources/rawfile/bundle.harmony.js`).
-/// This function delegates to [`erek_pkg::classify_payload`] and peeks header versions in
-/// `O(1)` time with zero heap allocation.
 #[must_use]
 pub fn classify_payload(bytes: &[u8]) -> PayloadFormat {
     match pkg::classify_payload(bytes) {
@@ -84,6 +117,97 @@ pub fn classify_payload(bytes: &[u8]) -> PayloadFormat {
         pkg::PayloadKind::Zip => PayloadFormat::ZipArchive,
         pkg::PayloadKind::Unknown => PayloadFormat::Unknown,
     }
+}
+
+fn load_single_module(bytes: &[u8], source_name: &str) -> Result<InputModule> {
+    input::load_bytes(bytes, source_name, ModuleSelection::Single)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ErekError::processing("no module loaded"))
+}
+
+/// Inspect a single-module `.abc`, `.hbc`, or single-module ZIP container in memory.
+pub fn info_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    verify: bool,
+) -> Result<pipeline::info::InfoReport> {
+    let module = load_single_module(bytes, source_name)?;
+    pipeline::info::report(&module, verify)
+}
+
+/// Disassemble a single-module `.abc`, `.hbc`, or single-module ZIP container to
+/// `.pa` / `.hasm` text bytes in memory.
+pub fn disassemble_bytes(bytes: &[u8], source_name: &str) -> Result<Vec<u8>> {
+    let module = load_single_module(bytes, source_name)?;
+    pipeline::dis::disassemble_owned(module, ExecOptions::default(), &mut NoopObserver)
+}
+
+/// Decompile a single-module `.abc`, `.hbc`, or single-module ZIP container to
+/// JavaScript / TypeScript / ArkTS in memory.
+pub fn decompile_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::decompile::DecompileOptions,
+) -> Result<decompile::DecompiledModule> {
+    let module = load_single_module(bytes, source_name)?;
+    PoolConfig::run_with_jobs(None, || {
+        pipeline::decompile::decompile_owned(
+            module,
+            opts,
+            ExecOptions::default(),
+            &mut NoopObserver,
+        )
+    })
+}
+
+/// Run structural call-graph / dominator / pointer analysis on a single-module
+/// `.abc`, `.hbc`, or single-module ZIP container in memory.
+pub fn analyze_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::analyze::AnalyzeOptions,
+) -> Result<pipeline::analyze::AnalyzeReport> {
+    let module = load_single_module(bytes, source_name)?;
+    PoolConfig::run_with_jobs(None, || {
+        pipeline::analyze::report_owned(module, opts, ExecOptions::default(), &mut NoopObserver)
+    })
+}
+
+/// Run IFDS taint analysis on an `.abc`, `.hbc`, or multi-module ZIP container
+/// (automatically linking multi-module and hybrid RNOH `.abc` + `.hbc` archives).
+pub fn taint_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    config: &taint::TaintConfig,
+) -> Result<pipeline::taint::TaintPipelineReport> {
+    let selection = if input::is_container(bytes) {
+        ModuleSelection::All
+    } else {
+        ModuleSelection::Single
+    };
+    let modules = input::load_bytes(bytes, source_name, selection)?;
+    PoolConfig::run_with_jobs(None, || {
+        pipeline::taint::report_linked_owned(
+            modules,
+            config,
+            ExecOptions::default(),
+            &mut NoopObserver,
+        )
+    })
+}
+
+/// Rewrite a single-module `.abc`, `.hbc` (`v84`–`v99` -> `v99`), or single-module
+/// ZIP container through `decode -> lift -> [opt] -> lower -> encode` in memory.
+pub fn rewrite_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::rewrite::RewriteOptions,
+) -> Result<pipeline::rewrite::RewrittenModule> {
+    let module = load_single_module(bytes, source_name)?;
+    PoolConfig::run_with_jobs(None, || {
+        pipeline::rewrite::rewrite_owned(module, opts, &mut NoopObserver)
+    })
 }
 
 #[cfg(test)]

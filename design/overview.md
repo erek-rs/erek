@@ -10,7 +10,8 @@ The default Cargo workspace comprises **15 pure-Rust packages** (`14` library/CL
 
 ```mermaid
 flowchart TD
-    CLI["erek-cli (erek binary)"]
+    CLI["erek-cli (thin erek binary + mimalloc)"]
+    SDK["erek (zero-feature Rust SDK facade + pipelines)"]
     PKG["erek-pkg (.hap/.app/.apk/.aab/.ipa)"]
     MOD_OH["erek-model-ohos (OHOS/ArkUI/OhmUrl + host bridge)"]
     MOD_RN["erek-model-rn (RN/Metro/TurboModule + guest bridge)"]
@@ -24,7 +25,8 @@ flowchart TD
     ABC["erek-abc (.abc isa + decode / encode / pandasm)"]
     HBC["erek-hbc (.hbc isa + decode / v99 HbcBuilder / .hasm)"]
 
-    CLI --> PKG & ABC & HBC & IR & ABC_IR & HBC_IR & OPT & ANA & TNT & DEC & MOD_OH & MOD_RN
+    CLI --> SDK
+    SDK --> PKG & ABC & HBC & IR & ABC_IR & HBC_IR & OPT & ANA & TNT & DEC & MOD_OH & MOD_RN
     MOD_OH --> IR & ANA & TNT & DEC
     MOD_RN --> IR & ANA & TNT & DEC
     DEC --> IR
@@ -39,7 +41,7 @@ flowchart TD
 
 | Crate | Role |
 | :--- | :--- |
-| `erek` | Top-level pure-Rust facade (`pkg`, `abc` / `abc_isa`, `hbc` / `hbc_isa`, `ir`, wire-magic payload classification) |
+| `erek` | Unified zero-feature Safe Rust SDK facade re-exporting all 12 library crates plus terminal-free container ingestion, `PoolConfig`, `PipelineObserver`, `taint.toml` / preset wiring, and `info`/`dis`/`asm`/`decompile`/`analyze`/`taint`/`rewrite` pipelines |
 | `erek-abc` | Zero-dependency pure Safe Rust ArkCompiler `.abc` codec: `isa` (`Bytecode` modern & `0.0.0.2` codec, Fenwick encoder, relocation), `.abc` `decode` & `ItemContainer` `encode`, lossless MUTF-8 `StringPool`, and `pandasm` `.pa` disassembler/assembler |
 | `erek-hbc` | Zero-dependency pure Safe Rust Meta Hermes `.hbc` (`v84`–`v99`) codec: `isa` (`202`-op `HbcOp`, `CodeSlice` switch codec, Fenwick encoder, `HbcBuiltin`), `.hbc` `decode`, `ShapeTable`/SLD/RegExp/`DebugInfo`, FIPS 180-4 SHA-1, `v99` `HbcBuilder`, and `.hasm` disassembler |
 | `oracles/abc-cpp` | Excluded C++17 differential oracle workspace (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) |
@@ -53,7 +55,7 @@ flowchart TD
 | `erek-decompile` | Engine-neutral three-stage bytecode → JS/TS decompiler with `.abc` & Hermes V1 async/generator folds, `SplitPathPolicy` + `ClassRole::ModuleRecord` `--split-modules` tree recovery, and `DecompileExtension` syntax-sugar hooks |
 | `erek-model-ohos` | OpenHarmony / HarmonyOS NEXT model pack (`analysis` / `taint` / `decompile`): `OhmUrl` (`OHOS_SPECIFIER_POLICY`), `UIAbility`/`ExtensionAbility` `plan_ohos_entry_model`, ArkUI V1/V2 `build_ohos_reactive_index`, ArkTS host `BridgeSurface` extraction, `@ohos.*`/`@kit.*` `ohos_preset()`, and `--arkui` `@Component struct` sugar |
 | `erek-model-rn` | React Native / Metro model pack (`analysis` / `taint` / `decompile`): `recover_metro_modules` (`__d`/`__r`), `RN_SPECIFIER_POLICY`, `synthesize_rn_harness`, `build_rn_reactive_index`, RN guest `BridgeSurface` extraction, `rn_preset()`, and `RN_SPLIT_POLICY` |
-| `erek-cli` | End-user `erek` CLI (`extract`, `info`, `dis`, `asm`, `decompile`, `rewrite`, `analyze`, `taint`) |
+| `erek-cli` | Thin `erek` CLI (`clap` parsing, `stdout`/`stderr` text & JSON rendering, `mimalloc`, `[profile.dist]` fat-LTO) depending solely on `erek` |
 
 ---
 

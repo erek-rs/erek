@@ -70,13 +70,14 @@ erek-hbc = { version = "0.1.0-alpha.1", path = "erek-hbc" }
 erek-ir = { version = "0.1.0-alpha.1", path = "erek-ir" }
 erek-abc-ir = { version = "0.1.0-alpha.1", path = "erek-abc-ir" }
 erek-hbc-ir = { version = "0.1.0-alpha.1", path = "erek-hbc-ir" }
-erek-opt = { path = "erek-opt" }
-erek-analysis = { path = "erek-analysis" }
-erek-taint = { path = "erek-taint" }
-erek-decompile = { path = "erek-decompile" }
-erek-model-ohos = { path = "erek-model-ohos" }
-erek-model-rn = { path = "erek-model-rn" }
+erek-opt = { version = "0.1.0-alpha.1", path = "erek-opt" }
+erek-analysis = { version = "0.1.0-alpha.1", path = "erek-analysis" }
+erek-taint = { version = "0.1.0-alpha.1", path = "erek-taint" }
+erek-decompile = { version = "0.1.0-alpha.1", path = "erek-decompile" }
+erek-model-ohos = { version = "0.1.0-alpha.1", path = "erek-model-ohos" }
+erek-model-rn = { version = "0.1.0-alpha.1", path = "erek-model-rn" }
 erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
+erek = { version = "0.1.0-alpha.1", path = "erek" }
 
 # (The root package has no runtime dependencies by design: it exists only
 # as the cross-crate test container; the shippable binary is erek-cli.)
@@ -104,3 +105,12 @@ serde_json = { workspace = true }
 # fixture loop inside one gate). Aggregation stays deterministic: every
 # per-fixture result is collected in fixture order and folded serially.
 rayon = { workspace = true }
+
+# Production binary distribution profile (`cargo build --profile dist -p erek-cli`):
+# enables cross-crate fat LTO and single-codegen-unit optimization across the
+# entire 14-crate stack (`ADR-27`, `#125`) without slowing down day-to-day
+# `dev` / `test` / `release` builds.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

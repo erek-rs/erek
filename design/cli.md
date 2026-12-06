@@ -1,12 +1,12 @@
 # Command-Line Interface (`erek-cli`)
 
-`erek-cli` provides the single unified `erek` binary exposing every layer of `erek` with automatic magic-byte `.abc` / `.hbc` vs. mobile package container (`.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, and hybrid RNOH) input detection.
+`erek-cli` provides the single unified `erek` binary as a thin terminal shell whose **sole** workspace dependency is the zero-feature [`erek`](../erek/README.md) SDK facade (`ADR-27`, `#125`), pairing `clap` CLI parsing, `stdout`/`stderr` text & `--json` rendering, and optional `mimalloc` with `erek`'s terminal-free container ingestion and pipeline orchestration.
 
 ---
 
 ## 1. Shared Input & Container Layer
 
-Every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `analyze`, `taint`) shares a single input loader (`erek-cli/src/input.rs`):
+Every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `analyze`, `taint`) delegates to `erek::input` and `erek::lift` (`erek-cli/src/input.rs` + `StderrObserver`):
 
 1. **Magic-Byte Sniffing & Zero-Copy `Arc<[u8]>` Handoff (`#49`, `#78`, `#110`)**:
    - `PANDA\0\0\0` → wrapped once as `Arc<[u8]>` and decoded lazily via `erek_abc::decode_lazy` (`MethodCode::Span`).

@@ -3,6 +3,7 @@
 //! plumbing: dis→asm round-trip shape, --check, version flag, error mapping.
 
 use crate::common;
+use erek::abc as erek_abc;
 use erek_cli::asm;
 
 #[test]

@@ -1824,6 +1824,12 @@ fn workspace_enforces_unconditional_recursion_lint() {
         oracle_toml.contains("unconditional_recursion = \"deny\""),
         "oracles/abc-cpp/Cargo.toml must set `unconditional_recursion = \"deny\"` under [workspace.lints.rust]"
     );
+    let py_toml = fs::read_to_string(root.join("bindings/erek-py/Cargo.toml"))
+        .expect("read bindings/erek-py/Cargo.toml");
+    assert!(
+        py_toml.contains("unconditional_recursion = \"deny\""),
+        "bindings/erek-py/Cargo.toml must set `unconditional_recursion = \"deny\"`"
+    );
     for &krate in CRATES {
         let manifest = fs::read_to_string(root.join(krate).join("Cargo.toml"))
             .unwrap_or_else(|e| panic!("read {krate}/Cargo.toml: {e}"));
@@ -1846,6 +1852,15 @@ fn zero_recursion_across_all_rust_crates_cpp_bridges_and_python_scripts() {
         assert!(!files.is_empty(), "{krate}/src must contain Rust sources");
         check_rust_crate(krate, &files, &src_dir, &mut errors);
     }
+
+    // 1b. Excluded PyO3 Python bindings (`bindings/erek-py/src/**/*.rs`).
+    let py_src = root.join("bindings/erek-py/src");
+    let py_files = collect_files_iteratively(&py_src, true, &["rs"]);
+    assert!(
+        !py_files.is_empty(),
+        "bindings/erek-py/src must contain Rust sources"
+    );
+    check_rust_crate("bindings/erek-py", &py_files, &py_src, &mut errors);
 
     // 2. Self-scan this gate file to guarantee zero recursion in the gate itself.
     let gate_file = root.join("tests").join("zero_recursion_gate.rs");

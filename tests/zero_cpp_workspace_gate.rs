@@ -113,7 +113,7 @@ fn root_workspace_excludes_cpp_oracles_and_has_zero_cc_or_ffi_crates_without_def
 }
 
 #[test]
-fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
+fn all_14_workspace_crates_forbid_unsafe_and_have_zero_erb_templates() {
     let root = workspace_root();
     for krate in [
         "erek",
@@ -123,8 +123,13 @@ fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
         "erek-hbc",
         "erek-abc-ir",
         "erek-hbc-ir",
+        "erek-opt",
+        "erek-analysis",
+        "erek-taint",
+        "erek-decompile",
         "erek-model-ohos",
         "erek-model-rn",
+        "erek-cli",
     ] {
         let lib_rs = fs::read_to_string(root.join(krate).join("src/lib.rs"))
             .unwrap_or_else(|e| panic!("read {krate}/src/lib.rs: {e}"));
@@ -143,5 +148,56 @@ fn pure_rust_foundation_crates_forbid_unsafe_and_have_zero_erb_templates() {
             "obsolete Ruby .erb template dir must not exist: {}",
             stale_dir.display()
         );
+    }
+}
+
+#[test]
+fn erek_sdk_facade_is_zero_feature_and_terminal_free() {
+    let root = workspace_root();
+    let cargo_toml =
+        fs::read_to_string(root.join("erek/Cargo.toml")).expect("read erek/Cargo.toml");
+    assert!(
+        !cargo_toml.contains("[features]"),
+        "erek/Cargo.toml must remain a zero-feature SDK facade (`ADR-27`, `#125`)"
+    );
+
+    let mut workstack = vec![root.join("erek/src")];
+    while let Some(dir) = workstack.pop() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read erek/src dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                workstack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("read erek/src .rs file");
+            for (idx, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                for forbidden in [
+                    "std::io::stdout",
+                    "std::io::stderr",
+                    "io::stdout(",
+                    "io::stderr(",
+                    "println!(",
+                    "print!(",
+                    "eprintln!(",
+                    "eprint!(",
+                    "dbg!(",
+                ] {
+                    assert!(
+                        !code.contains(forbidden),
+                        "forbidden terminal I/O `{forbidden}` in SDK crate {}:{}: {line}",
+                        path.strip_prefix(&root).unwrap_or(&path).display(),
+                        idx + 1
+                    );
+                }
+            }
+        }
     }
 }

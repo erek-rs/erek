@@ -162,9 +162,21 @@ name = "erek"
 version = "0.1.0-alpha.1"
 dependencies = [
  "erek-abc",
+ "erek-abc-ir",
+ "erek-analysis",
+ "erek-decompile",
  "erek-hbc",
+ "erek-hbc-ir",
  "erek-ir",
+ "erek-model-ohos",
+ "erek-model-rn",
+ "erek-opt",
  "erek-pkg",
+ "erek-taint",
+ "rayon",
+ "serde",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -202,23 +214,9 @@ name = "erek-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
- "erek-abc",
- "erek-abc-ir",
- "erek-analysis",
- "erek-decompile",
- "erek-hbc",
- "erek-hbc-ir",
- "erek-ir",
- "erek-model-ohos",
- "erek-model-rn",
- "erek-opt",
- "erek-pkg",
- "erek-taint",
+ "erek",
  "mimalloc",
- "rayon",
- "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]

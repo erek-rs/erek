@@ -9,7 +9,7 @@ Authoritative architecture specifications, engineering standards, and design dec
 ## Governance & Engineering Rules
 
 - [**Project Engineering Standards (`standards.md`)**](standards.md) — Layering ring, zero input-depth recursion, linear scaling, bit-exact determinism, error honesty, C++ FFI firewall bounds, and zero-Docker local testing.
-- [**Architecture Decisions & `N*` Registry (`decisions.md`)**](decisions.md) — Canonical `ADR-01`–`ADR-26` rulings, quick lookup for `N*` source-comment tags, and retired legacy rulings.
+- [**Architecture Decisions & `N*` Registry (`decisions.md`)**](decisions.md) — Canonical `ADR-01`–`ADR-27` rulings, quick lookup for `N*` source-comment tags, and retired legacy rulings.
 - [**Agent & Contributor Guide (`../AGENTS.md`)**](../AGENTS.md) — Crate ownership table, multi-agent Git coordination, and `./scripts/test-local.sh` commands.
 
 ## Architecture & Subsystem Specifications

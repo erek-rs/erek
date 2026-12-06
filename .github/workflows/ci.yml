@@ -40,7 +40,7 @@ jobs:
             exit 0
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
-          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|bindings/|erek-cli/|erek-abc-ir/|erek-hbc-ir/|Cargo\.lock$|\.github/workflows/ci\.yml)'; then
+          if git diff --name-only "$BASE...HEAD" | grep -qE '^(\.cargo/|vendor/|oracles/abc-cpp/|bindings/|erek/|erek-cli/|erek-decompile/|erek-abc-ir/|erek-hbc-ir/|Cargo\.lock$|\.github/workflows/ci\.yml)'; then
             echo "ffi_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "ffi_changed=false" >> "$GITHUB_OUTPUT"
@@ -110,8 +110,14 @@ jobs:
           cargo +1.88 check --workspace --no-default-features --locked
           cargo +1.88 check -p erek-model-ohos --no-default-features --locked
           cargo +1.88 check -p erek-model-rn --no-default-features --locked
-      - name: Verify crates.io packaging on publishable crates
-        run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc -p erek-hbc -p erek-ir -p erek-abc-ir -p erek-hbc-ir -p erek
+      - name: Verify crates.io packaging on all 13 publishable crates & dist LTO profile
+        run: |
+          cargo +stable package --locked --no-verify \
+            -p erek-pkg -p erek-abc -p erek-hbc -p erek-ir \
+            -p erek-abc-ir -p erek-hbc-ir -p erek-opt -p erek-decompile \
+            -p erek-analysis -p erek-taint -p erek-model-ohos -p erek-model-rn \
+            -p erek
+          cargo +stable build --profile dist -p erek-cli --locked
       - name: Lint, build & pytest bindings/erek-py abi3 wheel
         run: |
           set -euo pipefail
@@ -493,7 +499,7 @@ jobs:
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           export RUSTFLAGS="-Zsanitizer=thread"
           cargo test --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
-          cargo test --locked -p erek-abc-ir -p erek-hbc-ir -p erek-cli --no-default-features --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
+          cargo test --locked -p erek -p erek-decompile -p erek-abc-ir -p erek-hbc-ir -p erek-cli --no-default-features --lib --tests --release --target x86_64-unknown-linux-gnu -Zbuild-std
 
   coverage:
     name: Coverage (${{ matrix.lane }})

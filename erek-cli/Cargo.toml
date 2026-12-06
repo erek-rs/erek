@@ -21,23 +21,9 @@ default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
+erek.workspace = true
 clap.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-erek-abc.workspace = true
-erek-hbc.workspace = true
-erek-pkg.workspace = true
-erek-ir.workspace = true
-erek-abc-ir.workspace = true
-erek-hbc-ir.workspace = true
-erek-opt.workspace = true
-erek-analysis.workspace = true
-erek-taint.workspace = true
-erek-decompile.workspace = true
-erek-model-ohos = { workspace = true, features = ["taint", "decompile"] }
-erek-model-rn = { workspace = true, features = ["taint", "decompile"] }
-rayon.workspace = true
-toml.workspace = true
 
 # Final-binary global allocator (design/cli.md §4, design/decisions.md ADR-12):
 # mimalloc across all target platforms (enabled by default; optional so

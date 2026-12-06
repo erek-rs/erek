@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::common;
+use erek::{abc as erek_abc, hbc as erek_hbc, hbc_ir as erek_hbc_ir, pkg as erek_pkg};
 use erek_abc::isa::Bytecode;
 use erek_abc::{AccessFlags, Builder as AbcBuilder, Type};
 use erek_cli::ExecContext;

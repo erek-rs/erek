@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::common;
+use erek::{abc as erek_abc, hbc as erek_hbc, pkg as erek_pkg};
 use erek_cli::input::{self, ModuleSelection};
 use erek_cli::rewrite::{self, RewriteOptions};
 use erek_cli::taint;

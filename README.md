@@ -25,7 +25,7 @@ A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembl
 
 | Crate | Description |
 | :--- | :--- |
-| [`erek`](erek/README.md) | Top-level Rust facade re-exporting `pkg`, `abc` / `abc_isa`, `hbc` / `hbc_isa`, `ir`, and wire-magic payload classification |
+| [`erek`](erek/README.md) | Unified zero-feature Safe Rust SDK facade re-exporting all 12 workspace library crates plus terminal-free `info` / `dis` / `asm` / `decompile` / `analyze` / `taint` / `rewrite` pipelines (`PoolConfig`, `PipelineObserver`) |
 | [`erek-abc`](erek-abc/README.md) | Zero-dependency pure-Rust ArkCompiler `.abc` codec: `isa` (`Bytecode`, modern & `0.0.0.2` decoders, Fenwick encoder, relocation), `Strict`/`Forensic` container reader, deterministic `Builder` / `encode` writer, `StringPool`, and `pandasm` `.pa` layer |
 | [`erek-hbc`](erek-hbc/README.md) | Zero-dependency pure-Rust Meta Hermes `.hbc` (`v84`–`v99`) codec: `isa` (`202`-op `HbcOp`, `CodeSlice` switch codec, Fenwick encoder, `HbcBuiltin`), `Strict`/`Forensic` reader, `ShapeTable`/SLD/RegExp/`DebugInfo`, SHA-1, `v99` `HbcBuilder`, and `.hasm` disassembler |
 | [`erek-pkg`](erek-pkg/README.md) | Pure-Rust magic-byte container unpacker, stored ZIP writer, and module partitioner for `.hap` / `.hsp` / `.app` / `.hqf` / `.apk` / `.aab` / `.ipa` & hybrid RNOH packages |
@@ -38,7 +38,7 @@ A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembl
 | [`erek-decompile`](erek-decompile/README.md) | Engine-neutral bytecode → JS/TS decompiler (Ramsey labeled-block structuring, `.abc` & Hermes V1 coroutine folds, `SplitPathPolicy`, `ClassRole::ModuleRecord` splitting, `DecompileExtension`) |
 | [`erek-model-ohos`](erek-model-ohos/README.md) | OpenHarmony / HarmonyOS NEXT domain pack (`analysis` / `taint` / `decompile`): `OhmUrl`/OHPM policy, `UIAbility` lifecycle harness, ArkUI V1/V2 reactive model, ArkTS host `BridgeSurface` extraction, `ohos` taint preset, and `--arkui` decompile sugar |
 | [`erek-model-rn`](erek-model-rn/README.md) | React Native / Metro domain pack (`analysis` / `taint` / `decompile`): `__d`/`__r` Metro module recovery, `RN_SPECIFIER_POLICY`, RN lifecycle harness, RN guest `BridgeSurface` extraction, `rn` taint preset, and `RN_SPLIT_POLICY` |
-| [`erek-cli`](erek-cli/README.md) | Unified `erek` command-line binary |
+| [`erek-cli`](erek-cli/README.md) | Thin `erek` command-line binary (`clap`, terminal formatting, `mimalloc`, `[profile.dist]` fat-LTO) backed solely by `erek` |
 
 ---
 

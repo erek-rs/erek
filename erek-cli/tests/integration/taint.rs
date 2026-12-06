@@ -2,6 +2,7 @@
 //! synthesized .abc files (zero binary fixtures).
 
 use crate::common;
+use erek::{abc as erek_abc, pkg as erek_pkg, taint as erek_taint};
 use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
 use erek_abc::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
 use erek_cli::input::{self, ModuleSelection};

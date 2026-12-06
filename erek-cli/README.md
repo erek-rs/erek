@@ -1,33 +1,34 @@
 # erek-cli
 
-Unified command-line interface (`erek`) for the `erek` ArkCompiler (`.abc`) and Meta Hermes / React Native (`.hbc`) bytecode toolkit.
+Thin command-line shell (`erek`) over the unified [`erek`](../erek) Safe Rust SDK facade for OpenHarmony ArkCompiler (`.abc`) and Meta Hermes / React Native (`.hbc` `v84`–`v99`) bytecode (`ADR-27`, `#125`).
 
-## 1. Purpose & Input Contract
+## 1. Purpose, Crate Boundary & Input Contract
 
-`erek-cli` is a thin orchestration binary sitting atop `erek-pkg`, `erek-abc`, `erek-hbc`, `erek-abc-ir`, `erek-hbc-ir`, `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile`, `erek-model-ohos`, and `erek-model-rn`:
+`erek-cli` depends on **`erek` as its sole workspace dependency** (plus `clap`, `serde_json`, and optional default-enabled `mimalloc`), delegating all container ingestion, decoding, SSA lifting, decompilation, rewriting, static analysis, and IFDS taint pipelines to `erek`:
 
-- **Magic-byte format sniffing & zero-copy `Arc<[u8]>` loading ([`src/input.rs`](src/input.rs), [`src/hbc_bridge.rs`](src/hbc_bridge.rs))**: every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `analyze`, `taint`) accepts standalone `.abc` (`PANDA\0\0\0`) and `.hbc` (`v84`–`v99`, even under `.bundle`/`.jsbundle`/`.js` filenames) payloads alongside OpenHarmony (`.hap`, `.hsp`, `.app`, `.hqf`), Android (`.apk`, `.aab`), iOS (`.ipa`), and RNOH hybrid `.hap` (`ets/modules.abc` + `resources/rawfile/bundle.harmony.js`) ZIP containers (`PK\x03\x04` / `PK\x05\x06`). Inflated and nested entries convert to `InputModule.abc: Arc<[u8]>` (`InputModule::payload()`) in `O(1)` via `erek_pkg::EntryData::into_arc` and drop the raw backing buffer immediately once decoding/lifting completes.
+- **Terminal-only shell ([`src/lib.rs`](src/lib.rs), [`src/main.rs`](src/main.rs), [`src/cli.rs`](src/cli.rs))**: parses CLI flags via `clap`, configures a dedicated `erek::PoolConfig` Rayon worker pool (`8 MiB` stacks), routes `erek::ForensicWarning` and `erek::PhaseTiming` telemetry strictly to `stderr` via `StderrObserver`, renders human-readable or `--json` reports to `stdout` (`BrokenPipe`-safe), and maps `erek::ErekError` (`ErrorKind::User` / `ErrorKind::Processing`) onto process exit codes (`1` / `2`).
+- **Magic-byte format sniffing & zero-copy `Arc<[u8]>` loading ([`src/input.rs`](src/input.rs), [`src/hbc_bridge.rs`](src/hbc_bridge.rs) → `erek::input`, `erek::lift`)**: every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`, `analyze`, `taint`) accepts standalone `.abc` (`PANDA\0\0\0`) and `.hbc` (`v84`–`v99`, even under `.bundle`/`.jsbundle`/`.js` filenames) payloads alongside OpenHarmony (`.hap`, `.hsp`, `.app`, `.hqf`), Android (`.apk`, `.aab`), iOS (`.ipa`), and RNOH hybrid `.hap` (`ets/modules.abc` + `resources/rawfile/bundle.harmony.js`) ZIP containers (`PK\x03\x04` / `PK\x05\x06`). Inflated and nested entries convert to `InputModule.abc: Arc<[u8]>` (`InputModule::payload()`) in `O(1)` and release the raw backing buffer immediately once decoding/lifting completes.
 - **Explicit multi-module disambiguation**: single-module archives (`.hap`, `.hsp`, `.apk`, `.aab`, `.ipa`) run directly; multi-module `.app` bundles, multi-bundle Android archives, and RNOH hybrid `.hap`s never pick an arbitrary module silently and require `--module <NAME>` or `--all` (for example, an RNOH hybrid `.hap` yields `entry` for `ets/modules.abc` and `entry__bundle.harmony` for `resources/rawfile/bundle.harmony.js`).
-- **Path-traversal & Windows device containment**: container-supplied module names and `--split-modules` paths are sanitized deterministically into inert portable path segments, rejecting traversal segments, backslashes, control/Windows-forbidden chars, trailing dots/spaces, and Windows reserved device stems (`CON`, `AUX`, `COM0`..`COM9`, `LPT0`..`LPT9`, `CONIN$`, `CONOUT$`).
+- **Path-traversal & Windows device containment**: container-supplied module names and `--split-modules` paths are sanitized deterministically into inert portable path segments via `erek::input::{sanitize_module_name, safe_join}`, rejecting traversal segments, backslashes, control/Windows-forbidden chars, trailing dots/spaces, and Windows reserved device stems (`CON`, `AUX`, `COM0`..`COM9`, `LPT0`..`LPT9`, `CONIN$`, `CONOUT$`).
 
 ## 2. Global Flags & Subcommand Reference
 
 Global flags accepted before or after any subcommand:
 
-- `-j <N>` / `--jobs <N>`: configure the dedicated host-owned `rayon::ThreadPool` (`8 MiB` worker stacks; `--jobs 0` exits `1`).
-- `--timings`: emit concise per-phase wall-clock timings (`decode`, `lift`, `dis`/`decompile`/`rewrite`/`analyze`/`taint`) strictly to `stderr` while keeping `stdout` byte-identical.
-- `--forensic`: best-effort forensic `.abc` and `.hbc` recovery (`DecodeMode::Forensic` on `dis`, `decompile`, `analyze`, `taint`), emitting structured `warning:` diagnostics to `stderr` and recovering healthy functions past corrupted checksums/SHA-1 footers, debug tables, or damaged bodies; rejected with exit code `1` on writer/strict subcommands (`extract`, `info`, `asm`, `rewrite`).
+- `-j <N>` / `--jobs <N>`: configure the dedicated `erek::PoolConfig` `rayon::ThreadPool` (`8 MiB` worker stacks; `--jobs 0` exits `1`).
+- `--timings`: emit concise per-phase wall-clock timings (`decode`, `lift`, `extract`/`info`/`dis`/`asm`/`decompile`/`rewrite`/`analyze`/`taint`) strictly to `stderr` while keeping `stdout` byte-identical.
+- `--forensic`: best-effort forensic `.abc` and `.hbc` recovery (`ExecOptions { forensic: true }` on `dis`, `decompile`, `analyze`, `taint`), emitting structured `warning:` diagnostics to `stderr` and recovering healthy functions past corrupted checksums/SHA-1 footers, debug tables, or damaged bodies; rejected with exit code `1` on writer/strict subcommands (`extract`, `info`, `asm`, `rewrite`).
 
-| Subcommand | Synopsis | Pipeline & Key Flags |
-|------------|----------|----------------------|
-| `extract` | `erek extract <container> [-o <dir>] [--force]` | Unpacks `<module>.abc` or `<module>.hbc` (plus `<module>.module.json` when present) from `.hap`/`.hsp`/`.app`/`.hqf`/`.apk`/`.aab`/`.ipa`; preflight-rejects existing targets without `--force`. |
-| `info` | `erek info [--verify] [--json] [--module <name> \| --all] <input>` | Reports header version (`M.m.p.b` or `hbc-v84`..`hbc-v99`), file type (`dynamic`/`static`/`invalid`/`hermes`), checksum / `footer_sha1`, entity & `hbc` table counts (including V1 `v98_variant`, `obj_shape_tables`, and `string_switch_imms`), and optional full decode + SHA-1/instruction verification (`--verify`). |
-| `dis` | `erek dis [-o <path>] [--forensic] [--module <name> \| --all] <input>` | Disassembles `.abc` to pandasm `.pa` raw bytes (`ADR-11`, byte-identical to `ark_disasm`) and `.hbc` (`v84`–`v99`) to deterministic `hbcdump`-style `.hasm` text (`--all -o <dir>` writes `<module>.pa` / `<module>.hasm`). |
-| `asm` | `erek asm [-o <out.abc>] [--version <M.m.p.b>] [--check] <input.pa>` | Assembles pandasm `.pa` text into `.abc` with optional format version override and `--check` re-decode self-check. |
-| `decompile` | `erek decompile [-o <path>] [--split-modules] [--arkui] [--ts] [--line-anchors] [--call-entry] [--forensic] [--module <name> \| --all] <input>` | Decompiles pre-opt SSA IR to JS/TS, reconstructing both `--merge-abc` (`OHOS_SPLIT_POLICY`) and React Native Metro `__d`/`_$$_REQUIRE`/`__r` `.hbc` (`recover_metro_modules` + `RN_SPLIT_POLICY`) multi-file source trees under `--split-modules`, plus OpenHarmony ArkUI `@Component struct` views (`--arkui`, `.abc` only). |
-| `rewrite` | `erek rewrite [-o <path>] [--opt] [--check] [--module <name> \| --all] <input>` | Rewrites `.abc` through `decode_lazy → lift → verify → [opt] → rewrite_file_owned → encode` and `.hbc` (`v84`–`v99`) into Hermes V1 `v99` through `decode → lift → verify → [opt] → lower_to_hbc_v99` (`--all -o <dir>` emits `<module>.abc` / `<module>.hbc`) with optional `--opt` passes and `--check` self-verification. |
-| `analyze` | `erek analyze [--callgraph] [--dominators] [--pta] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Emits IR arena summaries, call-graph resolution histograms, Metro module recovery + `OHOS_*` / `RN_*` reactive & specifier linking, adaptive Rung-2 pointer-analysis telemetry (`--pta` / `--pta-budget`), per-site targets (`--callgraph`), and RPO immediate-dominator trees (`--dominators`). |
-| `taint` | `erek taint [--preset ohos\|rn\|rnoh] [--config <taint.toml>] [--link-modules] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--ifds-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | Runs zero-clone interprocedural IFDS taint analysis (`PreparedModule::owned` + `run_taint_prepared`) with built-in OpenHarmony (`--preset ohos`), React Native / Metro (`--preset rn`), and composed hybrid RNOH cross-bridge (`--preset rnoh`, `CompositePlatform` + `link_bridge_modules` linking `ets/*.abc` ↔ `resources/rawfile/*.hbc`) platform models, custom TOML configs (`--config`), budget controls, and cross-module linking (`--link-modules`). |
+| Subcommand | Synopsis | Delegated `erek` Pipeline & Key Flags |
+|------------|----------|---------------------------------------|
+| `extract` | `erek extract <container> [-o <dir>] [--force]` | `erek::input::extract_path` — unpacks `<module>.abc` or `<module>.hbc` (plus `<module>.module.json` when present) from `.hap`/`.hsp`/`.app`/`.hqf`/`.apk`/`.aab`/`.ipa`; preflight-rejects existing targets without `--force`. |
+| `info` | `erek info [--verify] [--json] [--module <name> \| --all] <input>` | `erek::pipeline::info` — reports header version (`M.m.p.b` or `hbc-v84`..`hbc-v99`), file type (`dynamic`/`static`/`invalid`/`hermes`), checksum / `footer_sha1`, entity & `hbc` table counts (including V1 `v98_variant`, `obj_shape_tables`, and `string_switch_imms`), and optional full decode + SHA-1/instruction verification (`--verify`). |
+| `dis` | `erek dis [-o <path>] [--forensic] [--module <name> \| --all] <input>` | `erek::pipeline::dis` — disassembles `.abc` to pandasm `.pa` raw bytes (`ADR-11`, byte-identical to `ark_disasm`) and `.hbc` (`v84`–`v99`) to deterministic `hbcdump`-style `.hasm` text (`--all -o <dir>` writes `<module>.pa` / `<module>.hasm`). |
+| `asm` | `erek asm [-o <out.abc>] [--version <M.m.p.b>] [--check] <input.pa>` | `erek::pipeline::asm` — assembles pandasm `.pa` text into `.abc` with optional format version override and `--check` re-decode self-check. |
+| `decompile` | `erek decompile [-o <path>] [--split-modules] [--arkui] [--ts] [--line-anchors] [--call-entry] [--forensic] [--module <name> \| --all] <input>` | `erek::pipeline::decompile` — decompiles pre-opt SSA IR to JS/TS, reconstructing both `--merge-abc` (`OHOS_SPLIT_POLICY`) and React Native Metro `__d`/`_$$_REQUIRE`/`__r` `.hbc` (`recover_metro_modules` + `RN_SPLIT_POLICY`) multi-file source trees under `--split-modules`, plus OpenHarmony ArkUI `@Component struct` views (`--arkui`, `.abc` only). |
+| `rewrite` | `erek rewrite [-o <path>] [--opt] [--check] [--module <name> \| --all] <input>` | `erek::pipeline::rewrite` — rewrites `.abc` through `decode_lazy → lift → verify → [opt] → rewrite_file_owned → encode` and `.hbc` (`v84`–`v99`) into Hermes V1 `v99` through `decode → lift → verify → [opt] → lower_to_hbc_v99` (`--all -o <dir>` emits `<module>.abc` / `<module>.hbc`) with optional `--opt` passes and `--check` self-verification. |
+| `analyze` | `erek analyze [--callgraph] [--dominators] [--pta] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | `erek::pipeline::analyze` — emits IR arena summaries, call-graph resolution histograms, Metro module recovery + `OHOS_*` / `RN_*` reactive & specifier linking, adaptive Rung-2 pointer-analysis telemetry (`--pta` / `--pta-budget`), per-site targets (`--callgraph`), and RPO immediate-dominator trees (`--dominators`). |
+| `taint` | `erek taint [--preset ohos\|rn\|rnoh] [--config <taint.toml>] [--link-modules] [--alias-rung <0\|1\|2>] [--pta-budget <steps>] [--ifds-budget <steps>] [--forensic] [--json] [--module <name> \| --all] <input>` | `erek::pipeline::taint` + `erek::preset` — runs zero-clone interprocedural IFDS taint analysis with built-in OpenHarmony (`--preset ohos`), React Native / Metro (`--preset rn`), and composed hybrid RNOH cross-bridge (`--preset rnoh`, `CompositePlatform` + `link_bridge_modules` linking `ets/*.abc` ↔ `resources/rawfile/*.hbc`) platform models, custom TOML configs (`--config`), budget controls, and cross-module linking (`--link-modules`). |
 
 ## 3. Exit Codes, Stdio Discipline & Global Allocator
 
@@ -61,7 +62,7 @@ erek taint bundle.app --all --link-modules --preset ohos --json
 erek taint hybrid-rnoh.hap --all --preset rnoh --json
 ```
 
-`erek taint --config <taint.toml>` parses a strict (`#[serde(deny_unknown_fields)]`) TOML document ([`src/taint_config.rs`](src/taint_config.rs)) mapping to `erek_taint::TaintConfig` (combine with `--preset ohos` / `--preset rn` / `--preset rnoh` or `preset = "ohos" | "rn" | "rnoh"`):
+`erek taint --config <taint.toml>` delegates to `erek::preset::parse_taint_toml` ([`src/taint_config.rs`](src/taint_config.rs)), parsing a strict (`#[serde(deny_unknown_fields)]`) TOML document into `erek::taint::TaintConfig` (combine with `--preset ohos` / `--preset rn` / `--preset rnoh` or `preset = "ohos" | "rn" | "rnoh"`):
 
 ```toml
 # preset = "ohos"     # or "rn" / "rnoh"
@@ -79,6 +80,7 @@ alias_rung = 2            # 0 = local def-chain, 1 = demand alias, 2 = k=1 Ander
 ## 5. Verification
 
 ```sh
-./scripts/test-local.sh crate erek-cli
-./scripts/run-capped.sh cargo check -p erek-cli --no-default-features
+./scripts/run-capped.sh cargo test -p erek-cli --locked
+./scripts/run-capped.sh cargo test -p erek-cli --no-default-features --locked
+./scripts/run-capped.sh cargo clippy -p erek-cli --no-deps --all-targets -- -D warnings
 ```

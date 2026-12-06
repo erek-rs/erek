@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 
+use erek::abc as erek_abc;
 use erek_abc::{AccessFlags, Builder, Type};
 
 // ---------------------------------------------------------------------------
