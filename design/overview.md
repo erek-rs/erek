@@ -6,18 +6,17 @@
 
 ## 1. Layered Workspace Architecture
 
-The default Cargo workspace comprises **16 pure-Rust crates** (`15` library/CLI crates + `erek-workspace` integration tests) organized around a strict one-way dependency ring separating `.abc`/`.hbc`/ZIP container codecs (`erek-abc`, `erek-hbc`, `erek-pkg`) and OS/framework model packs (`erek-model-ohos`, `erek-model-rn`, `erek-model-rnoh`) from the engine-neutral semantic SSA IR and core analysis/decompile engines (with vendored C++17 `.abc` oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
+The default Cargo workspace comprises **15 pure-Rust packages** (`14` library/CLI crates + `erek-workspace` integration tests) organized around a strict one-way dependency ring separating `.abc`/`.hbc`/ZIP container codecs (`erek-abc`, `erek-hbc`, `erek-pkg`) and orthogonal OS/framework model packs (`erek-model-ohos`, `erek-model-rn`) from the engine-neutral semantic SSA IR and core analysis/decompile engines (with vendored C++17 `.abc` oracles isolated in the excluded `oracles/abc-cpp/` nested workspace):
 
 ```mermaid
 flowchart TD
     CLI["erek-cli (erek binary)"]
     PKG["erek-pkg (.hap/.app/.apk/.aab/.ipa)"]
-    MOD_RNOH["erek-model-rnoh (RNOH .hbc <-> .abc bridge pack)"]
-    MOD_OH["erek-model-ohos (OHOS/ArkUI/OhmUrl pack)"]
-    MOD_RN["erek-model-rn (RN/Metro/TurboModule pack)"]
+    MOD_OH["erek-model-ohos (OHOS/ArkUI/OhmUrl + host bridge)"]
+    MOD_RN["erek-model-rn (RN/Metro/TurboModule + guest bridge)"]
     DEC["erek-decompile (JS/TS + Split + DecompileExtension)"]
-    TNT["erek-taint (IFDS + ECMA-262 summaries)"]
-    ANA["erek-analysis (Builtins / IFDS / PTA / CallGraph)"]
+    TNT["erek-taint (IFDS + ECMA-262 summaries + CompositePlatform)"]
+    ANA["erek-analysis (Builtins / IFDS / PTA / CallGraph / Bridge)"]
     OPT["erek-opt (Peephole / SCCP / ADCE / CopyProp / Inline)"]
     ABC_IR["erek-abc-ir (File <-> IR lift & lower)"]
     HBC_IR["erek-hbc-ir (HbcFile <-> IR lift & v99 lower)"]
@@ -25,10 +24,9 @@ flowchart TD
     ABC["erek-abc (.abc isa + decode / encode / pandasm)"]
     HBC["erek-hbc (.hbc isa + decode / v99 HbcBuilder / .hasm)"]
 
-    CLI --> PKG & ABC & HBC & IR & ABC_IR & HBC_IR & OPT & ANA & TNT & DEC & MOD_OH & MOD_RN & MOD_RNOH
-    MOD_RNOH --> IR & ANA & TNT & MOD_OH & MOD_RN & PKG
+    CLI --> PKG & ABC & HBC & IR & ABC_IR & HBC_IR & OPT & ANA & TNT & DEC & MOD_OH & MOD_RN
     MOD_OH --> IR & ANA & TNT & DEC
-    MOD_RN --> IR & ANA & TNT
+    MOD_RN --> IR & ANA & TNT & DEC
     DEC --> IR
     TNT --> IR & ANA
     ANA --> IR
@@ -50,12 +48,11 @@ flowchart TD
 | `erek-abc-ir` | Bidirectional `File ↔ Module` bridge: entity/literal/module lifting (`lift`) and CSSA register allocation, `acc`-as-cache `isel`, RPO layout, IC-slot sync, and `u16` entity compaction (`lower`) |
 | `erek-hbc-ir` | Bidirectional `HbcFile ↔ Module` bridge: `v84`–`v99` lifting (`lift`) and Hermes V1 `v99` coroutine-to-state-machine lowering, `SHLocals` coloring, and `97`-op `isel` (`lower`) |
 | `erek-opt` | `Module → Module` SSA passes: `Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, and opt-in intra-module `inline` |
-| `erek-analysis` | Engine-neutral static analysis library: Semi-NCA dominators, ECMA-262 `builtins`, `ConstStringAnalysis`, IFDS solver, Rung `0`/`1`/`2` alias/PTA ladder, `CallGraph`, `ModuleLinkTable` (`SpecifierPolicy`), `EntryPlan` (`lifecycle`), and monomorphic `ReactiveModelIndex` |
-| `erek-taint` | Engine-neutral access-path IFDS taint engine, ECMA-262 builtin & callback-gap summary library, prototype family resolver, `TaintPlatformModel` / `PlatformNameRules`, and monomorphic `ReactiveTaintIndex` |
+| `erek-analysis` | Engine-neutral static analysis library: Semi-NCA dominators, ECMA-262 `builtins`, `ConstStringAnalysis`, IFDS solver, Rung `0`/`1`/`2` alias/PTA ladder, `CallGraph`, `ModuleLinkTable` (`SpecifierPolicyChain`), `EntryPlan` (`lifecycle`), dynamic 16-slot `ChannelDomain(u8)` `ReactiveModelIndex`, and generic cross-VM `bridge` (`BridgeSurface`, `AnalysisPlatform`, `link_bridge_modules`) |
+| `erek-taint` | Engine-neutral access-path IFDS taint engine, ECMA-262 builtin & callback-gap summary library, prototype family resolver, `TaintPlatformModel` / `PlatformNameRules`, `CompositePlatform`, and 16-domain `ReactiveTaintIndex` |
 | `erek-decompile` | Engine-neutral three-stage bytecode → JS/TS decompiler with `.abc` & Hermes V1 async/generator folds, `SplitPathPolicy` + `ClassRole::ModuleRecord` `--split-modules` tree recovery, and `DecompileExtension` syntax-sugar hooks |
-| `erek-model-ohos` | OpenHarmony / HarmonyOS NEXT model pack: `OhmUrl` (`OHOS_SPECIFIER_POLICY`), `UIAbility`/`ExtensionAbility` `plan_ohos_entry_model`, ArkUI V1/V2 `build_ohos_reactive_index`, `@ohos.*`/`@kit.*` `ohos_preset()`, and optional `decompile` `--arkui` `@Component struct` sugar |
-| `erek-model-rn` | React Native / Metro model pack: `recover_metro_modules` (`__d`/`__r`), `RN_SPECIFIER_POLICY`, `synthesize_rn_harness`, `build_rn_reactive_index`, `rn_preset()`, and `RN_SPLIT_POLICY` |
-| `erek-model-rnoh` | React Native for OpenHarmony cross-bridge pack: hybrid `.hap` `.hbc ↔ .abc` discovery, pure-IR `TurboModule` & `emitDeviceEvent` linker (`link_rnoh_modules`), and `rnoh_preset()` (`RNOH001`–`RNOH004`) |
+| `erek-model-ohos` | OpenHarmony / HarmonyOS NEXT model pack (`analysis` / `taint` / `decompile`): `OhmUrl` (`OHOS_SPECIFIER_POLICY`), `UIAbility`/`ExtensionAbility` `plan_ohos_entry_model`, ArkUI V1/V2 `build_ohos_reactive_index`, ArkTS host `BridgeSurface` extraction, `@ohos.*`/`@kit.*` `ohos_preset()`, and `--arkui` `@Component struct` sugar |
+| `erek-model-rn` | React Native / Metro model pack (`analysis` / `taint` / `decompile`): `recover_metro_modules` (`__d`/`__r`), `RN_SPECIFIER_POLICY`, `synthesize_rn_harness`, `build_rn_reactive_index`, RN guest `BridgeSurface` extraction, `rn_preset()`, and `RN_SPLIT_POLICY` |
 | `erek-cli` | End-user `erek` CLI (`extract`, `info`, `dis`, `asm`, `decompile`, `rewrite`, `analyze`, `taint`) |
 
 ---
@@ -65,7 +62,7 @@ flowchart TD
 - **Inspection & Extraction**: `.hap/.app/.apk/.aab/.ipa` → `erek-pkg` → `.abc` / `.hbc` → `erek-{abc,hbc}::decode` → `erek info`
 - **Disassembly & Pandasm Round-Trip**: `.abc` → `pandasm::emit_file` (`erek dis`, `.pa`) ↔ `pandasm::parse_file` + `encode` (`erek asm`); `.hbc` → `disassemble_hbc` (`erek dis`, `.hasm`)
 - **Dual-Engine Bytecode Rewriting**: `.abc` → `decode` → `lift_file` → `verify_module` → `[optimize_module]` → `erek_abc_ir::rewrite_file` → `encode`; `.hbc` (`v84`–`v99`) → `HbcFile::decode` → `lift_hbc` → `verify_module` → `[optimize_module]` → `erek_hbc_ir::lower_to_hbc_v99` (`erek rewrite`)
-- **Static, Cross-Module & Cross-Bridge Taint Analysis**: `.abc` / `.hbc` / container → `decode` → `lift_{file,hbc}` → `[recover_metro_modules | merge_ir_modules / link_rnoh_modules + synthesize_{ohos,rn}_harness]` → `erek-analysis` / `erek-taint::run_taint` (`erek analyze`, `erek taint --preset {ohos|rn|rnoh}`)
+- **Static, Cross-Module & Cross-Bridge Taint Analysis**: `.abc` / `.hbc` / container → `decode` → `lift_{file,hbc}` → `[recover_metro_modules | merge_ir_modules / link_bridge_modules + synthesize_{ohos,rn}_harness]` → `erek-analysis` / `erek-taint::run_taint` (`erek analyze`, `erek taint --preset {ohos|rn|rnoh}`)
 - **Decompilation**: `.abc` / `.hbc` / container → `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-decompile::{decompile_module, decompile_module_split}` (`erek decompile [--ts] [--split-modules] [--arkui]`)
 
 ---

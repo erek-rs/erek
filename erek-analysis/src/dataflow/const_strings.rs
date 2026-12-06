@@ -94,6 +94,13 @@ impl ConstStringAnalysis {
         &self.const_str_vals
     }
 
+    /// Merge non-conflicting proven constant-string entries from `other` into `self`.
+    pub(crate) fn extend_from(&mut self, other: Self) {
+        for (k, v) in other.const_str_vals {
+            self.const_str_vals.entry(k).or_insert(v);
+        }
+    }
+
     /// Build the whole-module constant-string carrier table using standard
     /// ECMAScript class inheritance and accessor tables.
     #[must_use]

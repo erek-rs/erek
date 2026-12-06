@@ -1,4 +1,4 @@
-//! Canonical OpenHarmony OHM URL (`OHMUrl`) parser and [`OHOS_SPECIFIER_POLICY`] (`ADR-26` §3, `D3`, `#94`).
+//! Canonical OpenHarmony OHM URL (`OHMUrl`) parser and `OHOS_SPECIFIER_POLICY` (`ADR-26` §3, `ADR-27`, `D3`, `#94`, `#125`).
 //!
 //! OpenHarmony / ArkCompiler `.abc` containers and `--merge-abc` module records
 //! encode module specifiers and record class descriptors across several OHM URL
@@ -22,8 +22,6 @@
 //!   `@ohos:<name>`, `@ohos.<name>`, `@hms:<name>`, `@hms.<name>`,
 //!   `@kit.<name>`, `@kit:<name>`, `@arkts.<name>`, `@arkts:<name>`,
 //!   `@system:<name>`, `@system.<name>`, and `@native:<name>`.
-
-use erek_analysis::module_link::SpecifierPolicy;
 
 /// Classification of an OpenHarmony OHM URL scheme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -225,7 +223,7 @@ impl<'a> OhmUrl<'a> {
         raw
     }
 
-    /// Alias for [`Self::peel_import_path`] matching [`SpecifierPolicy::peel_logical_path`].
+    /// Alias for [`Self::peel_import_path`] matching `SpecifierPolicy::peel_logical_path`.
     #[must_use]
     #[inline]
     pub fn peel_ohmurl_path(raw: &str) -> &str {
@@ -308,6 +306,7 @@ fn parse_bare_ampersand_body(rest: &str) -> Option<OhmUrl<'_>> {
     })
 }
 
+#[cfg(feature = "analysis")]
 fn ohos_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
     let parsed = OhmUrl::parse(raw)?;
     if matches!(parsed.kind, OhmUrlKind::Normalized { .. }) && !parsed.import_path.is_empty() {
@@ -317,6 +316,7 @@ fn ohos_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
+#[cfg(feature = "analysis")]
 fn ohos_extract_package_subpath(norm: &str) -> Option<&str> {
     if !(norm.starts_with("pkg_modules/.ohpm/") || norm.contains("/pkg_modules/.ohpm/")) {
         return None;
@@ -325,6 +325,7 @@ fn ohos_extract_package_subpath(norm: &str) -> Option<&str> {
     (!after.is_empty()).then_some(after)
 }
 
+#[cfg(feature = "analysis")]
 fn ohos_collapse_package_subpath(path: &str) -> Option<String> {
     for marker in ["/src/main/ets/", "/src/main/js/"] {
         if let Some((prefix, tail)) = path.split_once(marker)
@@ -337,32 +338,28 @@ fn ohos_collapse_package_subpath(path: &str) -> Option<String> {
     None
 }
 
+#[cfg(feature = "analysis")]
 fn ohos_is_package_path(norm: &str) -> bool {
     norm.starts_with("pkg_modules/") || norm.contains("/pkg_modules/")
 }
 
-/// OpenHarmony / HarmonyOS NEXT [`SpecifierPolicy`] covering `@normalized:`,
-/// `@bundle:`, `@package:pkg_modules/.ohpm/`, `@app:`, `@ohos.*`, `@kit.*`,
-/// `@arkts.*`, `@hms.*`, `@system.*`, and `@native:*`.
-pub const OHOS_SPECIFIER_POLICY: SpecifierPolicy = SpecifierPolicy {
-    strip_descriptor: OhmUrl::strip_descriptor,
-    is_external_sdk: OhmUrl::is_sdk_specifier,
-    peel_logical_path: OhmUrl::peel_ohmurl_path,
-    normalized_bundle_parts: ohos_normalized_bundle_parts,
-    is_package_path: ohos_is_package_path,
-    extract_package_subpath: ohos_extract_package_subpath,
-    collapse_package_subpath: ohos_collapse_package_subpath,
-};
+/// OpenHarmony / HarmonyOS NEXT [`erek_analysis::module_link::SpecifierPolicy`]
+/// covering `@normalized:`, `@bundle:`, `@package:pkg_modules/.ohpm/`, `@app:`,
+/// `@ohos.*`, `@kit.*`, `@arkts.*`, `@hms.*`, `@system.*`, and `@native:*`.
+#[cfg(feature = "analysis")]
+pub const OHOS_SPECIFIER_POLICY: erek_analysis::module_link::SpecifierPolicy =
+    erek_analysis::module_link::SpecifierPolicy {
+        strip_descriptor: OhmUrl::strip_descriptor,
+        is_external_sdk: OhmUrl::is_sdk_specifier,
+        peel_logical_path: OhmUrl::peel_ohmurl_path,
+        normalized_bundle_parts: ohos_normalized_bundle_parts,
+        is_package_path: ohos_is_package_path,
+        extract_package_subpath: ohos_extract_package_subpath,
+        collapse_package_subpath: ohos_collapse_package_subpath,
+    };
 
 #[cfg(test)]
 mod tests {
-    use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-    use erek_ir::id::ClassId;
-    use erek_ir::module::{
-        ClassData, ClassRole, EsModule, ExportDecl, ImportDecl, Module, ModuleRecord,
-        ModuleRecordKind, ModuleRequest,
-    };
-
     use super::*;
 
     #[test]
@@ -475,8 +472,16 @@ mod tests {
         assert_eq!(OhmUrl::peel_import_path("./local/Helper"), "./local/Helper");
     }
 
+    #[cfg(feature = "analysis")]
     #[test]
     fn dot_encoded_library_so_descriptors_link_as_internal_user_records() {
+        use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+        use erek_ir::id::ClassId;
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, ExportDecl, ImportDecl, Module, ModuleRecord,
+            ModuleRecordKind, ModuleRequest,
+        };
+
         let mut m = Module::new();
         let s_val = m.sym.intern("helperVal");
         let s_req_dot = m.sym.intern("library.foo.so");

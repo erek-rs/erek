@@ -44,17 +44,9 @@ fn allowed_runtime_workspace_deps(pkg: &str) -> Option<&'static [&'static str]> 
         "erek-abc-ir" => &["erek-abc", "erek-ir"],
         "erek-hbc-ir" => &["erek-hbc", "erek-ir"],
 
-        // Layer 4b: Platform Model Packs (Stages 1B / 2 / 3)
+        // Layer 4b: Platform Model Packs (zero cross-model coupling; ADR-27)
         "erek-model-ohos" => &["erek-ir", "erek-analysis", "erek-taint", "erek-decompile"],
-        "erek-model-rn" => &["erek-ir", "erek-analysis", "erek-taint"],
-        "erek-model-rnoh" => &[
-            "erek-ir",
-            "erek-analysis",
-            "erek-taint",
-            "erek-model-ohos",
-            "erek-model-rn",
-            "erek-pkg",
-        ],
+        "erek-model-rn" => &["erek-ir", "erek-analysis", "erek-taint", "erek-decompile"],
 
         // Layer 5: Pure-Rust Top-Level Facade & Root Integration Harness
         "erek" => &["erek-pkg", "erek-abc", "erek-hbc", "erek-ir"],
@@ -159,6 +151,17 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
             {
                 violations.push(format!(
                     "[{name}] core crate must not depend on model pack `{dep_name}` ({kind})"
+                ));
+            }
+
+            // ADR-27: Model packs (`erek-model-*`) must stay strictly orthogonal —
+            // zero `erek-model-a` -> `erek-model-b` cross-model edges across ANY kind.
+            if name.starts_with("erek-model-")
+                && dep_name.starts_with("erek-model-")
+                && name != dep_name
+            {
+                violations.push(format!(
+                    "[{name}] model pack must not depend on sibling model pack `{dep_name}` ({kind})"
                 ));
             }
 

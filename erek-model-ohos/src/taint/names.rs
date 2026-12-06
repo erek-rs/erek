@@ -223,7 +223,18 @@ impl PlatformNameRules for OhosNameRules {
     }
 
     fn canonical_import_alias(&self, norm_spec: &str, binding: &str) -> Option<&'static str> {
-        kit_canonical_alias(norm_spec, binding)
+        match (norm_spec, binding) {
+            ("@ohos.app.ability.UIAbilityContext", "startAbility") => {
+                Some("UIAbilityContext.startAbility")
+            }
+            ("@ohos.app.ability.UIAbilityContext", "startAbilityForResult") => {
+                Some("UIAbilityContext.startAbilityForResult")
+            }
+            ("@ohos.app.ability.UIAbilityContext", "connectServiceExtensionAbility") => {
+                Some("UIAbilityContext.connectServiceExtensionAbility")
+            }
+            _ => kit_canonical_alias(norm_spec, binding),
+        }
     }
 
     fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
@@ -235,7 +246,10 @@ impl PlatformNameRules for OhosNameRules {
     }
 
     fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
-        (prop_leaf == "context").then_some("UIAbilityContext")
+        match prop_leaf {
+            "context" => Some("UIAbilityContext"),
+            _ => None,
+        }
     }
 
     fn intrinsic_method_prefix(&self, method_leaf: &str) -> Option<&'static str> {
@@ -324,5 +338,105 @@ impl PlatformNameRules for OhosNameRules {
 
     fn is_channel_has_method_name(&self, method_name: &str) -> bool {
         matches!(method_name, "has" | "Has" | "hasProp" | "HasProp")
+    }
+}
+
+/// Cold-path OpenHarmony + RNOH `TurboModule` host [`PlatformNameRules`]
+/// extending [`OhosNameRules`] with `this.ctx` (`RNOHTurboModuleContext`) and
+/// `uiAbilityContext` / `abilityContext` receiver aliases (`ADR-27`, `#125`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OhosBridgeHostNameRules;
+
+impl PlatformNameRules for OhosBridgeHostNameRules {
+    fn normalize_specifier<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+        OhosNameRules.normalize_specifier(raw)
+    }
+
+    fn canonical_import_alias(&self, norm_spec: &str, binding: &str) -> Option<&'static str> {
+        match (norm_spec, binding) {
+            ("RNOHTurboModuleContext", "uiAbilityContext" | "abilityContext") => {
+                Some("@ohos.app.ability.UIAbilityContext")
+            }
+            ("RNOHTurboModuleContext", "startAbility") => Some("UIAbilityContext.startAbility"),
+            ("RNOHTurboModuleContext", "startAbilityForResult") => {
+                Some("UIAbilityContext.startAbilityForResult")
+            }
+            ("RNOHTurboModuleContext", "connectServiceExtensionAbility") => {
+                Some("UIAbilityContext.connectServiceExtensionAbility")
+            }
+            _ => OhosNameRules.canonical_import_alias(norm_spec, binding),
+        }
+    }
+
+    fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+        OhosNameRules.factory_return_type(callee_cand)
+    }
+
+    fn global_alias(&self, global_name: &str) -> Option<&'static str> {
+        OhosNameRules.global_alias(global_name)
+    }
+
+    fn global_alias_cow(&self, global_name: &str) -> Option<Cow<'static, str>> {
+        OhosNameRules.global_alias_cow(global_name)
+    }
+
+    fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
+        match prop_leaf {
+            "uiAbilityContext" | "abilityContext" => Some("@ohos.app.ability.UIAbilityContext"),
+            "ctx" => Some("RNOHTurboModuleContext"),
+            _ => OhosNameRules.this_prop_receiver_alias(prop_leaf),
+        }
+    }
+
+    fn intrinsic_method_prefix(&self, method_leaf: &str) -> Option<&'static str> {
+        OhosNameRules.intrinsic_method_prefix(method_leaf)
+    }
+
+    fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+        cand == "RNOHTurboModuleContext" || OhosNameRules.is_sdk_receiver_candidate(cand)
+    }
+
+    fn may_alias_class_prop_leaf(&self, leaf: &str) -> bool {
+        matches!(
+            leaf,
+            "ctx" | "uiAbilityContext" | "abilityContext" | "rnInstance"
+        ) || OhosNameRules.may_alias_class_prop_leaf(leaf)
+    }
+
+    fn returns_async_promise_unless_callback(&self, cand: &str) -> bool {
+        OhosNameRules.returns_async_promise_unless_callback(cand)
+    }
+
+    fn default_import_tainted_props(
+        &self,
+        canon_spec: &str,
+        requested_import: Option<&str>,
+        actual_binding: Option<&str>,
+    ) -> Option<&'static [&'static str]> {
+        OhosNameRules.default_import_tainted_props(canon_spec, requested_import, actual_binding)
+    }
+
+    fn is_non_escaping_call(&self, cand: &str, arg_count: usize, arg0_non_heap: bool) -> bool {
+        OhosNameRules.is_non_escaping_call(cand, arg_count, arg0_non_heap)
+    }
+
+    fn is_non_storing_ui_callee(&self, name: &str) -> bool {
+        OhosNameRules.is_non_storing_ui_callee(name)
+    }
+
+    fn jsbridge_registrars(&self) -> &[JsBridgeRegistrationSpec] {
+        OhosNameRules.jsbridge_registrars()
+    }
+
+    fn global_source_wildcard_depth(&self, global_name: &str) -> u8 {
+        OhosNameRules.global_source_wildcard_depth(global_name)
+    }
+
+    fn is_unshadowable_sdk_global(&self, global_name: &str) -> bool {
+        OhosNameRules.is_unshadowable_sdk_global(global_name)
+    }
+
+    fn is_channel_has_method_name(&self, method_name: &str) -> bool {
+        OhosNameRules.is_channel_has_method_name(method_name)
     }
 }

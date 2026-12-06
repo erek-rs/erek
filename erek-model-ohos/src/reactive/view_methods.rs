@@ -581,6 +581,7 @@ pub(super) fn classify_confirmed_storage_recv(
     global_written_syms: &HashSet<Sym>,
     explicit_global_written_syms: &HashSet<Sym>,
     view_related_funcs: &HashSet<FuncId>,
+    channels: super::OhosChannelDomains,
     in_func: FuncId,
     object: ValueId,
     this: Option<ValueId>,
@@ -600,8 +601,8 @@ pub(super) fn classify_confirmed_storage_recv(
     )
     .as_deref()
     {
-        Some("AppStorage") => return Some(ChannelDomain::DOMAIN_0),
-        Some("LocalStorage") => return Some(ChannelDomain::DOMAIN_1),
+        Some("AppStorage") => return Some(channels.app_storage),
+        Some("LocalStorage") => return Some(channels.local_storage),
         _ => {}
     }
     if let Some(ValueDef::Inst(oiid)) = module.value(pobj).map(|v| v.def)
@@ -620,15 +621,15 @@ pub(super) fn classify_confirmed_storage_recv(
         )
         .is_some_and(|s| s == "LocalStorage")
     {
-        return Some(ChannelDomain::DOMAIN_1);
+        return Some(channels.local_storage);
     }
     if !view_related_funcs.contains(&in_func) {
         return None;
     }
     let ch = if method_name.starts_with("createStorage") {
-        ChannelDomain::DOMAIN_0
+        channels.app_storage
     } else if method_name.starts_with("createLocalStorage") {
-        ChannelDomain::DOMAIN_1
+        channels.local_storage
     } else {
         return None;
     };

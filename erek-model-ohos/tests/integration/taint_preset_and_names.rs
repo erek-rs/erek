@@ -1,6 +1,8 @@
 //! Unit & integration tests for `OhosNameRules`, `OhosPlatformModel`, `ohos_preset`,
 //! `apply_ohos_preset` idempotency, and decoy user-function harness safety.
 
+use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
+use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::{Block, FunctionData, Inst, Value};
 use erek_ir::module::{
@@ -14,16 +16,18 @@ use erek_model_ohos::taint::{
     kit_canonical_alias, normalize_sdk_specifier, sdk_factory_return_type,
 };
 use erek_model_ohos::{
-    OHOS_HARNESS_FUNC, OHOS_PRESET_VERSION, OHOS_SPECIFIER_POLICY, OHOS_WANT_GLOBAL, OhosNameRules,
-    apply_ohos_preset, attach_ohos_model, ohos_platform_model, ohos_preset, ohos_sinks,
-    ohos_sources, ohos_summaries,
+    OHOS_APP_STORAGE_CHANNEL, OHOS_HARNESS_FUNC, OHOS_LOCAL_STORAGE_CHANNEL, OHOS_PRESET_VERSION,
+    OHOS_SPECIFIER_POLICY, OHOS_WANT_GLOBAL, OhosBridgeHostNameRules, OhosChannelDomains,
+    OhosNameRules, OhosPlatformModel, apply_ohos_preset, attach_ohos_model,
+    ohos_bridge_host_platform_model, ohos_platform_model, ohos_preset, ohos_sinks, ohos_sources,
+    ohos_summaries,
 };
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
 use erek_taint::names::{
     ClassPropStores, callee_name_candidates_indexed_with_rules, normalize_specifier_with_rules,
     quick_callee_leaf_sym_with_rules,
 };
-use erek_taint::platform::PlatformNameRules;
+use erek_taint::platform::{PlatformNameRules, TaintPlatformModel};
 use erek_taint::summary::SummaryRegistry;
 
 fn add_fn(
@@ -133,6 +137,37 @@ fn ohos_preset_and_apply_ohos_preset_are_idempotent_and_wire_platform_model() {
             .name_rules()
             .is_sdk_receiver_candidate("UIAbilityContext")
     );
+    assert!(
+        !ohos_platform_model()
+            .name_rules()
+            .is_sdk_receiver_candidate("RNOHTurboModuleContext")
+    );
+    assert!(
+        ohos_bridge_host_platform_model()
+            .name_rules()
+            .is_sdk_receiver_candidate("RNOHTurboModuleContext")
+    );
+    assert!(
+        ohos_platform_model()
+            .name_rules()
+            .is_sdk_receiver_candidate("@ohos.app.ability.UIAbilityContext")
+    );
+    let sinks = ohos_sinks();
+    let sink_names: Vec<&str> = sinks
+        .iter()
+        .map(|SinkSpec::Call { name }| name.as_str())
+        .collect();
+    for expected_fs_sink in [
+        "@ohos.file.fs.open",
+        "@ohos.file.fs.openSync",
+        "@ohos.file.fs.write",
+        "@ohos.file.fs.writeSync",
+    ] {
+        assert!(
+            sink_names.contains(&expected_fs_sink),
+            "missing {expected_fs_sink} in ohos_sinks()"
+        );
+    }
 }
 
 #[test]
@@ -297,6 +332,86 @@ fn ohos_name_rules_normalize_kits_factories_context_and_telemetry() {
             .any(|c| c == "UIAbilityContext.startAbility"),
         "ctx_cands: {ctx_cands:?}"
     );
+
+    // Standalone `OhosNameRules` stays 100% pure OHOS (`P0-1`): `ctx`, `uiAbilityContext`,
+    // `abilityContext`, `rnInstance`, and `RNOHTurboModuleContext` are NOT aliased here.
+    assert_eq!(
+        rules.this_prop_receiver_alias("context"),
+        Some("UIAbilityContext")
+    );
+    assert_eq!(rules.this_prop_receiver_alias("ctx"), None);
+    assert_eq!(rules.this_prop_receiver_alias("uiAbilityContext"), None);
+    assert_eq!(rules.this_prop_receiver_alias("abilityContext"), None);
+    assert_eq!(
+        rules.canonical_import_alias("RNOHTurboModuleContext", "uiAbilityContext"),
+        None
+    );
+    assert!(!rules.is_sdk_receiver_candidate("RNOHTurboModuleContext"));
+    for leaf in ["ctx", "uiAbilityContext", "abilityContext", "rnInstance"] {
+        assert!(!rules.may_alias_class_prop_leaf(leaf));
+    }
+    for leaf in ["context", "fileIo", "identifier", "dataPreferences"] {
+        assert!(rules.may_alias_class_prop_leaf(leaf));
+    }
+
+    // `OhosBridgeHostNameRules` adds RNOH `TurboModule` host context receiver aliases while
+    // forwarding `startAbility*` / `connectServiceExtensionAbility` on `RNOHTurboModuleContext`.
+    let bridge_rules = OhosBridgeHostNameRules;
+    assert_eq!(
+        bridge_rules.this_prop_receiver_alias("ctx"),
+        Some("RNOHTurboModuleContext")
+    );
+    assert_eq!(
+        bridge_rules.this_prop_receiver_alias("uiAbilityContext"),
+        Some("@ohos.app.ability.UIAbilityContext")
+    );
+    assert_eq!(
+        bridge_rules.this_prop_receiver_alias("abilityContext"),
+        Some("@ohos.app.ability.UIAbilityContext")
+    );
+    assert_eq!(
+        bridge_rules.this_prop_receiver_alias("context"),
+        Some("UIAbilityContext")
+    );
+    assert_eq!(
+        bridge_rules.canonical_import_alias("RNOHTurboModuleContext", "uiAbilityContext"),
+        Some("@ohos.app.ability.UIAbilityContext")
+    );
+    assert_eq!(
+        bridge_rules.canonical_import_alias("RNOHTurboModuleContext", "abilityContext"),
+        Some("@ohos.app.ability.UIAbilityContext")
+    );
+    assert_eq!(
+        bridge_rules.canonical_import_alias("RNOHTurboModuleContext", "startAbility"),
+        Some("UIAbilityContext.startAbility")
+    );
+    assert_eq!(
+        bridge_rules.canonical_import_alias("RNOHTurboModuleContext", "startAbilityForResult"),
+        Some("UIAbilityContext.startAbilityForResult")
+    );
+    assert_eq!(
+        bridge_rules
+            .canonical_import_alias("RNOHTurboModuleContext", "connectServiceExtensionAbility"),
+        Some("UIAbilityContext.connectServiceExtensionAbility")
+    );
+    assert_eq!(
+        bridge_rules.canonical_import_alias("@ohos.app.ability.UIAbilityContext", "startAbility"),
+        Some("UIAbilityContext.startAbility")
+    );
+    assert!(bridge_rules.is_sdk_receiver_candidate("RNOHTurboModuleContext"));
+    for leaf in [
+        "ctx",
+        "uiAbilityContext",
+        "abilityContext",
+        "rnInstance",
+        "context",
+    ] {
+        assert!(bridge_rules.may_alias_class_prop_leaf(leaf));
+    }
+
+    let bridge_surface =
+        ohos_platform_model().extract_bridge_surface_in_range(&m, &links, 0..m.functions.len());
+    assert!(bridge_surface.is_empty());
 }
 
 #[test]
@@ -681,5 +796,450 @@ fn context_animate_to_summary_path_spawns_on_finish_prop_callback() {
     assert!(
         hits_preset.contains(&sink_iid_1) && hits_preset.contains(&sink_iid_2),
         "expected both Context.animateTo and Context.animateToImmediately onFinish sink hits via ohos_preset, got {hits_preset:?}"
+    );
+}
+
+#[test]
+fn pure_arkts_this_ctx_get_context_start_ability_hits_sink_under_both_ohos_and_bridge_host_models()
+{
+    // Models:
+    //   class NavHelper {
+    //     private ctx = getContext(this);
+    //     open(want) { this.ctx.startAbility(want); }
+    //   }
+    //   func_main_0() {
+    //     const nav = new NavHelper();
+    //     nav.open(TAINTED_WANT);
+    //   }
+    let mut m = Module::new();
+    let d_glob = m.sym.intern("L_GLOBAL;");
+    let n_glob = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_glob, n_glob));
+
+    let (ctor, b_ctor, p_ctor) = add_fn(&mut m, cid, "NavHelper", FunctionKind::Constructor, 3);
+    let s_get_context = m.sym.intern("getContext");
+    let fn_get_ctx = emit_val(
+        &mut m,
+        b_ctor,
+        Op::TryGetGlobal {
+            name: s_get_context,
+            default: None,
+        },
+    );
+    let ctx_obj = emit_val(
+        &mut m,
+        b_ctor,
+        Op::Call {
+            callee: fn_get_ctx,
+            this: None,
+            args: vec![p_ctor[2]],
+            kind: CallKind::Direct,
+        },
+    );
+    let s_ctx = m.sym.intern("ctx");
+    emit_void(
+        &mut m,
+        b_ctor,
+        Op::StoreProp {
+            object: p_ctor[2],
+            name: s_ctx,
+            value: ctx_obj,
+        },
+    );
+    emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+    let (open_fn, b_open, p_open) = add_fn(&mut m, cid, "open", FunctionKind::Function, 4);
+    let loaded_ctx = emit_val(
+        &mut m,
+        b_open,
+        Op::LoadProp {
+            object: p_open[2],
+            name: s_ctx,
+        },
+    );
+    let s_start_ability = m.sym.intern("startAbility");
+    let fn_start = emit_val(
+        &mut m,
+        b_open,
+        Op::LoadProp {
+            object: loaded_ctx,
+            name: s_start_ability,
+        },
+    );
+    let call_val = emit_val(
+        &mut m,
+        b_open,
+        Op::Call {
+            callee: fn_start,
+            this: Some(loaded_ctx),
+            args: vec![p_open[3]],
+            kind: CallKind::Direct,
+        },
+    );
+    let ValueDef::Inst(start_call_iid) = m.value(call_val).expect("call val").def else {
+        panic!("expected Call InstId");
+    };
+    emit_void(&mut m, b_open, Op::Return { value: None });
+
+    let (_, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let s_open = m.sym.intern("open");
+    let c_open_s = m.consts.push(Const::String(s_open));
+    let c_open_m = m.consts.push(Const::method_ref(open_fn));
+    let c_aff = m.consts.push(Const::Int32(1));
+    let c_count = m.consts.push(Const::Int32(1));
+    let members = m
+        .consts
+        .push_array(vec![c_open_s, c_open_m, c_aff, c_count]);
+    let cls_val = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor,
+            heritage: None,
+            members,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+    );
+    let inst_val = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: cls_val,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let s_tainted = m.sym.intern("TAINTED_WANT");
+    let tainted_want = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_tainted,
+            default: None,
+        },
+    );
+    let fn_open_m = emit_val(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: inst_val,
+            name: s_open,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: fn_open_m,
+            this: Some(inst_val),
+            args: vec![tainted_want],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    for (label, model) in [
+        ("standalone ohos_platform_model", ohos_platform_model()),
+        (
+            "hybrid ohos_bridge_host_platform_model",
+            ohos_bridge_host_platform_model(),
+        ),
+    ] {
+        let mut cfg = ohos_preset();
+        cfg.platform_model = Some(model);
+        cfg.sources.push(SourceSpec::GlobalLoad {
+            name: "TAINTED_WANT".to_owned(),
+        });
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| { h.call == start_call_iid && h.sink == "UIAbilityContext.startAbility" }),
+            "[{label}] expected UIAbilityContext.startAbility sink hit on this.ctx.startAbility(want), got {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn bind_channels_shifts_app_and_local_storage_domains_and_reuses_lex_env() {
+    let mut reg = ChannelRegistry::new();
+    assert_eq!(reg.register("guest.events"), Some(ChannelDomain::DOMAIN_0));
+    assert_eq!(reg.register("guest.async"), Some(ChannelDomain::DOMAIN_1));
+
+    let rebound = ohos_platform_model()
+        .bind_channels(&mut reg)
+        .expect("allocate shifted OHOS channel domains");
+    let d_app = reg
+        .lookup(OHOS_APP_STORAGE_CHANNEL)
+        .expect("app_storage registered");
+    let d_local = reg
+        .lookup(OHOS_LOCAL_STORAGE_CHANNEL)
+        .expect("local_storage registered");
+    assert_eq!(d_app, ChannelDomain::new(2).expect("domain 2"));
+    assert_eq!(d_local, ChannelDomain::new(3).expect("domain 3"));
+
+    // Verify `OhosPlatformModel::bridge_host()` preserves `is_bridge_host` across `bind_channels`.
+    let mut reg_bh = ChannelRegistry::new();
+    let _ = reg_bh.register("slot0");
+    let bh_model = OhosPlatformModel::bridge_host();
+    assert!(bh_model.is_bridge_host());
+    let bh_rebound = bh_model
+        .bind_channels(&mut reg_bh)
+        .expect("rebind bridge_host model");
+    assert_eq!(
+        bh_rebound.name_rules().this_prop_receiver_alias("ctx"),
+        Some("RNOHTurboModuleContext")
+    );
+    assert_eq!(
+        OhosChannelDomains::default(),
+        OhosChannelDomains {
+            app_storage: ChannelDomain::DOMAIN_0,
+            local_storage: ChannelDomain::DOMAIN_1,
+        }
+    );
+
+    // Build a module exercising BOTH `AppStorage` (`DOMAIN_2`) and `LocalStorage` (`DOMAIN_3`)
+    // under the rebound model:
+    //   func_main_0():
+    //     AppStorage.setOrCreate("tok", SECRET_APP);
+    //     sinkApp(AppStorage.get("tok"));
+    //     const ls = new LocalStorage();
+    //     ls.setOrCreate("pin", SECRET_LS);
+    //     sinkLs(ls.get("pin"));
+    let mut m = Module::new();
+    let d_glob = m.sym.intern("L_GLOBAL;");
+    let n_glob = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_glob, n_glob));
+
+    let (_, b0, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let s_app = m.sym.intern("AppStorage");
+    let s_ls = m.sym.intern("LocalStorage");
+    let s_set_or_create = m.sym.intern("setOrCreate");
+    let s_get = m.sym.intern("get");
+    let s_tok = m.sym.intern("tok");
+    let s_pin = m.sym.intern("pin");
+    let s_sec_app = m.sym.intern("SECRET_APP");
+    let s_sec_ls = m.sym.intern("SECRET_LS");
+    let s_sink_app = m.sym.intern("sinkApp");
+    let s_sink_ls = m.sym.intern("sinkLs");
+
+    let c_tok = m.consts.push(Const::String(s_tok));
+    let c_pin = m.consts.push(Const::String(s_pin));
+    let v_tok = emit_val(&mut m, b0, Op::LoadConst(c_tok));
+    let v_pin = emit_val(&mut m, b0, Op::LoadConst(c_pin));
+
+    let app_obj = emit_val(
+        &mut m,
+        b0,
+        Op::TryGetGlobal {
+            name: s_app,
+            default: None,
+        },
+    );
+    let sec_app = emit_val(
+        &mut m,
+        b0,
+        Op::TryGetGlobal {
+            name: s_sec_app,
+            default: None,
+        },
+    );
+    let app_set_fn = emit_val(
+        &mut m,
+        b0,
+        Op::LoadProp {
+            object: app_obj,
+            name: s_set_or_create,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: app_set_fn,
+            this: Some(app_obj),
+            args: vec![v_tok, sec_app],
+            kind: CallKind::Direct,
+        },
+    );
+    let app_get_fn = emit_val(
+        &mut m,
+        b0,
+        Op::LoadProp {
+            object: app_obj,
+            name: s_get,
+        },
+    );
+    let got_app = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: app_get_fn,
+            this: Some(app_obj),
+            args: vec![v_tok],
+            kind: CallKind::Direct,
+        },
+    );
+    let fn_sink_app = emit_val(
+        &mut m,
+        b0,
+        Op::TryGetGlobal {
+            name: s_sink_app,
+            default: None,
+        },
+    );
+    let sink_app_v = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: fn_sink_app,
+            this: None,
+            args: vec![got_app],
+            kind: CallKind::Direct,
+        },
+    );
+    let ValueDef::Inst(sink_app_iid) = m.value(sink_app_v).expect("sink app").def else {
+        panic!("expected Inst");
+    };
+
+    let ls_ctor = emit_val(
+        &mut m,
+        b0,
+        Op::TryGetGlobal {
+            name: s_ls,
+            default: None,
+        },
+    );
+    let ls_inst = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: ls_ctor,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let sec_ls = emit_val(
+        &mut m,
+        b0,
+        Op::TryGetGlobal {
+            name: s_sec_ls,
+            default: None,
+        },
+    );
+    let ls_set_fn = emit_val(
+        &mut m,
+        b0,
+        Op::LoadProp {
+            object: ls_inst,
+            name: s_set_or_create,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: ls_set_fn,
+            this: Some(ls_inst),
+            args: vec![v_pin, sec_ls],
+            kind: CallKind::Direct,
+        },
+    );
+    let ls_get_fn = emit_val(
+        &mut m,
+        b0,
+        Op::LoadProp {
+            object: ls_inst,
+            name: s_get,
+        },
+    );
+    let got_ls = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: ls_get_fn,
+            this: Some(ls_inst),
+            args: vec![v_pin],
+            kind: CallKind::Direct,
+        },
+    );
+    let fn_sink_ls = emit_val(
+        &mut m,
+        b0,
+        Op::TryGetGlobal {
+            name: s_sink_ls,
+            default: None,
+        },
+    );
+    let sink_ls_v = emit_val(
+        &mut m,
+        b0,
+        Op::Call {
+            callee: fn_sink_ls,
+            this: None,
+            args: vec![got_ls],
+            kind: CallKind::Direct,
+        },
+    );
+    let ValueDef::Inst(sink_ls_iid) = m.value(sink_ls_v).expect("sink ls").def else {
+        panic!("expected Inst");
+    };
+    emit_void(&mut m, b0, Op::Return { value: None });
+
+    // Verify `build_reactive_model_with_lex_env` populates shifted domains `d_app` (2) and `d_local` (3)
+    // while leaving `DOMAIN_0` and `DOMAIN_1` untouched!
+    let links = ModuleLinkTable::build_with_policy(&m, None, rebound.specifier_policy());
+    let lex_env = StaticLexEnvIndex::build(&m, &links);
+    let rmodel = rebound.build_reactive_model_with_lex_env(&m, &links, &lex_env);
+    assert_eq!(rmodel.channel_write_site_count(ChannelDomain::DOMAIN_0), 0);
+    assert_eq!(rmodel.channel_write_site_count(ChannelDomain::DOMAIN_1), 0);
+    assert_eq!(rmodel.channel_write_site_count(d_app), 1);
+    assert_eq!(rmodel.channel_write_site_count(d_local), 1);
+    assert!(
+        rmodel
+            .channel_registry
+            .lookup(OHOS_APP_STORAGE_CHANNEL)
+            .is_some()
+    );
+    assert!(
+        rmodel
+            .channel_registry
+            .lookup(OHOS_LOCAL_STORAGE_CHANNEL)
+            .is_some()
+    );
+
+    let cfg = TaintConfig {
+        platform_model: Some(rebound),
+        lifecycle_harness: true,
+        sources: vec![
+            SourceSpec::GlobalLoad {
+                name: "SECRET_APP".to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "SECRET_LS".to_owned(),
+            },
+        ],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sinkApp".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sinkLs".to_owned(),
+            },
+        ],
+        ..TaintConfig::default()
+    };
+    let rep = run_taint(&m, &cfg);
+    let hit_calls: Vec<InstId> = rep.hits.iter().map(|h| h.call).collect();
+    assert!(
+        hit_calls.contains(&sink_app_iid) && hit_calls.contains(&sink_ls_iid),
+        "expected both shifted AppStorage (domain 2) and LocalStorage (domain 3) sink hits, got {:?}",
+        rep.hits
     );
 }

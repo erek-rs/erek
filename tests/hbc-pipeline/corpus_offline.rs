@@ -9,13 +9,11 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use erek_decompile::{EmitOptions, SplitPathPolicy, decompile_module, decompile_module_split};
+use erek_decompile::{EmitOptions, decompile_module, decompile_module_split};
 use erek_hbc::{HbcFile, disassemble_hbc, validate_footer_hash};
 use erek_hbc_ir::lift::{LiftOptions, lift_hbc, lift_hbc_with_options};
 use erek_ir::{modules_structurally_eq, verify_module};
-use erek_model_rn::{
-    is_rn_external_sdk, peel_rn_logical_path, recover_metro_modules, strip_rn_descriptor,
-};
+use erek_model_rn::{RN_SPLIT_POLICY, recover_metro_modules};
 use erek_opt::optimize_module;
 use erek_pkg::{BytecodeKind, ContainerKind, pkg_modules};
 use rayon::prelude::*;
@@ -49,33 +47,6 @@ fn load_corpus_rows(root: &Path) -> Vec<CorpusRow> {
         .map(|l| serde_json::from_str::<CorpusRow>(l).expect("parse CorpusRow"))
         .collect()
 }
-
-fn no_extra_keys(_record_name: &str, _out: &mut Vec<String>) {}
-
-fn rn_lookup_keys(raw_spec: &str) -> Option<Vec<String>> {
-    if is_rn_external_sdk(raw_spec) {
-        return None;
-    }
-    let peeled = peel_rn_logical_path(raw_spec);
-    if peeled.is_empty() {
-        return None;
-    }
-    let stripped = erek_decompile::sugar::strip_known_ext(peeled);
-    let mut out = vec![peeled.to_owned()];
-    if stripped != peeled {
-        out.push(stripped.to_owned());
-    }
-    out.push(format!("{stripped}/index"));
-    Some(out)
-}
-
-const OFFLINE_RN_SPLIT_POLICY: SplitPathPolicy = SplitPathPolicy {
-    strip_descriptor: strip_rn_descriptor,
-    is_external_sdk: is_rn_external_sdk,
-    peel_logical_path: peel_rn_logical_path,
-    extra_record_keys: no_extra_keys,
-    internal_bundle_lookup_keys: rn_lookup_keys,
-};
 
 #[test]
 #[ignore = "requires hydrated exports/hbc-corpus (./scripts/fetch-corpus.sh hbc)"]
@@ -259,7 +230,7 @@ fn hbc_corpus_offline_gate() {
         assert!(verify_module(&ir).is_ok());
 
         let split_opts = EmitOptions {
-            split_policy: Some(OFFLINE_RN_SPLIT_POLICY),
+            split_policy: Some(RN_SPLIT_POLICY),
             ..EmitOptions::default()
         };
         let split = decompile_module_split(&ir, &split_opts);

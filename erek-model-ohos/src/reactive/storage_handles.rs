@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use erek_analysis::callgraph::reactive::{ChannelApiCall, ChannelDomain, peel_callable_func};
+use erek_analysis::callgraph::reactive::{ChannelApiCall, peel_callable_func};
 use erek_analysis::dataflow::const_strings::{is_nullish_val, peel_movs_and_hole_checks};
 use erek_analysis::dataflow::{is_definitely_pure_primitive_val, peel_movs};
 use erek_analysis::module_link::ModuleSlotRef;
@@ -555,7 +555,7 @@ pub(super) fn propagate_storage_handles(
                         out.storage_api_calls.insert(
                             iid,
                             ChannelApiCall::NewHandle {
-                                domain: ChannelDomain::DOMAIN_1,
+                                domain: ctx.channels.local_storage,
                                 init_obj: args.first().copied(),
                             },
                         );
@@ -563,7 +563,7 @@ pub(super) fn propagate_storage_handles(
                             !is_nullish_val(module, v)
                                 && !is_definitely_pure_primitive_val(module, v)
                         }) {
-                            super::sdk::record_writer(out, ChannelDomain::DOMAIN_1, fid, None);
+                            super::sdk::record_writer(out, ctx.channels.local_storage, fid, None);
                         }
                         if let Some(r) = inst.result {
                             ls_base_seeds.insert(r);
@@ -588,7 +588,7 @@ pub(super) fn propagate_storage_handles(
                             out.storage_api_calls.insert(
                                 iid,
                                 ChannelApiCall::SharedHandle {
-                                    domain: ChannelDomain::DOMAIN_1,
+                                    domain: ctx.channels.local_storage,
                                 },
                             );
                             if let Some(r) = inst.result {

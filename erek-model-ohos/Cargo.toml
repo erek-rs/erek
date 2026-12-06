@@ -1,6 +1,6 @@
 [package]
 name = "erek-model-ohos"
-description = "OpenHarmony / HarmonyOS NEXT domain model pack: OHMUrl/OHPM specifiers, UIAbility lifecycle harness, ArkUI V1/V2 reactive state & storage channels, SDK taint rules/preset, and optional ArkTS/ArkUI decompile sugar"
+description = "OpenHarmony / HarmonyOS NEXT domain model pack: OHMUrl/OHPM specifiers, UIAbility lifecycle harness, ArkUI V1/V2 reactive state & storage channels, host BridgeSurface, SDK taint rules/preset, and optional ArkTS/ArkUI decompile sugar"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,15 +12,17 @@ readme = "README.md"
 doctest = false
 
 [features]
-default = []
+default = ["taint"]
+analysis = ["dep:erek-analysis", "dep:serde_json"]
+taint = ["analysis", "dep:erek-taint"]
 decompile = ["dep:erek-decompile"]
 
 [dependencies]
 erek-ir = { workspace = true }
-erek-analysis = { workspace = true }
-erek-taint = { workspace = true }
+erek-analysis = { workspace = true, optional = true }
+erek-taint = { workspace = true, optional = true }
 erek-decompile = { workspace = true, optional = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 erek-abc = { workspace = true }

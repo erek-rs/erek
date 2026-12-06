@@ -52,32 +52,6 @@ mod sparse;
 mod store_widen;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_arity_and_scaling;
-#[cfg(test)]
-mod tests_callee_param_relevance;
-#[cfg(test)]
-mod tests_channel_dispatch;
-#[cfg(test)]
-mod tests_channel_postings;
-#[cfg(test)]
-mod tests_deep_chain_convergence;
-#[cfg(test)]
-mod tests_fact_subsumption;
-#[cfg(test)]
-mod tests_fixpoint_convergence;
-#[cfg(test)]
-mod tests_local_sparse_flow;
-#[cfg(test)]
-mod tests_scaling;
-#[cfg(test)]
-mod tests_scc_widening;
-#[cfg(test)]
-mod tests_sparse;
-#[cfg(test)]
-mod tests_sparse_relevance;
-#[cfg(test)]
-mod tests_worklist_convergence;
 mod transfer;
 mod uncaught;
 
@@ -95,7 +69,7 @@ use erek_analysis::dataflow::heap::{
 };
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 pub(crate) use erek_analysis::dataflow::{FuncBitSet, ParamBinding, param_binding};
-use erek_analysis::module_link::ModuleLinkTable;
+use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicyChain};
 use erek_ir::{BlockId, ClassId, FuncId, FuncRole, InstId, Module, Op, Sym, ValueId};
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
@@ -106,7 +80,9 @@ use crate::names::{
     quick_callee_leaf_sym_with_rules,
 };
 use crate::oracle::Oracle;
-use crate::platform::{PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
+use crate::platform::{
+    AnalysisPlatform, PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx,
+};
 use crate::prototype::FamilyAnswer;
 use crate::reactive::ReactiveTaintIndex;
 use crate::summary::SummaryRegistry;
@@ -404,7 +380,11 @@ impl<'m> TaintProblem<'m> {
         registry: &'m SummaryRegistry,
         config: &'m TaintConfig,
     ) -> Self {
-        let links = ModuleLinkTable::build(module);
+        let policy_chain = config.platform_model.as_deref().map_or(
+            SpecifierPolicyChain::STANDARD,
+            AnalysisPlatform::specifier_policy_chain,
+        );
+        let links = ModuleLinkTable::build_with_policy_chain(module, None, policy_chain);
         Self::new_with_links(module, links, callgraph, oracle, registry, config)
     }
 

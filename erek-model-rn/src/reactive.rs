@@ -1,12 +1,12 @@
-//! React Native `DeviceEventEmitter` / `NativeEventEmitter` (`ChannelDomain::DOMAIN_2`)
-//! and synchronous `MMKV` (`ChannelDomain::DOMAIN_3`) [`ReactiveModelIndex`] builder
-//! (`ADR-26` §3, `#110`).
+//! React Native `DeviceEventEmitter` / `NativeEventEmitter` ([`RN_DEVICE_EVENT_CHANNEL`])
+//! and synchronous `MMKV` ([`RN_ASYNC_STORAGE_CHANNEL`]) [`ReactiveModelIndex`] builder
+//! (`ADR-26` §3, `ADR-27`, `#110`, `#125`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
     CandChannelHandleCall, CandChannelOp, ChannelApiCall, ChannelCanaryPolicy, ChannelDomain,
-    ReactiveModelIndex,
+    ChannelRegistry, ReactiveModelIndex,
 };
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
@@ -18,8 +18,49 @@ use erek_ir::op::{CallKind, LexEnvKind, Op};
 use crate::lifecycle::{discover_rn_entries, resolve_rn_callee_name};
 use crate::metro::sym_str;
 
-/// React Native `DeviceEventEmitter` / `NativeEventEmitter` (`DOMAIN_2`) and `MMKV`
-/// (`DOMAIN_3`) canary thresholds for Rung-2 pointer analysis (`64` catch-all writes,
+/// Logical [`ChannelRegistry`] identifier for React Native `DeviceEventEmitter` /
+/// `NativeEventEmitter` event channels.
+pub const RN_DEVICE_EVENT_CHANNEL: &str = "rn.device_event";
+
+/// Logical [`ChannelRegistry`] identifier for React Native synchronous key-value
+/// storage channels (`MMKV`).
+pub const RN_ASYNC_STORAGE_CHANNEL: &str = "rn.async_storage";
+
+/// Dynamically allocated [`ChannelDomain`] slots for React Native event and
+/// synchronous storage channels (`ADR-27`, `#125`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RnChannelDomains {
+    /// Event-bus channel domain (`DeviceEventEmitter` / `NativeEventEmitter`).
+    pub device_event: ChannelDomain,
+    /// Synchronous storage channel domain (`MMKV`).
+    pub async_storage: ChannelDomain,
+}
+
+impl RnChannelDomains {
+    /// Allocate disjoint `device_event` and `async_storage` [`ChannelDomain`]
+    /// slots from `registry`, returning `None` if `registry` has fewer than 2 free slots.
+    pub fn allocate(registry: &mut ChannelRegistry) -> Option<Self> {
+        let device_event = registry.register(RN_DEVICE_EVENT_CHANNEL)?;
+        let async_storage = registry.register(RN_ASYNC_STORAGE_CHANNEL)?;
+        Some(Self {
+            device_event,
+            async_storage,
+        })
+    }
+}
+
+impl Default for RnChannelDomains {
+    fn default() -> Self {
+        let mut registry = ChannelRegistry::new();
+        Self::allocate(&mut registry).unwrap_or(Self {
+            device_event: ChannelDomain::DOMAIN_0,
+            async_storage: ChannelDomain::DOMAIN_1,
+        })
+    }
+}
+
+/// React Native `DeviceEventEmitter` / `NativeEventEmitter` and `MMKV`
+/// canary thresholds for Rung-2 pointer analysis (`64` catch-all writes,
 /// `8` dynamic-key writes).
 pub const RN_CHANNEL_CANARY_POLICY: ChannelCanaryPolicy = ChannelCanaryPolicy {
     max_exact_catchall_writes: 64,
@@ -40,22 +81,42 @@ const MMKV_HANDLE_METHODS: &[&str] = &[
 ];
 
 /// Build the whole-module React Native [`ReactiveModelIndex`] using a freshly
-/// constructed [`StaticLexEnvIndex`].
+/// constructed [`StaticLexEnvIndex`] and [`RnChannelDomains::default()`].
 #[must_use]
 pub fn build_rn_reactive_index(module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
     let lex_env = StaticLexEnvIndex::build(module, links);
     build_rn_reactive_index_with_lex_env(module, links, &lex_env)
 }
 
-/// Build the whole-module React Native [`ReactiveModelIndex`] reusing `lex_env`.
+/// Build the whole-module React Native [`ReactiveModelIndex`] reusing `lex_env`
+/// and [`RnChannelDomains::default()`].
 #[must_use]
 pub fn build_rn_reactive_index_with_lex_env(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
 ) -> ReactiveModelIndex {
+    build_rn_reactive_index_with_lex_env_and_channels(
+        module,
+        links,
+        lex_env,
+        RnChannelDomains::default(),
+    )
+}
+
+/// Build the whole-module React Native [`ReactiveModelIndex`] reusing `lex_env`
+/// and bound `channels`.
+#[must_use]
+pub fn build_rn_reactive_index_with_lex_env_and_channels(
+    module: &Module,
+    links: &ModuleLinkTable,
+    lex_env: &StaticLexEnvIndex,
+    channels: RnChannelDomains,
+) -> ReactiveModelIndex {
     let mut model =
         ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env);
+    let _ = model.channel_registry.register(RN_DEVICE_EVENT_CHANNEL);
+    let _ = model.channel_registry.register(RN_ASYNC_STORAGE_CHANNEL);
 
     // 1. Pre-intern/collect MMKV handle method symbols and host-injected `props`.
     for si in 0..module.sym.len() {
@@ -73,10 +134,16 @@ pub fn build_rn_reactive_index_with_lex_env(
 
     // 2. Discover MMKV handle allocations (`new MMKV(...)` / `createMMKV(...)`)
     //    and propagate handle values across `Mov` / `Phi` / `LexVar` / `ModuleVar`.
-    let mmkv_vals =
-        collect_mmkv_handle_values(module, links, lex_env, &mut model.channel_api_calls);
+    let mmkv_vals = collect_mmkv_handle_values(
+        module,
+        links,
+        lex_env,
+        channels.async_storage,
+        &mut model.channel_api_calls,
+    );
 
-    // 3. Classify `DeviceEventEmitter` / `NativeEventEmitter` (`DOMAIN_2`) and `MMKV` (`DOMAIN_3`) API calls.
+    // 3. Classify `DeviceEventEmitter` / `NativeEventEmitter` (`channels.device_event`)
+    //    and `MMKV` (`channels.async_storage`) API calls.
     let mut writer_sets: [BTreeSet<FuncId>; ChannelDomain::COUNT] =
         std::array::from_fn(|_| BTreeSet::new());
     let mut dyn_writer_sets: [BTreeSet<FuncId>; ChannelDomain::COUNT] =
@@ -135,7 +202,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                                     &mut dyn_write_counts,
                                     iid,
                                     fid,
-                                    ChannelDomain::DOMAIN_2,
+                                    channels.device_event,
                                     key,
                                     val,
                                 );
@@ -166,7 +233,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                                     &mut dyn_write_counts,
                                     iid,
                                     fid,
-                                    ChannelDomain::DOMAIN_3,
+                                    channels.async_storage,
                                     key,
                                     val,
                                 );
@@ -178,12 +245,12 @@ pub fn build_rn_reactive_index_with_lex_env(
                             if let Some(&kv) = args.first() {
                                 let key = resolve_key(kv);
                                 if key.is_none() {
-                                    has_dyn_read[ChannelDomain::DOMAIN_3.idx()] = true;
+                                    has_dyn_read[channels.async_storage.idx()] = true;
                                 }
                                 model.channel_api_calls.insert(
                                     iid,
                                     ChannelApiCall::Read {
-                                        domain: ChannelDomain::DOMAIN_3,
+                                        domain: channels.async_storage,
                                         key,
                                     },
                                 );
@@ -233,7 +300,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                                     &mut dyn_write_counts,
                                     iid,
                                     fid,
-                                    ChannelDomain::DOMAIN_3,
+                                    channels.async_storage,
                                     key,
                                     val,
                                 );
@@ -243,12 +310,12 @@ pub fn build_rn_reactive_index_with_lex_env(
                             if let Some(&kv) = args.first() {
                                 let key = resolve_key(kv);
                                 if key.is_none() {
-                                    has_dyn_read[ChannelDomain::DOMAIN_3.idx()] = true;
+                                    has_dyn_read[channels.async_storage.idx()] = true;
                                 }
                                 model.channel_api_calls.insert(
                                     iid,
                                     ChannelApiCall::Read {
-                                        domain: ChannelDomain::DOMAIN_3,
+                                        domain: channels.async_storage,
                                         key,
                                     },
                                 );
@@ -288,7 +355,7 @@ pub fn build_rn_reactive_index_with_lex_env(
                         iid,
                         CandChannelHandleCall {
                             func: fid,
-                            domain: ChannelDomain::DOMAIN_3,
+                            domain: channels.async_storage,
                             load_inst: load_iid,
                             recv,
                             method_sym: *name,
@@ -366,6 +433,7 @@ pub(crate) fn collect_mmkv_handle_values(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
+    storage_domain: ChannelDomain,
     channel_api_calls: &mut BTreeMap<InstId, ChannelApiCall>,
 ) -> HashSet<ValueId> {
     let mut handle_vals: HashSet<ValueId> = HashSet::new();
@@ -407,7 +475,7 @@ pub(crate) fn collect_mmkv_handle_values(
                             channel_api_calls.insert(
                                 iid,
                                 ChannelApiCall::NewHandle {
-                                    domain: ChannelDomain::DOMAIN_3,
+                                    domain: storage_domain,
                                     init_obj: None,
                                 },
                             );

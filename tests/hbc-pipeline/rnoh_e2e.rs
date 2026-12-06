@@ -1,83 +1,15 @@
 //! End-to-end hybrid RNOH `.hap` (`ets/modules.abc` + `resources/rawfile/bundle.harmony.js`)
-//! cross-crate integration gate across `erek-pkg`, `erek-{abc,hbc}-file`,
-//! `erek-{abc,hbc}-lift`, `erek-model-rnoh`, `erek-decompile`, `erek-opt`, and
-//! `erek-{abc,hbc}-lower` (`#111`, `ADR-26` §3).
+//! cross-crate integration gate across `erek-pkg`, `erek-{abc,hbc}`,
+//! `erek-{abc,hbc}-ir`, `erek-analysis::bridge`, `CompositePlatform`,
+//! `erek-decompile`, and `erek-opt` (`#111`, `#125`, `ADR-26` §3, `ADR-27`).
 
+use crate::rnoh_common::{build_stored_zip, link_rnoh_modules, rnoh_preset, run_rnoh_taint};
 use erek_abc::pandasm::parse_file;
 use erek_decompile::{EmitOptions, decompile_module};
 use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg};
 use erek_hbc_ir::lower::lower_to_hbc_v99;
 use erek_ir::verify::verify_module;
-use erek_model_rnoh::{
-    discover_rnoh_from_hap_bytes, link_rnoh_modules, rnoh_preset, run_rnoh_taint,
-};
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut cd = Vec::new();
-    for &(name, data) in entries {
-        let local_off = out.len() as u32;
-        let crc = crc32_ieee(data);
-        let len = data.len() as u32;
-        let nb = name.as_bytes();
-        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(nb);
-        out.extend_from_slice(data);
-
-        cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-        cd.extend_from_slice(&20u16.to_le_bytes());
-        cd.extend_from_slice(&20u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&crc.to_le_bytes());
-        cd.extend_from_slice(&len.to_le_bytes());
-        cd.extend_from_slice(&len.to_le_bytes());
-        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&local_off.to_le_bytes());
-        cd.extend_from_slice(nb);
-    }
-    let cd_off = out.len() as u32;
-    let cd_len = cd.len() as u32;
-    out.extend_from_slice(&cd);
-    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    out.extend_from_slice(&cd_len.to_le_bytes());
-    out.extend_from_slice(&cd_off.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
-}
+use erek_pkg::unpack_and_partition;
 
 #[test]
 fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
@@ -243,8 +175,8 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
         ("resources/rawfile/bundle.harmony.js", &hbc_bytes),
     ]);
 
-    let (pkg_mods, layout) = discover_rnoh_from_hap_bytes(&hap_bytes).expect("unpack RNOH hap");
-    assert!(layout.is_hybrid_rnoh());
+    let (pkg_mods, layout) = unpack_and_partition(&hap_bytes).expect("unpack RNOH hap");
+    assert!(layout.is_hybrid_abc_hbc());
     assert_eq!(layout.abc_indices.len(), 1);
     assert_eq!(layout.hbc_indices.len(), 1);
 
@@ -278,7 +210,7 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
     assert!(verify_module(&linked_ir).is_ok());
     assert!(
         link_rep
-            .linked_turbo_modules
+            .linked_bridge_modules
             .contains(&"BridgeNav".to_owned())
     );
     assert!(

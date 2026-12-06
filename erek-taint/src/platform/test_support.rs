@@ -19,8 +19,8 @@ use erek_ir::{
 };
 
 use super::{
-    EmptyPlatformNameRules, PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx,
-    TaintPlatformModel,
+    AnalysisPlatform, EmptyPlatformNameRules, PlatformNameRules, ReactiveTaintBuildCtx,
+    ReactiveTaintViewCtx, TaintPlatformModel,
 };
 use crate::reactive::ReactiveTaintIndex;
 use crate::summary::Summary;
@@ -345,13 +345,7 @@ impl TestHostModel {
     }
 }
 
-impl TaintPlatformModel for TestHostModel {
-    fn name_rules(&self) -> &dyn PlatformNameRules {
-        self.name_rules
-            .as_deref()
-            .unwrap_or(&EmptyPlatformNameRules)
-    }
-
+impl AnalysisPlatform for TestHostModel {
     fn plan_entry(
         &self,
         module: &Module,
@@ -564,6 +558,14 @@ impl TaintPlatformModel for TestHostModel {
             hook(module, links, &mut rm);
         }
         rm
+    }
+}
+
+impl TaintPlatformModel for TestHostModel {
+    fn name_rules(&self) -> &dyn PlatformNameRules {
+        self.name_rules
+            .as_deref()
+            .unwrap_or(&EmptyPlatformNameRules)
     }
 
     fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {

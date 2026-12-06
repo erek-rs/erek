@@ -66,7 +66,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path oracles/abc-cpp/Cargo.toml --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p erek-model-ohos --all-targets --locked -- -D warnings
       - run: cargo clippy -p erek-model-ohos --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo clippy -p erek-model-ohos --all-targets --no-default-features --features analysis --locked -- -D warnings
+      - run: cargo clippy -p erek-model-ohos --all-targets --no-default-features --features decompile --locked -- -D warnings
+      - run: cargo clippy -p erek-model-rn --all-targets --locked -- -D warnings
+      - run: cargo clippy -p erek-model-rn --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo clippy -p erek-model-rn --all-targets --no-default-features --features analysis --locked -- -D warnings
+      - run: cargo clippy -p erek-model-rn --all-targets --no-default-features --features decompile --locked -- -D warnings
       - run: cargo check --workspace --all-targets --no-default-features --locked
       - run: cargo clippy --manifest-path oracles/abc-cpp/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Build docs with -D warnings
@@ -102,6 +109,7 @@ jobs:
           cargo +1.88 check --workspace --locked
           cargo +1.88 check --workspace --no-default-features --locked
           cargo +1.88 check -p erek-model-ohos --no-default-features --locked
+          cargo +1.88 check -p erek-model-rn --no-default-features --locked
       - name: Verify crates.io packaging on publishable crates
         run: cargo +stable package --locked --no-verify -p erek-pkg -p erek-abc -p erek-hbc -p erek-ir -p erek-abc-ir -p erek-hbc-ir -p erek
       - name: Lint, build & pytest bindings/erek-py abi3 wheel
@@ -165,7 +173,7 @@ jobs:
         run: |
           cargo test --doc --locked \
             -p erek-abc -p erek-hbc -p erek-pkg
-          cargo nextest run -p erek-cli -p erek-model-ohos --no-default-features --locked
+          cargo nextest run -p erek-cli -p erek-model-ohos -p erek-model-rn --no-default-features --locked
           cargo nextest run --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
       - name: cargo nextest (i686-linux)
         if: matrix.target == 'i686-unknown-linux-gnu'
@@ -215,7 +223,7 @@ jobs:
           cargo test --locked --target armv7-unknown-linux-gnueabihf
           -p erek-workspace -p erek -p erek-abc -p erek-hbc
           -p erek-pkg -p erek-ir -p erek-hbc-ir
-          -p erek-model-rn -p erek-model-rnoh -p erek-cli
+          -p erek-model-rn -p erek-cli
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
@@ -530,13 +538,16 @@ jobs:
             --skip hermes_lift_oracle \
             --skip hermes_lower_oracle
           cargo llvm-cov report --release --lcov --output-path lcov-front.info
-      - name: "Collect coverage (middle: ir + opt + analysis + taint + model-ohos + model-rn + model-rnoh)"
+      - name: "Collect coverage (middle: ir + opt + analysis + taint + model-ohos + model-rn)"
         if: matrix.lane == 'middle'
         run: |
           set -euo pipefail
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --release --locked \
-            -p erek-ir -p erek-opt -p erek-analysis -p erek-taint -p erek-model-rn -p erek-model-rnoh \
+            -p erek-ir -p erek-opt -p erek-analysis -p erek-taint \
+            --lib --tests
+          cargo llvm-cov --no-report --release --locked \
+            -p erek-model-rn --features decompile \
             --lib --tests
           cargo llvm-cov --no-report --release --locked \
             -p erek-model-ohos --features decompile \

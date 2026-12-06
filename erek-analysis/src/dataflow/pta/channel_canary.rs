@@ -1,6 +1,6 @@
 //! Thresholded canary engine for mega-scale storage channel
-//! buckets (`All(Domain0..Domain3)`, `Dyn(Domain0..Domain3)` — `8` groups,
-//! `16` `(group, is_recorded)` views packed in a 2-byte `u16` membership mask).
+//! buckets (`All(0..16)`, `Dyn(0..16)` — `32` groups, `64` `(group, is_recorded)`
+//! views packed in an 8-byte `u64` membership mask).
 //!
 //! Avoids bipartite `M × K` points-to blowups on both `ObjLoc::ChannelCatchAll`
 //! (`> 64` write sites) and `ObjLoc::WildcardChannel` (`> 8` dynamic-key write
@@ -19,7 +19,7 @@ use super::scan::is_numeric_prop_sym;
 use super::solver::{FireStep, Pta};
 use super::{Handler, Obj, ObjLoc, Ptr, Read, Slot};
 
-/// Canary group identity for thresholded storage buckets (`8` groups total).
+/// Canary group identity for thresholded storage buckets (`32` groups total).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct StorageCanaryGroup {
     pub(super) ch: ChannelDomain,
@@ -28,46 +28,31 @@ pub(super) struct StorageCanaryGroup {
 }
 
 impl StorageCanaryGroup {
-    /// Total number of `(ChannelDomain, is_dyn_only)` canary groups (`8`).
+    /// Total number of `(ChannelDomain, is_dyn_only)` canary groups (`32`).
     pub(super) const COUNT: usize = ChannelDomain::COUNT * 2;
 
-    /// Total number of `(StorageCanaryGroup, is_recorded)` canary views (`16`).
+    /// Total number of `(StorageCanaryGroup, is_recorded)` canary views (`64`).
     pub(super) const VIEW_COUNT: usize = Self::COUNT * 2;
 
-    pub(super) const ALL: [Self; Self::COUNT] = [
-        Self {
+    pub(super) const ALL: [Self; Self::COUNT] = {
+        let mut arr = [Self {
             ch: ChannelDomain::DOMAIN_0,
             is_dyn_only: false,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_1,
-            is_dyn_only: false,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_2,
-            is_dyn_only: false,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_3,
-            is_dyn_only: false,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_0,
-            is_dyn_only: true,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_1,
-            is_dyn_only: true,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_2,
-            is_dyn_only: true,
-        },
-        Self {
-            ch: ChannelDomain::DOMAIN_3,
-            is_dyn_only: true,
-        },
-    ];
+        }; Self::COUNT];
+        let mut i = 0;
+        while i < ChannelDomain::COUNT {
+            arr[i] = Self {
+                ch: ChannelDomain::ALL[i],
+                is_dyn_only: false,
+            };
+            arr[ChannelDomain::COUNT + i] = Self {
+                ch: ChannelDomain::ALL[i],
+                is_dyn_only: true,
+            };
+            i += 1;
+        }
+        arr
+    };
 
     #[inline]
     pub(super) const fn all_group(ch: ChannelDomain) -> Self {
@@ -236,16 +221,16 @@ impl<'m> Pta<'m> {
         is_recorded: bool,
         o: Obj,
     ) {
-        let mut target_mask: u16 = (1u16 << group.view_idx(false))
+        let mut target_mask: u64 = (1u64 << group.view_idx(false))
             | if is_recorded {
-                1u16 << group.view_idx(true)
+                1u64 << group.view_idx(true)
             } else {
                 0
             };
         for _ in 0..StorageCanaryGroup::VIEW_COUNT {
             let mut next = target_mask;
             for (vi, &views) in self.mega_storage_downstream_views.iter().enumerate() {
-                if (target_mask & (1u16 << vi)) != 0 {
+                if (target_mask & (1u64 << vi)) != 0 {
                     next |= views;
                 }
             }
@@ -259,7 +244,7 @@ impl<'m> Pta<'m> {
             Obj::Unknown => {}
             Obj::GlobalThis => {
                 for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-                    if (target_mask & (1u16 << vi)) == 0 || self.mega_storage_has_global_this[vi] {
+                    if (target_mask & (1u64 << vi)) == 0 || self.mega_storage_has_global_this[vi] {
                         continue;
                     }
                     self.mega_storage_has_global_this[vi] = true;
@@ -287,17 +272,17 @@ impl<'m> Pta<'m> {
                 match self.mega_canary_view(src_loc) {
                     Some(Ok((src_grp, src_rec))) => {
                         if src_grp != group {
-                            self.mega_storage_upstream_groups[group.idx()] |= 1u8 << src_grp.idx();
+                            self.mega_storage_upstream_groups[group.idx()] |= 1u32 << src_grp.idx();
                         }
                         let src_vi = src_grp.view_idx(src_rec);
                         let added_down = target_mask
                             & !self.mega_storage_downstream_views[src_vi]
-                            & !(1u16 << src_vi);
+                            & !(1u64 << src_vi);
                         if added_down != 0 {
                             self.mega_storage_downstream_views[src_vi] |= added_down;
                             if self.mega_storage_has_global_this[src_vi] {
                                 for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-                                    if (added_down & (1u16 << vi)) != 0
+                                    if (added_down & (1u64 << vi)) != 0
                                         && !self.mega_storage_has_global_this[vi]
                                     {
                                         self.mega_storage_has_global_this[vi] = true;
@@ -345,7 +330,7 @@ impl<'m> Pta<'m> {
                     }
                     Some(Err(src_grp)) => {
                         if src_grp != group {
-                            self.mega_storage_upstream_groups[group.idx()] |= 1u8 << src_grp.idx();
+                            self.mega_storage_upstream_groups[group.idx()] |= 1u32 << src_grp.idx();
                         }
                         self.taint_mega_canary_deferred(src_grp);
                         self.taint_mega_canary_deferred(group);
@@ -361,15 +346,15 @@ impl<'m> Pta<'m> {
         }
     }
 
-    fn insert_mega_loc_into_views_deferred(&mut self, m_loc: ObjLoc, m_obj: Obj, target_mask: u16) {
+    fn insert_mega_loc_into_views_deferred(&mut self, m_loc: ObjLoc, m_obj: Obj, target_mask: u64) {
         let is_wrapper = self.wrapper_locs.contains(&m_loc);
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-            if (target_mask & (1u16 << vi)) == 0 || self.mega_storage_locs[vi].contains_key(&m_loc)
+            if (target_mask & (1u64 << vi)) == 0 || self.mega_storage_locs[vi].contains_key(&m_loc)
             {
                 continue;
             }
             self.mega_storage_locs[vi].insert(m_loc, m_obj);
-            *self.mega_loc_membership.entry(m_loc).or_insert(0) |= 1u16 << vi;
+            *self.mega_loc_membership.entry(m_loc).or_insert(0) |= 1u64 << vi;
             if is_wrapper {
                 self.mega_storage_wrappers[vi].insert(m_loc);
                 let wget_dsts: Vec<Ptr> =
@@ -554,7 +539,7 @@ impl<'m> Pta<'m> {
             return;
         };
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-            if (mask & (1u16 << vi)) == 0 {
+            if (mask & (1u64 << vi)) == 0 {
                 continue;
             }
             match slot {
@@ -604,7 +589,7 @@ impl<'m> Pta<'m> {
             return;
         };
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-            if (mask & (1u16 << vi)) == 0 {
+            if (mask & (1u64 << vi)) == 0 {
                 continue;
             }
             let Some(&m_obj) = self.mega_storage_locs[vi].get(&loc) else {
@@ -627,7 +612,7 @@ impl<'m> Pta<'m> {
             return;
         };
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-            if (mask & (1u16 << vi)) == 0 {
+            if (mask & (1u64 << vi)) == 0 {
                 continue;
             }
             let Some(&m_obj) = self.mega_storage_locs[vi].get(&inst_loc) else {
@@ -672,11 +657,11 @@ impl<'m> Pta<'m> {
         group: StorageCanaryGroup,
         stack: &mut Vec<Obj>,
     ) {
-        let mut grp_mask = 1u8 << group.idx();
+        let mut grp_mask = 1u32 << group.idx();
         for _ in 0..StorageCanaryGroup::COUNT {
             let mut next = grp_mask;
             for (gi, &grp) in self.mega_storage_upstream_groups.iter().enumerate() {
-                if (grp_mask & (1u8 << gi)) != 0 {
+                if (grp_mask & (1u32 << gi)) != 0 {
                     next |= grp;
                 }
             }
@@ -686,7 +671,7 @@ impl<'m> Pta<'m> {
             grp_mask = next;
         }
         for gi in 0..StorageCanaryGroup::COUNT {
-            if (grp_mask & (1u8 << gi)) == 0 || self.mega_storage_tainted[gi] {
+            if (grp_mask & (1u32 << gi)) == 0 || self.mega_storage_tainted[gi] {
                 continue;
             }
             self.mega_storage_tainted[gi] = true;
@@ -707,11 +692,11 @@ impl<'m> Pta<'m> {
         group: StorageCanaryGroup,
         stack: &mut Vec<Obj>,
     ) {
-        let mut grp_mask = 1u8 << group.idx();
+        let mut grp_mask = 1u32 << group.idx();
         for _ in 0..StorageCanaryGroup::COUNT {
             let mut next = grp_mask;
             for (gi, &grp) in self.mega_storage_upstream_groups.iter().enumerate() {
-                if (grp_mask & (1u8 << gi)) != 0 {
+                if (grp_mask & (1u32 << gi)) != 0 {
                     next |= grp;
                 }
             }
@@ -721,7 +706,7 @@ impl<'m> Pta<'m> {
             grp_mask = next;
         }
         for gi in 0..StorageCanaryGroup::COUNT {
-            if (grp_mask & (1u8 << gi)) == 0 || self.mega_storage_activated[gi] {
+            if (grp_mask & (1u32 << gi)) == 0 || self.mega_storage_activated[gi] {
                 continue;
             }
             self.mega_storage_activated[gi] = true;

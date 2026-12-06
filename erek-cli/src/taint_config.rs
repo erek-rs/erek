@@ -53,10 +53,31 @@
 //! zero hits. Parse and validation failures are USER errors (exit 1)
 //! carrying the TOML position.
 
+use std::sync::{Arc, OnceLock};
+
+use erek_taint::platform::{CompositePlatform, TaintPlatformModel, apply_taint_config};
 use erek_taint::{Endpoint, SinkSpec, SourceSpec, Summary, TaintConfig};
 use serde::Deserialize;
 
 use crate::CliError;
+
+/// Shared channel-bound [`CompositePlatform`] pairing
+/// [`erek_model_ohos::ohos_bridge_host_platform_model`] and
+/// [`erek_model_rn::rn_platform_model`] with zero cross-model crate dependency.
+pub(crate) fn rnoh_composite_platform() -> &'static Arc<CompositePlatform> {
+    static PLATFORM: OnceLock<Arc<CompositePlatform>> = OnceLock::new();
+    PLATFORM.get_or_init(|| {
+        Arc::new(CompositePlatform::new(vec![
+            erek_model_ohos::ohos_bridge_host_platform_model(),
+            erek_model_rn::rn_platform_model(),
+        ]))
+    })
+}
+
+/// Shared [`TaintPlatformModel`] handle backed by [`rnoh_composite_platform`].
+pub(crate) fn rnoh_composite_model() -> Arc<dyn TaintPlatformModel> {
+    Arc::clone(rnoh_composite_platform()) as Arc<dyn TaintPlatformModel>
+}
 
 /// The default access-path k-limit (erek-analysis `DEFAULT_MAX_FIELD_CHAIN`).
 fn default_max_field_chain() -> usize {
@@ -276,7 +297,10 @@ pub fn apply_preset_by_name(config: &mut TaintConfig, preset: &str) -> Result<()
             Ok(())
         }
         "rnoh" => {
-            erek_model_rnoh::apply_rnoh_preset(config);
+            config.lifecycle_harness = true;
+            config.platform_model = Some(rnoh_composite_model());
+            apply_taint_config(config, &erek_model_ohos::ohos_preset());
+            apply_taint_config(config, &erek_model_rn::rn_preset());
             Ok(())
         }
         other => Err(CliError::User(format!(
@@ -403,11 +427,35 @@ mod tests {
         assert!(!rn_override.lifecycle_harness);
         assert!(rn_override.platform_model.is_some());
 
-        let rnoh_preset_cfg = parse("preset = \"rnoh\"").unwrap();
+        let mut rnoh_preset_cfg = parse("preset = \"rnoh\"").unwrap();
         assert!(rnoh_preset_cfg.lifecycle_harness);
-        assert!(rnoh_preset_cfg.platform_model.is_some());
-        assert!(!rnoh_preset_cfg.sources.is_empty());
-        assert!(!rnoh_preset_cfg.sinks.is_empty());
+        assert!(
+            rnoh_preset_cfg
+                .platform_model
+                .as_ref()
+                .is_some_and(|pm| Arc::ptr_eq(pm, &rnoh_composite_model()))
+        );
+        let shared_composite = Arc::clone(rnoh_composite_platform()) as Arc<dyn TaintPlatformModel>;
+        assert!(Arc::ptr_eq(&shared_composite, &rnoh_composite_model()));
+        assert!(
+            rnoh_composite_platform()
+                .name_rules()
+                .is_sdk_receiver_candidate("RNOHTurboModuleContext")
+        );
+        assert!(!rnoh_composite_platform().channel_registry().is_empty());
+        assert!(rnoh_preset_cfg.sources.len() >= preset_only.sources.len());
+        assert!(rnoh_preset_cfg.sources.len() >= rn_preset_cfg.sources.len());
+        assert!(rnoh_preset_cfg.sinks.len() >= preset_only.sinks.len());
+        assert!(rnoh_preset_cfg.sinks.len() >= rn_preset_cfg.sinks.len());
+        let (src_len, sink_len, sum_len) = (
+            rnoh_preset_cfg.sources.len(),
+            rnoh_preset_cfg.sinks.len(),
+            rnoh_preset_cfg.extra_summaries.len(),
+        );
+        apply_preset_by_name(&mut rnoh_preset_cfg, "rnoh").unwrap();
+        assert_eq!(rnoh_preset_cfg.sources.len(), src_len);
+        assert_eq!(rnoh_preset_cfg.sinks.len(), sink_len);
+        assert_eq!(rnoh_preset_cfg.extra_summaries.len(), sum_len);
 
         let bad = parse("preset = \"bogus\"").unwrap_err();
         assert_eq!(bad.exit_code(), 1);

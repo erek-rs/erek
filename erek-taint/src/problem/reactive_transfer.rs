@@ -753,6 +753,16 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
+        for (&call_iid, dw) in &self.reactive.declare_watch_calls {
+            let uses = self.reactive.lazy_pop_uses.entry(call_iid).or_default();
+            for v in [dw.recv_this, dw.prop_arg] {
+                if !value_is_defined_after_in_same_block(self.module, v, call_iid)
+                    && !uses.contains(&v)
+                {
+                    uses.push(v);
+                }
+            }
+        }
         for (&call_iid, writes) in &self.reactive.channel_write_calls {
             let uses = self.reactive.lazy_pop_uses.entry(call_iid).or_default();
             for &(csym, val_v) in writes {
@@ -1187,4 +1197,34 @@ impl<'m> TaintProblem<'m> {
         }
         true
     }
+}
+
+fn value_is_defined_after_in_same_block(module: &Module, val: ValueId, at_inst: InstId) -> bool {
+    let Some(ValueDef::Inst(def_iid)) = module.value(val).map(|v| v.def) else {
+        return false;
+    };
+    if def_iid == at_inst {
+        return true;
+    }
+    let Some(call_bb) = module.inst(at_inst).map(|i| i.block) else {
+        return false;
+    };
+    let Some(def_bb) = module.inst(def_iid).map(|i| i.block) else {
+        return false;
+    };
+    if call_bb != def_bb {
+        return false;
+    }
+    let Some(bb) = module.block(call_bb) else {
+        return false;
+    };
+    let mut seen_call = false;
+    for &iid in &bb.insts {
+        if iid == at_inst {
+            seen_call = true;
+        } else if iid == def_iid {
+            return seen_call;
+        }
+    }
+    false
 }

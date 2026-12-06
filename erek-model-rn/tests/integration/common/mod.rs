@@ -218,6 +218,10 @@ impl IrTestBuilder {
         .1
     }
 
+    pub fn load_prop_dyn(&mut self, block: BlockId, obj: ValueId, key: ValueId) -> ValueId {
+        self.emit_val(block, Op::LoadPropDyn { object: obj, key }).1
+    }
+
     pub fn load_idx(&mut self, block: BlockId, obj: ValueId, idx: u32) -> ValueId {
         let idx_v = self.const_i32(block, idx);
         self.emit_val(

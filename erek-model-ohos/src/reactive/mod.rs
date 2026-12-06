@@ -14,7 +14,7 @@ mod wrappers;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
-    ChannelCanaryPolicy, ChannelDomain, DataSourceMethodKind, ReactiveModelIndex,
+    ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, DataSourceMethodKind, ReactiveModelIndex,
 };
 use erek_analysis::dataflow::const_strings::{is_nullish_val, peel_movs_and_hole_checks};
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
@@ -29,7 +29,52 @@ use self::view_methods::{
 };
 use self::wrappers::{ScannedWrappersAndUi, scan_wrappers_and_ui_calls};
 
-/// OpenHarmony `AppStorage` (`DOMAIN_0`) and `LocalStorage` (`DOMAIN_1`) canary
+/// Logical channel name for OpenHarmony `AppStorage` in [`ChannelRegistry`].
+pub const OHOS_APP_STORAGE_CHANNEL: &str = "ohos.app_storage";
+
+/// Logical channel name for OpenHarmony `LocalStorage` in [`ChannelRegistry`].
+pub const OHOS_LOCAL_STORAGE_CHANNEL: &str = "ohos.local_storage";
+
+/// Bound [`ChannelDomain`] slots for OpenHarmony `AppStorage` and `LocalStorage`
+/// (`ADR-27`, `#125`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OhosChannelDomains {
+    /// [`ChannelDomain`] slot assigned to `AppStorage` ([`OHOS_APP_STORAGE_CHANNEL`]).
+    pub app_storage: ChannelDomain,
+    /// [`ChannelDomain`] slot assigned to `LocalStorage` ([`OHOS_LOCAL_STORAGE_CHANNEL`]).
+    pub local_storage: ChannelDomain,
+}
+
+impl OhosChannelDomains {
+    /// Default standalone OpenHarmony channel assignment (`DOMAIN_0` for `AppStorage`,
+    /// `DOMAIN_1` for `LocalStorage`).
+    pub const DEFAULT: Self = Self {
+        app_storage: ChannelDomain::DOMAIN_0,
+        local_storage: ChannelDomain::DOMAIN_1,
+    };
+
+    /// Allocate (or reuse) [`OHOS_APP_STORAGE_CHANNEL`] and [`OHOS_LOCAL_STORAGE_CHANNEL`]
+    /// in `registry`, returning `None` if `registry` lacks sufficient free slots.
+    pub fn allocate(registry: &mut ChannelRegistry) -> Option<Self> {
+        let mut next = registry.clone();
+        let app_storage = next.register(OHOS_APP_STORAGE_CHANNEL)?;
+        let local_storage = next.register(OHOS_LOCAL_STORAGE_CHANNEL)?;
+        *registry = next;
+        Some(Self {
+            app_storage,
+            local_storage,
+        })
+    }
+}
+
+impl Default for OhosChannelDomains {
+    fn default() -> Self {
+        let mut registry = ChannelRegistry::new();
+        Self::allocate(&mut registry).unwrap_or(Self::DEFAULT)
+    }
+}
+
+/// OpenHarmony `AppStorage` and `LocalStorage` canary
 /// thresholds for Rung-2 pointer analysis (`64` catch-all writes, `8` dynamic-key writes).
 pub const OHOS_CHANNEL_CANARY_POLICY: ChannelCanaryPolicy = ChannelCanaryPolicy {
     max_exact_catchall_writes: 64,
@@ -130,6 +175,25 @@ pub fn build_ohos_reactive_index_with_lex_env(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
+) -> ReactiveModelIndex {
+    build_ohos_reactive_index_with_lex_env_and_channels(
+        module,
+        links,
+        lex_env,
+        OhosChannelDomains::default(),
+        false,
+    )
+}
+
+/// Build the whole-module OpenHarmony / ArkUI [`ReactiveModelIndex`] reusing `lex_env`,
+/// bound `channels`, and optional hybrid `bridge_host` field-injection gating.
+#[must_use]
+pub fn build_ohos_reactive_index_with_lex_env_and_channels(
+    module: &Module,
+    links: &ModuleLinkTable,
+    lex_env: &StaticLexEnvIndex,
+    channels: OhosChannelDomains,
+    bridge_host: bool,
 ) -> ReactiveModelIndex {
     let mut global_written_syms: HashSet<Sym> = HashSet::new();
     let mut has_dyn_global_store = false;
@@ -508,6 +572,7 @@ pub fn build_ohos_reactive_index_with_lex_env(
         &explicit_global_written_syms,
         &val_cls,
         &view_class_sites,
+        channels,
         &mut acc_state,
     );
     let finalized = finalize_bridges_and_escaped_views(
@@ -523,6 +588,7 @@ pub fn build_ohos_reactive_index_with_lex_env(
         &val_cls,
         &observed_decorator_calls,
         &carrier_insts,
+        channels,
         &mut acc_state,
         &mut wrap_state,
     );
@@ -585,6 +651,19 @@ pub fn build_ohos_reactive_index_with_lex_env(
             }
         }
     }
+    if bridge_host
+        && (module.sym.get("UITurboModule").is_some()
+            || module.sym.get("AnyThreadTurboModule").is_some()
+            || module.sym.get("TurboModule").is_some()
+            || module.sym.get("rnInstance").is_some())
+    {
+        for prop_name in ["ctx", "uiAbilityContext", "abilityContext", "rnInstance"] {
+            if let Some(sym) = module.sym.get(prop_name) {
+                host_injected_inst_props.insert(sym);
+                host_lifecycle_base_props.insert(sym);
+            }
+        }
+    }
 
     let mut entry_set: BTreeSet<FuncId> = BTreeSet::new();
     for comp in crate::lifecycle::discover_components(module, links, None) {
@@ -598,8 +677,12 @@ pub fn build_ohos_reactive_index_with_lex_env(
     let view_channel_handle_loads: HashMap<InstId, ChannelDomain> = sdk_and_storage
         .view_local_storage_loads
         .into_iter()
-        .map(|iid| (iid, ChannelDomain::DOMAIN_1))
+        .map(|iid| (iid, channels.local_storage))
         .collect();
+
+    let mut channel_registry = ChannelRegistry::new();
+    let _ = channel_registry.register(OHOS_APP_STORAGE_CHANNEL);
+    let _ = channel_registry.register(OHOS_LOCAL_STORAGE_CHANNEL);
 
     let has_any_dyn_channel_read = sdk_and_storage.has_any_dyn_storage_read;
     let channel_write_site_count = sdk_and_storage.storage_write_site_count;
@@ -670,6 +753,7 @@ pub fn build_ohos_reactive_index_with_lex_env(
         host_injected_inst_props,
         host_lifecycle_base_props,
         lifecycle_entry_funcs,
+        channel_registry,
         const_strings: sdk_and_storage.const_strings,
     };
     model.rebuild_derived_tables();

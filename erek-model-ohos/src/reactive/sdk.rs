@@ -21,6 +21,7 @@ use erek_ir::{
 
 use crate::ohmurl::OhmUrl;
 
+use super::OhosChannelDomains;
 use super::view_methods::{
     is_arkui_core_global_ident, is_global_obj_val, is_ohos_lifecycle_sdk_base_name,
     resolve_clean_sdk_ident, view_hierarchy_defines_member_in,
@@ -32,6 +33,7 @@ pub(super) struct SdkStorageCtx<'a> {
     pub(super) module: &'a Module,
     pub(super) links: &'a ModuleLinkTable,
     pub(super) lex_env: &'a StaticLexEnvIndex,
+    pub(super) channels: OhosChannelDomains,
     pub(super) explicit_global_written_syms: &'a HashSet<Sym>,
     pub(super) sdk_ident_carriers: &'a HashMap<ValueId, String>,
     pub(super) class_sites_ordered: &'a [(InstId, FuncId, FuncId, Option<ValueId>)],

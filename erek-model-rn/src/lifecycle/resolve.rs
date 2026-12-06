@@ -15,7 +15,7 @@ use crate::metro::{
     classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
     peel_closure_func, peel_interop_wrapper_val, sym_str,
 };
-use crate::taint::names::{normalize_rn_specifier, rn_canonical_import_alias};
+use crate::specifier::{normalize_rn_specifier, rn_canonical_import_alias};
 
 #[derive(Clone, Debug)]
 pub(super) struct ClassDefSummary {

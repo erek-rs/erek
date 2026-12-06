@@ -41,10 +41,10 @@ pub use closed_dispatch::{
 };
 pub use reactive::{
     AttachedClassAccessor, CandChannelHandleCall, CandChannelOp, ChannelApiCall,
-    ChannelCanaryPolicy, ChannelDomain, ContextProvideSite, DYNAMIC_CONTEXT_CHANNEL_SYM,
-    DataSourceIterCall, DataSourceMethodKind, DeclareWatchCall, ReactiveAccessorBridge,
-    ReactiveModelIndex, ReactiveWrapperKind, ViewParamSyncCall, ViewRenderCall, WrapperCallSite,
-    WrapperMethodOp, WrapperMethodSite,
+    ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, ContextProvideSite,
+    DYNAMIC_CONTEXT_CHANNEL_SYM, DataSourceIterCall, DataSourceMethodKind, DeclareWatchCall,
+    ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind, ViewParamSyncCall,
+    ViewRenderCall, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
 };
 
 /// The targets of one call site.

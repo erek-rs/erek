@@ -276,8 +276,9 @@ fn run_single_with_cfg(
 }
 
 /// Decode, lift, link all `modules` into one unified [`Module`] via
-/// [`erek_analysis::module_link::merge_ir_modules_owned_with_policy`], and run
-/// whole-application cross-module taint analysis.
+/// [`erek_analysis::module_link::merge_ir_modules_owned_with_policy`] (or
+/// [`erek_taint::platform::CompositePlatform::link_bridge_modules`] on hybrid
+/// `.abc` + `.hbc` inputs), and run whole-application cross-module taint analysis.
 pub fn report_linked(
     modules: &[InputModule],
     config: &TaintConfig,
@@ -292,7 +293,7 @@ pub fn report_linked(
     let uses_rnoh_preset = config
         .platform_model
         .as_ref()
-        .is_none_or(|pm| Arc::ptr_eq(pm, &erek_model_rnoh::rnoh_platform_model()));
+        .is_none_or(|pm| Arc::ptr_eq(pm, &crate::taint_config::rnoh_composite_model()));
     let is_hybrid_rnoh = has_abc && has_hbc && uses_rnoh_preset;
     if is_hybrid_rnoh {
         let mut manifests = Vec::new();
@@ -324,10 +325,11 @@ pub fn report_linked(
                 hbc_modules.push((m.name.clone(), ir));
             }
         }
-        let (merged_ir, _rnoh_rep) = erek_model_rnoh::link_rnoh_modules(abc_modules, hbc_modules);
+        let (merged_ir, _rnoh_rep) = crate::taint_config::rnoh_composite_platform()
+            .link_bridge_modules(abc_modules, hbc_modules);
         let mut run_cfg = config.clone();
         if run_cfg.platform_model.is_none() {
-            erek_model_rnoh::attach_rnoh_model(&mut run_cfg);
+            run_cfg.platform_model = Some(crate::taint_config::rnoh_composite_model());
         }
         if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
             run_cfg.manifest_json = Some(manifests.join("\n"));
@@ -432,7 +434,7 @@ pub(crate) fn report_linked_owned(
     let uses_rnoh_preset = config
         .platform_model
         .as_ref()
-        .is_none_or(|pm| Arc::ptr_eq(pm, &erek_model_rnoh::rnoh_platform_model()));
+        .is_none_or(|pm| Arc::ptr_eq(pm, &crate::taint_config::rnoh_composite_model()));
     let is_hybrid_rnoh = has_abc && has_hbc && uses_rnoh_preset;
     if is_hybrid_rnoh {
         let mut manifests = Vec::new();
@@ -472,12 +474,13 @@ pub(crate) fn report_linked_owned(
                 hbc_modules.push((name, ir));
             }
         }
-        let (merged_ir, _rnoh_rep) = erek_model_rnoh::link_rnoh_modules(abc_modules, hbc_modules);
+        let (merged_ir, _rnoh_rep) = crate::taint_config::rnoh_composite_platform()
+            .link_bridge_modules(abc_modules, hbc_modules);
         let linked_name = names.join("+");
         let linked_prov = provs.join(" + ");
         let mut run_cfg = config.clone();
         if run_cfg.platform_model.is_none() {
-            erek_model_rnoh::attach_rnoh_model(&mut run_cfg);
+            run_cfg.platform_model = Some(crate::taint_config::rnoh_composite_model());
         }
         if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
             run_cfg.manifest_json = Some(manifests.join("\n"));

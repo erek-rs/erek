@@ -30,7 +30,6 @@ members = [
     "erek-decompile",
     "erek-model-ohos",
     "erek-model-rn",
-    "erek-model-rnoh",
     "erek-pkg",
     "erek-cli",
 ]
@@ -77,7 +76,6 @@ erek-taint = { path = "erek-taint" }
 erek-decompile = { path = "erek-decompile" }
 erek-model-ohos = { path = "erek-model-ohos" }
 erek-model-rn = { path = "erek-model-rn" }
-erek-model-rnoh = { path = "erek-model-rnoh" }
 erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
 
 # (The root package has no runtime dependencies by design: it exists only
@@ -94,9 +92,8 @@ erek-opt = { workspace = true }
 erek-analysis = { workspace = true }
 erek-taint = { workspace = true }
 erek-decompile = { workspace = true }
-erek-model-ohos = { workspace = true, features = ["decompile"] }
-erek-model-rn = { workspace = true }
-erek-model-rnoh = { workspace = true }
+erek-model-ohos = { workspace = true, features = ["taint", "decompile"] }
+erek-model-rn = { workspace = true, features = ["taint", "decompile"] }
 erek-hbc = { workspace = true }
 erek-hbc-ir = { workspace = true }
 erek-pkg = { workspace = true }

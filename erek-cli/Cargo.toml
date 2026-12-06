@@ -34,9 +34,8 @@ erek-opt.workspace = true
 erek-analysis.workspace = true
 erek-taint.workspace = true
 erek-decompile.workspace = true
-erek-model-ohos = { workspace = true, features = ["decompile"] }
-erek-model-rn.workspace = true
-erek-model-rnoh.workspace = true
+erek-model-ohos = { workspace = true, features = ["taint", "decompile"] }
+erek-model-rn = { workspace = true, features = ["taint", "decompile"] }
 rayon.workspace = true
 toml.workspace = true
 

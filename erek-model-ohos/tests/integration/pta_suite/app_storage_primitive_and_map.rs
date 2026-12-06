@@ -378,7 +378,8 @@ fn ohos_reactive_index_populates_domains_0_and_1_leaving_2_and_3_empty() {
 
     let links = ohos_links(&m);
     let idx = build_ohos_reactive_index(&m, &links);
-    assert_eq!(ChannelDomain::COUNT, 4);
+    assert_eq!(ChannelDomain::MAX_DOMAINS, 16);
+    assert_eq!(ChannelDomain::COUNT, 16);
 
     // `DOMAIN_0` (`AppStorage`) records the constant-key writer.
     assert_eq!(
@@ -412,8 +413,8 @@ fn ohos_reactive_index_populates_domains_0_and_1_leaving_2_and_3_empty() {
     assert_eq!(idx.channel_write_site_count(ChannelDomain::DOMAIN_1), 0);
     assert_eq!(idx.dyn_channel_write_site_count(ChannelDomain::DOMAIN_1), 0);
 
-    // `DOMAIN_2` and `DOMAIN_3` remain completely empty in `erek-model-ohos`.
-    for dom in [ChannelDomain::DOMAIN_2, ChannelDomain::DOMAIN_3] {
+    // `DOMAIN_2`..`DOMAIN_15` remain completely empty in `erek-model-ohos`.
+    for &dom in &ChannelDomain::ALL[2..] {
         assert!(idx.all_channel_writer_funcs(dom).is_empty());
         assert!(idx.dyn_channel_writer_funcs(dom).is_empty());
         assert!(idx.channel_writer_funcs_by_key[dom.idx()].is_empty());

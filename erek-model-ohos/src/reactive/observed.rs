@@ -13,6 +13,7 @@ use erek_analysis::dataflow::{StaticLexEnvIndex, peel_movs};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
+use super::OhosChannelDomains;
 use super::accessors::CollectedAccessors;
 use super::sdk::IndexedSdkAndStorage;
 use super::storage::index_sdk_super_and_storage;
@@ -46,6 +47,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
     val_cls: &HashMap<ValueId, Vec<InstId>>,
     observed_decorator_calls: &HashSet<InstId>,
     carrier_insts: &[(ClassId, InstId)],
+    channels: OhosChannelDomains,
     acc_state: &mut CollectedAccessors,
     wrap_state: &mut ScannedWrappersAndUi,
 ) -> FinalizedBridgesAndViews {
@@ -137,6 +139,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
         module,
         links,
         lex_env,
+        channels,
         explicit_global_written_syms,
         sdk_ident_carriers,
         class_sites_ordered,

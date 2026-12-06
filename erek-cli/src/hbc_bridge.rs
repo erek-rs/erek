@@ -1,11 +1,11 @@
 //! Shared Meta Hermes (`.hbc` `v84`–`v99`) decode, forensic stubbing, SSA lifting,
-//! and React Native Metro `--split-modules` policy helpers (`#110`, `#111`, `ADR-26` §3).
+//! and React Native Metro `--split-modules` policy re-export (`#110`, `#111`, `ADR-26` §3, `ADR-27`).
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use erek_decompile::SplitPathPolicy;
 use erek_hbc::isa::{DecodedInst, HbcOp, RawMnemonic, Reg};
+pub use erek_model_rn::RN_SPLIT_POLICY;
 
 use crate::input::InputModule;
 use crate::{CliError, ExecContext};
@@ -281,51 +281,3 @@ pub fn lift_module_owned(
         ctx,
     )
 }
-
-fn rn_extra_record_keys(record_name: &str, out: &mut Vec<String>) {
-    let peeled = erek_model_rn::peel_rn_logical_path(record_name);
-    if let Some(sub) = erek_model_rn::extract_rn_package_subpath(peeled) {
-        out.push(sub.to_string());
-        let stripped = erek_decompile::sugar::strip_known_ext(sub);
-        if stripped != sub {
-            out.push(stripped.to_string());
-        }
-        if let Some(idx_stem) = stripped.strip_suffix("/index") {
-            out.push(idx_stem.to_string());
-        }
-        if let Some(collapsed) = erek_model_rn::collapse_rn_package_subpath(sub) {
-            let col_stripped = erek_decompile::sugar::strip_known_ext(&collapsed).to_string();
-            if let Some(idx_stem) = col_stripped.strip_suffix("/index") {
-                out.push(idx_stem.to_string());
-            }
-            out.push(col_stripped);
-            out.push(collapsed);
-        }
-    }
-}
-
-fn rn_internal_bundle_lookup_keys(raw_spec: &str) -> Option<Vec<String>> {
-    if erek_model_rn::is_rn_external_sdk(raw_spec) {
-        return None;
-    }
-    let peeled = erek_model_rn::peel_rn_logical_path(raw_spec);
-    if peeled.is_empty() {
-        return None;
-    }
-    let stripped = erek_decompile::sugar::strip_known_ext(peeled);
-    let mut out = vec![peeled.to_string()];
-    if stripped != peeled {
-        out.push(stripped.to_string());
-    }
-    out.push(format!("{stripped}/index"));
-    Some(out)
-}
-
-/// React Native / Metro [`SplitPathPolicy`] for `erek decompile --split-modules`.
-pub const RN_SPLIT_POLICY: SplitPathPolicy = SplitPathPolicy {
-    strip_descriptor: erek_model_rn::strip_rn_descriptor,
-    is_external_sdk: erek_model_rn::is_rn_external_sdk,
-    peel_logical_path: erek_model_rn::peel_rn_logical_path,
-    extra_record_keys: rn_extra_record_keys,
-    internal_bundle_lookup_keys: rn_internal_bundle_lookup_keys,
-};

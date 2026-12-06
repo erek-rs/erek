@@ -1,6 +1,7 @@
 //! End-to-end Hermes (`.hbc` `v84`–`v99`) + React Native (`erek-model-rn`) +
-//! RNOH (`erek-model-rnoh`) cross-crate integration, offline corpus, `v99`
-//! rewrite parity, and `test262` Dream Gate suite (`#110`, `#111`).
+//! hybrid cross-VM bridge (`erek-analysis::bridge` + `CompositePlatform`)
+//! integration, offline corpus, `v99` rewrite parity, and `test262` Dream Gate
+//! suite (`#110`, `#111`, `#125`).
 //!
 //! Targets:
 //! - `e2e_synthetic`: hermetic L1 tests (synthesized `.apk`/`.ipa`/RNOH `.hap` + Metro `.hbc`
@@ -25,7 +26,11 @@ mod e2e_synthetic;
 mod hermes_file_oracle;
 mod hermes_lift_oracle;
 mod hermes_lower_oracle;
+mod rnoh_bridge_soundness;
+mod rnoh_common;
+mod rnoh_cross_bridge;
 mod rnoh_e2e;
+mod rnoh_hap_determinism;
 mod v99_rewrite_gate;
 
 pub(crate) fn hbc_corpus_root() -> PathBuf {
