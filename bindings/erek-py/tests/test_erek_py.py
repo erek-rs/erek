@@ -17,6 +17,28 @@ HBC_DELTA_HDR_V96 = (
     + (96).to_bytes(4, "little")
 )
 
+FOLDABLE_PA = b""".language ECMAScript
+
+.function any func_main_0(any a0, any a1, any a2) <static> {
+    ldai 19
+    sta v0
+    ldai 23
+    add2 0x0, v0
+    return
+}
+"""
+
+TAINT_PA = b""".language ECMAScript
+
+.function any func_main_0(any a0, any a1, any a2) <static> {
+    tryldglobalbyname 0x0, "SRC"
+    sta v0
+    tryldglobalbyname 0x1, "SINK"
+    callarg1 0x2, v0
+    returnundefined
+}
+"""
+
 
 def _make_zip(entries: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
@@ -97,7 +119,6 @@ def test_zip_inspection_and_module_extraction() -> None:
 
 
 def test_abc_and_hbc_isa_decoders() -> None:
-    # ArkCompiler v24 (`ldai 0x2a; return; returnundefined`) and legacy 0.0.0.2 (`nop`)
     ops = erek.decode_abc_bytecode(bytes([0x62, 0x2A, 0x00, 0x00, 0x00, 0x64, 0x65]))
     assert [op["mnemonic"] for op in ops] == ["ldai", "return", "returnundefined"]
     assert [op["offset"] for op in ops] == [0, 5, 6]
@@ -109,7 +130,6 @@ def test_abc_and_hbc_isa_decoders() -> None:
     with pytest.raises(ValueError):
         erek.decode_abc_bytecode(bytes([0x62, 0x2A]))  # truncated 4-byte imm
 
-    # Hermes v96 (`Mov r0, r1; Unreachable` & `LoadConstZero r0; Ret r0`) and v99
     hbc96_mov = erek.decode_hbc_bytecode(bytes([0x08, 0x00, 0x01, 0x00]))
     assert [i["mnemonic"] for i in hbc96_mov] == ["Mov", "Unreachable"]
 
@@ -121,3 +141,81 @@ def test_abc_and_hbc_isa_decoders() -> None:
 
     with pytest.raises(ValueError):
         erek.decode_hbc_bytecode(bytes([0x00]), version=77)
+
+
+def test_high_level_sdk_pipelines_end_to_end() -> None:
+    abc = erek.assemble_pa(FOLDABLE_PA, source_name="fold.pa", version="12.0.6.0", check=True)
+    assert erek.classify_payload(abc) == {"kind": "abc", "version": "12.0.6.0"}
+
+    info = erek.info_bytes(abc, source_name="fold.abc", verify=True)
+    assert info["format_version"] == "12.0.6.0"
+    assert info["verify"]["verdict"] == "ok"
+    assert info["counts"]["methods_with_body"] == 1
+
+    pa_out = erek.disassemble_bytes(abc, source_name="fold.abc")
+    assert b"func_main_0" in pa_out
+
+    js_text = erek.decompile_bytes(abc, source_name="fold.abc")
+    assert isinstance(js_text, str)
+    assert "func_main_0" in js_text
+
+    split_map = erek.decompile_bytes(abc, source_name="fold.abc", split_modules=True)
+    assert isinstance(split_map, dict)
+    assert len(split_map) >= 1
+
+    an = erek.analyze_bytes(
+        abc,
+        source_name="fold.abc",
+        callgraph=True,
+        dominators=True,
+        alias_rung=2,
+        jobs=2,
+    )
+    assert an["summary"]["functions"] == 1
+    assert an["summary"]["entry"] == "func_main_0"
+    assert an["pta"] is not None
+    assert an["callgraph"] is not None
+    assert an["dominators"] is not None
+
+    rw = erek.rewrite_bytes(abc, source_name="fold.abc", optimize=True, check=True, jobs=2)
+    assert rw["kind"] == "abc"
+    assert rw["stats"]["optimized_changed"] is True
+    assert "42" in erek.decompile_bytes(rw["data"], source_name="fold.abc")
+
+
+def test_high_level_taint_bytes_and_error_handling() -> None:
+    flow_abc = erek.assemble_pa(TAINT_PA, source_name="flow.pa", check=True)
+    hap = _make_zip(
+        {
+            "module.json": b'{"module":{"name":"entry","type":"entry"}}',
+            "ets/modules.abc": flow_abc,
+        }
+    )
+    toml_rules = """
+    [[sources]]
+    kind = "global_load"
+    name = "SRC"
+
+    [[sinks]]
+    kind = "call"
+    name = "SINK"
+    """
+    rep = erek.taint_bytes(
+        hap,
+        source_name="flow.hap",
+        preset="ohos",
+        config_toml=toml_rules,
+        module="entry",
+        jobs=2,
+    )
+    assert len(rep["hits"]) == 1
+    assert rep["hits"][0]["sink"] == "SINK"
+
+    assert erek.info_bytes(hap, source_name="flow.hap", module="entry")["module"] == "entry"
+
+    with pytest.raises(ValueError):
+        erek.taint_bytes(flow_abc)  # neither preset nor config_toml
+    with pytest.raises(ValueError):
+        erek.taint_bytes(flow_abc, preset="nonexistent")
+    with pytest.raises(ValueError):
+        erek.taint_bytes(flow_abc, preset="ohos", alias_rung=1, pta_budget=10)

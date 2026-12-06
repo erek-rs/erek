@@ -1,6 +1,6 @@
 [package]
 name = "erek"
-description = "EREK (ECMAScript Reverse Engineering Kit) — unified bytecode lifting, SSA IR, static taint analysis, and decompilation"
+description = "EREK (ECMAScript Reverse Engineering Kit) — unified zero-feature Rust SDK facade for .abc / .hbc bytecode lifting, SSA IR, static analysis, taint, rewriting, and decompilation"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -14,10 +14,22 @@ categories = ["compilers", "parser-implementations", "development-tools"]
 doctest = false
 
 [dependencies]
-erek-pkg = { version = "0.1.0-alpha.1", path = "../erek-pkg" }
-erek-abc = { version = "0.1.0-alpha.1", path = "../erek-abc" }
-erek-hbc = { version = "0.1.0-alpha.1", path = "../erek-hbc" }
-erek-ir = { version = "0.1.0-alpha.1", path = "../erek-ir" }
+erek-pkg.workspace = true
+erek-abc.workspace = true
+erek-hbc.workspace = true
+erek-ir.workspace = true
+erek-abc-ir.workspace = true
+erek-hbc-ir.workspace = true
+erek-opt.workspace = true
+erek-decompile.workspace = true
+erek-analysis.workspace = true
+erek-taint.workspace = true
+erek-model-ohos = { workspace = true, features = ["taint", "decompile"] }
+erek-model-rn = { workspace = true, features = ["taint", "decompile"] }
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

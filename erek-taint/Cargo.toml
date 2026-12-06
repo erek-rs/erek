@@ -4,6 +4,7 @@ description = "Interprocedural IFDS taint analysis on the SSA IR: access-path fa
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 version.workspace = true
 readme = "README.md"
 

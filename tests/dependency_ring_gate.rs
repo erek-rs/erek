@@ -11,7 +11,8 @@
 //!    `build` allowlist `&["erek-ir"]` while permitting container / pipeline
 //!    `[dev-dependencies]`).
 //! 3. Zero `erek-abc*` <-> `erek-hbc*` cross-pillar dependencies.
-//! 4. Zero upward edges from core crates into `erek-model-*` or `erek-cli`.
+//! 4. Zero upward edges from core/model crates into `erek` or `erek-cli`, and
+//!    `erek-cli` depends solely on `erek` across `normal`, `dev`, and `build`.
 //! 5. Only `erek-cli` may depend on `mimalloc` (`ADR-12`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,8 +49,22 @@ fn allowed_runtime_workspace_deps(pkg: &str) -> Option<&'static [&'static str]> 
         "erek-model-ohos" => &["erek-ir", "erek-analysis", "erek-taint", "erek-decompile"],
         "erek-model-rn" => &["erek-ir", "erek-analysis", "erek-taint", "erek-decompile"],
 
-        // Layer 5: Pure-Rust Top-Level Facade & Root Integration Harness
-        "erek" => &["erek-pkg", "erek-abc", "erek-hbc", "erek-ir"],
+        // Layer 5: Unified Zero-Feature Rust SDK Facade, Thin CLI & Root Harness (ADR-27, #125)
+        "erek" => &[
+            "erek-pkg",
+            "erek-abc",
+            "erek-hbc",
+            "erek-ir",
+            "erek-abc-ir",
+            "erek-hbc-ir",
+            "erek-opt",
+            "erek-decompile",
+            "erek-analysis",
+            "erek-taint",
+            "erek-model-ohos",
+            "erek-model-rn",
+        ],
+        "erek-cli" => &["erek"],
         "erek-workspace" => &[],
 
         _ => return None,
@@ -92,7 +107,7 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
             .expect("package.dependencies array");
 
         let allowed_opt = allowed_runtime_workspace_deps(name);
-        if name != "erek-cli" && allowed_opt.is_none() {
+        if allowed_opt.is_none() {
             violations.push(format!(
                 "[{name}] unlisted workspace crate; register its dependency ring in tests/dependency_ring_gate.rs"
             ));
@@ -135,11 +150,23 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
                 ));
             }
 
-            // Zero upward edges into `erek-cli` or `erek-workspace`.
+            // Zero upward edges into `erek`, `erek-cli`, or `erek-workspace`.
             if (dep_name == "erek-cli" || dep_name == "erek-workspace") && name != "erek-workspace"
             {
                 violations.push(format!(
                     "[{name}] forbidden upward dependency on `{dep_name}` ({kind})"
+                ));
+            }
+            if dep_name == "erek" && !matches!(name, "erek-cli" | "erek-workspace") {
+                violations.push(format!(
+                    "[{name}] forbidden upward dependency on SDK facade `erek` ({kind})"
+                ));
+            }
+
+            // ADR-27 (#125): `erek-cli` depends solely on `erek` across ALL edge kinds (`normal`, `dev`, `build`).
+            if name == "erek-cli" && dep_name != "erek" {
+                violations.push(format!(
+                    "[erek-cli] must depend solely on `erek`, found direct workspace dependency `{dep_name}` ({kind})"
                 ));
             }
 
@@ -177,13 +204,7 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
             }
 
             // Normal + Build ring check.
-            if name == "erek-cli" {
-                if dep_name == "erek-workspace" {
-                    violations.push(
-                        "[erek-cli] must not depend on root harness `erek-workspace`".to_owned(),
-                    );
-                }
-            } else if let Some(allowed) = allowed_opt
+            if let Some(allowed) = allowed_opt
                 && !allowed.contains(&dep_name)
             {
                 violations.push(format!(

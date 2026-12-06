@@ -1,6 +1,7 @@
 //! `analyze` tests over synthesized .abc files (zero binary fixtures).
 
 use crate::common;
+use erek::abc as erek_abc;
 use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg};
 use erek_abc::{AccessFlags, Builder, CodeEntity, Type};
 use erek_cli::analyze::{self, AnalyzeOptions};

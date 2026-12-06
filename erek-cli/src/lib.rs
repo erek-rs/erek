@@ -1,16 +1,14 @@
-//! erek-cli — the `erek` command-line binary (design/cli.md).
+//! erek-cli — thin terminal/clap/mimalloc binary shell over the unified `erek`
+//! SDK facade (`design/cli.md`, `ADR-27`, `#125`).
 //!
-//! Subcommands: `extract` (container → `.abc` files), `info` (file summary,
-//! `--verify`, `--json`), `dis` (`.abc` → pandasm `.pa`, byte-identical to
-//! `ark_disasm`), `asm` (pandasm `.pa` → `.abc`), `decompile` (`.abc` →
-//! `.js`/`.ts`), `rewrite` (`lift → [opt] → lower`), `analyze` (call-graph
-//! and dominator reports), and `taint` (TOML-configured IFDS taint analysis).
-//! All bytecode-consuming commands share the [`input`] layer: bare `.abc`
-//! and containers are sniffed by magic bytes, and multi-module containers
-//! require an explicit `--module` / `--all` choice.
+//! Subcommands: `extract` (container → `.abc`/`.hbc` files), `info` (file summary,
+//! `--verify`, `--json`), `dis` (`.abc` → pandasm `.pa`, `.hbc` → Hermes `.hasm`),
+//! `asm` (pandasm `.pa` → `.abc`), `decompile` (`.abc`/`.hbc` → `.js`/`.ts`/`.ets`),
+//! `rewrite` (`lift → [opt] → lower`), `analyze` (call-graph, PTA, and dominator
+//! reports), and `taint` (preset / TOML-configured IFDS taint analysis).
 //!
-//! Output conventions (design/cli.md §3): results on stdout, diagnostics on
-//! stderr, exit codes 0 ok / 1 user error / 2 tool error, no panics on data.
+//! Output conventions (`design/cli.md` §3): results on `stdout`, diagnostics on
+//! `stderr`, exit codes `0` ok / `1` user error / `2` tool error, no panics on data.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -29,17 +27,13 @@ pub mod taint;
 pub mod taint_config;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cli::{
     AnalyzeArgs, Command, DecompileArgs, DisArgs, ExtractArgs, InfoArgs, RewriteArgs, TaintArgs,
 };
 use decompile::DecompileOptions;
 use input::ModuleSelection;
-
-/// Worker thread stack size (8 MiB) for the CLI-owned Rayon thread pool.
-const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Execution toggles shared across subcommand handlers (`--forensic`, `--timings`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +42,16 @@ pub struct ExecContext {
     pub forensic: bool,
     /// Emit per-phase wall-clock timings to `stderr`.
     pub timings: bool,
+}
+
+impl ExecContext {
+    /// Project CLI [`ExecContext`] onto terminal-free [`erek::ExecOptions`].
+    #[must_use]
+    pub const fn exec_options(self) -> erek::ExecOptions {
+        erek::ExecOptions {
+            forensic: self.forensic,
+        }
+    }
 }
 
 /// Error channel of the CLI: user errors exit 1, tool errors exit 2.
@@ -70,6 +74,17 @@ impl CliError {
     }
 }
 
+impl From<erek::ErekError> for CliError {
+    fn from(err: erek::ErekError) -> Self {
+        let kind = err.kind();
+        let (erek::ErekError::User(msg) | erek::ErekError::Processing(msg)) = err;
+        match kind {
+            erek::ErrorKind::User => CliError::User(msg),
+            erek::ErrorKind::Processing => CliError::Tool(msg),
+        }
+    }
+}
+
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -79,6 +94,29 @@ impl std::fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
+
+/// [`erek::PipelineObserver`] forwarding forensic warnings and optional phase
+/// timings strictly to `stderr`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StderrObserver {
+    pub timings: bool,
+}
+
+impl erek::PipelineObserver for StderrObserver {
+    fn wants_timings(&self) -> bool {
+        self.timings
+    }
+
+    fn on_forensic_warning(&mut self, w: erek::ForensicWarning) {
+        write_stderr_fmt_line(format_args!("{}", w.format_line()));
+    }
+
+    fn on_phase_timing(&mut self, t: erek::PhaseTiming) {
+        if self.timings {
+            write_stderr_fmt_line(format_args!("{}", t.format_line()));
+        }
+    }
+}
 
 /// Map an I/O result from writing to `stdout`: `BrokenPipe` is treated as
 /// clean completion (`Ok(())`, exit 0 when piped into `head`, etc.), while any
@@ -169,108 +207,6 @@ pub fn write_stderr_fmt_line(args: std::fmt::Arguments<'_>) {
         .and_then(|()| std::io::Write::flush(&mut err));
 }
 
-/// Emit a single phase timing line strictly to `stderr` when `--timings` is active.
-pub(crate) fn log_timing(timings: bool, label: &str, phase: &str, elapsed: Duration) {
-    if timings {
-        write_stderr_fmt_line(format_args!(
-            "timing: {label}: {phase} {:.3}ms",
-            elapsed.as_secs_f64() * 1_000.0,
-        ));
-    }
-}
-
-/// Emit deterministic forensic decode warnings strictly to `stderr`.
-pub(crate) fn emit_forensic_diagnostics(
-    name: &str,
-    provenance: &str,
-    diagnostics: &[erek_abc::DecodeDiagnostic],
-) {
-    for d in diagnostics {
-        match d.offset {
-            Some(off) => write_stderr_fmt_line(format_args!(
-                "warning: {name} ({provenance}): forensic decode [{kind} @ {off:#x}]: {msg}",
-                kind = d.kind,
-                msg = d.message,
-            )),
-            None => write_stderr_fmt_line(format_args!(
-                "warning: {name} ({provenance}): forensic decode [{kind}]: {msg}",
-                kind = d.kind,
-                msg = d.message,
-            )),
-        }
-    }
-}
-
-/// Lazily decode `abc` (`MethodCode::Span` zero-copy bodies) in `Strict` or
-/// `Forensic` mode, emitting any forensic warnings and optional `decode` timing
-/// strictly to `stderr`.
-pub(crate) fn decode_abc_arc(
-    abc: Arc<[u8]>,
-    name: &str,
-    provenance: &str,
-    ctx: ExecContext,
-) -> Result<erek_abc::File, CliError> {
-    let t0 = ctx.timings.then(Instant::now);
-    let file = if ctx.forensic {
-        let opts = erek_abc::DecodeOptions {
-            mode: erek_abc::DecodeMode::Forensic,
-            lazy_code: true,
-        };
-        let (file, diagnostics) = erek_abc::decode_with_options(abc, &opts)
-            .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?;
-        emit_forensic_diagnostics(name, provenance, &diagnostics);
-        file
-    } else {
-        erek_abc::decode_lazy(abc)
-            .map_err(|e| CliError::Tool(format!("failed to decode {name} ({provenance}): {e}")))?
-    };
-    if let Some(start) = t0 {
-        log_timing(true, name, "decode", start.elapsed());
-    }
-    Ok(file)
-}
-
-/// Lazily decode `abc`, lift to SSA IR with `lift_opts`, and immediately drop
-/// both the decoded [`erek_abc::File`] and `abc: Arc<[u8]>` before returning
-/// [`erek_ir::Module`].
-pub(crate) fn lift_abc_arc(
-    abc: Arc<[u8]>,
-    name: &str,
-    provenance: &str,
-    lift_opts: &erek_abc_ir::lift::LiftOptions,
-    ctx: ExecContext,
-) -> Result<erek_ir::Module, CliError> {
-    let mut file = decode_abc_arc(abc, name, provenance, ctx)?;
-    if ctx.forensic {
-        // In forensic mode, methods whose corrupt code_item was skipped by
-        // `decode_with_options` (or carried 0 instructions) become bodyless
-        // external stubs so `erek_abc_ir::lift` preserves MethodIdx->FuncId parity and
-        // lifts all healthy methods cleanly.
-        for cls in file.classes.values_mut() {
-            for method in &mut cls.methods {
-                if !method.is_external && method.body.as_ref().is_none_or(|b| b.insn_count() == 0) {
-                    if method.body.is_some() {
-                        write_stderr_fmt_line(format_args!(
-                            "warning: {name} ({provenance}): forensic decode [method_body @ {:#x}]: empty bytecode body degraded to external stub",
-                            method.offset,
-                        ));
-                    }
-                    method.body = None;
-                    method.is_external = true;
-                }
-            }
-        }
-    }
-    let t_lift = ctx.timings.then(Instant::now);
-    let ir = erek_abc_ir::lift::lift_file_with_options(&file, lift_opts)
-        .map_err(|e| CliError::Tool(format!("failed to lift {name} ({provenance}): {e}")))?;
-    if let Some(start) = t_lift {
-        log_timing(true, name, "lift", start.elapsed());
-    }
-    drop(file);
-    Ok(ir)
-}
-
 /// Dispatch a parsed command line inside a dedicated host-owned Rayon thread
 /// pool. Prints results to stdout; diagnostics are the caller's job (see `main`).
 pub fn run(cli: cli::Cli) -> Result<(), CliError> {
@@ -293,13 +229,7 @@ pub fn run(cli: cli::Cli) -> Result<(), CliError> {
         forensic: cli.forensic,
         timings: cli.timings,
     };
-    let mut builder = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK_BYTES);
-    if let Some(jobs) = cli.jobs {
-        builder = builder.num_threads(jobs);
-    }
-    let pool = builder
-        .build()
-        .map_err(|e| CliError::Tool(format!("failed to initialize worker thread pool: {e}")))?;
+    let pool = erek::PoolConfig::new().with_jobs(cli.jobs).build_pool()?;
 
     let command = cli.command;
     pool.install(|| match command {
@@ -310,11 +240,14 @@ pub fn run(cli: cli::Cli) -> Result<(), CliError> {
             let t0 = ctx.timings.then(Instant::now);
             let res = asm::run_asm(&args.input, args.output.as_ref(), args.version, args.check);
             if let Some(start) = t0 {
-                log_timing(
-                    true,
-                    &args.input.display().to_string(),
-                    "asm",
-                    start.elapsed(),
+                let mut obs = StderrObserver { timings: true };
+                erek::PipelineObserver::on_phase_timing(
+                    &mut obs,
+                    erek::PhaseTiming {
+                        label: args.input.display().to_string(),
+                        phase: "asm",
+                        elapsed: start.elapsed(),
+                    },
                 );
             }
             res
@@ -335,7 +268,6 @@ fn run_rewrite(args: &RewriteArgs, ctx: ExecContext) -> Result<(), CliError> {
     let modules = input::load(&args.input, selection)?;
 
     if args.select.all {
-        // Per-module artifacts: -o is the output directory and required.
         let out_dir = match &args.output {
             Some(dir) => dir.clone(),
             None => {
@@ -440,7 +372,7 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
     let modules = input::load(&args.input, selection)?;
     let has_abc = modules
         .iter()
-        .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
+        .any(|m| m.kind == erek::pkg::BytecodeKind::Abc);
     let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
     let is_hybrid_rnoh = has_abc && has_hbc;
     let reports: Vec<taint::TaintCliReport> = if args.link_modules || is_hybrid_rnoh {
@@ -459,7 +391,6 @@ fn run_dis(args: &DisArgs, ctx: ExecContext) -> Result<(), CliError> {
     let modules = input::load(&args.input, selection)?;
 
     if args.select.all {
-        // Per-module artifacts: -o is the output directory and required.
         let out_dir = match &args.output {
             Some(dir) => dir.clone(),
             None => {
@@ -502,10 +433,20 @@ fn run_dis(args: &DisArgs, ctx: ExecContext) -> Result<(), CliError> {
 fn run_extract(args: &ExtractArgs, ctx: ExecContext) -> Result<(), CliError> {
     let out_dir = args.out_dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let source = args.container.display().to_string();
+    let mut obs = StderrObserver {
+        timings: ctx.timings,
+    };
     let t0 = ctx.timings.then(Instant::now);
     let modules = extract::extract_path(&args.container, &out_dir, args.force)?;
     if let Some(start) = t0 {
-        log_timing(true, &source, "extract", start.elapsed());
+        erek::PipelineObserver::on_phase_timing(
+            &mut obs,
+            erek::PhaseTiming {
+                label: source.clone(),
+                phase: "extract",
+                elapsed: start.elapsed(),
+            },
+        );
     }
     let summary = extract::render_summary(&source, &out_dir, &modules);
     write_stdout_bytes(summary.as_bytes())
@@ -516,6 +457,9 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
     let source_name = args.input.display().to_string();
     let padded = input::read_padded_file(&args.input)?;
     let logical = &padded[..padded.len() - 16];
+    let mut obs = StderrObserver {
+        timings: ctx.timings,
+    };
     let reports: Vec<info::InfoReport> = if !input::is_container(logical) {
         let kind = input::resolve_bare_bytecode_kind(logical, &source_name)?;
         let stem = input::file_stem(&source_name);
@@ -528,15 +472,22 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
         }
         let t0 = ctx.timings.then(Instant::now);
         let report = match kind {
-            erek_pkg::BytecodeKind::Hbc | erek_pkg::BytecodeKind::HbcDelta => {
+            erek::pkg::BytecodeKind::Hbc | erek::pkg::BytecodeKind::HbcDelta => {
                 info::report_hbc(&stem, &source_name, logical, args.verify)?
             }
-            erek_pkg::BytecodeKind::Abc => {
+            erek::pkg::BytecodeKind::Abc => {
                 info::report_zeropadded(&stem, &source_name, &padded, args.verify)?
             }
         };
         if let Some(start) = t0 {
-            log_timing(true, &stem, "info", start.elapsed());
+            erek::PipelineObserver::on_phase_timing(
+                &mut obs,
+                erek::PhaseTiming {
+                    label: stem,
+                    phase: "info",
+                    elapsed: start.elapsed(),
+                },
+            );
         }
         drop(padded);
         vec![report]
@@ -546,11 +497,7 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
         modules
             .into_iter()
             .map(|m| {
-                let t0 = ctx.timings.then(Instant::now);
-                let rep = info::report(&m, args.verify)?;
-                if let Some(start) = t0 {
-                    log_timing(true, &m.name, "info", start.elapsed());
-                }
+                let rep = erek::pipeline::info::report_with_observer(&m, args.verify, &mut obs)?;
                 drop(m);
                 Ok(rep)
             })
@@ -608,7 +555,6 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
     }
 
     if args.select.all {
-        // Per-module artifacts: -o is the output directory and required.
         let out_dir = match &args.output {
             Some(dir) => dir.clone(),
             None => {
@@ -660,10 +606,13 @@ fn selection_of(module: &Option<String>, all: bool) -> ModuleSelection<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
     fn lift_abc_arc_drops_raw_abc_backing_immediately_before_downstream_stages() {
+        use erek::abc as erek_abc;
         use erek_abc::isa::Bytecode;
         use erek_abc::{AccessFlags, Builder, Type};
 
@@ -678,12 +627,17 @@ mod tests {
         let weak = Arc::downgrade(&abc);
         assert_eq!(weak.strong_count(), 1);
 
-        let ir = lift_abc_arc(
+        let ctx = ExecContext::default();
+        let mut obs = StderrObserver {
+            timings: ctx.timings,
+        };
+        let ir = erek::lift::lift_abc_arc(
             abc,
             "drop_probe",
             "drop_probe.abc",
-            &erek_abc_ir::lift::LiftOptions::default(),
-            ExecContext::default(),
+            &erek::abc_ir::lift::LiftOptions::default(),
+            ctx.exec_options(),
+            &mut obs,
         )
         .expect("lift_abc_arc must succeed");
 

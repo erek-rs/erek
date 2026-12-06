@@ -13,6 +13,7 @@ use crate::common;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use erek::abc as erek_abc;
 use erek_cli::CliError;
 use erek_cli::cli::Cli;
 

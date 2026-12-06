@@ -7,6 +7,7 @@
 //! self-check, the `--opt` path, container input, and error mapping.
 
 use crate::common;
+use erek::{abc as erek_abc, abc_ir as erek_abc_ir, ir as erek_ir};
 use erek_cli::CliError;
 use erek_cli::input::{self, ModuleSelection};
 use erek_cli::rewrite::{self, RewriteOptions};
