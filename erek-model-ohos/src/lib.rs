@@ -13,6 +13,12 @@
 pub mod bridge;
 #[cfg(feature = "decompile")]
 pub mod decompile;
+/// Pre-generated OpenHarmony SDK structural & taint tables (`#130`).
+#[allow(
+    clippy::allow_attributes_without_reason,
+    reason = "pre-generated SDK tables emitted by scripts/ohos_sdk_codegen.py"
+)]
+pub mod generated;
 #[cfg(feature = "analysis")]
 pub mod lifecycle;
 pub mod ohmurl;

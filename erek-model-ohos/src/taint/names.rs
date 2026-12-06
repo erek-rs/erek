@@ -1,13 +1,20 @@
 //! OpenHarmony / HarmonyOS NEXT [`PlatformNameRules`] implementation
-//! (`@ohos.*` / `@kit.*` specifier & binding canonicalization, two-step factory
-//! return types, `UIAbilityContext` / `__ohos_want__` aliases, `ViewPU`
+//! (`@ohos.*` / `@kit.*` / `@arkts.*` / `@hms.*` specifier & binding
+//! canonicalization, multi-step SDK factory & property return handles,
+//! `UIAbilityContext` / `__ohos_want__` aliases, `ViewPU` / `ViewV2`
 //! intrinsics, `WebviewController.registerJavaScriptProxy`, and telemetry/UI
-//! non-escaping call predicates; `ADR-26` §3, `#109`).
+//! non-escaping call predicates; `ADR-26` §3, `#109`, `#130`).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
-use erek_taint::platform::{JsBridgeRegistrationSpec, PlatformNameRules};
+use erek_taint::platform::{CallbackPayloadSlot, JsBridgeRegistrationSpec, PlatformNameRules};
 
+use crate::generated::sdk_tables::{
+    ARKUI_POP_VOID_CALLEES, KIT_ALIASES, SDK_FACTORY_RETURNS, SDK_KNOWN_MODULES,
+    SDK_PROMISE_CALLEES, SDK_PROPERTY_RETURNS,
+};
 use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, OHOS_WANT_GLOBAL};
 use crate::ohmurl::{OhmUrl, OhmUrlKind};
 
@@ -73,66 +80,135 @@ pub fn normalize_sdk_specifier(raw: &str) -> Cow<'_, str> {
     Cow::Borrowed(raw)
 }
 
-/// Map HarmonyOS NEXT `@kit.*` named bindings onto canonical `@ohos.*`
-/// module prefixes so a single rule pack covers both import styles.
+/// Map HarmonyOS NEXT `@kit.*` named bindings onto canonical `@ohos.*` /
+/// `@arkts.*` / `@hms.*` module/symbol prefixes via binary search over [`KIT_ALIASES`].
 #[must_use]
 pub fn kit_canonical_alias(spec: &str, binding: &str) -> Option<&'static str> {
-    match (spec, binding) {
-        ("@kit.NetworkKit", "http") => Some("@ohos.net.http"),
-        ("@kit.NetworkKit", "socket") => Some("@ohos.net.socket"),
-        ("@kit.NetworkKit", "webSocket") => Some("@ohos.net.webSocket"),
-        ("@kit.NetworkKit", "connection") => Some("@ohos.net.connection"),
-        ("@kit.PerformanceAnalysisKit", "hilog") => Some("@ohos.hilog"),
-        ("@kit.PerformanceAnalysisKit", "hiSysEvent") => Some("@ohos.hiSysEvent"),
-        ("@kit.PerformanceAnalysisKit", "hiTraceMeter") => Some("@ohos.hiTraceMeter"),
-        ("@kit.BasicServicesKit", "pasteboard") => Some("@ohos.pasteboard"),
-        ("@kit.BasicServicesKit", "deviceInfo") => Some("@ohos.deviceInfo"),
-        ("@kit.BasicServicesKit", "commonEventManager") => Some("@ohos.commonEventManager"),
-        ("@kit.BasicServicesKit", "request") => Some("@ohos.request"),
-        ("@kit.LocationKit", "geoLocationManager") => Some("@ohos.geoLocationManager"),
-        ("@kit.ArkWeb", "webview") => Some("@ohos.web.webview"),
-        ("@kit.ArkData", "preferences") | ("@kit.ArkData", "dataPreferences") => {
-            Some("@ohos.data.preferences")
+    KIT_ALIASES
+        .binary_search_by_key(&(spec, binding), |&(s, b, _)| (s, b))
+        .ok()
+        .map(|idx| KIT_ALIASES[idx].2)
+}
+
+/// Rewrite a `@kit.<KitName>.<binding>[.<rest>]` candidate onto its canonical
+/// SDK target via [`kit_canonical_alias`], or borrow `cand` unchanged.
+#[must_use]
+pub fn canonicalize_kit_callee(cand: &str) -> Cow<'_, str> {
+    if let Some(after_kit) = cand.strip_prefix("@kit.")
+        && let Some(dot1) = after_kit.find('.')
+    {
+        let spec_end = "@kit.".len() + dot1;
+        let kit_spec = &cand[..spec_end];
+        let after_spec = &after_kit[dot1 + 1..];
+        let (binding, rest) = match after_spec.find('.') {
+            Some(dot2) => (&after_spec[..dot2], Some(&after_spec[dot2 + 1..])),
+            None => (after_spec, None),
+        };
+        if let Some(target) = kit_canonical_alias(kit_spec, binding) {
+            return match rest {
+                Some(r) => Cow::Owned(format!("{target}.{r}")),
+                None => Cow::Borrowed(target),
+            };
         }
-        ("@kit.ArkData", "relationalStore") => Some("@ohos.data.relationalStore"),
-        ("@kit.ArkData", "distributedKVStore") => Some("@ohos.data.distributedKVStore"),
-        ("@kit.CoreFileKit", "fileIo") | ("@kit.CoreFileKit", "fs") => Some("@ohos.file.fs"),
-        ("@kit.AdsKit", "identifier") => Some("@ohos.identifier.oaid"),
-        ("@kit.ContactsKit", "contact") => Some("@ohos.contact"),
-        ("@kit.TelephonyKit", "call") => Some("@ohos.telephony.call"),
-        ("@kit.TelephonyKit", "radio") => Some("@ohos.telephony.radio"),
-        ("@kit.TelephonyKit", "sim") => Some("@ohos.telephony.sim"),
-        ("@kit.TelephonyKit", "sms") => Some("@ohos.telephony.sms"),
-        ("@kit.AbilityKit", "UIAbility") => Some("@ohos.app.ability.UIAbility"),
-        ("@kit.AbilityKit", "Want") => Some("@ohos.app.ability.Want"),
-        ("@kit.AbilityKit", "common") => Some("@ohos.app.ability.common"),
-        ("@kit.CryptoArchitectureKit", "cryptoFramework") => Some("@ohos.security.cryptoFramework"),
-        ("@kit.ArkUI", "router") => Some("@ohos.router"),
-        ("@kit.ArkTS", "JSON") => Some("@ohos.util.json"),
-        _ => None,
     }
+    Cow::Borrowed(cand)
+}
+
+fn normalize_sdk_member(cand: &str) -> Cow<'_, str> {
+    let canon = canonicalize_kit_callee(cand);
+    if let Some(rest) = canon
+        .as_ref()
+        .strip_prefix("@ohos.app.ability.common.UIAbilityContext.")
+    {
+        return Cow::Owned(format!("UIAbilityContext.{rest}"));
+    }
+    canon
 }
 
 /// Map two-step OpenHarmony SDK factory calls to their canonical receiver prefix.
 #[must_use]
 pub fn sdk_factory_return_type(callee_name: &str) -> Option<&'static str> {
-    match callee_name {
-        "@ohos.net.http.createHttp" => Some("@ohos.net.http.HttpRequest"),
-        "@ohos.net.socket.constructTCPSocketInstance" => Some("@ohos.net.socket.TCPSocket"),
-        "@ohos.net.socket.constructUDPSocketInstance" => Some("@ohos.net.socket.UDPSocket"),
-        "@ohos.net.socket.constructTLSSocketInstance" => Some("@ohos.net.socket.TLSSocket"),
-        "@ohos.pasteboard.getSystemPasteboard" => Some("@ohos.pasteboard.SystemPasteboard"),
-        "@ohos.pasteboard.SystemPasteboard.getData"
-        | "@ohos.pasteboard.SystemPasteboard.getDataSync"
-        | "@ohos.pasteboard.createData" => Some("@ohos.pasteboard.PasteData"),
-        "@ohos.data.preferences.getPreferences" | "@ohos.data.preferences.getPreferencesSync" => {
-            Some("@ohos.data.preferences.Preferences")
-        }
-        "@ohos.data.relationalStore.getRdbStore" => Some("@ohos.data.relationalStore.RdbStore"),
-        "@ohos.file.fs.open" | "@ohos.file.fs.openSync" => Some("@ohos.file.fs.File"),
-        "getContext" | "@ohos.app.ability.common.getContext" => Some("UIAbilityContext"),
-        _ => None,
+    let canon = normalize_sdk_member(callee_name);
+    SDK_FACTORY_RETURNS
+        .binary_search_by_key(&canon.as_ref(), |&(c, _, _)| c)
+        .ok()
+        .map(|idx| SDK_FACTORY_RETURNS[idx].1)
+}
+
+/// Resolve the [`CallbackPayloadSlot`] (`Formal(1)` for `AsyncCallback<T>`, `Formal(0)`
+/// for `Callback<T>`, `None` when the factory carries no handle-bearing callback parameter,
+/// or `Unknown` when `callee_name` is not in [`SDK_FACTORY_RETURNS`]).
+#[must_use]
+pub fn sdk_factory_callback_payload_formal(callee_name: &str) -> CallbackPayloadSlot {
+    let canon = normalize_sdk_member(callee_name);
+    match SDK_FACTORY_RETURNS.binary_search_by_key(&canon.as_ref(), |&(c, _, _)| c) {
+        Ok(idx) => match SDK_FACTORY_RETURNS[idx].2 {
+            Some(f) => CallbackPayloadSlot::Formal(usize::from(f)),
+            None => CallbackPayloadSlot::None,
+        },
+        Err(_) => CallbackPayloadSlot::Unknown,
     }
+}
+
+/// Map a qualified OpenHarmony SDK property access (such as `"UIAbilityContext.eventHub"`
+/// or `"@ohos.url.URL.params"`) onto its canonical returned SDK handle prefix.
+#[must_use]
+pub fn sdk_property_return_type(qualified_prop: &str) -> Option<&'static str> {
+    let canon = normalize_sdk_member(qualified_prop);
+    SDK_PROPERTY_RETURNS
+        .binary_search_by_key(&canon.as_ref(), |&(p, _)| p)
+        .ok()
+        .map(|idx| SDK_PROPERTY_RETURNS[idx].1)
+}
+
+fn aliasing_prop_leaves() -> &'static HashSet<&'static str> {
+    static LEAVES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    LEAVES.get_or_init(|| {
+        let mut set = HashSet::with_capacity(64);
+        set.insert("context");
+        for &(_, bind, target) in KIT_ALIASES {
+            if target.rsplit('.').next() != Some(bind) {
+                set.insert(bind);
+            }
+        }
+        set
+    })
+}
+
+fn belongs_to_known_sdk_surface(canon: &str) -> bool {
+    if canon.starts_with("@hms.")
+        || canon.starts_with("UIAbilityContext.")
+        || canon == "UIAbilityContext"
+        || canon.starts_with("@ohos.app.ability.UIAbilityContext.")
+        || canon == "@ohos.app.ability.UIAbilityContext"
+    {
+        return true;
+    }
+    if !(canon.starts_with("@ohos.") || canon.starts_with("@arkts.")) {
+        return false;
+    }
+    if SDK_KNOWN_MODULES.binary_search(&canon).is_ok() {
+        return true;
+    }
+    let Some(first_dot) = canon.find('.') else {
+        return false;
+    };
+    let mut offset = first_dot + 1;
+    let mut checked = 0usize;
+    while checked < 4
+        && let Some(rel_dot) = canon[offset..].find('.')
+    {
+        let prefix_end = offset + rel_dot;
+        if SDK_KNOWN_MODULES
+            .binary_search(&&canon[..prefix_end])
+            .is_ok()
+        {
+            return true;
+        }
+        offset = prefix_end + 1;
+        checked += 1;
+    }
+    false
 }
 
 fn is_ohos_logging_name(cand: &str) -> bool {
@@ -155,56 +231,21 @@ fn is_ohos_logging_name(cand: &str) -> bool {
         )
     };
     let is_bytrace_m = |m: &str| matches!(m, "startTrace" | "finishTrace" | "traceByValue");
-    cand == "@ohos.hiSysEvent.write"
-        || cand == "@kit.PerformanceAnalysisKit.hiSysEvent.write"
-        || cand.strip_prefix("@ohos.hilog.").is_some_and(is_hilog_m)
-        || cand
-            .strip_prefix("@kit.PerformanceAnalysisKit.hilog.")
-            .is_some_and(is_hilog_m)
+    let canon = canonicalize_kit_callee(cand);
+    let c = canon.as_ref();
+    c == "@ohos.hiSysEvent.write"
+        || c.strip_prefix("@ohos.hilog.").is_some_and(is_hilog_m)
         || cand
             .strip_prefix("@kit.PerformanceAnalysisKit.")
             .is_some_and(is_hilog_m)
-        || cand
-            .strip_prefix("@ohos.hiTraceMeter.")
+        || c.strip_prefix("@ohos.hiTraceMeter.")
             .is_some_and(is_hitrace_m)
-        || cand
-            .strip_prefix("@kit.PerformanceAnalysisKit.hiTraceMeter.")
-            .is_some_and(is_hitrace_m)
-        || cand
-            .strip_prefix("@ohos.bytrace.")
-            .is_some_and(is_bytrace_m)
+        || c.strip_prefix("@ohos.bytrace.").is_some_and(is_bytrace_m)
 }
 
 fn is_arkui_stack_void(cand: &str, arg_count: usize, arg0_non_heap: bool) -> bool {
     if arg_count == 0 {
-        matches!(
-            cand,
-            "If.pop"
-                | "Column.pop"
-                | "Row.pop"
-                | "Stack.pop"
-                | "Flex.pop"
-                | "Grid.pop"
-                | "List.pop"
-                | "ListItem.pop"
-                | "Text.pop"
-                | "Image.pop"
-                | "Button.pop"
-                | "Span.pop"
-                | "Swiper.pop"
-                | "Tabs.pop"
-                | "TabContent.pop"
-                | "Navigator.pop"
-                | "NavDestination.pop"
-                | "Navigation.pop"
-                | "Scroll.pop"
-                | "RelativeContainer.pop"
-                | "ForEach.pop"
-                | "LazyForEach.pop"
-                | "ViewPU.pop"
-                | "ViewV2.pop"
-                | "__Common__.pop"
-        )
+        ARKUI_POP_VOID_CALLEES.binary_search(&cand).is_ok()
     } else if arg_count == 1 {
         matches!(cand, "ViewPU.create" | "ViewV2.create" | "View.create")
             || (cand == "If.branchId" && arg0_non_heap)
@@ -224,21 +265,37 @@ impl PlatformNameRules for OhosNameRules {
 
     fn canonical_import_alias(&self, norm_spec: &str, binding: &str) -> Option<&'static str> {
         match (norm_spec, binding) {
-            ("@ohos.app.ability.UIAbilityContext", "startAbility") => {
-                Some("UIAbilityContext.startAbility")
-            }
-            ("@ohos.app.ability.UIAbilityContext", "startAbilityForResult") => {
-                Some("UIAbilityContext.startAbilityForResult")
-            }
-            ("@ohos.app.ability.UIAbilityContext", "connectServiceExtensionAbility") => {
-                Some("UIAbilityContext.connectServiceExtensionAbility")
-            }
+            (
+                "@ohos.app.ability.UIAbilityContext" | "@ohos.app.ability.common.UIAbilityContext",
+                "startAbility",
+            ) => Some("UIAbilityContext.startAbility"),
+            (
+                "@ohos.app.ability.UIAbilityContext" | "@ohos.app.ability.common.UIAbilityContext",
+                "startAbilityForResult",
+            ) => Some("UIAbilityContext.startAbilityForResult"),
+            (
+                "@ohos.app.ability.UIAbilityContext" | "@ohos.app.ability.common.UIAbilityContext",
+                "connectServiceExtensionAbility",
+            ) => Some("UIAbilityContext.connectServiceExtensionAbility"),
             _ => kit_canonical_alias(norm_spec, binding),
         }
     }
 
     fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
         sdk_factory_return_type(callee_cand)
+    }
+
+    fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+        sdk_property_return_type(qualified_prop)
+    }
+
+    fn factory_callback_payload_formal(
+        &self,
+        callee_cand: &str,
+        declared_visible_formals: usize,
+    ) -> CallbackPayloadSlot {
+        let _ = declared_visible_formals;
+        sdk_factory_callback_payload_formal(callee_cand)
     }
 
     fn global_alias(&self, global_name: &str) -> Option<&'static str> {
@@ -265,21 +322,27 @@ impl PlatformNameRules for OhosNameRules {
     }
 
     fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
-        cand.starts_with("@ohos.") || cand.starts_with("@kit.") || cand == "UIAbilityContext"
+        cand.starts_with("@ohos.")
+            || cand.starts_with("@kit.")
+            || cand.starts_with("@arkts.")
+            || cand.starts_with("@hms.")
+            || cand == "UIAbilityContext"
     }
 
     fn may_alias_class_prop_leaf(&self, leaf: &str) -> bool {
-        matches!(
-            leaf,
-            "context" | "fileIo" | "identifier" | "dataPreferences"
-        )
+        aliasing_prop_leaves().contains(leaf)
     }
 
     fn returns_async_promise_unless_callback(&self, cand: &str) -> bool {
-        (cand.starts_with("@ohos.") || cand.starts_with("@kit."))
-            && !cand.ends_with("Sync")
-            && !cand.ends_with("createHttp")
-            && !cand.ends_with("getSystemPasteboard")
+        let canon = normalize_sdk_member(cand);
+        let c = canon.as_ref();
+        if SDK_PROMISE_CALLEES.binary_search(&c).is_ok() {
+            return true;
+        }
+        if belongs_to_known_sdk_surface(c) {
+            return false;
+        }
+        (c.starts_with("@ohos.") || c.starts_with("@kit.")) && !c.ends_with("Sync")
     }
 
     fn default_import_tainted_props(
@@ -314,6 +377,12 @@ impl PlatformNameRules for OhosNameRules {
                 | "ViewPU.ifElseBranchUpdateFunction"
                 | "ViewPU.forEachUpdateFunction"
                 | "ViewPU.declareWatch"
+                | "ViewV2.observeComponentCreation"
+                | "ViewV2.observeComponentCreation2"
+                | "ViewV2.observeRecycleComponentCreation"
+                | "ViewV2.ifElseBranchUpdateFunction"
+                | "ViewV2.forEachUpdateFunction"
+                | "ViewV2.declareWatch"
         )
     }
 
@@ -370,6 +439,27 @@ impl PlatformNameRules for OhosBridgeHostNameRules {
 
     fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
         OhosNameRules.factory_return_type(callee_cand)
+    }
+
+    fn property_return_type(&self, qualified_prop: &str) -> Option<&'static str> {
+        if let Some(prop) = qualified_prop.strip_prefix("RNOHTurboModuleContext.") {
+            return match prop {
+                "uiAbilityContext" | "abilityContext" => Some("@ohos.app.ability.UIAbilityContext"),
+                "eventHub" => Some("@ohos.app.ability.common.EventHub"),
+                "resourceManager" => Some("@ohos.resourceManager.ResourceManager"),
+                "windowStage" => Some("@ohos.window.WindowStage"),
+                _ => None,
+            };
+        }
+        OhosNameRules.property_return_type(qualified_prop)
+    }
+
+    fn factory_callback_payload_formal(
+        &self,
+        callee_cand: &str,
+        declared_visible_formals: usize,
+    ) -> CallbackPayloadSlot {
+        OhosNameRules.factory_callback_payload_formal(callee_cand, declared_visible_formals)
     }
 
     fn global_alias(&self, global_name: &str) -> Option<&'static str> {

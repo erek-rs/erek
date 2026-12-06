@@ -94,44 +94,64 @@ fn emit_void(m: &mut Module, b: BlockId, op: Op) -> InstId {
 
 #[test]
 fn ohos_preset_and_apply_ohos_preset_are_idempotent_and_wire_platform_model() {
-    assert_eq!(OHOS_PRESET_VERSION, "1.0.0");
+    assert_eq!(OHOS_PRESET_VERSION, "2.0.0");
     let p = ohos_preset();
     assert!(p.lifecycle_harness);
     assert!(p.platform_model.is_some());
     assert_eq!(p.sources.len(), ohos_sources().len());
     assert_eq!(p.sinks.len(), ohos_sinks().len());
-    assert_eq!(p.extra_summaries.len(), ohos_summaries().len());
+    assert!(
+        p.extra_summaries.is_empty(),
+        "ohos_preset must serve framework summaries zero-alloc via lookup_framework_summary"
+    );
 
     // Applying `apply_ohos_preset` twice must NOT duplicate sources, sinks, or summaries.
     let mut cfg = ohos_preset();
     let n_src = cfg.sources.len();
     let n_snk = cfg.sinks.len();
-    let n_sum = cfg.extra_summaries.len();
     apply_ohos_preset(&mut cfg);
     assert_eq!(cfg.sources.len(), n_src);
     assert_eq!(cfg.sinks.len(), n_snk);
-    assert_eq!(cfg.extra_summaries.len(), n_sum);
+    assert!(cfg.extra_summaries.is_empty());
+
+    let model = ohos_platform_model();
+    assert!(model.framework_summaries().is_empty());
+    let all_sums = ohos_summaries();
+    assert!(all_sums.len() >= 1_900);
+    for (name, arity, sum) in &all_sums {
+        assert!(
+            model.has_any_framework_summary(name),
+            "missing has_any_framework_summary for {name}"
+        );
+        let probe_argc = arity.unwrap_or(99);
+        let resolved = model
+            .lookup_framework_summary(name, probe_argc)
+            .unwrap_or_else(|| panic!("missing lookup_framework_summary({name}, {probe_argc})"));
+        assert_eq!(
+            resolved, sum,
+            "catalog mismatch for ({name}, {arity:?}) at probe_argc={probe_argc}"
+        );
+        if sum.callback.is_some() {
+            assert!(
+                model.has_framework_callback_leaf(name),
+                "missing callback full-name leaf {name}"
+            );
+            let tail = name.rsplit('.').next().unwrap_or(name);
+            assert!(
+                model.has_framework_callback_leaf(tail),
+                "missing callback trailing leaf {tail} for {name}"
+            );
+        }
+    }
 
     // JSON stringify summaries carry both `json_stringify_like` and `returns_primitive`.
-    let mut reg = SummaryRegistry::with_builtins();
-    for (name, arity, sum) in ohos_summaries() {
-        reg.register(name, arity, sum);
+    let reg = SummaryRegistry::with_builtins_and_platform(Some(ohos_platform_model()));
+    for json_name in ["@ohos.util.json.stringify", "@kit.ArkTS.JSON.stringify"] {
+        let s = reg
+            .peek(json_name, 1)
+            .unwrap_or_else(|| panic!("missing {json_name} in platform SummaryRegistry"));
+        assert!(s.json_stringify_like && s.returns_primitive && s.exclusive);
     }
-    let fw_sums = ohos_platform_model().framework_summaries();
-    assert!(
-        fw_sums
-            .iter()
-            .any(|(name, _, s)| *name == "@ohos.util.json.stringify"
-                && s.json_stringify_like
-                && s.returns_primitive)
-    );
-    assert!(
-        fw_sums
-            .iter()
-            .any(|(name, _, s)| *name == "@kit.ArkTS.JSON.stringify"
-                && s.json_stringify_like
-                && s.returns_primitive)
-    );
     assert!(
         ohos_platform_model()
             .name_rules()
@@ -603,7 +623,7 @@ fn context_animate_to_summary_path_spawns_on_finish_prop_callback() {
     // Store `.animateTo` and `.animateToImmediately` on a formal parameter of a
     // helper function so `view.rs` sets `shadowed_animate_to = true` /
     // `shadowed_animate_to_imm = true` and delegates `Context.animateTo*` to the
-    // summary path (`OhosPlatformModel::framework_summaries` / `ohos_summaries`).
+    // summary path (`OhosPlatformModel::lookup_framework_summary`).
     let (_shadow_fn, b_shadow, p_shadow) = add_fn(
         &mut m,
         cid,
@@ -765,7 +785,7 @@ fn context_animate_to_summary_path_spawns_on_finish_prop_callback() {
     }
     emit_void(&mut m, b_main, Op::Return { value: None });
 
-    // 1) `attach_ohos_model` (`OhosPlatformModel::framework_summaries`)
+    // 1) `attach_ohos_model` (`OhosPlatformModel::lookup_framework_summary`)
     let mut cfg_model = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
             name: "ANIM_SECRET".to_owned(),
@@ -780,10 +800,10 @@ fn context_animate_to_summary_path_spawns_on_finish_prop_callback() {
     let hits_model: Vec<InstId> = rep_model.hits.iter().map(|h| h.call).collect();
     assert!(
         hits_model.contains(&sink_iid_1) && hits_model.contains(&sink_iid_2),
-        "expected both Context.animateTo and Context.animateToImmediately onFinish sink hits via framework_summaries, got {hits_model:?}"
+        "expected both Context.animateTo and Context.animateToImmediately onFinish sink hits via lookup_framework_summary, got {hits_model:?}"
     );
 
-    // 2) `ohos_preset` (`ohos_summaries` in `extra_summaries`)
+    // 2) `ohos_preset` (`OhosPlatformModel::lookup_framework_summary` + preset sources/sinks)
     let mut cfg_preset = ohos_preset();
     cfg_preset.sources.push(SourceSpec::GlobalLoad {
         name: "ANIM_SECRET".to_owned(),

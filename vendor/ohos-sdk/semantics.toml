@@ -1,0 +1,585 @@
+# Declarative OpenHarmony SDK & HMS Overlay Taint Semantics (`Issue #130`).
+#
+# Consumed offline by `scripts/ohos_sdk_codegen.py` alongside the SHA-256-locked
+# `vendor/ohos-sdk/surface.json` extracted from `openharmony/interface_sdk-js`.
+# Every `@ohos.*` / `@arkts.*` module and class listed under `[archetypes]` is
+# cross-checked against `surface.json` during `python3 scripts/vendor-gen.py verify`
+# so stale or misspelled identifiers fail verification deterministically.
+
+schema_version = 1
+
+# Extra convenience `@kit.*` bindings observed in HarmonyOS NEXT templates / SDK docs
+# beyond verbatim `kits/@kit.*.d.ts` `export { ... }` identifiers.
+[kit_extra_aliases]
+"@kit.ArkData.dataPreferences" = "@ohos.data.preferences"
+"@kit.CoreFileKit.fs" = "@ohos.file.fs"
+
+# Canonical context / global factory aliases not tied to a single `@ohos.*` namespace.
+[extra_factory_returns]
+"getContext" = "UIAbilityContext"
+"@ohos.app.ability.common.getContext" = "UIAbilityContext"
+
+# Semantic archetypes expanded across `.d.ts` sync, `Promise<T>`, and `AsyncCallback<T>`
+# method overloads in `surface.json`.
+[archetypes]
+collection_list = [
+    "@ohos.util.ArrayList",
+    "@ohos.util.Deque",
+    "@ohos.util.LinkedList",
+    "@ohos.util.List",
+    "@ohos.util.Queue",
+    "@ohos.util.Stack",
+    "@ohos.util.Vector",
+    "@arkts.collections.Array",
+    "@arkts.collections.BitVector",
+    "@arkts.collections.Float32Array",
+    "@arkts.collections.Int16Array",
+    "@arkts.collections.Int32Array",
+    "@arkts.collections.Int8Array",
+    "@arkts.collections.Uint16Array",
+    "@arkts.collections.Uint32Array",
+    "@arkts.collections.Uint8Array",
+    "@arkts.collections.Uint8ClampedArray",
+]
+
+collection_set = [
+    "@ohos.util.HashSet",
+    "@ohos.util.LightWeightSet",
+    "@ohos.util.TreeSet",
+    "@arkts.collections.Set",
+]
+
+collection_map = [
+    "@ohos.util.HashMap",
+    "@ohos.util.LRUCache",
+    "@ohos.util.LightWeightMap",
+    "@ohos.util.LruBuffer",
+    "@ohos.util.PlainArray",
+    "@ohos.util.TreeMap",
+    "@arkts.collections.Map",
+    "@ohos.url.URLParams",
+    "@ohos.url.URLSearchParams",
+]
+
+stateless_codec = [
+    "@ohos.util.Base64",
+    "@ohos.util.Base64Helper",
+    "@ohos.util.StringDecoder",
+    "@ohos.util.TextDecoder",
+    "@ohos.util.TextEncoder",
+    "@ohos.convertxml.ConvertXML",
+]
+
+uri_url_object = [
+    "@ohos.uri.URI",
+    "@ohos.url.URL",
+]
+
+buffer_module = [
+    "@ohos.buffer",
+    "@ohos.fastbuffer",
+]
+
+stateful_crypto = [
+    "@ohos.security.cryptoFramework.Cipher",
+    "@ohos.security.cryptoFramework.Mac",
+    "@ohos.security.cryptoFramework.Md",
+]
+
+keyed_store = [
+    "@ohos.data.preferences.Preferences",
+    "@ohos.data.distributedKVStore.DeviceKVStore",
+    "@ohos.data.distributedKVStore.SingleKVStore",
+]
+
+# OpenHarmony privacy & untrusted-input call-return sources (sync, Promise, and trailing AsyncCallback).
+[sources]
+call_return = [
+    # Location (`@ohos.geoLocationManager` / `@kit.LocationKit`)
+    "@ohos.geoLocationManager.getCurrentLocation",
+    "@ohos.geoLocationManager.getLastLocation",
+    "@ohos.geoLocationManager.getAddressesFromLocation",
+    "@ohos.geoLocationManager.getAddressesFromLocationName",
+    # Pasteboard (`@ohos.pasteboard` / `@kit.BasicServicesKit`)
+    "@ohos.pasteboard.SystemPasteboard.getData",
+    "@ohos.pasteboard.SystemPasteboard.getDataSync",
+    "@ohos.pasteboard.SystemPasteboard.getUnifiedData",
+    "@ohos.pasteboard.SystemPasteboard.getUnifiedDataSync",
+    "@ohos.pasteboard.PasteData.getPrimaryText",
+    "@ohos.pasteboard.PasteData.getPrimaryHtml",
+    "@ohos.pasteboard.PasteData.getPrimaryUri",
+    # Device / OAID / Telephony / Wi-Fi (`@ohos.identifier.oaid`, `@ohos.telephony.*`, `@ohos.wifiManager`)
+    "@ohos.identifier.oaid.getOAID",
+    "@ohos.telephony.sim.getSimAccountInfo",
+    "@ohos.telephony.sim.getSimTelephoneNumber",
+    "@ohos.telephony.sim.getISOCountryCodeForSim",
+    "@ohos.telephony.sim.getSimSpn",
+    "@ohos.telephony.radio.getIMEI",
+    "@ohos.telephony.radio.getIMEISV",
+    "@ohos.telephony.radio.getMEID",
+    "@ohos.telephony.radio.getUniqueDeviceId",
+    "@ohos.telephony.radio.getNetworkState",
+    "@ohos.telephony.radio.getSignalInformation",
+    "@ohos.telephony.call.getCallState",
+    "@ohos.telephony.sms.createMessage",
+    "@ohos.wifiManager.getLinkedInfo",
+    "@ohos.wifiManager.getLinkedInfoSync",
+    # Contacts (`@ohos.contact` / `@kit.ContactsKit`)
+    "@ohos.contact.selectContacts",
+    "@ohos.contact.selectContact",
+    "@ohos.contact.queryContacts",
+    "@ohos.contact.queryContact",
+    "@ohos.contact.queryContactsByEmail",
+    "@ohos.contact.queryContactsByPhoneNumber",
+    "@ohos.contact.queryMyCard",
+    # Persistent storage reads (`@ohos.data.preferences`, `@ohos.data.relationalStore`)
+    "@ohos.data.preferences.Preferences.get",
+    "@ohos.data.preferences.Preferences.getSync",
+    "@ohos.data.preferences.Preferences.getAll",
+    "@ohos.data.preferences.Preferences.getAllSync",
+    "@ohos.data.relationalStore.RdbStore.query",
+    "@ohos.data.relationalStore.RdbStore.querySql",
+    "@ohos.data.relationalStore.RdbStore.querySqlSync",
+    # Router parameters (`@ohos.router`)
+    "@ohos.router.getParams",
+    # Clean-room HMS Core privacy/identifier sources (`@hms.*`)
+    "@hms.security.ifaa.getAnonymousId",
+]
+
+# Callback-parameter sources (`(name, callback_arg, tainted_params)`).
+[[sources.callback_param]]
+name = "@hms.core.push.pushService.receiveMessage"
+callback_arg = 2
+tainted_params = [0]
+
+# OpenHarmony exfiltration, injection, IPC, storage, and logging sinks.
+[sinks]
+call = [
+    # Network exfiltration (`@ohos.net.http`, `@ohos.net.socket`, `@ohos.net.webSocket`)
+    "@ohos.net.http.HttpRequest.request",
+    "@ohos.net.http.HttpRequest.requestInStream",
+    "@ohos.net.socket.TCPSocket.send",
+    "@ohos.net.socket.UDPSocket.send",
+    "@ohos.net.socket.TLSSocket.send",
+    "@ohos.net.webSocket.WebSocket.send",
+    # WebView navigation & JS execution (`@ohos.web.webview`)
+    "@ohos.web.webview.WebviewController.loadUrl",
+    "@ohos.web.webview.WebviewController.loadData",
+    "@ohos.web.webview.WebviewController.runJavaScript",
+    "@ohos.web.webview.WebviewController.runJavaScriptExt",
+    # File open & write (`@ohos.file.fs`)
+    "@ohos.file.fs.open",
+    "@ohos.file.fs.openSync",
+    "@ohos.file.fs.write",
+    "@ohos.file.fs.writeSync",
+    # IPC / Ability launch (`UIAbilityContext`, `@ohos.commonEventManager`)
+    "UIAbilityContext.startAbility",
+    "UIAbilityContext.startAbilityForResult",
+    "UIAbilityContext.connectServiceExtensionAbility",
+    "@ohos.commonEventManager.publish",
+    # RelationalStore SQL execution (`@ohos.data.relationalStore`)
+    "@ohos.data.relationalStore.RdbStore.executeSql",
+    "@ohos.data.relationalStore.RdbStore.execute",
+    "@ohos.data.relationalStore.RdbStore.querySql",
+    "@ohos.data.relationalStore.RdbStore.querySqlSync",
+    "@ohos.data.relationalStore.RdbStore.insert",
+    "@ohos.data.relationalStore.RdbStore.batchInsert",
+    # Logging (`@ohos.hilog`)
+    "@ohos.hilog.debug",
+    "@ohos.hilog.info",
+    "@ohos.hilog.warn",
+    "@ohos.hilog.error",
+    "@ohos.hilog.fatal",
+]
+
+# Clean-room HMS Core (`@hms.*` / HMS `@kit.*`) structural & summary overlay.
+[hms.kit_aliases]
+"@kit.PushKit.pushService" = "@hms.core.push.pushService"
+"@kit.OnlineAuthenticationKit.ifaa" = "@hms.security.ifaa"
+"@kit.AccountKit.authentication" = "@hms.core.account.authentication"
+"@kit.ScanKit.scanBarcode" = "@hms.core.scan.scanBarcode"
+"@kit.ScanKit.detectBarcode" = "@hms.core.scan.detectBarcode"
+
+[hms]
+promise_callees = [
+    "@hms.security.ifaa.getAnonymousId",
+    "@hms.core.push.pushService.getToken",
+    "@hms.core.scan.scanBarcode.startScanForResult",
+    "@hms.core.scan.detectBarcode.decode",
+]
+
+# Explicit module-level, framework, and clean-room HMS summaries.
+[[explicit_summaries]]
+name = "@ohos.util.json.stringify"
+doc = "ohos util.json.stringify; value taint -> JSON string"
+flows = [["param:0", "return"]]
+exclusive = true
+returns_primitive = true
+json_stringify_like = true
+
+[[explicit_summaries]]
+name = "@kit.ArkTS.JSON.stringify"
+doc = "ArkTS JSON.stringify; value taint -> JSON string"
+flows = [["param:0", "return"]]
+exclusive = true
+returns_primitive = true
+json_stringify_like = true
+
+[[explicit_summaries]]
+name = "@ohos.util.json.parse"
+doc = "ohos util.json.parse; JSON string -> parsed value"
+flows = [["param:0", "return"]]
+exclusive = true
+
+[[explicit_summaries]]
+name = "@kit.ArkTS.JSON.parse"
+doc = "ArkTS JSON.parse; JSON string -> parsed value"
+flows = [["param:0", "return"]]
+exclusive = true
+
+[[explicit_summaries]]
+name = "@ohos.util.json.has"
+doc = "ohos util.json.has; pure boolean property check"
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.util.format"
+doc = "ohos util.format; formatted string preserves argument taint"
+flows = [["any_param_from:0", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.util.printf"
+doc = "ohos util.printf; formatted string preserves argument taint"
+flows = [["any_param_from:0", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.taskpool.Task"
+doc = "ohos taskpool.Task constructor; worker fn + positional forwarded arguments"
+flows = [["any_param_from:1", "return"]]
+spawn_callback = 0
+gap_enters = [
+    ["param:1", 0],
+    ["param:2", 1],
+    ["param:3", 2],
+    ["param:4", 3],
+    ["any_param_from:5", 4],
+]
+
+[[explicit_summaries]]
+name = "@ohos.taskpool.execute"
+doc = "ohos taskpool.execute(task_or_func, ...args); spawn concurrent fn and propagate task/args -> Promise"
+flows = [["any_param_from:0", "return"]]
+spawn_callback = 0
+gap_enters = [
+    ["param:1", 0],
+    ["param:2", 1],
+    ["param:3", 2],
+    ["param:4", 3],
+    ["any_param_from:5", 4],
+]
+
+[[explicit_summaries]]
+name = "@ohos.events.emitter.on"
+doc = "ohos events.emitter.on listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.events.emitter.once"
+doc = "ohos events.emitter.once listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.events.emitter.onEventData"
+doc = "ohos events.emitter.onEventData listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.events.emitter.onceEventData"
+doc = "ohos events.emitter.onceEventData listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.events.emitter.onGenericEventData"
+doc = "ohos events.emitter.onGenericEventData listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.events.emitter.onceGenericEventData"
+doc = "ohos events.emitter.onceGenericEventData listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.app.ability.common.EventHub.on"
+doc = "ohos EventHub.on listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "UIAbilityContext.eventHub.on"
+doc = "ohos UIAbilityContext.eventHub.on listener registration"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.commonEventManager.subscribe"
+doc = "ohos commonEventManager.subscribe callback"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@hms.core.push.pushService.receiveMessage"
+arity = 3
+doc = "HMS pushService.receiveMessage(type, ability, callback)"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "@hms.core.push.pushService.receiveMessage"
+arity = 2
+doc = "HMS pushService.receiveMessage(type, callback)"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.pasteboard.createData"
+doc = "ohos pasteboard createData; payload -> PasteData"
+flows = [["param:1", "return"]]
+
+[[explicit_summaries]]
+name = "@ohos.pasteboard.PasteData.getPrimaryText"
+arity = 0
+doc = "ohos PasteData.getPrimaryText; base -> string"
+flows = [["base", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.pasteboard.PasteData.getPrimaryHtml"
+arity = 0
+doc = "ohos PasteData.getPrimaryHtml; base -> string"
+flows = [["base", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.pasteboard.PasteData.getPrimaryUri"
+arity = 0
+doc = "ohos PasteData.getPrimaryUri; base -> string"
+flows = [["base", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "encodeURIComponent"
+arity = 1
+doc = "URI component encoding preserves taint"
+flows = [["param:0", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "decodeURIComponent"
+arity = 1
+doc = "URI component decoding preserves taint"
+flows = [["param:0", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "encodeURI"
+arity = 1
+doc = "URI encoding preserves taint"
+flows = [["param:0", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "decodeURI"
+arity = 1
+doc = "URI decoding preserves taint"
+flows = [["param:0", "return"]]
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.hilog.debug"
+doc = "ohos hilog.debug; void sink"
+
+[[explicit_summaries]]
+name = "@ohos.hilog.info"
+doc = "ohos hilog.info; void sink"
+
+[[explicit_summaries]]
+name = "@ohos.hilog.warn"
+doc = "ohos hilog.warn; void sink"
+
+[[explicit_summaries]]
+name = "@ohos.hilog.error"
+doc = "ohos hilog.error; void sink"
+
+[[explicit_summaries]]
+name = "@ohos.hilog.fatal"
+doc = "ohos hilog.fatal; void sink"
+
+[[explicit_summaries]]
+name = "@ohos.hilog.isLoggable"
+doc = "ohos hilog.isLoggable; pure boolean check"
+returns_primitive = true
+
+# ArkUI ViewPU / ViewV2 declarative render & lifecycle closures + reactive wrappers.
+[[explicit_summaries]]
+name = "ViewPU.observeComponentCreation2"
+doc = "ArkUI ViewPU render closure"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "ViewPU.observeComponentCreation"
+doc = "ArkUI ViewPU legacy render closure"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "ViewPU.observeRecycleComponentCreation"
+doc = "ArkUI recycle component closure"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "ViewPU.ifElseBranchUpdateFunction"
+doc = "ArkUI If branch closure"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "ViewPU.forEachUpdateFunction"
+doc = "ArkUI ForEach item generator closure"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "ViewV2.observeComponentCreation2"
+doc = "ArkUI ViewV2 render closure"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "ViewV2.observeComponentCreation"
+doc = "ArkUI ViewV2 legacy render closure"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "ViewV2.observeRecycleComponentCreation"
+doc = "ArkUI ViewV2 recycle component closure"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "ViewV2.ifElseBranchUpdateFunction"
+doc = "ArkUI ViewV2 If branch closure"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "ViewV2.forEachUpdateFunction"
+doc = "ArkUI ViewV2 ForEach item generator closure"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "ViewPU.create"
+arity = 1
+doc = "ArkUI ViewPU component creation; void"
+
+[[explicit_summaries]]
+name = "ViewV2.create"
+arity = 1
+doc = "ArkUI ViewV2 component creation; void"
+
+[[explicit_summaries]]
+name = "View.create"
+arity = 1
+doc = "ArkUI View component creation; void"
+
+[[explicit_summaries]]
+name = "BaseCustomDialog.create"
+arity = 1
+doc = "ArkUI BaseCustomDialog creation; void"
+
+[[explicit_summaries]]
+name = "SubscriberManager.Get"
+arity = 0
+doc = "ArkUI SubscriberManager singleton; pure bookkeeping"
+
+[[explicit_summaries]]
+name = "Context.animateTo"
+doc = "ArkUI Context.animateTo closure"
+spawn_callback = 1
+prop_callbacks = [[0, "onFinish"]]
+
+[[explicit_summaries]]
+name = "Context.animateToImmediately"
+doc = "ArkUI Context.animateToImmediately closure"
+spawn_callback = 1
+prop_callbacks = [[0, "onFinish"]]
+
+[[explicit_summaries]]
+name = "ObservedPropertySimplePU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "ObservedPropertyObjectPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "ObservedPropertySimple"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "ObservedPropertyObject"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "ObservedPropertyAbstractPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertySimpleOneWayPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertyObjectOneWayPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertySimpleOneWay"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertyObjectOneWay"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertySimpleTwoWayPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertyObjectTwoWayPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertySimpleTwoWay"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertyObjectTwoWay"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertyNesedObjectPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "SynchedPropertyNestedObjectPU"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]
+
+[[explicit_summaries]]
+name = "ObservedObject.GetRawObject"
+doc = "ArkUI reactive state wrapper; value -> wrapper"
+flows = [["param:0", "return"]]

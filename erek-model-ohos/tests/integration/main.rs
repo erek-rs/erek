@@ -14,6 +14,8 @@ mod module_link_ohos;
 #[cfg(feature = "analysis")]
 mod pta_ohos_and_arkui;
 #[cfg(feature = "taint")]
+mod sdk_catalog;
+#[cfg(feature = "taint")]
 mod taint_ohos_e2e;
 #[cfg(feature = "taint")]
 mod taint_preset_and_names;
