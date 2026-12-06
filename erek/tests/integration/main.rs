@@ -249,3 +249,56 @@ fn taint_bytes_supports_custom_toml_and_hybrid_container_linking() {
     );
     assert!(hybrid_rep.hits.iter().any(|h| h.sink == "SINK"));
 }
+
+#[test]
+fn pandasm_fixtures_mirroring_erek_py_roundtrip_all_pipelines() {
+    const FOLDABLE_PA: &[u8] = b"# source binary: fold.abc\n\n# ====================\n# LITERALS\n\n# ====================\n# RECORDS\n\n# ====================\n# METHODS\n\n.language ECMAScript\n.function any func_main_0(any a0, any a1, any a2) <static> {\n\tldai 0x13\n\tsta v0\n\tldai 0x17\n\tadd2 0x0, v0\n\treturn\n}\n\n# ====================\n# STRING\n\n";
+    const TAINT_PA: &[u8] = b"# source binary: flow.abc\n\n# ====================\n# LITERALS\n\n# ====================\n# RECORDS\n\n# ====================\n# METHODS\n\n.language ECMAScript\n.function any func_main_0(any a0, any a1, any a2) <static> {\n\ttryldglobalbyname 0x0, \"SRC\"\n\tsta v0\n\ttryldglobalbyname 0x1, \"SINK\"\n\tcallarg1 0x2, v0\n\treturnundefined\n}\n\n# ====================\n# STRING\n\n[offset:0x40, name_value:SRC]\n[offset:0x50, name_value:SINK]\n";
+
+    let fold_abc = erek::pipeline::asm::assemble(
+        FOLDABLE_PA,
+        "fold.pa",
+        Some(erek::abc::Version::new(12, 0, 6, 0)),
+        true,
+    )
+    .expect("assemble FOLDABLE_PA");
+    let an = analyze_bytes(
+        &fold_abc,
+        "fold.abc",
+        AnalyzeOptions {
+            callgraph: true,
+            dominators: true,
+            alias_rung: 2,
+            pta_budget: None,
+        },
+    )
+    .expect("analyze fold_abc");
+    assert_eq!(an.summary.entry.as_deref(), Some("func_main_0"));
+
+    let rw = rewrite_bytes(
+        &fold_abc,
+        "fold.abc",
+        RewriteOptions {
+            optimize: true,
+            check: true,
+        },
+    )
+    .expect("rewrite fold_abc");
+    assert!(rw.stats.optimized_changed);
+    assert!(
+        decompile_bytes(&rw.abc, "fold.abc", DecompileOptions::default())
+            .expect("decompile rewritten fold_abc")
+            .text
+            .contains("42")
+    );
+
+    let flow_abc =
+        erek::pipeline::asm::assemble(TAINT_PA, "flow.pa", None, true).expect("assemble TAINT_PA");
+    let cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n[[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
+    )
+    .unwrap();
+    let rep = taint_bytes(&flow_abc, "flow.abc", &cfg).expect("taint flow_abc");
+    assert_eq!(rep.hits.len(), 1);
+    assert_eq!(rep.hits[0].sink, "SINK");
+}

@@ -17,26 +17,56 @@ HBC_DELTA_HDR_V96 = (
     + (96).to_bytes(4, "little")
 )
 
-FOLDABLE_PA = b""".language ECMAScript
+FOLDABLE_PA = b"""# source binary: fold.abc
 
+# ====================
+# LITERALS
+
+# ====================
+# RECORDS
+
+# ====================
+# METHODS
+
+.language ECMAScript
 .function any func_main_0(any a0, any a1, any a2) <static> {
-    ldai 19
-    sta v0
-    ldai 23
-    add2 0x0, v0
-    return
+\tldai 0x13
+\tsta v0
+\tldai 0x17
+\tadd2 0x0, v0
+\treturn
 }
+
+# ====================
+# STRING
+
 """
 
-TAINT_PA = b""".language ECMAScript
+TAINT_PA = b"""# source binary: flow.abc
 
+# ====================
+# LITERALS
+
+# ====================
+# RECORDS
+
+# ====================
+# METHODS
+
+.language ECMAScript
 .function any func_main_0(any a0, any a1, any a2) <static> {
-    tryldglobalbyname 0x0, "SRC"
-    sta v0
-    tryldglobalbyname 0x1, "SINK"
-    callarg1 0x2, v0
-    returnundefined
+\ttryldglobalbyname 0x0, "SRC"
+\tsta v0
+\ttryldglobalbyname 0x1, "SINK"
+\tcallarg1 0x2, v0
+\treturnundefined
 }
+
+# ====================
+# STRING
+
+[offset:0x40, name_value:SRC]
+[offset:0x50, name_value:SINK]
 """
 
 
