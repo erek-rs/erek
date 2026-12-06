@@ -1288,10 +1288,11 @@ fn rebuild_derived_tables_with_module_derives_non_primitive_writers_for_root_sli
 
 #[test]
 fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_domains() {
-    assert_eq!(ChannelDomain::COUNT, 4);
+    assert_eq!(ChannelDomain::MAX_DOMAINS, 16);
+    assert_eq!(ChannelDomain::COUNT, 16);
     assert_eq!(
-        ChannelDomain::ALL,
-        [
+        &ChannelDomain::ALL[..4],
+        &[
             ChannelDomain::DOMAIN_0,
             ChannelDomain::DOMAIN_1,
             ChannelDomain::DOMAIN_2,
@@ -1300,13 +1301,17 @@ fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_doma
     );
     for (expected_idx, dom) in ChannelDomain::ALL.into_iter().enumerate() {
         assert_eq!(dom.idx(), expected_idx);
+        assert_eq!(dom.raw() as usize, expected_idx);
+        assert_eq!(ChannelDomain::new(expected_idx as u8), Some(dom));
     }
+    assert_eq!(ChannelDomain::new(16), None);
+    assert_eq!(ChannelDomain::new(99), None);
 
     let (mut m, cid) = make_esm_module();
     let s_shared = m.sym.intern("sharedKey");
     let s_set = m.sym.intern("set");
     let s_get = m.sym.intern("get");
-    let s_chan: [Sym; ChannelDomain::COUNT] = [
+    let s_chan: [Sym; 4] = [
         m.sym.intern("ChanDomain0"),
         m.sym.intern("ChanDomain1"),
         m.sym.intern("ChanDomain2"),
@@ -1618,7 +1623,7 @@ fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_doma
         reactive.all_channel_writer_funcs(ChannelDomain::DOMAIN_3),
         &[writer_fns[3]]
     );
-    for (di, &dom) in ChannelDomain::ALL.iter().enumerate() {
+    for (di, &dom) in ChannelDomain::ALL[..4].iter().enumerate() {
         assert_eq!(
             reactive.channel_writer_funcs_for_key(dom, s_shared),
             &[writer_fns[di]]
@@ -1628,6 +1633,12 @@ fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_doma
             reactive.has_any_dyn_channel_read(dom),
             dom == ChannelDomain::DOMAIN_2
         );
+    }
+    for &dom in &ChannelDomain::ALL[4..] {
+        assert!(reactive.all_channel_writer_funcs(dom).is_empty());
+        assert!(reactive.dyn_channel_writer_funcs(dom).is_empty());
+        assert!(!reactive.has_any_dyn_channel_read(dom));
+        assert_eq!(reactive.channel_write_site_count(dom), 0);
     }
     assert_eq!(
         reactive.channel_write_site_count(ChannelDomain::DOMAIN_2),
@@ -1683,4 +1694,329 @@ fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_doma
     for &(_, _, _, extra_site) in &d2_extra_writes {
         assert_eq!(oracle.rung2_site_may_escape_to_host(extra_site), Some(true));
     }
+}
+
+#[test]
+fn channel_registry_16_domains_and_reactive_model_merge_preserve_msb_canary_isolation() {
+    use crate::callgraph::ChannelRegistry;
+
+    let mut reg = ChannelRegistry::new();
+    assert!(reg.is_empty());
+    assert_eq!(reg.len(), 0);
+    for slot in 0..ChannelDomain::MAX_DOMAINS {
+        let name = format!("chan_{slot}");
+        let dom = reg.register(&name).expect("16 slots available");
+        assert_eq!(dom.idx(), slot);
+        // Idempotent re-registration returns the same slot without consuming another.
+        assert_eq!(reg.register(&name), Some(dom));
+        assert_eq!(reg.lookup(&name), Some(dom));
+        assert_eq!(reg.name_of(dom), Some(name.as_str()));
+    }
+    assert_eq!(reg.len(), 16);
+    assert!(!reg.is_empty());
+    assert_eq!(reg.register("chan_overflow_16"), None);
+    assert_eq!(reg.lookup("chan_overflow_16"), None);
+    let iter_pairs: Vec<(&str, ChannelDomain)> = reg.iter().collect();
+    assert_eq!(iter_pairs.len(), 16);
+    assert_eq!(iter_pairs[0], ("chan_0", ChannelDomain::DOMAIN_0));
+    assert_eq!(iter_pairs[15], ("chan_15", ChannelDomain::ALL[15]));
+
+    let dom_hi = reg.lookup("chan_15").expect("slot 15");
+    assert_eq!(dom_hi.raw(), 15);
+    let dom_mid = reg.lookup("chan_9").expect("slot 9");
+    assert_eq!(dom_mid.raw(), 9);
+
+    let (mut m, cid) = make_esm_module();
+    let s_k = m.sym.intern("payloadKey");
+    let s_set = m.sym.intern("set");
+    let s_get = m.sym.intern("get");
+    let s_c9 = m.sym.intern("ChanBus9");
+    let s_c15 = m.sym.intern("ChanBus15");
+    let c_empty = m.consts.intern(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+
+    // Domain 9 writer (clean, single write).
+    let (w9_fn, w9b, _) = add_cls_fn(&mut m, cid, "writerDom9", FunctionKind::Function, 0);
+    let site9 = InstId::new(m.insts.len() as u32);
+    let obj9 = emit(&mut m, w9b, Op::AllocObject { shape: c_empty });
+    let g9 = emit(
+        &mut m,
+        w9b,
+        Op::TryGetGlobal {
+            name: s_c9,
+            default: None,
+        },
+    );
+    let set9 = emit(
+        &mut m,
+        w9b,
+        Op::LoadProp {
+            object: g9,
+            name: s_set,
+        },
+    );
+    let k9 = load_string(&mut m, w9b, "payloadKey");
+    let w9_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        w9b,
+        Op::Call {
+            callee: set9,
+            this: Some(g9),
+            args: vec![k9, obj9],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, w9b, Op::Return { value: None });
+
+    // Domain 15 writer (exceeds max_exact_catchall_writes = 1 -> activates view_idx 62/63 on u64 MSB!).
+    let (w15_fn, w15b, _) = add_cls_fn(&mut m, cid, "writerDom15", FunctionKind::Function, 0);
+    let site15 = InstId::new(m.insts.len() as u32);
+    let obj15 = emit(&mut m, w15b, Op::AllocObject { shape: c_empty });
+    let g15 = emit(
+        &mut m,
+        w15b,
+        Op::TryGetGlobal {
+            name: s_c15,
+            default: None,
+        },
+    );
+    let set15 = emit(
+        &mut m,
+        w15b,
+        Op::LoadProp {
+            object: g15,
+            name: s_set,
+        },
+    );
+    let k15 = load_string(&mut m, w15b, "payloadKey");
+    let w15_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        w15b,
+        Op::Call {
+            callee: set15,
+            this: Some(g15),
+            args: vec![k15, obj15],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let extra15_site = InstId::new(m.insts.len() as u32);
+    let extra15 = emit(&mut m, w15b, Op::AllocObject { shape: c_empty });
+    let k15_extra = load_string(&mut m, w15b, "otherKey");
+    let s_other = m.sym.intern("otherKey");
+    let w15_extra_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        w15b,
+        Op::Call {
+            callee: set15,
+            this: Some(g15),
+            args: vec![k15_extra, extra15],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, w15b, Op::Return { value: None });
+
+    let (main_fn, mb, mp) = add_cls_fn(&mut m, cid, "entryMain", FunctionKind::Function, 1);
+    m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    let dyn_k = mp[3];
+    for wf in [w9_fn, w15_fn] {
+        let fv = closure_of(&mut m, mb, wf);
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: fv,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+    }
+    let g9_m = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_c9,
+            default: None,
+        },
+    );
+    let get9 = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: g9_m,
+            name: s_get,
+        },
+    );
+    let rk9 = load_string(&mut m, mb, "payloadKey");
+    let r9_iid = InstId::new(m.insts.len() as u32);
+    let r9_val = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: get9,
+            this: Some(g9_m),
+            args: vec![rk9],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    let g15_m = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_c15,
+            default: None,
+        },
+    );
+    let get15 = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: g15_m,
+            name: s_get,
+        },
+    );
+    let rk15 = load_string(&mut m, mb, "payloadKey");
+    let r15_iid = InstId::new(m.insts.len() as u32);
+    let r15_val = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: get15,
+            this: Some(g15_m),
+            args: vec![rk15],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let r15_dyn_iid = InstId::new(m.insts.len() as u32);
+    let r15_dyn_val = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: get15,
+            this: Some(g15_m),
+            args: vec![dyn_k],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, mb, Op::Throw { value: r15_dyn_val });
+
+    let links = ModuleLinkTable::build(&m);
+    let mut model_a = ReactiveModelIndex::from_es_accessors(&m);
+    assert_eq!(
+        model_a.channel_registry.register("host_bus"),
+        Some(ChannelDomain::DOMAIN_0)
+    );
+    assert_eq!(
+        model_a.channel_registry.register("shared_bus"),
+        Some(ChannelDomain::DOMAIN_1)
+    );
+    model_a.lifecycle_entry_funcs.push(w9_fn);
+    model_a.channel_api_calls.insert(
+        w9_iid,
+        ChannelApiCall::Write {
+            domain: dom_mid,
+            key: Some(s_k),
+            value: obj9,
+        },
+    );
+    model_a.channel_api_calls.insert(
+        r9_iid,
+        ChannelApiCall::Read {
+            domain: dom_mid,
+            key: Some(s_k),
+        },
+    );
+    model_a.rebuild_derived_tables_with_module(&m, &links);
+
+    let mut model_b = ReactiveModelIndex::from_es_accessors(&m);
+    assert_eq!(
+        model_b.channel_registry.register("shared_bus"),
+        Some(ChannelDomain::DOMAIN_0)
+    );
+    assert_eq!(
+        model_b.channel_registry.register("guest_bus"),
+        Some(ChannelDomain::DOMAIN_1)
+    );
+    model_b.lifecycle_entry_funcs.push(w9_fn);
+    model_b.lifecycle_entry_funcs.push(w15_fn);
+    model_b.channel_api_calls.insert(
+        w15_iid,
+        ChannelApiCall::Write {
+            domain: dom_hi,
+            key: Some(s_k),
+            value: obj15,
+        },
+    );
+    model_b.channel_api_calls.insert(
+        w15_extra_iid,
+        ChannelApiCall::Write {
+            domain: dom_hi,
+            key: Some(s_other),
+            value: extra15,
+        },
+    );
+    model_b.channel_api_calls.insert(
+        r15_iid,
+        ChannelApiCall::Read {
+            domain: dom_hi,
+            key: Some(s_k),
+        },
+    );
+    model_b.channel_api_calls.insert(
+        r15_dyn_iid,
+        ChannelApiCall::Read {
+            domain: dom_hi,
+            key: None,
+        },
+    );
+    model_b.rebuild_derived_tables_with_module(&m, &links);
+
+    model_a.merge(model_b);
+    assert_eq!(
+        model_a.channel_registry.iter().collect::<Vec<_>>(),
+        vec![
+            ("host_bus", ChannelDomain::DOMAIN_0),
+            ("shared_bus", ChannelDomain::DOMAIN_1),
+            ("guest_bus", ChannelDomain::DOMAIN_2),
+        ]
+    );
+    assert_eq!(model_a.lifecycle_entry_funcs, vec![w9_fn, w15_fn]);
+    assert_eq!(model_a.all_channel_writer_funcs(dom_mid), &[w9_fn]);
+    assert_eq!(model_a.all_channel_writer_funcs(dom_hi), &[w15_fn]);
+    assert!(model_a.has_any_dyn_channel_read(dom_hi));
+    assert!(!model_a.has_any_dyn_channel_read(dom_mid));
+    assert_eq!(model_a.channel_write_site_count(dom_hi), 2);
+
+    let base = CallGraph::build_with_reactive(&m, &links, &model_a);
+    let cfg = PtaConfig {
+        reactive_model: Some(Arc::new(model_a)),
+        canary_policy: ChannelCanaryPolicy {
+            max_exact_catchall_writes: 1,
+            max_exact_wildcard_writes: 1,
+        },
+        ..PtaConfig::default()
+    };
+    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    let q9 = oracle.query(r9_val, r9_iid);
+    assert!(!q9.has_unknown);
+    assert_eq!(q9.sites.as_slice(), &[site9]);
+
+    let q15 = oracle.query(r15_val, r15_iid);
+    assert!(!q15.has_unknown);
+    assert_eq!(q15.sites.as_slice(), &[site15]);
+
+    assert_eq!(oracle.rung2_site_may_escape_to_host(site9), Some(false));
+    assert_eq!(oracle.rung2_site_may_escape_to_host(site15), Some(true));
+    assert_eq!(
+        oracle.rung2_site_may_escape_to_host(extra15_site),
+        Some(true)
+    );
 }

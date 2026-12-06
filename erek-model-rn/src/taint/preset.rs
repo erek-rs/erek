@@ -72,7 +72,7 @@ pub const RN_RULES: &[RnRuleSpec; 8] = &[
 #[must_use]
 pub fn rn_platform_model() -> Arc<dyn TaintPlatformModel> {
     static MODEL: OnceLock<Arc<dyn TaintPlatformModel>> = OnceLock::new();
-    Arc::clone(MODEL.get_or_init(|| Arc::new(RnPlatformModel)))
+    Arc::clone(MODEL.get_or_init(|| Arc::new(RnPlatformModel::new())))
 }
 
 /// Attach [`RnPlatformModel`] onto `config.platform_model` without adding

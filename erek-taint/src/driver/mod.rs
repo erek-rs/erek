@@ -46,21 +46,21 @@ use erek_analysis::dataflow::ifds::{CallGraphOracle, IfdsConfig, IfdsResult, Ifd
 use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle};
 use erek_analysis::dataflow::{Rung1AliasOracle, StaticLexEnvIndex};
 use erek_analysis::lifecycle::{LifecycleHarness, plan_module_init_entries};
-use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy};
+use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicyChain};
 use erek_ir::{FuncId, InstId, Loc, Module, Op};
 
 use crate::fact::{Fact, TaintFact};
 use crate::gap::GapCallGraph;
 use crate::names::{ClassPropStores, call_base_value, callee_name_candidates_indexed_with_rules};
 use crate::oracle::Oracle;
-use crate::platform::{PlatformNameRules, TaintPlatformModel};
+use crate::platform::{AnalysisPlatform, PlatformNameRules, TaintPlatformModel};
 use crate::problem::TaintProblem;
 use crate::summary::{RegistryStats, Summary, SummaryRegistry};
 
 use self::path_replay::{PathIndex, op_tag, reconstruct_path};
 
 /// A taint source specification (name-keyed).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceSpec {
     /// Parameters of every function with this name are tainted.
     /// `params: None` = all parameter slots (including the leading implicit
@@ -106,7 +106,7 @@ pub enum SourceSpec {
 }
 
 /// A taint sink specification (name-keyed).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SinkSpec {
     /// A call whose callee-name candidates include `name`.
     Call {
@@ -271,7 +271,7 @@ fn build_default_reactive_model(module: &Module, links: &ModuleLinkTable) -> Rea
 
 /// Pre-linked, optionally lifecycle-augmented [`Module`] ready for taint analysis (`#71`, `#74`).
 ///
-/// Builds [`ModuleLinkTable`] once using the configured [`SpecifierPolicy`],
+/// Builds [`ModuleLinkTable`] once using the configured [`SpecifierPolicyChain`],
 /// appends the synthesized [`LifecycleHarness`] in-place when `config.lifecycle_harness`
 /// discovers components or multi-record initializers (extending `links` incrementally
 /// via [`ModuleLinkTable::extend_appended`]), caches the whole-module
@@ -294,11 +294,14 @@ impl PreparedModule<'static> {
     #[must_use]
     pub fn owned(mut module: Module, config: &TaintConfig) -> Self {
         let platform_model = config.platform_model.clone();
-        let policy = platform_model.as_deref().map_or(
-            SpecifierPolicy::STANDARD,
-            TaintPlatformModel::specifier_policy,
+        if let Some(model) = platform_model.as_deref() {
+            model.prepare_module(&mut module);
+        }
+        let policy_chain = platform_model.as_deref().map_or(
+            SpecifierPolicyChain::STANDARD,
+            AnalysisPlatform::specifier_policy_chain,
         );
-        let mut links = ModuleLinkTable::build_with_policy(&module, None, policy);
+        let mut links = ModuleLinkTable::build_with_policy_chain(&module, None, policy_chain);
         let harness = if config.lifecycle_harness {
             let plan = match platform_model.as_deref() {
                 Some(model) => model.plan_entry(&module, &links, config.manifest_json.as_deref()),
@@ -331,16 +334,30 @@ impl PreparedModule<'static> {
 }
 
 impl<'m> PreparedModule<'m> {
-    /// Prepare a borrowed [`Module`], cloning ONLY when `config.lifecycle_harness`
-    /// requires synthesizing an entry harness (`#71`).
+    /// Prepare a borrowed [`Module`], cloning ONLY when `needs_prepare_module`
+    /// returns `true` or `config.lifecycle_harness` requires synthesizing an entry harness (`#71`).
     #[must_use]
     pub fn borrowed(module: &'m Module, config: &TaintConfig) -> Self {
+        if config
+            .platform_model
+            .as_deref()
+            .is_some_and(|m| m.needs_prepare_module(module))
+        {
+            let owned_prep = PreparedModule::owned(module.clone(), config);
+            return Self {
+                module: Cow::Owned(owned_prep.module.into_owned()),
+                links: owned_prep.links,
+                harness: owned_prep.harness,
+                reactive_model: owned_prep.reactive_model,
+                platform_model: owned_prep.platform_model,
+            };
+        }
         let platform_model = config.platform_model.clone();
-        let policy = platform_model.as_deref().map_or(
-            SpecifierPolicy::STANDARD,
-            TaintPlatformModel::specifier_policy,
+        let policy_chain = platform_model.as_deref().map_or(
+            SpecifierPolicyChain::STANDARD,
+            AnalysisPlatform::specifier_policy_chain,
         );
-        let mut links = ModuleLinkTable::build_with_policy(module, None, policy);
+        let mut links = ModuleLinkTable::build_with_policy_chain(module, None, policy_chain);
         if config.lifecycle_harness {
             let plan = match platform_model.as_deref() {
                 Some(model) => model.plan_entry(module, &links, config.manifest_json.as_deref()),
@@ -424,6 +441,12 @@ impl<'m> PreparedModule<'m> {
     #[inline]
     pub fn platform_model(&self) -> Option<&Arc<dyn TaintPlatformModel>> {
         self.platform_model.as_ref()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        matches!(self.module, Cow::Borrowed(_))
     }
 
     /// Borrow the prebuilt cross-module ES linkage index.
@@ -512,7 +535,7 @@ fn run_taint_prepared_full_inner(
     {
         let canary_policy = config.platform_model.as_deref().map_or_else(
             ChannelCanaryPolicy::default,
-            TaintPlatformModel::canary_policy,
+            AnalysisPlatform::canary_policy,
         );
         let pta_config = PtaConfig {
             step_budget: config

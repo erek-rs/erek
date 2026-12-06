@@ -59,8 +59,9 @@ pub use fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 pub use gap::GapCallGraph;
 pub use oracle::Oracle;
 pub use platform::{
+    AnalysisPlatform, BridgeLinkReport, ChannelRegistry, CompositeNameRules, CompositePlatform,
     EmptyPlatformNameRules, JsBridgeRegistrationSpec, PlatformNameRules, ReactiveTaintBuildCtx,
-    ReactiveTaintViewCtx, TaintPlatformModel,
+    ReactiveTaintViewCtx, TaintPlatformModel, apply_taint_config, compose_taint_configs,
 };
 pub use problem::TaintProblem;
 pub use prototype::{FamilyAnswer, ProtoFamily, PrototypeResolver};

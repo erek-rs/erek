@@ -532,3 +532,67 @@ fn rn_rules_catalog_and_source_specs_invariants() {
         );
     }
 }
+
+#[test]
+fn rewritten_bridge_module_global_preserves_native_modules_rn008_sink() {
+    use erek_analysis::bridge::{AnalysisPlatform, BRIDGE_MODULE_GLOBAL_PREFIX};
+    use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
+    use erek_model_rn::RnPlatformModel;
+    use erek_taint::platform::TaintPlatformModel;
+
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_main, b_main, _) = b.add_func(
+        gcid,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+    let clip = b.get_global(b_main, "Clipboard");
+    let secret = b.call_method(b_main, clip, "getString", Vec::new());
+    let bridge_lm = b.get_global(
+        b_main,
+        &format!("{BRIDGE_MODULE_GLOBAL_PREFIX}LinkingManager"),
+    );
+    let _ = b.call_method(b_main, bridge_lm, "openURL", vec![secret]);
+    b.ret(b_main, None);
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let model = RnPlatformModel::new();
+    assert!(!model.needs_prepare_module(&b.module));
+    let mut prepped = b.module.clone();
+    model.prepare_module(&mut prepped);
+    let links = ModuleLinkTable::build_with_policy(&prepped, None, RN_SPECIFIER_POLICY);
+    let surface =
+        model.extract_bridge_surface_in_range(&prepped, &links, 0..prepped.functions.len());
+    assert!(surface.module_imports.is_empty());
+
+    let mut reg = ChannelRegistry::new();
+    let _ = reg.register("host.0");
+    let _ = reg.register("host.1");
+    let rebound = model.bind_channels(&mut reg).expect("bind RN channels");
+    assert_eq!(reg.len(), 4);
+    assert_eq!(
+        reg.lookup(erek_model_rn::RN_DEVICE_EVENT_CHANNEL),
+        Some(ChannelDomain::DOMAIN_2)
+    );
+    assert_eq!(
+        reg.lookup(erek_model_rn::RN_ASYNC_STORAGE_CHANNEL),
+        Some(ChannelDomain::DOMAIN_3)
+    );
+    let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(&prepped, &links);
+    let rmodel = rebound.build_reactive_model_with_lex_env(&prepped, &links, &lex_env);
+    assert_eq!(rmodel.channel_registry.len(), 2);
+
+    let report = run_taint(&b.module, &rn_preset());
+    let sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+    assert!(
+        sinks.contains(&"NativeModules.LinkingManager.openURL"),
+        "expected rewritten bridge singleton to match RN008 sink, got: {sinks:?}"
+    );
+}

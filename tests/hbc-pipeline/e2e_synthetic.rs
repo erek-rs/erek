@@ -10,17 +10,14 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::control::Dominators;
 use erek_analysis::dataflow::pta::{self, PtaConfig};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_decompile::{
-    EmitOptions, SplitFileKind, SplitPathPolicy, decompile_module, decompile_module_split,
-};
+use erek_decompile::{EmitOptions, SplitFileKind, decompile_module, decompile_module_split};
 use erek_hbc::isa::{FunctionId, HbcOp, HbcVersion, Reg, call_arg_reg};
 use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, disassemble_hbc};
 use erek_hbc_ir::lift::lift_hbc;
 use erek_ir::{FuncId, verify_module};
 use erek_model_rn::{
-    RN_CHANNEL_CANARY_POLICY, RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, build_rn_reactive_index,
-    is_rn_external_sdk, peel_rn_logical_path, recover_metro_modules, rn_preset,
-    strip_rn_descriptor, synthesize_rn_harness,
+    RN_CHANNEL_CANARY_POLICY, RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, RN_SPLIT_POLICY,
+    build_rn_reactive_index, recover_metro_modules, rn_preset, synthesize_rn_harness,
 };
 use erek_opt::optimize_module;
 use erek_pkg::{BytecodeKind, ContainerKind, pkg_modules};
@@ -93,35 +90,6 @@ fn build_tiny_abc() -> Vec<u8> {
     b.deduplicate();
     b.finalize().expect("finalize abc")
 }
-
-fn rn_split_extra_keys(record_name: &str, _out: &mut Vec<String>) {
-    let _ = record_name;
-}
-
-fn rn_split_lookup_keys(raw_spec: &str) -> Option<Vec<String>> {
-    if is_rn_external_sdk(raw_spec) {
-        return None;
-    }
-    let peeled = peel_rn_logical_path(raw_spec);
-    if peeled.is_empty() {
-        return None;
-    }
-    let stripped = erek_decompile::sugar::strip_known_ext(peeled);
-    let mut out = vec![peeled.to_owned()];
-    if stripped != peeled {
-        out.push(stripped.to_owned());
-    }
-    out.push(format!("{stripped}/index"));
-    Some(out)
-}
-
-const TEST_RN_SPLIT_POLICY: SplitPathPolicy = SplitPathPolicy {
-    strip_descriptor: strip_rn_descriptor,
-    is_external_sdk: is_rn_external_sdk,
-    peel_logical_path: peel_rn_logical_path,
-    extra_record_keys: rn_split_extra_keys,
-    internal_bundle_lookup_keys: rn_split_lookup_keys,
-};
 
 fn synthesize_metro_rn_hbc(version: HbcVersion, tainted: bool) -> Vec<u8> {
     let mut b = HbcBuilder::new(version);
@@ -498,7 +466,7 @@ fn apk_ipa_and_rnoh_hap_full_pipeline_across_v84_v89_v96() {
         assert!(single_js.text.contains("Clipboard") && single_js.text.contains("fetch"));
 
         let split_opts = EmitOptions {
-            split_policy: Some(TEST_RN_SPLIT_POLICY),
+            split_policy: Some(RN_SPLIT_POLICY),
             ..EmitOptions::default()
         };
         let split = decompile_module_split(&ir_mod, &split_opts);

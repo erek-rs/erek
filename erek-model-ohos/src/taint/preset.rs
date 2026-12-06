@@ -17,11 +17,19 @@ use crate::lifecycle::OHOS_WANT_GLOBAL;
 /// Semantic version of the built-in OpenHarmony taint rule pack.
 pub const OHOS_PRESET_VERSION: &str = "1.0.0";
 
-/// Return a shared [`Arc<dyn TaintPlatformModel>`] instance for [`OhosPlatformModel`].
+/// Return a shared standalone [`Arc<dyn TaintPlatformModel>`] instance for [`OhosPlatformModel`].
 #[must_use]
 pub fn ohos_platform_model() -> Arc<dyn TaintPlatformModel> {
     static MODEL: OnceLock<Arc<dyn TaintPlatformModel>> = OnceLock::new();
-    Arc::clone(MODEL.get_or_init(|| Arc::new(OhosPlatformModel)))
+    Arc::clone(MODEL.get_or_init(|| Arc::new(OhosPlatformModel::new())))
+}
+
+/// Return a shared hybrid cross-VM host [`Arc<dyn TaintPlatformModel>`] instance
+/// ([`OhosPlatformModel::bridge_host`]) using [`crate::OhosBridgeHostNameRules`].
+#[must_use]
+pub fn ohos_bridge_host_platform_model() -> Arc<dyn TaintPlatformModel> {
+    static BRIDGE_HOST_MODEL: OnceLock<Arc<dyn TaintPlatformModel>> = OnceLock::new();
+    Arc::clone(BRIDGE_HOST_MODEL.get_or_init(|| Arc::new(OhosPlatformModel::bridge_host())))
 }
 
 /// Attach [`OhosPlatformModel`] onto `config.platform_model` without adding
@@ -155,7 +163,9 @@ pub fn ohos_sinks() -> Vec<SinkSpec> {
         "@ohos.web.webview.WebviewController.loadData",
         "@ohos.web.webview.WebviewController.runJavaScript",
         "@ohos.web.webview.WebviewController.runJavaScriptExt",
-        // File write (`@ohos.file.fs`)
+        // File open & write (`@ohos.file.fs`)
+        "@ohos.file.fs.open",
+        "@ohos.file.fs.openSync",
         "@ohos.file.fs.write",
         "@ohos.file.fs.writeSync",
         // IPC / Ability launch (`UIAbilityContext`, `@ohos.commonEventManager`)

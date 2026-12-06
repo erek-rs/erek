@@ -10,29 +10,32 @@
 //! records backed by dedicated [`ClassRole::ModuleRecord`] carrier classes (preserving
 //! all [`erek_ir::verify_module`] class/method ownership invariants) and rewrites
 //! resolved Metro require/import calls into canonical [`Op::RequireModule`]
-//! instructions so [`erek_analysis::module_link::ModuleLinkTable`] and `erek-taint`
+//! instructions so `erek_analysis::module_link::ModuleLinkTable` and `erek-taint`
 //! link cross-module flows out of the box.
 
 mod rewrite;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erek_analysis::dataflow::peel_movs;
 use erek_ir::consts::Const;
 use erek_ir::function::{FunctionData, Inst, ValueDef};
 use erek_ir::id::{ClassId, ConstId, FuncId, ModuleRecordId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, FuncRole, Module, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{CallKind, Op};
+use erek_ir::query::peel_movs;
 
 use self::rewrite::{
     InteropWrapperKind, classify_interop_wrapper_name, const_u32_from_const, const_u32_from_val,
     fold_interop_require_calls, is_global_named_callee, rewrite_factory_requires,
     rewrite_global_r_calls,
 };
+#[cfg(feature = "analysis")]
 pub(crate) use self::rewrite::{
     classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
     peel_closure_func, peel_interop_wrapper_val, sym_str,
 };
+#[cfg(not(feature = "analysis"))]
+use self::rewrite::{const_string_from_val, peel_closure_func, sym_str};
 use crate::specifier::strip_rn_descriptor;
 
 /// Summary statistics returned by [`recover_metro_modules`].

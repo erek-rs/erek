@@ -21,7 +21,9 @@ use super::view_methods::{
     classify_confirmed_storage_recv, classify_wrapper_ctor_name, is_global_obj_val,
     is_view_prototype_val, resolve_clean_sdk_ident,
 };
-use super::{SDK_PROP_ANIMATE_TO, SDK_PROP_ANIMATE_TO_IMM, SDK_PROP_CREATE, SDK_PROP_GET};
+use super::{
+    OhosChannelDomains, SDK_PROP_ANIMATE_TO, SDK_PROP_ANIMATE_TO_IMM, SDK_PROP_CREATE, SDK_PROP_GET,
+};
 
 pub(super) struct ScannedWrappersAndUi {
     pub(super) wrapper_calls: BTreeMap<InstId, WrapperCallSite>,
@@ -39,6 +41,10 @@ pub(super) struct ScannedWrappersAndUi {
     pub(super) subscriber_manager_get_calls: HashSet<InstId>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal reactive wrapper and UI call scanner over module/link/accessor state"
+)]
 pub(super) fn scan_wrappers_and_ui_calls(
     module: &Module,
     links: &ModuleLinkTable,
@@ -46,6 +52,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
     explicit_global_written_syms: &HashSet<Sym>,
     val_cls: &HashMap<ValueId, Vec<InstId>>,
     _view_class_sites: &HashSet<InstId>,
+    channels: OhosChannelDomains,
     acc_state: &mut CollectedAccessors,
 ) -> ScannedWrappersAndUi {
     let proto_to_cls = &acc_state.proto_to_cls;
@@ -575,6 +582,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             global_written_syms,
                             explicit_global_written_syms,
                             view_related_funcs,
+                            channels,
                             fid,
                             *object,
                             *this,

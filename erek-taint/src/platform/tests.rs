@@ -13,8 +13,11 @@ use erek_ir::module::{
 use erek_ir::op::{CallKind, ModuleVarKind, Op};
 use erek_ir::ty::Ty;
 
-use super::{JsBridgeRegistrationSpec, PlatformNameRules, TaintPlatformModel};
-use crate::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
+use super::{
+    AnalysisPlatform, ChannelRegistry, JsBridgeRegistrationSpec, PlatformNameRules,
+    TaintPlatformModel,
+};
+use crate::driver::{PreparedModule, SinkSpec, SourceSpec, TaintConfig, run_taint};
 use crate::summary::{Endpoint, Summary};
 
 #[derive(Debug)]
@@ -72,6 +75,8 @@ impl PlatformNameRules for StubRules {
 
 #[derive(Debug)]
 struct StubModel;
+
+impl AnalysisPlatform for StubModel {}
 
 impl TaintPlatformModel for StubModel {
     fn name_rules(&self) -> &dyn PlatformNameRules {
@@ -712,6 +717,7 @@ fn jsbridge_registrars_async_promise_and_thin_channel_specialization() {
         p_put_v: ValueId,
         f_get: FuncId,
     }
+    impl AnalysisPlatform for FullStubModel {}
     impl TaintPlatformModel for FullStubModel {
         fn name_rules(&self) -> &dyn PlatformNameRules {
             &StubRules
@@ -1193,7 +1199,7 @@ fn domain_0_handle_new_inits_propagates_property_bag_symmetrically() {
 }
 
 #[test]
-fn all_four_channel_domains_propagate_named_and_wildcard_without_cross_domain_leak() {
+fn all_sixteen_channel_domains_propagate_named_and_wildcard_without_cross_domain_leak() {
     use crate::platform::test_support::TestHostModel;
     use crate::reactive::{ChannelDomain, channel_any_sym, channel_sym};
     use erek_analysis::callgraph::reactive::ChannelApiCall;
@@ -1764,7 +1770,7 @@ fn domain_3_scoped_handle_new_and_init_bag_propagates_without_domain_1_leak() {
         })
         .with_taint(move |_ctx, idx| {
             idx.insert_scoped_handle_new(ChannelDomain::DOMAIN_3, new_iid);
-            assert!(idx.domain_3_handle_new_calls.contains(&new_iid));
+            assert!(idx.domain_handle_new_calls[ChannelDomain::DOMAIN_3.idx()].contains(&new_iid));
             assert!(idx.is_scoped_handle_new_call(new_iid));
             idx.handle_new_inits
                 .insert(new_iid, (ChannelDomain::DOMAIN_3, v_bag));
@@ -2016,4 +2022,1353 @@ fn global_alias_cow_end_to_end_resolves_owned_synthetic_global_to_sink() {
         "__synth_tm_Foo.safeNoop must stay clean: {:?}",
         rep.hits
     );
+}
+
+#[test]
+fn composite_name_rules_allocates_distinct_instance_ids_and_delegates_in_order() {
+    use super::test_support::TestHostModel;
+    use super::{CompositeNameRules, CompositePlatform, apply_taint_config, compose_taint_configs};
+
+    #[derive(Debug)]
+    struct RulesA;
+    impl PlatformNameRules for RulesA {
+        fn normalize_specifier<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+            if let Some(rest) = raw.strip_prefix("host:") {
+                Cow::Owned(format!("@ext.host.{rest}"))
+            } else {
+                Cow::Borrowed(raw)
+            }
+        }
+        fn canonical_import_alias(&self, norm_spec: &str, binding: &str) -> Option<&'static str> {
+            (norm_spec == "@ext.shared" && binding == "api").then_some("HostApi")
+        }
+        fn global_source_wildcard_depth(&self, global_name: &str) -> u8 {
+            if global_name == "__payload__" { 1 } else { 0 }
+        }
+        fn jsbridge_registrars(&self) -> &[JsBridgeRegistrationSpec] {
+            BRIDGE_SPECS
+        }
+    }
+
+    #[derive(Debug)]
+    struct RulesB;
+    impl PlatformNameRules for RulesB {
+        fn normalize_specifier<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+            if let Some(rest) = raw.strip_prefix("guest:") {
+                Cow::Owned(format!("@ext.guest.{rest}"))
+            } else {
+                Cow::Borrowed(raw)
+            }
+        }
+        fn canonical_import_alias(&self, norm_spec: &str, binding: &str) -> Option<&'static str> {
+            match (norm_spec, binding) {
+                ("@ext.shared", "api") => Some("GuestApi"),
+                ("@ext.guest.net", "send") => Some("GuestNet.send"),
+                _ => None,
+            }
+        }
+        fn global_alias_cow(&self, global_name: &str) -> Option<Cow<'static, str>> {
+            global_name
+                .strip_prefix("__erek_bridge_mod_")
+                .map(|m| Cow::Owned(format!("BridgeMod.{m}")))
+        }
+        fn global_source_wildcard_depth(&self, global_name: &str) -> u8 {
+            if global_name == "__payload__" { 3 } else { 0 }
+        }
+        fn jsbridge_registrars(&self) -> &[JsBridgeRegistrationSpec] {
+            BRIDGE_SPECS
+        }
+    }
+
+    let model_a = TestHostModel::new()
+        .with_name_rules(Arc::new(RulesA))
+        .with_summary("@ext.shared.fn", Some(1), Summary::new("HostFn"))
+        .into_arc();
+    let model_b = TestHostModel::new()
+        .with_name_rules(Arc::new(RulesB))
+        .with_summary("@ext.shared.fn", Some(1), Summary::new("GuestFn"))
+        .with_summary("@ext.guest.only", None, Summary::new("GuestOnly"))
+        .into_arc();
+
+    let comp_ab = CompositePlatform::new(vec![Arc::clone(&model_a), Arc::clone(&model_b)]);
+    let comp_ba = CompositePlatform::new(vec![Arc::clone(&model_b), Arc::clone(&model_a)]);
+    assert_ne!(
+        comp_ab.name_rules().cache_instance_id(),
+        0,
+        "CompositeNameRules must allocate non-zero instance IDs"
+    );
+    assert_ne!(
+        comp_ab.name_rules().cache_instance_id(),
+        comp_ba.name_rules().cache_instance_id(),
+        "distinct CompositeNameRules instances must never collide on cache_instance_id"
+    );
+    let _ = CompositeNameRules::new(vec![model_a.clone()].into_boxed_slice());
+
+    assert_eq!(
+        comp_ab.name_rules().normalize_specifier("host:fs"),
+        "@ext.host.fs"
+    );
+    assert_eq!(
+        comp_ab.name_rules().normalize_specifier("guest:http"),
+        "@ext.guest.http"
+    );
+    assert_eq!(
+        comp_ab
+            .name_rules()
+            .canonical_import_alias("@ext.shared", "api"),
+        Some("HostApi")
+    );
+    assert_eq!(
+        comp_ba
+            .name_rules()
+            .canonical_import_alias("@ext.shared", "api"),
+        Some("GuestApi")
+    );
+    assert_eq!(
+        comp_ab
+            .name_rules()
+            .canonical_import_alias("@ext.guest.net", "send"),
+        Some("GuestNet.send")
+    );
+    assert_eq!(
+        comp_ab
+            .name_rules()
+            .global_alias_cow("__erek_bridge_mod_Auth")
+            .as_deref(),
+        Some("BridgeMod.Auth")
+    );
+    assert_eq!(
+        comp_ab
+            .name_rules()
+            .global_source_wildcard_depth("__payload__"),
+        3
+    );
+    assert_eq!(comp_ab.name_rules().jsbridge_registrars().len(), 1);
+
+    let sums = comp_ab.framework_summaries();
+    let shared_sum = sums
+        .iter()
+        .find(|(n, a, _)| *n == "@ext.shared.fn" && *a == Some(1))
+        .expect("shared summary present");
+    assert_eq!(shared_sum.2.doc, "HostFn");
+    assert!(
+        sums.iter()
+            .any(|(n, a, _)| *n == "@ext.guest.only" && a.is_none())
+    );
+
+    let c1 = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC_A".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "SINK_A".to_owned(),
+        }],
+        extra_summaries: vec![("custom.op".to_owned(), Some(1), Summary::new("First"))],
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+    let c2 = TaintConfig {
+        sources: vec![
+            SourceSpec::GlobalLoad {
+                name: "SRC_A".to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "SRC_B".to_owned(),
+            },
+        ],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "SINK_A".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "SINK_B".to_owned(),
+            },
+        ],
+        extra_summaries: vec![
+            ("custom.op".to_owned(), Some(1), Summary::new("Duplicate")),
+            ("custom.op2".to_owned(), None, Summary::new("Second")),
+        ],
+        lifecycle_harness: true,
+        ..TaintConfig::default()
+    };
+    let mut composed = compose_taint_configs(vec![model_a, model_b], &[c1.clone(), c2.clone()]);
+    apply_taint_config(&mut composed, &c2);
+    assert!(composed.lifecycle_harness);
+    assert!(composed.platform_model.is_some());
+    assert_eq!(composed.sources.len(), 2);
+    assert_eq!(composed.sinks.len(), 2);
+    assert_eq!(composed.extra_summaries.len(), 2);
+    assert_eq!(composed.extra_summaries[0].2.doc, "First");
+}
+
+#[test]
+fn composite_platform_wires_bridge_init_preamble_offsets_and_cross_vm_events_e2e() {
+    use std::ops::Range;
+
+    use erek_analysis::bridge::{
+        BridgeEventEmitSite, BridgeEventListenerSite, BridgeEventPayload, BridgeModuleExport,
+        BridgeSurface, wire_bridge_surfaces,
+    };
+    use erek_analysis::callgraph::ChannelDomain;
+    use erek_analysis::lifecycle::{
+        EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig,
+        LifecycleHookCall, SharedPreambleInit,
+    };
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_ir::op::EnvBase;
+
+    use super::{CompositePlatform, ReactiveTaintViewCtx};
+
+    const UNWIRED_EVT_GLOBAL: &str = "__guest_unwired_evt_payload__";
+
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lcomposite_bridge;");
+    let mut cls = ClassData::new(d_rec, d_rec);
+    cls.role = ClassRole::Global;
+    let cid = ClassId::new(0);
+    m.classes.push(cls);
+
+    let add_fn = |m: &mut Module,
+                  name: &str,
+                  kind: FunctionKind,
+                  role: erek_ir::module::FuncRole,
+                  n_params: u16|
+     -> (FuncId, BlockId) {
+        let s = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, s, kind);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd.role = role;
+        for i in 0..n_params {
+            let pv = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i),
+                ty: Ty::Any,
+            });
+            fd.params.push(pv);
+        }
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid)
+    };
+    let push_in = |m: &mut Module, bid: BlockId, op: Op, has_res: bool| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let rv = has_res.then(|| {
+            let v = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            v
+        });
+        m.insts.push(Inst {
+            op,
+            result: rv,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[bid.index()].insts.push(iid);
+        (iid, rv.unwrap_or(ValueId::new(0)))
+    };
+
+    let s_host_src = m.sym.intern("HOST_SECRET");
+    let s_preamble_b = m.sym.intern("GUEST_PREAMBLE_SRC");
+    let s_unwired = m.sym.intern(UNWIRED_EVT_GLOBAL);
+    let s_sink = m.sym.intern("sink");
+    let s_emitter = m.sym.intern("HostBus");
+    let s_emit = m.sym.intern("emitArray");
+    let s_listen = m.sym.intern("subscribe");
+    let s_ev_wired = m.sym.intern("auth_ready");
+    let s_ev_unwired = m.sym.intern("offline_ping");
+    let c_ev_wired = m.consts.push(Const::String(s_ev_wired));
+    let c_ev_unwired = m.consts.push(Const::String(s_ev_unwired));
+    let c_idx1 = m.consts.push(Const::Int32(1));
+    let c_empty_arr = m.consts.push_array(Vec::new());
+
+    // 1. Host exported bridge method (`surface.module_exports`): emits `auth_ready` via
+    //    `ArrayElement { array, index: 1, .. }`.
+    let (f_tm_method, b_tm) = add_fn(
+        &mut m,
+        "hostExportedTrigger",
+        FunctionKind::Function,
+        erek_ir::module::FuncRole::Normal,
+        3,
+    );
+    let (_, v_hsrc) = push_in(
+        &mut m,
+        b_tm,
+        Op::TryGetGlobal {
+            name: s_host_src,
+            default: None,
+        },
+        true,
+    );
+    let (_, v_arr) = push_in(
+        &mut m,
+        b_tm,
+        Op::AllocArray {
+            shape: Some(c_empty_arr),
+        },
+        true,
+    );
+    let (_, v_idx1) = push_in(&mut m, b_tm, Op::LoadConst(c_idx1), true);
+    let _ = push_in(
+        &mut m,
+        b_tm,
+        Op::StoreOwnPropIdx {
+            object: v_arr,
+            index: v_idx1,
+            value: v_hsrc,
+            kind: erek_ir::op::OwnStoreKind::OwnProp,
+        },
+        false,
+    );
+    let (_, v_bus_h) = push_in(
+        &mut m,
+        b_tm,
+        Op::TryGetGlobal {
+            name: s_emitter,
+            default: None,
+        },
+        true,
+    );
+    let (_, fn_emit) = push_in(
+        &mut m,
+        b_tm,
+        Op::LoadProp {
+            object: v_bus_h,
+            name: s_emit,
+        },
+        true,
+    );
+    let (_, v_ev_w_h) = push_in(&mut m, b_tm, Op::LoadConst(c_ev_wired), true);
+    let (emit_iid, _) = push_in(
+        &mut m,
+        b_tm,
+        Op::Call {
+            callee: fn_emit,
+            this: Some(v_bus_h),
+            args: vec![v_ev_w_h, v_arr],
+            kind: CallKind::Dynamic,
+        },
+        false,
+    );
+    let _ = push_in(&mut m, b_tm, Op::Return { value: None }, false);
+
+    // Constructor on `BridgeModuleExport` must NOT be scheduled as a steady method.
+    let (f_tm_ctor, b_tm_ctor) = add_fn(
+        &mut m,
+        "HostModCtor",
+        FunctionKind::Constructor,
+        erek_ir::module::FuncRole::Normal,
+        3,
+    );
+    let _ = push_in(&mut m, b_tm_ctor, Op::Return { value: None }, false);
+
+    // 3. Guest wired listener callback (`cb_wired`): receives `HOST_SECRET` from `emit_iid`,
+    //    while its `GlobalLoad(UNWIRED_EVT_GLOBAL)` steady-call fallback MUST be scrubbed to `Undefined`!
+    let (f_cb_wired, b_cb_w) = add_fn(
+        &mut m,
+        "onWiredReady",
+        FunctionKind::Arrow,
+        erek_ir::module::FuncRole::Normal,
+        4,
+    );
+    let p_wired_payload = m.functions[f_cb_wired.index()].params[3];
+    let (_, v_sink_w) = push_in(
+        &mut m,
+        b_cb_w,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (wired_sink_iid, _) = push_in(
+        &mut m,
+        b_cb_w,
+        Op::Call {
+            callee: v_sink_w,
+            this: None,
+            args: vec![p_wired_payload],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_in(&mut m, b_cb_w, Op::Return { value: None }, false);
+
+    // 4. Guest unwired listener callback (`cb_unwired`): MUST keep `GlobalLoad(UNWIRED_EVT_GLOBAL)`!
+    let (f_cb_unwired, b_cb_u) = add_fn(
+        &mut m,
+        "onUnwiredPing",
+        FunctionKind::Arrow,
+        erek_ir::module::FuncRole::Normal,
+        4,
+    );
+    let p_unwired_payload = m.functions[f_cb_unwired.index()].params[3];
+    let (_, v_sink_u) = push_in(
+        &mut m,
+        b_cb_u,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (unwired_sink_iid, _) = push_in(
+        &mut m,
+        b_cb_u,
+        Op::Call {
+            callee: v_sink_u,
+            this: None,
+            args: vec![p_unwired_payload],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_in(&mut m, b_cb_u, Op::Return { value: None }, false);
+
+    // 5. Guest hook consuming `SharedPreamble(0)` in child plan B (shifted to `SharedPreamble(1)`!).
+    let (f_guest_hook, b_gh) = add_fn(
+        &mut m,
+        "onGuestPreamble",
+        FunctionKind::Function,
+        erek_ir::module::FuncRole::Normal,
+        4,
+    );
+    let p_guest_pre = m.functions[f_guest_hook.index()].params[3];
+    let (_, v_sink_g) = push_in(
+        &mut m,
+        b_gh,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (preamble_sink_iid, _) = push_in(
+        &mut m,
+        b_gh,
+        Op::Call {
+            callee: v_sink_g,
+            this: None,
+            args: vec![p_guest_pre],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_in(&mut m, b_gh, Op::Return { value: None }, false);
+
+    // 6. Guest module init (`guest_init`): registers `f_cb_wired` via `PutLexVar`/`GetLexVar`
+    //    and `f_cb_unwired` directly via `DefineFunc`.
+    let (f_guest_init, b_gi) = add_fn(
+        &mut m,
+        "guest_init",
+        FunctionKind::Function,
+        erek_ir::module::FuncRole::ModuleInit,
+        3,
+    );
+    let _ = push_in(
+        &mut m,
+        b_gi,
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 1,
+            kind: erek_ir::op::LexEnvKind::Plain,
+        },
+        true,
+    );
+    let (_, v_cb_w_def) = push_in(
+        &mut m,
+        b_gi,
+        Op::DefineFunc {
+            body: f_cb_wired,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_in(
+        &mut m,
+        b_gi,
+        Op::PutLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 0,
+            value: v_cb_w_def,
+            kind: erek_ir::op::LexEnvKind::Plain,
+        },
+        false,
+    );
+    let (_, v_cb_w_lex) = push_in(
+        &mut m,
+        b_gi,
+        Op::GetLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 0,
+            kind: erek_ir::op::LexEnvKind::Plain,
+        },
+        true,
+    );
+    let (_, v_bus_g) = push_in(
+        &mut m,
+        b_gi,
+        Op::TryGetGlobal {
+            name: s_emitter,
+            default: None,
+        },
+        true,
+    );
+    let (_, fn_sub) = push_in(
+        &mut m,
+        b_gi,
+        Op::LoadProp {
+            object: v_bus_g,
+            name: s_listen,
+        },
+        true,
+    );
+    let (_, v_ev_w_g) = push_in(&mut m, b_gi, Op::LoadConst(c_ev_wired), true);
+    let (listen_wired_iid, _) = push_in(
+        &mut m,
+        b_gi,
+        Op::Call {
+            callee: fn_sub,
+            this: Some(v_bus_g),
+            args: vec![v_ev_w_g, v_cb_w_lex],
+            kind: CallKind::Dynamic,
+        },
+        false,
+    );
+    let (_, v_ev_u_g) = push_in(&mut m, b_gi, Op::LoadConst(c_ev_unwired), true);
+    let (_, v_cb_u_def) = push_in(
+        &mut m,
+        b_gi,
+        Op::DefineFunc {
+            body: f_cb_unwired,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let (listen_unwired_iid, _) = push_in(
+        &mut m,
+        b_gi,
+        Op::Call {
+            callee: fn_sub,
+            this: Some(v_bus_g),
+            args: vec![v_ev_u_g, v_cb_u_def],
+            kind: CallKind::Dynamic,
+        },
+        false,
+    );
+    let _ = push_in(&mut m, b_gi, Op::Return { value: None }, false);
+    let _ = s_preamble_b;
+    let _ = s_unwired;
+
+    #[derive(Debug)]
+    struct HostBridgeModel {
+        f_tm_ctor: FuncId,
+        f_tm_method: FuncId,
+        b_tm: BlockId,
+        emit_iid: InstId,
+        s_ev_wired: erek_ir::Sym,
+        v_arr: ValueId,
+        direct_elem: Option<ValueId>,
+    }
+    impl AnalysisPlatform for HostBridgeModel {
+        fn extract_bridge_surface_in_range(
+            &self,
+            _module: &Module,
+            _links: &ModuleLinkTable,
+            func_range: Range<usize>,
+        ) -> BridgeSurface {
+            let mut surf = BridgeSurface::default();
+            if func_range.contains(&self.f_tm_method.index()) {
+                let mut methods = BTreeMap::new();
+                methods.insert("trigger".to_owned(), vec![self.f_tm_method, self.f_tm_ctor]);
+                surf.module_exports.push(BridgeModuleExport {
+                    class_name: "HostTriggerMod".to_owned(),
+                    registered_names: vec!["HostTrigger".to_owned()],
+                    ctor: Some(self.f_tm_ctor),
+                    methods,
+                    host_context: None,
+                });
+                surf.event_emits.push(BridgeEventEmitSite {
+                    func: self.f_tm_method,
+                    block: self.b_tm,
+                    inst: self.emit_iid,
+                    event_name: Some("auth_ready".to_owned()),
+                    event_sym: Some(self.s_ev_wired),
+                    payload: BridgeEventPayload::ArrayElement {
+                        array: self.v_arr,
+                        index: 1,
+                        direct_elem: self.direct_elem,
+                    },
+                    from_host: true,
+                });
+            }
+            surf
+        }
+
+        fn plan_entry(
+            &self,
+            module: &Module,
+            _links: &ModuleLinkTable,
+            _manifest_json: Option<&str>,
+        ) -> EntryPlan {
+            EntryPlan {
+                config: LifecycleHarnessConfig::default(),
+                init_funcs: Vec::new(),
+                shared_preamble: vec![SharedPreambleInit::EmptyObject],
+                pre_intern_syms: vec!["ctx"],
+                components: Vec::new(),
+                has_classes: !module.classes.is_empty(),
+            }
+        }
+    }
+    impl TaintPlatformModel for HostBridgeModel {}
+
+    let dom9 = ChannelDomain::new(9).expect("domain 9");
+
+    #[derive(Debug)]
+    struct GuestBridgeModel {
+        f_guest_init: FuncId,
+        b_gi: BlockId,
+        emit_iid: InstId,
+        v_arr: ValueId,
+        listen_wired_iid: InstId,
+        v_cb_w_lex: ValueId,
+        listen_unwired_iid: InstId,
+        v_cb_u_def: ValueId,
+        f_cb_wired: FuncId,
+        f_cb_unwired: FuncId,
+        f_guest_hook: FuncId,
+        dom9: ChannelDomain,
+    }
+    impl AnalysisPlatform for GuestBridgeModel {
+        fn extract_bridge_surface_in_range(
+            &self,
+            _module: &Module,
+            _links: &ModuleLinkTable,
+            func_range: Range<usize>,
+        ) -> BridgeSurface {
+            let mut surf = BridgeSurface::default();
+            if func_range.contains(&self.f_guest_init.index()) {
+                surf.event_listeners.push(BridgeEventListenerSite {
+                    func: self.f_guest_init,
+                    block: self.b_gi,
+                    inst: self.listen_wired_iid,
+                    event_name: Some("auth_ready".to_owned()),
+                    callback: self.v_cb_w_lex,
+                    unwired_payload_global: Some(UNWIRED_EVT_GLOBAL),
+                    channel_domain: self.dom9,
+                });
+                surf.event_listeners.push(BridgeEventListenerSite {
+                    func: self.f_guest_init,
+                    block: self.b_gi,
+                    inst: self.listen_unwired_iid,
+                    event_name: Some("offline_ping".to_owned()),
+                    callback: self.v_cb_u_def,
+                    unwired_payload_global: Some(UNWIRED_EVT_GLOBAL),
+                    channel_domain: self.dom9,
+                });
+            }
+            surf
+        }
+
+        fn plan_entry(
+            &self,
+            module: &Module,
+            _links: &ModuleLinkTable,
+            _manifest_json: Option<&str>,
+        ) -> EntryPlan {
+            EntryPlan {
+                config: LifecycleHarnessConfig::default(),
+                init_funcs: vec![self.f_guest_init],
+                shared_preamble: vec![SharedPreambleInit::GlobalLoad("GUEST_PREAMBLE_SRC")],
+                pre_intern_syms: vec!["ctx", "props"],
+                components: vec![LifecycleComponentSpec {
+                    class_id: ClassId::new(0),
+                    ctor: FuncId::new(u32::MAX),
+                    ctor_args: Vec::new(),
+                    context_prop: None,
+                    creation_calls: Vec::new(),
+                    steady_calls: vec![
+                        LifecycleHookCall {
+                            func: self.f_cb_wired,
+                            args: vec![LifecycleArgSpec::GlobalLoad(UNWIRED_EVT_GLOBAL)],
+                        },
+                        LifecycleHookCall {
+                            func: self.f_cb_unwired,
+                            args: vec![LifecycleArgSpec::GlobalLoad(UNWIRED_EVT_GLOBAL)],
+                        },
+                        LifecycleHookCall {
+                            func: self.f_guest_hook,
+                            args: vec![LifecycleArgSpec::SharedPreamble(0)],
+                        },
+                    ],
+                    teardown_calls: Vec::new(),
+                }],
+                has_classes: !module.classes.is_empty(),
+            }
+        }
+    }
+    impl TaintPlatformModel for GuestBridgeModel {
+        fn populate_reactive_view_edges(
+            &self,
+            _ctx: &ReactiveTaintViewCtx<'_, '_>,
+            index: &mut crate::reactive::ReactiveTaintIndex,
+            _gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
+        ) {
+            // Pre-seed raw `v_arr` on `emit_iid` so `CompositePlatform` MUST override
+            // `existing.recv_this` and `existing.prop_arg` with the extracted element (`P2-10`).
+            index.declare_watch_calls.insert(
+                self.emit_iid,
+                crate::reactive::DeclareWatchInfo {
+                    recv_this: self.v_arr,
+                    prop_arg: self.v_arr,
+                    watch_funcs: Vec::new(),
+                },
+            );
+        }
+    }
+
+    let guest_model: Arc<dyn TaintPlatformModel> = Arc::new(GuestBridgeModel {
+        f_guest_init,
+        b_gi,
+        emit_iid,
+        v_arr,
+        listen_wired_iid,
+        v_cb_w_lex,
+        listen_unwired_iid,
+        v_cb_u_def,
+        f_cb_wired,
+        f_cb_unwired,
+        f_guest_hook,
+        dom9,
+    });
+
+    // Unlinked path (`direct_elem: Some(v_hsrc)`): exercises `declare_watch_calls` directly at `emit_iid`.
+    let unlinked_composite = CompositePlatform::arc(vec![
+        Arc::new(HostBridgeModel {
+            f_tm_ctor,
+            f_tm_method,
+            b_tm,
+            emit_iid,
+            s_ev_wired,
+            v_arr,
+            direct_elem: Some(v_hsrc),
+        }),
+        Arc::clone(&guest_model),
+    ]);
+    let rep_unlinked_direct = run_taint(
+        &m,
+        &TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_SECRET".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink".to_owned(),
+            }],
+            lifecycle_harness: true,
+            platform_model: Some(unlinked_composite),
+            ..TaintConfig::default()
+        },
+    );
+    assert!(
+        rep_unlinked_direct
+            .hits
+            .iter()
+            .any(|h| h.call == wired_sink_iid),
+        "unlinked direct_elem ArrayElement[1] must propagate via declare_watch_calls: {:?}",
+        rep_unlinked_direct.hits
+    );
+
+    // Linked path (`direct_elem: None` + `wire_bridge_surfaces`): synthesizes `__erek_bridge_init__`,
+    // `LoadPropIdx`, `StoreGlobal`/`TryGetGlobal`, and `Call(cb, [payload])` end-to-end!
+    let composite = CompositePlatform::arc(vec![
+        Arc::new(HostBridgeModel {
+            f_tm_ctor,
+            f_tm_method,
+            b_tm,
+            emit_iid,
+            s_ev_wired,
+            v_arr,
+            direct_elem: None,
+        }),
+        guest_model,
+    ]);
+    let pre_links =
+        ModuleLinkTable::build_with_policy_chain(&m, None, composite.specifier_policy_chain());
+    let surface = composite.extract_bridge_surface(&m, &pre_links);
+    let link_rep = wire_bridge_surfaces(&mut m, 1, 1, &surface);
+    let f_bridge_init = link_rep
+        .synthesized_init_func
+        .expect("wire_bridge_surfaces synthesizes __erek_bridge_init__");
+
+    let links =
+        ModuleLinkTable::build_with_policy_chain(&m, None, composite.specifier_policy_chain());
+    let plan = composite.plan_entry(&m, &links, None);
+    assert_eq!(plan.init_funcs, vec![f_bridge_init, f_guest_init]);
+    assert_eq!(plan.shared_preamble.len(), 2);
+    assert_eq!(plan.pre_intern_syms, vec!["ctx", "props"]);
+    assert_eq!(plan.components.len(), 2);
+    assert_eq!(
+        plan.components[0].steady_calls[0].args,
+        vec![LifecycleArgSpec::Undefined],
+        "wired host-emitted event callback must replace GlobalLoad(UNWIRED_EVT_GLOBAL) with Undefined"
+    );
+    assert_eq!(
+        plan.components[0].steady_calls[1].args,
+        vec![LifecycleArgSpec::GlobalLoad(UNWIRED_EVT_GLOBAL)],
+        "unwired event callback must keep GlobalLoad(UNWIRED_EVT_GLOBAL)"
+    );
+    assert_eq!(
+        plan.components[0].steady_calls[2].args,
+        vec![LifecycleArgSpec::SharedPreamble(1)],
+        "second child plan SharedPreamble(0) must shift by first plan's preamble length"
+    );
+    assert_eq!(
+        plan.components[1]
+            .steady_calls
+            .iter()
+            .map(|h| h.func)
+            .collect::<Vec<_>>(),
+        vec![f_tm_method],
+        "exported bridge module methods (excluding Constructor) must be scheduled in steady_calls"
+    );
+
+    // Run 1: `UNWIRED_EVT_GLOBAL` + `GUEST_PREAMBLE_SRC` tainted, `HOST_SECRET` clean:
+    // `unwired_sink_iid` and `preamble_sink_iid` must fire, while `wired_sink_iid` stays clean!
+    let cfg_unwired = TaintConfig {
+        sources: vec![
+            SourceSpec::GlobalLoad {
+                name: UNWIRED_EVT_GLOBAL.to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "GUEST_PREAMBLE_SRC".to_owned(),
+            },
+        ],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: true,
+        platform_model: Some(Arc::clone(&composite)),
+        ..TaintConfig::default()
+    };
+    let rep_unwired = run_taint(&m, &cfg_unwired);
+    assert!(
+        rep_unwired.hits.iter().any(|h| h.call == unwired_sink_iid),
+        "unwired listener must receive UNWIRED_EVT_GLOBAL: {:?}",
+        rep_unwired.hits
+    );
+    assert!(
+        rep_unwired.hits.iter().any(|h| h.call == preamble_sink_iid),
+        "shifted SharedPreamble(1) must deliver GUEST_PREAMBLE_SRC: {:?}",
+        rep_unwired.hits
+    );
+    assert!(
+        !rep_unwired.hits.iter().any(|h| h.call == wired_sink_iid),
+        "wired listener must NOT be polluted by UNWIRED_EVT_GLOBAL: {:?}",
+        rep_unwired.hits
+    );
+
+    // Run 2: `HOST_SECRET` tainted, `UNWIRED_EVT_GLOBAL` clean:
+    // `f_tm_method` runs via exported module steady_calls, emits `auth_ready` array[1] -> `wired_sink_iid`!
+    let cfg_host = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SECRET".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: true,
+        platform_model: Some(composite),
+        ..TaintConfig::default()
+    };
+    let rep_host = run_taint(&m, &cfg_host);
+    assert!(
+        rep_host.hits.iter().any(|h| h.call == wired_sink_iid),
+        "host-emitted ArrayElement[1] payload must reach wired listener sink: {:?}",
+        rep_host.hits
+    );
+    assert!(
+        !rep_host.hits.iter().any(|h| h.call == unwired_sink_iid),
+        "host-emitted auth_ready event must NOT leak to offline_ping listener: {:?}",
+        rep_host.hits
+    );
+}
+
+#[test]
+fn prepared_module_owned_and_borrowed_auto_invoke_prepare_module_without_unnecessary_clones() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct NormalizingModel {
+        needs_prep: bool,
+        prep_calls: Arc<AtomicUsize>,
+    }
+
+    impl AnalysisPlatform for NormalizingModel {
+        fn needs_prepare_module(&self, module: &Module) -> bool {
+            self.needs_prep && module.sym.get("__unprepared_raw_src__").is_some()
+        }
+
+        fn prepare_module(&self, module: &mut Module) {
+            self.prep_calls.fetch_add(1, Ordering::SeqCst);
+            let Some(raw_sym) = module.sym.get("__unprepared_raw_src__") else {
+                return;
+            };
+            let norm_sym = module.sym.intern("NORMALIZED_SECRET");
+            for inst in &mut module.insts {
+                if let Op::TryGetGlobal { name, .. } = &mut inst.op
+                    && *name == raw_sym
+                {
+                    *name = norm_sym;
+                }
+            }
+        }
+    }
+
+    impl TaintPlatformModel for NormalizingModel {}
+
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lprep;");
+    let mut cls = ClassData::new(d_rec, d_rec);
+    cls.role = ClassRole::Global;
+    m.classes.push(cls);
+
+    let s_fn = m.sym.intern("entry");
+    let s_raw = m.sym.intern("__unprepared_raw_src__");
+    let s_sink = m.sym.intern("sink");
+
+    let mut fd = FunctionData::new(ClassId::new(0), s_fn, FunctionKind::Function);
+    fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    let f_entry = FuncId::new(0);
+    let b0 = BlockId::new(0);
+    m.blocks.push(Block::default());
+    fd.blocks.push(b0);
+    m.functions.push(fd);
+
+    let push_op = |m: &mut Module, op: Op, has_res: bool| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let res = if has_res {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            Some(vid)
+        } else {
+            None
+        };
+        m.insts.push(Inst {
+            op,
+            result: res,
+            block: b0,
+            loc: None,
+        });
+        m.blocks[b0.index()].insts.push(iid);
+        (iid, res.unwrap_or(ValueId::new(0)))
+    };
+
+    let (_, v_src) = push_op(
+        &mut m,
+        Op::TryGetGlobal {
+            name: s_raw,
+            default: None,
+        },
+        true,
+    );
+    let (_, v_sink) = push_op(
+        &mut m,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+        true,
+    );
+    let (sink_iid, _) = push_op(
+        &mut m,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_src],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, Op::Return { value: None }, false);
+    let _ = f_entry;
+
+    // 1. When `needs_prepare_module` is `false` (and no harness is needed),
+    //    `PreparedModule::borrowed` skips both cloning and `prepare_module`.
+    let prep_calls_skip = Arc::new(AtomicUsize::new(0));
+    let cfg_skip = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "NORMALIZED_SECRET".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: false,
+        platform_model: Some(Arc::new(NormalizingModel {
+            needs_prep: false,
+            prep_calls: Arc::clone(&prep_calls_skip),
+        })),
+        ..TaintConfig::default()
+    };
+    let borrowed_skip = PreparedModule::borrowed(&m, &cfg_skip);
+    assert!(
+        borrowed_skip.is_borrowed(),
+        "PreparedModule::borrowed must stay zero-clone when needs_prepare_module is false"
+    );
+    assert_eq!(prep_calls_skip.load(Ordering::SeqCst), 0);
+
+    // 2. When `needs_prepare_module` is `true`, both `PreparedModule::borrowed` (`run_taint`)
+    //    and `PreparedModule::owned` invoke `prepare_module` automatically.
+    let prep_calls_active = Arc::new(AtomicUsize::new(0));
+    let cfg_active = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "NORMALIZED_SECRET".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: false,
+        platform_model: Some(Arc::new(NormalizingModel {
+            needs_prep: true,
+            prep_calls: Arc::clone(&prep_calls_active),
+        })),
+        ..TaintConfig::default()
+    };
+    let borrowed_active = PreparedModule::borrowed(&m, &cfg_active);
+    assert!(
+        !borrowed_active.is_borrowed(),
+        "PreparedModule::borrowed must clone and prepare when needs_prepare_module is true"
+    );
+    assert_eq!(prep_calls_active.load(Ordering::SeqCst), 1);
+    assert!(
+        m.sym.get("NORMALIZED_SECRET").is_none(),
+        "original borrowed Module must remain untouched"
+    );
+
+    let rep_borrowed = run_taint(&m, &cfg_active);
+    assert_eq!(prep_calls_active.load(Ordering::SeqCst), 2);
+    assert!(rep_borrowed.hits.iter().any(|h| h.call == sink_iid));
+
+    let owned_active = PreparedModule::owned(m.clone(), &cfg_active);
+    assert_eq!(prep_calls_active.load(Ordering::SeqCst), 3);
+    let rep_owned = crate::driver::run_taint_prepared(&owned_active, &cfg_active);
+    assert!(rep_owned.hits.iter().any(|h| h.call == sink_iid));
+}
+
+#[test]
+fn composite_platform_flattens_nested_composites_binds_channels_shares_lex_env_and_links_bridges() {
+    use std::ops::Range;
+    use std::sync::atomic::AtomicUsize;
+
+    use erek_analysis::bridge::{BridgeModuleExport, BridgeModuleImportSite, BridgeSurface};
+    use erek_analysis::callgraph::{ChannelDomain, ReactiveModelIndex};
+    use erek_analysis::dataflow::StaticLexEnvIndex;
+    use erek_analysis::module_link::ModuleLinkTable;
+
+    use super::CompositePlatform;
+
+    #[derive(Debug)]
+    struct ChannelLeafModel {
+        tag: &'static str,
+        requested_channels: &'static [&'static str],
+        bound_domains: Vec<ChannelDomain>,
+        lex_env_calls: Arc<AtomicUsize>,
+        fallback_calls: Arc<AtomicUsize>,
+        prep_calls: Arc<AtomicUsize>,
+        export_mod: Option<&'static str>,
+        import_mod: Option<&'static str>,
+    }
+
+    impl AnalysisPlatform for ChannelLeafModel {
+        fn prepare_module(&self, _module: &mut Module) {
+            self.prep_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn build_reactive_model(
+            &self,
+            module: &Module,
+            links: &ModuleLinkTable,
+        ) -> ReactiveModelIndex {
+            self.fallback_calls.fetch_add(1, Ordering::SeqCst);
+            let lex_env = StaticLexEnvIndex::build(module, links);
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, &lex_env)
+        }
+
+        fn extract_bridge_surface_in_range(
+            &self,
+            module: &Module,
+            _links: &ModuleLinkTable,
+            func_range: Range<usize>,
+        ) -> BridgeSurface {
+            let mut surf = BridgeSurface::default();
+            if let Some(exp_name) = self.export_mod {
+                for fi in func_range.clone() {
+                    let fid = FuncId::new(fi as u32);
+                    if module.func(fid).and_then(|fd| module.sym.resolve(fd.name))
+                        == Some("hostExportFn")
+                    {
+                        let mut methods = BTreeMap::new();
+                        methods.insert("ping".to_owned(), vec![fid]);
+                        surf.module_exports.push(BridgeModuleExport {
+                            class_name: format!("{exp_name}Impl"),
+                            registered_names: vec![exp_name.to_owned()],
+                            ctor: None,
+                            methods,
+                            host_context: None,
+                        });
+                    }
+                }
+            }
+            if let Some(imp_name) = self.import_mod {
+                for fi in func_range {
+                    let fid = FuncId::new(fi as u32);
+                    let Some(fd) = module.func(fid) else {
+                        continue;
+                    };
+                    for &b in &fd.blocks {
+                        let Some(bb) = module.block(b) else { continue };
+                        for &iid in &bb.insts {
+                            if matches!(
+                                module.inst(iid).map(|i| &i.op),
+                                Some(Op::TryGetGlobal { .. })
+                            ) && module.inst(iid).and_then(|i| i.result).is_some()
+                            {
+                                surf.module_imports.push(BridgeModuleImportSite {
+                                    func: fid,
+                                    block: b,
+                                    inst: iid,
+                                    module_name: imp_name.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            surf
+        }
+    }
+
+    impl TaintPlatformModel for ChannelLeafModel {
+        fn bind_channels(
+            &self,
+            registry: &mut ChannelRegistry,
+        ) -> Option<Arc<dyn TaintPlatformModel>> {
+            let mut bound_domains = Vec::with_capacity(self.requested_channels.len());
+            for &ch in self.requested_channels {
+                bound_domains.push(registry.register(ch).expect("free channel slot"));
+            }
+            Some(Arc::new(Self {
+                tag: self.tag,
+                requested_channels: self.requested_channels,
+                bound_domains,
+                lex_env_calls: Arc::clone(&self.lex_env_calls),
+                fallback_calls: Arc::clone(&self.fallback_calls),
+                prep_calls: Arc::clone(&self.prep_calls),
+                export_mod: self.export_mod,
+                import_mod: self.import_mod,
+            }))
+        }
+
+        fn build_reactive_model_with_lex_env(
+            &self,
+            module: &Module,
+            links: &ModuleLinkTable,
+            lex_env: &StaticLexEnvIndex,
+        ) -> ReactiveModelIndex {
+            self.lex_env_calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                self.bound_domains.len(),
+                self.requested_channels.len(),
+                "leaf model {} must be invoked on its channel-bound clone",
+                self.tag
+            );
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
+        }
+    }
+
+    let lex_env_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let host_prep = Arc::new(AtomicUsize::new(0));
+    let guest_prep = Arc::new(AtomicUsize::new(0));
+    let plugin_prep = Arc::new(AtomicUsize::new(0));
+
+    let leaf_host: Arc<dyn TaintPlatformModel> = Arc::new(ChannelLeafModel {
+        tag: "host",
+        requested_channels: &["host.singleton", "host.scoped"],
+        bound_domains: Vec::new(),
+        lex_env_calls: Arc::clone(&lex_env_calls),
+        fallback_calls: Arc::clone(&fallback_calls),
+        prep_calls: Arc::clone(&host_prep),
+        export_mod: Some("BridgePay"),
+        import_mod: None,
+    });
+    let leaf_guest: Arc<dyn TaintPlatformModel> = Arc::new(ChannelLeafModel {
+        tag: "guest",
+        requested_channels: &["guest.events", "guest.kv"],
+        bound_domains: Vec::new(),
+        lex_env_calls: Arc::clone(&lex_env_calls),
+        fallback_calls: Arc::clone(&fallback_calls),
+        prep_calls: Arc::clone(&guest_prep),
+        export_mod: None,
+        import_mod: Some("BridgePay"),
+    });
+    let leaf_plugin: Arc<dyn TaintPlatformModel> = Arc::new(ChannelLeafModel {
+        tag: "plugin",
+        requested_channels: &["host.singleton", "plugin.cache"],
+        bound_domains: Vec::new(),
+        lex_env_calls: Arc::clone(&lex_env_calls),
+        fallback_calls: Arc::clone(&fallback_calls),
+        prep_calls: Arc::clone(&plugin_prep),
+        export_mod: None,
+        import_mod: None,
+    });
+
+    // Deeply nested `CompositePlatform`s must flatten iteratively in left-to-right leaf order
+    // AND re-run `bind_channels` across all flattened leaves so zero slots collide (`P1-2`, `P2-14`)!
+    let inner = CompositePlatform::arc(vec![Arc::clone(&leaf_guest)]);
+    let mid = CompositePlatform::arc(vec![inner, leaf_plugin]);
+    let composite = CompositePlatform::new(vec![leaf_host, mid]);
+
+    assert_eq!(composite.models().len(), 3);
+    let assigned: Vec<(&str, u8)> = composite
+        .channel_registry()
+        .iter()
+        .map(|(n, d)| (n, d.raw()))
+        .collect();
+    assert_eq!(
+        assigned,
+        vec![
+            ("host.singleton", 0),
+            ("host.scoped", 1),
+            ("guest.events", 2),
+            ("guest.kv", 3),
+            ("plugin.cache", 4),
+        ]
+    );
+
+    // `build_reactive_model` builds `StaticLexEnvIndex` once (`P1-3`) and copies
+    // `CompositePlatform::channel_registry` into `ReactiveModelIndex::channel_registry`.
+    let empty_mod = Module::new();
+    let empty_links = ModuleLinkTable::build(&empty_mod);
+    let rm = composite.build_reactive_model(&empty_mod, &empty_links);
+    assert_eq!(lex_env_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(&rm.channel_registry, composite.channel_registry());
+
+    // `CompositePlatform::link_bridge_modules` handles 0, 1, and >=2 models cleanly (`P1-5`).
+    let empty_comp = CompositePlatform::new(Vec::new());
+    let (m0, rep0) =
+        empty_comp.link_bridge_modules(vec![("h0".to_owned(), Module::new())], Vec::new());
+    assert!(m0.functions.is_empty());
+    assert_eq!(rep0.linked_bridge_modules, Vec::<String>::new());
+
+    let single_comp = CompositePlatform::new(vec![CompositePlatform::arc(vec![])]);
+    let (_, rep_zero_flat) = single_comp.link_bridge_modules(Vec::new(), Vec::new());
+    assert_eq!(rep_zero_flat.rewritten_import_sites, 0);
+
+    let make_host_mod = || {
+        let mut hm = Module::new();
+        let d = hm.sym.intern("Lhost;");
+        let mut c = ClassData::new(d, d);
+        c.role = ClassRole::Global;
+        hm.classes.push(c);
+        let s_fn = hm.sym.intern("hostExportFn");
+        let mut fd = FunctionData::new(ClassId::new(0), s_fn, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        let b = BlockId::new(0);
+        hm.blocks.push(Block::default());
+        fd.blocks.push(b);
+        hm.functions.push(fd);
+        let iid = InstId::new(0);
+        hm.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: b,
+            loc: None,
+        });
+        hm.blocks[0].insts.push(iid);
+        hm
+    };
+    let make_guest_mod = || {
+        let mut gm = Module::new();
+        let d = gm.sym.intern("Lguest;");
+        let mut c = ClassData::new(d, d);
+        c.role = ClassRole::Global;
+        gm.classes.push(c);
+        let s_fn = gm.sym.intern("guestEntry");
+        let s_imp = gm.sym.intern("rawBridgeImport");
+        let mut fd = FunctionData::new(ClassId::new(0), s_fn, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        let b = BlockId::new(0);
+        gm.blocks.push(Block::default());
+        fd.blocks.push(b);
+        gm.functions.push(fd);
+        let iid0 = InstId::new(0);
+        let v0 = ValueId::new(0);
+        gm.values.push(Value {
+            def: ValueDef::Inst(iid0),
+            ty: Ty::Any,
+        });
+        gm.insts.push(Inst {
+            op: Op::TryGetGlobal {
+                name: s_imp,
+                default: None,
+            },
+            result: Some(v0),
+            block: b,
+            loc: None,
+        });
+        let iid1 = InstId::new(1);
+        gm.insts.push(Inst {
+            op: Op::Return { value: Some(v0) },
+            result: None,
+            block: b,
+            loc: None,
+        });
+        gm.blocks[0].insts.extend([iid0, iid1]);
+        gm
+    };
+
+    let one_model_comp = CompositePlatform::new(vec![Arc::new(ChannelLeafModel {
+        tag: "solo",
+        requested_channels: &["solo.ch"],
+        bound_domains: Vec::new(),
+        lex_env_calls: Arc::clone(&lex_env_calls),
+        fallback_calls: Arc::clone(&fallback_calls),
+        prep_calls: Arc::new(AtomicUsize::new(0)),
+        export_mod: Some("BridgePay"),
+        import_mod: Some("BridgePay"),
+    })]);
+    let (_, rep1) = one_model_comp.link_bridge_modules(
+        vec![("host".to_owned(), make_host_mod())],
+        vec![("guest".to_owned(), make_guest_mod())],
+    );
+    assert_eq!(rep1.linked_bridge_modules, vec!["BridgePay"]);
+    assert_eq!(rep1.rewritten_import_sites, 1);
+
+    let (linked, link_rep) = composite.link_bridge_modules(
+        vec![("host".to_owned(), make_host_mod())],
+        vec![("guest".to_owned(), make_guest_mod())],
+    );
+    assert_eq!(host_prep.load(Ordering::SeqCst), 1);
+    assert_eq!(guest_prep.load(Ordering::SeqCst), 1);
+    assert_eq!(link_rep.linked_bridge_modules, vec!["BridgePay"]);
+    assert_eq!(link_rep.rewritten_import_sites, 1);
+    assert!(link_rep.synthesized_init_func.is_some());
+    assert!(!linked.functions.is_empty());
 }

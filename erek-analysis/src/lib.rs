@@ -30,9 +30,11 @@
 //! - [`callgraph`] — the on-the-fly call graph, closed-dispatch prover
 //!   ([`callgraph::closed_dispatch`]), and zero-vtable pre-indexed reactive
 //!   component/channel model ([`callgraph::reactive::ReactiveModelIndex`]).
-//! - [`module_link`] and [`lifecycle`] — pluggable multi-record module linking
-//!   ([`module_link::SpecifierPolicy`]) and steady-state `while (*)` lifecycle
-//!   harness synthesis ([`lifecycle::EntryPlan`]).
+//! - [`module_link`], [`lifecycle`], and [`bridge`] — pluggable multi-record
+//!   module linking ([`module_link::SpecifierPolicy`],
+//!   [`module_link::SpecifierPolicyChain`]), steady-state `while (*)` lifecycle
+//!   harness synthesis ([`lifecycle::EntryPlan`]), and engine-neutral cross-VM
+//!   module/event bridge linking ([`AnalysisPlatform`], [`bridge::BridgeSurface`]).
 //!
 //! See `erek-analysis/README.md` for the module map and precision ladder.
 
@@ -40,6 +42,7 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod bridge;
 pub mod builtins;
 pub mod callgraph;
 pub mod control;
@@ -48,6 +51,7 @@ pub mod frame;
 pub mod lifecycle;
 pub mod module_link;
 
+pub use bridge::AnalysisPlatform;
 pub use dataflow::heap;
 
 #[cfg(test)]

@@ -5,13 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erek_analysis::dataflow::peel_movs;
 use erek_ir::consts::Const;
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::{FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{ClassId, ConstId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{ImportDecl, Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, EnvBase, LexEnvKind, Op};
+use erek_ir::query::peel_movs;
 use erek_ir::ty::Ty;
 
 /// Maximum bounded loop iterations when peeling nested 1-arg Babel/Metro interop calls.
@@ -867,6 +867,7 @@ fn esm_import_interop_kind(module: &Module, cid: ClassId, slot: u32) -> Option<I
 /// wrapper calls (`_interopRequireDefault`, `_interopRequireWildcard`,
 /// `importDefault`, `importAll`), plus `.default` property loads directly on
 /// default-interop wrapper results.
+#[cfg(feature = "analysis")]
 #[must_use]
 pub(crate) fn peel_interop_wrapper_val(
     module: &Module,
@@ -907,6 +908,7 @@ pub(crate) fn peel_interop_wrapper_val(
     peel_movs(module, val)
 }
 
+#[cfg(feature = "analysis")]
 fn is_default_interop_call(module: &Module, owner_cid: Option<ClassId>, val: ValueId) -> bool {
     let root = peel_movs(module, val);
     let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def) else {

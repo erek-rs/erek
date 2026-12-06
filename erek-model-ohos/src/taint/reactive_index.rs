@@ -12,6 +12,8 @@ use erek_taint::reactive::{
     channel_sym_or_any, context_sym,
 };
 
+use crate::reactive::OhosChannelDomains;
+
 use super::ohos_sdk::{
     is_nullish_val, is_observed_get_raw_object, is_plausible_view_this_recv, is_sdk_storage_ident,
     is_storage_bookkeeping_method_name, member_call_recv_and_name,
@@ -48,9 +50,12 @@ pub(super) struct HarvestedPass1 {
     pub(super) handle_prop_stores: Vec<HandlePropStore>,
 }
 
-pub(super) fn build_ohos_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
-    match harvest_pass1(ctx) {
-        Ok(p1) => associate_reactive_props_and_readers(ctx, p1),
+pub(super) fn build_ohos_reactive_taint(
+    ctx: &ReactiveTaintBuildCtx<'_>,
+    channels: OhosChannelDomains,
+) -> ReactiveTaintIndex {
+    match harvest_pass1(ctx, channels) {
+        Ok(p1) => associate_reactive_props_and_readers(ctx, p1, channels),
         Err(early) => early,
     }
 }
@@ -59,7 +64,12 @@ pub(super) fn build_ohos_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> Reac
     clippy::result_large_err,
     reason = "early exit returns empty ReactiveTaintIndex on cold plain-JS path"
 )]
-fn harvest_pass1(ctx: &ReactiveTaintBuildCtx<'_>) -> Result<HarvestedPass1, ReactiveTaintIndex> {
+fn harvest_pass1(
+    ctx: &ReactiveTaintBuildCtx<'_>,
+    channels: OhosChannelDomains,
+) -> Result<HarvestedPass1, ReactiveTaintIndex> {
+    let app_dom = channels.app_storage;
+    let ls_dom = channels.local_storage;
     let module = ctx.module;
     let links = ctx.links;
     let static_lex_env = ctx.static_lex_env;
@@ -149,7 +159,7 @@ fn harvest_pass1(ctx: &ReactiveTaintBuildCtx<'_>) -> Result<HarvestedPass1, Reac
                                 },
                             ) if peel_movs(module, *object) == p_init => {
                                 channel_value_operands.push((
-                                    channel_sym(ChannelDomain::DOMAIN_1, *name),
+                                    channel_sym(ls_dom, *name),
                                     new_iid,
                                     *value,
                                 ));
@@ -161,7 +171,7 @@ fn harvest_pass1(ctx: &ReactiveTaintBuildCtx<'_>) -> Result<HarvestedPass1, Reac
                                 },
                             ) if peel_movs(module, *object) == p_init => {
                                 let ssym = channel_sym_or_any(
-                                    ChannelDomain::DOMAIN_1,
+                                    ls_dom,
                                     prop_idx.resolve_const_string_sym(module, *key),
                                 );
                                 channel_value_operands.push((ssym, new_iid, *value));
@@ -267,11 +277,11 @@ fn harvest_pass1(ctx: &ReactiveTaintBuildCtx<'_>) -> Result<HarvestedPass1, Reac
                                             Some((
                                                 _,
                                                 "createLocalStorageLink" | "createLocalStorageProp",
-                                            )) => ChannelDomain::DOMAIN_1,
+                                            )) => ls_dom,
                                             Some((
                                                 _,
                                                 "createStorageLink" | "createStorageProp",
-                                            )) => ChannelDomain::DOMAIN_0,
+                                            )) => app_dom,
                                             Some((recv_obj, _))
                                                 if is_sdk_storage_ident(
                                                     module,
@@ -284,9 +294,9 @@ fn harvest_pass1(ctx: &ReactiveTaintBuildCtx<'_>) -> Result<HarvestedPass1, Reac
                                                         oracle, recv_obj, iid,
                                                     ) =>
                                             {
-                                                ChannelDomain::DOMAIN_1
+                                                ls_dom
                                             }
-                                            _ => ChannelDomain::DOMAIN_0,
+                                            _ => app_dom,
                                         };
                                         let is_two_way_link = matches!(
                                             mname,
@@ -420,15 +430,15 @@ fn harvest_pass1(ctx: &ReactiveTaintBuildCtx<'_>) -> Result<HarvestedPass1, Reac
                                     recv_obj,
                                 ) {
                                     Some("AppStorage") if !pre_scan.app_storage_shadowed => {
-                                        Some(ChannelDomain::DOMAIN_0)
+                                        Some(app_dom)
                                     }
                                     Some("LocalStorage") if !pre_scan.local_storage_shadowed => {
-                                        Some(ChannelDomain::DOMAIN_1)
+                                        Some(ls_dom)
                                     }
                                     _ if pre_scan
                                         .is_local_storage_instance_at(oracle, recv_obj, iid) =>
                                     {
-                                        Some(ChannelDomain::DOMAIN_1)
+                                        Some(ls_dom)
                                     }
                                     _ => None,
                                 };

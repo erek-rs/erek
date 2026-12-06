@@ -211,7 +211,6 @@ dependencies = [
  "erek-ir",
  "erek-model-ohos",
  "erek-model-rn",
- "erek-model-rnoh",
  "erek-opt",
  "erek-pkg",
  "erek-taint",
@@ -275,23 +274,8 @@ name = "erek-model-rn"
 version = "0.1.0-alpha.1"
 dependencies = [
  "erek-analysis",
+ "erek-decompile",
  "erek-ir",
- "erek-taint",
-]
-
-[[package]]
-name = "erek-model-rnoh"
-version = "0.1.0-alpha.1"
-dependencies = [
- "erek-abc",
- "erek-abc-ir",
- "erek-analysis",
- "erek-hbc",
- "erek-hbc-ir",
- "erek-ir",
- "erek-model-ohos",
- "erek-model-rn",
- "erek-pkg",
  "erek-taint",
 ]
 
@@ -336,7 +320,6 @@ dependencies = [
  "erek-ir",
  "erek-model-ohos",
  "erek-model-rn",
- "erek-model-rnoh",
  "erek-opt",
  "erek-pkg",
  "erek-taint",

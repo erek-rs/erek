@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
-    CandChannelHandleCall, CandChannelOp, ChannelApiCall, ChannelDomain, ReactiveAccessorBridge,
+    CandChannelHandleCall, CandChannelOp, ChannelApiCall, ReactiveAccessorBridge,
     ReactiveWrapperKind, WrapperCallSite, WrapperMethodSite,
 };
 use erek_analysis::dataflow::const_strings::{AccessorKey, AccessorPair, ConstStringAnalysis};
@@ -12,6 +12,7 @@ use erek_analysis::dataflow::{StaticLexEnvIndex, is_definitely_pure_primitive_va
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
+use super::OhosChannelDomains;
 use super::sdk::{
     IndexedSdkAndStorage, SdkStorageCtx, init_and_index_sdk_super, is_local_storage_method_name,
     record_writer,
@@ -29,6 +30,7 @@ pub(super) fn index_sdk_super_and_storage(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
+    channels: OhosChannelDomains,
     explicit_global_written_syms: &HashSet<Sym>,
     sdk_ident_carriers: &HashMap<ValueId, String>,
     class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
@@ -51,6 +53,7 @@ pub(super) fn index_sdk_super_and_storage(
         module,
         links,
         lex_env,
+        channels,
         explicit_global_written_syms,
         sdk_ident_carriers,
         class_sites_ordered,
@@ -129,18 +132,17 @@ fn classify_storage_calls(
         accessor_lookup,
         observed_decorator_calls,
     );
+    let app_dom = ctx.channels.app_storage;
+    let ls_dom = ctx.channels.local_storage;
     let resolve_storage_key =
         |k: ValueId| -> Option<Sym> { const_analysis.const_string_sym(module, k) };
     let has_any_local_storage_source = !out.view_local_storage_loads.is_empty()
         || out.storage_api_calls.values().any(|sac| {
             matches!(
                 sac,
-                ChannelApiCall::NewHandle {
-                    domain: ChannelDomain::DOMAIN_1,
-                    ..
-                } | ChannelApiCall::SharedHandle {
-                    domain: ChannelDomain::DOMAIN_1
-                }
+                ChannelApiCall::NewHandle { domain, .. }
+                    | ChannelApiCall::SharedHandle { domain }
+                    if *domain == ls_dom
             )
         });
 
@@ -215,13 +217,14 @@ fn classify_storage_calls(
                             wrapper_calls.remove(&iid);
                         } else {
                             let ch = if mname.starts_with("createStorage") {
-                                ChannelDomain::DOMAIN_0
+                                app_dom
                             } else {
-                                ChannelDomain::DOMAIN_1
+                                ls_dom
                             };
-                            let shadowed = match ch {
-                                x if x == ChannelDomain::DOMAIN_0 => app_storage_shadowed,
-                                _ => local_storage_shadowed,
+                            let shadowed = if ch == app_dom {
+                                app_storage_shadowed
+                            } else {
+                                local_storage_shadowed
                             };
                             let two_way = mname.ends_with("Link");
                             let key_val = args.first().copied();
@@ -260,11 +263,7 @@ fn classify_storage_calls(
                         || resolve_storage_global(fid, *object) == Some("LocalStorage"));
 
                 if is_app_storage || is_confirmed_ls {
-                    let ch = if is_app_storage {
-                        ChannelDomain::DOMAIN_0
-                    } else {
-                        ChannelDomain::DOMAIN_1
-                    };
+                    let ch = if is_app_storage { app_dom } else { ls_dom };
                     match mname {
                         "setOrCreate" | "SetOrCreate" | "set" | "Set" if args.len() >= 2 => {
                             let key = resolve_storage_key(args[0]);
@@ -428,7 +427,7 @@ fn classify_storage_calls(
                             iid,
                             CandChannelHandleCall {
                                 func: fid,
-                                domain: ChannelDomain::DOMAIN_1,
+                                domain: ls_dom,
                                 load_inst: load_iid,
                                 recv,
                                 method_sym: *name,
@@ -454,9 +453,10 @@ fn classify_storage_calls(
         let Some(ch) = wc.channel_domain else {
             continue;
         };
-        let shadowed = match ch {
-            x if x == ChannelDomain::DOMAIN_0 => app_storage_shadowed,
-            _ => local_storage_shadowed,
+        let shadowed = if ch == app_dom {
+            app_storage_shadowed
+        } else {
+            local_storage_shadowed
         };
         if shadowed {
             wc.channel_domain = None;

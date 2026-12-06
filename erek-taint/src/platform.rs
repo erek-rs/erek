@@ -6,16 +6,20 @@
 //! operates exclusively over monomorphic dense tables ([`crate::reactive::ReactiveTaintIndex`]
 //! and [`erek_analysis::callgraph::ReactiveModelIndex`]).
 
+mod composite;
+
 use std::any::TypeId;
 use std::borrow::Cow;
 use std::cell::Ref;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
+use std::sync::Arc;
 
-use erek_analysis::callgraph::{CallGraph, ChannelCanaryPolicy, ReactiveModelIndex};
+pub use erek_analysis::bridge::{AnalysisPlatform, BridgeLinkReport};
+pub use erek_analysis::callgraph::ChannelRegistry;
+use erek_analysis::callgraph::{CallGraph, ReactiveModelIndex};
 use erek_analysis::dataflow::StaticLexEnvIndex;
-use erek_analysis::lifecycle::{EntryPlan, plan_module_init_entries};
-use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy};
+use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::{FuncId, InstId, Module, Sym, ValueId};
 
 use crate::names::ClassPropStores;
@@ -23,6 +27,10 @@ use crate::oracle::Oracle;
 use crate::problem::TaintProblem;
 use crate::reactive::ReactiveTaintIndex;
 use crate::summary::{Summary, SummaryRegistry};
+
+pub use self::composite::{
+    CompositeNameRules, CompositePlatform, apply_taint_config, compose_taint_configs,
+};
 
 /// Declarative specification for a host-to-JS bridge proxy registration call
 /// whose exposed proxy methods become externally invocable parameter taint roots.
@@ -333,41 +341,40 @@ impl<'a, 'm> ReactiveTaintViewCtx<'a, 'm> {
     }
 }
 
-/// Pluggable platform/framework model supplying module linking policy, lifecycle
-/// entry planning, `ReactiveModelIndex` construction, framework summaries, and
-/// pre-indexed [`ReactiveTaintIndex`] tables (`ADR-26` §3).
-pub trait TaintPlatformModel: Debug + Send + Sync {
-    /// Module-specifier normalization and bundle-resolution policy for [`ModuleLinkTable`].
-    fn specifier_policy(&self) -> SpecifierPolicy {
-        SpecifierPolicy::STANDARD
-    }
-
+/// Pluggable platform/framework model extending [`AnalysisPlatform`] with SDK
+/// naming rules, dynamic [`ChannelRegistry`] binding, framework summaries, and
+/// pre-indexed [`ReactiveTaintIndex`] tables (`ADR-26` §3, `ADR-27`).
+pub trait TaintPlatformModel: AnalysisPlatform + Debug + Send + Sync {
     /// Cold-path specifier/callee naming and escape classification rules.
     fn name_rules(&self) -> &dyn PlatformNameRules {
         &EmptyPlatformNameRules
     }
 
-    /// Plan the steady-state lifecycle [`EntryPlan`] when `config.lifecycle_harness` is enabled.
-    fn plan_entry(
+    /// Optional dynamic channel-binding hook invoked by [`CompositePlatform::new`]
+    /// to allocate disjoint [`erek_analysis::callgraph::ChannelDomain`] slots in `registry`
+    /// and return a rebound model instance.
+    fn bind_channels(
+        &self,
+        _registry: &mut ChannelRegistry,
+    ) -> Option<Arc<dyn TaintPlatformModel>> {
+        None
+    }
+
+    /// Return child leaf models when `self` is a composite wrapper so nested
+    /// [`CompositePlatform`]s flatten iteratively in [`CompositePlatform::new`].
+    fn leaf_models(&self) -> Option<&[Arc<dyn TaintPlatformModel>]> {
+        None
+    }
+
+    /// Build the whole-module [`ReactiveModelIndex`] reusing a precomputed
+    /// [`StaticLexEnvIndex`] (defaults to [`AnalysisPlatform::build_reactive_model`]).
+    fn build_reactive_model_with_lex_env(
         &self,
         module: &Module,
         links: &ModuleLinkTable,
-        manifest_json: Option<&str>,
-    ) -> EntryPlan {
-        let _ = manifest_json;
-        plan_module_init_entries(module, links)
-    }
-
-    /// Build the whole-module [`ReactiveModelIndex`] consumed by `CallGraph`, `PtaConfig`,
-    /// and `ClosedDispatchIndex`.
-    fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
-        let lex_env = StaticLexEnvIndex::build(module, links);
-        ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, &lex_env)
-    }
-
-    /// Storage-channel canary policy passed to [`erek_analysis::dataflow::pta::PtaConfig`].
-    fn canary_policy(&self) -> ChannelCanaryPolicy {
-        ChannelCanaryPolicy::default()
+        _lex_env: &StaticLexEnvIndex,
+    ) -> ReactiveModelIndex {
+        self.build_reactive_model(module, links)
     }
 
     /// Additional framework/SDK [`Summary`] entries registered when `builtin_summaries` is enabled

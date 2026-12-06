@@ -150,21 +150,21 @@ pub(super) struct Pta<'m> {
     /// Buffered non-mega direct `(obj, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
     pub(super) pending_storage_all_objs: [Vec<(Obj, bool)>; ChannelDomain::COUNT],
     pub(super) pending_storage_all_objs_seen: [DetHashSet<(Obj, bool)>; ChannelDomain::COUNT],
-    /// Mega-canary (`All(Domain0..Domain3)`, `Dyn(Domain0..Domain3)`) write pointers (`0..8`).
+    /// Mega-canary (`All(0..16)`, `Dyn(0..16)`) write pointers (`0..32`).
     pub(super) mega_storage_write_ptrs: [Vec<Ptr>; StorageCanaryGroup::COUNT],
     pub(super) mega_storage_write_ptrs_seen: [DetHashSet<Ptr>; StorageCanaryGroup::COUNT],
     pub(super) mega_storage_write_handlers_seen:
         [DetHashSet<(Ptr, bool)>; StorageCanaryGroup::COUNT],
-    /// Mega-canary direct `Obj` writes per canary group (`0..8`).
+    /// Mega-canary direct `Obj` writes per canary group (`0..32`).
     pub(super) mega_storage_direct_objs: [Vec<Obj>; StorageCanaryGroup::COUNT],
     pub(super) mega_storage_direct_objs_seen: [DetHashSet<Obj>; StorageCanaryGroup::COUNT],
-    /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..16`).
+    /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..64`).
     pub(super) mega_storage_locs: [BTreeMap<ObjLoc, Obj>; StorageCanaryGroup::VIEW_COUNT],
-    /// Reverse 16-bit membership mask (`1 << view_idx`) for `O(1)` bucket/accessor re-arming.
-    pub(super) mega_loc_membership: DetHashMap<ObjLoc, u16>,
+    /// Reverse 64-bit membership mask (`1u64 << view_idx`) for `O(1)` bucket/accessor re-arming.
+    pub(super) mega_loc_membership: DetHashMap<ObjLoc, u64>,
     pub(super) mega_storage_has_global_this: [bool; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_downstream_views: [u16; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_upstream_groups: [u8; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_downstream_views: [u64; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_upstream_groups: [u32; StorageCanaryGroup::COUNT],
     pub(super) mega_storage_wrappers: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_wrapper_gets: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_named_loads:

@@ -34,44 +34,151 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 pub const DYNAMIC_CONTEXT_CHANNEL_SYM: Sym = Sym::new(u32::MAX);
 
 /// Dense identifier for an application-level or instance-scoped key-value
-/// storage or event channel domain (`0..4`).
-#[repr(u8)]
+/// storage or event channel domain (`0..ChannelDomain::MAX_DOMAINS`).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ChannelDomain {
-    /// Primary singleton/global storage channel domain (`0`, e.g. OHOS `AppStorage`).
-    Domain0 = 0,
-    /// Secondary handle/scoped storage channel domain (`1`, e.g. OHOS `LocalStorage`).
-    Domain1 = 1,
-    /// Tertiary framework event/storage channel domain (`2`, e.g. RN `DeviceEventEmitter`).
-    Domain2 = 2,
-    /// Quaternary handle/scoped storage channel domain (`3`, e.g. RN `MMKV`).
-    Domain3 = 3,
+pub struct ChannelDomain(u8);
+
+impl Default for ChannelDomain {
+    #[inline]
+    fn default() -> Self {
+        Self::DOMAIN_0
+    }
 }
 
 impl ChannelDomain {
-    /// Total number of pre-indexed disjoint channel domains (`4`).
-    pub const COUNT: usize = 4;
+    /// Maximum number of disjoint channel domains (`16`).
+    pub const MAX_DOMAINS: usize = 16;
+
+    /// Total number of pre-indexed disjoint channel domains (`16`).
+    pub const COUNT: usize = Self::MAX_DOMAINS;
 
     /// Primary singleton/global storage channel domain (`0`).
-    pub const DOMAIN_0: Self = Self::Domain0;
+    pub const DOMAIN_0: Self = Self(0);
 
     /// Secondary handle/scoped storage channel domain (`1`).
-    pub const DOMAIN_1: Self = Self::Domain1;
+    pub const DOMAIN_1: Self = Self(1);
 
-    /// Tertiary framework event/storage channel domain (`2`).
-    pub const DOMAIN_2: Self = Self::Domain2;
+    /// Tertiary event/storage channel domain (`2`).
+    pub const DOMAIN_2: Self = Self(2);
 
     /// Quaternary handle/scoped storage channel domain (`3`).
-    pub const DOMAIN_3: Self = Self::Domain3;
+    pub const DOMAIN_3: Self = Self(3);
 
-    /// Ordered array of all pre-indexed channel domains.
-    pub const ALL: [Self; 4] = [Self::Domain0, Self::Domain1, Self::Domain2, Self::Domain3];
+    /// Ordered array of all pre-indexed channel domains (`0..16`).
+    pub const ALL: [Self; Self::MAX_DOMAINS] = [
+        Self(0),
+        Self(1),
+        Self(2),
+        Self(3),
+        Self(4),
+        Self(5),
+        Self(6),
+        Self(7),
+        Self(8),
+        Self(9),
+        Self(10),
+        Self(11),
+        Self(12),
+        Self(13),
+        Self(14),
+        Self(15),
+    ];
+
+    /// Construct a [`ChannelDomain`] if `(raw as usize) < Self::MAX_DOMAINS`.
+    #[must_use]
+    #[inline]
+    pub const fn new(raw: u8) -> Option<Self> {
+        if (raw as usize) < Self::MAX_DOMAINS {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Underlying dense `u8` domain identifier (`0..16`).
+    #[must_use]
+    #[inline]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
 
     /// Zero-based dense array index (`0..ChannelDomain::COUNT`).
     #[must_use]
     #[inline]
     pub const fn idx(self) -> usize {
-        self as usize
+        self.0 as usize
+    }
+}
+
+/// Deterministic dynamic allocator mapping named storage or event channels onto
+/// [`ChannelDomain`] slots (`0..ChannelDomain::MAX_DOMAINS`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelRegistry {
+    by_name: BTreeMap<String, ChannelDomain>,
+    names: Vec<String>,
+}
+
+impl ChannelRegistry {
+    /// Construct an empty [`ChannelRegistry`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            by_name: BTreeMap::new(),
+            names: Vec::new(),
+        }
+    }
+
+    /// Register `name` in the next free [`ChannelDomain`] slot (`0..16`), or
+    /// return its existing [`ChannelDomain`] if `name` was already registered.
+    ///
+    /// Returns `None` only when `name` is not yet registered and all
+    /// [`ChannelDomain::MAX_DOMAINS`] slots are already occupied.
+    pub fn register(&mut self, name: &str) -> Option<ChannelDomain> {
+        if let Some(&dom) = self.by_name.get(name) {
+            return Some(dom);
+        }
+        if self.names.len() >= ChannelDomain::MAX_DOMAINS {
+            return None;
+        }
+        let dom = ChannelDomain(self.names.len() as u8);
+        self.names.push(name.to_owned());
+        self.by_name.insert(name.to_owned(), dom);
+        Some(dom)
+    }
+
+    /// Look up the [`ChannelDomain`] previously assigned to `name`.
+    #[must_use]
+    pub fn lookup(&self, name: &str) -> Option<ChannelDomain> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Look up the registered name of `domain`, if allocated in this registry.
+    #[must_use]
+    pub fn name_of(&self, domain: ChannelDomain) -> Option<&str> {
+        self.names.get(domain.idx()).map(String::as_str)
+    }
+
+    /// Number of allocated [`ChannelDomain`] slots (`0..=ChannelDomain::MAX_DOMAINS`).
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether zero [`ChannelDomain`] slots have been allocated.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Iterate over allocated `(name, domain)` pairs in deterministic registration order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, ChannelDomain)> {
+        self.names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), ChannelDomain(idx as u8)))
     }
 }
 
@@ -189,7 +296,7 @@ pub struct WrapperMethodSite {
 }
 
 /// Attached getter/setter record on a `DefineClass` / `DefineSendableClass` site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttachedClassAccessor {
     /// Explicit `Op::DefineGetterSetterByValue` instruction (`None` for inline `DefineClass` members).
     pub attach_inst: Option<InstId>,
@@ -472,6 +579,8 @@ pub struct ReactiveModelIndex {
     pub host_lifecycle_base_props: HashSet<Sym>,
     /// Additional unharnessed component entry functions marked externally invocable when no harness is present.
     pub lifecycle_entry_funcs: Vec<FuncId>,
+    /// Dynamic named channel registry mapping logical channel names onto [`ChannelDomain`] slots.
+    pub channel_registry: ChannelRegistry,
     /// Whole-module constant-string carrier table.
     pub const_strings: ConstStringAnalysis,
 }
@@ -881,6 +990,7 @@ impl ReactiveModelIndex {
             own_non_bridge_inst_members,
             class_accessors,
             sealed_accessor_attach_insts,
+            channel_registry: ChannelRegistry::new(),
             ..Self::default()
         };
         model.rebuild_derived_tables();
@@ -909,7 +1019,7 @@ impl ReactiveModelIndex {
             list.sort_by_key(|b| b.prop);
         }
 
-        let mut by_cls_tmp: HashMap<InstId, Vec<AttachedClassAccessor>> = HashMap::new();
+        let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
         self.accessor_lookup.clear();
         for &acc in &self.class_accessors {
             by_cls_tmp.entry(acc.class_site).or_default().push(acc);
@@ -1187,6 +1297,349 @@ impl ReactiveModelIndex {
                 }
             }
         }
+    }
+
+    /// Deterministically merge all reactive component, wrapper, context, and
+    /// storage-channel facts from `other` into `self` (`N20`).
+    pub fn merge(&mut self, other: ReactiveModelIndex) {
+        let ReactiveModelIndex {
+            reactive_view_classes,
+            sdk_lifecycle_classes,
+            observed_classes,
+            view_related_funcs,
+            escaped_view_classes,
+            ctor_to_class_site,
+            class_super_site,
+            bridges_by_class_prop,
+            bridges_by_class,
+            own_non_bridge_inst_members,
+            class_accessors,
+            accessors_by_class: _,
+            accessor_lookup,
+            sealed_accessor_attach_insts,
+            wrapper_calls,
+            channel_api_calls,
+            cand_channel_handle_calls,
+            cand_channel_handle_loads,
+            channel_handle_method_syms,
+            view_channel_handle_loads,
+            mut all_channel_writer_funcs,
+            mut dyn_channel_writer_funcs,
+            mut channel_writer_funcs_by_key,
+            has_any_dyn_channel_read,
+            channel_write_site_count,
+            dyn_channel_write_site_count,
+            sdk_super_method_loads,
+            sdk_super_calls,
+            provide_calls_by_inst,
+            providers_by_alias,
+            has_dynamic_provide_alias,
+            wrapper_method_calls,
+            wrapper_method_loads,
+            get_raw_object_calls,
+            observed_decorator_calls,
+            root_registration_calls,
+            route_factory_funcs,
+            polyfill_reflect_set_calls,
+            animate_to_calls,
+            data_source_calls,
+            declare_watch_calls,
+            view_render_calls,
+            view_param_sync_calls,
+            bookkeeping_calls,
+            cand_bookkeeping_calls,
+            view_method_loads,
+            bookkeeping_syms,
+            view_lifecycle_methods,
+            subscriber_registry_get_calls,
+            subscriber_registry_noop_syms,
+            on_finish_syms,
+            data_source_method_syms,
+            listener_method_syms,
+            host_injected_inst_props,
+            host_lifecycle_base_props,
+            lifecycle_entry_funcs,
+            channel_registry,
+            const_strings,
+        } = other;
+
+        self.reactive_view_classes.extend(reactive_view_classes);
+        self.sdk_lifecycle_classes.extend(sdk_lifecycle_classes);
+        self.observed_classes.extend(observed_classes);
+        self.view_related_funcs.extend(view_related_funcs);
+        self.escaped_view_classes.extend(escaped_view_classes);
+        for (k, v) in ctor_to_class_site {
+            self.ctor_to_class_site.entry(k).or_insert(v);
+        }
+        for (k, v) in class_super_site {
+            self.class_super_site.entry(k).or_insert(v);
+        }
+
+        // Collect all bridges into a sorted `BTreeMap` so `bridges_by_class`
+        // never depends on `HashMap` iteration order (`N20`).
+        let mut sorted_bridges: BTreeMap<(InstId, Sym), ReactiveAccessorBridge> = BTreeMap::new();
+        for list in self.bridges_by_class.values() {
+            for &b in list {
+                sorted_bridges.entry((b.class_site, b.prop)).or_insert(b);
+            }
+        }
+        for (&k, &b) in &self.bridges_by_class_prop {
+            sorted_bridges.entry(k).or_insert(b);
+        }
+        for list in bridges_by_class.values() {
+            for &b in list {
+                sorted_bridges.entry((b.class_site, b.prop)).or_insert(b);
+            }
+        }
+        for (k, b) in bridges_by_class_prop {
+            sorted_bridges.entry(k).or_insert(b);
+        }
+        self.bridges_by_class.clear();
+        for (&k, &b) in &sorted_bridges {
+            self.bridges_by_class_prop.entry(k).or_insert(b);
+            self.bridges_by_class
+                .entry(b.class_site)
+                .or_default()
+                .push(b);
+        }
+
+        self.own_non_bridge_inst_members
+            .extend(own_non_bridge_inst_members);
+        self.sealed_accessor_attach_insts
+            .extend(sealed_accessor_attach_insts);
+        if !class_accessors.is_empty() {
+            let mut seen_accessors: HashSet<AttachedClassAccessor> =
+                self.class_accessors.iter().copied().collect();
+            for acc in class_accessors {
+                if seen_accessors.insert(acc) {
+                    self.class_accessors.push(acc);
+                }
+            }
+        }
+        for (k, (og, os)) in accessor_lookup {
+            if !k.1 && sorted_bridges.contains_key(&(k.0, k.2)) {
+                continue;
+            }
+            let entry = self.accessor_lookup.entry(k).or_insert((None, None));
+            if entry.0.is_none() {
+                entry.0 = og;
+            }
+            if entry.1.is_none() {
+                entry.1 = os;
+            }
+        }
+        for &(cls_site, prop) in sorted_bridges.keys() {
+            self.own_non_bridge_inst_members.remove(&(cls_site, prop));
+            self.accessor_lookup.remove(&(cls_site, false, prop));
+        }
+        let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
+        for &acc in &self.class_accessors {
+            by_cls_tmp.entry(acc.class_site).or_default().push(acc);
+            if !acc.is_static && sorted_bridges.contains_key(&(acc.class_site, acc.prop)) {
+                continue;
+            }
+            if !acc.is_static {
+                self.own_non_bridge_inst_members
+                    .insert((acc.class_site, acc.prop));
+            }
+            let entry = self
+                .accessor_lookup
+                .entry((acc.class_site, acc.is_static, acc.prop))
+                .or_insert((None, None));
+            if entry.0.is_none() {
+                entry.0 = acc.getter;
+            }
+            if entry.1.is_none() {
+                entry.1 = acc.setter;
+            }
+        }
+        self.accessors_by_class = by_cls_tmp
+            .into_iter()
+            .map(|(k, v)| (k, v.into_boxed_slice()))
+            .collect();
+
+        for (k, v) in wrapper_calls {
+            self.wrapper_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in channel_api_calls {
+            self.channel_api_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in cand_channel_handle_calls {
+            self.cand_channel_handle_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in cand_channel_handle_loads {
+            self.cand_channel_handle_loads.entry(k).or_insert(v);
+        }
+        self.channel_handle_method_syms
+            .extend(channel_handle_method_syms);
+        for site in self.cand_channel_handle_calls.values() {
+            self.cand_channel_handle_loads
+                .entry(site.load_inst)
+                .or_insert(site.recv);
+            self.channel_handle_method_syms.insert(site.method_sym);
+        }
+        for (k, v) in view_channel_handle_loads {
+            self.view_channel_handle_loads.entry(k).or_insert(v);
+        }
+
+        for di in 0..ChannelDomain::MAX_DOMAINS {
+            let other_all = std::mem::take(&mut all_channel_writer_funcs[di]);
+            if !other_all.is_empty() {
+                let mut set: BTreeSet<FuncId> =
+                    self.all_channel_writer_funcs[di].iter().copied().collect();
+                set.extend(other_all.iter().copied());
+                self.all_channel_writer_funcs[di] =
+                    set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+            }
+            let other_dyn = std::mem::take(&mut dyn_channel_writer_funcs[di]);
+            if !other_dyn.is_empty() {
+                let mut set: BTreeSet<FuncId> =
+                    self.dyn_channel_writer_funcs[di].iter().copied().collect();
+                set.extend(other_dyn.iter().copied());
+                self.dyn_channel_writer_funcs[di] =
+                    set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+            }
+            let other_by_key = std::mem::take(&mut channel_writer_funcs_by_key[di]);
+            for (ksym, ofuncs) in other_by_key {
+                let mut set: BTreeSet<FuncId> = self.channel_writer_funcs_by_key[di]
+                    .get(&ksym)
+                    .map_or_else(BTreeSet::new, |cur| cur.iter().copied().collect());
+                set.extend(ofuncs.iter().copied());
+                self.channel_writer_funcs_by_key[di]
+                    .insert(ksym, set.into_iter().collect::<Vec<_>>().into_boxed_slice());
+            }
+            self.has_any_dyn_channel_read[di] |= has_any_dyn_channel_read[di];
+            self.channel_write_site_count[di] =
+                self.channel_write_site_count[di].saturating_add(channel_write_site_count[di]);
+            self.dyn_channel_write_site_count[di] = self.dyn_channel_write_site_count[di]
+                .saturating_add(dyn_channel_write_site_count[di]);
+        }
+
+        self.sdk_super_method_loads.extend(sdk_super_method_loads);
+        for (k, v) in sdk_super_calls {
+            self.sdk_super_calls
+                .entry(k)
+                .and_modify(|cur| *cur &= v)
+                .or_insert(v);
+        }
+
+        for (k, v) in provide_calls_by_inst {
+            self.provide_calls_by_inst.entry(k).or_insert(v);
+        }
+        for (alias, sites) in providers_by_alias {
+            let dst = self.providers_by_alias.entry(alias).or_default();
+            for s in sites {
+                if !dst.iter().any(|es| es.call_inst == s.call_inst) {
+                    dst.push(s);
+                }
+            }
+            dst.sort_by_key(|s| s.call_inst);
+        }
+        for &s in self.provide_calls_by_inst.values() {
+            let dst = self.providers_by_alias.entry(s.alias).or_default();
+            if !dst.iter().any(|es| es.call_inst == s.call_inst) {
+                dst.push(s);
+                dst.sort_by_key(|es| es.call_inst);
+            }
+        }
+        self.has_dynamic_provide_alias |= has_dynamic_provide_alias
+            || self
+                .providers_by_alias
+                .contains_key(&DYNAMIC_CONTEXT_CHANNEL_SYM);
+
+        for (k, v) in wrapper_method_calls {
+            self.wrapper_method_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in wrapper_method_loads {
+            self.wrapper_method_loads.entry(k).or_insert(v);
+        }
+        for site in self.wrapper_method_calls.values() {
+            self.wrapper_method_loads
+                .entry(site.load_inst)
+                .or_insert(site.recv);
+        }
+        for (k, v) in get_raw_object_calls {
+            self.get_raw_object_calls.entry(k).or_insert(v);
+        }
+
+        self.observed_decorator_calls
+            .extend(observed_decorator_calls);
+        self.root_registration_calls.extend(root_registration_calls);
+        self.route_factory_funcs.extend(route_factory_funcs);
+        self.polyfill_reflect_set_calls
+            .extend(polyfill_reflect_set_calls);
+        for (k, v) in animate_to_calls {
+            self.animate_to_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in data_source_calls {
+            self.data_source_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in declare_watch_calls {
+            self.declare_watch_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in view_render_calls {
+            self.view_render_calls.entry(k).or_insert(v);
+        }
+        for (k, v) in view_param_sync_calls {
+            self.view_param_sync_calls.entry(k).or_insert(v);
+        }
+        self.bookkeeping_calls.extend(bookkeeping_calls);
+        self.cand_bookkeeping_calls.extend(cand_bookkeeping_calls);
+        for (k, v) in view_method_loads {
+            self.view_method_loads.entry(k).or_insert(v);
+        }
+        self.bookkeeping_syms.extend(bookkeeping_syms);
+        for (cls_site, methods) in view_lifecycle_methods {
+            let dst = self.view_lifecycle_methods.entry(cls_site).or_default();
+            for m in methods {
+                if !dst.contains(&m) {
+                    dst.push(m);
+                }
+            }
+        }
+        self.subscriber_registry_get_calls
+            .extend(subscriber_registry_get_calls);
+        self.subscriber_registry_noop_syms
+            .extend(subscriber_registry_noop_syms);
+        if !on_finish_syms.is_empty() {
+            let mut merged: Vec<Sym> = self.on_finish_syms.to_vec();
+            for &s in &on_finish_syms {
+                if !merged.contains(&s) {
+                    merged.push(s);
+                }
+            }
+            self.on_finish_syms = merged.into_boxed_slice();
+        }
+        if !data_source_method_syms.is_empty() {
+            let mut merged: Vec<(Sym, DataSourceMethodKind)> =
+                self.data_source_method_syms.to_vec();
+            for &pair in &data_source_method_syms {
+                if !merged.contains(&pair) {
+                    merged.push(pair);
+                }
+            }
+            self.data_source_method_syms = merged.into_boxed_slice();
+        }
+        self.listener_method_syms.extend(listener_method_syms);
+        self.host_injected_inst_props
+            .extend(host_injected_inst_props);
+        self.host_lifecycle_base_props
+            .extend(host_lifecycle_base_props);
+        let mut seen_entries: HashSet<FuncId> =
+            self.lifecycle_entry_funcs.iter().copied().collect();
+        for fid in lifecycle_entry_funcs {
+            if seen_entries.insert(fid) {
+                self.lifecycle_entry_funcs.push(fid);
+            }
+        }
+        for i in 0..channel_registry.len() {
+            if let Some(dom) = ChannelDomain::new(i as u8)
+                && let Some(name) = channel_registry.name_of(dom)
+            {
+                let _ = self.channel_registry.register(name);
+            }
+        }
+        self.const_strings.extend_from(const_strings);
     }
 
     /// Whether no reactive component, wrapper, context provider, or storage channel

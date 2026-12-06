@@ -628,13 +628,7 @@ impl TestHostModel {
     }
 }
 
-impl erek_taint::platform::TaintPlatformModel for TestHostModel {
-    fn name_rules(&self) -> &dyn erek_taint::platform::PlatformNameRules {
-        self.name_rules
-            .as_deref()
-            .unwrap_or(&erek_taint::platform::EmptyPlatformNameRules)
-    }
-
+impl erek_taint::platform::AnalysisPlatform for TestHostModel {
     fn plan_entry(
         &self,
         module: &Module,
@@ -968,6 +962,14 @@ impl erek_taint::platform::TaintPlatformModel for TestHostModel {
         }
         rm.rebuild_derived_tables();
         rm
+    }
+}
+
+impl erek_taint::platform::TaintPlatformModel for TestHostModel {
+    fn name_rules(&self) -> &dyn erek_taint::platform::PlatformNameRules {
+        self.name_rules
+            .as_deref()
+            .unwrap_or(&erek_taint::platform::EmptyPlatformNameRules)
     }
 
     fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, erek_taint::Summary)> {

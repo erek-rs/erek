@@ -2451,3 +2451,256 @@ fn dynamic_import_matches_flat_node_modules_and_custom_is_package_path_policy() 
         })
     );
 }
+
+#[test]
+fn specifier_policy_chain_composes_multi_platform_policies() {
+    fn host_strip(raw: &str) -> &str {
+        raw.strip_prefix("H<")
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(raw)
+    }
+    fn host_is_sdk(raw: &str) -> bool {
+        raw.starts_with("@host_sdk/")
+    }
+    fn host_peel(raw: &str) -> &str {
+        let s = host_strip(raw);
+        s.strip_prefix("@host_arc:com.acme/").unwrap_or(s)
+    }
+    fn host_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
+        let rest = raw.strip_prefix("@host_norm:")?;
+        let (mname, tail) = rest.split_once('&')?;
+        let (bname, imp) = tail.split_once('&')?;
+        Some((mname, bname, imp))
+    }
+
+    fn guest_is_sdk(raw: &str) -> bool {
+        raw.starts_with("@guest_sdk/")
+    }
+    fn guest_peel(raw: &str) -> &str {
+        let s = raw
+            .strip_prefix('L')
+            .and_then(|x| x.strip_suffix(';'))
+            .unwrap_or(raw);
+        s.strip_prefix("@guest_pkg:app/").unwrap_or(s)
+    }
+    fn guest_is_pkg(norm: &str) -> bool {
+        norm.starts_with("guest_deps/") || norm.contains("/guest_deps/")
+    }
+    fn guest_extract_sub(norm: &str) -> Option<&str> {
+        let (_, sub) = norm.split_once("guest_deps/")?;
+        (!sub.is_empty()).then_some(sub)
+    }
+    fn guest_collapse_sub(sub: &str) -> Option<String> {
+        sub.strip_prefix("dist/").map(str::to_owned)
+    }
+
+    const HOST_POLICY: SpecifierPolicy = SpecifierPolicy {
+        strip_descriptor: host_strip,
+        is_external_sdk: host_is_sdk,
+        peel_logical_path: host_peel,
+        normalized_bundle_parts: host_bundle_parts,
+        ..SpecifierPolicy::STANDARD
+    };
+    const GUEST_POLICY: SpecifierPolicy = SpecifierPolicy {
+        is_external_sdk: guest_is_sdk,
+        peel_logical_path: guest_peel,
+        is_package_path: guest_is_pkg,
+        extract_package_subpath: guest_extract_sub,
+        collapse_package_subpath: guest_collapse_sub,
+        ..SpecifierPolicy::STANDARD
+    };
+
+    let empty_chain = SpecifierPolicyChain::from_policies([]);
+    assert_eq!(empty_chain.as_slice().len(), 0);
+    assert_eq!(empty_chain.strip_descriptor("Lfoo/bar;"), "foo/bar");
+    assert_eq!(empty_chain.peel_logical_path("Lfoo/bar;"), "foo/bar");
+    assert!(!empty_chain.is_external_sdk("@host_sdk/net"));
+    assert_eq!(empty_chain.normalized_bundle_parts("x"), None);
+    assert!(empty_chain.is_package_path("node_modules/lodash/index"));
+    assert!(empty_chain.is_package_path("app/node_modules/lodash/index"));
+    assert!(!empty_chain.is_package_path("app/src/index"));
+    assert_eq!(
+        empty_chain.extract_package_subpath("node_modules/lodash/index"),
+        None
+    );
+    assert_eq!(empty_chain.collapse_package_subpath("dist/index"), None);
+
+    let std_chain = SpecifierPolicyChain::default();
+    assert_eq!(std_chain.as_slice().len(), 1);
+    let from_single: SpecifierPolicyChain = HOST_POLICY.into();
+    assert_eq!(from_single.as_slice().len(), 1);
+
+    let policies = vec![HOST_POLICY, GUEST_POLICY];
+    let chain_from_slice = SpecifierPolicyChain::from(policies.as_slice());
+    let chain = SpecifierPolicyChain::from(policies);
+    assert_eq!(chain_from_slice.as_slice().len(), 2);
+    assert_eq!(chain.as_slice().len(), 2);
+
+    // First policy strips `H<...>`, second strips `L...;`.
+    assert_eq!(chain.strip_descriptor("H<host/mod>"), "host/mod");
+    assert_eq!(chain.strip_descriptor("Lguest/mod;"), "guest/mod");
+    assert_eq!(chain.strip_descriptor("bare/mod"), "bare/mod");
+    assert_eq!(chain.peel_logical_path("Lfoo;"), "foo");
+
+    // Cross-policy descriptor + URL peeling (`p_stripped` handles descriptor-framed
+    // URLs whose `L...;` framing was peeled by a later policy in the chain).
+    fn identity_strip(raw: &str) -> &str {
+        raw
+    }
+    fn arc_bare_peel(raw: &str) -> &str {
+        if let Some(rest) = raw.strip_prefix("@arc:")
+            && let Some((_, logical)) = rest.split_once('/')
+        {
+            return logical;
+        }
+        raw
+    }
+    fn metro_peel(raw: &str) -> &str {
+        let s = (SpecifierPolicy::STANDARD.strip_descriptor)(raw);
+        s.strip_prefix("metro://./")
+            .or_else(|| s.strip_prefix("metro://"))
+            .unwrap_or(s)
+    }
+    const ARC_BARE_POLICY: SpecifierPolicy = SpecifierPolicy {
+        strip_descriptor: identity_strip,
+        peel_logical_path: arc_bare_peel,
+        ..SpecifierPolicy::STANDARD
+    };
+    const METRO_POLICY: SpecifierPolicy = SpecifierPolicy {
+        peel_logical_path: metro_peel,
+        ..SpecifierPolicy::STANDARD
+    };
+    let cross_chain = SpecifierPolicyChain::from([ARC_BARE_POLICY, METRO_POLICY].as_slice());
+    assert_eq!(cross_chain.peel_logical_path("Lfoo;"), "foo");
+    assert_eq!(
+        cross_chain.peel_logical_path("L@arc:com.example/entry/ets/pages/Index;"),
+        "entry/ets/pages/Index"
+    );
+    assert_eq!(
+        cross_chain.peel_logical_path("metro://./src/App.tsx"),
+        "src/App.tsx"
+    );
+    assert_eq!(
+        cross_chain.peel_logical_path("Lmetro://./src/App.tsx;"),
+        "src/App.tsx"
+    );
+
+    // External SDK union across both policies.
+    assert!(chain.is_external_sdk("@host_sdk/net"));
+    assert!(chain.is_external_sdk("@guest_sdk/ui"));
+    assert!(!chain.is_external_sdk("@user_lib/util"));
+
+    // `peel_logical_path` skips a policy that only stripped descriptor framing and
+    // selects the policy that actually peeled the container URL prefix!
+    assert_eq!(
+        chain.peel_logical_path("H<@host_arc:com.acme/feat/login>"),
+        "feat/login"
+    );
+    assert_eq!(
+        chain.peel_logical_path("L@guest_pkg:app/screens/home;"),
+        "screens/home"
+    );
+
+    assert_eq!(
+        chain.normalized_bundle_parts("@host_norm:auth&com.acme&auth/token"),
+        Some(("auth", "com.acme", "auth/token"))
+    );
+    assert!(chain.is_package_path("node_modules/chalk/index"));
+    assert!(chain.is_package_path("entry/guest_deps/dist/widget"));
+    assert_eq!(
+        chain.extract_package_subpath("entry/guest_deps/dist/widget"),
+        Some("dist/widget")
+    );
+    assert_eq!(
+        chain.collapse_package_subpath("dist/widget").as_deref(),
+        Some("widget")
+    );
+
+    // End-to-end merge + linkage with `[HOST_POLICY, GUEST_POLICY]`.
+    let mut m_host = Module::new();
+    let g_h = m_host.sym.intern("L_GLOBAL;");
+    let mut cls_h = ClassData::new(g_h, g_h);
+    cls_h.role = ClassRole::Global;
+    m_host.classes.push(cls_h);
+    let (fh, bh, _) = push_fn_with_params(
+        &mut m_host,
+        ClassId::new(0),
+        "initHost",
+        FunctionKind::Function,
+        3,
+    );
+    m_host.func_mut(fh).unwrap().role = FuncRole::ModuleInit;
+    let c_val = m_host.consts.push(Const::Int32(42));
+    let (_, v42) = emit_val(&mut m_host, bh, Op::LoadConst(c_val));
+    emit_void(
+        &mut m_host,
+        bh,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v42,
+        },
+    );
+    emit_void(&mut m_host, bh, Op::Return { value: None });
+    let s_tok = m_host.sym.intern("token");
+    m_host.exports.push(ExportDecl::Local {
+        local_name: s_tok,
+        export_name: s_tok,
+    });
+
+    let mut m_guest = Module::new();
+    let g_g = m_guest.sym.intern("L_GLOBAL;");
+    let mut cls_g = ClassData::new(g_g, g_g);
+    cls_g.role = ClassRole::Global;
+    m_guest.classes.push(cls_g);
+    let (fg, bg, _) = push_fn_with_params(
+        &mut m_guest,
+        ClassId::new(0),
+        "initGuest",
+        FunctionKind::Function,
+        3,
+    );
+    m_guest.func_mut(fg).unwrap().role = FuncRole::ModuleInit;
+    let (_, _) = emit_val(
+        &mut m_guest,
+        bg,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+    );
+    emit_void(&mut m_guest, bg, Op::Return { value: None });
+    let s_tok_g = m_guest.sym.intern("token");
+    let s_req = m_guest.sym.intern("@host_norm:shared&com.acme&shared/auth");
+    m_guest.module_requests.push(ModuleRequest {
+        specifier: s_req,
+        lazy: false,
+    });
+    m_guest.imports.push(ImportDecl::Regular {
+        local_name: s_tok_g,
+        import_name: s_tok_g,
+        module_request: s_req,
+    });
+
+    let policy_list = [HOST_POLICY, GUEST_POLICY];
+    let merged = merge_ir_modules_owned_with_policies(
+        [
+            ("H<@host_arc:com.acme/shared/auth>", m_host),
+            ("L@guest_pkg:app/screens/main;", m_guest),
+        ],
+        &policy_list,
+    );
+    assert!(verify_module(&merged).is_ok());
+    let links = ModuleLinkTable::build_with_policies(&merged, None, &policy_list);
+    assert_eq!(links.policy_chain().as_slice().len(), 2);
+    let ext = links
+        .external_load(ClassId::new(1), 0)
+        .expect("guest import slot 0");
+    assert!(!ext.unresolved_external);
+    assert_eq!(
+        ext.slots,
+        vec![ModuleSlotRef {
+            class_id: ClassId::new(0),
+            slot: 0,
+        }]
+    );
+}

@@ -95,7 +95,7 @@ fn emit_options_for(
             ts: opts.ts,
             call_entry: opts.call_entry,
             extension: None,
-            split_policy: Some(crate::hbc_bridge::RN_SPLIT_POLICY),
+            split_policy: Some(erek_model_rn::RN_SPLIT_POLICY),
         })
     } else {
         Ok(opts.into())

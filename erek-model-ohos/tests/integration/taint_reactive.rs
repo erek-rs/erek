@@ -115,7 +115,7 @@ impl<'m> TestTaintInspector<'m> {
             analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables2, stats2));
         let mut reg = SummaryRegistry::with_builtins();
-        for (name, arity, sum) in OhosPlatformModel.framework_summaries() {
+        for (name, arity, sum) in OhosPlatformModel::new().framework_summaries() {
             reg.register(name, arity, sum);
         }
         let prob = TaintProblem::new_with_harness(m, links, &cg, oracle, &reg, cfg, harness_fid);
@@ -127,8 +127,8 @@ impl<'m> TestTaintInspector<'m> {
                     .is_modeled_reactive_call(InstId::new(i as u32))
             })
             .collect();
-        let local_storage_new_calls = prob.reactive().domain_1_handle_new_calls.clone();
-        let dynamic_domain_0_readers = prob.reactive().dynamic_domain_0_reader_funcs.clone();
+        let local_storage_new_calls = prob.reactive().domain_handle_new_calls[1].clone();
+        let dynamic_domain_0_readers = prob.reactive().dynamic_domain_reader_funcs[0].clone();
         let specialized_thin_storage_calls = prob.reactive().specialized_thin_channel_calls.clone();
         let site_escaped = (0..n_insts)
             .map(|i| prob.site_may_reach_unknown(InstId::new(i as u32)))

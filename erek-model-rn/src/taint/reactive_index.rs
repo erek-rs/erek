@@ -1,6 +1,6 @@
 //! Phase-1 and Phase-2 [`ReactiveTaintIndex`] builders for React Native
-//! (`DeviceEventEmitter` / `NativeEventEmitter` `DOMAIN_2`, `MMKV` `DOMAIN_3`,
-//! and Metro/CJS callable export linking; `ADR-26` §3, `#110`).
+//! (`DeviceEventEmitter` / `NativeEventEmitter`, `MMKV`, and Metro/CJS callable
+//! export linking; `ADR-26` §3, `ADR-27`, `#110`, `#125`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,12 +20,16 @@ use crate::lifecycle::resolve_rn_callee_name;
 use crate::metro::{
     classify_interop_callee_in_class, const_string_from_val, peel_closure_func, sym_str,
 };
+use crate::reactive::RnChannelDomains;
 
 /// Phase 1: construct the initial React Native [`ReactiveTaintIndex`] covering
-/// `DeviceEventEmitter` / `NativeEventEmitter` (`DOMAIN_2`) and `MMKV`
-/// (`DOMAIN_3`) channel reads/writes.
+/// `DeviceEventEmitter` / `NativeEventEmitter` (`channels.device_event`) and
+/// `MMKV` (`channels.async_storage`) channel reads/writes.
 #[must_use]
-pub(super) fn build_rn_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+pub(super) fn build_rn_reactive_taint(
+    ctx: &ReactiveTaintBuildCtx<'_>,
+    channels: RnChannelDomains,
+) -> ReactiveTaintIndex {
     let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(ctx.module, ctx.reactive_model);
     let mut mmkv_new_sites: BTreeSet<InstId> = BTreeSet::new();
 
@@ -40,12 +44,9 @@ pub(super) fn build_rn_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> Reacti
             ChannelApiCall::Read { domain, key } => {
                 register_channel_read(&mut idx, iid, fid, domain, key);
             }
-            ChannelApiCall::NewHandle {
-                domain: ChannelDomain::Domain3,
-                ..
-            } => {
+            ChannelApiCall::NewHandle { domain, .. } if domain == channels.async_storage => {
                 mmkv_new_sites.insert(iid);
-                idx.insert_scoped_handle_new(ChannelDomain::Domain3, iid);
+                idx.domain_handle_new_calls[channels.async_storage.idx()].insert(iid);
                 idx.bookkeeping_noop_calls.insert(iid);
             }
             ChannelApiCall::NewHandle { .. } | ChannelApiCall::SharedHandle { .. } => {
@@ -91,8 +92,7 @@ pub(super) fn build_rn_reactive_taint(ctx: &ReactiveTaintBuildCtx<'_>) -> Reacti
         }
     }
 
-    for dom in ChannelDomain::ALL {
-        let reader_funcs = idx.dynamic_reader_funcs_mut(dom);
+    for reader_funcs in &mut idx.dynamic_domain_reader_funcs {
         reader_funcs.sort_unstable();
         reader_funcs.dedup();
     }
@@ -120,7 +120,7 @@ fn register_channel_write(
         .or_default()
         .push((iid, value));
     if key.is_none() {
-        idx.set_dynamic_writer(domain);
+        idx.has_dynamic_domain_writer[domain.idx()] = true;
     }
 }
 
@@ -136,7 +136,7 @@ fn register_channel_read(
     idx.confirmed_channel_reads.insert(iid, domain);
     idx.channel_global_readers.push((csym, fid));
     if key.is_none() {
-        idx.push_dynamic_reader(domain, fid);
+        idx.dynamic_domain_reader_funcs[domain.idx()].push(fid);
     }
 }
 
@@ -159,15 +159,17 @@ fn is_has_like_call(module: &Module, iid: InstId) -> bool {
 /// `gap_edges`) and resolve cross-module Metro/CJS `RequireModule` callable exports.
 pub(super) fn populate_rn_view_edges(
     ctx: &ReactiveTaintViewCtx<'_, '_>,
+    channels: RnChannelDomains,
     index: &mut ReactiveTaintIndex,
     gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
-    wire_device_event_emitter_edges(ctx, index, gap_edges);
+    wire_device_event_emitter_edges(ctx, channels.device_event, index, gap_edges);
     wire_cjs_require_callable_edges(ctx, gap_edges);
 }
 
 fn wire_device_event_emitter_edges(
     ctx: &ReactiveTaintViewCtx<'_, '_>,
+    event_domain: ChannelDomain,
     index: &mut ReactiveTaintIndex,
     gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
@@ -250,7 +252,7 @@ fn wire_device_event_emitter_edges(
             continue;
         }
         let watch_funcs: Vec<FuncId> = matched.into_iter().collect();
-        let csym = channel_sym_or_any(ChannelDomain::DOMAIN_2, emit_key);
+        let csym = channel_sym_or_any(event_domain, emit_key);
         for &cb_fid in &watch_funcs {
             index.channel_global_readers.push((csym, cb_fid));
         }

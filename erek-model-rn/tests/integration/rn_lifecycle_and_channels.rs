@@ -1,15 +1,17 @@
 //! React Native `AppRegistry`, `Linking.getInitialURL().then(...)`, React class
-//! & navigation components, `BatchedBridge`, `DeviceEventEmitter` (`DOMAIN_2`),
-//! and `MMKV` (`DOMAIN_3`) end-to-end taint & key-isolation tests.
+//! & navigation components, `BatchedBridge`, `DeviceEventEmitter` (`rn.device_event`),
+//! and `MMKV` (`rn.async_storage`) end-to-end taint & key-isolation tests.
 
 use crate::common::IrTestBuilder;
-use erek_analysis::callgraph::ChannelDomain;
+use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
+use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{FuncRole, FunctionKind};
 use erek_ir::verify_module;
 use erek_model_rn::{
-    RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, attach_rn_model, build_rn_reactive_index,
+    RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, RnChannelDomains, attach_rn_model,
+    build_rn_reactive_index, build_rn_reactive_index_with_lex_env_and_channels,
     recover_metro_modules, rn_preset, synthesize_rn_harness,
 };
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
@@ -445,22 +447,33 @@ fn build_device_event_emitter_cross_module(listen_event_name: &str) -> erek_ir::
 fn device_event_emitter_cross_module_matching_key_flows_to_webview_sink() {
     let m = build_device_event_emitter_cross_module("auth_token");
     let links = ModuleLinkTable::build_with_policy(&m, None, RN_SPECIFIER_POLICY);
+    let default_ch = RnChannelDomains::default();
+    assert_eq!(default_ch.device_event, ChannelDomain::DOMAIN_0);
+    assert_eq!(default_ch.async_storage, ChannelDomain::DOMAIN_1);
+
     let idx = build_rn_reactive_index(&m, &links);
     assert_eq!(
-        idx.channel_write_site_count[ChannelDomain::DOMAIN_0.idx()],
-        0
-    );
-    assert_eq!(
-        idx.channel_write_site_count[ChannelDomain::DOMAIN_1.idx()],
-        0
-    );
-    assert_eq!(
-        idx.channel_write_site_count[ChannelDomain::DOMAIN_2.idx()],
+        idx.channel_write_site_count[default_ch.device_event.idx()],
         1
     );
     assert_eq!(
-        idx.channel_write_site_count[ChannelDomain::DOMAIN_3.idx()],
+        idx.channel_write_site_count[default_ch.async_storage.idx()],
         0
+    );
+
+    // Also verify dynamic `ChannelRegistry` allocation onto `(DOMAIN_2, DOMAIN_3)`.
+    let mut reg = ChannelRegistry::new();
+    let _ = reg.register("ohos.app_storage");
+    let _ = reg.register("ohos.local_storage");
+    let shifted_ch = RnChannelDomains::allocate(&mut reg).expect("allocate shifted RN domains");
+    assert_eq!(shifted_ch.device_event, ChannelDomain::DOMAIN_2);
+    assert_eq!(shifted_ch.async_storage, ChannelDomain::DOMAIN_3);
+    let lex_env = StaticLexEnvIndex::build(&m, &links);
+    let idx_shifted =
+        build_rn_reactive_index_with_lex_env_and_channels(&m, &links, &lex_env, shifted_ch);
+    assert_eq!(
+        idx_shifted.channel_write_site_count[ChannelDomain::DOMAIN_2.idx()],
+        1
     );
 
     let report = run_taint(&m, &rn_preset());
@@ -485,7 +498,7 @@ fn device_event_emitter_cross_module_mismatched_key_produces_zero_findings() {
 }
 
 #[test]
-fn mmkv_domain_3_channel_propagates_matching_key_and_isolates_other_keys() {
+fn mmkv_storage_channel_propagates_matching_key_and_isolates_other_keys() {
     let run_case = |read_key: &str| -> usize {
         let mut b = IrTestBuilder::new();
         let gcid = b.global_cid;
@@ -518,26 +531,19 @@ fn mmkv_domain_3_channel_propagates_matching_key_and_isolates_other_keys() {
 
         assert!(verify_module(&b.module).is_ok());
 
+        let default_ch = RnChannelDomains::default();
         let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
         let idx = build_rn_reactive_index(&b.module, &links);
         assert_eq!(
-            idx.channel_write_site_count[ChannelDomain::DOMAIN_0.idx()],
+            idx.channel_write_site_count[default_ch.device_event.idx()],
             0
         );
         assert_eq!(
-            idx.channel_write_site_count[ChannelDomain::DOMAIN_1.idx()],
-            0
-        );
-        assert_eq!(
-            idx.channel_write_site_count[ChannelDomain::DOMAIN_2.idx()],
-            0
-        );
-        assert_eq!(
-            idx.channel_write_site_count[ChannelDomain::DOMAIN_3.idx()],
+            idx.channel_write_site_count[default_ch.async_storage.idx()],
             1
         );
 
-        // Test pure `DOMAIN_3` channel flow with `Clipboard.getString` as the sole source.
+        // Test pure `rn.async_storage` channel flow with `Clipboard.getString` as the sole source.
         let mut cfg = TaintConfig::default();
         attach_rn_model(&mut cfg);
         cfg.sources.push(SourceSpec::CallReturn {

@@ -8,16 +8,21 @@ use erek_analysis::dataflow::heap::peel_movs;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
-    CONTEXT_ANY_SYM, DOMAIN_0_ANY_SYM, DOMAIN_1_ANY_SYM, ReactiveTaintIndex, ScopedPropKey,
-    WrapperReadPruneCtx, is_domain_0_sym, prune_pure_wrapper_channel_reads,
+    CONTEXT_ANY_SYM, ReactiveTaintIndex, ScopedPropKey, WrapperReadPruneCtx, channel_any_sym,
+    is_domain_sym, prune_pure_wrapper_channel_reads,
 };
+
+use crate::reactive::OhosChannelDomains;
 
 use super::reactive_index::HarvestedPass1;
 
 pub(super) fn associate_reactive_props_and_readers(
     ctx: &ReactiveTaintBuildCtx<'_>,
     p1: HarvestedPass1,
+    channels: OhosChannelDomains,
 ) -> ReactiveTaintIndex {
+    let app_dom = channels.app_storage;
+    let ls_dom = channels.local_storage;
     let module = ctx.module;
     let links = ctx.links;
     let HarvestedPass1 {
@@ -199,7 +204,7 @@ pub(super) fn associate_reactive_props_and_readers(
                         val_handles.get(object).or_else(|| val_handles.get(&recv))
                         && hs_list.iter().all(|&hs| {
                             idx.channel_handles.get(&hs).is_some_and(|info| {
-                                if is_domain_0_sym(info.channel_sym) {
+                                if is_domain_sym(app_dom, info.channel_sym) {
                                     !pre_scan.app_storage_shadowed
                                 } else {
                                     !pre_scan.local_storage_shadowed
@@ -299,13 +304,16 @@ pub(super) fn associate_reactive_props_and_readers(
     let mut has_dynamic_app_storage_writer = false;
     let mut has_dynamic_local_storage_writer = !local_storage_new_inits.is_empty();
 
+    let dom0_any = channel_any_sym(app_dom);
+    let dom1_any = channel_any_sym(ls_dom);
+
     let mark_dyn_writer =
         |csym: Sym, dyn_prov: &mut bool, dyn_app: &mut bool, dyn_local: &mut bool| {
             if csym == CONTEXT_ANY_SYM {
                 *dyn_prov = true;
-            } else if csym == DOMAIN_0_ANY_SYM {
+            } else if csym == dom0_any {
                 *dyn_app = true;
-            } else if csym == DOMAIN_1_ANY_SYM {
+            } else if csym == dom1_any {
                 *dyn_local = true;
             }
         };
@@ -397,7 +405,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 .get(&load_iid)
                                 .filter(|_| !idx.channel_handles.contains_key(&load_iid))
                             {
-                                if matches!(csym, DOMAIN_0_ANY_SYM | DOMAIN_1_ANY_SYM) {
+                                if csym == dom0_any || csym == dom1_any {
                                     post_read_dyn_loads.push((load_iid, csym));
                                 }
                                 mark_dyn_writer(
@@ -412,10 +420,9 @@ pub(super) fn associate_reactive_props_and_readers(
                                     if let Some(info) = idx.channel_handles.get(&hs)
                                         && info.is_two_way
                                     {
-                                        if matches!(
-                                            info.channel_sym,
-                                            DOMAIN_0_ANY_SYM | DOMAIN_1_ANY_SYM
-                                        ) {
+                                        if info.channel_sym == dom0_any
+                                            || info.channel_sym == dom1_any
+                                        {
                                             post_read_dyn_loads.push((load_iid, info.channel_sym));
                                         }
                                         mark_dyn_writer(
@@ -440,7 +447,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 .get(&load_iid)
                                 .filter(|_| !idx.channel_handles.contains_key(&load_iid))
                             {
-                                if matches!(csym, DOMAIN_0_ANY_SYM | DOMAIN_1_ANY_SYM) {
+                                if csym == dom0_any || csym == dom1_any {
                                     post_read_dyn_loads.push((load_iid, csym));
                                 }
                                 mark_dyn_writer(
@@ -455,10 +462,9 @@ pub(super) fn associate_reactive_props_and_readers(
                                     if let Some(info) = idx.channel_handles.get(&hs)
                                         && info.is_two_way
                                     {
-                                        if matches!(
-                                            info.channel_sym,
-                                            DOMAIN_0_ANY_SYM | DOMAIN_1_ANY_SYM
-                                        ) {
+                                        if info.channel_sym == dom0_any
+                                            || info.channel_sym == dom1_any
+                                        {
                                             post_read_dyn_loads.push((load_iid, info.channel_sym));
                                         }
                                         mark_dyn_writer(
@@ -530,8 +536,8 @@ pub(super) fn associate_reactive_props_and_readers(
     idx.confirmed_channel_has_calls = confirmed_channel_has_calls;
     idx.post_read_dyn_loads = post_read_dyn_loads;
     idx.has_dynamic_context_writer = has_dynamic_provider;
-    idx.has_dynamic_domain_0_writer = has_dynamic_app_storage_writer;
-    idx.has_dynamic_domain_1_writer = has_dynamic_local_storage_writer;
+    idx.has_dynamic_domain_writer[app_dom.idx()] = has_dynamic_app_storage_writer;
+    idx.has_dynamic_domain_writer[ls_dom.idx()] = has_dynamic_local_storage_writer;
     idx.context_provider_links = consume_provider_links;
     idx.channel_value_operands = channel_value_operands;
     idx.readable_channel_props = readable_channel_props;
@@ -549,10 +555,10 @@ pub(super) fn associate_reactive_props_and_readers(
     idx.handle_get_calls = handle_get_calls;
     idx.handle_set_calls = handle_set_calls;
     idx.handle_prop_stores = handle_prop_stores;
-    idx.domain_1_handle_new_calls = local_storage_new_calls;
+    idx.domain_handle_new_calls[ls_dom.idx()] = local_storage_new_calls;
     idx.handle_new_inits = local_storage_new_inits
         .into_iter()
-        .map(|(iid, v)| (iid, (erek_analysis::callgraph::ChannelDomain::DOMAIN_1, v)))
+        .map(|(iid, v)| (iid, (ls_dom, v)))
         .collect();
     idx.bookkeeping_noop_calls = bookkeeping_noop_calls;
     idx.rebuild_derived_channel_tables();

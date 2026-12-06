@@ -2,12 +2,22 @@
 //! specifier policy, and `256 KiB` deep-closure small-stack regression tests.
 
 use crate::common::IrTestBuilder;
+#[cfg(feature = "analysis")]
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{ClassRole, FuncRole, FunctionKind, ModuleRecordKind};
+#[cfg(feature = "analysis")]
 use erek_ir::op::Op;
 use erek_ir::verify_module;
-use erek_model_rn::{RN_SPECIFIER_POLICY, plan_rn_entry_model, recover_metro_modules, rn_preset};
+#[cfg(feature = "taint")]
+use erek_model_rn::rn_preset;
+#[cfg(feature = "analysis")]
+use erek_model_rn::{RN_SPECIFIER_POLICY, plan_rn_entry_model};
+use erek_model_rn::{
+    normalize_rn_specifier, recover_metro_modules, rn_canonical_import_alias,
+    rn_factory_return_type,
+};
+#[cfg(feature = "taint")]
 use erek_taint::driver::run_taint;
 
 fn build_three_metro_module_chain(use_tainted_source: bool) -> erek_ir::Module {
@@ -152,6 +162,64 @@ fn build_three_metro_module_chain(use_tainted_source: bool) -> erek_ir::Module {
 }
 
 #[test]
+fn metro_three_module_chain_pure_ir_recovery_and_specifier_helpers() {
+    let mut m = build_three_metro_module_chain(true);
+    let stats = recover_metro_modules(&mut m);
+    assert_eq!(stats.modules_recovered, 3);
+    assert_eq!(stats.functions_rehomed, 5);
+    assert_eq!(stats.factory_requires_rewritten, 2);
+    assert_eq!(stats.global_requires_rewritten, 1);
+    assert!(verify_module(&m).is_ok());
+
+    for rec in &m.module_records {
+        assert!(matches!(rec.kind, ModuleRecordKind::Metro { .. }));
+        let cid = rec.owner_class.expect("owner_class must be set");
+        assert_eq!(m.classes[cid.index()].role, ClassRole::ModuleRecord);
+    }
+
+    let stats2 = recover_metro_modules(&mut m);
+    assert_eq!(stats2.modules_recovered, 0);
+    assert_eq!(stats2.factory_requires_rewritten, 0);
+    assert_eq!(stats2.global_requires_rewritten, 0);
+
+    assert_eq!(
+        normalize_rn_specifier("node_modules/react-native/Libraries/Linking/Linking.js").as_deref(),
+        Some("Linking")
+    );
+    assert_eq!(
+        rn_canonical_import_alias("react-native", "TurboModuleRegistry"),
+        Some("TurboModuleRegistry")
+    );
+    assert_eq!(
+        rn_factory_return_type("TurboModuleRegistry.getEnforcing"),
+        Some("TurboModule")
+    );
+}
+
+#[cfg(feature = "taint")]
+#[test]
+fn metro_unprepared_borrowed_module_auto_prepares_in_run_taint() {
+    // Raw unprepared Metro bundle (`0` manual `recover_metro_modules` call!):
+    let raw_m = build_three_metro_module_chain(true);
+    assert!(raw_m.module_records.is_empty());
+
+    let report = run_taint(&raw_m, &rn_preset());
+    assert!(
+        raw_m.module_records.is_empty(),
+        "borrowed raw Module must remain unmutated in caller"
+    );
+    assert!(
+        report.hits.iter().any(|h| h.sink == "fetch"),
+        "PreparedModule::borrowed must auto-run recover_metro_modules via needs_prepare_module + prepare_module, got: {:?}",
+        report.hits
+    );
+
+    let clean_raw = build_three_metro_module_chain(false);
+    assert!(run_taint(&clean_raw, &rn_preset()).hits.is_empty());
+}
+
+#[cfg(feature = "taint")]
+#[test]
 fn metro_three_module_chain_recovery_links_and_propagates_taint() {
     let mut m = build_three_metro_module_chain(true);
     let stats = recover_metro_modules(&mut m);
@@ -212,6 +280,7 @@ fn metro_three_module_chain_recovery_links_and_propagates_taint() {
     );
 }
 
+#[cfg(feature = "taint")]
 #[test]
 fn metro_three_module_chain_clean_constant_produces_zero_findings() {
     let mut m = build_three_metro_module_chain(false);
@@ -227,6 +296,7 @@ fn metro_three_module_chain_clean_constant_produces_zero_findings() {
     );
 }
 
+#[cfg(feature = "taint")]
 #[test]
 fn metro_bundled_rn_specifier_and_imperative_dep_map_work_with_dynamic_abi() {
     let mut b = IrTestBuilder::new();
@@ -414,9 +484,13 @@ fn metro_deep_closure_nesting_runs_on_256kib_stack() {
             assert_eq!(stats.global_requires_rewritten, 1);
             assert!(verify_module(&b.module).is_ok());
 
-            let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
-            let plan = plan_rn_entry_model(&b.module, &links, None);
-            assert_eq!(plan.init_funcs(), &[erek_ir::FuncId::new(0)]);
+            #[cfg(feature = "analysis")]
+            {
+                let links =
+                    ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+                let plan = plan_rn_entry_model(&b.module, &links, None);
+                assert_eq!(plan.init_funcs(), &[erek_ir::FuncId::new(0)]);
+            }
         })
         .expect("spawn 256 KiB thread");
 
@@ -425,6 +499,7 @@ fn metro_deep_closure_nesting_runs_on_256kib_stack() {
         .expect("256 KiB thread must not overflow stack");
 }
 
+#[cfg(feature = "analysis")]
 #[test]
 fn metro_hermes_ssa_getenv_newlexenv_value_pattern_rewrites_cleanly() {
     use erek_ir::op::{EnvBase, LexEnvKind};
@@ -614,6 +689,7 @@ fn metro_hermes_ssa_getenv_newlexenv_value_pattern_rewrites_cleanly() {
     );
 }
 
+#[cfg(feature = "taint")]
 #[test]
 fn metro_babel_interop_require_default_and_wildcard_peeling_reaches_sinks() {
     let build = |tainted: bool| -> erek_ir::Module {

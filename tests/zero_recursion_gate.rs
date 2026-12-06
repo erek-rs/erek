@@ -40,7 +40,6 @@ const CRATES: &[&str] = &[
     "erek-decompile",
     "erek-model-ohos",
     "erek-model-rn",
-    "erek-model-rnoh",
     "erek-cli",
     "oracles/abc-cpp/erek-abc-isa-sys",
     "oracles/abc-cpp/erek-abc-file-sys",

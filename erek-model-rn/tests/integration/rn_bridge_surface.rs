@@ -1,0 +1,419 @@
+//! Zero-`erek-taint` React Native guest `BridgeSurface` extraction and
+//! `RnAnalysisModel` (`AnalysisPlatform`) integration tests (`ADR-27`, `#125`).
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use crate::common::IrTestBuilder;
+use erek_analysis::bridge::{
+    AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeModuleExport, BridgeSurface,
+    link_bridge_modules,
+};
+use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
+use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::frame::FrameAbi;
+use erek_ir::id::FuncId;
+use erek_ir::module::{FuncRole, FunctionKind, Module};
+use erek_ir::op::Op;
+use erek_ir::verify_module;
+use erek_model_rn::{
+    RN_ASYNC_STORAGE_CHANNEL, RN_BRIDGE_PAYLOAD_GLOBAL, RN_DEVICE_EVENT_CHANNEL,
+    RN_SPECIFIER_POLICY, RnAnalysisModel, RnChannelDomains, extract_rn_bridge_surface,
+    recover_metro_modules,
+};
+
+#[test]
+fn rn_bridge_surface_extracts_metro_numeric_cjs_lexical_interop_and_events() {
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_global, b_global, _) = b.add_func(
+        gcid,
+        "global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    // Metro module 42 (no verboseName):
+    //   exports.TurboModuleRegistry = global.TurboModuleRegistry;
+    //   exports.NativeModules = global.NativeModules;
+    let (f_mod42, b_mod42, p_mod42) = b.add_func(
+        gcid,
+        "mod42_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    {
+        let glob_obj = b.emit_val(b_mod42, Op::LoadGlobalObject).1;
+        let tmr = b.load_prop(b_mod42, glob_obj, "TurboModuleRegistry");
+        let nm = b.load_prop(b_mod42, glob_obj, "NativeModules");
+        b.store_prop(b_mod42, p_mod42[6], "TurboModuleRegistry", tmr);
+        b.store_prop(b_mod42, p_mod42[6], "NativeModules", nm);
+        b.ret(b_mod42, Some(p_mod42[6]));
+    }
+
+    // Listener callbacks
+    let (f_cb1, b_cb1, _) = b.add_func(
+        gcid,
+        "onPushSecret",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    b.ret(b_cb1, None);
+    let (f_cb2, b_cb2, _) = b.add_func(
+        gcid,
+        "onNativeTick",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    b.ret(b_cb2, None);
+
+    // Metro module 0 (`depMap = [42]`): captures `_$$_REQUIRE`, `_dependencyMap`,
+    // and `DeviceEventEmitter` into lexical slots read by nested `inner_bridge`.
+    let (f_mod0, b_mod0, p_mod0) = b.add_func(
+        gcid,
+        "mod0_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    let (f_inner, b_inner, p_inner) = b.add_func(
+        gcid,
+        "inner_bridge",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    {
+        let _ = b.new_lex_env(b_mod0, 3);
+        let dee = b.get_global(b_mod0, "DeviceEventEmitter");
+        b.put_lex(b_mod0, 0, 0, p_mod0[2]); // _$$_REQUIRE
+        b.put_lex(b_mod0, 0, 1, p_mod0[7]); // _dependencyMap
+        b.put_lex(b_mod0, 0, 2, dee); // DeviceEventEmitter
+        let inner_cls = b.define_func(b_mod0, f_inner, 1);
+        let undef = b.const_undef(b_mod0);
+        let dyn_name = b.get_global(b_mod0, "__dyn_mod_name__");
+        let _ = b.call(b_mod0, inner_cls, Some(undef), vec![dyn_name]);
+        b.ret(b_mod0, None);
+    }
+
+    let payload_val;
+    {
+        let req_fn = b.get_lex(b_inner, 0, 0);
+        let dep_map = b.get_lex(b_inner, 0, 1);
+        let dee = b.get_lex(b_inner, 0, 2);
+        let slot0 = b.load_idx(b_inner, dep_map, 0);
+        let undef = b.const_undef(b_inner);
+        let m42 = b.call(b_inner, req_fn, Some(undef), vec![slot0]);
+
+        // Babel interop wrapper around `m42`
+        let interop = b.get_global(b_inner, "_interopRequireDefault");
+        let m42_wrapped = b.call(b_inner, interop, Some(undef), vec![m42]);
+        let m42_def = b.load_prop(b_inner, m42_wrapped, "default");
+
+        let tmr = b.load_prop(b_inner, m42_def, "TurboModuleRegistry");
+        let nm = b.load_prop(b_inner, m42, "NativeModules");
+
+        // 1. Static `tmr.getEnforcing("BridgeLauncher")`
+        let s_launcher = b.const_str(b_inner, "BridgeLauncher");
+        let _ = b.call_method(b_inner, tmr, "getEnforcing", vec![s_launcher]);
+
+        // 2. Static `global.__turboModuleProxy("SecureKeystore")`
+        let glob = b.get_global(b_inner, "global");
+        let proxy_fn = b.load_prop(b_inner, glob, "__turboModuleProxy");
+        let s_keystore = b.const_str(b_inner, "SecureKeystore");
+        let _ = b.call(b_inner, proxy_fn, Some(glob), vec![s_keystore]);
+
+        // 3. Static `nm.LinkingManager` & `nm["Clipboard"]`, plus ignored metadata props
+        let _ = b.load_prop(b_inner, nm, "LinkingManager");
+        let s_clip = b.const_str(b_inner, "Clipboard");
+        let clip_mod = b.load_prop_dyn(b_inner, nm, s_clip);
+        let _ = b.load_prop(b_inner, nm, "default");
+        let s_esmod = b.const_str(b_inner, "__esModule");
+        let _ = b.load_prop_dyn(b_inner, nm, s_esmod);
+
+        // 4. Dynamic `tmr.get(dynKey)` & `nm[dynKey]`
+        let dyn_key = p_inner[1];
+        let _ = b.call_method(b_inner, tmr, "get", vec![dyn_key]);
+        let _ = b.load_prop_dyn(b_inner, nm, dyn_key);
+
+        // 5. `DeviceEventEmitter.addListener("onPushSecret", cb1)`
+        let ev1 = b.const_str(b_inner, "onPushSecret");
+        let cb1 = b.define_func(b_inner, f_cb1, 1);
+        let _ = b.call_method(b_inner, dee, "addListener", vec![ev1, cb1]);
+
+        // 6. `new NativeEventEmitter(clip_mod).addListener("onNativeTick", cb2)`
+        let nee_ctor = b.get_global(b_inner, "NativeEventEmitter");
+        let nee = b.call_new(b_inner, nee_ctor, vec![clip_mod]);
+        let ev2 = b.const_str(b_inner, "onNativeTick");
+        let cb2 = b.define_func(b_inner, f_cb2, 1);
+        let _ = b.call_method(b_inner, nee, "addListener", vec![ev2, cb2]);
+
+        // 7. `RCTDeviceEventEmitter.emit("jsPing", payload)`
+        let rct_dee = b.get_global(b_inner, "RCTDeviceEventEmitter");
+        let ev_emit = b.const_str(b_inner, "jsPing");
+        payload_val = b.const_str(b_inner, "hello-host");
+        let _ = b.call_method(b_inner, rct_dee, "emit", vec![ev_emit, payload_val]);
+
+        b.ret(b_inner, None);
+    }
+
+    {
+        let d_fn = b.get_global(b_global, "__d");
+        let undef = b.const_undef(b_global);
+
+        let c0 = b.define_func(b_global, f_mod0, 7);
+        let id0 = b.const_i32(b_global, 0);
+        let dm0 = b.const_u32_array(b_global, &[42]);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0]);
+
+        let c42 = b.define_func(b_global, f_mod42, 7);
+        let id42 = b.const_i32(b_global, 42);
+        let dm42 = b.const_u32_array(b_global, &[]);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c42, id42, dm42]);
+
+        let r_fn = b.get_global(b_global, "__r");
+        let z = b.const_i32(b_global, 0);
+        let _ = b.call(b_global, r_fn, Some(undef), vec![z]);
+        b.ret(b_global, None);
+    }
+
+    let model_default = RnAnalysisModel::new();
+    assert!(
+        model_default.needs_prepare_module(&b.module),
+        "unprepared Metro module with __d/__r must report needs_prepare_module = true"
+    );
+
+    let stats = recover_metro_modules(&mut b.module);
+    assert_eq!(stats.modules_recovered, 2);
+    assert!(verify_module(&b.module).is_ok());
+    assert!(
+        !model_default.needs_prepare_module(&b.module),
+        "recovered Metro module must report needs_prepare_module = false"
+    );
+
+    let default_domains = RnChannelDomains::default();
+    assert_eq!(default_domains.device_event, ChannelDomain::DOMAIN_0);
+    assert_eq!(default_domains.async_storage, ChannelDomain::DOMAIN_1);
+
+    let surface = extract_rn_bridge_surface(&b.module);
+    let import_names: Vec<&str> = surface
+        .module_imports
+        .iter()
+        .map(|s| s.module_name.as_str())
+        .collect();
+    assert_eq!(
+        import_names,
+        vec![
+            "BridgeLauncher",
+            "SecureKeystore",
+            "LinkingManager",
+            "Clipboard"
+        ]
+    );
+    assert_eq!(surface.dynamic_module_imports.len(), 2);
+
+    assert_eq!(surface.event_listeners.len(), 2);
+    assert_eq!(
+        surface.event_listeners[0].event_name.as_deref(),
+        Some("onPushSecret")
+    );
+    assert_eq!(
+        surface.event_listeners[0].unwired_payload_global,
+        Some(RN_BRIDGE_PAYLOAD_GLOBAL)
+    );
+    assert_eq!(
+        surface.event_listeners[0].channel_domain,
+        default_domains.device_event
+    );
+    assert_eq!(
+        surface.event_listeners[1].event_name.as_deref(),
+        Some("onNativeTick")
+    );
+    assert_eq!(surface.event_listeners[1].unwired_payload_global, None);
+    assert_eq!(
+        surface.event_listeners[1].channel_domain,
+        default_domains.device_event
+    );
+
+    // Dynamic allocation after 2 host channels yields `(DOMAIN_2, DOMAIN_3)`.
+    let mut reg = ChannelRegistry::new();
+    assert_eq!(
+        reg.register("host.app_storage"),
+        Some(ChannelDomain::DOMAIN_0)
+    );
+    assert_eq!(
+        reg.register("host.local_storage"),
+        Some(ChannelDomain::DOMAIN_1)
+    );
+    let rebound_domains = RnChannelDomains::allocate(&mut reg).expect("allocate RN domains");
+    assert_eq!(rebound_domains.device_event, ChannelDomain::DOMAIN_2);
+    assert_eq!(rebound_domains.async_storage, ChannelDomain::DOMAIN_3);
+    assert_eq!(
+        reg.lookup(RN_DEVICE_EVENT_CHANNEL),
+        Some(ChannelDomain::DOMAIN_2)
+    );
+    assert_eq!(
+        reg.lookup(RN_ASYNC_STORAGE_CHANNEL),
+        Some(ChannelDomain::DOMAIN_3)
+    );
+
+    let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+    let rebound_model = RnAnalysisModel::with_channels(rebound_domains);
+    let rebound_surface = rebound_model.extract_bridge_surface(&b.module, &links);
+    assert_eq!(
+        rebound_surface.event_listeners[0].channel_domain,
+        ChannelDomain::DOMAIN_2
+    );
+
+    assert_eq!(surface.event_emits.len(), 1);
+    assert_eq!(surface.event_emits[0].event_name.as_deref(), Some("jsPing"));
+    assert!(surface.event_emits[0].event_sym.is_some());
+    assert_eq!(
+        surface.event_emits[0].payload,
+        BridgeEventPayload::Direct(payload_val)
+    );
+    assert!(!surface.event_emits[0].from_host);
+}
+
+#[derive(Debug)]
+struct SyntheticHostPlatform;
+
+impl AnalysisPlatform for SyntheticHostPlatform {
+    fn extract_bridge_surface_in_range(
+        &self,
+        module: &Module,
+        _links: &ModuleLinkTable,
+        func_range: Range<usize>,
+    ) -> BridgeSurface {
+        let mut surface = BridgeSurface::default();
+        if func_range.is_empty() {
+            return surface;
+        }
+        let f_open = FuncId::new(func_range.start as u32);
+        let mut methods = BTreeMap::new();
+        methods.insert("openWant".to_owned(), vec![f_open]);
+        surface.module_exports.push(BridgeModuleExport {
+            class_name: "BridgeLauncherHost".to_owned(),
+            registered_names: vec!["BridgeLauncher".to_owned()],
+            ctor: None,
+            methods,
+            host_context: None,
+        });
+
+        let b0 = module.functions[f_open.index()].blocks[0];
+        let emit_iid = module.blocks[b0.index()].insts[0];
+        let payload = module.insts[emit_iid.index()]
+            .result
+            .expect("host payload result");
+        surface.event_emits.push(BridgeEventEmitSite {
+            func: f_open,
+            block: b0,
+            inst: emit_iid,
+            event_name: Some("onPushSecret".to_owned()),
+            event_sym: module.sym.get("onPushSecret"),
+            payload: BridgeEventPayload::Direct(payload),
+            from_host: true,
+        });
+        surface
+    }
+}
+
+#[test]
+fn rn_analysis_model_links_guest_bridge_with_synthetic_host_exports() {
+    let host_mod = {
+        let mut hb = IrTestBuilder::new();
+        let (_f_open, b_open, _) = hb.add_func(
+            hb.global_cid,
+            "openWant",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            FrameAbi::DYNAMIC_DEFAULT,
+            1,
+        );
+        let _ = hb.intern("onPushSecret");
+        let msg = hb.const_str(b_open, "host-secret");
+        hb.ret(b_open, Some(msg));
+        assert!(verify_module(&hb.module).is_ok());
+        hb.module
+    };
+
+    let guest_mod = {
+        let mut gb = IrTestBuilder::new();
+        let abi = FrameAbi::HERMES_DEFAULT;
+        let (_f_global, b_global, _) = gb.add_func(
+            gb.global_cid,
+            "global",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+            abi,
+            0,
+        );
+        let (f_mod0, b_mod0, _) = gb.add_func(
+            gb.global_cid,
+            "mod0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            abi,
+            7,
+        );
+        let (f_cb, b_cb, _) = gb.add_func(
+            gb.global_cid,
+            "onSecret",
+            FunctionKind::Arrow,
+            FuncRole::Normal,
+            abi,
+            1,
+        );
+        gb.ret(b_cb, None);
+
+        let tmr = gb.get_global(b_mod0, "TurboModuleRegistry");
+        let s_launcher = gb.const_str(b_mod0, "BridgeLauncher");
+        let launcher = gb.call_method(b_mod0, tmr, "getEnforcing", vec![s_launcher]);
+        let arg = gb.const_str(b_mod0, "ohos://detail");
+        let _ = gb.call_method(b_mod0, launcher, "openWant", vec![arg]);
+
+        let dee = gb.get_global(b_mod0, "DeviceEventEmitter");
+        let ev = gb.const_str(b_mod0, "onPushSecret");
+        let cb = gb.define_func(b_mod0, f_cb, 1);
+        let _ = gb.call_method(b_mod0, dee, "addListener", vec![ev, cb]);
+        gb.ret(b_mod0, None);
+
+        let d_fn = gb.get_global(b_global, "__d");
+        let undef = gb.const_undef(b_global);
+        let c0 = gb.define_func(b_global, f_mod0, 7);
+        let id0 = gb.const_i32(b_global, 0);
+        let dm0 = gb.const_u32_array(b_global, &[]);
+        let _ = gb.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0]);
+        let r_fn = gb.get_global(b_global, "__r");
+        let _ = gb.call(b_global, r_fn, Some(undef), vec![id0]);
+        gb.ret(b_global, None);
+        assert!(verify_module(&gb.module).is_ok());
+        gb.module
+    };
+
+    let (linked, report) = link_bridge_modules(
+        &SyntheticHostPlatform,
+        &RnAnalysisModel::new(),
+        vec![("host.abc".to_owned(), host_mod)],
+        vec![("index.android.bundle".to_owned(), guest_mod)],
+    );
+    assert!(
+        verify_module(&linked).is_ok(),
+        "linked bridge module must pass verify_module"
+    );
+    assert_eq!(report.linked_bridge_modules, vec!["BridgeLauncher"]);
+    assert_eq!(report.rewritten_import_sites, 1);
+    assert_eq!(report.linked_event_channels, vec!["onPushSecret"]);
+}
