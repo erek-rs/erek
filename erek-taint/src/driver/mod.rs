@@ -267,9 +267,12 @@ pub struct TaintReport {
     pub ifds_capped: bool,
 }
 
-fn build_default_reactive_model(module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
-    let lex_env = StaticLexEnvIndex::build(module, links);
-    ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, &lex_env)
+fn build_default_reactive_model(
+    module: &Module,
+    links: &ModuleLinkTable,
+    lex_env: &StaticLexEnvIndex,
+) -> ReactiveModelIndex {
+    ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
 }
 
 /// Pre-linked, optionally lifecycle-augmented [`Module`] ready for taint analysis (`#71`, `#74`).
@@ -288,6 +291,7 @@ pub struct PreparedModule<'m> {
     module: Cow<'m, Module>,
     links: ModuleLinkTable,
     harness: Option<LifecycleHarness>,
+    static_lex_env: Arc<StaticLexEnvIndex>,
     reactive_model: Arc<ReactiveModelIndex>,
     platform_model: Option<Arc<dyn TaintPlatformModel>>,
 }
@@ -320,9 +324,10 @@ impl PreparedModule<'static> {
         } else {
             None
         };
+        let static_lex_env = Arc::new(StaticLexEnvIndex::build(&module, &links));
         let reactive_model = Arc::new(match platform_model.as_deref() {
             Some(model) => model.build_reactive_model(&module, &links),
-            None => build_default_reactive_model(&module, &links),
+            None => build_default_reactive_model(&module, &links, &static_lex_env),
         });
         module.sym.drop_index();
         module.consts.drop_index();
@@ -330,6 +335,7 @@ impl PreparedModule<'static> {
             module: Cow::Owned(module),
             links,
             harness,
+            static_lex_env,
             reactive_model,
             platform_model,
         }
@@ -351,6 +357,7 @@ impl<'m> PreparedModule<'m> {
                 module: Cow::Owned(owned_prep.module.into_owned()),
                 links: owned_prep.links,
                 harness: owned_prep.harness,
+                static_lex_env: owned_prep.static_lex_env,
                 reactive_model: owned_prep.reactive_model,
                 platform_model: owned_prep.platform_model,
             };
@@ -370,9 +377,10 @@ impl<'m> PreparedModule<'m> {
                 let mut owned = module.clone();
                 let h = plan.append(&mut owned);
                 links.extend_appended(&owned);
+                let static_lex_env = Arc::new(StaticLexEnvIndex::build(&owned, &links));
                 let reactive_model = Arc::new(match platform_model.as_deref() {
                     Some(model) => model.build_reactive_model(&owned, &links),
-                    None => build_default_reactive_model(&owned, &links),
+                    None => build_default_reactive_model(&owned, &links, &static_lex_env),
                 });
                 owned.sym.drop_index();
                 owned.consts.drop_index();
@@ -380,32 +388,37 @@ impl<'m> PreparedModule<'m> {
                     module: Cow::Owned(owned),
                     links,
                     harness: Some(h),
+                    static_lex_env,
                     reactive_model,
                     platform_model,
                 }
             } else {
                 let h = plan.into_noop_harness(module);
+                let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
                 let reactive_model = Arc::new(match platform_model.as_deref() {
                     Some(model) => model.build_reactive_model(module, &links),
-                    None => build_default_reactive_model(module, &links),
+                    None => build_default_reactive_model(module, &links, &static_lex_env),
                 });
                 Self {
                     module: Cow::Borrowed(module),
                     links,
                     harness: Some(h),
+                    static_lex_env,
                     reactive_model,
                     platform_model,
                 }
             }
         } else {
+            let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
             let reactive_model = Arc::new(match platform_model.as_deref() {
                 Some(model) => model.build_reactive_model(module, &links),
-                None => build_default_reactive_model(module, &links),
+                None => build_default_reactive_model(module, &links, &static_lex_env),
             });
             Self {
                 module: Cow::Borrowed(module),
                 links,
                 harness: None,
+                static_lex_env,
                 reactive_model,
                 platform_model,
             }
@@ -430,6 +443,13 @@ impl<'m> PreparedModule<'m> {
     #[inline]
     pub fn harness(&self) -> Option<&LifecycleHarness> {
         self.harness.as_ref()
+    }
+
+    /// Borrow the prebuilt whole-module [`StaticLexEnvIndex`].
+    #[must_use]
+    #[inline]
+    pub fn static_lex_env(&self) -> &Arc<StaticLexEnvIndex> {
+        &self.static_lex_env
     }
 
     /// Borrow the prebuilt whole-module [`ReactiveModelIndex`].
@@ -515,6 +535,7 @@ fn run_taint_prepared_full_inner(
     let work_mod = prepared.module();
     let links = prepared.links();
     let harness = prepared.harness();
+    let static_lex_env = prepared.static_lex_env();
     let reactive_model = prepared.reactive_model();
     let harness_fid = harness.and_then(|h| h.func).or_else(|| {
         work_mod
@@ -527,7 +548,11 @@ fn run_taint_prepared_full_inner(
     let orig_func_len = harness.map_or(work_mod.functions.len(), |h| h.base_funcs);
     let orig_inst_len = harness.map_or(work_mod.insts.len(), |h| h.base_insts);
 
-    let prop_stores = ClassPropStores::build(work_mod);
+    let prop_stores = ClassPropStores::build_with_links_and_lex_env(
+        work_mod,
+        links,
+        Some(Arc::clone(static_lex_env)),
+    );
     let mut base_graph = Some(CallGraph::build_with_reactive(
         work_mod,
         links,
@@ -634,7 +659,7 @@ fn run_taint_prepared_full_inner(
         registry.register(name, *arity, summary.clone());
     }
 
-    let mut problem = TaintProblem::new_with_indexed_and_reactive(
+    let mut problem = TaintProblem::new_with_indexed_reactive_and_lex_env(
         work_mod,
         Cow::Borrowed(links),
         prop_stores,
@@ -644,6 +669,7 @@ fn run_taint_prepared_full_inner(
         config,
         harness_fid,
         Some(Arc::clone(reactive_model)),
+        Some(Arc::clone(static_lex_env)),
     );
     #[cfg(test)]
     if disable_sparse_for_test {

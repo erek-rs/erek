@@ -267,3 +267,231 @@ fn decompile_to_writer_handles_broken_pipe_cleanly_and_reports_other_io_errors()
         "{err}"
     );
 }
+
+#[test]
+fn cli_decompile_name_cache_restores_paths_functions_and_properties() {
+    use clap::Parser;
+    use erek_cli::cli::Cli;
+
+    let dir = common::tempdir("decompile-name-cache");
+    let abc_path = dir.join("modules.abc");
+    let nc_path = dir.join("nameCache.json");
+    std::fs::write(&abc_path, common::obfuscated_abc()).unwrap();
+    std::fs::write(&nc_path, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
+
+    let nc = erek_cli::load_name_cache(&nc_path).expect("load_name_cache");
+    let m = module(&common::obfuscated_abc(), "modules.abc");
+    let mem = decompile::decompile_with_name_cache(&m, DecompileOptions::default(), Some(&nc))
+        .expect("decompile_with_name_cache");
+    assert!(
+        mem.text.contains("function sendCredentials("),
+        "{}",
+        mem.text
+    );
+    assert!(mem.text.contains(".secretToken = TAINT"), "{}", mem.text);
+
+    // 1) Single-file CLI `-o <file> --name-cache <path>`
+    let out_js = dir.join("restored.js");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        abc_path.to_str().unwrap(),
+        "-o",
+        out_js.to_str().unwrap(),
+        "--name-cache",
+        nc_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("single-file decompile --name-cache");
+    let single_text = std::fs::read_to_string(&out_js).unwrap();
+    assert!(
+        single_text.contains("function sendCredentials("),
+        "{single_text}"
+    );
+    assert!(
+        single_text.contains(".secretToken = TAINT"),
+        "{single_text}"
+    );
+    assert!(
+        !single_text.contains("function g1("),
+        "obfuscated identifier g1 must be restored:\n{single_text}"
+    );
+    let stdout_run = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args([
+            "decompile",
+            abc_path.to_str().unwrap(),
+            "--name-cache",
+            nc_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn erek decompile stdout --name-cache");
+    assert!(stdout_run.status.success());
+    assert_eq!(
+        String::from_utf8(stdout_run.stdout).unwrap(),
+        single_text,
+        "stdout streaming --name-cache must match -o file output byte-for-byte"
+    );
+
+    // 2) Split-modules CLI `--split-modules -o <dir> --name-cache <path>`
+    let split_dir = dir.join("split_out");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        abc_path.to_str().unwrap(),
+        "--split-modules",
+        "-o",
+        split_dir.to_str().unwrap(),
+        "--name-cache",
+        nc_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("split-modules decompile --name-cache");
+    let restored_file = split_dir
+        .join("com.example.app")
+        .join("entry")
+        .join("ets")
+        .join("pages")
+        .join("LoginPage.js");
+    assert!(
+        restored_file.exists(),
+        "expected restored LoginPage.js at {}",
+        restored_file.display()
+    );
+    assert!(
+        !split_dir
+            .join("com.example.app")
+            .join("entry")
+            .join("ets")
+            .join("a")
+            .join("b.js")
+            .exists(),
+        "obfuscated split path a/b.js must not be emitted"
+    );
+    let split_text = std::fs::read_to_string(&restored_file).unwrap();
+    assert!(
+        split_text.contains("function sendCredentials("),
+        "{split_text}"
+    );
+    assert!(split_text.contains(".secretToken = TAINT"), "{split_text}");
+
+    // 3) Hybrid RNOH `.hap` (`--all --name-cache`) symbolicates `.abc` and leaves `.hbc` untouched.
+    let hybrid_hap = common::zip(&[
+        ("module.json", &common::module_json("entry")),
+        ("ets/modules.abc", &common::obfuscated_abc()),
+        ("resources/rawfile/bundle.harmony.js", &common::tiny_hbc()),
+    ]);
+    let hybrid_path = dir.join("hybrid.hap");
+    std::fs::write(&hybrid_path, hybrid_hap).unwrap();
+
+    let hybrid_all_dir = dir.join("hybrid_all");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        hybrid_path.to_str().unwrap(),
+        "--all",
+        "-o",
+        hybrid_all_dir.to_str().unwrap(),
+        "--name-cache",
+        nc_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("hybrid --all --name-cache");
+    let entry_js = std::fs::read_to_string(hybrid_all_dir.join("entry.js")).unwrap();
+    let hbc_js = std::fs::read_to_string(hybrid_all_dir.join("entry__bundle.harmony.js")).unwrap();
+    assert!(entry_js.contains("sendCredentials") && entry_js.contains("secretToken"));
+    assert!(hbc_js.contains("hbc-ok"));
+
+    let hybrid_split_dir = dir.join("hybrid_split");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        hybrid_path.to_str().unwrap(),
+        "--all",
+        "--split-modules",
+        "-o",
+        hybrid_split_dir.to_str().unwrap(),
+        "--name-cache",
+        nc_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("hybrid --all --split-modules --name-cache");
+    assert!(
+        hybrid_split_dir
+            .join("entry")
+            .join("com.example.app")
+            .join("entry")
+            .join("ets")
+            .join("pages")
+            .join("LoginPage.js")
+            .exists()
+    );
+    assert!(hybrid_split_dir.join("entry__bundle.harmony").exists());
+}
+
+#[test]
+fn cli_decompile_name_cache_errors_exit_one_without_creating_empty_outputs() {
+    use clap::Parser;
+    use erek_cli::cli::Cli;
+
+    let dir = common::tempdir("decompile-name-cache-err");
+    let abc_path = dir.join("modules.abc");
+    let hbc_path = dir.join("bundle.hbc");
+    let valid_nc = dir.join("valid.json");
+    let bad_nc = dir.join("malformed.json");
+    let missing_nc = dir.join("missing.json");
+    std::fs::write(&abc_path, common::obfuscated_abc()).unwrap();
+    std::fs::write(&hbc_path, common::tiny_hbc()).unwrap();
+    std::fs::write(&valid_nc, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
+    std::fs::write(&bad_nc, "{not valid json").unwrap();
+
+    for (tag, input, nc) in [
+        ("missing", &abc_path, &missing_nc),
+        ("malformed", &abc_path, &bad_nc),
+        ("hbc", &hbc_path, &valid_nc),
+    ] {
+        let single_out = dir.join(format!("never_{tag}.js"));
+        let cli = Cli::try_parse_from([
+            "erek",
+            "decompile",
+            input.to_str().unwrap(),
+            "-o",
+            single_out.to_str().unwrap(),
+            "--name-cache",
+            nc.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = erek_cli::run(cli).expect_err("must reject invalid --name-cache invocation");
+        assert_eq!(err.exit_code(), 1, "tag={tag}: {err}");
+        assert!(
+            !single_out.exists(),
+            "tag={tag}: error must never create empty output file {}",
+            single_out.display()
+        );
+
+        let split_out = dir.join(format!("never_split_{tag}"));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+            .args([
+                "decompile",
+                input.to_str().unwrap(),
+                "--split-modules",
+                "-o",
+                split_out.to_str().unwrap(),
+                "--name-cache",
+                nc.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn erek decompile");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "tag={tag} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "tag={tag}: stdout must stay empty");
+        assert!(
+            !split_out.exists(),
+            "tag={tag}: error must never create empty output directory {}",
+            split_out.display()
+        );
+    }
+}

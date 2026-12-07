@@ -95,6 +95,91 @@ impl Default for SplitPathPolicy {
     }
 }
 
+/// Container-neutral logical record-path restoration table for `--split-modules`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordPathMap {
+    /// Exact normalized path lookup keys (POSIX `/`-separated, with or without
+    /// source extension) -> restored logical path.
+    pub exact_paths: BTreeMap<String, String>,
+    /// Optional per-segment fallback map (`obf_segment -> orig_segment`) applied
+    /// segment-by-segment when `exact_paths` has no match for a record.
+    pub segment_fallbacks: BTreeMap<String, String>,
+}
+
+impl RecordPathMap {
+    /// Create an empty [`RecordPathMap`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return `true` when both `exact_paths` and `segment_fallbacks` are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact_paths.is_empty() && self.segment_fallbacks.is_empty()
+    }
+
+    /// Restore a logical path for `(record_name, peeled_logical)` using exact
+    /// path lookup first and per-segment stem fallbacks second.
+    #[must_use]
+    pub fn restore_logical_path(&self, record_name: &str, peeled_logical: &str) -> Option<String> {
+        let norm_record = normalize_lookup_path(record_name);
+        let norm_peeled = normalize_lookup_path(peeled_logical);
+        for key in [
+            norm_record.as_str(),
+            strip_known_ext(&norm_record),
+            norm_peeled.as_str(),
+            strip_known_ext(&norm_peeled),
+        ] {
+            if !key.is_empty()
+                && let Some(restored) = self.exact_paths.get(key)
+            {
+                return Some(restored.clone());
+            }
+        }
+        if !self.segment_fallbacks.is_empty() && !norm_peeled.is_empty() {
+            let mut changed = false;
+            let mut out_segs = Vec::new();
+            for seg in norm_peeled.split('/') {
+                let stem = strip_known_ext(seg);
+                let suffix = &seg[stem.len()..];
+                if !stem.is_empty()
+                    && let Some(restored) = self.segment_fallbacks.get(stem)
+                    && restored != stem
+                {
+                    changed = true;
+                    out_segs.push(format!("{restored}{suffix}"));
+                } else {
+                    out_segs.push(seg.to_string());
+                }
+            }
+            if changed {
+                return Some(out_segs.join("/"));
+            }
+        }
+        None
+    }
+}
+
+fn normalize_lookup_path(raw: &str) -> String {
+    let posix = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let mut s: &str = &posix;
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
 /// Kind of a split output file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitFileKind {
@@ -189,6 +274,10 @@ pub fn normalize_record_path_with_policy(
     }
 
     let logical = (policy.peel_logical_path)(raw);
+    Some(sanitize_logical_path_to_rel(logical, is_json, ext))
+}
+
+fn sanitize_logical_path_to_rel(logical: &str, is_json: bool, ext: &str) -> String {
     let mut segments = Vec::new();
     for part in logical.split(['/', '\\']) {
         let trimmed = part.trim();
@@ -227,7 +316,7 @@ pub fn normalize_record_path_with_policy(
     for seg in segments.iter_mut().rev().skip(1) {
         *seg = escape_windows_reserved_segment(seg);
     }
-    Some(segments.join("/"))
+    segments.join("/")
 }
 
 fn sanitize_path_segment(seg: &str) -> String {
@@ -407,6 +496,7 @@ where
     // Plan output paths for all non-synthetic records first so cross-record
     // internal imports can resolve to exact relative paths.
     let is_standalone = is_standalone_single_module(module, &class_all_funcs);
+    let path_map = opts.record_path_map.as_deref().filter(|m| !m.is_empty());
     let mut planned: Vec<PlannedRecord> = Vec::new();
     let mut used_paths: BTreeSet<String> = BTreeSet::new();
 
@@ -429,20 +519,42 @@ where
             continue;
         }
 
-        let base_path = if is_standalone && is_global_cls {
-            cls.source_file
-                .map(|sf| sym_str(module, sf))
-                .and_then(|sf| normalize_record_path_with_policy(&sf, false, ext, policy))
-                .unwrap_or_else(|| format!("index.{ext}"))
+        let record_name = (policy.strip_descriptor)(&desc).to_string();
+        let (orig_rel_path, base_path) = if is_standalone && is_global_cls {
+            let sf_str = cls.source_file.map(|sf| sym_str(module, sf));
+            let orig = sf_str
+                .as_deref()
+                .and_then(|sf| normalize_record_path_with_policy(sf, false, ext, policy))
+                .unwrap_or_else(|| format!("index.{ext}"));
+            let base = if let (Some(map), Some(sf_s)) = (path_map, sf_str.as_deref()) {
+                let peeled = (policy.peel_logical_path)((policy.strip_descriptor)(sf_s));
+                if let Some(restored) = map.restore_logical_path(sf_s, peeled) {
+                    sanitize_logical_path_to_rel(&restored, false, ext)
+                } else {
+                    orig.clone()
+                }
+            } else {
+                orig.clone()
+            };
+            (orig, base)
         } else {
-            match normalize_record_path_with_policy(&desc, is_json, ext, policy) {
-                Some(p) => p,
-                None => continue,
-            }
+            let Some(orig) = normalize_record_path_with_policy(&desc, is_json, ext, policy) else {
+                continue;
+            };
+            let base = if let Some(map) = path_map {
+                let peeled = (policy.peel_logical_path)(&record_name);
+                if let Some(restored) = map.restore_logical_path(&record_name, peeled) {
+                    sanitize_logical_path_to_rel(&restored, is_json, ext)
+                } else {
+                    orig.clone()
+                }
+            } else {
+                orig.clone()
+            };
+            (orig, base)
         };
 
         let rel_path = disambiguate_path(base_path, &mut used_paths);
-        let record_name = (policy.strip_descriptor)(&desc).to_string();
         let kind = if is_json {
             SplitFileKind::Json
         } else if has_esm {
@@ -453,15 +565,30 @@ where
         planned.push(PlannedRecord {
             cid,
             rel_path,
+            orig_rel_path,
             record_name,
             kind,
         });
     }
 
     // Build specifier → planned-index lookup table for internal bundle & JSON resolution.
+    // Register original bytecode keys across all records first so a restored `rel_path`
+    // never shadows another record's original path in `spec_to_idx`.
     let mut spec_to_idx: HashMap<String, usize> = HashMap::new();
     for (idx, p) in planned.iter().enumerate() {
-        for key in candidate_record_keys(&p.record_name, &p.rel_path, ext, policy) {
+        for key in candidate_record_keys(
+            &p.record_name,
+            &p.orig_rel_path,
+            &p.orig_rel_path,
+            ext,
+            policy,
+        ) {
+            spec_to_idx.entry(key).or_insert(idx);
+        }
+    }
+    for (idx, p) in planned.iter().enumerate() {
+        for key in candidate_record_keys(&p.record_name, &p.orig_rel_path, &p.rel_path, ext, policy)
+        {
             spec_to_idx.entry(key).or_insert(idx);
         }
     }
@@ -775,13 +902,18 @@ fn disambiguate_path(base: String, used: &mut BTreeSet<String>) -> String {
 
 fn candidate_record_keys(
     record_name: &str,
+    orig_rel_path: &str,
     rel_path: &str,
     active_ext: &str,
     policy: &SplitPathPolicy,
 ) -> Vec<String> {
     let mut keys = vec![record_name.to_string()];
+    let orig_no_ext = strip_ext_with_active(orig_rel_path, active_ext);
+    keys.push(orig_no_ext.to_string());
     let no_ext = strip_ext_with_active(rel_path, active_ext);
-    keys.push(no_ext.to_string());
+    if no_ext != orig_no_ext {
+        keys.push(no_ext.to_string());
+    }
     if let Some((left, right)) = record_name.split_once('@') {
         keys.push(format!("{left}/{right}"));
     }
@@ -821,6 +953,7 @@ fn strip_ext_with_active<'a>(path: &'a str, active_ext: &str) -> &'a str {
 pub(crate) struct PlannedRecord {
     pub(crate) cid: ClassId,
     pub(crate) rel_path: String,
+    pub(crate) orig_rel_path: String,
     pub(crate) record_name: String,
     pub(crate) kind: SplitFileKind,
 }
@@ -1144,9 +1277,10 @@ fn emit_single_record(
     out
 }
 
-/// Rewrite internal bundle specifiers (via `policy.internal_bundle_lookup_keys`)
-/// or extensionless JSON relative imports (`./cfg` → `./cfg.json`) when the
-/// target record exists in `planned`.
+/// Rewrite internal bundle specifiers (via `policy.internal_bundle_lookup_keys`),
+/// relative imports across restored [`RecordPathMap`] directories (including
+/// un-bundled targets when the importer moves), or extensionless JSON relative
+/// imports (`./cfg` → `./cfg.json`) when the target record exists in `planned`.
 pub(crate) fn rewrite_specifier(
     raw: &str,
     from_rel_path: &str,
@@ -1157,15 +1291,31 @@ pub(crate) fn rewrite_specifier(
     policy: &SplitPathPolicy,
 ) -> Option<String> {
     if raw.starts_with("./") || raw.starts_with("../") {
-        // Resolve relative to `from_rel_path`: if it resolves to a JSON record
-        // without `.json`, append `.json`; otherwise keep the author's relative specifier.
-        let resolved = resolve_posix_relative(from_rel_path, raw)?;
+        let my_orig_rel_path = planned
+            .get(my_idx)
+            .map_or(from_rel_path, |p| p.orig_rel_path.as_str());
+        let resolved = resolve_posix_relative(my_orig_rel_path, raw)?;
         let stripped = strip_ext_with_active(&resolved, active_ext);
-        if let Some(&target_idx) = spec_to_idx.get(stripped)
-            && planned[target_idx].kind == SplitFileKind::Json
-            && !raw.ends_with(".json")
+        let target_idx = spec_to_idx
+            .get(stripped)
+            .or_else(|| spec_to_idx.get(resolved.as_str()))
+            .copied();
+        if let Some(target_idx) = target_idx
+            && target_idx != my_idx
+            && let Some(target) = planned.get(target_idx)
         {
-            return Some(format!("{raw}.json"));
+            if from_rel_path != my_orig_rel_path || target.rel_path != target.orig_rel_path {
+                let target_rel = if target.kind == SplitFileKind::Json {
+                    target.rel_path.clone()
+                } else {
+                    strip_ext_with_active(&target.rel_path, active_ext).to_string()
+                };
+                return Some(relative_posix_path(from_rel_path, &target_rel));
+            } else if target.kind == SplitFileKind::Json && !raw.ends_with(".json") {
+                return Some(format!("{raw}.json"));
+            }
+        } else if target_idx.is_none() && from_rel_path != my_orig_rel_path {
+            return Some(relative_posix_path(from_rel_path, &resolved));
         }
         return None;
     }
@@ -1219,9 +1369,11 @@ fn relative_posix_path(from_file: &str, to_target: &str) -> String {
         v
     };
     let to_parts: Vec<&str> = to_target.split('/').collect();
+    let to_dir = &to_parts[..to_parts.len().saturating_sub(1)];
+    let to_leaf = to_parts.last().copied().unwrap_or("");
     let common = from_dir
         .iter()
-        .zip(to_parts.iter())
+        .zip(to_dir.iter())
         .take_while(|(a, b)| a == b)
         .count();
     let ups = from_dir.len() - common;
@@ -1233,8 +1385,11 @@ fn relative_posix_path(from_file: &str, to_target: &str) -> String {
             out.push("..".to_string());
         }
     }
-    for &seg in &to_parts[common..] {
+    for &seg in &to_dir[common..] {
         out.push(seg.to_string());
+    }
+    if !to_leaf.is_empty() {
+        out.push(to_leaf.to_string());
     }
     out.join("/")
 }
@@ -1757,5 +1912,704 @@ mod tests {
         );
         assert_eq!(full.files, tiny.files);
         assert_eq!(full.files.len(), 2);
+    }
+
+    #[test]
+    fn record_path_map_exact_and_segment_fallbacks() {
+        let mut map = RecordPathMap::new();
+        assert!(map.is_empty());
+
+        map.exact_paths.insert(
+            "pkg://com.demo/app/r1".to_string(),
+            "exact/ByRecordStem.ts".to_string(),
+        );
+        map.exact_paths.insert(
+            "com.demo/app/a1/b2".to_string(),
+            "pages/auth/Login.ts".to_string(),
+        );
+        map.segment_fallbacks
+            .insert("a1".to_string(), "fallback_dir".to_string());
+        map.segment_fallbacks
+            .insert("c3".to_string(), "services".to_string());
+        map.segment_fallbacks
+            .insert("d4".to_string(), "http".to_string());
+        map.segment_fallbacks
+            .insert("same".to_string(), "same".to_string());
+        assert!(!map.is_empty());
+
+        // `norm_record` stripped stem matches before `norm_peeled` or `segment_fallbacks`.
+        assert_eq!(
+            map.restore_logical_path("pkg://com.demo/app/r1.ts", "com.demo/app/a1/r1.ts"),
+            Some("exact/ByRecordStem.ts".to_string())
+        );
+        // Backslashes and leading `./` or `/` normalize cleanly; `exact_paths` beats fallbacks.
+        assert_eq!(
+            map.restore_logical_path("\\pkg://other/miss", ".//com.demo\\app\\a1\\b2.ets"),
+            Some("pages/auth/Login.ts".to_string())
+        );
+        // `segment_fallbacks` replaces obfuscated stems segment-by-segment and preserves suffix.
+        assert_eq!(
+            map.restore_logical_path("pkg://com.demo/app/c3/d4.ts", "./src/c3/d4.ts"),
+            Some("src/services/http.ts".to_string())
+        );
+        // Unchanged or identity-mapped segments return `None`.
+        assert_eq!(
+            map.restore_logical_path("src/same/keep.ts", "src/same/keep.ts"),
+            None
+        );
+    }
+
+    #[test]
+    fn record_path_map_rewrites_bundle_relative_and_json_imports_across_renamed_dirs() {
+        let mut m = Module::with_dialect(Dialect::DynamicEcma);
+
+        // 0: `pkg://com.demo/app/c3/d4` -> restored via `segment_fallbacks` to `src/services/http.ui`
+        let cid_http = add_cls(&mut m, "Lpkg://com.demo/app/c3/d4;");
+        let s_fetch = m.sym.intern("fetchData");
+        set_es_module(
+            &mut m,
+            cid_http,
+            EsModule {
+                module_requests: vec![],
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_fetch,
+                    export_name: s_fetch,
+                }],
+            },
+        );
+        let f_http = add_fn_to_cls(&mut m, cid_http, "fetchData", FunctionKind::Function);
+        {
+            let b = entry_of(&m, f_http);
+            emit_void(&mut m, b, Op::Return { value: None });
+        }
+
+        // 1: `pkg://com.demo/app/e5/f6` -> restored via `exact_paths` to `src/pages/shared/Button.ui`
+        let cid_btn = add_cls(&mut m, "Lpkg://com.demo/app/e5/f6;");
+        let s_btn = m.sym.intern("Button");
+        set_es_module(
+            &mut m,
+            cid_btn,
+            EsModule {
+                module_requests: vec![],
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_btn,
+                    export_name: s_btn,
+                }],
+            },
+        );
+        let f_btn = add_fn_to_cls(&mut m, cid_btn, "Button", FunctionKind::Function);
+        {
+            let b = entry_of(&m, f_btn);
+            emit_void(&mut m, b, Op::Return { value: None });
+        }
+
+        // 2: JSON asset `pkg://com.demo/app/a1/g7` -> restored via `exact_paths` to `src/config/theme.json`
+        let cid_json = add_cls(&mut m, "Lpkg://com.demo/app/a1/g7;");
+        {
+            let jf_name = m.sym.intern("jsonFileContent");
+            let jf_val = m.sym.intern("{\"dark\":true}");
+            let jf_cid = m.consts.push(Const::String(jf_val));
+            m.classes[cid_json.index()].fields.push(FieldData {
+                name: jf_name,
+                ty: Ty::Any,
+                modifiers: Modifiers::NONE,
+                initial_value: Some(jf_cid),
+                annotations: Vec::new(),
+            });
+        }
+
+        // 3: `pkg://com.demo/app/a1/b2` -> restored via `exact_paths` to `src/pages/auth/Login.ui`
+        //    Imports:
+        //    - internal bundle `pkg://com.demo/app/c3/d4` -> `../../services/http`
+        //    - parent-relative `../e5/f6` (from orig `com.demo/app/a1/b2.ui`) -> `../shared/Button`
+        //    - sibling JSON `./g7` (from orig `com.demo/app/a1/b2.ui`) -> `../../config/theme.json`
+        let cid_login = add_cls(&mut m, "Lpkg://com.demo/app/a1/b2;");
+        let req_http = m.sym.intern("pkg://com.demo/app/c3/d4");
+        let req_btn = m.sym.intern("../e5/f6");
+        let req_cfg = m.sym.intern("./g7");
+        let s_cfg = m.sym.intern("themeCfg");
+        let s_def = m.sym.intern("default");
+        set_es_module(
+            &mut m,
+            cid_login,
+            EsModule {
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: req_http,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: req_btn,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: req_cfg,
+                        lazy: false,
+                    },
+                ],
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: s_fetch,
+                        import_name: s_fetch,
+                        module_request: req_http,
+                    },
+                    ImportDecl::Regular {
+                        local_name: s_btn,
+                        import_name: s_btn,
+                        module_request: req_btn,
+                    },
+                    ImportDecl::Regular {
+                        local_name: s_cfg,
+                        import_name: s_def,
+                        module_request: req_cfg,
+                    },
+                ],
+                exports: vec![],
+            },
+        );
+        let f_login = add_fn_to_cls(&mut m, cid_login, "func_main_0", FunctionKind::Function);
+        {
+            let b = entry_of(&m, f_login);
+            emit_void(&mut m, b, Op::Return { value: None });
+        }
+
+        let mut path_map = RecordPathMap::new();
+        path_map.exact_paths.insert(
+            "com.demo/app/e5/f6".to_string(),
+            "src/pages/shared/Button.ts".to_string(),
+        );
+        path_map.exact_paths.insert(
+            "com.demo/app/a1/g7".to_string(),
+            "src/config/theme.json".to_string(),
+        );
+        path_map.exact_paths.insert(
+            "com.demo/app/a1/b2".to_string(),
+            "src/pages/auth/Login.ts".to_string(),
+        );
+        path_map
+            .segment_fallbacks
+            .insert("com.demo".to_string(), "src".to_string());
+        path_map
+            .segment_fallbacks
+            .insert("c3".to_string(), "services".to_string());
+        path_map
+            .segment_fallbacks
+            .insert("d4".to_string(), "http".to_string());
+
+        // Note: for `com.demo/app/c3/d4`, segment_fallbacks yields `src/app/services/http`.
+        let opts = EmitOptions {
+            extension: Some(std::sync::Arc::new(MockSplitExt)),
+            split_policy: Some(MOCK_POLICY),
+            record_path_map: Some(std::sync::Arc::new(path_map)),
+            ..EmitOptions::default()
+        };
+        let out = decompile_module_split(&m, &opts);
+        assert_eq!(out.files.len(), 4);
+
+        assert_eq!(out.files[0].rel_path, "src/app/services/http.ui");
+        assert_eq!(out.files[0].record_name, "pkg://com.demo/app/c3/d4");
+
+        assert_eq!(out.files[1].rel_path, "src/pages/shared/Button.ui");
+        assert_eq!(out.files[1].record_name, "pkg://com.demo/app/e5/f6");
+
+        assert_eq!(out.files[2].rel_path, "src/config/theme.json");
+        assert_eq!(out.files[2].record_name, "pkg://com.demo/app/a1/g7");
+        assert_eq!(out.files[2].kind, SplitFileKind::Json);
+
+        assert_eq!(out.files[3].rel_path, "src/pages/auth/Login.ui");
+        assert_eq!(out.files[3].record_name, "pkg://com.demo/app/a1/b2");
+        assert!(
+            out.files[3]
+                .text
+                .contains("import { fetchData } from \"../../app/services/http\";"),
+            "bundle specifier must rewrite to restored path:\n{}",
+            out.files[3].text
+        );
+        assert!(
+            out.files[3]
+                .text
+                .contains("import { Button } from \"../shared/Button\";"),
+            "../ relative specifier must rewrite from orig path to restored path:\n{}",
+            out.files[3].text
+        );
+        assert!(
+            out.files[3]
+                .text
+                .contains("import themeCfg from \"../../config/theme.json\";"),
+            "./ JSON specifier must rewrite across renamed directories with .json:\n{}",
+            out.files[3].text
+        );
+    }
+
+    #[test]
+    fn record_path_map_collision_disambiguation_and_traversal_neutralization() {
+        let mut m = Module::with_dialect(Dialect::DynamicEcma);
+
+        // Two distinct obfuscated records colliding onto `pages/Home.ts`, plus a cycle-like
+        // rename (`a1/x` -> `pages/Home`, `pages/Home` -> `pages/LegacyHome`) and traversal /
+        // Windows reserved device restoration (`../../etc/passwd.ts` and `../CON/aux.ts`).
+        let cid_first = add_cls(&mut m, "La1/x;");
+        let f_first = add_fn_to_cls(&mut m, cid_first, "func_main_0", FunctionKind::Function);
+        let b_first = entry_of(&m, f_first);
+        emit_void(&mut m, b_first, Op::Return { value: None });
+
+        let cid_second = add_cls(&mut m, "La2/y;");
+        let s_dup = m.sym.intern("dupSym");
+        set_es_module(
+            &mut m,
+            cid_second,
+            EsModule {
+                module_requests: vec![],
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_dup,
+                    export_name: s_dup,
+                }],
+            },
+        );
+        let f_second = add_fn_to_cls(&mut m, cid_second, "dupSym", FunctionKind::Function);
+        let b_second = entry_of(&m, f_second);
+        emit_void(&mut m, b_second, Op::Return { value: None });
+
+        let cid_orig_home = add_cls(&mut m, "Lpages/Home;");
+        let s_legacy = m.sym.intern("legacySym");
+        set_es_module(
+            &mut m,
+            cid_orig_home,
+            EsModule {
+                module_requests: vec![],
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_legacy,
+                    export_name: s_legacy,
+                }],
+            },
+        );
+        let f_orig_home = add_fn_to_cls(&mut m, cid_orig_home, "legacySym", FunctionKind::Function);
+        let b_orig_home = entry_of(&m, f_orig_home);
+        emit_void(&mut m, b_orig_home, Op::Return { value: None });
+
+        let cid_trav = add_cls(&mut m, "La3/z;");
+        let req_second = m.sym.intern("../a2/y");
+        let req_orig_home = m.sym.intern("../pages/Home");
+        set_es_module(
+            &mut m,
+            cid_trav,
+            EsModule {
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: req_second,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: req_orig_home,
+                        lazy: false,
+                    },
+                ],
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: s_dup,
+                        import_name: s_dup,
+                        module_request: req_second,
+                    },
+                    ImportDecl::Regular {
+                        local_name: s_legacy,
+                        import_name: s_legacy,
+                        module_request: req_orig_home,
+                    },
+                ],
+                exports: vec![],
+            },
+        );
+        let f_trav = add_fn_to_cls(&mut m, cid_trav, "func_main_0", FunctionKind::Function);
+        let b_trav = entry_of(&m, f_trav);
+        emit_void(&mut m, b_trav, Op::Return { value: None });
+
+        let cid_win = add_cls(&mut m, "La4/w;");
+        let f_win = add_fn_to_cls(&mut m, cid_win, "func_main_0", FunctionKind::Function);
+        let b_win = entry_of(&m, f_win);
+        emit_void(&mut m, b_win, Op::Return { value: None });
+
+        let mut path_map = RecordPathMap::new();
+        path_map
+            .exact_paths
+            .insert("a1/x".to_string(), "pages/Home.ts".to_string());
+        path_map
+            .exact_paths
+            .insert("a2/y".to_string(), "pages/Home.ts".to_string());
+        path_map
+            .exact_paths
+            .insert("pages/Home".to_string(), "pages/LegacyHome.ts".to_string());
+        path_map
+            .exact_paths
+            .insert("a3/z".to_string(), "../../etc/passwd.ts".to_string());
+        path_map
+            .exact_paths
+            .insert("a4/w".to_string(), "../CON/aux.ts".to_string());
+
+        let opts = EmitOptions {
+            ts: true,
+            record_path_map: Some(std::sync::Arc::new(path_map)),
+            ..EmitOptions::default()
+        };
+        let out = decompile_module_split(&m, &opts);
+        assert_eq!(out.files.len(), 5);
+
+        assert_eq!(out.files[0].rel_path, "pages/Home.ts");
+        assert_eq!(out.files[0].record_name, "a1/x");
+
+        assert_eq!(out.files[1].rel_path, "pages/Home$1.ts");
+        assert_eq!(out.files[1].record_name, "a2/y");
+
+        assert_eq!(out.files[2].rel_path, "pages/LegacyHome.ts");
+        assert_eq!(out.files[2].record_name, "pages/Home");
+
+        assert_eq!(out.files[3].rel_path, "etc/passwd.ts");
+        assert_eq!(out.files[3].record_name, "a3/z");
+        assert!(
+            out.files[3]
+                .text
+                .contains("import { dupSym } from \"../pages/Home$1\";"),
+            "import to collided record must target disambiguated path:\n{}",
+            out.files[3].text
+        );
+        assert!(
+            out.files[3]
+                .text
+                .contains("import { legacySym } from \"../pages/LegacyHome\";"),
+            "restored path `pages/Home` must not shadow original `pages/Home` record:\n{}",
+            out.files[3].text
+        );
+
+        assert_eq!(out.files[4].rel_path, "CON_/aux_.ts");
+        assert_eq!(out.files[4].record_name, "a4/w");
+
+        // Also verify standalone `L_GLOBAL;` `source_file` restoration + Windows reserved stem.
+        let mut single = Module::with_dialect(Dialect::DynamicEcma);
+        let cg = add_cls(&mut single, "L_GLOBAL;");
+        single.classes[cg.index()].role = erek_ir::ClassRole::Global;
+        single.classes[cg.index()].source_file = Some(single.sym.intern("obf/s1.ts"));
+        let fg = add_fn_to_cls(&mut single, cg, "func_main_0", FunctionKind::Function);
+        let bg_single = entry_of(&single, fg);
+        emit_void(&mut single, bg_single, Op::Return { value: None });
+
+        let mut single_map = RecordPathMap::new();
+        single_map
+            .exact_paths
+            .insert("obf/s1".to_string(), "../../CON.ts".to_string());
+        let single_out = decompile_module_split(
+            &single,
+            &EmitOptions {
+                ts: true,
+                record_path_map: Some(std::sync::Arc::new(single_map)),
+                ..EmitOptions::default()
+            },
+        );
+        assert_eq!(single_out.files.len(), 1);
+        assert_eq!(single_out.files[0].rel_path, "CON_.ts");
+        assert_eq!(single_out.files[0].record_name, "_GLOBAL");
+    }
+
+    #[derive(Debug)]
+    struct EtsSplitExt;
+
+    impl DecompileExtension for EtsSplitExt {
+        fn default_split_ext(&self) -> Option<&'static str> {
+            Some("ets")
+        }
+    }
+
+    #[test]
+    fn relative_posix_path_leaf_stem_matches_parent_dir_segment() {
+        assert_eq!(
+            relative_posix_path("common/utils/x.ets", "common/utils"),
+            "../utils"
+        );
+        assert_eq!(
+            relative_posix_path("common/x.ets", "common/utils"),
+            "./utils"
+        );
+        assert_eq!(
+            relative_posix_path("Index.ets", "common/utils"),
+            "./common/utils"
+        );
+        assert_eq!(
+            relative_posix_path("pages/Index.ets", "cfg.json"),
+            "../cfg.json"
+        );
+
+        let mut m = Module::with_dialect(Dialect::DynamicEcma);
+        let cid_utils = add_cls(&mut m, "Lpkg://common/utils;");
+        let s_helper = m.sym.intern("helper");
+        set_es_module(
+            &mut m,
+            cid_utils,
+            EsModule {
+                module_requests: vec![],
+                imports: vec![],
+                exports: vec![ExportDecl::Local {
+                    local_name: s_helper,
+                    export_name: s_helper,
+                }],
+            },
+        );
+        let f_utils = add_fn_to_cls(&mut m, cid_utils, "helper", FunctionKind::Function);
+        let b_utils = entry_of(&m, f_utils);
+        emit_void(&mut m, b_utils, Op::Return { value: None });
+
+        let cid_x = add_cls(&mut m, "Lpkg://common/utils/x;");
+        let req_utils = m.sym.intern("pkg://common/utils");
+        set_es_module(
+            &mut m,
+            cid_x,
+            EsModule {
+                module_requests: vec![ModuleRequest {
+                    specifier: req_utils,
+                    lazy: false,
+                }],
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_helper,
+                    import_name: s_helper,
+                    module_request: req_utils,
+                }],
+                exports: vec![],
+            },
+        );
+        let f_x = add_fn_to_cls(&mut m, cid_x, "func_main_0", FunctionKind::Function);
+        let b_x = entry_of(&m, f_x);
+        emit_void(&mut m, b_x, Op::Return { value: None });
+
+        let opts = EmitOptions {
+            extension: Some(std::sync::Arc::new(EtsSplitExt)),
+            split_policy: Some(MOCK_POLICY),
+            ..EmitOptions::default()
+        };
+        let out = decompile_module_split(&m, &opts);
+        assert_eq!(out.files.len(), 2);
+        assert_eq!(out.files[0].rel_path, "common/utils.ets");
+        assert_eq!(out.files[1].rel_path, "common/utils/x.ets");
+        assert!(
+            out.files[1]
+                .text
+                .contains("import { helper } from \"../utils\";"),
+            "expected `../utils`, got:\n{}",
+            out.files[1].text
+        );
+    }
+
+    #[test]
+    fn moved_record_rewrites_unbundled_relative_import_while_unmoved_keeps_verbatim() {
+        let mut m = Module::with_dialect(Dialect::DynamicEcma);
+        let s_def = m.sym.intern("default");
+
+        let cid_moved = add_cls(&mut m, "La/b.ts;");
+        let req_logo = m.sym.intern("./assets/logo");
+        let s_logo = m.sym.intern("logo");
+        set_es_module(
+            &mut m,
+            cid_moved,
+            EsModule {
+                module_requests: vec![ModuleRequest {
+                    specifier: req_logo,
+                    lazy: false,
+                }],
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_logo,
+                    import_name: s_def,
+                    module_request: req_logo,
+                }],
+                exports: vec![],
+            },
+        );
+        let f_moved = add_fn_to_cls(&mut m, cid_moved, "func_main_0", FunctionKind::Function);
+        let b_moved = entry_of(&m, f_moved);
+        emit_void(&mut m, b_moved, Op::Return { value: None });
+
+        let cid_unmoved = add_cls(&mut m, "Lc/d.ts;");
+        let req_icon = m.sym.intern("./assets/icon");
+        let s_icon = m.sym.intern("icon");
+        set_es_module(
+            &mut m,
+            cid_unmoved,
+            EsModule {
+                module_requests: vec![ModuleRequest {
+                    specifier: req_icon,
+                    lazy: false,
+                }],
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_icon,
+                    import_name: s_def,
+                    module_request: req_icon,
+                }],
+                exports: vec![],
+            },
+        );
+        let f_unmoved = add_fn_to_cls(&mut m, cid_unmoved, "func_main_0", FunctionKind::Function);
+        let b_unmoved = entry_of(&m, f_unmoved);
+        emit_void(&mut m, b_unmoved, Op::Return { value: None });
+
+        let mut path_map = RecordPathMap::new();
+        path_map
+            .exact_paths
+            .insert("a/b".to_string(), "src/main/ets/pages/Home.ets".to_string());
+        let opts = EmitOptions {
+            extension: Some(std::sync::Arc::new(EtsSplitExt)),
+            record_path_map: Some(std::sync::Arc::new(path_map)),
+            ..EmitOptions::default()
+        };
+        let out = decompile_module_split(&m, &opts);
+        assert_eq!(out.files.len(), 2);
+        assert_eq!(out.files[0].rel_path, "src/main/ets/pages/Home.ets");
+        assert!(
+            out.files[0]
+                .text
+                .contains("import logo from \"../../../../a/assets/logo\";"),
+            "moved record must rewrite un-bundled relative import:\n{}",
+            out.files[0].text
+        );
+        assert_eq!(out.files[1].rel_path, "c/d.ets");
+        assert!(
+            out.files[1]
+                .text
+                .contains("import icon from \"./assets/icon\";"),
+            "unmoved record must preserve un-bundled relative import:\n{}",
+            out.files[1].text
+        );
+    }
+
+    #[test]
+    fn dynamic_import_bundle_and_relative_specifiers_rewrite_in_split_mode() {
+        let mut m = Module::with_dialect(Dialect::DynamicEcma);
+
+        let cid_http = add_cls(&mut m, "Lpkg://com.demo/app/c3/d4;");
+        m.classes[cid_http.index()].role = erek_ir::ClassRole::ModuleRecord;
+        let f_http = add_fn_to_cls(&mut m, cid_http, "fetchData", FunctionKind::Function);
+        let b_http = entry_of(&m, f_http);
+        emit_void(&mut m, b_http, Op::Return { value: None });
+        let http_desc = m.classes[cid_http.index()].descriptor;
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name: http_desc,
+            owner_class: Some(cid_http),
+            entry_func: Some(f_http),
+            kind: erek_ir::ModuleRecordKind::Metro { module_id: 0 },
+        });
+
+        let cid_btn = add_cls(&mut m, "Lpkg://com.demo/app/e5/f6;");
+        let f_btn = add_fn_to_cls(&mut m, cid_btn, "Button", FunctionKind::Function);
+        let b_btn = entry_of(&m, f_btn);
+        emit_void(&mut m, b_btn, Op::Return { value: None });
+
+        let cid_entry = add_cls(&mut m, "Lpkg://com.demo/app/a1/b2;");
+        let req_http = m.sym.intern("pkg://com.demo/app/c3/d4");
+        let s_fetch = m.sym.intern("fetchData");
+        set_es_module(
+            &mut m,
+            cid_entry,
+            EsModule {
+                module_requests: vec![ModuleRequest {
+                    specifier: req_http,
+                    lazy: false,
+                }],
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_fetch,
+                    import_name: s_fetch,
+                    module_request: req_http,
+                }],
+                exports: vec![],
+            },
+        );
+        let f_entry = add_fn_to_cls(&mut m, cid_entry, "func_main_0", FunctionKind::Function);
+        {
+            let b = entry_of(&m, f_entry);
+            let c_bundle = m.consts.push(Const::String(req_http));
+            let v_bundle = emit_val(&mut m, b, Op::LoadConst(c_bundle));
+            let p1 = emit_val(
+                &mut m,
+                b,
+                Op::DynamicImport {
+                    specifier: v_bundle,
+                },
+            );
+            let sym_rel = m.sym.intern("../e5/f6");
+            let c_rel = m.consts.push(Const::String(sym_rel));
+            let v_rel = emit_val(&mut m, b, Op::LoadConst(c_rel));
+            let p2 = emit_val(&mut m, b, Op::DynamicImport { specifier: v_rel });
+            let p3 = emit_val(&mut m, b, Op::DynamicImport { specifier: v_rel });
+            let c_num = m.consts.push(Const::Int32(0));
+            let v_num = emit_val(&mut m, b, Op::LoadConst(c_num));
+            let p4 = emit_val(&mut m, b, Op::DynamicImport { specifier: v_num });
+            let s12 = emit_val(
+                &mut m,
+                b,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: p1,
+                    rhs: p2,
+                },
+            );
+            let s34 = emit_val(
+                &mut m,
+                b,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: p3,
+                    rhs: p4,
+                },
+            );
+            let all = emit_val(
+                &mut m,
+                b,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: s12,
+                    rhs: s34,
+                },
+            );
+            emit_void(&mut m, b, Op::Return { value: Some(all) });
+        }
+
+        let mut path_map = RecordPathMap::new();
+        path_map.exact_paths.insert(
+            "com.demo/app/c3/d4".to_string(),
+            "src/services/http.ts".to_string(),
+        );
+        path_map.exact_paths.insert(
+            "com.demo/app/e5/f6".to_string(),
+            "src/pages/shared/Button.ts".to_string(),
+        );
+        path_map.exact_paths.insert(
+            "com.demo/app/a1/b2".to_string(),
+            "src/pages/auth/Login.ts".to_string(),
+        );
+        let opts = EmitOptions {
+            extension: Some(std::sync::Arc::new(MockSplitExt)),
+            split_policy: Some(MOCK_POLICY),
+            record_path_map: Some(std::sync::Arc::new(path_map)),
+            ..EmitOptions::default()
+        };
+        let out = decompile_module_split(&m, &opts);
+        let entry_text = &out.files[2].text;
+        assert!(
+            entry_text.contains("import { fetchData } from \"../../services/http\";"),
+            "{entry_text}"
+        );
+        assert!(
+            entry_text.contains("import(\"../../services/http\")"),
+            "{entry_text}"
+        );
+        assert!(
+            entry_text.contains("import(\"../shared/Button\")"),
+            "{entry_text}"
+        );
+        assert!(
+            !entry_text.contains("../e5/f6"),
+            "dead temp must be swept:\n{entry_text}"
+        );
+        assert!(
+            entry_text.contains("import(0.0)"),
+            "numeric import() must not map Metro IDs:\n{entry_text}"
+        );
     }
 }

@@ -3,6 +3,7 @@
 #[cfg(feature = "analysis")]
 pub mod common;
 
+mod arkguard_obfuscation;
 #[cfg(feature = "analysis")]
 mod bridge_ohos;
 #[cfg(feature = "decompile")]

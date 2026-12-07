@@ -183,7 +183,7 @@ pub struct RewriteArgs {
     pub select: SelectArgs,
 }
 
-/// `erek analyze <input> [--callgraph] [--dominators] [--pta] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--json]`.
+/// `erek analyze <input> [--callgraph] [--dominators] [--pta] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--name-cache <PATH>] [--json]`.
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
     /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
@@ -210,6 +210,10 @@ pub struct AnalyzeArgs {
     /// active.
     #[arg(long = "pta-budget", value_name = "STEPS")]
     pub pta_budget: Option<usize>,
+    /// Optional OpenHarmony `arkguard` `nameCache.json` for function-name
+    /// symbolication on `.abc` inputs.
+    #[arg(long = "name-cache", value_name = "PATH")]
+    pub name_cache: Option<PathBuf>,
     /// Emit a machine-readable JSON report instead of text.
     #[arg(long)]
     pub json: bool,
@@ -218,7 +222,7 @@ pub struct AnalyzeArgs {
     pub select: SelectArgs,
 }
 
-/// `erek taint <input> [--config <PATH>] [--preset <NAME>] [--link-modules] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--ifds-budget <STEPS>] [--json]`.
+/// `erek taint <input> [--config <PATH>] [--preset <NAME>] [--link-modules] [--alias-rung <0|1|2>] [--pta-budget <STEPS>] [--ifds-budget <STEPS>] [--name-cache <PATH>] [--json]`.
 #[derive(Debug, Args)]
 pub struct TaintArgs {
     /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
@@ -249,6 +253,10 @@ pub struct TaintArgs {
     /// Override `TaintConfig::ifds_step_budget` when supplied.
     #[arg(long = "ifds-budget", value_name = "STEPS")]
     pub ifds_budget: Option<usize>,
+    /// Optional OpenHarmony `arkguard` `nameCache.json` for function and
+    /// property symbolication on `.abc` inputs.
+    #[arg(long = "name-cache", value_name = "PATH")]
+    pub name_cache: Option<PathBuf>,
     /// Emit a machine-readable JSON report instead of text.
     #[arg(long)]
     pub json: bool,
@@ -257,7 +265,7 @@ pub struct TaintArgs {
     pub select: SelectArgs,
 }
 
-/// `erek decompile <input> [-o out.js] [--ts] [--line-anchors] [--split-modules] [--arkui]`.
+/// `erek decompile <input> [-o out.js] [--ts] [--line-anchors] [--split-modules] [--arkui] [--name-cache <PATH>]`.
 #[derive(Debug, Args)]
 pub struct DecompileArgs {
     /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
@@ -286,6 +294,10 @@ pub struct DecompileArgs {
     /// and `build()` syntax from `ViewPU` / `View` classes.
     #[arg(long)]
     pub arkui: bool,
+    /// Optional OpenHarmony `arkguard` `nameCache.json` for symbol and
+    /// `--split-modules` path restoration on `.abc` inputs.
+    #[arg(long = "name-cache", value_name = "PATH")]
+    pub name_cache: Option<PathBuf>,
     /// Module selection for multi-module containers.
     #[command(flatten)]
     pub select: SelectArgs,
@@ -735,5 +747,85 @@ mod tests {
         assert_eq!(defaults.jobs, None);
         assert!(!defaults.timings);
         assert!(!defaults.forensic);
+    }
+
+    // ---- --name-cache on decompile / analyze / taint ----
+
+    #[test]
+    fn name_cache_parses_and_defaults_to_none_across_supported_subcommands() {
+        let dec_default = parse(&["erek", "decompile", "modules.abc"]).unwrap();
+        let Command::Decompile(dec_default) = dec_default.command else {
+            panic!("expected decompile");
+        };
+        assert_eq!(dec_default.name_cache, None);
+
+        let dec_nc = parse(&[
+            "erek",
+            "decompile",
+            "modules.abc",
+            "--split-modules",
+            "-o",
+            "out",
+            "--name-cache",
+            "nameCache.json",
+        ])
+        .unwrap();
+        let Command::Decompile(dec_nc) = dec_nc.command else {
+            panic!("expected decompile");
+        };
+        assert_eq!(dec_nc.name_cache, Some(PathBuf::from("nameCache.json")));
+
+        let an_default = parse(&["erek", "analyze", "modules.abc"]).unwrap();
+        let Command::Analyze(an_default) = an_default.command else {
+            panic!("expected analyze");
+        };
+        assert_eq!(an_default.name_cache, None);
+
+        let an_nc = parse(&[
+            "erek",
+            "analyze",
+            "modules.abc",
+            "--callgraph",
+            "--name-cache",
+            "nameCache.json",
+        ])
+        .unwrap();
+        let Command::Analyze(an_nc) = an_nc.command else {
+            panic!("expected analyze");
+        };
+        assert_eq!(an_nc.name_cache, Some(PathBuf::from("nameCache.json")));
+
+        let taint_default = parse(&["erek", "taint", "modules.abc", "--preset", "ohos"]).unwrap();
+        let Command::Taint(taint_default) = taint_default.command else {
+            panic!("expected taint");
+        };
+        assert_eq!(taint_default.name_cache, None);
+
+        let taint_nc = parse(&[
+            "erek",
+            "taint",
+            "modules.abc",
+            "--preset",
+            "ohos",
+            "--name-cache",
+            "nameCache.json",
+        ])
+        .unwrap();
+        let Command::Taint(taint_nc) = taint_nc.command else {
+            panic!("expected taint");
+        };
+        assert_eq!(taint_nc.name_cache, Some(PathBuf::from("nameCache.json")));
+
+        assert!(parse(&["erek", "decompile", "modules.abc", "--name-cache"]).is_err());
+        assert!(
+            parse(&[
+                "erek",
+                "dis",
+                "modules.abc",
+                "--name-cache",
+                "nameCache.json"
+            ])
+            .is_err()
+        );
     }
 }

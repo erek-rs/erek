@@ -184,12 +184,23 @@ const ENTRY_NAME: &str = "func_main_0";
 
 /// Decode, lift, and analyze one [`InputModule`].
 pub fn report(module: &InputModule, opts: AnalyzeOptions) -> Result<AnalyzeReport> {
+    report_with_name_cache(module, opts, None)
+}
+
+/// Decode, lift, and analyze one [`InputModule`] with optional OpenHarmony
+/// `arkguard` [`erek_model_ohos::NameCache`] function-name symbolication.
+pub fn report_with_name_cache(
+    module: &InputModule,
+    opts: AnalyzeOptions,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+) -> Result<AnalyzeReport> {
     report_arc(
         module.name.clone(),
         module.kind,
         module.provenance.clone(),
         Arc::clone(&module.abc),
         opts,
+        name_cache,
         ExecOptions::default(),
         &mut NoopObserver,
     )
@@ -202,6 +213,17 @@ pub fn report_owned(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<AnalyzeReport> {
+    report_owned_with_name_cache(module, opts, None, exec, observer)
+}
+
+/// Owned twin of [`report_with_name_cache`] accepting `exec` and `observer`.
+pub fn report_owned_with_name_cache(
+    module: InputModule,
+    opts: AnalyzeOptions,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+    exec: ExecOptions,
+    observer: &mut dyn PipelineObserver,
+) -> Result<AnalyzeReport> {
     let InputModule {
         name,
         kind,
@@ -209,18 +231,30 @@ pub fn report_owned(
         provenance,
         ..
     } = module;
-    report_arc(name, kind, provenance, abc, opts, exec, observer)
+    report_arc(
+        name, kind, provenance, abc, opts, name_cache, exec, observer,
+    )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "unpacked InputModule fields plus optional NameCache and observer avoid cloning metadata"
+)]
 fn report_arc(
     name: String,
     kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc: Arc<[u8]>,
     opts: AnalyzeOptions,
+    name_cache: Option<&erek_model_ohos::NameCache>,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<AnalyzeReport> {
+    if kind.is_hbc() && name_cache.is_some() {
+        return Err(ErekError::user(
+            "--name-cache is only supported on OpenHarmony .abc inputs",
+        ));
+    }
     if opts.alias_rung > 2 {
         return Err(ErekError::user(format!(
             "invalid alias_rung {} (expected 0, 1, or 2)",
@@ -311,10 +345,30 @@ fn report_arc(
         }
     };
     let histogram = graph.histogram(&ir);
-    let entry = discover_entry_name(&ir);
+    let active_nc = name_cache.filter(|nc| !nc.is_empty());
+    let sym_funcs = if opts.callgraph || opts.dominators {
+        active_nc.map(|nc| nc.symbolicate_module_functions(&ir))
+    } else {
+        None
+    };
+    let entry = discover_entry_func(&ir).map(|fid| {
+        if let Some(table) = sym_funcs.as_deref() {
+            func_name_sym(&ir, fid, Some(table))
+        } else if let Some(nc) = active_nc
+            && let Some(restored) = nc.symbolicate_function(&ir, fid)
+        {
+            restored
+        } else {
+            func_name(&ir, fid)
+        }
+    });
 
-    let callgraph = opts.callgraph.then(|| callgraph_section(&ir, &graph));
-    let dominators = opts.dominators.then(|| dominator_sections(&ir));
+    let callgraph = opts
+        .callgraph
+        .then(|| callgraph_section(&ir, &graph, sym_funcs.as_deref()));
+    let dominators = opts
+        .dominators
+        .then(|| dominator_sections(&ir, sym_funcs.as_deref()));
     if let Some(start) = t_an {
         observer.on_phase_timing(PhaseTiming {
             label: name.clone(),
@@ -376,14 +430,25 @@ fn func_name(ir: &Module, f: FuncId) -> String {
         .to_string()
 }
 
-fn callgraph_section(ir: &Module, graph: &CallGraph) -> CallgraphReport {
+fn func_name_sym(ir: &Module, f: FuncId, sym_funcs: Option<&[Option<String>]>) -> String {
+    if let Some(Some(restored)) = sym_funcs.and_then(|t| t.get(f.index())) {
+        return restored.clone();
+    }
+    func_name(ir, f)
+}
+
+fn callgraph_section(
+    ir: &Module,
+    graph: &CallGraph,
+    sym_funcs: Option<&[Option<String>]>,
+) -> CallgraphReport {
     let mut functions: Vec<FunctionCallgraph> = ir
         .functions
         .iter()
         .enumerate()
         .map(|(fi, _)| FunctionCallgraph {
             function_index: fi as u32,
-            function: func_name(ir, FuncId::new(fi as u32)),
+            function: func_name_sym(ir, FuncId::new(fi as u32), sym_funcs),
             sites: Vec::new(),
         })
         .collect();
@@ -410,7 +475,7 @@ fn callgraph_section(ir: &Module, graph: &CallGraph) -> CallgraphReport {
                 .iter()
                 .map(|t| CallTarget {
                     index: t.index() as u32,
-                    name: func_name(ir, *t),
+                    name: func_name_sym(ir, *t, sym_funcs),
                     external: ir.func(*t).is_some_and(|f| f.is_external),
                 })
                 .collect(),
@@ -430,7 +495,7 @@ fn callgraph_section(ir: &Module, graph: &CallGraph) -> CallgraphReport {
     CallgraphReport { functions }
 }
 
-fn dominator_sections(ir: &Module) -> Vec<DominatorTree> {
+fn dominator_sections(ir: &Module, sym_funcs: Option<&[Option<String>]>) -> Vec<DominatorTree> {
     ir.functions
         .par_iter()
         .enumerate()
@@ -448,7 +513,7 @@ fn dominator_sections(ir: &Module) -> Vec<DominatorTree> {
                 .collect();
             DominatorTree {
                 function_index: fi as u32,
-                function: func_name(ir, func),
+                function: func_name_sym(ir, func, sym_funcs),
                 blocks: f.blocks.len(),
                 reachable: dom.rpo().len(),
                 nodes,

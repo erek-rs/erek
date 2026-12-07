@@ -249,3 +249,117 @@ def test_high_level_taint_bytes_and_error_handling() -> None:
         erek.taint_bytes(flow_abc, preset="nonexistent")
     with pytest.raises(ValueError):
         erek.taint_bytes(flow_abc, preset="ohos", alias_rung=1, pta_budget=10)
+
+
+def test_name_cache_decompile_analyze_taint_and_validation() -> None:
+    obf_pa = b"""# source binary: obf.abc
+
+# ====================
+# LITERALS
+
+# ====================
+# RECORDS
+
+.record &com.example.app/entry/ets/a/b& {
+}
+
+# ====================
+# METHODS
+
+.language ECMAScript
+.function any &com.example.app/entry/ets/a/b&.g1(any a0, any a1, any a2) <static> {
+\ttryldglobalbyname 0x0, "SRC"
+\tsta v0
+\tcreateemptyobject
+\tsta v1
+\tlda v0
+\tstobjbyname 0x1, "a", v1
+\tlda v1
+\tldobjbyname 0x2, "a"
+\tsta v2
+\ttryldglobalbyname 0x3, "SINK"
+\tcallarg1 0x4, v2
+\treturnundefined
+}
+
+.language ECMAScript
+.function any &com.example.app/entry/ets/a/b&.func_main_0(any a0, any a1, any a2) <static> {
+\tdefinefunc 0x0, &com.example.app/entry/ets/a/b&.g1:(any,any,any), 0x0
+\tcallarg0 0x1
+\treturnundefined
+}
+
+# ====================
+# STRING
+
+[offset:0x40, name_value:SRC]
+[offset:0x50, name_value:SINK]
+[offset:0x60, name_value:a]
+"""
+    abc = erek.assemble_pa(obf_pa, source_name="obf.pa", check=True)
+    nc_json = """{
+        "entryPackageInfo": "entry|1.0.0",
+        "PropertyCache": {
+            "secretToken": "a"
+        },
+        "entry/src/main/ets/pages/LoginPage.ets": {
+            "obfName": "entry/src/main/ets/a/b.ets",
+            "IdentifierCache": {
+                "#sendCredentials": "g1"
+            },
+            "MemberMethodCache": {}
+        }
+    }"""
+
+    js_text = erek.decompile_bytes(abc, source_name="modules.abc", name_cache=nc_json)
+    assert "sendCredentials" in js_text
+    assert "secretToken" in js_text
+
+    split_map = erek.decompile_bytes(
+        abc,
+        source_name="modules.abc",
+        split_modules=True,
+        name_cache=nc_json.encode("utf-8"),
+    )
+    assert any(path.endswith("pages/LoginPage.js") for path in split_map)
+
+    an = erek.analyze_bytes(
+        abc,
+        source_name="modules.abc",
+        callgraph=True,
+        dominators=True,
+        alias_rung=1,
+        name_cache=nc_json,
+    )
+    assert any(
+        "LoginPage.ets:sendCredentials" in f["function"]
+        for f in an["callgraph"]["functions"]
+    )
+
+    toml_rules = """
+    [[sources]]
+    kind = "global_load"
+    name = "SRC"
+
+    [[sinks]]
+    kind = "call"
+    name = "SINK"
+    """
+    rep = erek.taint_bytes(
+        abc,
+        source_name="modules.abc",
+        config_toml=toml_rules,
+        name_cache=nc_json,
+    )
+    assert len(rep["hits"]) == 1
+    assert "LoginPage.ets" in rep["hits"][0]["seed"]["function_name"]
+
+    with pytest.raises(TypeError):
+        erek.decompile_bytes(abc, name_cache=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        erek.decompile_bytes(abc, name_cache="\ud800")
+    with pytest.raises(ValueError):
+        erek.decompile_bytes(abc, name_cache="{bad json")
+    with pytest.raises(ValueError):
+        erek.decompile_bytes(HBC_HDR_V96 + b"\x00" * 116, source_name="app.hbc", name_cache=nc_json)
+

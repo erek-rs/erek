@@ -19,15 +19,20 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use erek_analysis::dataflow::StaticLexEnvIndex;
 pub use erek_analysis::dataflow::call_base_value;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::module::ExportDecl;
-use erek_ir::{CallKind, ClassId, Const, FuncId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{
+    CallKind, ClassId, Const, ConstId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
+    ValueId,
+};
 
 use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
 
@@ -36,9 +41,165 @@ use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
 /// suppresses memoization always terminate in bounded `O(1)` work (`#78`, `#84`).
 const MAX_RESOLVE_STEPS: usize = 8_192;
 
+/// Bounded step cap when resolving `DefineClass` `extends` / `new` constructor def chains (`#70`).
+const MAX_CLASS_HERITAGE_STEPS: usize = 64;
+
+/// Bounded step cap when peeling an object value to a `CallKind::New | CallKind::NewSpread` site (`#70`).
+const MAX_NEW_RECEIVER_STEPS: usize = 64;
+
+/// Bounded `LoadProp(recv, f)` field-chain depth when resolving `new` instance receivers (`#70`).
+const MAX_NEW_PROP_CHAIN_DEPTH: usize = 4;
+
+/// Maximum per-property store fan-out chased during `LoadProp` receiver resolution (`#70`).
+const MAX_PROP_CHAIN_STORES: usize = 32;
+
+/// Bounded step cap when checking strict `this` / `super()` / lexical-`this` receivers (`#70`).
+const MAX_STRICT_SELF_STEPS: usize = 64;
+
 type CalleeMemoMap = HashMap<(FuncId, ValueId), Rc<[String]>>;
 type NsMemoMap = HashMap<(FuncId, ValueId), Rc<[ClassId]>>;
 type RulesCacheKey = Option<(std::any::TypeId, u64)>;
+type LexFuncSlotKey = (FuncId, u16, LexEnvKind);
+type LexFuncSlotEntry = (FuncId, u32, ValueId);
+
+#[derive(Clone, Debug)]
+struct LexStoreIndex {
+    static_lex_env: Arc<StaticLexEnvIndex>,
+    by_env_slot: HashMap<(u32, u16, LexEnvKind), Vec<(FuncId, ValueId)>>,
+    by_func_slot: HashMap<LexFuncSlotKey, Vec<LexFuncSlotEntry>>,
+    enclosing_parents: Vec<Vec<FuncId>>,
+    plain_env_pushes: Vec<(u8, bool)>,
+    sendable_env_pushes: Vec<(u8, bool)>,
+    has_unindexed_put: bool,
+}
+
+impl Default for LexStoreIndex {
+    fn default() -> Self {
+        Self {
+            static_lex_env: Arc::new(StaticLexEnvIndex::empty()),
+            by_env_slot: HashMap::new(),
+            by_func_slot: HashMap::new(),
+            enclosing_parents: Vec::new(),
+            plain_env_pushes: Vec::new(),
+            sendable_env_pushes: Vec::new(),
+            has_unindexed_put: false,
+        }
+    }
+}
+
+impl LexStoreIndex {
+    #[inline]
+    fn env_pushes(&self, fid: FuncId, kind: LexEnvKind) -> (u8, bool) {
+        match kind {
+            LexEnvKind::Plain => self
+                .plain_env_pushes
+                .get(fid.index())
+                .copied()
+                .unwrap_or((0, false)),
+            LexEnvKind::Sendable => self
+                .sendable_env_pushes
+                .get(fid.index())
+                .copied()
+                .unwrap_or((0, false)),
+            LexEnvKind::Patch => (0, false),
+        }
+    }
+
+    fn lookup_stores(
+        &self,
+        func: FuncId,
+        get_iid: InstId,
+        level: u32,
+        slot: u16,
+        kind: LexEnvKind,
+    ) -> Vec<(FuncId, ValueId)> {
+        if self.by_func_slot.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut out_seen: HashSet<(FuncId, ValueId)> = HashSet::new();
+        if kind == LexEnvKind::Patch {
+            if let Some(entries) = self.by_func_slot.get(&(func, slot, kind)) {
+                for &(fid, put_lvl, val) in entries {
+                    if put_lvl == level {
+                        push_unique_store(&mut out, &mut out_seen, (fid, val));
+                    }
+                }
+            }
+            return out;
+        }
+        let env_ids = self.static_lex_env.env_ids_at(get_iid);
+        for &eid in env_ids {
+            if let Some(pairs) = self.by_env_slot.get(&(eid, slot, kind)) {
+                for &pair in pairs {
+                    push_unique_store(&mut out, &mut out_seen, pair);
+                }
+            }
+        }
+        if !out.is_empty() || (!env_ids.is_empty() && !self.has_unindexed_put) {
+            return out;
+        }
+        let mut visited: HashSet<(FuncId, u32)> = HashSet::new();
+        let mut queue: VecDeque<(FuncId, u32)> = VecDeque::new();
+        queue.push_back((func, level));
+        let mut steps = 0usize;
+        while let Some((cur_fid, rem_level)) = queue.pop_front() {
+            steps += 1;
+            if steps > 32 || !visited.insert((cur_fid, rem_level)) {
+                continue;
+            }
+            if let Some(entries) = self.by_func_slot.get(&(cur_fid, slot, kind)) {
+                for &(store_fid, put_lvl, val) in entries {
+                    if put_lvl == rem_level {
+                        push_unique_store(&mut out, &mut out_seen, (store_fid, val));
+                    }
+                }
+            }
+            let (max_pushes, entry_pushes) = self.env_pushes(cur_fid, kind);
+            let min_c = u32::from(entry_pushes);
+            let max_c = u32::from(max_pushes.min(4));
+            if let Some(parents) = self.enclosing_parents.get(cur_fid.index()) {
+                for &p in parents {
+                    for c in min_c..=max_c {
+                        if rem_level >= c {
+                            queue.push_back((p, rem_level - c));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn push_unique_store(
+    out: &mut Vec<(FuncId, ValueId)>,
+    seen: &mut HashSet<(FuncId, ValueId)>,
+    pair: (FuncId, ValueId),
+) {
+    if seen.insert(pair) {
+        out.push(pair);
+    }
+}
+
+#[inline]
+fn push_unique_site(out: &mut Vec<InstId>, seen: &mut HashSet<InstId>, site: InstId) {
+    if seen.insert(site) {
+        out.push(site);
+    }
+}
+
+#[inline]
+fn resolve_caller_cid(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    caller: FuncId,
+) -> Option<ClassId> {
+    links
+        .and_then(|l| l.func_class(caller))
+        .or_else(|| module.func(caller).map(|f| f.class_id))
+}
 
 /// Allocation-free slice view over resolved internal ES module namespace [`ClassId`]s.
 pub(crate) enum NsClasses {
@@ -60,11 +221,22 @@ impl Deref for NsClasses {
     }
 }
 
-/// Pre-indexed `(ClassId, prop_name)` -> `(method FuncId, stored ValueId)` table
-/// plus shared single-threaded `(FuncId, ValueId)` callee-name and namespace-class
-/// memoization tables across `TaintProblem` and `collect_hits` (`#78`, `#84`, `#98`).
+/// Pre-indexed JS-class-site (`DefineClass` / `DefineSendableClass`) and record-level
+/// `(ClassId, prop_name)` -> `(method FuncId, stored ValueId)` property-store tables,
+/// cross-record inheritance compatibility sets, and shared single-threaded `(FuncId, ValueId)`
+/// callee-name and namespace-class memoization tables (`#70`, `#78`, `#84`, `#98`).
 pub struct ClassPropStores {
     by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>>,
+    by_site_prop: HashMap<(InstId, Sym), Vec<(FuncId, ValueId)>>,
+    by_external_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>>,
+    stored_prop_syms: HashSet<Sym>,
+    site_owner_cid: HashMap<InstId, ClassId>,
+    func_class_sites: Vec<Vec<InstId>>,
+    is_direct_class_member: Vec<bool>,
+    compatible_sites: HashMap<InstId, Vec<InstId>>,
+    func_store_sites: Vec<Vec<InstId>>,
+    func_new_sites: Vec<Vec<InstId>>,
+    lex_stores: LexStoreIndex,
     callee_memo: RefCell<CalleeMemoMap>,
     callee_memo_rules_id: Cell<Option<RulesCacheKey>>,
     param_sdk_receivers: RefCell<Option<CalleeMemoMap>>,
@@ -77,6 +249,16 @@ impl Default for ClassPropStores {
     fn default() -> Self {
         Self {
             by_class_prop: HashMap::new(),
+            by_site_prop: HashMap::new(),
+            by_external_prop: HashMap::new(),
+            stored_prop_syms: HashSet::new(),
+            site_owner_cid: HashMap::new(),
+            func_class_sites: Vec::new(),
+            is_direct_class_member: Vec::new(),
+            compatible_sites: HashMap::new(),
+            func_store_sites: Vec::new(),
+            func_new_sites: Vec::new(),
+            lex_stores: LexStoreIndex::default(),
             callee_memo: RefCell::new(HashMap::new()),
             callee_memo_rules_id: Cell::new(None),
             param_sdk_receivers: RefCell::new(None),
@@ -91,6 +273,16 @@ impl Clone for ClassPropStores {
     fn clone(&self) -> Self {
         Self {
             by_class_prop: self.by_class_prop.clone(),
+            by_site_prop: self.by_site_prop.clone(),
+            by_external_prop: self.by_external_prop.clone(),
+            stored_prop_syms: self.stored_prop_syms.clone(),
+            site_owner_cid: self.site_owner_cid.clone(),
+            func_class_sites: self.func_class_sites.clone(),
+            is_direct_class_member: self.is_direct_class_member.clone(),
+            compatible_sites: self.compatible_sites.clone(),
+            func_store_sites: self.func_store_sites.clone(),
+            func_new_sites: self.func_new_sites.clone(),
+            lex_stores: self.lex_stores.clone(),
             callee_memo: RefCell::new(self.callee_memo.borrow().clone()),
             callee_memo_rules_id: Cell::new(self.callee_memo_rules_id.get()),
             param_sdk_receivers: RefCell::new(self.param_sdk_receivers.borrow().clone()),
@@ -105,6 +297,10 @@ impl fmt::Debug for ClassPropStores {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClassPropStores")
             .field("class_props", &self.by_class_prop.len())
+            .field("site_props", &self.by_site_prop.len())
+            .field("external_props", &self.by_external_prop.len())
+            .field("stored_prop_syms", &self.stored_prop_syms.len())
+            .field("class_sites", &self.compatible_sites.len())
             .field("callee_memo_len", &self.callee_memo.borrow().len())
             .field(
                 "param_sdk_receivers_len",
@@ -116,16 +312,122 @@ impl fmt::Debug for ClassPropStores {
 }
 
 impl ClassPropStores {
-    /// Build the `(ClassId, prop_name)` property-store index over `module`.
+    /// Build the JS-class-site and `(ClassId, prop_name)` property-store index over `module`.
     #[must_use]
     pub fn build(module: &Module) -> Self {
-        let mut by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>> = HashMap::new();
-        for (ci, cls) in module.classes.iter().enumerate() {
-            let cid = ClassId::new(ci as u32);
-            for &mfid in &cls.methods {
-                let Some(fd) = module.func(mfid) else {
+        Self::build_with_links(module, &ModuleLinkTable::build(module))
+    }
+
+    /// Build the JS-class-site, cross-record `extends` inheritance, and `(ClassId, prop_name)`
+    /// property-store index over `module` reusing a prebuilt [`ModuleLinkTable`] (`#70`).
+    #[must_use]
+    pub fn build_with_links(module: &Module, links: &ModuleLinkTable) -> Self {
+        Self::build_with_links_and_lex_env(module, links, None)
+    }
+
+    /// Build the JS-class-site, cross-record `extends` inheritance, and `(ClassId, prop_name)`
+    /// property-store index over `module` reusing a prebuilt [`ModuleLinkTable`] and an
+    /// optional shared [`StaticLexEnvIndex`] (`#70`).
+    #[must_use]
+    pub fn build_with_links_and_lex_env(
+        module: &Module,
+        links: &ModuleLinkTable,
+        static_lex_env: Option<Arc<StaticLexEnvIndex>>,
+    ) -> Self {
+        let n_funcs = module.functions.len();
+        let mut class_sites_ordered: Vec<(InstId, FuncId, FuncId, Option<ValueId>, ConstId)> =
+            Vec::new();
+        let mut put_lex_sites: Vec<(FuncId, InstId, u16, u16, LexEnvKind, ValueId)> = Vec::new();
+        let mut plain_env_pushes: Vec<(u8, bool)> = vec![(0, false); n_funcs];
+        let mut sendable_env_pushes: Vec<(u8, bool)> = vec![(0, false); n_funcs];
+
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            let mut plain_cnt = 0u8;
+            let mut send_cnt = 0u8;
+            let mut entry_plain = false;
+            let mut entry_send = false;
+            let mut saw_plain_barrier = false;
+            let mut saw_send_barrier = false;
+            for (bi, &bid) in fd.blocks.iter().enumerate() {
+                let Some(bb) = module.block(bid) else {
                     continue;
                 };
+                let is_entry = bi == 0;
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            class_sites_ordered.push((
+                                iid,
+                                fid,
+                                cls.ctor,
+                                cls.heritage,
+                                cls.members,
+                            ));
+                            saw_plain_barrier = true;
+                            saw_send_barrier = true;
+                        }
+                        Op::NewLexEnv { kind, .. } => match kind {
+                            LexEnvKind::Plain => {
+                                plain_cnt = plain_cnt.saturating_add(1);
+                                if is_entry && !saw_plain_barrier {
+                                    entry_plain = true;
+                                }
+                            }
+                            LexEnvKind::Sendable => {
+                                send_cnt = send_cnt.saturating_add(1);
+                                if is_entry && !saw_send_barrier {
+                                    entry_send = true;
+                                }
+                            }
+                            LexEnvKind::Patch => {}
+                        },
+                        Op::NewLexEnvWithName { .. } => {
+                            plain_cnt = plain_cnt.saturating_add(1);
+                            if is_entry && !saw_plain_barrier {
+                                entry_plain = true;
+                            }
+                        }
+                        Op::PopLexEnv
+                        | Op::DefineFunc { .. }
+                        | Op::AllocClosure { .. }
+                        | Op::CreateGenerator { .. }
+                        | Op::CreateAsyncGenerator { .. } => {
+                            saw_plain_barrier = true;
+                            saw_send_barrier = true;
+                        }
+                        Op::GetLexVar { kind, .. } => match kind {
+                            LexEnvKind::Plain => saw_plain_barrier = true,
+                            LexEnvKind::Sendable => saw_send_barrier = true,
+                            LexEnvKind::Patch => {}
+                        },
+                        Op::PutLexVar {
+                            level,
+                            slot,
+                            value,
+                            kind,
+                            ..
+                        } => {
+                            put_lex_sites.push((fid, iid, *level, *slot, *kind, *value));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            plain_env_pushes[fi] = (plain_cnt, entry_plain);
+            sendable_env_pushes[fi] = (send_cnt, entry_send);
+        }
+
+        let mut by_class_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>> = HashMap::new();
+        let mut stored_prop_syms: HashSet<Sym> = HashSet::new();
+        let mut seen_class_prop: HashSet<(ClassId, Sym, FuncId, ValueId)> = HashSet::new();
+
+        if class_sites_ordered.is_empty() {
+            let mut visited_funcs = vec![false; n_funcs];
+            let mut record_only_func = |mfid: FuncId, cid: ClassId, fd: &erek_ir::FunctionData| {
                 for &b in &fd.blocks {
                     let Some(bb) = module.block(b) else { continue };
                     for &iid in &bb.insts {
@@ -135,17 +437,580 @@ impl ClassPropStores {
                         if let Op::StoreProp { name, value, .. }
                         | Op::StoreOwnPropName { name, value, .. } = &inst.op
                         {
-                            by_class_prop
-                                .entry((cid, *name))
-                                .or_default()
-                                .push((mfid, *value));
+                            stored_prop_syms.insert(*name);
+                            if seen_class_prop.insert((cid, *name, mfid, *value)) {
+                                by_class_prop
+                                    .entry((cid, *name))
+                                    .or_default()
+                                    .push((mfid, *value));
+                            }
+                        }
+                    }
+                }
+            };
+            for (ci, cls) in module.classes.iter().enumerate() {
+                let cid = ClassId::new(ci as u32);
+                for &mfid in &cls.methods {
+                    if let Some(slot) = visited_funcs.get_mut(mfid.index()) {
+                        *slot = true;
+                    }
+                    if let Some(fd) = module.func(mfid) {
+                        record_only_func(mfid, cid, fd);
+                    }
+                }
+            }
+            for (fi, fd) in module.functions.iter().enumerate() {
+                if visited_funcs[fi] {
+                    continue;
+                }
+                let mfid = FuncId::new(fi as u32);
+                let cid = links.func_class(mfid).unwrap_or(fd.class_id);
+                record_only_func(mfid, cid, fd);
+            }
+            return Self {
+                by_class_prop,
+                stored_prop_syms,
+                ..Self::default()
+            };
+        }
+
+        let mut enclosing_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
+        let mut func_direct_children: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
+        let mut seen_parent_edges: HashSet<(FuncId, FuncId)> = HashSet::new();
+        let mut seen_child_edges: HashSet<(FuncId, FuncId)> = HashSet::new();
+        let mut add_parent_edge = |parents: &mut [Vec<FuncId>], parent: FuncId, child: FuncId| {
+            if parent != child
+                && let Some(pvec) = parents.get_mut(child.index())
+                && seen_parent_edges.insert((child, parent))
+            {
+                pvec.push(parent);
+            }
+        };
+        let mut add_child_edge = |children: &mut [Vec<FuncId>], parent: FuncId, child: FuncId| {
+            if child.index() < n_funcs
+                && parent != child
+                && let Some(cvec) = children.get_mut(parent.index())
+                && seen_child_edges.insert((parent, child))
+            {
+                cvec.push(child);
+            }
+        };
+
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let enc_fid = FuncId::new(fi as u32);
+            for &bid in &fd.blocks {
+                let Some(bb) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let mut nested = Vec::new();
+                    match &inst.op {
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            add_parent_edge(&mut enclosing_parents, enc_fid, cls.ctor);
+                            let mut mfuncs = Vec::new();
+                            collect_const_funcs(module, cls.members, &mut mfuncs);
+                            for mfid in mfuncs {
+                                add_parent_edge(&mut enclosing_parents, enc_fid, mfid);
+                            }
+                            continue;
+                        }
+                        Op::DefineFunc { body, .. } => nested.push(*body),
+                        Op::AllocClosure { func }
+                        | Op::CreateGenerator { func }
+                        | Op::CreateAsyncGenerator { func }
+                        | Op::DefineMethod { func, .. } => {
+                            peel_value_to_funcs(module, *func, &mut nested);
+                        }
+                        Op::DefineGetterSetterByValue { getter, setter, .. } => {
+                            peel_value_to_funcs(module, *getter, &mut nested);
+                            peel_value_to_funcs(module, *setter, &mut nested);
+                        }
+                        Op::LoadConst(cid)
+                        | Op::AllocObject { shape: cid }
+                        | Op::AllocArray { shape: Some(cid) } => {
+                            collect_const_funcs(module, *cid, &mut nested);
+                        }
+                        _ => {}
+                    }
+                    inst.op.for_each_operand(|op_vid| {
+                        if let Some(ValueDef::Const(cid)) = module.value(op_vid).map(|v| v.def) {
+                            collect_const_funcs(module, cid, &mut nested);
+                        }
+                    });
+                    for cfid in nested {
+                        add_parent_edge(&mut enclosing_parents, enc_fid, cfid);
+                        add_child_edge(&mut func_direct_children, enc_fid, cfid);
+                    }
+                }
+            }
+        }
+        drop(seen_parent_edges);
+        drop(seen_child_edges);
+
+        let mut lex_stores = LexStoreIndex {
+            enclosing_parents,
+            plain_env_pushes,
+            sendable_env_pushes,
+            ..LexStoreIndex::default()
+        };
+        if !put_lex_sites.is_empty() {
+            lex_stores.static_lex_env =
+                static_lex_env.unwrap_or_else(|| Arc::new(StaticLexEnvIndex::build(module, links)));
+            let mut seen_func_lex: HashSet<(FuncId, u16, LexEnvKind, u32, ValueId)> =
+                HashSet::new();
+            let mut seen_env_lex: HashSet<(u32, u16, LexEnvKind, FuncId, ValueId)> = HashSet::new();
+            for (fid, put_iid, level, slot, kind, val) in put_lex_sites {
+                let put_lvl = u32::from(level);
+                if seen_func_lex.insert((fid, slot, kind, put_lvl, val)) {
+                    lex_stores
+                        .by_func_slot
+                        .entry((fid, slot, kind))
+                        .or_default()
+                        .push((fid, put_lvl, val));
+                }
+                if kind != LexEnvKind::Patch {
+                    let eids = lex_stores.static_lex_env.env_ids_at(put_iid);
+                    if eids.is_empty() {
+                        lex_stores.has_unindexed_put = true;
+                    } else {
+                        for &eid in eids {
+                            if seen_env_lex.insert((eid, slot, kind, fid, val)) {
+                                lex_stores
+                                    .by_env_slot
+                                    .entry((eid, slot, kind))
+                                    .or_default()
+                                    .push((fid, val));
+                            }
                         }
                     }
                 }
             }
         }
+
+        let mut site_owner_cid: HashMap<InstId, ClassId> =
+            HashMap::with_capacity(class_sites_ordered.len());
+        for &(cls_site, enc_fid, ..) in &class_sites_ordered {
+            if let Some(cid) = resolve_caller_cid(module, Some(links), enc_fid) {
+                site_owner_cid.insert(cls_site, cid);
+            }
+        }
+
+        // 1. Discover direct member functions of each `DefineClass` / `DefineSendableClass` site
+        // (ctor, literal-buffer `MethodRef`s, and enclosing prototype/static overflow attachments),
+        // then propagate `func_class_sites` to nested child closures stopping at inner class members.
+        let mut func_class_sites: Vec<Vec<InstId>> = vec![Vec::new(); n_funcs];
+        let mut seen_func_class_sites: HashSet<(FuncId, InstId)> = HashSet::new();
+        let mut is_direct_class_member = vec![false; n_funcs];
+        let mut work_queue: VecDeque<FuncId> = VecDeque::new();
+        let mut mark_direct_member =
+            |mfid: FuncId,
+             cls_site: InstId,
+             fcs: &mut [Vec<InstId>],
+             direct: &mut [bool],
+             q: &mut VecDeque<FuncId>| {
+                if let Some(sites) = fcs.get_mut(mfid.index()) {
+                    direct[mfid.index()] = true;
+                    if seen_func_class_sites.insert((mfid, cls_site)) {
+                        sites.push(cls_site);
+                        q.push_back(mfid);
+                    }
+                }
+            };
+
+        let mut enclosing_funcs_with_classes: BTreeSet<FuncId> = BTreeSet::new();
+        for &(cls_site, enc_fid, ctor_fid, _, members_cid) in &class_sites_ordered {
+            enclosing_funcs_with_classes.insert(enc_fid);
+            mark_direct_member(
+                ctor_fid,
+                cls_site,
+                &mut func_class_sites,
+                &mut is_direct_class_member,
+                &mut work_queue,
+            );
+            let mut mfuncs = Vec::new();
+            collect_const_funcs(module, members_cid, &mut mfuncs);
+            for mfid in mfuncs {
+                mark_direct_member(
+                    mfid,
+                    cls_site,
+                    &mut func_class_sites,
+                    &mut is_direct_class_member,
+                    &mut work_queue,
+                );
+            }
+        }
+
+        for enc_fid in enclosing_funcs_with_classes {
+            let Some(fd) = module.func(enc_fid) else {
+                continue;
+            };
+            for &bid in &fd.blocks {
+                let Some(bb) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let (target_obj, val_a, val_b) = match &inst.op {
+                        Op::StoreProp { object, value, .. }
+                        | Op::StoreOwnPropName { object, value, .. }
+                        | Op::DefineMethod {
+                            object,
+                            func: value,
+                            ..
+                        } => (*object, Some(*value), None),
+                        Op::DefineGetterSetterByValue {
+                            obj,
+                            getter,
+                            setter,
+                            ..
+                        } => (*obj, Some(*getter), Some(*setter)),
+                        _ => continue,
+                    };
+                    let mut owner_sites = resolve_proto_object_sites(
+                        module,
+                        Some(links),
+                        &lex_stores,
+                        None,
+                        enc_fid,
+                        target_obj,
+                    );
+                    if owner_sites.is_empty() {
+                        owner_sites = resolve_value_to_class_sites(
+                            module,
+                            Some(links),
+                            &lex_stores,
+                            None,
+                            enc_fid,
+                            target_obj,
+                            MAX_CLASS_HERITAGE_STEPS,
+                        );
+                    }
+                    if owner_sites.is_empty() {
+                        continue;
+                    }
+                    let mut attached_funcs = Vec::new();
+                    if let Some(va) = val_a {
+                        peel_value_to_funcs(module, va, &mut attached_funcs);
+                    }
+                    if let Some(vb) = val_b {
+                        peel_value_to_funcs(module, vb, &mut attached_funcs);
+                    }
+                    for mfid in attached_funcs {
+                        for &cs in &owner_sites {
+                            mark_direct_member(
+                                mfid,
+                                cs,
+                                &mut func_class_sites,
+                                &mut is_direct_class_member,
+                                &mut work_queue,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Some(enc_fid) = work_queue.pop_front() {
+            let inherited = func_class_sites
+                .get(enc_fid.index())
+                .cloned()
+                .unwrap_or_default();
+            if inherited.is_empty() {
+                continue;
+            }
+            let children = func_direct_children
+                .get(enc_fid.index())
+                .cloned()
+                .unwrap_or_default();
+            for cfid in children {
+                if cfid.index() >= n_funcs || is_direct_class_member[cfid.index()] {
+                    continue;
+                }
+                let dst = &mut func_class_sites[cfid.index()];
+                let mut added = false;
+                for &s in &inherited {
+                    if seen_func_class_sites.insert((cfid, s)) {
+                        dst.push(s);
+                        added = true;
+                    }
+                }
+                if added {
+                    work_queue.push_back(cfid);
+                }
+            }
+        }
+        drop(seen_func_class_sites);
+        for sites in &mut func_class_sites {
+            if sites.len() > 1 {
+                sites.sort_unstable();
+                sites.dedup();
+            }
+        }
+
+        // 2. Resolve `extends` inheritance across same-record and cross-record ES modules,
+        // then precompute `[cls_site] + ancestors(closest first) + descendants(InstId order)`.
+        let mut direct_supers: HashMap<InstId, Vec<InstId>> = HashMap::new();
+        let mut direct_subs: HashMap<InstId, Vec<InstId>> = HashMap::new();
+        let mut seen_super_edges: HashSet<(InstId, InstId)> = HashSet::new();
+        for &(cls_site, enc_fid, _, heritage, _) in &class_sites_ordered {
+            let Some(h_val) = heritage else {
+                continue;
+            };
+            let supers = resolve_value_to_class_sites(
+                module,
+                Some(links),
+                &lex_stores,
+                None,
+                enc_fid,
+                h_val,
+                MAX_CLASS_HERITAGE_STEPS,
+            );
+            for sup in supers {
+                if sup != cls_site && seen_super_edges.insert((cls_site, sup)) {
+                    direct_supers.entry(cls_site).or_default().push(sup);
+                    direct_subs.entry(sup).or_default().push(cls_site);
+                }
+            }
+        }
+        drop(seen_super_edges);
+
+        let mut compatible_sites: HashMap<InstId, Vec<InstId>> =
+            HashMap::with_capacity(class_sites_ordered.len());
+        for &(cls_site, ..) in &class_sites_ordered {
+            let mut compat = vec![cls_site];
+            let mut seen_compat: HashSet<InstId> = HashSet::from([cls_site]);
+
+            let mut anc_queue: VecDeque<InstId> = VecDeque::new();
+            if let Some(sups) = direct_supers.get(&cls_site) {
+                for &sup in sups {
+                    if seen_compat.insert(sup) {
+                        anc_queue.push_back(sup);
+                    }
+                }
+            }
+            while let Some(anc) = anc_queue.pop_front() {
+                compat.push(anc);
+                if let Some(sups) = direct_supers.get(&anc) {
+                    for &sup in sups {
+                        if seen_compat.insert(sup) {
+                            anc_queue.push_back(sup);
+                        }
+                    }
+                }
+            }
+
+            let mut desc_sorted: BTreeSet<InstId> = BTreeSet::new();
+            let mut desc_visited: HashSet<InstId> = HashSet::from([cls_site]);
+            let mut desc_stack: Vec<InstId> =
+                direct_subs.get(&cls_site).cloned().unwrap_or_default();
+            while let Some(sub) = desc_stack.pop() {
+                if !desc_visited.insert(sub) {
+                    continue;
+                }
+                if !seen_compat.contains(&sub) {
+                    desc_sorted.insert(sub);
+                }
+                if let Some(children) = direct_subs.get(&sub) {
+                    for &ch in children {
+                        desc_stack.push(ch);
+                    }
+                }
+            }
+            compat.extend(desc_sorted);
+            compatible_sites.insert(cls_site, compat);
+        }
+
+        // 3. Attribute `StoreProp` / `StoreOwnPropName` stores to `by_site_prop`,
+        // `by_external_prop`, `stored_prop_syms`, and record-wide `by_class_prop`.
+        let mut by_site_prop: HashMap<(InstId, Sym), Vec<(FuncId, ValueId)>> = HashMap::new();
+        let mut by_external_prop: HashMap<(ClassId, Sym), Vec<(FuncId, ValueId)>> = HashMap::new();
+        let mut seen_site_prop: HashSet<(InstId, Sym, FuncId, ValueId)> = HashSet::new();
+        let mut seen_external_prop: HashSet<(ClassId, Sym, FuncId, ValueId)> = HashSet::new();
+        let mut func_store_sites: Vec<Vec<InstId>> = func_class_sites.clone();
+        let mut seen_func_store_site: HashSet<(FuncId, InstId)> = HashSet::new();
+        for (fi, sites) in func_store_sites.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            for &s in sites {
+                seen_func_store_site.insert((fid, s));
+            }
+        }
+        let mut func_new_sites: Vec<Vec<InstId>> = vec![Vec::new(); n_funcs];
+        let mut seen_func_new_site: HashSet<(FuncId, InstId)> = HashSet::new();
+        let mut visited_funcs = vec![false; n_funcs];
+
+        let mut index_func_stores = |mfid: FuncId, cid: ClassId| {
+            let Some(fd) = module.func(mfid) else {
+                return;
+            };
+            let enclosing_sites = func_class_sites
+                .get(mfid.index())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::Call {
+                            callee,
+                            kind: CallKind::New | CallKind::NewSpread,
+                            ..
+                        } => {
+                            let nsites = resolve_value_to_class_sites(
+                                module,
+                                Some(links),
+                                &lex_stores,
+                                None,
+                                mfid,
+                                *callee,
+                                MAX_CLASS_HERITAGE_STEPS,
+                            );
+                            if let Some(dst) = func_new_sites.get_mut(mfid.index()) {
+                                for s in nsites {
+                                    if seen_func_new_site.insert((mfid, s)) {
+                                        dst.push(s);
+                                    }
+                                }
+                            }
+                        }
+                        Op::StoreProp {
+                            object,
+                            name,
+                            value,
+                        }
+                        | Op::StoreOwnPropName {
+                            object,
+                            name,
+                            value,
+                            ..
+                        } => {
+                            stored_prop_syms.insert(*name);
+                            if seen_class_prop.insert((cid, *name, mfid, *value)) {
+                                by_class_prop
+                                    .entry((cid, *name))
+                                    .or_default()
+                                    .push((mfid, *value));
+                            }
+                            if let SiteResolution::Complete(sites) =
+                                resolve_new_instance_sites_complete(
+                                    module,
+                                    Some(links),
+                                    &lex_stores,
+                                    None,
+                                    mfid,
+                                    *object,
+                                )
+                                && !sites.is_empty()
+                            {
+                                for s in sites {
+                                    if seen_site_prop.insert((s, *name, mfid, *value)) {
+                                        by_site_prop
+                                            .entry((s, *name))
+                                            .or_default()
+                                            .push((mfid, *value));
+                                    }
+                                    if seen_func_store_site.insert((mfid, s))
+                                        && let Some(ss) = func_store_sites.get_mut(mfid.index())
+                                    {
+                                        ss.push(s);
+                                    }
+                                }
+                            } else if let SiteResolution::Complete(sites) =
+                                resolve_class_or_proto_sites_complete(
+                                    module,
+                                    Some(links),
+                                    &lex_stores,
+                                    None,
+                                    mfid,
+                                    *object,
+                                    true,
+                                )
+                                && !sites.is_empty()
+                            {
+                                for s in sites {
+                                    if seen_site_prop.insert((s, *name, mfid, *value)) {
+                                        by_site_prop
+                                            .entry((s, *name))
+                                            .or_default()
+                                            .push((mfid, *value));
+                                    }
+                                    if seen_func_store_site.insert((mfid, s))
+                                        && let Some(ss) = func_store_sites.get_mut(mfid.index())
+                                    {
+                                        ss.push(s);
+                                    }
+                                }
+                            } else if !enclosing_sites.is_empty()
+                                && is_strict_class_self_receiver(
+                                    module,
+                                    &lex_stores,
+                                    &is_direct_class_member,
+                                    &func_class_sites,
+                                    enclosing_sites,
+                                    mfid,
+                                    *object,
+                                )
+                            {
+                                for &s in enclosing_sites {
+                                    if seen_site_prop.insert((s, *name, mfid, *value)) {
+                                        by_site_prop
+                                            .entry((s, *name))
+                                            .or_default()
+                                            .push((mfid, *value));
+                                    }
+                                }
+                            } else if !is_fresh_plain_object(module, *object)
+                                && seen_external_prop.insert((cid, *name, mfid, *value))
+                            {
+                                by_external_prop
+                                    .entry((cid, *name))
+                                    .or_default()
+                                    .push((mfid, *value));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        for (ci, cls) in module.classes.iter().enumerate() {
+            let cid = ClassId::new(ci as u32);
+            for &mfid in &cls.methods {
+                if let Some(slot) = visited_funcs.get_mut(mfid.index()) {
+                    *slot = true;
+                }
+                index_func_stores(mfid, cid);
+            }
+        }
+        for (fi, fd) in module.functions.iter().enumerate() {
+            if visited_funcs[fi] {
+                continue;
+            }
+            let mfid = FuncId::new(fi as u32);
+            let cid = links.func_class(mfid).unwrap_or(fd.class_id);
+            index_func_stores(mfid, cid);
+        }
+
         Self {
             by_class_prop,
+            by_site_prop,
+            by_external_prop,
+            stored_prop_syms,
+            site_owner_cid,
+            func_class_sites,
+            is_direct_class_member,
+            compatible_sites,
+            func_store_sites,
+            func_new_sites,
+            lex_stores,
             ..Self::default()
         }
     }
@@ -159,6 +1024,270 @@ impl ClassPropStores {
             .unwrap_or(&[])
     }
 
+    /// Return all deduplicated `(store_func, stored_value)` pairs relevant to reading
+    /// `object.prop_name` inside `caller`, scoping lookups by `DefineClass` instance/enclosing
+    /// site and cross-record `extends` compatibility while keeping sibling classes disjoint (`#70`).
+    #[must_use]
+    pub fn stores_for_load<'a>(
+        &'a self,
+        module: &Module,
+        links: Option<&ModuleLinkTable>,
+        caller: FuncId,
+        object: ValueId,
+        prop_name: Sym,
+    ) -> Cow<'a, [(FuncId, ValueId)]> {
+        if !self.stored_prop_syms.contains(&prop_name) {
+            return Cow::Borrowed(&[]);
+        }
+        let caller_cid = resolve_caller_cid(module, links, caller);
+        if !self.compatible_sites.is_empty() {
+            if let SiteResolution::Complete(sites) = resolve_new_instance_sites_complete(
+                module,
+                links,
+                &self.lex_stores,
+                Some(self),
+                caller,
+                object,
+            ) && !sites.is_empty()
+            {
+                return self.collect_site_and_external_stores(caller_cid, &sites, prop_name);
+            }
+
+            if let SiteResolution::Complete(sites) = resolve_class_or_proto_sites_complete(
+                module,
+                links,
+                &self.lex_stores,
+                Some(self),
+                caller,
+                object,
+                true,
+            ) && !sites.is_empty()
+            {
+                return self.collect_site_and_external_stores(caller_cid, &sites, prop_name);
+            }
+
+            let caller_sites = self.func_class_sites_of(caller);
+            if !caller_sites.is_empty()
+                && is_strict_class_self_receiver(
+                    module,
+                    &self.lex_stores,
+                    &self.is_direct_class_member,
+                    &self.func_class_sites,
+                    caller_sites,
+                    caller,
+                    object,
+                )
+            {
+                return self.collect_self_and_external_stores(caller_cid, caller_sites, prop_name);
+            }
+        }
+
+        let Some(cid) = caller_cid else {
+            return Cow::Borrowed(&[]);
+        };
+        Cow::Borrowed(self.get(cid, prop_name))
+    }
+
+    /// Return `true` iff [`Self::stores_for_load`] would yield at least one property store
+    /// for `object.prop_name` inside `caller` (`#70`).
+    #[must_use]
+    pub fn has_stores_for_load(
+        &self,
+        module: &Module,
+        links: Option<&ModuleLinkTable>,
+        caller: FuncId,
+        object: ValueId,
+        prop_name: Sym,
+    ) -> bool {
+        if !self.stored_prop_syms.contains(&prop_name) {
+            return false;
+        }
+        let caller_cid = resolve_caller_cid(module, links, caller);
+        if !self.compatible_sites.is_empty() {
+            if let SiteResolution::Complete(sites) = resolve_new_instance_sites_complete(
+                module,
+                links,
+                &self.lex_stores,
+                Some(self),
+                caller,
+                object,
+            ) && !sites.is_empty()
+            {
+                return self.has_site_and_external_stores(caller_cid, &sites, prop_name);
+            }
+
+            if let SiteResolution::Complete(sites) = resolve_class_or_proto_sites_complete(
+                module,
+                links,
+                &self.lex_stores,
+                Some(self),
+                caller,
+                object,
+                true,
+            ) && !sites.is_empty()
+            {
+                return self.has_site_and_external_stores(caller_cid, &sites, prop_name);
+            }
+
+            let caller_sites = self.func_class_sites_of(caller);
+            if !caller_sites.is_empty()
+                && is_strict_class_self_receiver(
+                    module,
+                    &self.lex_stores,
+                    &self.is_direct_class_member,
+                    &self.func_class_sites,
+                    caller_sites,
+                    caller,
+                    object,
+                )
+            {
+                return self.has_self_and_external_stores(caller_cid, caller_sites, prop_name);
+            }
+        }
+
+        caller_cid.is_some_and(|cid| !self.get(cid, prop_name).is_empty())
+    }
+
+    fn collect_site_and_external_stores<'a>(
+        &'a self,
+        caller_cid: Option<ClassId>,
+        sites: &[InstId],
+        prop_name: Sym,
+    ) -> Cow<'a, [(FuncId, ValueId)]> {
+        let mut acc = StoreSliceAcc::default();
+        for &r in sites {
+            for &s in self.compatible_sites_of(r) {
+                if let Some(slice) = self.by_site_prop.get(&(s, prop_name)) {
+                    acc.push_slice(slice.as_slice());
+                }
+            }
+        }
+        let mut seen_cids: Vec<ClassId> = Vec::new();
+        if let Some(ccid) = caller_cid {
+            seen_cids.push(ccid);
+            if let Some(ext) = self.by_external_prop.get(&(ccid, prop_name)) {
+                acc.push_slice(ext.as_slice());
+            }
+        }
+        for &s in sites {
+            if let Some(&scid) = self.site_owner_cid.get(&s)
+                && !seen_cids.contains(&scid)
+            {
+                seen_cids.push(scid);
+                if let Some(ext) = self.by_external_prop.get(&(scid, prop_name)) {
+                    acc.push_slice(ext.as_slice());
+                }
+            }
+        }
+        acc.finish()
+    }
+
+    fn collect_self_and_external_stores<'a>(
+        &'a self,
+        caller_cid: Option<ClassId>,
+        caller_sites: &[InstId],
+        prop_name: Sym,
+    ) -> Cow<'a, [(FuncId, ValueId)]> {
+        let mut acc = StoreSliceAcc::default();
+        for &cs in caller_sites {
+            for &s in self.compatible_sites_of(cs) {
+                if let Some(slice) = self.by_site_prop.get(&(s, prop_name)) {
+                    acc.push_slice(slice.as_slice());
+                }
+            }
+        }
+        if let Some(ccid) = caller_cid
+            && let Some(ext) = self.by_external_prop.get(&(ccid, prop_name))
+        {
+            acc.push_slice(ext.as_slice());
+        }
+        acc.finish()
+    }
+
+    fn has_site_and_external_stores(
+        &self,
+        caller_cid: Option<ClassId>,
+        sites: &[InstId],
+        prop_name: Sym,
+    ) -> bool {
+        if sites.iter().any(|&r| {
+            self.compatible_sites_of(r).iter().any(|&s| {
+                self.by_site_prop
+                    .get(&(s, prop_name))
+                    .is_some_and(|v| !v.is_empty())
+            })
+        }) {
+            return true;
+        }
+        if caller_cid.is_some_and(|ccid| {
+            self.by_external_prop
+                .get(&(ccid, prop_name))
+                .is_some_and(|v| !v.is_empty())
+        }) {
+            return true;
+        }
+        sites.iter().any(|s| {
+            self.site_owner_cid.get(s).is_some_and(|&scid| {
+                Some(scid) != caller_cid
+                    && self
+                        .by_external_prop
+                        .get(&(scid, prop_name))
+                        .is_some_and(|v| !v.is_empty())
+            })
+        })
+    }
+
+    fn has_self_and_external_stores(
+        &self,
+        caller_cid: Option<ClassId>,
+        caller_sites: &[InstId],
+        prop_name: Sym,
+    ) -> bool {
+        caller_sites.iter().any(|&cs| {
+            self.compatible_sites_of(cs).iter().any(|&s| {
+                self.by_site_prop
+                    .get(&(s, prop_name))
+                    .is_some_and(|v| !v.is_empty())
+            })
+        }) || caller_cid.is_some_and(|ccid| {
+            self.by_external_prop
+                .get(&(ccid, prop_name))
+                .is_some_and(|v| !v.is_empty())
+        })
+    }
+
+    #[inline]
+    fn compatible_sites_of(&self, site: InstId) -> &[InstId] {
+        self.compatible_sites
+            .get(&site)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn func_class_sites_of(&self, fid: FuncId) -> &[InstId] {
+        self.func_class_sites
+            .get(fid.index())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn func_store_sites_of(&self, fid: FuncId) -> &[InstId] {
+        self.func_store_sites
+            .get(fid.index())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn func_new_sites_of(&self, fid: FuncId) -> &[InstId] {
+        self.func_new_sites
+            .get(fid.index())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     #[inline]
     fn sync_rules_memo(&self, rules_id: RulesCacheKey) {
         if self.callee_memo_rules_id.get() != Some(rules_id) {
@@ -167,6 +1296,878 @@ impl ClassPropStores {
             self.callee_memo_rules_id.set(Some(rules_id));
         }
     }
+}
+
+fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>) {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_val];
+    let mut steps = 0usize;
+    let push_fid = |dst: &mut Vec<FuncId>, fid: FuncId| {
+        if fid.index() < module.functions.len() && !dst.contains(&fid) {
+            dst.push(fid);
+        }
+    };
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > 32 || !visited.insert(cur) {
+            continue;
+        }
+        let Some(v) = module.value(cur) else {
+            continue;
+        };
+        match v.def {
+            ValueDef::Const(c) => {
+                if let Some(Const::MethodRef { func, .. }) = module.consts.get(c) {
+                    push_fid(out, *func);
+                }
+            }
+            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
+                Some(Op::Mov { src })
+                | Some(Op::AllocClosure { func: src })
+                | Some(Op::CreateGenerator { func: src })
+                | Some(Op::CreateAsyncGenerator { func: src })
+                | Some(Op::DefineMethod { func: src, .. }) => {
+                    stack.push(*src);
+                }
+                Some(Op::Phi { entries }) => {
+                    for (_, inc) in entries.iter().rev() {
+                        stack.push(*inc);
+                    }
+                }
+                Some(Op::DefineFunc { body, .. }) => {
+                    push_fid(out, *body);
+                }
+                Some(Op::LoadConst(c)) => {
+                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(*c) {
+                        push_fid(out, *func);
+                    }
+                }
+                _ => {}
+            },
+            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => {}
+        }
+    }
+}
+
+fn collect_const_funcs(module: &Module, root_cid: ConstId, out: &mut Vec<FuncId>) {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_cid];
+    let mut steps = 0usize;
+    while let Some(cid) = stack.pop() {
+        steps += 1;
+        if steps > 64 || !visited.insert(cid) {
+            continue;
+        }
+        match module.consts.get(cid) {
+            Some(Const::MethodRef { func, .. }) => {
+                if func.index() < module.functions.len() && !out.contains(func) {
+                    out.push(*func);
+                }
+            }
+            Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
+                for &ch in items.iter().rev() {
+                    stack.push(ch);
+                }
+            }
+            Some(Const::ObjectLiteral { keys, values }) => {
+                for &ch in keys.iter().chain(values.iter()).rev() {
+                    stack.push(ch);
+                }
+            }
+            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
+            _ => {}
+        }
+    }
+}
+
+fn resolve_proto_object_sites(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    lex_stores: &LexStoreIndex,
+    prop_stores: Option<&ClassPropStores>,
+    func: FuncId,
+    object: ValueId,
+) -> Vec<InstId> {
+    let peeled = peel_movs_fast(module, object);
+    let Some(ValueDef::Inst(iid)) = module.value(peeled).map(|v| v.def) else {
+        return Vec::new();
+    };
+    let Some(Op::LoadProp {
+        object: cls_obj,
+        name,
+    }) = module.inst(iid).map(|i| &i.op)
+    else {
+        return Vec::new();
+    };
+    if module.sym.resolve(*name) != Some("prototype") {
+        return Vec::new();
+    }
+    resolve_value_to_class_sites(
+        module,
+        links,
+        lex_stores,
+        prop_stores,
+        func,
+        *cls_obj,
+        MAX_CLASS_HERITAGE_STEPS,
+    )
+}
+
+fn resolve_value_to_class_sites(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    lex_stores: &LexStoreIndex,
+    prop_stores: Option<&ClassPropStores>,
+    start_func: FuncId,
+    start_val: ValueId,
+    max_steps: usize,
+) -> Vec<InstId> {
+    let mut out = Vec::new();
+    let mut out_seen: HashSet<InstId> = HashSet::new();
+    let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
+    let mut stack = vec![(start_func, start_val)];
+    let mut steps = 0usize;
+
+    while let Some((func, val)) = stack.pop() {
+        steps += 1;
+        if steps > max_steps || !visited.insert((func, val)) {
+            continue;
+        }
+        let Some(ValueDef::Inst(iid)) = module.value(val).map(|v| v.def) else {
+            continue;
+        };
+        let Some(inst) = module.inst(iid) else {
+            continue;
+        };
+        match &inst.op {
+            Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                push_unique_site(&mut out, &mut out_seen, iid);
+            }
+            Op::Mov { src }
+            | Op::ThrowUndefinedIfHole { value: src, .. }
+            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                stack.push((func, *src));
+            }
+            Op::Phi { entries } => {
+                for (_, inc) in entries.iter().rev() {
+                    stack.push((func, *inc));
+                }
+            }
+            Op::GetLexVar {
+                level, slot, kind, ..
+            } => {
+                let stores = lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
+                for (def_fn, def_val) in stores.into_iter().rev() {
+                    stack.push((def_fn, def_val));
+                }
+            }
+            Op::LoadModuleVar { index, kind } => {
+                let Some(links) = links else {
+                    continue;
+                };
+                let Some(cid) = resolve_caller_cid(module, Some(links), func) else {
+                    continue;
+                };
+                if kind.is_local() {
+                    let stored = links.stored_values(ModuleSlotRef {
+                        class_id: cid,
+                        slot: *index,
+                    });
+                    for &(def_fn, def_val) in stored.iter().rev() {
+                        stack.push((def_fn, def_val));
+                    }
+                } else if let Some(target) = links.external_load(cid, *index) {
+                    let mut pending = Vec::new();
+                    for &sr in &target.slots {
+                        for &(def_fn, def_val) in links.stored_values(sr) {
+                            pending.push((def_fn, def_val));
+                        }
+                    }
+                    for (def_fn, def_val) in pending.into_iter().rev() {
+                        stack.push((def_fn, def_val));
+                    }
+                }
+            }
+            Op::LoadProp { object, name } => {
+                let Some(links) = links else {
+                    continue;
+                };
+                let ns_classes =
+                    resolve_namespace_classes_inner(module, links, prop_stores, func, *object).0;
+                let mut ns_defs = Vec::new();
+                for &ns_cid in ns_classes.iter() {
+                    if let Some(slots) = links.namespace_exports(ns_cid).and_then(|m| m.get(name)) {
+                        for &sr in slots {
+                            for &(def_fn, def_val) in links.stored_values(sr) {
+                                ns_defs.push((def_fn, def_val));
+                            }
+                        }
+                    }
+                }
+                for (def_fn, def_val) in ns_defs.into_iter().rev() {
+                    stack.push((def_fn, def_val));
+                }
+            }
+            Op::Call {
+                args,
+                kind: CallKind::Direct | CallKind::Dynamic,
+                ..
+            } => {
+                for &arg in args.iter().rev() {
+                    stack.push((func, arg));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct StoreSliceAcc<'a> {
+    single: Option<&'a [(FuncId, ValueId)]>,
+    merged: Vec<(FuncId, ValueId)>,
+    seen: HashSet<(FuncId, ValueId)>,
+}
+
+impl<'a> StoreSliceAcc<'a> {
+    fn push_slice(&mut self, slice: &'a [(FuncId, ValueId)]) {
+        if slice.is_empty() {
+            return;
+        }
+        match self.single {
+            None if self.merged.is_empty() => self.single = Some(slice),
+            Some(first) => {
+                self.single = None;
+                for &pair in first {
+                    if self.seen.insert(pair) {
+                        self.merged.push(pair);
+                    }
+                }
+                for &pair in slice {
+                    if self.seen.insert(pair) {
+                        self.merged.push(pair);
+                    }
+                }
+            }
+            None => {
+                for &pair in slice {
+                    if self.seen.insert(pair) {
+                        self.merged.push(pair);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Cow<'a, [(FuncId, ValueId)]> {
+        if let Some(slice) = self.single {
+            Cow::Borrowed(slice)
+        } else if self.merged.is_empty() {
+            Cow::Borrowed(&[])
+        } else {
+            Cow::Owned(self.merged)
+        }
+    }
+}
+
+enum SiteResolution {
+    Complete(Vec<InstId>),
+    Incomplete,
+}
+
+#[inline]
+fn is_nullish_or_hole_cid(module: &Module, cid: ConstId) -> bool {
+    matches!(
+        module.consts.get(cid),
+        Some(Const::Hole | Const::Undefined | Const::Null)
+    )
+}
+
+fn is_fresh_plain_object(module: &Module, mut object: ValueId) -> bool {
+    for _ in 0..8 {
+        object = peel_movs_fast(module, object);
+        match module.value(object).map(|v| v.def) {
+            Some(ValueDef::Const(cid)) => {
+                return matches!(module.consts.get(cid), Some(Const::ObjectLiteral { .. }));
+            }
+            Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+                Some(Op::AllocObject { .. }) => return true,
+                Some(Op::LoadConst(cid)) => {
+                    return matches!(module.consts.get(*cid), Some(Const::ObjectLiteral { .. }));
+                }
+                Some(
+                    Op::ThrowUndefinedIfHole { value: inner, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: inner, .. },
+                ) => object = *inner,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn collect_complete_module_var_defs(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    func: FuncId,
+    index: u32,
+    is_local: bool,
+) -> Option<Vec<(FuncId, ValueId)>> {
+    let links = links?;
+    let cid = resolve_caller_cid(module, Some(links), func)?;
+    if is_local {
+        let stored = links.stored_values(ModuleSlotRef {
+            class_id: cid,
+            slot: index,
+        });
+        return (!stored.is_empty()).then(|| stored.to_vec());
+    }
+    let target = links.external_load(cid, index)?;
+    if !target.external_imports.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &sr in &target.slots {
+        out.extend_from_slice(links.stored_values(sr));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn resolve_class_or_proto_sites_complete(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    lex_stores: &LexStoreIndex,
+    prop_stores: Option<&ClassPropStores>,
+    start_func: FuncId,
+    start_val: ValueId,
+    allow_proto: bool,
+) -> SiteResolution {
+    let mut out = Vec::new();
+    let mut out_seen: HashSet<InstId> = HashSet::new();
+    let mut visited: HashSet<(FuncId, ValueId, bool)> = HashSet::new();
+    let mut stack = vec![(start_func, start_val, allow_proto)];
+    let mut steps = 0usize;
+    while let Some((func, val, can_proto)) = stack.pop() {
+        steps += 1;
+        if steps > MAX_CLASS_HERITAGE_STEPS {
+            return SiteResolution::Incomplete;
+        }
+        if !visited.insert((func, val, can_proto)) {
+            continue;
+        }
+        let Some(v) = module.value(val) else {
+            return SiteResolution::Incomplete;
+        };
+        let ValueDef::Inst(iid) = v.def else {
+            if let ValueDef::Const(cid) = v.def
+                && is_nullish_or_hole_cid(module, cid)
+            {
+                continue;
+            }
+            return SiteResolution::Incomplete;
+        };
+        let Some(inst) = module.inst(iid) else {
+            return SiteResolution::Incomplete;
+        };
+        match &inst.op {
+            Op::LoadConst(cid) if is_nullish_or_hole_cid(module, *cid) => {}
+            Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                push_unique_site(&mut out, &mut out_seen, iid);
+            }
+            Op::Mov { src }
+            | Op::ThrowUndefinedIfHole { value: src, .. }
+            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                stack.push((func, *src, can_proto));
+            }
+            Op::Phi { entries } => {
+                if entries.is_empty() {
+                    return SiteResolution::Incomplete;
+                }
+                for (_, inc) in entries.iter().rev() {
+                    stack.push((func, *inc, can_proto));
+                }
+            }
+            Op::GetLexVar {
+                level, slot, kind, ..
+            } => {
+                let stores = lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
+                if stores.is_empty() {
+                    return SiteResolution::Incomplete;
+                }
+                for (df, dv) in stores.into_iter().rev() {
+                    stack.push((df, dv, can_proto));
+                }
+            }
+            Op::LoadModuleVar { index, kind } => {
+                let Some(defs) =
+                    collect_complete_module_var_defs(module, links, func, *index, kind.is_local())
+                else {
+                    return SiteResolution::Incomplete;
+                };
+                for (df, dv) in defs.into_iter().rev() {
+                    stack.push((df, dv, can_proto));
+                }
+            }
+            Op::LoadProp { object, name } => {
+                if can_proto && module.sym.resolve(*name) == Some("prototype") {
+                    stack.push((func, *object, false));
+                } else if let Some(defs) =
+                    collect_complete_ns_prop_defs(module, links, prop_stores, func, *object, *name)
+                {
+                    for (df, dv) in defs.into_iter().rev() {
+                        stack.push((df, dv, can_proto));
+                    }
+                } else {
+                    return SiteResolution::Incomplete;
+                }
+            }
+            _ => return SiteResolution::Incomplete,
+        }
+    }
+    SiteResolution::Complete(out)
+}
+
+fn collect_complete_ns_prop_defs(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    prop_stores: Option<&ClassPropStores>,
+    func: FuncId,
+    object: ValueId,
+    name: Sym,
+) -> Option<Vec<(FuncId, ValueId)>> {
+    let links = links?;
+    let (ns_classes, hit_cap) =
+        resolve_namespace_classes_inner(module, links, prop_stores, func, object);
+    if hit_cap || ns_classes.is_empty() {
+        return None;
+    }
+    let mut ns_defs = Vec::new();
+    for &ns_cid in ns_classes.iter() {
+        if links.has_unresolved_star(ns_cid) {
+            return None;
+        }
+        let slots = links.namespace_exports(ns_cid)?.get(&name)?;
+        for &sr in slots {
+            ns_defs.extend_from_slice(links.stored_values(sr));
+        }
+    }
+    (!ns_defs.is_empty()).then_some(ns_defs)
+}
+
+struct NewRecvFrame {
+    work: Vec<(FuncId, ValueId, usize)>,
+    visited: HashSet<(FuncId, ValueId)>,
+    sites: Vec<InstId>,
+    sites_seen: HashSet<InstId>,
+    steps: usize,
+    pending_prop: Option<(FuncId, Sym, usize)>,
+}
+
+fn unwind_failed_new_frame(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    prop_stores: Option<&ClassPropStores>,
+    frames: &mut Vec<NewRecvFrame>,
+) -> bool {
+    let Some(ps) = prop_stores else {
+        return false;
+    };
+    while frames.len() > 1 {
+        frames.pop();
+        let Some(parent) = frames.last_mut() else {
+            return false;
+        };
+        let Some((p_func, p_sym, next_depth)) = parent.pending_prop.take() else {
+            return false;
+        };
+        let Some(ccid) = resolve_caller_cid(module, links, p_func) else {
+            continue;
+        };
+        let stores = ps.get(ccid, p_sym);
+        if stores.is_empty() || stores.len() > MAX_PROP_CHAIN_STORES {
+            continue;
+        }
+        for &(sf, sv) in stores.iter().rev() {
+            parent.work.push((sf, sv, next_depth));
+        }
+        return true;
+    }
+    false
+}
+enum PropStepAction {
+    PushDefs(Vec<(FuncId, ValueId)>, usize),
+    PushChildFrame(NewRecvFrame, (FuncId, Sym, usize)),
+    Fail,
+}
+
+fn classify_new_prop_load(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    lex_stores: &LexStoreIndex,
+    prop_stores: Option<&ClassPropStores>,
+    (func, inner_obj, prop_sym, prop_depth): (FuncId, ValueId, Sym, usize),
+) -> PropStepAction {
+    if let Some(defs) =
+        collect_complete_ns_prop_defs(module, links, prop_stores, func, inner_obj, prop_sym)
+    {
+        return PropStepAction::PushDefs(defs, prop_depth);
+    }
+    let Some(ps) = prop_stores else {
+        return PropStepAction::Fail;
+    };
+    if ps.compatible_sites.is_empty()
+        || prop_depth >= MAX_NEW_PROP_CHAIN_DEPTH
+        || !ps.stored_prop_syms.contains(&prop_sym)
+    {
+        return PropStepAction::Fail;
+    }
+    let next_depth = prop_depth + 1;
+    let caller_cid = resolve_caller_cid(module, links, func);
+    if let SiteResolution::Complete(sites) = resolve_class_or_proto_sites_complete(
+        module,
+        links,
+        lex_stores,
+        Some(ps),
+        func,
+        inner_obj,
+        true,
+    ) && !sites.is_empty()
+    {
+        let stores = ps.collect_site_and_external_stores(caller_cid, &sites, prop_sym);
+        return if stores.is_empty() || stores.len() > MAX_PROP_CHAIN_STORES {
+            PropStepAction::Fail
+        } else {
+            PropStepAction::PushDefs(stores.into_owned(), next_depth)
+        };
+    }
+    let caller_sites = ps.func_class_sites_of(func);
+    if !caller_sites.is_empty()
+        && is_strict_class_self_receiver(
+            module,
+            lex_stores,
+            &ps.is_direct_class_member,
+            &ps.func_class_sites,
+            caller_sites,
+            func,
+            inner_obj,
+        )
+    {
+        let stores = ps.collect_self_and_external_stores(caller_cid, caller_sites, prop_sym);
+        return if stores.is_empty() || stores.len() > MAX_PROP_CHAIN_STORES {
+            PropStepAction::Fail
+        } else {
+            PropStepAction::PushDefs(stores.into_owned(), next_depth)
+        };
+    }
+    PropStepAction::PushChildFrame(
+        NewRecvFrame {
+            work: vec![(func, inner_obj, next_depth)],
+            visited: HashSet::new(),
+            sites: Vec::new(),
+            sites_seen: HashSet::new(),
+            steps: 0,
+            pending_prop: None,
+        },
+        (func, prop_sym, next_depth),
+    )
+}
+
+fn resolve_new_instance_sites_complete(
+    module: &Module,
+    links: Option<&ModuleLinkTable>,
+    lex_stores: &LexStoreIndex,
+    prop_stores: Option<&ClassPropStores>,
+    start_func: FuncId,
+    start_val: ValueId,
+) -> SiteResolution {
+    let mut frames = vec![NewRecvFrame {
+        work: vec![(start_func, start_val, 0)],
+        visited: HashSet::new(),
+        sites: Vec::new(),
+        sites_seen: HashSet::new(),
+        steps: 0,
+        pending_prop: None,
+    }];
+    let mut total_steps = 0usize;
+
+    while let Some(next_item) = frames.last_mut().map(|f| f.work.pop()) {
+        let Some((func, val, prop_depth)) = next_item else {
+            let Some(finished) = frames.pop() else {
+                return SiteResolution::Incomplete;
+            };
+            if frames.is_empty() {
+                return if finished.sites.is_empty() {
+                    SiteResolution::Incomplete
+                } else {
+                    SiteResolution::Complete(finished.sites)
+                };
+            }
+            let (Some(ps), Some(parent)) = (prop_stores, frames.last_mut()) else {
+                return SiteResolution::Incomplete;
+            };
+            let Some((p_func, p_sym, next_depth)) = parent.pending_prop.take() else {
+                return SiteResolution::Incomplete;
+            };
+            let p_cid = resolve_caller_cid(module, links, p_func);
+            let stores: Cow<'_, [(FuncId, ValueId)]> = if !finished.sites.is_empty() {
+                ps.collect_site_and_external_stores(p_cid, &finished.sites, p_sym)
+            } else if let Some(ccid) = p_cid {
+                Cow::Borrowed(ps.get(ccid, p_sym))
+            } else {
+                Cow::Borrowed(&[])
+            };
+            if stores.is_empty() || stores.len() > MAX_PROP_CHAIN_STORES {
+                if !unwind_failed_new_frame(module, links, prop_stores, &mut frames) {
+                    return SiteResolution::Incomplete;
+                }
+            } else {
+                for &(sf, sv) in stores.iter().rev() {
+                    parent.work.push((sf, sv, next_depth));
+                }
+            }
+            continue;
+        };
+
+        total_steps += 1;
+        if total_steps > 128 {
+            return SiteResolution::Incomplete;
+        }
+        let step_ok = frames.last_mut().is_some_and(|top| {
+            top.steps += 1;
+            top.steps <= MAX_NEW_RECEIVER_STEPS
+        });
+        if !step_ok {
+            if !unwind_failed_new_frame(module, links, prop_stores, &mut frames) {
+                return SiteResolution::Incomplete;
+            }
+            continue;
+        }
+        if !frames
+            .last_mut()
+            .is_some_and(|top| top.visited.insert((func, val)))
+        {
+            continue;
+        }
+
+        let mut failed = false;
+        match module.value(val).map(|v| v.def) {
+            Some(ValueDef::Const(cid)) if is_nullish_or_hole_cid(module, cid) => {}
+            Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+                Some(Op::LoadConst(cid)) if is_nullish_or_hole_cid(module, *cid) => {}
+                Some(Op::Call {
+                    callee,
+                    kind: CallKind::New | CallKind::NewSpread,
+                    ..
+                }) => {
+                    if let SiteResolution::Complete(csites) = resolve_class_or_proto_sites_complete(
+                        module,
+                        links,
+                        lex_stores,
+                        prop_stores,
+                        func,
+                        *callee,
+                        false,
+                    ) && !csites.is_empty()
+                        && let Some(top) = frames.last_mut()
+                    {
+                        for s in csites {
+                            push_unique_site(&mut top.sites, &mut top.sites_seen, s);
+                        }
+                    } else {
+                        failed = true;
+                    }
+                }
+                Some(
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
+                ) => {
+                    if let Some(top) = frames.last_mut() {
+                        top.work.push((func, *src, prop_depth));
+                    }
+                }
+                Some(Op::Phi { entries }) if !entries.is_empty() => {
+                    if let Some(top) = frames.last_mut() {
+                        for (_, inc) in entries.iter().rev() {
+                            top.work.push((func, *inc, prop_depth));
+                        }
+                    }
+                }
+                Some(Op::GetLexVar {
+                    level, slot, kind, ..
+                }) => {
+                    let stores =
+                        lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
+                    if stores.is_empty() {
+                        failed = true;
+                    } else if let Some(top) = frames.last_mut() {
+                        for (df, dv) in stores.into_iter().rev() {
+                            top.work.push((df, dv, prop_depth));
+                        }
+                    }
+                }
+                Some(Op::LoadModuleVar { index, kind }) => {
+                    if let Some(defs) = collect_complete_module_var_defs(
+                        module,
+                        links,
+                        func,
+                        *index,
+                        kind.is_local(),
+                    ) && let Some(top) = frames.last_mut()
+                    {
+                        for (df, dv) in defs.into_iter().rev() {
+                            top.work.push((df, dv, prop_depth));
+                        }
+                    } else {
+                        failed = true;
+                    }
+                }
+                Some(Op::LoadProp { object, name }) => {
+                    match classify_new_prop_load(
+                        module,
+                        links,
+                        lex_stores,
+                        prop_stores,
+                        (func, *object, *name, prop_depth),
+                    ) {
+                        PropStepAction::PushDefs(defs, d) => {
+                            if let Some(top) = frames.last_mut() {
+                                for (df, dv) in defs.into_iter().rev() {
+                                    top.work.push((df, dv, d));
+                                }
+                            }
+                        }
+                        PropStepAction::PushChildFrame(child, pending) => {
+                            if let Some(top) = frames.last_mut() {
+                                top.pending_prop = Some(pending);
+                            }
+                            frames.push(child);
+                        }
+                        PropStepAction::Fail => failed = true,
+                    }
+                }
+                _ => failed = true,
+            },
+            _ => failed = true,
+        }
+        if failed && !unwind_failed_new_frame(module, links, prop_stores, &mut frames) {
+            return SiteResolution::Incomplete;
+        }
+    }
+    SiteResolution::Incomplete
+}
+
+fn is_strict_class_self_receiver(
+    module: &Module,
+    lex_stores: &LexStoreIndex,
+    is_direct_class_member: &[bool],
+    func_class_sites: &[Vec<InstId>],
+    target_sites: &[InstId],
+    start_func: FuncId,
+    object: ValueId,
+) -> bool {
+    if target_sites.is_empty() {
+        return false;
+    }
+    let is_member_of_target = |fid: FuncId| -> bool {
+        is_direct_class_member
+            .get(fid.index())
+            .copied()
+            .unwrap_or(false)
+            && func_class_sites
+                .get(fid.index())
+                .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|s| target_sites.contains(s)))
+    };
+    let in_target_scope = |fid: FuncId| -> bool {
+        func_class_sites
+            .get(fid.index())
+            .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|s| target_sites.contains(s)))
+    };
+
+    let mut stack = vec![(start_func, object)];
+    let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
+    let mut steps = 0usize;
+    let mut saw_this = false;
+
+    while let Some((cur_fid, cur_val)) = stack.pop() {
+        steps += 1;
+        if steps > MAX_STRICT_SELF_STEPS {
+            return false;
+        }
+        let v = peel_movs_fast(module, cur_val);
+        if !visited.insert((cur_fid, v)) {
+            continue;
+        }
+        if is_member_of_target(cur_fid) {
+            let Some(fd) = module.func(cur_fid) else {
+                return false;
+            };
+            let this_idx = erek_ir::frame::this_param_index(module, fd);
+            let this_vid = this_idx.and_then(|idx| fd.params.get(idx).copied());
+            if this_vid == Some(v) {
+                saw_this = true;
+                continue;
+            }
+            if this_idx.is_none()
+                && !fd.frame_abi.explicit
+                && matches!(module.value(v).map(|val| val.def), Some(ValueDef::Param(0)))
+            {
+                saw_this = true;
+                continue;
+            }
+        }
+        let Some(val) = module.value(v) else {
+            return false;
+        };
+        match val.def {
+            ValueDef::Const(cid) if is_nullish_or_hole_cid(module, cid) => {}
+            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
+                Some(Op::LoadConst(cid)) if is_nullish_or_hole_cid(module, *cid) => {}
+                Some(Op::Call {
+                    kind:
+                        CallKind::Super
+                        | CallKind::SuperForwardAllArgs
+                        | CallKind::SuperSpread
+                        | CallKind::SuperArrow,
+                    ..
+                }) if in_target_scope(cur_fid) => {
+                    saw_this = true;
+                }
+                Some(
+                    Op::ThrowUndefinedIfHole { value: inner, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: inner, .. },
+                ) => {
+                    stack.push((cur_fid, *inner));
+                }
+                Some(Op::Phi { entries }) if !entries.is_empty() => {
+                    for (_, inc) in entries.iter().rev() {
+                        stack.push((cur_fid, *inc));
+                    }
+                }
+                Some(Op::GetLexVar {
+                    level, slot, kind, ..
+                }) => {
+                    let stores =
+                        lex_stores.lookup_stores(cur_fid, iid, u32::from(*level), *slot, *kind);
+                    if stores.is_empty() {
+                        if in_target_scope(cur_fid) && !is_member_of_target(cur_fid) {
+                            saw_this = true;
+                            continue;
+                        }
+                        return false;
+                    }
+                    for (df, dv) in stores.into_iter().rev() {
+                        stack.push((df, dv));
+                    }
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    saw_this
 }
 
 #[inline]
@@ -225,7 +2226,7 @@ pub fn callee_name_candidates_with_links_and_rules(
     callee: ValueId,
 ) -> Vec<String> {
     if name_rules.is_some() {
-        let ps = ClassPropStores::build(module);
+        let ps = ClassPropStores::build_with_links(module, links);
         return callee_name_candidates_indexed_with_rules(
             module,
             links,
@@ -350,10 +2351,11 @@ pub fn quick_callee_leaf_sym_with_rules(
                     if may_be_module_namespace_object(module, links, prop_stores, caller, *object) {
                         return None;
                     }
-                    let cid = links
-                        .func_class(caller)
-                        .or_else(|| module.func(caller).map(|f| f.class_id))?;
-                    if !prop_stores.get(cid, *name).is_empty() {
+                    if links.func_class(caller).is_none() && module.func(caller).is_none() {
+                        return None;
+                    }
+                    if prop_stores.has_stores_for_load(module, Some(links), caller, *object, *name)
+                    {
                         return None;
                     }
                     return Some(*name);
@@ -782,14 +2784,14 @@ fn resolve_iterative(
                                 push_unique(out, prop_ty.to_owned());
                             }
                         }
-                    } else if name_rules.is_some()
-                        && let Some(cid) = links
-                            .and_then(|l| l.func_class(func))
-                            .or_else(|| module.func(func).map(|f| f.class_id))
-                    {
+                    } else if name_rules.is_some() {
                         let stores: Vec<(FuncId, ValueId)> = match prop_stores {
-                            Some(ps) => ps.get(cid, name).to_vec(),
-                            None => scan_class_prop_stores(module, cid, name),
+                            Some(ps) => ps
+                                .stores_for_load(module, links, func, object, name)
+                                .into_owned(),
+                            None => resolve_caller_cid(module, links, func)
+                                .map(|cid| scan_class_prop_stores(module, cid, name))
+                                .unwrap_or_default(),
                         };
                         for (mfid, val) in stores.into_iter().rev() {
                             stack.push(ResolveStep::StartSdkStore {
@@ -1018,14 +3020,45 @@ fn init_param_sdk_receivers(
     let mut raw_map: HashMap<(FuncId, ValueId), Vec<String>> = HashMap::new();
     let mut dirty_funcs: HashSet<FuncId> = HashSet::new();
     let mut dirty_classes: HashSet<ClassId> = HashSet::new();
+    let mut dirty_class_sites: HashSet<InstId> = HashSet::new();
+    let mark_cb_dirty = |cb_fid: FuncId,
+                         next_funcs: &mut HashSet<FuncId>,
+                         next_classes: &mut HashSet<ClassId>,
+                         next_sites: &mut HashSet<InstId>| {
+        next_funcs.insert(cb_fid);
+        if let Some(cid) = func_cid(cb_fid) {
+            next_classes.insert(cid);
+        }
+        for &cs in ps
+            .func_store_sites_of(cb_fid)
+            .iter()
+            .chain(ps.func_class_sites_of(cb_fid).iter())
+        {
+            for &compat in ps.compatible_sites_of(cs) {
+                next_sites.insert(compat);
+            }
+        }
+    };
     let max_rounds = 8usize;
     for round in 0..max_rounds {
         let mut next_dirty_funcs: HashSet<FuncId> = HashSet::new();
         let mut next_dirty_classes: HashSet<ClassId> = HashSet::new();
+        let mut next_dirty_class_sites: HashSet<InstId> = HashSet::new();
         for site in &sites {
             if round > 0
                 && !dirty_funcs.contains(&site.caller)
                 && !func_cid(site.caller).is_some_and(|cid| dirty_classes.contains(&cid))
+                && !ps
+                    .func_class_sites_of(site.caller)
+                    .iter()
+                    .any(|s| dirty_class_sites.contains(s))
+                && !ps.func_new_sites_of(site.caller).iter().any(|s| {
+                    dirty_class_sites.contains(s)
+                        || ps
+                            .site_owner_cid
+                            .get(s)
+                            .is_some_and(|scid| dirty_classes.contains(scid))
+                })
             {
                 continue;
             }
@@ -1067,10 +3100,12 @@ fn init_param_sdk_receivers(
                             let prev_len = vec.len();
                             push_unique(vec, ret_ty.to_owned());
                             if vec.len() != prev_len {
-                                next_dirty_funcs.insert(cb_fid);
-                                if let Some(cid) = func_cid(cb_fid) {
-                                    next_dirty_classes.insert(cid);
-                                }
+                                mark_cb_dirty(
+                                    cb_fid,
+                                    &mut next_dirty_funcs,
+                                    &mut next_dirty_classes,
+                                    &mut next_dirty_class_sites,
+                                );
                             }
                         }
                     }
@@ -1094,10 +3129,12 @@ fn init_param_sdk_receivers(
                             let prev_len = vec.len();
                             push_unique(vec, cand.clone());
                             if vec.len() != prev_len {
-                                next_dirty_funcs.insert(cb_fid);
-                                if let Some(cid) = func_cid(cb_fid) {
-                                    next_dirty_classes.insert(cid);
-                                }
+                                mark_cb_dirty(
+                                    cb_fid,
+                                    &mut next_dirty_funcs,
+                                    &mut next_dirty_classes,
+                                    &mut next_dirty_class_sites,
+                                );
                             }
                         }
                     }
@@ -1116,6 +3153,7 @@ fn init_param_sdk_receivers(
         ps.callee_memo.borrow_mut().clear();
         dirty_funcs = next_dirty_funcs;
         dirty_classes = next_dirty_classes;
+        dirty_class_sites = next_dirty_class_sites;
     }
 }
 
@@ -3358,6 +5396,1665 @@ mod tests {
             BYSTANDER_QUERIES.load(Ordering::Relaxed),
             1,
             "non-dirty bystander caller must be inspected only in round 0"
+        );
+    }
+
+    #[test]
+    fn same_record_sibling_define_class_disambiguation_and_non_this_param_isolation() {
+        #[derive(Debug)]
+        struct SiblingRules;
+
+        impl PlatformNameRules for SiblingRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                match callee_cand {
+                    "sdkA.createClient" => Some("@ext.net.ClientA"),
+                    "sdkB.createClient" => Some("@ext.net.ClientB"),
+                    _ => None,
+                }
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("@ext.")
+            }
+        }
+
+        static SIB_RULES: SiblingRules = SiblingRules;
+
+        let mut m = Module::new();
+        let d0 = m.sym.intern("Lsame_rec;");
+        let n0 = m.sym.intern("same_rec");
+        let mut c0 = ClassData::new(d0, n0);
+        c0.role = ClassRole::ModuleRecord;
+        m.classes.push(c0);
+
+        let make_fn = |m: &mut Module, name: &str, visible_formals: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+            fd.modifiers = Modifiers::PUBLIC;
+            fd.blocks.push(bid);
+            for i in 0..(3 + visible_formals) {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            (fid, bid)
+        };
+
+        let s_sdk_a = m.sym.intern("sdkA");
+        let s_sdk_b = m.sym.intern("sdkB");
+        let s_create = m.sym.intern("createClient");
+        let s_a = m.sym.intern("a");
+        let s_f = m.sym.intern("f");
+        let s_send = m.sym.intern("send");
+        let s_method_a = m.sym.intern("runA");
+        let s_method_b = m.sym.intern("runB");
+
+        let (f_direct, b_direct) = make_fn(&mut m, "directCallable", 0);
+        emit_void(&mut m, b_direct, Op::Return { value: None });
+
+        // ClassA: stores `this.a = sdkA.createClient()` and `this.f = directCallable`.
+        let (f_ctor_a, b_ctor_a) = make_fn(&mut m, "ClassA_ctor", 0);
+        let this_ctor_a = m.functions[f_ctor_a.index()].params[2];
+        let v_ga = emit_val(
+            &mut m,
+            b_ctor_a,
+            Op::TryGetGlobal {
+                name: s_sdk_a,
+                default: None,
+            },
+        );
+        let v_ca_fn = emit_val(
+            &mut m,
+            b_ctor_a,
+            Op::LoadProp {
+                object: v_ga,
+                name: s_create,
+            },
+        );
+        let v_client_a = emit_val(
+            &mut m,
+            b_ctor_a,
+            Op::Call {
+                callee: v_ca_fn,
+                this: Some(v_ga),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_ctor_a,
+            Op::StoreProp {
+                object: this_ctor_a,
+                name: s_a,
+                value: v_client_a,
+            },
+        );
+        let v_df_direct = emit_val(
+            &mut m,
+            b_ctor_a,
+            Op::DefineFunc {
+                body: f_direct,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_ctor_a,
+            Op::StoreProp {
+                object: this_ctor_a,
+                name: s_f,
+                value: v_df_direct,
+            },
+        );
+        emit_void(&mut m, b_ctor_a, Op::Return { value: None });
+
+        // ClassA.runA(cbObj): reads `this.a.send`, `this.f`, `cbObj.a.send`, and `cbObj.f`.
+        let (f_run_a, b_run_a) = make_fn(&mut m, "ClassA_runA", 1);
+        let this_run_a = m.functions[f_run_a.index()].params[2];
+        let cb_obj_a = m.functions[f_run_a.index()].params[3];
+        let v_this_a = emit_val(
+            &mut m,
+            b_run_a,
+            Op::LoadProp {
+                object: this_run_a,
+                name: s_a,
+            },
+        );
+        let v_this_a_send = emit_val(
+            &mut m,
+            b_run_a,
+            Op::LoadProp {
+                object: v_this_a,
+                name: s_send,
+            },
+        );
+        let v_this_a_f = emit_val(
+            &mut m,
+            b_run_a,
+            Op::LoadProp {
+                object: this_run_a,
+                name: s_f,
+            },
+        );
+        let v_cb_a = emit_val(
+            &mut m,
+            b_run_a,
+            Op::LoadProp {
+                object: cb_obj_a,
+                name: s_a,
+            },
+        );
+        let v_cb_a_send = emit_val(
+            &mut m,
+            b_run_a,
+            Op::LoadProp {
+                object: v_cb_a,
+                name: s_send,
+            },
+        );
+        let v_cb_a_f = emit_val(
+            &mut m,
+            b_run_a,
+            Op::LoadProp {
+                object: cb_obj_a,
+                name: s_f,
+            },
+        );
+        emit_void(&mut m, b_run_a, Op::Return { value: None });
+
+        // ClassB: sibling class in `ClassId(0)` storing `this.a = sdkB.createClient()`.
+        let (f_ctor_b, b_ctor_b) = make_fn(&mut m, "ClassB_ctor", 0);
+        let this_ctor_b = m.functions[f_ctor_b.index()].params[2];
+        let v_gb = emit_val(
+            &mut m,
+            b_ctor_b,
+            Op::TryGetGlobal {
+                name: s_sdk_b,
+                default: None,
+            },
+        );
+        let v_cb_fn = emit_val(
+            &mut m,
+            b_ctor_b,
+            Op::LoadProp {
+                object: v_gb,
+                name: s_create,
+            },
+        );
+        let v_client_b = emit_val(
+            &mut m,
+            b_ctor_b,
+            Op::Call {
+                callee: v_cb_fn,
+                this: Some(v_gb),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_ctor_b,
+            Op::StoreProp {
+                object: this_ctor_b,
+                name: s_a,
+                value: v_client_b,
+            },
+        );
+        emit_void(&mut m, b_ctor_b, Op::Return { value: None });
+
+        let (f_run_b, b_run_b) = make_fn(&mut m, "ClassB_runB", 0);
+        let this_run_b = m.functions[f_run_b.index()].params[2];
+        let v_this_b = emit_val(
+            &mut m,
+            b_run_b,
+            Op::LoadProp {
+                object: this_run_b,
+                name: s_a,
+            },
+        );
+        let v_this_b_send = emit_val(
+            &mut m,
+            b_run_b,
+            Op::LoadProp {
+                object: v_this_b,
+                name: s_send,
+            },
+        );
+        let v_this_b_f = emit_val(
+            &mut m,
+            b_run_b,
+            Op::LoadProp {
+                object: this_run_b,
+                name: s_f,
+            },
+        );
+        emit_void(&mut m, b_run_b, Op::Return { value: None });
+
+        // Standalone function in `ClassId(0)` outside both `DefineClass` sites.
+        let (f_standalone, b_standalone) = make_fn(&mut m, "standaloneHelper", 1);
+        let this_standalone = m.functions[f_standalone.index()].params[2];
+        let cb_standalone = m.functions[f_standalone.index()].params[3];
+        let v_st_this_a = emit_val(
+            &mut m,
+            b_standalone,
+            Op::LoadProp {
+                object: this_standalone,
+                name: s_a,
+            },
+        );
+        let v_st_this_send = emit_val(
+            &mut m,
+            b_standalone,
+            Op::LoadProp {
+                object: v_st_this_a,
+                name: s_send,
+            },
+        );
+        let v_st_cb_a = emit_val(
+            &mut m,
+            b_standalone,
+            Op::LoadProp {
+                object: cb_standalone,
+                name: s_a,
+            },
+        );
+        let v_st_cb_send = emit_val(
+            &mut m,
+            b_standalone,
+            Op::LoadProp {
+                object: v_st_cb_a,
+                name: s_send,
+            },
+        );
+        emit_void(&mut m, b_standalone, Op::Return { value: None });
+
+        // Module init emitting `DefineClass` for `ClassA` and `ClassB`.
+        let (f_main, b_main) = make_fn(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        let c_str_ma = m.consts.push(Const::String(s_method_a));
+        let c_mref_ma = m.consts.push(Const::MethodRef {
+            func: f_run_a,
+            kind: erek_ir::LitMethodKind::Method,
+        });
+        let c_cnt_1 = m.consts.push(Const::Int32(1));
+        let members_a = m
+            .consts
+            .push(Const::ArrayLiteral(vec![c_str_ma, c_mref_ma, c_cnt_1]));
+        let _cls_a = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_ctor_a,
+                heritage: None,
+                members: members_a,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+
+        let c_str_mb = m.consts.push(Const::String(s_method_b));
+        let c_mref_mb = m.consts.push(Const::MethodRef {
+            func: f_run_b,
+            kind: erek_ir::LitMethodKind::Method,
+        });
+        let members_b = m
+            .consts
+            .push(Const::ArrayLiteral(vec![c_str_mb, c_mref_mb, c_cnt_1]));
+        let _cls_b = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_ctor_b,
+                heritage: None,
+                members: members_b,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+
+        // Legacy raw record-level `get(ClassId(0), "a")` still reports both stores.
+        assert_eq!(ps.get(ClassId::new(0), s_a).len(), 2);
+
+        // `ClassA` sees ONLY `ClientA`; `ClassB` sees ONLY `ClientB`.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&SIB_RULES),
+                f_run_a,
+                v_this_a_send,
+            ),
+            vec!["@ext.net.ClientA.send".to_owned()]
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&SIB_RULES),
+                f_run_b,
+                v_this_b_send,
+            ),
+            vec!["@ext.net.ClientB.send".to_owned()]
+        );
+
+        // Non-`this` formal parameter `cbObj` (`Param(3)`) in `ClassA` soundly falls back
+        // to the record-wide union (`by_class_prop`), while `ClassB`'s `this.f` stays disjoint.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&SIB_RULES),
+                f_run_a,
+                v_cb_a_send,
+            ),
+            vec![
+                "@ext.net.ClientA.send".to_owned(),
+                "@ext.net.ClientB.send".to_owned(),
+            ]
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(
+                &m,
+                &links,
+                &ps,
+                Some(&SIB_RULES),
+                f_run_a,
+                v_this_a_f
+            ),
+            None
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(&m, &links, &ps, Some(&SIB_RULES), f_run_a, v_cb_a_f),
+            None
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(
+                &m,
+                &links,
+                &ps,
+                Some(&SIB_RULES),
+                f_run_b,
+                v_this_b_f
+            ),
+            Some(s_f)
+        );
+
+        // Standalone function outside `DefineClass` (Repro D) soundly falls back to `by_class_prop`.
+        let both_cands = vec![
+            "@ext.net.ClientA.send".to_owned(),
+            "@ext.net.ClientB.send".to_owned(),
+        ];
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&SIB_RULES),
+                f_standalone,
+                v_st_this_send,
+            ),
+            both_cands
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&SIB_RULES),
+                f_standalone,
+                v_st_cb_send,
+            ),
+            both_cands
+        );
+    }
+
+    #[test]
+    fn cross_record_inheritance_disambiguates_siblings_resolves_new_and_propagates_callbacks() {
+        #[derive(Debug)]
+        struct CrossClassRules;
+
+        impl PlatformNameRules for CrossClassRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                match callee_cand {
+                    "baseSdk.createClient" => Some("@ext.net.BaseClient"),
+                    "altSdk.createClient" => Some("@ext.net.AltClient"),
+                    "subSdk.createClient" => Some("@ext.net.SubClient"),
+                    "otherSdk.createClient" => Some("@ext.net.OtherSubClient"),
+                    "@sdk.hop.open0" => Some("@sdk.hop.H0"),
+                    "@sdk.hop.H0.open1" => Some("@sdk.hop.H1"),
+                    _ => None,
+                }
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("@ext.") || cand.starts_with("@sdk.")
+            }
+        }
+
+        static CROSS_RULES: CrossClassRules = CrossClassRules;
+
+        let mut m = Module::new();
+
+        // Record 0 (`./base_mod`): exports `BaseWidget` and `ImportedService`.
+        let d0 = m.sym.intern("Lapp/src/base_mod;");
+        let n0 = m.sym.intern("app/src/base_mod");
+        let s_base_cls = m.sym.intern("BaseWidget");
+        let s_imp_svc = m.sym.intern("ImportedService");
+        let s_req_hop = m.sym.intern("@sdk.hop");
+        let s_open0 = m.sym.intern("open0");
+        let mut c0 = ClassData::new(d0, n0);
+        c0.role = ClassRole::ModuleRecord;
+        m.classes.push(c0);
+        m.add_module_record(ModuleRecord {
+            name: n0,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_open0,
+                    import_name: s_open0,
+                    module_request: s_req_hop,
+                }],
+                exports: vec![
+                    ExportDecl::Local {
+                        export_name: s_base_cls,
+                        local_name: s_base_cls,
+                    },
+                    ExportDecl::Local {
+                        export_name: s_imp_svc,
+                        local_name: s_imp_svc,
+                    },
+                ],
+                module_requests: vec![ModuleRequest {
+                    specifier: s_req_hop,
+                    lazy: false,
+                }],
+            }),
+        });
+
+        // Record 1 (`./sub_mod`): imports `BaseWidget` from `./base_mod`, defines `SubWidget` & `SubOther`.
+        let d1 = m.sym.intern("Lapp/src/sub_mod;");
+        let n1 = m.sym.intern("app/src/sub_mod");
+        let s_req_base = m.sym.intern("./base_mod");
+        let mut c1 = ClassData::new(d1, n1);
+        c1.role = ClassRole::ModuleRecord;
+        m.classes.push(c1);
+        m.add_module_record(ModuleRecord {
+            name: n1,
+            owner_class: Some(ClassId::new(1)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_base_cls,
+                    import_name: s_base_cls,
+                    module_request: s_req_base,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: s_req_base,
+                    lazy: false,
+                }],
+            }),
+        });
+
+        // Record 2 (`./consumer_mod`): imports `ImportedService` from `./base_mod`, calls `new ImportedService().a.send()`.
+        let d2 = m.sym.intern("Lapp/src/consumer_mod;");
+        let n2 = m.sym.intern("app/src/consumer_mod");
+        let mut c2 = ClassData::new(d2, n2);
+        c2.role = ClassRole::ModuleRecord;
+        m.classes.push(c2);
+        m.add_module_record(ModuleRecord {
+            name: n2,
+            owner_class: Some(ClassId::new(2)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: s_imp_svc,
+                    import_name: s_imp_svc,
+                    module_request: s_req_base,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: s_req_base,
+                    lazy: false,
+                }],
+            }),
+        });
+
+        let make_fn_in =
+            |m: &mut Module, cid: ClassId, name: &str, visible_formals: u16| -> (FuncId, BlockId) {
+                let sym = m.sym.intern(name);
+                let bid = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block::default());
+                let fid = FuncId::new(m.functions.len() as u32);
+                let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+                fd.modifiers = Modifiers::PUBLIC;
+                fd.blocks.push(bid);
+                for i in 0..(3 + visible_formals) {
+                    let pv = ValueId::new(m.values.len() as u32);
+                    m.values.push(Value {
+                        def: ValueDef::Param(i),
+                        ty: Ty::Any,
+                    });
+                    fd.params.push(pv);
+                }
+                m.functions.push(fd);
+                m.classes[cid.index()].methods.push(fid);
+                (fid, bid)
+            };
+
+        let s_base_sdk = m.sym.intern("baseSdk");
+        let s_alt_sdk = m.sym.intern("altSdk");
+        let s_sub_sdk = m.sym.intern("subSdk");
+        let s_other_sdk = m.sym.intern("otherSdk");
+        let s_create = m.sym.intern("createClient");
+        let s_a = m.sym.intern("a");
+        let s_f = m.sym.intern("f");
+        let s_sub_client = m.sym.intern("subClient");
+        let s_cb_handle = m.sym.intern("cbHandle");
+        let s_open1 = m.sym.intern("open1");
+        let s_finish = m.sym.intern("finish");
+        let s_send = m.sym.intern("send");
+        let s_tmpl = m.sym.intern("templateRun");
+        let s_sub_run = m.sym.intern("subRun");
+
+        // --- Record 0 (`BaseWidget` & `ImportedService`) ---
+        let (f_direct, b_direct) = make_fn_in(&mut m, ClassId::new(0), "directFn", 0);
+        emit_void(&mut m, b_direct, Op::Return { value: None });
+
+        // Callback inside `BaseWidget` ctor: `(err, h0) => { this.cbHandle = h0; }`
+        let (f_base_cb, b_base_cb) = make_fn_in(&mut m, ClassId::new(0), "base_open0_cb", 2);
+        let p_h0 = m.functions[f_base_cb.index()].params[4];
+        let v_cb_lex_this = emit_val(
+            &mut m,
+            b_base_cb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_base_cb,
+            Op::StoreProp {
+                object: v_cb_lex_this,
+                name: s_cb_handle,
+                value: p_h0,
+            },
+        );
+        emit_void(&mut m, b_base_cb, Op::Return { value: None });
+
+        let (f_base_ctor, b_base_ctor) = make_fn_in(&mut m, ClassId::new(0), "BaseWidget_ctor", 0);
+        let this_base_ctor = m.functions[f_base_ctor.index()].params[2];
+        let v_g_base = emit_val(
+            &mut m,
+            b_base_ctor,
+            Op::TryGetGlobal {
+                name: s_base_sdk,
+                default: None,
+            },
+        );
+        let v_create_base = emit_val(
+            &mut m,
+            b_base_ctor,
+            Op::LoadProp {
+                object: v_g_base,
+                name: s_create,
+            },
+        );
+        let v_base_client = emit_val(
+            &mut m,
+            b_base_ctor,
+            Op::Call {
+                callee: v_create_base,
+                this: Some(v_g_base),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_base_ctor,
+            Op::StoreProp {
+                object: this_base_ctor,
+                name: s_a,
+                value: v_base_client,
+            },
+        );
+        let df_direct = emit_val(
+            &mut m,
+            b_base_ctor,
+            Op::DefineFunc {
+                body: f_direct,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_base_ctor,
+            Op::StoreProp {
+                object: this_base_ctor,
+                name: s_f,
+                value: df_direct,
+            },
+        );
+        let v_open0 = emit_val(
+            &mut m,
+            b_base_ctor,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let df_base_cb = emit_val(
+            &mut m,
+            b_base_ctor,
+            Op::DefineFunc {
+                body: f_base_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_base_ctor,
+            Op::Call {
+                callee: v_open0,
+                this: None,
+                args: vec![df_base_cb],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_base_ctor, Op::Return { value: None });
+
+        // Base template method reading subclass-stored `this.subClient.send()`.
+        let (f_base_tmpl, b_base_tmpl) = make_fn_in(&mut m, ClassId::new(0), "templateRun", 0);
+        let this_base_tmpl = m.functions[f_base_tmpl.index()].params[2];
+        let v_tmpl_sc = emit_val(
+            &mut m,
+            b_base_tmpl,
+            Op::LoadProp {
+                object: this_base_tmpl,
+                name: s_sub_client,
+            },
+        );
+        let v_tmpl_send = emit_val(
+            &mut m,
+            b_base_tmpl,
+            Op::LoadProp {
+                object: v_tmpl_sc,
+                name: s_send,
+            },
+        );
+        emit_void(&mut m, b_base_tmpl, Op::Return { value: None });
+
+        // `ImportedService` in Record 0: stores `this.a = altSdk.createClient()`.
+        let (f_svc_ctor, b_svc_ctor) =
+            make_fn_in(&mut m, ClassId::new(0), "ImportedService_ctor", 0);
+        let this_svc = m.functions[f_svc_ctor.index()].params[2];
+        let v_g_alt = emit_val(
+            &mut m,
+            b_svc_ctor,
+            Op::TryGetGlobal {
+                name: s_alt_sdk,
+                default: None,
+            },
+        );
+        let v_create_alt = emit_val(
+            &mut m,
+            b_svc_ctor,
+            Op::LoadProp {
+                object: v_g_alt,
+                name: s_create,
+            },
+        );
+        let v_alt_client = emit_val(
+            &mut m,
+            b_svc_ctor,
+            Op::Call {
+                callee: v_create_alt,
+                this: Some(v_g_alt),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_svc_ctor,
+            Op::StoreProp {
+                object: this_svc,
+                name: s_a,
+                value: v_alt_client,
+            },
+        );
+        emit_void(&mut m, b_svc_ctor, Op::Return { value: None });
+
+        let (f_m0, b_m0) = make_fn_in(&mut m, ClassId::new(0), "func_main_0", 0);
+        m.functions[f_m0.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_m0);
+
+        let c_str_tmpl = m.consts.push(Const::String(s_tmpl));
+        let c_mref_tmpl = m.consts.push(Const::MethodRef {
+            func: f_base_tmpl,
+            kind: erek_ir::LitMethodKind::Method,
+        });
+        let c_cnt_1 = m.consts.push(Const::Int32(1));
+        let c_cnt_0 = m.consts.push(Const::Int32(0));
+        let members_base =
+            m.consts
+                .push(Const::ArrayLiteral(vec![c_str_tmpl, c_mref_tmpl, c_cnt_1]));
+        let members_empty = m.consts.push(Const::ArrayLiteral(vec![c_cnt_0]));
+
+        let v_cls_base = emit_val(
+            &mut m,
+            b_m0,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_base_ctor,
+                heritage: None,
+                members: members_base,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        emit_void(
+            &mut m,
+            b_m0,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_cls_base,
+            },
+        );
+        let v_cls_svc = emit_val(
+            &mut m,
+            b_m0,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_svc_ctor,
+                heritage: None,
+                members: members_empty,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        emit_void(
+            &mut m,
+            b_m0,
+            Op::StoreModuleVar {
+                index: 1,
+                value: v_cls_svc,
+            },
+        );
+        emit_void(&mut m, b_m0, Op::Return { value: None });
+
+        // --- Record 1 (`SubWidget extends BaseWidget` & `SubOther extends BaseWidget`) ---
+        let (f_sub_ctor, b_sub_ctor) = make_fn_in(&mut m, ClassId::new(1), "SubWidget_ctor", 0);
+        let f_sub_ctor_param0 = m.functions[f_sub_ctor.index()].params[0];
+        let v_super_this = emit_val(
+            &mut m,
+            b_sub_ctor,
+            Op::Call {
+                callee: f_sub_ctor_param0,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Super,
+            },
+        );
+        let v_g_sub = emit_val(
+            &mut m,
+            b_sub_ctor,
+            Op::TryGetGlobal {
+                name: s_sub_sdk,
+                default: None,
+            },
+        );
+        let v_create_sub = emit_val(
+            &mut m,
+            b_sub_ctor,
+            Op::LoadProp {
+                object: v_g_sub,
+                name: s_create,
+            },
+        );
+        let v_sub_client_val = emit_val(
+            &mut m,
+            b_sub_ctor,
+            Op::Call {
+                callee: v_create_sub,
+                this: Some(v_g_sub),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_sub_ctor,
+            Op::StoreProp {
+                object: v_super_this,
+                name: s_sub_client,
+                value: v_sub_client_val,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_sub_ctor,
+            Op::Return {
+                value: Some(v_super_this),
+            },
+        );
+
+        // Nested arrow inside `SubWidget.subRun` reading `lex_this.a.send()`.
+        let (f_sub_arrow, b_sub_arrow) = make_fn_in(&mut m, ClassId::new(1), "sub_arrow", 0);
+        let v_arrow_this = emit_val(
+            &mut m,
+            b_sub_arrow,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let v_arrow_a = emit_val(
+            &mut m,
+            b_sub_arrow,
+            Op::LoadProp {
+                object: v_arrow_this,
+                name: s_a,
+            },
+        );
+        let v_arrow_a_send = emit_val(
+            &mut m,
+            b_sub_arrow,
+            Op::LoadProp {
+                object: v_arrow_a,
+                name: s_send,
+            },
+        );
+        emit_void(&mut m, b_sub_arrow, Op::Return { value: None });
+
+        // Callback in `SubWidget.subRun`: `this.cbHandle.open1((err, h1) => h1.finish())`.
+        let (f_sub_cb, b_sub_cb) = make_fn_in(&mut m, ClassId::new(1), "sub_open1_cb", 2);
+        let p_h1 = m.functions[f_sub_cb.index()].params[4];
+        let v_h1_finish = emit_val(
+            &mut m,
+            b_sub_cb,
+            Op::LoadProp {
+                object: p_h1,
+                name: s_finish,
+            },
+        );
+        emit_void(&mut m, b_sub_cb, Op::Return { value: None });
+
+        let (f_sub_run, b_sub_run) = make_fn_in(&mut m, ClassId::new(1), "subRun", 0);
+        let this_sub_run = m.functions[f_sub_run.index()].params[2];
+        let v_sub_a = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: this_sub_run,
+                name: s_a,
+            },
+        );
+        let v_sub_a_send = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: v_sub_a,
+                name: s_send,
+            },
+        );
+        let v_sub_f = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: this_sub_run,
+                name: s_f,
+            },
+        );
+        let v_sub_own_sc = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: this_sub_run,
+                name: s_sub_client,
+            },
+        );
+        let v_sub_own_sc_send = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: v_sub_own_sc,
+                name: s_send,
+            },
+        );
+        let _df_arrow = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::DefineFunc {
+                body: f_sub_arrow,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let v_sub_cbh = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: this_sub_run,
+                name: s_cb_handle,
+            },
+        );
+        let v_sub_open1 = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::LoadProp {
+                object: v_sub_cbh,
+                name: s_open1,
+            },
+        );
+        let df_sub_cb = emit_val(
+            &mut m,
+            b_sub_run,
+            Op::DefineFunc {
+                body: f_sub_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_sub_run,
+            Op::Call {
+                callee: v_sub_open1,
+                this: Some(v_sub_cbh),
+                args: vec![df_sub_cb],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_sub_run, Op::Return { value: None });
+
+        // Sibling subclass `SubOther extends BaseWidget` storing `this.subClient = otherSdk.createClient()`.
+        let (f_other_ctor, b_other_ctor) = make_fn_in(&mut m, ClassId::new(1), "SubOther_ctor", 0);
+        let this_other = m.functions[f_other_ctor.index()].params[2];
+        let v_g_other = emit_val(
+            &mut m,
+            b_other_ctor,
+            Op::TryGetGlobal {
+                name: s_other_sdk,
+                default: None,
+            },
+        );
+        let v_create_other = emit_val(
+            &mut m,
+            b_other_ctor,
+            Op::LoadProp {
+                object: v_g_other,
+                name: s_create,
+            },
+        );
+        let v_other_client = emit_val(
+            &mut m,
+            b_other_ctor,
+            Op::Call {
+                callee: v_create_other,
+                this: Some(v_g_other),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_other_ctor,
+            Op::StoreProp {
+                object: this_other,
+                name: s_sub_client,
+                value: v_other_client,
+            },
+        );
+        emit_void(&mut m, b_other_ctor, Op::Return { value: None });
+
+        let (f_m1, b_m1) = make_fn_in(&mut m, ClassId::new(1), "func_main_0", 0);
+        m.functions[f_m1.index()].role = FuncRole::ModuleInit;
+        m.module_records[1].entry_func = Some(f_m1);
+        let v_imp_base = emit_val(
+            &mut m,
+            b_m1,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let c_str_sub_run = m.consts.push(Const::String(s_sub_run));
+        let c_mref_sub_run = m.consts.push(Const::MethodRef {
+            func: f_sub_run,
+            kind: erek_ir::LitMethodKind::Method,
+        });
+        let members_sub = m.consts.push(Const::ArrayLiteral(vec![
+            c_str_sub_run,
+            c_mref_sub_run,
+            c_cnt_1,
+        ]));
+        let _v_cls_sub = emit_val(
+            &mut m,
+            b_m1,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_sub_ctor,
+                heritage: Some(v_imp_base),
+                members: members_sub,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let _v_cls_other = emit_val(
+            &mut m,
+            b_m1,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_other_ctor,
+                heritage: Some(v_imp_base),
+                members: members_empty,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        emit_void(&mut m, b_m1, Op::Return { value: None });
+
+        // --- Record 2 (`new ImportedService().a.send()`) ---
+        let (f_m2, b_m2) = make_fn_in(&mut m, ClassId::new(2), "func_main_0", 0);
+        m.functions[f_m2.index()].role = FuncRole::ModuleInit;
+        m.module_records[2].entry_func = Some(f_m2);
+        let v_imp_svc = emit_val(
+            &mut m,
+            b_m2,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let v_new_svc = emit_val(
+            &mut m,
+            b_m2,
+            Op::Call {
+                callee: v_imp_svc,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let v_new_svc_a = emit_val(
+            &mut m,
+            b_m2,
+            Op::LoadProp {
+                object: v_new_svc,
+                name: s_a,
+            },
+        );
+        let v_new_svc_send = emit_val(
+            &mut m,
+            b_m2,
+            Op::LoadProp {
+                object: v_new_svc_a,
+                name: s_send,
+            },
+        );
+        emit_void(&mut m, b_m2, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+
+        // 1. `SubWidget` reads `BaseWidget`-stored `this.a.send()` in method AND nested arrow closure,
+        //    without leaking `ImportedService`'s `AltClient`.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&CROSS_RULES),
+                f_sub_run,
+                v_sub_a_send,
+            ),
+            vec!["@ext.net.BaseClient.send".to_owned()]
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&CROSS_RULES),
+                f_sub_arrow,
+                v_arrow_a_send,
+            ),
+            vec!["@ext.net.BaseClient.send".to_owned()]
+        );
+
+        // 2. `quick_callee_leaf_sym_with_rules` returns `None` on `SubWidget`'s `this.f`
+        //    because `BaseWidget` stored callable `this.f = directFn` in another record!
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(
+                &m,
+                &links,
+                &ps,
+                Some(&CROSS_RULES),
+                f_sub_run,
+                v_sub_f
+            ),
+            None
+        );
+
+        // 3. Sibling subclasses remain disjoint (`SubWidget` sees `SubClient`, never `OtherSubClient`),
+        //    while `BaseWidget` template method sees both descendant stores!
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&CROSS_RULES),
+                f_sub_run,
+                v_sub_own_sc_send,
+            ),
+            vec!["@ext.net.SubClient.send".to_owned()]
+        );
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&CROSS_RULES),
+                f_base_tmpl,
+                v_tmpl_send,
+            ),
+            vec![
+                "@ext.net.SubClient.send".to_owned(),
+                "@ext.net.OtherSubClient.send".to_owned(),
+            ]
+        );
+
+        // 4. External `new ImportedService().a.send()` resolves across records strictly to `AltClient`.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&CROSS_RULES),
+                f_m2,
+                v_new_svc_send,
+            ),
+            vec!["@ext.net.AltClient.send".to_owned()]
+        );
+
+        // 5. Callback factory receiver propagates across records `BaseWidget -> SubWidget`.
+        assert_eq!(
+            callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&CROSS_RULES),
+                f_sub_cb,
+                v_h1_finish,
+            ),
+            vec!["@sdk.hop.H1.finish".to_owned()]
+        );
+    }
+
+    #[derive(Debug)]
+    struct T70Rules;
+
+    impl PlatformNameRules for T70Rules {
+        fn factory_return_type(&self, c: &str) -> Option<&'static str> {
+            match c {
+                "ClientA.create" => Some("@sdk.ClientA"),
+                "ClientB.create" => Some("@sdk.ClientB"),
+                "ClientC.create" => Some("@sdk.ClientC"),
+                _ => None,
+            }
+        }
+
+        fn is_sdk_receiver_candidate(&self, c: &str) -> bool {
+            c.starts_with("@sdk.")
+        }
+    }
+
+    static T70_RULES: T70Rules = T70Rules;
+
+    fn t70_mod() -> Module {
+        let mut m = Module::new();
+        let (d0, n0) = (m.sym.intern("Lapp/t70;"), m.sym.intern("app/t70"));
+        let mut c0 = ClassData::new(d0, n0);
+        c0.role = ClassRole::ModuleRecord;
+        m.classes.push(c0);
+        m.add_module_record(ModuleRecord {
+            name: n0,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: Vec::new(),
+            }),
+        });
+        m
+    }
+
+    fn t70_fn(m: &mut Module, name: &str, formals: u16) -> (FuncId, BlockId) {
+        let sym = m.sym.intern(name);
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC;
+        fd.blocks.push(bid);
+        for i in 0..(3 + formals) {
+            let pv = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i),
+                ty: Ty::Any,
+            });
+            fd.params.push(pv);
+        }
+        m.functions.push(fd);
+        m.classes[0].methods.push(fid);
+        (fid, bid)
+    }
+
+    fn t70_cls(m: &mut Module, b: BlockId, ctor: FuncId, methods: &[FuncId]) -> ValueId {
+        let items = methods
+            .iter()
+            .map(|&func| {
+                m.consts.push(Const::MethodRef {
+                    func,
+                    kind: erek_ir::LitMethodKind::Method,
+                })
+            })
+            .collect();
+        let members = m.consts.push(Const::ArrayLiteral(items));
+        emit_val(
+            m,
+            b,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor,
+                heritage: None,
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        )
+    }
+
+    fn t70_load(m: &mut Module, b: BlockId, object: ValueId, prop: &str) -> ValueId {
+        let name = m.sym.intern(prop);
+        emit_val(m, b, Op::LoadProp { object, name })
+    }
+
+    fn t70_store(m: &mut Module, b: BlockId, object: ValueId, prop: &str, value: ValueId) {
+        let name = m.sym.intern(prop);
+        emit_void(
+            m,
+            b,
+            Op::StoreProp {
+                object,
+                name,
+                value,
+            },
+        );
+    }
+
+    fn t70_sdk(m: &mut Module, b: BlockId, sdk: &str) -> ValueId {
+        let name = m.sym.intern(sdk);
+        let g = emit_val(
+            m,
+            b,
+            Op::TryGetGlobal {
+                name,
+                default: None,
+            },
+        );
+        let cr = t70_load(m, b, g, "create");
+        emit_val(
+            m,
+            b,
+            Op::Call {
+                callee: cr,
+                this: Some(g),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        )
+    }
+
+    fn t70_cands(
+        m: &Module,
+        links: &ModuleLinkTable,
+        ps: &ClassPropStores,
+        f: FuncId,
+        v: ValueId,
+    ) -> Vec<String> {
+        callee_name_candidates_indexed_with_rules(m, links, Some(ps), Some(&T70_RULES), f, v)
+    }
+
+    #[test]
+    fn static_singleton_prefs_and_two_hop_field_chain_resolve_cleanly() {
+        let mut m = t70_mod();
+        let s_pu = m.sym.intern("PrefsUtil");
+        let (f_pu_ctor, b_pu_ctor) = t70_fn(&mut m, "PrefsUtil_ctor", 0);
+        emit_void(&mut m, b_pu_ctor, Op::Return { value: None });
+        let (f_pu_use, b_pu_use) = t70_fn(&mut m, "pu_use", 0);
+        let kind = ModuleVarKind::Local;
+        let lmv_u = emit_val(&mut m, b_pu_use, Op::LoadModuleVar { index: 0, kind });
+        let pu_u = emit_val(
+            &mut m,
+            b_pu_use,
+            Op::ThrowUndefinedIfHoleWithName {
+                value: lmv_u,
+                name: s_pu,
+            },
+        );
+        let pu_prefs = t70_load(&mut m, b_pu_use, pu_u, "prefs");
+        let v_pu_send = t70_load(&mut m, b_pu_use, pu_prefs, "send");
+        emit_void(&mut m, b_pu_use, Op::Return { value: None });
+
+        let (f_nh_ctor, b_nh_ctor) = t70_fn(&mut m, "NetHelper_ctor", 0);
+        let this_nh = m.functions[f_nh_ctor.index()].params[2];
+        let (cb, cc_nh) = (
+            t70_sdk(&mut m, b_nh_ctor, "ClientB"),
+            t70_sdk(&mut m, b_nh_ctor, "ClientC"),
+        );
+        t70_store(&mut m, b_nh_ctor, this_nh, "req", cb);
+        t70_store(&mut m, b_nh_ctor, this_nh, "prefs", cc_nh);
+        emit_void(&mut m, b_nh_ctor, Op::Return { value: None });
+
+        let (f_pg_ctor, b_pg_ctor) = t70_fn(&mut m, "Page_ctor", 0);
+        let this_pg_c = m.functions[f_pg_ctor.index()].params[2];
+        let nh_cls = emit_val(&mut m, b_pg_ctor, Op::LoadModuleVar { index: 1, kind });
+        let nh_new = emit_val(
+            &mut m,
+            b_pg_ctor,
+            Op::Call {
+                callee: nh_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let cc_pg = t70_sdk(&mut m, b_pg_ctor, "ClientC");
+        t70_store(&mut m, b_pg_ctor, this_pg_c, "h", nh_new);
+        t70_store(&mut m, b_pg_ctor, this_pg_c, "req", cc_pg);
+        emit_void(&mut m, b_pg_ctor, Op::Return { value: None });
+
+        let (f_pg_run, b_pg_run) = t70_fn(&mut m, "pg_run", 0);
+        let this_pg_r = m.functions[f_pg_run.index()].params[2];
+        let v_h = t70_load(&mut m, b_pg_run, this_pg_r, "h");
+        let v_h_req = t70_load(&mut m, b_pg_run, v_h, "req");
+        let v_h_req_send = t70_load(&mut m, b_pg_run, v_h_req, "send");
+        emit_void(&mut m, b_pg_run, Op::Return { value: None });
+
+        let (f_main, b_main) = t70_fn(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+        let c_hole = m.consts.push(Const::Hole);
+        let v_hole = emit_val(&mut m, b_main, Op::LoadConst(c_hole));
+        let v_cls_pu = t70_cls(&mut m, b_main, f_pu_ctor, &[f_pu_use]);
+        let v_cls_nh = t70_cls(&mut m, b_main, f_nh_ctor, &[]);
+        let _v_cls_pg = t70_cls(&mut m, b_main, f_pg_ctor, &[f_pg_run]);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_hole,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_cls_pu,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreModuleVar {
+                index: 1,
+                value: v_cls_nh,
+            },
+        );
+        let lmv0 = emit_val(&mut m, b_main, Op::LoadModuleVar { index: 0, kind });
+        let pu0 = emit_val(
+            &mut m,
+            b_main,
+            Op::ThrowUndefinedIfHoleWithName {
+                value: lmv0,
+                name: s_pu,
+            },
+        );
+        let ca = t70_sdk(&mut m, b_main, "ClientA");
+        t70_store(&mut m, b_main, pu0, "prefs", ca);
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_pu_use, v_pu_send),
+            vec!["@sdk.ClientA.send"]
+        );
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_pg_run, v_h_req_send),
+            vec!["@sdk.ClientB.send"]
+        );
+    }
+
+    #[test]
+    fn external_helper_mutation_phi_fallback_and_alloc_object_isolation() {
+        let mut m = t70_mod();
+        let (f_a_ctor, b_a_ctor) = t70_fn(&mut m, "ClassA_ctor", 0);
+        emit_void(&mut m, b_a_ctor, Op::Return { value: None });
+        let (f_a_bind, b_a_bind) = t70_fn(&mut m, "bind", 1);
+        let p_v = m.functions[f_a_bind.index()].params[3];
+        let ca1 = t70_sdk(&mut m, b_a_bind, "ClientA");
+        let ca2 = t70_sdk(&mut m, b_a_bind, "ClientA");
+        t70_store(&mut m, b_a_bind, p_v, "vclient", ca1);
+        let shape = m.consts.push(Const::ObjectLiteral {
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+        let opts = emit_val(&mut m, b_a_bind, Op::AllocObject { shape });
+        t70_store(&mut m, b_a_bind, opts, "a", ca2);
+        emit_void(&mut m, b_a_bind, Op::Return { value: None });
+
+        let (f_b_ctor, b_b_ctor) = t70_fn(&mut m, "ClassB_ctor", 0);
+        let this_b = m.functions[f_b_ctor.index()].params[2];
+        let ca_web = t70_sdk(&mut m, b_b_ctor, "ClientA");
+        let cb_a = t70_sdk(&mut m, b_b_ctor, "ClientB");
+        let cc_pc = t70_sdk(&mut m, b_b_ctor, "ClientC");
+        t70_store(&mut m, b_b_ctor, this_b, "web", ca_web);
+        t70_store(&mut m, b_b_ctor, this_b, "a", cb_a);
+        t70_store(&mut m, b_b_ctor, this_b, "pclient", cc_pc);
+        emit_void(&mut m, b_b_ctor, Op::Return { value: None });
+
+        let (f_b_run, b_b_run) = t70_fn(&mut m, "b_run", 0);
+        let this_br = m.functions[f_b_run.index()].params[2];
+        let br_vc = t70_load(&mut m, b_b_run, this_br, "vclient");
+        let v_view_vc = t70_load(&mut m, b_b_run, br_vc, "send");
+        let br_a = t70_load(&mut m, b_b_run, this_br, "a");
+        let v_classb_a = t70_load(&mut m, b_b_run, br_a, "send");
+        emit_void(&mut m, b_b_run, Op::Return { value: None });
+
+        let (f_h_ctor, b_h_ctor) = t70_fn(&mut m, "Helper_ctor", 0);
+        let this_h = m.functions[f_h_ctor.index()].params[2];
+        let cb_h = t70_sdk(&mut m, b_h_ctor, "ClientB");
+        t70_store(&mut m, b_h_ctor, this_h, "pclient", cb_h);
+        emit_void(&mut m, b_h_ctor, Op::Return { value: None });
+
+        let (f_init, b_init) = t70_fn(&mut m, "init_and_repro_d", 1);
+        let p_h = m.functions[f_init.index()].params[3];
+        let cb_init = t70_sdk(&mut m, b_init, "ClientB");
+        t70_store(&mut m, b_init, p_h, "client", cb_init);
+        let p_web = t70_load(&mut m, b_init, p_h, "web");
+        let v_repro_d = t70_load(&mut m, b_init, p_web, "send");
+        emit_void(&mut m, b_init, Op::Return { value: None });
+
+        let (f_chk, b_chk) = t70_fn(&mut m, "chk", 1);
+        let p_chk = m.functions[f_chk.index()].params[3];
+        let kind = ModuleVarKind::Local;
+        let h_cls = emit_val(&mut m, b_chk, Op::LoadModuleVar { index: 0, kind });
+        let v_new_h = emit_val(
+            &mut m,
+            b_chk,
+            Op::Call {
+                callee: h_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let (nh_c, nh_pc) = (
+            t70_load(&mut m, b_chk, v_new_h, "client"),
+            t70_load(&mut m, b_chk, v_new_h, "pclient"),
+        );
+        let (v_new_c_send, v_new_pc_send) = (
+            t70_load(&mut m, b_chk, nh_c, "send"),
+            t70_load(&mut m, b_chk, nh_pc, "send"),
+        );
+        let entries = [p_chk, v_new_h]
+            .map(|v| {
+                (
+                    Edge {
+                        from: b_chk,
+                        kind: EdgeKind::Normal,
+                    },
+                    v,
+                )
+            })
+            .to_vec();
+        let v_phi = emit_val(&mut m, b_chk, Op::Phi { entries });
+        let phi_pc = t70_load(&mut m, b_chk, v_phi, "pclient");
+        let v_phi_send = t70_load(&mut m, b_chk, phi_pc, "send");
+        emit_void(&mut m, b_chk, Op::Return { value: None });
+
+        let (f_main, b_main) = t70_fn(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+        let _ = t70_cls(&mut m, b_main, f_a_ctor, &[f_a_bind]);
+        let _ = t70_cls(&mut m, b_main, f_b_ctor, &[f_b_run]);
+        let cls_h = t70_cls(&mut m, b_main, f_h_ctor, &[]);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_h,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_init, v_repro_d),
+            vec!["@sdk.ClientA.send"]
+        );
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_b_run, v_view_vc),
+            vec!["@sdk.ClientA.send"]
+        );
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_b_run, v_classb_a),
+            vec!["@sdk.ClientB.send"]
+        );
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_chk, v_new_c_send),
+            vec!["@sdk.ClientB.send"]
+        );
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_chk, v_new_pc_send),
+            vec!["@sdk.ClientB.send"]
+        );
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_chk, v_phi_send),
+            vec!["@sdk.ClientC.send", "@sdk.ClientB.send"]
+        );
+    }
+
+    #[test]
+    fn func_obj_param0_is_not_treated_as_class_this_when_this_idx_present() {
+        let mut m = t70_mod();
+        let (f_a_ctor, b_a_ctor) = t70_fn(&mut m, "A_ctor", 0);
+        let this_a = m.functions[f_a_ctor.index()].params[2];
+        let ca = t70_sdk(&mut m, b_a_ctor, "ClientA");
+        t70_store(&mut m, b_a_ctor, this_a, "x", ca);
+        emit_void(&mut m, b_a_ctor, Op::Return { value: None });
+
+        let (f_b_ctor, b_b_ctor) = t70_fn(&mut m, "B_ctor", 0);
+        let this_b = m.functions[f_b_ctor.index()].params[2];
+        let cb = t70_sdk(&mut m, b_b_ctor, "ClientB");
+        t70_store(&mut m, b_b_ctor, this_b, "x", cb);
+        emit_void(&mut m, b_b_ctor, Op::Return { value: None });
+
+        let (f_b_m, b_b_m) = t70_fn(&mut m, "b_method", 0);
+        let func_obj_p0 = m.functions[f_b_m.index()].params[0];
+        let p0_x = t70_load(&mut m, b_b_m, func_obj_p0, "x");
+        let v_p0_send = t70_load(&mut m, b_b_m, p0_x, "send");
+        emit_void(&mut m, b_b_m, Op::Return { value: None });
+
+        let (f_main, b_main) = t70_fn(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::NewLexEnv {
+                num_vars: 1,
+                parent: erek_ir::EnvBase::Current,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let cls_a = t70_cls(&mut m, b_main, f_a_ctor, &[]);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: cls_a,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = t70_cls(&mut m, b_main, f_b_ctor, &[f_b_m]);
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let lex = Arc::new(StaticLexEnvIndex::build(&m, &links));
+        let ps = ClassPropStores::build_with_links_and_lex_env(&m, &links, Some(Arc::clone(&lex)));
+        assert_eq!(Arc::strong_count(&lex), 2);
+        // `Param(0)` is `funcObj`, NOT `this` (`Param(2)`), so it falls back to record-wide stores.
+        assert_eq!(
+            t70_cands(&m, &links, &ps, f_b_m, v_p0_send),
+            vec!["@sdk.ClientA.send", "@sdk.ClientB.send"]
         );
     }
 }

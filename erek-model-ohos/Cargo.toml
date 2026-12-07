@@ -13,7 +13,7 @@ doctest = false
 
 [features]
 default = ["taint"]
-analysis = ["dep:erek-analysis", "dep:serde_json"]
+analysis = ["dep:erek-analysis"]
 taint = ["analysis", "dep:erek-taint"]
 decompile = ["dep:erek-decompile"]
 
@@ -22,7 +22,7 @@ erek-ir = { workspace = true }
 erek-analysis = { workspace = true, optional = true }
 erek-taint = { workspace = true, optional = true }
 erek-decompile = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 erek-abc = { workspace = true }

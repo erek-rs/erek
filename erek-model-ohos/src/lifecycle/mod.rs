@@ -226,8 +226,9 @@ pub fn discover_components(
             let is_route_target =
                 has_register_named_route || route_registered_classes.contains(&cls_val);
             let heritage_kind = heritage.and_then(|h| classify_heritage(module, links, fid, h));
-            let inferred_kind = heritage_kind
-                .or_else(|| infer_kind_from_methods(&methods, in_manifest, is_route_target));
+            let inferred_kind = heritage_kind.or_else(|| {
+                infer_kind_from_methods(module, &methods, in_manifest, is_route_target)
+            });
             if let Some(kind) = inferred_kind {
                 out.push(DiscoveredComponent {
                     class_id: cid,
@@ -296,20 +297,37 @@ fn classify_base_class_name(name: &str) -> Option<OhosComponentKind> {
     None
 }
 
+fn find_module_slot_store(
+    links: &ModuleLinkTable,
+    cid: ClassId,
+    slot: u32,
+) -> Option<(FuncId, ValueId)> {
+    links
+        .stored_values(erek_analysis::module_link::ModuleSlotRef {
+            class_id: cid,
+            slot,
+        })
+        .first()
+        .copied()
+}
+
 /// Iteratively resolve an `Op::DefineClass` heritage `ValueId` into a dotted
-/// superclass name (`UIAbility`, `ViewPU`, …) with cycle protection (`0` recursion).
+/// superclass name (`UIAbility`, `ViewPU`, `ViewV2`, …) across local and
+/// cross-record `extends` chains with cycle protection (`0` recursion).
 pub fn resolve_heritage_name(
     module: &Module,
     links: &ModuleLinkTable,
     in_func: FuncId,
     val: ValueId,
 ) -> Option<String> {
+    let mut cur_func = in_func;
     let mut cur = val;
     let mut suffixes: Vec<&str> = Vec::new();
-    let mut visited: HashSet<ValueId> = HashSet::new();
+    let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
+    let mut class_hops = 0usize;
     let mut acc = loop {
         let root = peel_mov(module, cur);
-        if !visited.insert(root) {
+        if !visited.insert((cur_func, root)) {
             return None;
         }
         let ValueDef::Inst(iid) = module.value(root)?.def else {
@@ -317,16 +335,44 @@ pub fn resolve_heritage_name(
         };
         match &module.inst(iid)?.op {
             Op::TryGetGlobal { name, .. } => break sym_str(module, *name).to_owned(),
+            Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                class_hops += 1;
+                if class_hops > 32 {
+                    return None;
+                }
+                let parent_h = cls.heritage?;
+                if let Some(owner_f) = links.inst_func(module, iid) {
+                    cur_func = owner_f;
+                }
+                suffixes.clear();
+                cur = parent_h;
+            }
+            Op::ThrowUndefinedIfHoleWithName { value, .. }
+            | Op::ThrowUndefinedIfHole { value, .. } => {
+                cur = *value;
+            }
             Op::LoadProp { object, name } => {
                 let leaf = sym_str(module, *name);
-                if classify_base_class_name(leaf).is_some() {
+                if suffixes.is_empty() && classify_base_class_name(leaf).is_some() {
                     break leaf.to_owned();
                 }
                 suffixes.push(leaf);
                 cur = *object;
             }
-            Op::LoadModuleVar { index, kind } if !kind.is_local() => {
-                let cid = links.func_class(in_func)?;
+            Op::LoadModuleVar { index, kind } => {
+                class_hops += 1;
+                if class_hops > 32 {
+                    return None;
+                }
+                let cid = links
+                    .func_class(cur_func)
+                    .or_else(|| module.func(cur_func).map(|f| f.class_id))?;
+                if kind.is_local() {
+                    let (store_fid, stored_val) = find_module_slot_store(links, cid, *index)?;
+                    cur_func = store_fid;
+                    cur = stored_val;
+                    continue;
+                }
                 let target = links.external_load(cid, *index)?;
                 let mut resolved: Option<String> = None;
                 for &(spec, imp) in &target.external_imports {
@@ -343,7 +389,19 @@ pub fn resolve_heritage_name(
                         break;
                     }
                 }
-                break resolved?;
+                if let Some(sdk_name) = resolved {
+                    break sdk_name;
+                }
+                let mut next_hop: Option<(FuncId, ValueId)> = None;
+                for sr in &target.slots {
+                    if let Some(hop) = find_module_slot_store(links, sr.class_id, sr.slot) {
+                        next_hop = Some(hop);
+                        break;
+                    }
+                }
+                let (store_fid, stored_val) = next_hop?;
+                cur_func = store_fid;
+                cur = stored_val;
             }
             _ => return None,
         }
@@ -356,6 +414,7 @@ pub fn resolve_heritage_name(
 }
 
 fn infer_kind_from_methods(
+    module: &Module,
     methods: &BTreeMap<String, Vec<FuncId>>,
     in_manifest: bool,
     is_route_target: bool,
@@ -363,7 +422,11 @@ fn infer_kind_from_methods(
     if methods.contains_key("initialRender")
         && (methods.contains_key("rerender")
             || methods.contains_key("updateStateVars")
-            || methods.contains_key("purgeVariableDependenciesOnElmtId"))
+            || methods.contains_key("purgeVariableDependenciesOnElmtId")
+            || methods
+                .values()
+                .flatten()
+                .any(|&mfid| func_calls_observe(module, mfid)))
     {
         return Some(OhosComponentKind::ArkUiView);
     }

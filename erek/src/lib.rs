@@ -59,7 +59,8 @@ pub mod pipeline;
 pub mod preset;
 
 pub use error::{ErekError, ErrorKind, Result};
-pub use input::{ExtractedModule, InputModule, ModuleSelection};
+pub use input::{ExtractedModule, InputModule, ModuleSelection, load_name_cache};
+pub use model_ohos::{NameCache, NameCacheApplyStats, NameCacheError};
 pub use observer::{
     CollectedDiagnostics, DEFAULT_WORKER_STACK_BYTES, ExecOptions, ForensicWarning, NoopObserver,
     PhaseTiming, PipelineObserver, PoolConfig,
@@ -150,11 +151,55 @@ pub fn decompile_bytes(
     source_name: &str,
     opts: pipeline::decompile::DecompileOptions,
 ) -> Result<decompile::DecompiledModule> {
+    decompile_bytes_with_name_cache(bytes, source_name, opts, None)
+}
+
+/// Decompile a single-module `.abc`, `.hbc`, or single-module ZIP container to
+/// JavaScript / TypeScript / ArkTS in memory with optional OpenHarmony `arkguard`
+/// [`NameCache`] symbol restoration.
+pub fn decompile_bytes_with_name_cache(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::decompile::DecompileOptions,
+    name_cache: Option<&NameCache>,
+) -> Result<decompile::DecompiledModule> {
     let module = load_single_module(bytes, source_name)?;
     PoolConfig::run_with_jobs(None, || {
-        pipeline::decompile::decompile_owned(
+        pipeline::decompile::decompile_owned_with_name_cache(
             module,
             opts,
+            name_cache,
+            ExecOptions::default(),
+            &mut NoopObserver,
+        )
+    })
+}
+
+/// Decompile a single-module `.abc`, `.hbc`, or single-module ZIP container into
+/// an in-memory multi-file directory tree (`--split-modules`).
+pub fn decompile_split_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::decompile::DecompileOptions,
+) -> Result<decompile::SplitDecompiledModule> {
+    decompile_split_bytes_with_name_cache(bytes, source_name, opts, None)
+}
+
+/// Decompile a single-module `.abc`, `.hbc`, or single-module ZIP container into
+/// an in-memory multi-file directory tree with optional OpenHarmony `arkguard`
+/// [`NameCache`] symbol and path restoration.
+pub fn decompile_split_bytes_with_name_cache(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::decompile::DecompileOptions,
+    name_cache: Option<&NameCache>,
+) -> Result<decompile::SplitDecompiledModule> {
+    let module = load_single_module(bytes, source_name)?;
+    PoolConfig::run_with_jobs(None, || {
+        pipeline::decompile::decompile_split_owned_with_name_cache(
+            module,
+            opts,
+            name_cache,
             ExecOptions::default(),
             &mut NoopObserver,
         )
@@ -168,9 +213,27 @@ pub fn analyze_bytes(
     source_name: &str,
     opts: pipeline::analyze::AnalyzeOptions,
 ) -> Result<pipeline::analyze::AnalyzeReport> {
+    analyze_bytes_with_name_cache(bytes, source_name, opts, None)
+}
+
+/// Run structural call-graph / dominator / pointer analysis on a single-module
+/// `.abc`, `.hbc`, or single-module ZIP container in memory with optional
+/// OpenHarmony `arkguard` [`NameCache`] function-name symbolication.
+pub fn analyze_bytes_with_name_cache(
+    bytes: &[u8],
+    source_name: &str,
+    opts: pipeline::analyze::AnalyzeOptions,
+    name_cache: Option<&NameCache>,
+) -> Result<pipeline::analyze::AnalyzeReport> {
     let module = load_single_module(bytes, source_name)?;
     PoolConfig::run_with_jobs(None, || {
-        pipeline::analyze::report_owned(module, opts, ExecOptions::default(), &mut NoopObserver)
+        pipeline::analyze::report_owned_with_name_cache(
+            module,
+            opts,
+            name_cache,
+            ExecOptions::default(),
+            &mut NoopObserver,
+        )
     })
 }
 
@@ -181,6 +244,17 @@ pub fn taint_bytes(
     source_name: &str,
     config: &taint::TaintConfig,
 ) -> Result<pipeline::taint::TaintPipelineReport> {
+    taint_bytes_with_name_cache(bytes, source_name, config, None)
+}
+
+/// Run IFDS taint analysis on an `.abc`, `.hbc`, or multi-module ZIP container
+/// with optional OpenHarmony `arkguard` [`NameCache`] report symbolication.
+pub fn taint_bytes_with_name_cache(
+    bytes: &[u8],
+    source_name: &str,
+    config: &taint::TaintConfig,
+    name_cache: Option<&NameCache>,
+) -> Result<pipeline::taint::TaintPipelineReport> {
     let selection = if input::is_container(bytes) {
         ModuleSelection::All
     } else {
@@ -188,9 +262,10 @@ pub fn taint_bytes(
     };
     let modules = input::load_bytes(bytes, source_name, selection)?;
     PoolConfig::run_with_jobs(None, || {
-        pipeline::taint::report_linked_owned(
+        pipeline::taint::report_linked_owned_with_name_cache(
             modules,
             config,
+            name_cache,
             ExecOptions::default(),
             &mut NoopObserver,
         )

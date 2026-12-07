@@ -33,7 +33,19 @@ pub fn report(
     module: &InputModule,
     config: &erek::taint::TaintConfig,
 ) -> Result<TaintCliReport, CliError> {
-    Ok(erek::pipeline::taint::report(module, config)?)
+    report_with_name_cache(module, config, None)
+}
+
+/// Decode, lift, and run the taint analysis over one module with optional
+/// OpenHarmony `arkguard` [`erek::NameCache`] report symbolication.
+pub fn report_with_name_cache(
+    module: &InputModule,
+    config: &erek::taint::TaintConfig,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<TaintCliReport, CliError> {
+    Ok(erek::pipeline::taint::report_with_name_cache(
+        module, config, name_cache,
+    )?)
 }
 
 /// Owned twin of [`report`] forwarding forensic warnings and optional phase
@@ -43,12 +55,24 @@ pub fn report_owned(
     config: &erek::taint::TaintConfig,
     ctx: ExecContext,
 ) -> Result<TaintCliReport, CliError> {
+    report_owned_with_name_cache(module, config, None, ctx)
+}
+
+/// Owned twin of [`report_with_name_cache`] forwarding forensic warnings and
+/// optional phase timings through [`ExecContext`].
+pub fn report_owned_with_name_cache(
+    module: InputModule,
+    config: &erek::taint::TaintConfig,
+    name_cache: Option<&erek::NameCache>,
+    ctx: ExecContext,
+) -> Result<TaintCliReport, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::taint::report_owned(
+    Ok(erek::pipeline::taint::report_owned_with_name_cache(
         module,
         config,
+        name_cache,
         ctx.exec_options(),
         &mut obs,
     )?)
@@ -61,7 +85,20 @@ pub fn report_linked(
     modules: &[InputModule],
     config: &erek::taint::TaintConfig,
 ) -> Result<TaintCliReport, CliError> {
-    Ok(erek::pipeline::taint::report_linked(modules, config)?)
+    report_linked_with_name_cache(modules, config, None)
+}
+
+/// Decode, lift, link all `modules` into one unified IR module, and run
+/// whole-application cross-module taint analysis with optional OpenHarmony
+/// `arkguard` [`erek::NameCache`] report symbolication.
+pub fn report_linked_with_name_cache(
+    modules: &[InputModule],
+    config: &erek::taint::TaintConfig,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<TaintCliReport, CliError> {
+    Ok(erek::pipeline::taint::report_linked_with_name_cache(
+        modules, config, name_cache,
+    )?)
 }
 
 /// Owned twin of [`report_linked`] forwarding forensic warnings and optional
@@ -71,12 +108,24 @@ pub fn report_linked_owned(
     config: &erek::taint::TaintConfig,
     ctx: ExecContext,
 ) -> Result<TaintCliReport, CliError> {
+    report_linked_owned_with_name_cache(modules, config, None, ctx)
+}
+
+/// Owned twin of [`report_linked_with_name_cache`] forwarding forensic warnings
+/// and optional phase timings through [`ExecContext`].
+pub fn report_linked_owned_with_name_cache(
+    modules: Vec<InputModule>,
+    config: &erek::taint::TaintConfig,
+    name_cache: Option<&erek::NameCache>,
+    ctx: ExecContext,
+) -> Result<TaintCliReport, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::taint::report_linked_owned(
+    Ok(erek::pipeline::taint::report_linked_owned_with_name_cache(
         modules,
         config,
+        name_cache,
         ctx.exec_options(),
         &mut obs,
     )?)

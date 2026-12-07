@@ -93,16 +93,19 @@ pub(crate) struct SplitRequireContext<'a> {
 fn expr_has_require_call(root: &Expr) -> bool {
     let mut stack: Vec<&Expr> = vec![root];
     while let Some(cur) = stack.pop() {
-        if let Expr::Call {
-            callee,
-            this: None,
-            args,
-            kind: CallKind::Direct | CallKind::Dynamic,
-        } = cur
-            && matches!(callee.as_ref(), Expr::Ident(name) if name == "require")
-            && args.len() == 1
-        {
-            return true;
+        match cur {
+            Expr::DynamicImport { .. } => return true,
+            Expr::Call {
+                callee,
+                this: None,
+                args,
+                kind: CallKind::Direct | CallKind::Dynamic,
+            } if matches!(callee.as_ref(), Expr::Ident(name) if name == "require")
+                && args.len() == 1 =>
+            {
+                return true;
+            }
+            _ => {}
         }
         stack.extend(crate::folds::expr_children(cur));
     }
@@ -110,7 +113,7 @@ fn expr_has_require_call(root: &Expr) -> bool {
 }
 
 /// Fast read-only precheck returning `true` iff `nodes` contain at least one
-/// single-argument `require(...)` call expression.
+/// single-argument `require(...)` or `import(...)` expression.
 #[must_use]
 pub(crate) fn nodes_have_require_call(nodes: &[SNode]) -> bool {
     let mut stack: Vec<&[SNode]> = vec![nodes];
@@ -232,6 +235,42 @@ fn resolve_require_arg(
     }
 }
 
+fn resolve_dynamic_import_arg(
+    ctx: &SplitRequireContext<'_>,
+    arg: &Expr,
+) -> Option<(String, Option<ValueId>)> {
+    match arg {
+        Expr::Lit(Lit::String(raw)) => rewrite_specifier(
+            raw,
+            ctx.my_rel_path,
+            ctx.planned,
+            ctx.spec_to_idx,
+            ctx.my_idx,
+            ctx.active_ext,
+            ctx.policy,
+        )
+        .map(|s| (s, None)),
+        Expr::Temp { value, .. } => {
+            let cid = const_id_of(ctx.module, chase_mov(ctx.module, *value))?;
+            let lit = lit_of(ctx.module, cid)?;
+            let Lit::String(raw) = &lit else {
+                return None;
+            };
+            rewrite_specifier(
+                raw,
+                ctx.my_rel_path,
+                ctx.planned,
+                ctx.spec_to_idx,
+                ctx.my_idx,
+                ctx.active_ext,
+                ctx.policy,
+            )
+            .map(|s| (s, Some(*value)))
+        }
+        _ => None,
+    }
+}
+
 fn rewrite_require_calls_in_expr(
     ctx: &SplitRequireContext<'_>,
     root: &mut Expr,
@@ -239,20 +278,31 @@ fn rewrite_require_calls_in_expr(
 ) {
     let mut stack: Vec<&mut Expr> = vec![root];
     while let Some(cur) = stack.pop() {
-        if let Expr::Call {
-            callee,
-            this: None,
-            args,
-            kind: CallKind::Direct | CallKind::Dynamic,
-        } = cur
-            && matches!(callee.as_ref(), Expr::Ident(name) if name == "require")
-            && args.len() == 1
-            && let Some((rel_spec, maybe_vid)) = resolve_require_arg(ctx, &args[0])
-        {
-            if let Some(vid) = maybe_vid {
-                rewritten_temps.insert(vid);
+        match cur {
+            Expr::Call {
+                callee,
+                this: None,
+                args,
+                kind: CallKind::Direct | CallKind::Dynamic,
+            } if matches!(callee.as_ref(), Expr::Ident(name) if name == "require")
+                && args.len() == 1 =>
+            {
+                if let Some((rel_spec, maybe_vid)) = resolve_require_arg(ctx, &args[0]) {
+                    if let Some(vid) = maybe_vid {
+                        rewritten_temps.insert(vid);
+                    }
+                    args[0] = Expr::Lit(Lit::String(rel_spec));
+                }
             }
-            args[0] = Expr::Lit(Lit::String(rel_spec));
+            Expr::DynamicImport { specifier } => {
+                if let Some((rel_spec, maybe_vid)) = resolve_dynamic_import_arg(ctx, specifier) {
+                    if let Some(vid) = maybe_vid {
+                        rewritten_temps.insert(vid);
+                    }
+                    **specifier = Expr::Lit(Lit::String(rel_spec));
+                }
+            }
+            _ => {}
         }
         stack.extend(crate::folds::expr_children_mut(cur));
     }
@@ -300,10 +350,10 @@ fn leaf_exprs_mut(leaf: &mut Leaf) -> Vec<&mut Expr> {
     }
 }
 
-/// Iteratively rewrite single-argument `require(...)` specifiers across
-/// `pre.body` before emitting `pre` inside a `--split-modules` record.
+/// Iteratively rewrite single-argument `require(...)` and `import(...)`
+/// specifiers across `pre.body` before emitting `pre` inside a `--split-modules` record.
 pub(crate) fn rewrite_split_prepared_func(ctx: &SplitRequireContext<'_>, pre: &mut PreparedFunc) {
-    if (ctx.id_to_planned_idx.is_empty() && ctx.spec_to_idx.is_empty())
+    if (ctx.id_to_planned_idx.is_empty() && ctx.spec_to_idx.is_empty() && ctx.planned.is_empty())
         || !nodes_have_require_call(&pre.body)
     {
         return;

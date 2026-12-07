@@ -17,6 +17,7 @@ pub use crate::legalize::{Legalizer, is_ident_name, is_legal_ident, sanitize};
 pub use crate::names::{DecompileIndex, RecordModuleEnv};
 pub use crate::recover::{RecoveredFunc, Stmt, effective_kind};
 pub use crate::split::{
-    SplitPathPolicy, normalize_record_path, normalize_record_path_with_policy, strip_known_ext,
+    RecordPathMap, SplitPathPolicy, normalize_record_path, normalize_record_path_with_policy,
+    strip_known_ext,
 };
 pub use crate::structure::{CatchClause, Leaf, SNode, SwitchCase};

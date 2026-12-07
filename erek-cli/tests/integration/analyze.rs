@@ -1300,3 +1300,157 @@ fn ohmurl_rung1_and_pta_budget_fallback_preserve_ohos_specifier_links() {
         );
     }
 }
+
+#[test]
+fn cli_analyze_name_cache_symbolicates_callgraph_and_validates_inputs() {
+    use clap::Parser;
+    use erek_cli::cli::Cli;
+
+    let dir = common::tempdir("analyze-name-cache");
+    let abc_path = dir.join("modules.abc");
+    let hbc_path = dir.join("bundle.hbc");
+    let nc_path = dir.join("nameCache.json");
+    let bad_nc_path = dir.join("bad.json");
+    let missing_nc_path = dir.join("missing.json");
+    std::fs::write(&abc_path, common::obfuscated_abc()).unwrap();
+    std::fs::write(&hbc_path, common::tiny_hbc()).unwrap();
+    std::fs::write(&nc_path, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
+    std::fs::write(&bad_nc_path, "[]").unwrap();
+
+    // Library wrapper check (`report_with_name_cache`).
+    let nc = erek_cli::input::load_name_cache(&nc_path).expect("load_name_cache");
+    let mods = input::load_bytes(
+        &common::obfuscated_abc(),
+        "modules.abc",
+        ModuleSelection::Single,
+    )
+    .unwrap();
+    let rep =
+        analyze::report_with_name_cache(&mods[0], ALL, Some(&nc)).expect("report_with_name_cache");
+    assert!(
+        rep.callgraph
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .any(|f| f.function.contains("LoginPage.ets:sendCredentials")),
+        "{:?}",
+        rep.callgraph
+    );
+
+    // End-to-end CLI binary: `erek analyze --callgraph --dominators --json --name-cache <path>`
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args([
+            "analyze",
+            abc_path.to_str().unwrap(),
+            "--callgraph",
+            "--dominators",
+            "--json",
+            "--name-cache",
+            nc_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn erek analyze --name-cache");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
+    let funcs = v["callgraph"]["functions"].as_array().unwrap();
+    assert!(
+        funcs.iter().any(|f| f["function"]
+            .as_str()
+            .is_some_and(|s| s.contains("LoginPage.ets:sendCredentials"))),
+        "expected symbolicated function in callgraph: {v}"
+    );
+    let main_fn = funcs
+        .iter()
+        .find(|f| {
+            f["function"]
+                .as_str()
+                .is_some_and(|s| s.contains("func_main_0"))
+        })
+        .expect("func_main_0 present");
+    assert!(
+        main_fn["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |s| s["targets"].as_array().unwrap().iter().any(|t| t["name"]
+                    .as_str()
+                    .is_some_and(|n| n.contains("LoginPage.ets:sendCredentials")))
+            ),
+        "expected symbolicated call target in func_main_0: {main_fn}"
+    );
+    assert!(
+        v["dominators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["function"]
+                .as_str()
+                .is_some_and(|s| s.contains("LoginPage.ets:sendCredentials"))),
+        "expected symbolicated dominator tree: {v}"
+    );
+
+    // Hybrid RNOH `.hap` (`--all --callgraph --json --name-cache`) symbolicates `.abc` and keeps `.hbc` intact.
+    let hybrid_hap = common::zip(&[
+        ("module.json", &common::module_json("entry")),
+        ("ets/modules.abc", &common::obfuscated_abc()),
+        ("resources/rawfile/bundle.harmony.js", &common::tiny_hbc()),
+    ]);
+    let hybrid_path = dir.join("hybrid.hap");
+    std::fs::write(&hybrid_path, hybrid_hap).unwrap();
+    let hybrid_out = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args([
+            "analyze",
+            hybrid_path.to_str().unwrap(),
+            "--all",
+            "--callgraph",
+            "--json",
+            "--name-cache",
+            nc_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn erek analyze hybrid");
+    assert!(
+        hybrid_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&hybrid_out.stderr)
+    );
+    let hybrid_json: serde_json::Value = serde_json::from_slice(&hybrid_out.stdout).unwrap();
+    let arr = hybrid_json.as_array().expect("2-module array");
+    assert_eq!(arr.len(), 2);
+    assert!(
+        arr[0]["callgraph"]["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["function"]
+                .as_str()
+                .is_some_and(|s| s.contains("LoginPage.ets:sendCredentials")))
+    );
+    assert_eq!(arr[1]["module"], "entry__bundle.harmony");
+
+    // Error honesty: missing `nameCache.json`, malformed `nameCache.json`, and `.hbc` input exit 1.
+    for (input, nc_arg) in [
+        (&abc_path, &missing_nc_path),
+        (&abc_path, &bad_nc_path),
+        (&hbc_path, &nc_path),
+    ] {
+        let cli = Cli::try_parse_from([
+            "erek",
+            "analyze",
+            input.to_str().unwrap(),
+            "--callgraph",
+            "--json",
+            "--name-cache",
+            nc_arg.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = erek_cli::run(cli).expect_err("must fail with CliError::User");
+        assert_eq!(err.exit_code(), 1, "{err}");
+    }
+}

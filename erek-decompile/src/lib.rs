@@ -57,7 +57,8 @@ pub use emit::{
 };
 pub use recover::{RecoveredFunc, recover_func};
 pub use split::{
-    SplitDecompiledModule, SplitFile, SplitFileKind, SplitPathPolicy, decompile_module_split,
-    decompile_module_split_each, normalize_record_path, normalize_record_path_with_policy,
+    RecordPathMap, SplitDecompiledModule, SplitFile, SplitFileKind, SplitPathPolicy,
+    decompile_module_split, decompile_module_split_each, normalize_record_path,
+    normalize_record_path_with_policy,
 };
 pub use structure::{SNode, Structured, structure_func};

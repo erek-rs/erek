@@ -37,3 +37,10 @@ OpenHarmony packages are restricted PKZIP archives produced by upstream `develop
 2. **Authoritative Local Header Offsets**: Uses the central directory for entry discovery, compression method, CRC-32, and sizes, then validates each entry's `PK\x03\x04` local header variable-length filename/extra fields to compute the exact payload range.
 3. **Integrity & Decompression Bomb Defenses**: Rejects multi-disk (`Error::MultiDisk`), ZIP64 (`Error::Zip64`), encrypted (`Error::Encrypted`), and unsupported compression (`Error::UnsupportedMethod`) entries; enforces `Limits` (`Error::EntryTooLarge`) and RFC 1951 DEFLATE ratio bounds before allocating; verifies inflated byte length against the central directory (`Error::Inflate`); and verifies IEEE CRC-32 on both `STORED` and `DEFLATE` reads (`Error::CrcMismatch`).
 4. **Zip-Slip Prevention**: `erek-pkg` operates purely in memory and never touches the host filesystem; downstream file-writing consumers (`erek-cli`) sanitize module/entry names before constructing output paths.
+
+---
+
+## 4. Canonical OpenHarmony Input Contract & AOT/PGO Sidecar Boundary (`#70`)
+
+- **Canonical Input Contract**: OpenHarmony inspection, taint analysis, and decompilation consume solely **`.abc` bytecode** + **container manifests** (`module.json`, `config.json`, `patch.json`) + **optional user-supplied `arkguard` `nameCache.json`** (plain JSON emitted only on the host build machine, never embedded inside shipping `.hap`/`.hsp` archives). Black-box taint and decompilation never depend on `nameCache.json`; `--name-cache <path>` (`erek_model_ohos::NameCache`) provides opt-in gray-box symbol and filename restoration when available.
+- **`.ap` (PGO Profile) & `.an`/`.ai` (AOT Native Image) Explicitly Out of Scope (Won't-Do)**: Runtime AOT native images (`.an`/`.ai`) always accompany intact, unstripped `.abc` bytecode required by the ArkTS runtime for interpreter execution and deoptimization (`deopt`), while `ap/*.ap` PGO profile sidecars carry unstable internal compiler hints with no independent semantic content beyond `.abc`. All `.ap`, `.an`, and `.ai` entries/sidecars are ignored across `erek`.

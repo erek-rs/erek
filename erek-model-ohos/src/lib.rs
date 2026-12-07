@@ -21,6 +21,7 @@ pub mod decompile;
 pub mod generated;
 #[cfg(feature = "analysis")]
 pub mod lifecycle;
+pub mod name_cache;
 pub mod ohmurl;
 #[cfg(feature = "analysis")]
 pub mod reactive;
@@ -38,6 +39,7 @@ pub use lifecycle::{
     OHOS_LIFECYCLE_COND_GLOBAL, OHOS_WANT_GLOBAL, OhosComponentKind, discover_components,
     parse_manifest_src_entries, plan_ohos_entry_model, synthesize_ohos_harness,
 };
+pub use name_cache::{NameCache, NameCacheApplyStats, NameCacheError};
 #[cfg(feature = "analysis")]
 pub use ohmurl::OHOS_SPECIFIER_POLICY;
 pub use ohmurl::{OhmUrl, OhmUrlKind};
