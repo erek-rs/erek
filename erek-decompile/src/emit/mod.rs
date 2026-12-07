@@ -162,6 +162,9 @@ pub struct EmitOptions {
     /// Optional path normalization and bundle specifier policy for
     /// `--split-modules` (`None` uses [`crate::split::SplitPathPolicy::STANDARD`]).
     pub split_policy: Option<crate::split::SplitPathPolicy>,
+    /// Optional logical record-path restoration map for `--split-modules`
+    /// (`None` keeps normalized container paths unchanged).
+    pub record_path_map: Option<std::sync::Arc<crate::split::RecordPathMap>>,
 }
 
 /// Emission counters (the corpus gate prints them verbatim).

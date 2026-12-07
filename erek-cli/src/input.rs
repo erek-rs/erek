@@ -48,6 +48,13 @@ pub fn load_container_modules(
     Ok(erek::input::load_container_modules(bytes, source_name)?)
 }
 
+/// Read and parse an OpenHarmony `arkguard` `nameCache.json` symbol/path
+/// restoration mapping. Unreadable paths and invalid JSON/schema map to
+/// [`CliError::User`] (exit code 1).
+pub fn load_name_cache(path: &Path) -> Result<erek::NameCache, CliError> {
+    Ok(erek::load_name_cache(path)?)
+}
+
 #[cfg(test)]
 mod tests {
     use erek::pkg as erek_pkg;

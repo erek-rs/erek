@@ -13,7 +13,19 @@ pub fn decompile(
     module: &InputModule,
     opts: DecompileOptions,
 ) -> Result<erek::decompile::DecompiledModule, CliError> {
-    Ok(erek::pipeline::decompile::decompile(module, opts)?)
+    decompile_with_name_cache(module, opts, None)
+}
+
+/// Decompile one module with optional OpenHarmony `arkguard` [`erek::NameCache`]
+/// symbol restoration.
+pub fn decompile_with_name_cache(
+    module: &InputModule,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<erek::decompile::DecompiledModule, CliError> {
+    Ok(erek::pipeline::decompile::decompile_with_name_cache(
+        module, opts, name_cache,
+    )?)
 }
 
 /// Stream one decompiled module directly to `out`, returning the number of
@@ -23,7 +35,24 @@ pub fn decompile_to_writer<W: std::io::Write>(
     opts: DecompileOptions,
     out: W,
 ) -> Result<usize, CliError> {
-    decompile_owned_to_writer(module.clone(), opts, out, ExecContext::default())
+    decompile_to_writer_with_name_cache(module, opts, None, out)
+}
+
+/// Stream one decompiled module directly to `out` with optional OpenHarmony
+/// `arkguard` [`erek::NameCache`] symbol restoration.
+pub fn decompile_to_writer_with_name_cache<W: std::io::Write>(
+    module: &InputModule,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+    out: W,
+) -> Result<usize, CliError> {
+    decompile_owned_to_writer_with_name_cache(
+        module.clone(),
+        opts,
+        name_cache,
+        out,
+        ExecContext::default(),
+    )
 }
 
 /// Owned twin of [`decompile_to_writer`] forwarding forensic warnings and
@@ -34,12 +63,25 @@ pub fn decompile_owned_to_writer<W: std::io::Write>(
     out: W,
     ctx: ExecContext,
 ) -> Result<usize, CliError> {
+    decompile_owned_to_writer_with_name_cache(module, opts, None, out, ctx)
+}
+
+/// Owned twin of [`decompile_to_writer_with_name_cache`] forwarding forensic
+/// warnings and optional phase timings through [`ExecContext`].
+pub fn decompile_owned_to_writer_with_name_cache<W: std::io::Write>(
+    module: InputModule,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+    out: W,
+    ctx: ExecContext,
+) -> Result<usize, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    match erek::pipeline::decompile::decompile_owned_to_writer_raw(
+    match erek::pipeline::decompile::decompile_owned_to_writer_raw_with_name_cache(
         module,
         opts,
+        name_cache,
         out,
         ctx.exec_options(),
         &mut obs,
@@ -58,9 +100,22 @@ pub fn decompile_to_path(
     opts: DecompileOptions,
     path: &Path,
 ) -> Result<usize, CliError> {
-    Ok(erek::pipeline::decompile::decompile_to_path(
-        module, opts, path,
-    )?)
+    decompile_to_path_with_name_cache(module, opts, None, path)
+}
+
+/// Stream one decompiled module to `path` with optional OpenHarmony `arkguard`
+/// [`erek::NameCache`] symbol restoration.
+pub fn decompile_to_path_with_name_cache(
+    module: &InputModule,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+    path: &Path,
+) -> Result<usize, CliError> {
+    Ok(
+        erek::pipeline::decompile::decompile_to_path_with_name_cache(
+            module, opts, name_cache, path,
+        )?,
+    )
 }
 
 /// Owned twin of [`decompile_to_path`] forwarding forensic warnings and
@@ -71,16 +126,31 @@ pub fn decompile_owned_to_path(
     path: &Path,
     ctx: ExecContext,
 ) -> Result<usize, CliError> {
+    decompile_owned_to_path_with_name_cache(module, opts, None, path, ctx)
+}
+
+/// Owned twin of [`decompile_to_path_with_name_cache`] forwarding forensic
+/// warnings and optional phase timings through [`ExecContext`].
+pub fn decompile_owned_to_path_with_name_cache(
+    module: InputModule,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+    path: &Path,
+    ctx: ExecContext,
+) -> Result<usize, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::decompile::decompile_owned_to_path(
-        module,
-        opts,
-        path,
-        ctx.exec_options(),
-        &mut obs,
-    )?)
+    Ok(
+        erek::pipeline::decompile::decompile_owned_to_path_with_name_cache(
+            module,
+            opts,
+            name_cache,
+            path,
+            ctx.exec_options(),
+            &mut obs,
+        )?,
+    )
 }
 
 /// Decompile one module into a multi-file directory tree (`--split-modules`).
@@ -88,7 +158,20 @@ pub fn decompile_split(
     module: &InputModule,
     opts: DecompileOptions,
 ) -> Result<erek::decompile::SplitDecompiledModule, CliError> {
-    Ok(erek::pipeline::decompile::decompile_split(module, opts)?)
+    decompile_split_with_name_cache(module, opts, None)
+}
+
+/// Decompile one module into a multi-file directory tree (`--split-modules`)
+/// with optional OpenHarmony `arkguard` [`erek::NameCache`] symbol and path
+/// restoration.
+pub fn decompile_split_with_name_cache(
+    module: &InputModule,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<erek::decompile::SplitDecompiledModule, CliError> {
+    Ok(erek::pipeline::decompile::decompile_split_with_name_cache(
+        module, opts, name_cache,
+    )?)
 }
 
 /// Write a split module tree under `out_dir`, enforcing relative-path containment.
@@ -97,8 +180,19 @@ pub fn write_split(
     out_dir: &Path,
     opts: DecompileOptions,
 ) -> Result<(usize, usize), CliError> {
-    Ok(erek::pipeline::decompile::write_split(
-        module, out_dir, opts,
+    write_split_with_name_cache(module, out_dir, opts, None)
+}
+
+/// Write a split module tree under `out_dir` with optional OpenHarmony
+/// `arkguard` [`erek::NameCache`] symbol and path restoration.
+pub fn write_split_with_name_cache(
+    module: &InputModule,
+    out_dir: &Path,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<(usize, usize), CliError> {
+    Ok(erek::pipeline::decompile::write_split_with_name_cache(
+        module, out_dir, opts, name_cache,
     )?)
 }
 
@@ -110,16 +204,31 @@ pub fn write_split_owned(
     opts: DecompileOptions,
     ctx: ExecContext,
 ) -> Result<(usize, usize), CliError> {
+    write_split_owned_with_name_cache(module, out_dir, opts, None, ctx)
+}
+
+/// Owned twin of [`write_split_with_name_cache`] forwarding forensic warnings
+/// and optional phase timings through [`ExecContext`].
+pub fn write_split_owned_with_name_cache(
+    module: InputModule,
+    out_dir: &Path,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+    ctx: ExecContext,
+) -> Result<(usize, usize), CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::decompile::write_split_owned(
-        module,
-        out_dir,
-        opts,
-        ctx.exec_options(),
-        &mut obs,
-    )?)
+    Ok(
+        erek::pipeline::decompile::write_split_owned_with_name_cache(
+            module,
+            out_dir,
+            opts,
+            name_cache,
+            ctx.exec_options(),
+            &mut obs,
+        )?,
+    )
 }
 
 /// Join a POSIX-style relative split-module path (`a/b/c.js`) onto `root`,
@@ -135,8 +244,19 @@ pub fn write_all(
     out_dir: &Path,
     opts: DecompileOptions,
 ) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
-    Ok(erek::pipeline::decompile::write_all(
-        modules, out_dir, opts,
+    write_all_with_name_cache(modules, out_dir, opts, None)
+}
+
+/// Write one decompiled module per input module into `out_dir` with optional
+/// OpenHarmony `arkguard` [`erek::NameCache`] symbol restoration.
+pub fn write_all_with_name_cache(
+    modules: &[InputModule],
+    out_dir: &Path,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+    Ok(erek::pipeline::decompile::write_all_with_name_cache(
+        modules, out_dir, opts, name_cache,
     )?)
 }
 
@@ -148,13 +268,26 @@ pub fn write_all_owned(
     opts: DecompileOptions,
     ctx: ExecContext,
 ) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+    write_all_owned_with_name_cache(modules, out_dir, opts, None, ctx)
+}
+
+/// Owned twin of [`write_all_with_name_cache`] forwarding forensic warnings and
+/// optional phase timings through [`ExecContext`].
+pub fn write_all_owned_with_name_cache(
+    modules: Vec<InputModule>,
+    out_dir: &Path,
+    opts: DecompileOptions,
+    name_cache: Option<&erek::NameCache>,
+    ctx: ExecContext,
+) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::decompile::write_all_owned(
+    Ok(erek::pipeline::decompile::write_all_owned_with_name_cache(
         modules,
         out_dir,
         opts,
+        name_cache,
         ctx.exec_options(),
         &mut obs,
     )?)

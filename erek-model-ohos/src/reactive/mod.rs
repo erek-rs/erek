@@ -614,6 +614,7 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         animate_to_calls,
         lazy_foreach_calls,
         subscriber_manager_get_calls,
+        static_view_render_calls,
     } = wrap_state;
     let FinalizedBridgesAndViews {
         bridges_by_class_prop,
@@ -621,9 +622,12 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         accessors_by_class,
         accessor_lookup,
         escaped_view_classes,
-        view_sdk,
+        mut view_sdk,
         sdk_and_storage,
     } = finalized;
+    for (iid, rc) in static_view_render_calls {
+        view_sdk.view_render_calls.entry(iid).or_insert(rc);
+    }
     let mut observed_classes: HashSet<InstId> = HashSet::new();
     for &dec_iid in &observed_decorator_calls {
         if let Some(Op::Call { args, .. }) = module.inst(dec_iid).map(|i| &i.op)

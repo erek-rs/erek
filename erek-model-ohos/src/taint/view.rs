@@ -511,6 +511,37 @@ pub(super) fn populate_ohos_view_edges(
                     {
                         view_create_calls.insert(iid);
                     }
+                    (
+                        Some("ViewPU" | "ViewV2" | "View" | "BaseCustomDialog"),
+                        "observeComponentCreation" | "observeComponentCreation2",
+                    ) if !args.is_empty() => {
+                        let mut cbs: BTreeSet<FuncId> = BTreeSet::new();
+                        {
+                            let oracle = ctx.oracle();
+                            for f in erek_taint::gap::resolve_callback_funcs(
+                                module, &oracle, args[0], iid,
+                            ) {
+                                cbs.insert(f);
+                            }
+                        }
+                        for &f in ctx.callgraph().callees_of_call_at(iid) {
+                            if module
+                                .func(f)
+                                .is_some_and(|cfd| !cfd.is_external && !cfd.blocks.is_empty())
+                            {
+                                cbs.insert(f);
+                            }
+                        }
+                        let cb_funcs: Vec<FuncId> = cbs.into_iter().collect();
+                        insert_gap_callees(edges, iid, &cb_funcs);
+                        render_closure_calls.insert(
+                            iid,
+                            RenderClosureInfo {
+                                kind: RenderClosureKind::ObserveComponent,
+                                cb_funcs,
+                            },
+                        );
+                    }
                     (Some("Context"), "animateTo" | "animateToImmediately")
                         if args.len() >= 2
                             && ((mname == "animateTo" && !shadowed_animate_to)

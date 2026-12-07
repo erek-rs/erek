@@ -11,7 +11,19 @@ use crate::{CliError, ExecContext, StderrObserver};
 
 /// Decode, lift, and analyze one module.
 pub fn report(module: &InputModule, opts: AnalyzeOptions) -> Result<AnalyzeReport, CliError> {
-    Ok(erek::pipeline::analyze::report(module, opts)?)
+    report_with_name_cache(module, opts, None)
+}
+
+/// Decode, lift, and analyze one module with optional OpenHarmony `arkguard`
+/// [`erek::NameCache`] function-name symbolication.
+pub fn report_with_name_cache(
+    module: &InputModule,
+    opts: AnalyzeOptions,
+    name_cache: Option<&erek::NameCache>,
+) -> Result<AnalyzeReport, CliError> {
+    Ok(erek::pipeline::analyze::report_with_name_cache(
+        module, opts, name_cache,
+    )?)
 }
 
 /// Owned twin of [`report`] forwarding forensic warnings and optional phase
@@ -21,12 +33,24 @@ pub fn report_owned(
     opts: AnalyzeOptions,
     ctx: ExecContext,
 ) -> Result<AnalyzeReport, CliError> {
+    report_owned_with_name_cache(module, opts, None, ctx)
+}
+
+/// Owned twin of [`report_with_name_cache`] forwarding forensic warnings and
+/// optional phase timings through [`ExecContext`].
+pub fn report_owned_with_name_cache(
+    module: InputModule,
+    opts: AnalyzeOptions,
+    name_cache: Option<&erek::NameCache>,
+    ctx: ExecContext,
+) -> Result<AnalyzeReport, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::analyze::report_owned(
+    Ok(erek::pipeline::analyze::report_owned_with_name_cache(
         module,
         opts,
+        name_cache,
         ctx.exec_options(),
         &mut obs,
     )?)

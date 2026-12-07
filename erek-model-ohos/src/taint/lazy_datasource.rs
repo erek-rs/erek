@@ -98,9 +98,22 @@ pub(super) fn resolve_lazy_datasource_get_data(
         ds_sites.union_with(&oracle.may_sites_at(ds_val, create_iid));
         let p_ds = peel_movs(module, ds_val);
         if let Some(ValueDef::Inst(liid)) = module.value(p_ds).map(|v| v.def)
-            && let Some(Op::LoadProp { name: ds_prop, .. }) = module.inst(liid).map(|i| &i.op)
+            && let Some(Op::LoadProp {
+                object: ds_obj,
+                name: ds_prop,
+            }) = module.inst(liid).map(|i| &i.op)
         {
-            for &(_, sval) in ctx.prop_stores().get(caller_cid, *ds_prop) {
+            let stores = match ctx.links().inst_func(module, create_iid) {
+                Some(fid) => ctx.prop_stores().stores_for_load(
+                    module,
+                    Some(ctx.links()),
+                    fid,
+                    *ds_obj,
+                    *ds_prop,
+                ),
+                None => std::borrow::Cow::Borrowed(ctx.prop_stores().get(caller_cid, *ds_prop)),
+            };
+            for &(_, sval) in stores.iter() {
                 ds_sites.union_with(&oracle.site_info_at(sval, create_iid).sites);
                 ds_sites.union_with(&oracle.known_sites_at(sval, create_iid));
                 ds_sites.union_with(&oracle.may_sites_at(sval, create_iid));

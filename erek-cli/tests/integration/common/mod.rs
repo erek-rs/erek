@@ -181,6 +181,105 @@ pub fn foldable_abc() -> Vec<u8> {
     b.finalize().expect("foldable_abc must finalize")
 }
 
+/// Matching OpenHarmony `arkguard` `nameCache.json` for [`obfuscated_abc`].
+pub const OBFUSCATED_NAME_CACHE_JSON: &str = r##"{
+  "entryPackageInfo": "entry|1.0.0",
+  "PropertyCache": {
+    "secretToken": "a"
+  },
+  "entry/src/main/ets/pages/LoginPage.ets": {
+    "obfName": "entry/src/main/ets/a/b.ets",
+    "IdentifierCache": {
+      "#sendCredentials:10:25": "g1"
+    },
+    "MemberMethodCache": {}
+  }
+}"##;
+
+/// Synthetic obfuscated `--merge-abc` fixture (`L&com.example.app/entry/ets/a/b&;`)
+/// containing `g1(obj) { obj.a = TAINT; print(obj); }` invoked from `func_main_0() { g1(BOX); }`.
+pub fn obfuscated_abc() -> Vec<u8> {
+    use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+    use erek_abc::{CodeEntity, SourceLang};
+
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let rec = b.add_class("L&com.example.app/entry/ets/a/b&;");
+    b.class_set_source_lang(rec, SourceLang::EcmaScript);
+    let proto = b.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
+
+    // `num_vregs = 2, num_args = 4`: `Reg(5)` is formal parameter 0 (`obj`).
+    let (g1_code, g1_off) = erek_abc::isa::encode(&[
+        Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = TAINT
+        Bytecode::Stobjbyname(Imm(1), placeholder, Reg(5)), // 1: obj.a = acc
+        Bytecode::Tryldglobalbyname(Imm(2), placeholder), // 2: acc = print
+        Bytecode::Callarg1(Imm(3), Reg(5)),               // 3: print(obj)
+        Bytecode::Returnundefined,                        // 4
+    ])
+    .unwrap();
+    let g1 = b.class_add_method(rec, "g1", proto, AccessFlags::STATIC, &g1_code, 2, 4);
+    let s_taint = b.add_string("TAINT");
+    let s_prop_a = b.add_string("a");
+    let s_print = b.add_string("print");
+    b.relocate_code_id(g1, g1_off[0], 0, CodeEntity::String(s_taint))
+        .unwrap();
+    b.relocate_code_id(g1, g1_off[1], 0, CodeEntity::String(s_prop_a))
+        .unwrap();
+    b.relocate_code_id(g1, g1_off[2], 0, CodeEntity::String(s_print))
+        .unwrap();
+
+    let (main_code, main_off) = erek_abc::isa::encode(&[
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(1)), // 0: acc = g1
+        Bytecode::Sta(Reg(0)),                             // 1: v0 = g1
+        Bytecode::Tryldglobalbyname(Imm(1), placeholder),  // 2: acc = BOX
+        Bytecode::Sta(Reg(1)),                             // 3: v1 = BOX
+        Bytecode::Lda(Reg(0)),                             // 4: acc = g1
+        Bytecode::Callarg1(Imm(2), Reg(1)),                // 5: g1(BOX)
+        Bytecode::Returnundefined,                         // 6
+    ])
+    .unwrap();
+    let main = b.class_add_method(
+        rec,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &main_code,
+        4,
+        3,
+    );
+    let s_box = b.add_string("BOX");
+    b.relocate_code_id(main, main_off[0], 0, CodeEntity::Method(g1))
+        .unwrap();
+    b.relocate_code_id(main, main_off[2], 0, CodeEntity::String(s_box))
+        .unwrap();
+    b.deduplicate();
+    b.finalize().expect("obfuscated_abc must finalize")
+}
+
+/// Minimal valid Hermes `v96` `.hbc` bundle (`global() { return "hbc-ok"; }`).
+pub fn tiny_hbc() -> Vec<u8> {
+    use erek::hbc::{FunctionSpec, HbcBuilder};
+    use erek::hbc_isa::{HbcOp, HbcVersion, Reg};
+
+    let mut b = HbcBuilder::new(HbcVersion::V96);
+    let global = b.add_string("global");
+    let msg = b.add_string("hbc-ok");
+    b.add_function(FunctionSpec::new(
+        global,
+        1,
+        2,
+        vec![
+            HbcOp::LoadConstString {
+                dst: Reg(0),
+                str_id: msg,
+            },
+            HbcOp::Ret { value: Reg(0) },
+        ],
+    ));
+    b.build().expect("tiny_hbc must build")
+}
+
 // ---------------------------------------------------------------------------
 // Scratch directories
 // ---------------------------------------------------------------------------

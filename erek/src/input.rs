@@ -96,6 +96,16 @@ pub fn read_padded_file(path: &Path) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Read and parse an OpenHarmony `arkguard` `nameCache.json` file from `path`
+/// into a [`erek_model_ohos::NameCache`], mapping unreadable paths and invalid
+/// JSON/schema payloads to [`ErekError::User`].
+pub fn load_name_cache(path: &Path) -> Result<erek_model_ohos::NameCache> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| ErekError::user(format!("cannot read {}: {e}", path.display())))?;
+    erek_model_ohos::NameCache::from_json_slice(&bytes)
+        .map_err(|e| ErekError::user(format!("{}: {e}", path.display())))
+}
+
 fn has_ascii_suffix_ignore_case(s: &str, suffix: &str) -> bool {
     s.len() >= suffix.len()
         && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())

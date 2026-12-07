@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
     AttachedClassAccessor, ContextProvideSite, DYNAMIC_CONTEXT_CHANNEL_SYM, DataSourceIterCall,
-    ReactiveWrapperKind, WrapperCallSite, WrapperMethodOp, WrapperMethodSite, peel_callable_func,
+    ReactiveWrapperKind, ViewRenderCall, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
+    peel_callable_func,
 };
 use erek_analysis::dataflow::const_strings::is_nullish_val;
 use erek_analysis::dataflow::{
@@ -39,6 +40,7 @@ pub(super) struct ScannedWrappersAndUi {
     pub(super) animate_to_calls: HashMap<InstId, (ValueId, ValueId)>,
     pub(super) lazy_foreach_calls: HashMap<InstId, DataSourceIterCall>,
     pub(super) subscriber_manager_get_calls: HashSet<InstId>,
+    pub(super) static_view_render_calls: HashMap<InstId, ViewRenderCall>,
 }
 
 #[expect(
@@ -72,6 +74,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
     let mut animate_to_calls: HashMap<InstId, (ValueId, ValueId)> = HashMap::new();
     let mut lazy_foreach_calls: HashMap<InstId, DataSourceIterCall> = HashMap::new();
     let mut subscriber_manager_get_calls: HashSet<InstId> = HashSet::new();
+    let mut static_view_render_calls: HashMap<InstId, ViewRenderCall> = HashMap::new();
 
     // Precompute static member monkey-patching bits (`create`, `animateTo`,
     // `animateToImmediately`, `Get`) on non-fresh, non-user-class receivers so
@@ -389,6 +392,35 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             continue;
                         }
 
+                        // `ViewPU.observeComponentCreation[2](cb, ViewCls)` /
+                        // `ViewV2.observeComponentCreation[2](cb, ViewCls)` static render calls.
+                        if matches!(
+                            mname,
+                            "observeComponentCreation" | "observeComponentCreation2"
+                        ) && !args.is_empty()
+                            && matches!(
+                                resolve_clean_sdk_ident(
+                                    module,
+                                    links,
+                                    global_written_syms,
+                                    explicit_global_written_syms,
+                                    fid,
+                                    *object,
+                                )
+                                .as_deref(),
+                                Some("ViewPU" | "View" | "ViewV2" | "BaseCustomDialog")
+                            )
+                        {
+                            static_view_render_calls.insert(
+                                iid,
+                                ViewRenderCall::ObserveComponent {
+                                    cb: args[0],
+                                    view_class: args.get(1).copied(),
+                                },
+                            );
+                            continue;
+                        }
+
                         // `Context.animateTo(param, cb)` / `Context.animateToImmediately(param, cb)`
                         if matches!(mname, "animateTo" | "animateToImmediately")
                             && args.len() >= 2
@@ -661,5 +693,6 @@ pub(super) fn scan_wrappers_and_ui_calls(
         animate_to_calls,
         lazy_foreach_calls,
         subscriber_manager_get_calls,
+        static_view_render_calls,
     }
 }

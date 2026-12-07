@@ -12,16 +12,54 @@ use ::erek::pipeline::info::InfoReport;
 use ::erek::pipeline::rewrite::RewriteOptions;
 use ::erek::pipeline::taint::{LocReport, TaintPipelineReport};
 use ::erek::{
-    ErekError, ExecOptions, InputModule, ModuleSelection, NoopObserver, PayloadFormat, PoolConfig,
-    abc, abc_isa, classify_payload as rust_classify, hbc_isa, input, pkg, preset,
+    ErekError, ExecOptions, InputModule, ModuleSelection, NameCache, NoopObserver, PayloadFormat,
+    PoolConfig, abc, abc_isa, classify_payload as rust_classify, hbc_isa, input, pkg, preset,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 fn to_py_err(err: ErekError) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+enum RawNameCache {
+    Str(PyBackedStr),
+    Bytes(PyBackedBytes),
+}
+
+fn extract_raw_name_cache(arg: Option<&Bound<'_, PyAny>>) -> PyResult<Option<RawNameCache>> {
+    let Some(obj) = arg else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if obj.is_instance_of::<PyString>() {
+        let s = obj
+            .extract::<PyBackedStr>()
+            .map_err(|_| PyValueError::new_err("name_cache string is not valid UTF-8"))?;
+        return Ok(Some(RawNameCache::Str(s)));
+    }
+    if let Ok(b) = obj.extract::<PyBackedBytes>() {
+        return Ok(Some(RawNameCache::Bytes(b)));
+    }
+    Err(PyTypeError::new_err(
+        "name_cache must be a JSON str or bytes",
+    ))
+}
+
+fn parse_raw_name_cache(raw: Option<RawNameCache>) -> ::erek::Result<Option<NameCache>> {
+    match raw {
+        None => Ok(None),
+        Some(RawNameCache::Str(s)) => NameCache::from_json_str(&s)
+            .map(Some)
+            .map_err(|e| ErekError::user(e.to_string())),
+        Some(RawNameCache::Bytes(b)) => NameCache::from_json_slice(&b)
+            .map(Some)
+            .map_err(|e| ErekError::user(e.to_string())),
+    }
 }
 
 fn load_selected_one(
@@ -338,7 +376,8 @@ fn assemble_pa<'py>(
 }
 
 /// Decompile an `.abc`, `.hbc`, or ZIP container module to JavaScript / TypeScript /
-/// ArkTS (`str`, or `dict[str, str]` when `split_modules=True`).
+/// ArkTS (`str`, or `dict[str, str]` when `split_modules=True`), optionally
+/// restoring OpenHarmony `arkguard` symbols & paths from `name_cache` (`str | bytes`).
 #[pyfunction]
 #[pyo3(signature = (
     data,
@@ -349,11 +388,12 @@ fn assemble_pa<'py>(
     arkui = false,
     split_modules = false,
     module = None,
-    jobs = None
+    jobs = None,
+    name_cache = None
 ))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "Python keyword options mirror DecompileOptions, module selector, and jobs"
+    reason = "Python keyword options mirror DecompileOptions, module selector, jobs, and name_cache"
 )]
 fn decompile_bytes<'py>(
     py: Python<'py>,
@@ -366,6 +406,7 @@ fn decompile_bytes<'py>(
     split_modules: bool,
     module: Option<&str>,
     jobs: Option<usize>,
+    name_cache: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<PyObject> {
     let opts = DecompileOptions {
         ts,
@@ -373,16 +414,19 @@ fn decompile_bytes<'py>(
         call_entry,
         arkui,
     };
+    let raw_nc = extract_raw_name_cache(name_cache)?;
     let source = source_name.to_owned();
     let mod_sel = module.map(str::to_owned);
     if split_modules {
         let split = py
             .allow_threads(move || {
+                let nc = parse_raw_name_cache(raw_nc)?;
                 let m = load_selected_one(&data, &source, mod_sel.as_deref())?;
                 PoolConfig::run_with_jobs(jobs, || {
-                    ::erek::pipeline::decompile::decompile_split_owned(
+                    ::erek::pipeline::decompile::decompile_split_owned_with_name_cache(
                         m,
                         opts,
+                        nc.as_ref(),
                         ExecOptions::default(),
                         &mut NoopObserver,
                     )
@@ -397,11 +441,13 @@ fn decompile_bytes<'py>(
     } else {
         let dec = py
             .allow_threads(move || {
+                let nc = parse_raw_name_cache(raw_nc)?;
                 let m = load_selected_one(&data, &source, mod_sel.as_deref())?;
                 PoolConfig::run_with_jobs(jobs, || {
-                    ::erek::pipeline::decompile::decompile_owned(
+                    ::erek::pipeline::decompile::decompile_owned_with_name_cache(
                         m,
                         opts,
+                        nc.as_ref(),
                         ExecOptions::default(),
                         &mut NoopObserver,
                     )
@@ -413,7 +459,8 @@ fn decompile_bytes<'py>(
 }
 
 /// Run structural call-graph, dominator, and optional Rung-2 pointer analysis
-/// on an `.abc`, `.hbc`, or ZIP container module.
+/// on an `.abc`, `.hbc`, or ZIP container module, optionally symbolicating
+/// OpenHarmony `arkguard` function names from `name_cache` (`str | bytes`).
 #[pyfunction]
 #[pyo3(signature = (
     data,
@@ -423,11 +470,12 @@ fn decompile_bytes<'py>(
     alias_rung = 0,
     pta_budget = None,
     module = None,
-    jobs = None
+    jobs = None,
+    name_cache = None
 ))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "Python keyword options mirror AnalyzeOptions, module selector, and jobs"
+    reason = "Python keyword options mirror AnalyzeOptions, module selector, jobs, and name_cache"
 )]
 fn analyze_bytes<'py>(
     py: Python<'py>,
@@ -439,6 +487,7 @@ fn analyze_bytes<'py>(
     pta_budget: Option<usize>,
     module: Option<&str>,
     jobs: Option<usize>,
+    name_cache: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let opts = AnalyzeOptions {
         callgraph,
@@ -446,15 +495,18 @@ fn analyze_bytes<'py>(
         alias_rung,
         pta_budget,
     };
+    let raw_nc = extract_raw_name_cache(name_cache)?;
     let source = source_name.to_owned();
     let mod_sel = module.map(str::to_owned);
     let rep: AnalyzeReport = py
         .allow_threads(move || {
+            let nc = parse_raw_name_cache(raw_nc)?;
             let m = load_selected_one(&data, &source, mod_sel.as_deref())?;
             PoolConfig::run_with_jobs(jobs, || {
-                ::erek::pipeline::analyze::report_owned(
+                ::erek::pipeline::analyze::report_owned_with_name_cache(
                     m,
                     opts,
+                    nc.as_ref(),
                     ExecOptions::default(),
                     &mut NoopObserver,
                 )
@@ -567,7 +619,9 @@ fn analyze_bytes<'py>(
 }
 
 /// Run IFDS interprocedural taint analysis over `.abc`, `.hbc`, or multi-module /
-/// hybrid RNOH ZIP containers (`preset="ohos" | "rn" | "rnoh"` and/or `config_toml`).
+/// hybrid RNOH ZIP containers (`preset="ohos" | "rn" | "rnoh"` and/or `config_toml`),
+/// optionally symbolicating OpenHarmony `arkguard` function & property names from
+/// `name_cache` (`str | bytes`).
 ///
 /// When `module` is `None` on a multi-module container, all modules in the
 /// archive are linked (including hybrid RNOH `.abc` + `.hbc` bridge pairing);
@@ -582,11 +636,12 @@ fn analyze_bytes<'py>(
     pta_budget = None,
     ifds_budget = None,
     module = None,
-    jobs = None
+    jobs = None,
+    name_cache = None
 ))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "Python keyword options cover preset, TOML rules, budgets, module selector, and jobs"
+    reason = "Python keyword options cover preset, TOML rules, budgets, module selector, jobs, and name_cache"
 )]
 fn taint_bytes<'py>(
     py: Python<'py>,
@@ -599,12 +654,14 @@ fn taint_bytes<'py>(
     ifds_budget: Option<usize>,
     module: Option<&str>,
     jobs: Option<usize>,
+    name_cache: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if preset.is_none() && config_toml.is_none() {
         return Err(PyValueError::new_err(
             "taint_bytes requires at least one of `preset` (\"ohos\", \"rn\", \"rnoh\") or `config_toml`",
         ));
     }
+    let raw_nc = extract_raw_name_cache(name_cache)?;
     let mut cfg = match config_toml {
         Some(toml_text) => preset::parse_taint_toml(toml_text).map_err(to_py_err)?,
         None => ::erek::taint::TaintConfig::default(),
@@ -632,6 +689,7 @@ fn taint_bytes<'py>(
     let mod_sel = module.map(str::to_owned);
     let rep: TaintPipelineReport = py
         .allow_threads(move || {
+            let nc = parse_raw_name_cache(raw_nc)?;
             let selection = match mod_sel.as_deref() {
                 Some(name) => ModuleSelection::Named(name),
                 None if input::is_container(&data) => ModuleSelection::All,
@@ -639,9 +697,10 @@ fn taint_bytes<'py>(
             };
             let modules = input::load_bytes(&data, &source, selection)?;
             PoolConfig::run_with_jobs(jobs, || {
-                ::erek::pipeline::taint::report_linked_owned(
+                ::erek::pipeline::taint::report_linked_owned_with_name_cache(
                     modules,
                     &cfg,
+                    nc.as_ref(),
                     ExecOptions::default(),
                     &mut NoopObserver,
                 )

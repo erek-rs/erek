@@ -160,7 +160,7 @@ pub struct TaintProblem<'m> {
     /// delegating directly to `Oracle::Rung2::singletons()`.
     singletons: Option<SingletonSiteClassifier>,
     /// Static lexical-environment scope table for Rung 0/1 `LexVar` `level` shift (`R10`).
-    static_lex_env: StaticLexEnvIndex,
+    static_lex_env: Arc<StaticLexEnvIndex>,
     /// Whole-module explicit SSA lexical-environment index (`EnvBase::Value` + `Op::GetEnv`; `#107`).
     explicit_lex_env: ExplicitLexEnvIndex,
     /// Pre-indexed synthetic symbols for `#private` class fields (`LoadPrivate`/`StorePrivate`/`DefinePrivate`).
@@ -411,8 +411,13 @@ impl<'m> TaintProblem<'m> {
         config: &'m TaintConfig,
         harness_func: Option<FuncId>,
     ) -> Self {
-        let prop_stores = ClassPropStores::build(module);
-        Self::new_with_indexed(
+        let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
+        let prop_stores = ClassPropStores::build_with_links_and_lex_env(
+            module,
+            &links,
+            Some(Arc::clone(&static_lex_env)),
+        );
+        Self::new_with_indexed_reactive_and_lex_env(
             module,
             Cow::Owned(links),
             prop_stores,
@@ -421,11 +426,14 @@ impl<'m> TaintProblem<'m> {
             registry,
             config,
             harness_func,
+            None,
+            Some(static_lex_env),
         )
     }
 
     /// Build the problem reusing [`ModuleLinkTable`], [`ClassPropStores`], and
     /// explicit `harness_func` (`D3`).
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "internal constructor accepting prebuilt module indexes and harness handle"
@@ -455,6 +463,7 @@ impl<'m> TaintProblem<'m> {
 
     /// Build the problem reusing [`ModuleLinkTable`], [`ClassPropStores`],
     /// `harness_func`, and an optional prebuilt [`ReactiveModelIndex`].
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "internal constructor accepting prebuilt module indexes, harness handle, and reactive model"
@@ -469,6 +478,38 @@ impl<'m> TaintProblem<'m> {
         config: &'m TaintConfig,
         harness_func: Option<FuncId>,
         reactive_model: Option<Arc<ReactiveModelIndex>>,
+    ) -> Self {
+        Self::new_with_indexed_reactive_and_lex_env(
+            module,
+            links,
+            prop_stores,
+            callgraph,
+            oracle,
+            registry,
+            config,
+            harness_func,
+            reactive_model,
+            None,
+        )
+    }
+
+    /// Build the problem reusing [`ModuleLinkTable`], [`ClassPropStores`],
+    /// `harness_func`, [`ReactiveModelIndex`], and an optional shared [`StaticLexEnvIndex`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor accepting prebuilt module indexes, harness handle, reactive model, and static lex env"
+    )]
+    pub(crate) fn new_with_indexed_reactive_and_lex_env(
+        module: &'m Module,
+        links: Cow<'m, ModuleLinkTable>,
+        prop_stores: ClassPropStores,
+        callgraph: &'m CallGraph,
+        oracle: Oracle<'m>,
+        registry: &'m SummaryRegistry,
+        config: &'m TaintConfig,
+        harness_func: Option<FuncId>,
+        reactive_model: Option<Arc<ReactiveModelIndex>>,
+        static_lex_env: Option<Arc<StaticLexEnvIndex>>,
     ) -> Self {
         let harness_func = harness_func.or_else(|| {
             module
@@ -512,7 +553,8 @@ impl<'m> TaintProblem<'m> {
                 SingletonSiteClassifier::build_with_links(module, &links, callgraph, harness_func),
             ),
         };
-        let static_lex_env = StaticLexEnvIndex::build(module, &links);
+        let static_lex_env =
+            static_lex_env.unwrap_or_else(|| Arc::new(StaticLexEnvIndex::build(module, &links)));
         let explicit_lex_env = ExplicitLexEnvIndex::build(module, &links);
         let private_fields =
             PrivateFieldIndex::build(module, &links, &static_lex_env, &explicit_lex_env);
@@ -1139,7 +1181,7 @@ impl<'m> TaintProblem<'m> {
         self.singletons = None;
         self.prop_stores = ClassPropStores::default();
         self.global_stores = HashMap::new();
-        self.static_lex_env = StaticLexEnvIndex::empty();
+        self.static_lex_env = Arc::new(StaticLexEnvIndex::empty());
         self.private_fields = PrivateFieldIndex::empty();
         self.reactive_model = None;
         self.reactive.shrink_for_path_replay();

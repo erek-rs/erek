@@ -826,3 +826,147 @@ fn report_linked_connects_cross_module_exports_to_ohos_sink() {
     assert_eq!(rep.hits.len(), 1, "{rep:?}");
     assert_eq!(rep.hits[0].sink, "@ohos.hilog.info");
 }
+
+#[test]
+fn cli_taint_name_cache_symbolicates_seed_functions_and_properties_and_validates_inputs() {
+    use clap::Parser;
+    use erek_cli::cli::Cli;
+
+    let dir = common::tempdir("taint-name-cache");
+    let abc_path = dir.join("modules.abc");
+    let hbc_path = dir.join("bundle.hbc");
+    let cfg_path = dir.join("taint.toml");
+    let nc_path = dir.join("nameCache.json");
+    let bad_nc_path = dir.join("bad.json");
+    let missing_nc_path = dir.join("missing.json");
+
+    std::fs::write(&abc_path, common::obfuscated_abc()).unwrap();
+    std::fs::write(&hbc_path, common::tiny_hbc()).unwrap();
+    std::fs::write(&cfg_path, TAINT_TO_PRINT).unwrap();
+    std::fs::write(&nc_path, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
+    std::fs::write(&bad_nc_path, "{broken").unwrap();
+
+    // Baseline without `--name-cache`: obfuscated `g1` and `.a` appear verbatim.
+    let raw_rep = run(&common::obfuscated_abc(), TAINT_TO_PRINT);
+    assert!(
+        raw_rep
+            .hits
+            .iter()
+            .any(|h| h.seed.function_name == "g1" && h.fact.ends_with(".a")),
+        "expected obfuscated hit before name_cache: {raw_rep:?}"
+    );
+
+    // Library wrappers (`report_with_name_cache` & `report_linked_with_name_cache`).
+    let nc = erek_cli::input::load_name_cache(&nc_path).expect("load_name_cache");
+    let parsed_cfg = taint_config::parse(TAINT_TO_PRINT).unwrap();
+    let mods = input::load_bytes(
+        &common::obfuscated_abc(),
+        "modules.abc",
+        ModuleSelection::Single,
+    )
+    .unwrap();
+    let sym_rep = taint::report_with_name_cache(&mods[0], &parsed_cfg, Some(&nc))
+        .expect("report_with_name_cache");
+    assert!(
+        sym_rep.hits.iter().any(|h| {
+            h.seed
+                .function_name
+                .contains("LoginPage.ets:sendCredentials")
+                && h.fact.ends_with(".secretToken")
+        }),
+        "expected symbolicated function & property: {sym_rep:?}"
+    );
+
+    // End-to-end CLI binary: `erek taint --config <toml> --json --name-cache <path>`
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args([
+            "taint",
+            abc_path.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "--name-cache",
+            nc_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn erek taint --name-cache");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
+    let hits = v["hits"].as_array().expect("hits array");
+    assert!(!hits.is_empty(), "{v}");
+    assert!(
+        hits.iter().any(|h| {
+            h["seed"]["function_name"]
+                .as_str()
+                .is_some_and(|s| s.contains("LoginPage.ets:sendCredentials"))
+                && h["fact"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with(".secretToken"))
+        }),
+        "expected symbolicated seed function_name and property fact in JSON: {v}"
+    );
+
+    // Hybrid RNOH `.hap` (`--all --config <toml> --json --name-cache`) links & symbolicates `.abc`.
+    let hybrid_hap = common::zip(&[
+        ("module.json", &common::module_json("entry")),
+        ("ets/modules.abc", &common::obfuscated_abc()),
+        ("resources/rawfile/bundle.harmony.js", &common::tiny_hbc()),
+    ]);
+    let hybrid_path = dir.join("hybrid.hap");
+    std::fs::write(&hybrid_path, hybrid_hap).unwrap();
+    let hybrid_out = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args([
+            "taint",
+            hybrid_path.to_str().unwrap(),
+            "--all",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "--name-cache",
+            nc_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn erek taint hybrid");
+    assert!(
+        hybrid_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&hybrid_out.stderr)
+    );
+    let hv: serde_json::Value = serde_json::from_slice(&hybrid_out.stdout).unwrap();
+    assert!(
+        hv["hits"].as_array().unwrap().iter().any(|h| {
+            h["seed"]["function_name"]
+                .as_str()
+                .is_some_and(|s| s.contains("LoginPage.ets:sendCredentials"))
+                && h["fact"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with(".secretToken"))
+        }),
+        "expected symbolicated hit on hybrid RNOH hap: {hv}"
+    );
+
+    // Error honesty: missing `nameCache.json`, malformed `nameCache.json`, and `.hbc` input exit 1.
+    for (input, nc_arg) in [
+        (&abc_path, &missing_nc_path),
+        (&abc_path, &bad_nc_path),
+        (&hbc_path, &nc_path),
+    ] {
+        let cli = Cli::try_parse_from([
+            "erek",
+            "taint",
+            input.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "--name-cache",
+            nc_arg.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = erek_cli::run(cli).expect_err("must fail with CliError::User");
+        assert_eq!(err.exit_code(), 1, "{err}");
+    }
+}

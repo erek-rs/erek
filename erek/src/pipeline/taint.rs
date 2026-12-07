@@ -159,9 +159,20 @@ pub struct StatsReport {
 
 /// Decode, lift, and run IFDS taint analysis over one [`InputModule`].
 pub fn report(module: &InputModule, config: &TaintConfig) -> Result<TaintPipelineReport> {
-    report_owned(
+    report_with_name_cache(module, config, None)
+}
+
+/// Decode, lift, and run IFDS taint analysis over one [`InputModule`] with
+/// optional OpenHarmony `arkguard` [`erek_model_ohos::NameCache`] report symbolication.
+pub fn report_with_name_cache(
+    module: &InputModule,
+    config: &TaintConfig,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+) -> Result<TaintPipelineReport> {
+    report_owned_with_name_cache(
         module.clone(),
         config,
+        name_cache,
         ExecOptions::default(),
         &mut NoopObserver,
     )
@@ -174,6 +185,22 @@ pub fn report_owned(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<TaintPipelineReport> {
+    report_owned_with_name_cache(module, config, None, exec, observer)
+}
+
+/// Owned twin of [`report_with_name_cache`] accepting `exec` and `observer`.
+pub fn report_owned_with_name_cache(
+    module: InputModule,
+    config: &TaintConfig,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+    exec: ExecOptions,
+    observer: &mut dyn PipelineObserver,
+) -> Result<TaintPipelineReport> {
+    if module.kind.is_hbc() && name_cache.is_some() {
+        return Err(ErekError::user(
+            "--name-cache is only supported on OpenHarmony .abc inputs",
+        ));
+    }
     if config.alias_rung > 2 {
         return Err(ErekError::user(format!(
             "invalid alias_rung {} (expected 0, 1, or 2)",
@@ -195,15 +222,22 @@ pub fn report_owned(
         run_cfg.manifest_json = Some(txt.to_owned());
     }
     drop(module_json);
-    run_single_with_cfg(name, kind, provenance, abc, run_cfg, exec, observer)
+    run_single_with_cfg(
+        name, kind, provenance, abc, run_cfg, name_cache, exec, observer,
+    )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "unpacked InputModule fields plus optional NameCache and observer avoid cloning metadata"
+)]
 fn run_single_with_cfg(
     name: String,
     kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc: Arc<[u8]>,
     mut run_cfg: TaintConfig,
+    name_cache: Option<&erek_model_ohos::NameCache>,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<TaintPipelineReport> {
@@ -228,7 +262,14 @@ fn run_single_with_cfg(
     let t_taint = observer.wants_timings().then(Instant::now);
     let prepared = erek_taint::PreparedModule::owned(ir, &run_cfg);
     let report = erek_taint::run_taint_prepared(&prepared, &run_cfg);
-    let out = build_report(&name, &provenance, &run_cfg, prepared.module(), &report);
+    let out = build_report_with_name_cache(
+        &name,
+        &provenance,
+        &run_cfg,
+        prepared.module(),
+        &report,
+        name_cache,
+    );
     if let Some(start) = t_taint {
         observer.on_phase_timing(PhaseTiming {
             label: name,
@@ -243,9 +284,21 @@ fn run_single_with_cfg(
 /// pairing hybrid `.abc` + `.hbc` bundles via [`rnoh_composite_platform`]), and
 /// run whole-application cross-module taint analysis.
 pub fn report_linked(modules: &[InputModule], config: &TaintConfig) -> Result<TaintPipelineReport> {
-    report_linked_owned(
+    report_linked_with_name_cache(modules, config, None)
+}
+
+/// Decode, lift, link all `modules` into one unified [`Module`], and run
+/// whole-application cross-module taint analysis with optional OpenHarmony
+/// `arkguard` [`erek_model_ohos::NameCache`] report symbolication.
+pub fn report_linked_with_name_cache(
+    modules: &[InputModule],
+    config: &TaintConfig,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+) -> Result<TaintPipelineReport> {
+    report_linked_owned_with_name_cache(
         modules.to_vec(),
         config,
+        name_cache,
         ExecOptions::default(),
         &mut NoopObserver,
     )
@@ -253,8 +306,19 @@ pub fn report_linked(modules: &[InputModule], config: &TaintConfig) -> Result<Ta
 
 /// Owned twin of [`report_linked`] accepting `exec` and `observer`.
 pub fn report_linked_owned(
+    modules: Vec<InputModule>,
+    config: &TaintConfig,
+    exec: ExecOptions,
+    observer: &mut dyn PipelineObserver,
+) -> Result<TaintPipelineReport> {
+    report_linked_owned_with_name_cache(modules, config, None, exec, observer)
+}
+
+/// Owned twin of [`report_linked_with_name_cache`] accepting `exec` and `observer`.
+pub fn report_linked_owned_with_name_cache(
     mut modules: Vec<InputModule>,
     config: &TaintConfig,
+    name_cache: Option<&erek_model_ohos::NameCache>,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<TaintPipelineReport> {
@@ -268,12 +332,23 @@ pub fn report_linked_owned(
         )));
     }
     if modules.len() == 1 {
-        return report_owned(modules.swap_remove(0), config, exec, observer);
+        return report_owned_with_name_cache(
+            modules.swap_remove(0),
+            config,
+            name_cache,
+            exec,
+            observer,
+        );
     }
 
     let has_abc = modules
         .iter()
         .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
+    if !has_abc && name_cache.is_some() {
+        return Err(ErekError::user(
+            "--name-cache is only supported on OpenHarmony .abc inputs",
+        ));
+    }
     let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
     let uses_composite_preset = config
         .platform_model
@@ -311,8 +386,13 @@ pub fn report_linked_owned(
                 hbc_modules.push((name, ir));
             }
         }
+        let abc_class_count: usize = abc_modules.iter().map(|(_, m)| m.classes.len()).sum();
         let (merged_ir, _rnoh_rep) =
             rnoh_composite_platform().link_bridge_modules(abc_modules, hbc_modules);
+        let mut is_abc_class = vec![false; merged_ir.classes.len()];
+        for flag in is_abc_class.iter_mut().take(abc_class_count) {
+            *flag = true;
+        }
         let linked_name = names.join("+");
         let linked_prov = provs.join(" + ");
         let mut run_cfg = config.clone();
@@ -325,12 +405,14 @@ pub fn report_linked_owned(
         let t_taint = observer.wants_timings().then(Instant::now);
         let prepared = erek_taint::PreparedModule::owned(merged_ir, &run_cfg);
         let rep = erek_taint::run_taint_prepared(&prepared, &run_cfg);
-        let out = build_report(
+        let out = build_report_scoped(
             &linked_name,
             &linked_prov,
             &run_cfg,
             prepared.module(),
             &rep,
+            name_cache,
+            Some(is_abc_class.as_slice()),
         );
         if let Some(start) = t_taint {
             observer.on_phase_timing(PhaseTiming {
@@ -343,6 +425,8 @@ pub fn report_linked_owned(
     }
 
     let all_hbc = !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc());
+    let mixed_abc_hbc = has_abc && has_hbc;
+    let mut is_abc_class = Vec::new();
     let mut manifests = Vec::new();
     let mut names = Vec::with_capacity(modules.len());
     let mut provs = Vec::with_capacity(modules.len());
@@ -374,6 +458,12 @@ pub fn report_linked_owned(
             observer,
         ) {
             Ok(ir) => {
+                if mixed_abc_hbc {
+                    is_abc_class.extend(std::iter::repeat_n(
+                        kind == erek_pkg::BytecodeKind::Abc,
+                        ir.classes.len(),
+                    ));
+                }
                 names.push(name.clone());
                 provs.push(provenance);
                 Some((name, ir))
@@ -415,12 +505,14 @@ pub fn report_linked_owned(
     let t_taint = observer.wants_timings().then(Instant::now);
     let prepared = erek_taint::PreparedModule::owned(merged_ir, &run_cfg);
     let rep = erek_taint::run_taint_prepared(&prepared, &run_cfg);
-    let out = build_report(
+    let out = build_report_scoped(
         &linked_name,
         &linked_prov,
         &run_cfg,
         prepared.module(),
         &rep,
+        name_cache,
+        mixed_abc_hbc.then_some(is_abc_class.as_slice()),
     );
     if let Some(start) = t_taint {
         observer.on_phase_timing(PhaseTiming {
@@ -442,33 +534,148 @@ pub fn build_report(
     ir: &Module,
     report: &TaintReport,
 ) -> TaintPipelineReport {
+    build_report_with_name_cache(module_name, provenance, config, ir, report, None)
+}
+
+/// Project a raw [`TaintReport`] onto a serializable [`TaintPipelineReport`]
+/// with optional OpenHarmony `arkguard` [`erek_model_ohos::NameCache`] function
+/// and property symbolication.
+#[must_use]
+pub fn build_report_with_name_cache(
+    module_name: &str,
+    provenance: &str,
+    config: &TaintConfig,
+    ir: &Module,
+    report: &TaintReport,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+) -> TaintPipelineReport {
+    build_report_scoped(
+        module_name,
+        provenance,
+        config,
+        ir,
+        report,
+        name_cache,
+        None,
+    )
+}
+
+fn class_scope_masks(ir: &Module, allowed_class: &[bool]) -> (Vec<bool>, Vec<bool>) {
+    let mut allowed_funcs = vec![false; ir.functions.len()];
+    let mut allowed_insts = vec![false; ir.insts.len()];
+    for (fi, fd) in ir.functions.iter().enumerate() {
+        if fd.role == erek_ir::FuncRole::SyntheticHarness
+            || !allowed_class
+                .get(fd.class_id.index())
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        allowed_funcs[fi] = true;
+        for &bid in &fd.blocks {
+            if let Some(blk) = ir.block(bid) {
+                for &iid in &blk.insts {
+                    if let Some(slot) = allowed_insts.get_mut(iid.index()) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    (allowed_funcs, allowed_insts)
+}
+
+fn raw_func_name(ir: &Module, fid: erek_ir::FuncId) -> String {
+    ir.func(fid)
+        .and_then(|f| ir.sym.resolve(f.name))
+        .unwrap_or("<unnamed>")
+        .to_string()
+}
+
+fn build_report_scoped(
+    module_name: &str,
+    provenance: &str,
+    config: &TaintConfig,
+    ir: &Module,
+    report: &TaintReport,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+    is_abc_class: Option<&[bool]>,
+) -> TaintPipelineReport {
+    let active_nc = name_cache.filter(|nc| !nc.is_empty() && !report.hits.is_empty());
+    let scope_masks = active_nc.map(|nc| {
+        let mut allowed_class = nc.covered_classes(ir);
+        if let Some(abc_cls) = is_abc_class {
+            for (idx, flag) in allowed_class.iter_mut().enumerate() {
+                if !abc_cls.get(idx).copied().unwrap_or(false) {
+                    *flag = false;
+                }
+            }
+        }
+        class_scope_masks(ir, &allowed_class)
+    });
+    let any_seed_allowed = scope_masks.as_ref().is_some_and(|(funcs, _)| {
+        report
+            .hits
+            .iter()
+            .any(|h| funcs.get(h.seed.0.index()).copied().unwrap_or(false))
+    });
+    let sym_funcs = if report.hits.len() > 1 && any_seed_allowed {
+        active_nc.map(|nc| nc.symbolicate_module_functions(ir))
+    } else {
+        None
+    };
+
     let hits = report
         .hits
         .iter()
-        .map(|h| HitReport {
-            sink: h.sink.clone(),
-            call: h.call.index() as u32,
-            location: h.loc.map(loc_report),
-            position: h.position.clone(),
-            fact: render_fact(ir, &h.fact),
-            seed: SeedReport {
-                function: h.seed.0.index() as u32,
-                function_name: ir
-                    .func(h.seed.0)
-                    .and_then(|f| ir.sym.resolve(f.name))
-                    .unwrap_or("<unnamed>")
-                    .to_string(),
-                fact: render_seed_fact(ir, &h.seed.1),
-            },
-            path: h
-                .path
-                .iter()
-                .map(|s| PathStepReport {
-                    inst: s.inst.index() as u32,
-                    location: s.loc.map(loc_report),
-                    op: s.op.clone(),
-                })
-                .collect(),
+        .map(|h| {
+            let seed_allowed = scope_masks
+                .as_ref()
+                .is_some_and(|(funcs, _)| funcs.get(h.seed.0.index()).copied().unwrap_or(false));
+            let sink_allowed = scope_masks
+                .as_ref()
+                .is_some_and(|(_, insts)| insts.get(h.call.index()).copied().unwrap_or(false));
+            let seed_nc = seed_allowed.then_some(active_nc).flatten();
+            let sink_nc = sink_allowed.then_some(active_nc).flatten();
+            let function_name = if seed_allowed {
+                if let Some(table) = sym_funcs.as_deref() {
+                    table
+                        .get(h.seed.0.index())
+                        .and_then(Option::as_deref)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| raw_func_name(ir, h.seed.0))
+                } else if let Some(nc) = seed_nc
+                    && let Some(restored) = nc.symbolicate_function(ir, h.seed.0)
+                {
+                    restored
+                } else {
+                    raw_func_name(ir, h.seed.0)
+                }
+            } else {
+                raw_func_name(ir, h.seed.0)
+            };
+            HitReport {
+                sink: h.sink.clone(),
+                call: h.call.index() as u32,
+                location: h.loc.map(loc_report),
+                position: h.position.clone(),
+                fact: render_fact(ir, &h.fact, sink_nc),
+                seed: SeedReport {
+                    function: h.seed.0.index() as u32,
+                    function_name,
+                    fact: render_seed_fact(ir, &h.seed.1, seed_nc),
+                },
+                path: h
+                    .path
+                    .iter()
+                    .map(|s| PathStepReport {
+                        inst: s.inst.index() as u32,
+                        location: s.loc.map(loc_report),
+                        op: s.op.clone(),
+                    })
+                    .collect(),
+            }
         })
         .collect();
     TaintPipelineReport {
@@ -523,7 +730,11 @@ fn loc_report(loc: Loc) -> LocReport {
     }
 }
 
-fn render_fact(ir: &Module, fact: &TaintFact) -> String {
+fn render_fact(
+    ir: &Module,
+    fact: &TaintFact,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+) -> String {
     let mut out = match &fact.base {
         TaintBase::Local(v) => format!("local v{}", v.index()),
         TaintBase::Heap(sites) => {
@@ -548,7 +759,14 @@ fn render_fact(ir: &Module, fact: &TaintFact) -> String {
         match key {
             FieldKey::Named(sym) => {
                 out.push('.');
-                out.push_str(&resolve_sym(ir, *sym));
+                let raw = resolve_sym(ir, *sym);
+                if let Some(nc) = name_cache
+                    && let Some(orig) = nc.symbolicate_property(&raw)
+                {
+                    out.push_str(orig);
+                } else {
+                    out.push_str(&raw);
+                }
             }
             FieldKey::AnyIndex => out.push_str("[*]"),
             FieldKey::AnyDynamic => out.push_str("[dyn]"),
@@ -557,10 +775,14 @@ fn render_fact(ir: &Module, fact: &TaintFact) -> String {
     out
 }
 
-fn render_seed_fact(ir: &Module, fact: &Fact) -> String {
+fn render_seed_fact(
+    ir: &Module,
+    fact: &Fact,
+    name_cache: Option<&erek_model_ohos::NameCache>,
+) -> String {
     match fact {
         Fact::Zero => "zero".to_string(),
-        Fact::Taint(t) => render_fact(ir, t),
+        Fact::Taint(t) => render_fact(ir, t, name_cache),
     }
 }
 

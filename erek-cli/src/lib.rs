@@ -34,6 +34,7 @@ use cli::{
 };
 use decompile::DecompileOptions;
 use input::ModuleSelection;
+pub use input::load_name_cache;
 
 /// Execution toggles shared across subcommand handlers (`--forensic`, `--timings`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -342,11 +343,24 @@ fn run_analyze(args: &AnalyzeArgs, ctx: ExecContext) -> Result<(), CliError> {
         alias_rung,
         pta_budget: args.pta_budget,
     };
+    let name_cache = args
+        .name_cache
+        .as_deref()
+        .map(erek::load_name_cache)
+        .transpose()?;
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
+    if !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc()) && name_cache.is_some() {
+        return Err(CliError::User(
+            "--name-cache is only supported on OpenHarmony .abc inputs".to_string(),
+        ));
+    }
     let reports: Vec<analyze::AnalyzeReport> = modules
         .into_iter()
-        .map(|m| analyze::report_owned(m, opts, ctx))
+        .map(|m| {
+            let m_nc = (!m.kind.is_hbc()).then_some(name_cache.as_ref()).flatten();
+            analyze::report_owned_with_name_cache(m, opts, m_nc, ctx)
+        })
         .collect::<Result<_, _>>()?;
     write_stdout_line(&analyze::render(&reports, args.json)?)
 }
@@ -368,19 +382,37 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
             cfg.alias_rung
         )));
     }
+    let name_cache = args
+        .name_cache
+        .as_deref()
+        .map(erek::load_name_cache)
+        .transpose()?;
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
     let has_abc = modules
         .iter()
         .any(|m| m.kind == erek::pkg::BytecodeKind::Abc);
+    if !has_abc && name_cache.is_some() {
+        return Err(CliError::User(
+            "--name-cache is only supported on OpenHarmony .abc inputs".to_string(),
+        ));
+    }
     let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
     let is_hybrid_rnoh = has_abc && has_hbc;
     let reports: Vec<taint::TaintCliReport> = if args.link_modules || is_hybrid_rnoh {
-        vec![taint::report_linked_owned(modules, &cfg, ctx)?]
+        vec![taint::report_linked_owned_with_name_cache(
+            modules,
+            &cfg,
+            name_cache.as_ref(),
+            ctx,
+        )?]
     } else {
         modules
             .into_iter()
-            .map(|m| taint::report_owned(m, &cfg, ctx))
+            .map(|m| {
+                let m_nc = (!m.kind.is_hbc()).then_some(name_cache.as_ref()).flatten();
+                taint::report_owned_with_name_cache(m, &cfg, m_nc, ctx)
+            })
             .collect::<Result<_, _>>()?
     };
     write_stdout_line(&taint::render(&reports, args.json)?)
@@ -513,8 +545,18 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
         call_entry: args.call_entry,
         arkui: args.arkui,
     };
+    let name_cache = args
+        .name_cache
+        .as_deref()
+        .map(erek::load_name_cache)
+        .transpose()?;
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
+    if !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc()) && name_cache.is_some() {
+        return Err(CliError::User(
+            "--name-cache is only supported on OpenHarmony .abc inputs".to_string(),
+        ));
+    }
 
     if args.split_modules {
         let out_dir = match &args.output {
@@ -530,7 +572,9 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
             for m in modules {
                 let mod_name = m.name.clone();
                 let sub = out_dir.join(&mod_name);
-                let (files, bytes) = decompile::write_split_owned(m, &sub, opts, ctx)?;
+                let m_nc = (!m.kind.is_hbc()).then_some(name_cache.as_ref()).flatten();
+                let (files, bytes) =
+                    decompile::write_split_owned_with_name_cache(m, &sub, opts, m_nc, ctx)?;
                 use std::fmt::Write as _;
                 let _ = writeln!(
                     summary,
@@ -545,7 +589,11 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
                 .next()
                 .ok_or_else(|| CliError::Tool("no module loaded".to_string()))?;
             let mod_name = module.name.clone();
-            let (files, bytes) = decompile::write_split_owned(module, &out_dir, opts, ctx)?;
+            let m_nc = (!module.kind.is_hbc())
+                .then_some(name_cache.as_ref())
+                .flatten();
+            let (files, bytes) =
+                decompile::write_split_owned_with_name_cache(module, &out_dir, opts, m_nc, ctx)?;
             write_stdout_fmt_line(format_args!(
                 "{mod_name}: {files} files ({bytes} bytes) -> {}",
                 out_dir.display()
@@ -563,7 +611,13 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
                 ));
             }
         };
-        let written = decompile::write_all_owned(modules, &out_dir, opts, ctx)?;
+        let written = decompile::write_all_owned_with_name_cache(
+            modules,
+            &out_dir,
+            opts,
+            name_cache.as_ref(),
+            ctx,
+        )?;
         let mut summary = String::new();
         for (name, path, size) in &written {
             use std::fmt::Write as _;
@@ -577,10 +631,14 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
         .into_iter()
         .next()
         .ok_or_else(|| CliError::Tool("no module loaded".to_string()))?;
+    let m_nc = (!module.kind.is_hbc())
+        .then_some(name_cache.as_ref())
+        .flatten();
     match &args.output {
         Some(path) => {
             let mod_name = module.name.clone();
-            let size = decompile::decompile_owned_to_path(module, opts, path, ctx)?;
+            let size =
+                decompile::decompile_owned_to_path_with_name_cache(module, opts, m_nc, path, ctx)?;
             write_stdout_fmt_line(format_args!(
                 "{mod_name}: {size} bytes -> {}",
                 path.display()
@@ -588,7 +646,13 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
         }
         None => {
             let stdout = std::io::stdout();
-            decompile::decompile_owned_to_writer(module, opts, stdout.lock(), ctx)?;
+            decompile::decompile_owned_to_writer_with_name_cache(
+                module,
+                opts,
+                m_nc,
+                stdout.lock(),
+                ctx,
+            )?;
         }
     }
     Ok(())
