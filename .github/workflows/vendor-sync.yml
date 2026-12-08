@@ -82,8 +82,8 @@ jobs:
             fi
           done <<< "$tags"
           echo "newest: $best_tag ($best_sha, $(date -u -d "@$best_ct" +%Y-%m-%d))"
-          # 4) Read current snapshot pin from vendor/UPSTREAM.toml.
-          pin_sha=$(sed -n 's/^commit = "\([0-9a-f][0-9a-f]*\)"$/\1/p' vendor/UPSTREAM.toml)
+          # 4) Read current top-level snapshot pin from vendor/UPSTREAM.toml (before first '[' table).
+          pin_sha=$(awk '/^\[/{exit} /^commit = "/{sub(/^commit = "/, ""); sub(/"$/, ""); print; exit}' vendor/UPSTREAM.toml)
           if [ -z "$pin_sha" ]; then
             echo "FATAL: failed to parse commit SHA from vendor/UPSTREAM.toml" >&2
             exit 1
@@ -141,13 +141,14 @@ jobs:
           git checkout -b "$branch"
           set +e
           python3 scripts/vendor-gen.py sync \
+            --static-core \
             --repo "$UPSTREAM" \
             --tag "${{ steps.tag.outputs.latest }}" \
             --commit "${{ steps.tag.outputs.tag_sha }}" > codegen.log 2>&1
           codegen_rc=$?
           set -e
           cat codegen.log
-          pin_after=$(sed -n 's/^commit = "\([0-9a-f][0-9a-f]*\)"$/\1/p' vendor/UPSTREAM.toml)
+          pin_after=$(awk '/^\[/{exit} /^commit = "/{sub(/^commit = "/, ""); sub(/"$/, ""); print; exit}' vendor/UPSTREAM.toml)
           if [ "$pin_after" != "${{ steps.tag.outputs.tag_sha }}" ]; then
             echo "FATAL: vendor snapshot did not advance to ${{ steps.tag.outputs.tag_sha }} (infra/clone failure)" >&2
             exit 1
@@ -157,7 +158,7 @@ jobs:
           {
             echo '### Drift summary (`vendor/` + pre-generated bindings)'
             echo '```'
-            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/generated oracles/abc-cpp erek-abc erek-hbc
+            git diff --cached --stat -- vendor/arkcompiler_runtime_core vendor/static_core vendor/generated oracles/abc-cpp erek-abc erek-hbc
             echo '```'
           } > drift-summary.md
           git commit -m "chore(vendor): sync arkcompiler_runtime_core to ${{ steps.tag.outputs.latest }}

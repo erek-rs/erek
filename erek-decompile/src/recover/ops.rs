@@ -497,7 +497,16 @@ impl<'a> Recover<'a> {
                 self.record(op, Outcome::Expressed);
                 out.push(Stmt::Throw(self.expr_of(*value)));
             }
-            Op::ThrowDeleteSuperProperty => {
+            Op::ThrowDeleteSuperProperty
+            | Op::StoreField { .. }
+            | Op::StoreStaticField { .. }
+            | Op::StoreElem { .. }
+            | Op::EtsStoreByName { .. }
+            | Op::EtsNullCheck { .. }
+            | Op::EtsAsyncOp {
+                kind: erek_ir::EtsAsyncKind::Dispatch,
+                ..
+            } => {
                 self.record(op, Outcome::Fallback);
                 out.push(Stmt::Fallback {
                     op: op_name(op),

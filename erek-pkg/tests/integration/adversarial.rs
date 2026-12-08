@@ -187,12 +187,18 @@ fn read_all(archive: &ZipArchive<'_>, input: &[u8]) {
     }
     if let Ok(modules) = erek_pkg::abc_modules(input) {
         for m in &modules {
+            let _ = m.abc_dialect_hint();
             let _ = m.manifest_summary();
         }
     }
     if let Ok(modules) = erek_pkg::pkg_modules(input) {
-        let _ = erek_pkg::partition_modules(&modules);
+        let part = erek_pkg::partition_modules(&modules);
+        let _ = part.is_hybrid_abc_hbc();
+        let _ = part.has_dynamic_abc();
+        let _ = part.has_static_abc();
+        let _ = part.is_hybrid_arkts_1_1_and_1_2();
         for m in &modules {
+            let _ = m.abc_dialect_hint();
             let _ = m.manifest_summary();
         }
     }
@@ -201,6 +207,7 @@ fn read_all(archive: &ZipArchive<'_>, input: &[u8]) {
     let _ = erek_pkg::detect_bytecode_kind(input);
     let _ = erek_pkg::peek_hbc_version(input);
     let _ = erek_pkg::peek_abc_version(input);
+    let _ = erek_pkg::peek_abc_dialect(input);
     let _ = parse_manifest_summary(input);
 }
 
@@ -409,6 +416,9 @@ fn eocd_candidate_flood_is_capped_and_survives_256kib_stack() {
                     module_name: Some("deep_entry".to_string()),
                     module_type: Some("entry".to_string()),
                     is_stage_model: true,
+                    arkts_mode: None,
+                    src_entry: None,
+                    static_dep_modules: Vec::new(),
                 })
             );
             assert_eq!(
@@ -417,6 +427,9 @@ fn eocd_candidate_flood_is_capped_and_survives_256kib_stack() {
                     module_name: Some("dup_fa".to_string()),
                     module_type: Some("feature".to_string()),
                     is_stage_model: false,
+                    arkts_mode: None,
+                    src_entry: None,
+                    static_dep_modules: Vec::new(),
                 })
             );
         })

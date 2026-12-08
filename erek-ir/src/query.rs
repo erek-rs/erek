@@ -19,6 +19,17 @@ fn step_mov(module: &Module, val: ValueId) -> Option<ValueId> {
 }
 
 #[inline]
+fn step_mov_or_check_cast(module: &Module, val: ValueId) -> Option<ValueId> {
+    let ValueDef::Inst(iid) = module.value(val)?.def else {
+        return None;
+    };
+    match &module.inst(iid)?.op {
+        Op::Mov { src } | Op::CheckCast { val: src, .. } => Some(*src),
+        _ => None,
+    }
+}
+
+#[inline]
 fn step_mov_or_hole_guard(module: &Module, val: ValueId) -> Option<ValueId> {
     let ValueDef::Inst(iid) = module.value(val)?.def else {
         return None;
@@ -95,6 +106,14 @@ where
 #[must_use]
 pub fn peel_movs(module: &Module, val: ValueId) -> ValueId {
     peel_chain_floyd(val, |cur| step_mov(module, cur))
+}
+
+/// Peel [`Op::Mov`] and [`Op::CheckCast`] pass-throughs backward to the
+/// underlying allocation or SSA definition in `O(hops)` time and `O(1)` space
+/// (`0` heap allocations).
+#[must_use]
+pub fn peel_movs_and_check_casts(module: &Module, val: ValueId) -> ValueId {
+    peel_chain_floyd(val, |cur| step_mov_or_check_cast(module, cur))
 }
 
 /// Peel [`Op::Mov`], [`Op::ThrowUndefinedIfHole`], and

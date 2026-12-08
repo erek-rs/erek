@@ -290,6 +290,9 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
     let empty_part = partition_modules(&[]);
     assert_eq!(empty_part, ModulePartition::default());
     assert!(!empty_part.is_hybrid_abc_hbc());
+    assert!(!empty_part.has_dynamic_abc());
+    assert!(!empty_part.has_static_abc());
+    assert!(!empty_part.is_hybrid_arkts_1_1_and_1_2());
 
     let abc0 = panda_abc_payload([12, 0, 6, 0], 0x10, 128);
     let abc1 = panda_abc_payload([12, 0, 6, 0], 0x11, 128);
@@ -312,11 +315,16 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
         abc_part,
         ModulePartition {
             abc_indices: vec![0, 1],
+            dynamic_abc_indices: vec![0, 1],
+            static_abc_indices: Vec::new(),
             hbc_indices: Vec::new(),
             hbc_delta_indices: Vec::new(),
         }
     );
     assert!(!abc_part.is_hybrid_abc_hbc());
+    assert!(abc_part.has_dynamic_abc());
+    assert!(!abc_part.has_static_abc());
+    assert!(!abc_part.is_hybrid_arkts_1_1_and_1_2());
 
     // 2. Pure `.hbc` `.apk`: `is_hybrid_abc_hbc() == false`.
     let mut pure_hbc_apk = StoredZipBuilder::new();
@@ -333,11 +341,16 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
         hbc_part,
         ModulePartition {
             abc_indices: Vec::new(),
+            dynamic_abc_indices: Vec::new(),
+            static_abc_indices: Vec::new(),
             hbc_indices: vec![0],
             hbc_delta_indices: Vec::new(),
         }
     );
     assert!(!hbc_part.is_hybrid_abc_hbc());
+    assert!(!hbc_part.has_dynamic_abc());
+    assert!(!hbc_part.has_static_abc());
+    assert!(!hbc_part.is_hybrid_arkts_1_1_and_1_2());
 
     // 3. `.abc` + `HbcDelta` ONLY: `HbcDelta` is excluded from `is_hybrid_abc_hbc()`.
     let mut abc_plus_delta = StoredZipBuilder::new();
@@ -354,6 +367,8 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
         delta_only_part,
         ModulePartition {
             abc_indices: vec![0],
+            dynamic_abc_indices: vec![0],
+            static_abc_indices: Vec::new(),
             hbc_indices: Vec::new(),
             hbc_delta_indices: vec![1],
         }
@@ -422,10 +437,15 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
     assert_eq!(hybrid_mods[3].container_path, ["shared.hsp".to_string()]);
 
     assert!(hybrid_part.is_hybrid_abc_hbc());
+    assert!(hybrid_part.has_dynamic_abc());
+    assert!(!hybrid_part.has_static_abc());
+    assert!(!hybrid_part.is_hybrid_arkts_1_1_and_1_2());
     assert_eq!(
         hybrid_part,
         ModulePartition {
             abc_indices: vec![0, 3],
+            dynamic_abc_indices: vec![0, 3],
+            static_abc_indices: Vec::new(),
             hbc_indices: vec![1],
             hbc_delta_indices: vec![2],
         }

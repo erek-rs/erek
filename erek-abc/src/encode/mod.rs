@@ -113,6 +113,9 @@ pub fn encode(file: &File) -> Result<Vec<u8>, Error> {
 
 /// Encode a decoded [`File`] back to ABC bytes with explicit [`EncodeOptions`].
 pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8>, Error> {
+    if file.dialect() == Some(crate::Dialect::Static) {
+        return Err(Error::UnsupportedOutputVersion(file.version));
+    }
     if file.file_type != crate::FileType::Dynamic {
         return Err(Error::Malformed {
             field: "file_type",
@@ -1733,6 +1736,12 @@ fn encode_literal_value(
             b.literal_array_add_u8(la, LiteralTag::String as u8);
             let sh = get_or_add_string_id(b, ctx.string_handles, ctx.pool, *sid)?;
             b.literal_array_add_raw_string(la, sh);
+        }
+        LiteralValue::BigInt(_) | LiteralValue::AsyncMethod(_) => {
+            return Err(Error::Malformed {
+                field: "literal_array",
+                context: "static literal tag cannot be encoded in a dynamic .abc container".into(),
+            });
         }
         LiteralValue::Method(idx) => {
             let mh = resolve_method(*idx).ok_or_else(|| {

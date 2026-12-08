@@ -14,15 +14,16 @@ use crate::literal::decode_literal_array_values;
 use crate::model::*;
 use crate::types::{
     AccessFlags, AnnotationValueType, Dialect, FunctionKind, SourceLang, Type, TypeId,
+    type_id_from_shorty,
 };
 use crate::{Bytecode, StringId, StringPool};
 
 use super::{
     ABSENT, DecodeDiagnostic, DecodeDiagnostics, ES_MODULE_RECORD_DESCRIPTOR,
     ES_SCOPE_NAMES_RECORD_DESCRIPTOR, JSON_FILE_CONTENT_FIELD, MODULE_RECORD_IDX_FIELD,
-    MODULE_REQUEST_PHASE_FIELD, PendingMethodOps, RawEntityOp, RawLegacyBufOp, SCOPE_NAMES_FIELD,
-    TYPE_SUMMARY_OFFSET_FIELD, decode_function_kind_from_flags, decode_source_lang,
-    probe_literal_array_valid,
+    MODULE_REQUEST_PHASE_FIELD, PendingMethodOps, RawEntityOp, RawLegacyBufOp, RawStaticEntityOp,
+    SCOPE_NAMES_FIELD, TYPE_SUMMARY_OFFSET_FIELD, decode_function_kind_from_flags,
+    decode_source_lang_for, probe_literal_array_valid,
 };
 
 // Internal Item Decoders (`decode_core`)
@@ -108,22 +109,26 @@ pub(super) fn decode_method_item(
             context: format!("method at offset {method_off:#x}"),
         })?;
 
-    let function_kind = match decode_function_kind_from_flags(raw_m.access_flags) {
-        Ok(k) => k,
-        Err(err) => {
-            if forensic {
-                diagnostics.push(DecodeDiagnostic {
-                    kind: "method",
-                    offset: Some(method_off),
-                    message: err.to_string(),
-                });
-                FunctionKind::None
-            } else {
-                return Err(err);
+    let function_kind = if dialect == Dialect::Static {
+        FunctionKind::None
+    } else {
+        match decode_function_kind_from_flags(raw_m.access_flags) {
+            Ok(k) => k,
+            Err(err) => {
+                if forensic {
+                    diagnostics.push(DecodeDiagnostic {
+                        kind: "method",
+                        offset: Some(method_off),
+                        message: err.to_string(),
+                    });
+                    FunctionKind::None
+                } else {
+                    return Err(err);
+                }
             }
         }
     };
-    let source_lang = match decode_source_lang(raw_m.source_lang) {
+    let source_lang = match decode_source_lang_for(raw_m.source_lang, dialect) {
         Ok(lang) => lang,
         Err(err) => {
             if forensic {
@@ -175,21 +180,23 @@ pub(super) fn decode_method_item(
 
     let (return_type, arg_types) = match reader.method_proto_off(raw_m) {
         None => (None, Vec::new()),
-        Some(proto_off) => match decode_proto_types(reader, proto_off, entity_map) {
-            Ok((rt, at)) => (Some(rt), at),
-            Err(err) => {
-                if forensic {
-                    diagnostics.push(DecodeDiagnostic {
-                        kind: "proto",
-                        offset: Some(proto_off),
-                        message: err.to_string(),
-                    });
-                    (None, Vec::new())
-                } else {
-                    return Err(err);
+        Some(proto_off) => {
+            match decode_proto_types(reader, proto_off, dialect, entity_map, strings, str_cache) {
+                Ok((rt, at)) => (Some(rt), at),
+                Err(err) => {
+                    if forensic {
+                        diagnostics.push(DecodeDiagnostic {
+                            kind: "proto",
+                            offset: Some(proto_off),
+                            message: err.to_string(),
+                        });
+                        (None, Vec::new())
+                    } else {
+                        return Err(err);
+                    }
                 }
             }
-        },
+        }
     };
 
     let annotations = Annotations {
@@ -286,11 +293,17 @@ pub(super) fn decode_method_item(
         ann_budget,
     )?;
 
+    let access_flags = if dialect == Dialect::Static {
+        AccessFlags::from_bits_retain(raw_m.access_flags)
+    } else {
+        AccessFlags::from_bits_truncate(raw_m.access_flags)
+    };
+
     Ok((
         Method {
             name,
             offset: method_off,
-            access_flags: AccessFlags::from_bits_truncate(raw_m.access_flags),
+            access_flags,
             function_kind,
             source_lang,
             is_external: raw_m.is_external,
@@ -307,86 +320,19 @@ pub(super) fn decode_method_item(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "code decoder validates bytecodes and try/catch spans and returns transient debug byte_offsets"
+    reason = "shared try/catch boundary decoder resolves instruction offsets and catch class descriptors"
 )]
-fn decode_code_item(
+fn decode_try_blocks_common(
     reader: &AbcReader<'_>,
     method_off: u32,
-    code_off: u32,
-    dialect: Dialect,
-    lazy_backing: Option<&Arc<[u8]>>,
+    raw_code: &crate::file::RawCode<'_>,
+    code_byte_len: u32,
+    insn_count: u32,
+    byte_offsets: &[u32],
     entity_map: &HashMap<u32, StringId>,
     strings: &mut StringPool,
     str_cache: &mut StringItemCache,
-) -> Result<(MethodBody, PendingMethodOps, Vec<u32>, u32), Error> {
-    let raw_code = reader
-        .open_code(code_off)
-        .ok_or(Error::InvalidOffset(code_off))?;
-    let raw_insns = raw_code.instructions;
-    let legacy = dialect == Dialect::DynamicLegacy;
-
-    let decoded = match dialect {
-        Dialect::DynamicLegacy => crate::isa::decode_legacy(raw_insns),
-        Dialect::DynamicModern => crate::isa::decode(raw_insns),
-        Dialect::Static => {
-            return Err(Error::Malformed {
-                field: "file_type",
-                context: "static .abc bytecode cannot be decoded with dynamic ISA".into(),
-            });
-        }
-    }
-    .map_err(|source| Error::BytecodeDecode {
-        method_offset: method_off,
-        source,
-    })?;
-
-    let insn_count = decoded.len() as u32;
-    let code_byte_len = raw_insns.len() as u32;
-
-    let mut entity_ops = Vec::new();
-    let mut legacy_buf_ops = Vec::new();
-    for (bc, _) in &decoded {
-        let (ops, ops_len) = bc.entity_operands_inline();
-        for &(kind, id) in &ops[..ops_len] {
-            if matches!(
-                kind,
-                crate::isa::EntityKind::StringId
-                    | crate::isa::EntityKind::MethodId
-                    | crate::isa::EntityKind::LiteralarrayId
-            ) {
-                entity_ops.push(RawEntityOp {
-                    kind,
-                    raw_id: id.0,
-                    mnemonic: bc.mnemonic(),
-                });
-            }
-        }
-        if legacy {
-            use crate::isa::Bytecode as B;
-            match bc {
-                B::DeprecatedCreateobjectwithbuffer(crate::isa::Imm(i))
-                | B::DeprecatedCreatearraywithbuffer(crate::isa::Imm(i))
-                | B::DeprecatedCreateobjecthavingmethod(crate::isa::Imm(i))
-                | B::DeprecatedDefineclasswithbuffer(_, crate::isa::Imm(i), _, _, _) => {
-                    legacy_buf_ops.push(RawLegacyBufOp {
-                        global_idx: *i,
-                        mnemonic: bc.mnemonic(),
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let (bytecodes_opt, byte_offsets): (Option<Vec<Bytecode>>, Vec<u32>) = if lazy_backing.is_some()
-    {
-        let offsets: Vec<u32> = decoded.into_iter().map(|(_, off)| off).collect();
-        (None, offsets)
-    } else {
-        let (bcs, offsets): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
-        (Some(bcs), offsets)
-    };
-
+) -> Result<Vec<TryBlock>, Error> {
     let exact_pc_to_index = |pc: u32, field: &'static str, label: &str| -> Result<u32, Error> {
         if pc == code_byte_len {
             return Ok(insn_count);
@@ -473,6 +419,198 @@ fn decode_code_item(
             catches,
         });
     }
+    Ok(try_blocks)
+}
+
+fn decode_static_code_item(
+    reader: &AbcReader<'_>,
+    method_off: u32,
+    code_off: u32,
+    lazy_backing: Option<&Arc<[u8]>>,
+    entity_map: &HashMap<u32, StringId>,
+    strings: &mut StringPool,
+    str_cache: &mut StringItemCache,
+) -> Result<(MethodBody, PendingMethodOps, Vec<u32>, u32), Error> {
+    let raw_code = reader
+        .open_code(code_off)
+        .ok_or(Error::InvalidOffset(code_off))?;
+    let raw_insns = raw_code.instructions;
+
+    let decoded = crate::isa::decode_static(raw_insns).map_err(|source| Error::BytecodeDecode {
+        method_offset: method_off,
+        source,
+    })?;
+
+    let insn_count = decoded.len() as u32;
+    let code_byte_len = raw_insns.len() as u32;
+
+    let mut static_entity_ops = Vec::new();
+    for (bc, _) in &decoded {
+        let (ops, ops_len) = bc.entity_operands_inline();
+        for &(kind, id) in &ops[..ops_len] {
+            static_entity_ops.push(RawStaticEntityOp {
+                kind,
+                raw_id: id.0,
+                mnemonic: bc.mnemonic(),
+            });
+        }
+    }
+
+    let (static_bcs_opt, byte_offsets): (Option<Vec<crate::isa::StaticBytecode>>, Vec<u32>) =
+        if lazy_backing.is_some() {
+            let offsets: Vec<u32> = decoded.into_iter().map(|(_, off)| off).collect();
+            (None, offsets)
+        } else {
+            let (bcs, offsets): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
+            (Some(bcs), offsets)
+        };
+
+    let try_blocks = decode_try_blocks_common(
+        reader,
+        method_off,
+        &raw_code,
+        code_byte_len,
+        insn_count,
+        &byte_offsets,
+        entity_map,
+        strings,
+        str_cache,
+    )?;
+
+    let storage = match (lazy_backing, static_bcs_opt) {
+        (Some(arc), _) => StaticCodeStorage::Span(StaticMethodSpan {
+            backing: Arc::clone(arc),
+            offset: raw_code.insns_off,
+            len: raw_code.code_size,
+            insn_count,
+        }),
+        (None, Some(bcs)) => StaticCodeStorage::Decoded(bcs),
+        (None, None) => StaticCodeStorage::Decoded(Vec::new()),
+    };
+
+    Ok((
+        MethodBody {
+            num_vregs: raw_code.num_vregs,
+            num_args: raw_code.num_args,
+            code: MethodCode::Static(StaticMethodCode {
+                storage,
+                entities: StaticMethodEntities::new(),
+            }),
+            entities: MethodEntities::new(),
+            try_blocks,
+            ic_size: None,
+        },
+        PendingMethodOps {
+            method_off,
+            entity_ops: Vec::new(),
+            static_entity_ops,
+            legacy_buf_ops: Vec::new(),
+        },
+        byte_offsets,
+        code_byte_len,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "code decoder validates bytecodes and try/catch spans and returns transient debug byte_offsets"
+)]
+fn decode_code_item(
+    reader: &AbcReader<'_>,
+    method_off: u32,
+    code_off: u32,
+    dialect: Dialect,
+    lazy_backing: Option<&Arc<[u8]>>,
+    entity_map: &HashMap<u32, StringId>,
+    strings: &mut StringPool,
+    str_cache: &mut StringItemCache,
+) -> Result<(MethodBody, PendingMethodOps, Vec<u32>, u32), Error> {
+    if dialect == Dialect::Static {
+        return decode_static_code_item(
+            reader,
+            method_off,
+            code_off,
+            lazy_backing,
+            entity_map,
+            strings,
+            str_cache,
+        );
+    }
+
+    let raw_code = reader
+        .open_code(code_off)
+        .ok_or(Error::InvalidOffset(code_off))?;
+    let raw_insns = raw_code.instructions;
+    let legacy = dialect == Dialect::DynamicLegacy;
+
+    let decoded = match dialect {
+        Dialect::DynamicLegacy => crate::isa::decode_legacy(raw_insns),
+        Dialect::DynamicModern => crate::isa::decode(raw_insns),
+        Dialect::Static => unreachable!("handled above"),
+    }
+    .map_err(|source| Error::BytecodeDecode {
+        method_offset: method_off,
+        source,
+    })?;
+
+    let insn_count = decoded.len() as u32;
+    let code_byte_len = raw_insns.len() as u32;
+
+    let mut entity_ops = Vec::new();
+    let mut legacy_buf_ops = Vec::new();
+    for (bc, _) in &decoded {
+        let (ops, ops_len) = bc.entity_operands_inline();
+        for &(kind, id) in &ops[..ops_len] {
+            if matches!(
+                kind,
+                crate::isa::EntityKind::StringId
+                    | crate::isa::EntityKind::MethodId
+                    | crate::isa::EntityKind::LiteralarrayId
+            ) {
+                entity_ops.push(RawEntityOp {
+                    kind,
+                    raw_id: id.0,
+                    mnemonic: bc.mnemonic(),
+                });
+            }
+        }
+        if legacy {
+            use crate::isa::Bytecode as B;
+            match bc {
+                B::DeprecatedCreateobjectwithbuffer(crate::isa::Imm(i))
+                | B::DeprecatedCreatearraywithbuffer(crate::isa::Imm(i))
+                | B::DeprecatedCreateobjecthavingmethod(crate::isa::Imm(i))
+                | B::DeprecatedDefineclasswithbuffer(_, crate::isa::Imm(i), _, _, _) => {
+                    legacy_buf_ops.push(RawLegacyBufOp {
+                        global_idx: *i,
+                        mnemonic: bc.mnemonic(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (bytecodes_opt, byte_offsets): (Option<Vec<Bytecode>>, Vec<u32>) = if lazy_backing.is_some()
+    {
+        let offsets: Vec<u32> = decoded.into_iter().map(|(_, off)| off).collect();
+        (None, offsets)
+    } else {
+        let (bcs, offsets): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
+        (Some(bcs), offsets)
+    };
+
+    let try_blocks = decode_try_blocks_common(
+        reader,
+        method_off,
+        &raw_code,
+        code_byte_len,
+        insn_count,
+        &byte_offsets,
+        entity_map,
+        strings,
+        str_cache,
+    )?;
 
     let code = match (lazy_backing, bytecodes_opt) {
         (Some(arc), _) => MethodCode::Span(MethodSpan {
@@ -498,6 +636,7 @@ fn decode_code_item(
         PendingMethodOps {
             method_off,
             entity_ops,
+            static_entity_ops: Vec::new(),
             legacy_buf_ops,
         },
         byte_offsets,
@@ -508,7 +647,10 @@ fn decode_code_item(
 fn decode_proto_types(
     reader: &AbcReader<'_>,
     proto_off: u32,
+    dialect: Dialect,
     entity_map: &HashMap<u32, StringId>,
+    strings: &mut StringPool,
+    str_cache: &mut StringItemCache,
 ) -> Result<(Type, Vec<Type>), Error> {
     let Some(proto) = reader.open_proto(proto_off) else {
         return Err(Error::UnknownTypeId(u8::MAX));
@@ -526,7 +668,13 @@ fn decode_proto_types(
             let off = proto.reference_type_off(reader, next_ref);
             next_ref += 1;
             let desc = off
-                .and_then(|o| entity_map.get(&o).copied())
+                .and_then(|o| {
+                    entity_map.get(&o).copied().or_else(|| {
+                        (dialect == Dialect::Static && reader.is_external(o))
+                            .then(|| str_cache.intern_lossy(reader, o, strings))
+                            .flatten()
+                    })
+                })
                 .ok_or_else(|| Error::Malformed {
                     field: "reference_type",
                     context: ctx.to_string(),
@@ -537,12 +685,12 @@ fn decode_proto_types(
         }
     };
 
-    let raw_ret = TypeId::try_from(proto.return_type_raw())?;
+    let raw_ret = type_id_from_shorty(proto.return_type_raw(), dialect)?;
     let return_type = resolve(raw_ret, "return type")?;
 
     let mut arg_types = Vec::with_capacity(proto.num_args());
     for i in 0..proto.num_args() {
-        let raw = TypeId::try_from(proto.arg_type_raw(i))?;
+        let raw = type_id_from_shorty(proto.arg_type_raw(i), dialect)?;
         arg_types.push(resolve(raw, &format!("arg {i}"))?);
     }
     Ok((return_type, arg_types))
@@ -742,6 +890,7 @@ fn decode_module_request_phase_at(
 pub(super) fn decode_field_item(
     reader: &AbcReader<'_>,
     raw_f: &RawField,
+    dialect: Dialect,
     forensic: bool,
     diagnostics: &mut DecodeDiagnostics,
     entity_map: &HashMap<u32, StringId>,
@@ -772,14 +921,18 @@ pub(super) fn decode_field_item(
 
     let type_id = raw_f.type_id;
     let field_type = if type_id == TypeId::Reference {
-        let type_sid =
-            entity_map
-                .get(&raw_f.type_off)
-                .copied()
-                .ok_or_else(|| Error::Malformed {
-                    field: "field_type",
-                    context: format!("field {:?}", strings.resolve(name).unwrap_or("?")),
-                })?;
+        let type_sid = entity_map
+            .get(&raw_f.type_off)
+            .copied()
+            .or_else(|| {
+                (dialect == Dialect::Static && reader.is_external(raw_f.type_off))
+                    .then(|| str_cache.intern_lossy(reader, raw_f.type_off, strings))
+                    .flatten()
+            })
+            .ok_or_else(|| Error::Malformed {
+                field: "field_type",
+                context: format!("field {:?}", strings.resolve(name).unwrap_or("?")),
+            })?;
         Type::Reference(type_sid)
     } else {
         Type::from_raw(type_id, None)?
@@ -803,12 +956,11 @@ pub(super) fn decode_field_item(
         (TypeId::F64, Some(rv)) => Ok(Some(FieldValue::F64(rv.as_f64()))),
         (TypeId::Reference, Some(rv)) => {
             let offset = rv.as_u32();
-            let is_array_ref = match field_type {
-                Type::Reference(type_sid) => strings
-                    .to_mutf8_bytes(type_sid)
-                    .is_some_and(|b| b.starts_with(b"[")),
-                _ => false,
+            let desc_bytes = match field_type {
+                Type::Reference(type_sid) => strings.to_mutf8_bytes(type_sid),
+                _ => None,
             };
+            let is_array_ref = desc_bytes.as_deref().is_some_and(|b| b.starts_with(b"["));
             if is_array_ref {
                 if offset == 0 || reader.get_span(offset).is_none() {
                     Err(Error::InvalidOffset(offset))
@@ -819,6 +971,13 @@ pub(super) fn decode_field_item(
                         source_offset: Some(offset),
                     }))
                 }
+            } else if dialect == Dialect::Static
+                && !desc_bytes.as_deref().is_some_and(|b| {
+                    b == crate::isa::STATIC_ETS_STRING_CLASS_DESCRIPTOR.as_bytes()
+                        || b == b"Lpanda/String;"
+                })
+            {
+                Ok(Some(FieldValue::I32(offset as i32)))
             } else if offset == 0 {
                 Err(Error::InvalidString(0))
             } else {
@@ -846,7 +1005,9 @@ pub(super) fn decode_field_item(
         }
     };
 
-    let resolved_u32_val: Result<Option<FieldValue>, Error> =
+    let resolved_u32_val: Result<Option<FieldValue>, Error> = if dialect == Dialect::Static {
+        Ok(initial_value_raw)
+    } else {
         match (class_descriptor, type_id, initial_value_raw) {
             (_, TypeId::U32, Some(FieldValue::I32(off)))
                 if strings.resolve(name) == Some(TYPE_SUMMARY_OFFSET_FIELD) =>
@@ -953,7 +1114,8 @@ pub(super) fn decode_field_item(
                 }
             }
             (_, _, value) => Ok(value),
-        };
+        }
+    };
 
     let initial_value = match resolved_u32_val {
         Ok(v) => v,
@@ -998,11 +1160,17 @@ pub(super) fn decode_field_item(
         runtime_type: Vec::new(),
     };
 
+    let access_flags = if dialect == Dialect::Static {
+        AccessFlags::from_bits_retain(raw_f.access_flags)
+    } else {
+        AccessFlags::from_bits_truncate(raw_f.access_flags)
+    };
+
     Ok(Field {
         name,
         offset: field_off,
         field_type,
-        access_flags: AccessFlags::from_bits_truncate(raw_f.access_flags),
+        access_flags,
         is_external: raw_f.is_external,
         initial_value,
         annotations,

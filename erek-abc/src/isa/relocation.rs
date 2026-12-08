@@ -1,3 +1,4 @@
+use super::generated::static_generated::static_entity_id_slot;
 use super::generated::{EntityId, ModernEntitySlotFault, modern_entity_id_slot};
 
 /// Errors when rewriting an entity operand without changing instruction size.
@@ -14,20 +15,13 @@ pub enum RelocationError {
     IdOutOfRange(u32),
 }
 
-/// Rewrite an entity ID in the first instruction of `bytes` in place without
-/// changing instruction size or allocating. Operand ordinals count IDs, not
-/// registers or immediates. An error leaves `bytes` unchanged.
-pub fn relocate_entity_id(
+#[inline]
+fn write_entity_slot(
     bytes: &mut [u8],
-    operand: u32,
+    byte_off: usize,
+    byte_width: u8,
     id: EntityId,
 ) -> Result<(), RelocationError> {
-    let (byte_off, byte_width) =
-        modern_entity_id_slot(bytes, operand).map_err(|fault| match fault {
-            ModernEntitySlotFault::InvalidInstruction => RelocationError::InvalidInstruction,
-            ModernEntitySlotFault::MissingOperand => RelocationError::MissingOperand(operand),
-        })?;
-
     match byte_width {
         1 => {
             let Ok(v) = u8::try_from(id.0) else {
@@ -46,6 +40,36 @@ pub fn relocate_entity_id(
         }
         _ => return Err(RelocationError::InvalidInstruction),
     }
-
     Ok(())
+}
+
+/// Rewrite an entity ID in the first instruction of `bytes` in place without
+/// changing instruction size or allocating. Operand ordinals count IDs, not
+/// registers or immediates. An error leaves `bytes` unchanged.
+pub fn relocate_entity_id(
+    bytes: &mut [u8],
+    operand: u32,
+    id: EntityId,
+) -> Result<(), RelocationError> {
+    let (byte_off, byte_width) =
+        modern_entity_id_slot(bytes, operand).map_err(|fault| match fault {
+            ModernEntitySlotFault::InvalidInstruction => RelocationError::InvalidInstruction,
+            ModernEntitySlotFault::MissingOperand => RelocationError::MissingOperand(operand),
+        })?;
+    write_entity_slot(bytes, byte_off, byte_width, id)
+}
+
+/// Rewrite an entity ID in the first `static_core` instruction of `bytes` in
+/// place without changing instruction size or allocating.
+pub fn relocate_static_entity_id(
+    bytes: &mut [u8],
+    operand: u32,
+    id: EntityId,
+) -> Result<(), RelocationError> {
+    let (byte_off, byte_width) =
+        static_entity_id_slot(bytes, operand).map_err(|fault| match fault {
+            ModernEntitySlotFault::InvalidInstruction => RelocationError::InvalidInstruction,
+            ModernEntitySlotFault::MissingOperand => RelocationError::MissingOperand(operand),
+        })?;
+    write_entity_slot(bytes, byte_off, byte_width, id)
 }

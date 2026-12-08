@@ -14,4 +14,5 @@ mod legacy;
 mod legacy_table_full;
 mod long_jumps;
 mod roundtrip;
+mod static_codec;
 mod version;

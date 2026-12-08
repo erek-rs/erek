@@ -17,15 +17,21 @@
 use std::sync::Arc;
 
 use crate::Error;
-use crate::magic::BytecodeKind;
+use crate::magic::{AbcDialectHint, BytecodeKind, peek_abc_dialect};
 use crate::manifest::{ManifestSummary, parse_manifest_summary};
 use crate::pkg::{PkgModule, pkg_modules};
 use crate::zip::{Compression, EntryData, EntryMeta, Limits, ZipArchive};
 
-/// Fixed path of the first-class Ark bytecode entry inside a module
-/// container. When present it is always extracted first; any other `.abc`
-/// entries follow in central-directory order.
+/// Fixed path of the first-class dynamic ArkTS 1.0/1.1 / JS bytecode entry
+/// inside a module container. When present it is always extracted first
+/// (`rank 0`), ahead of [`MODULE_STATIC_ABC`] (`rank 1`) and any remaining
+/// `.abc` entries in central-directory order (`rank 2`).
 pub const MODULE_ABC: &str = "ets/modules.abc";
+/// Fixed path of the first-class static ArkTS 1.2 (`static_core`) bytecode
+/// entry inside a module container. Ordered immediately after [`MODULE_ABC`]
+/// (`rank 1`) and ahead of any remaining `.abc` entries in central-directory
+/// order (`rank 2`).
+pub const MODULE_STATIC_ABC: &str = "ets/modules_static.abc";
 /// Stage-model module manifest.
 pub const MODULE_JSON: &str = "module.json";
 /// FA-model (legacy) module manifest.
@@ -93,13 +99,28 @@ pub(crate) fn is_nested_module_name(name: &str) -> bool {
     has_ascii_ext_ignore_case(name, b".hap") || has_ascii_ext_ignore_case(name, b".hsp")
 }
 
-/// Metas of all `.abc` entries: `ets/modules.abc` first when present, the
-/// rest in central-directory order.
+/// Deterministic (`N20`) canonical entry rank inside an OpenHarmony module
+/// container: `ets/modules.abc` first (`0`), `ets/modules_static.abc` second
+/// (`1`), and all other entries in central-directory order (`2`).
+pub(crate) fn harmony_entry_rank(name: &str) -> u8 {
+    if name == MODULE_ABC {
+        0
+    } else if name == MODULE_STATIC_ABC {
+        1
+    } else {
+        2
+    }
+}
+
+/// Metas of all `.abc` entries: `ets/modules.abc` first (`rank 0`),
+/// `ets/modules_static.abc` second (`rank 1`), and the rest in
+/// central-directory order (`rank 2`).
 fn abc_entry_metas<'m, 'a>(archive: &'m ZipArchive<'a>) -> Vec<&'m EntryMeta<'a>> {
     let mut metas: Vec<&EntryMeta<'a>> =
         archive.entries().filter(|e| is_abc_name(&e.name)).collect();
-    // Stable sort: modules.abc to the front, CD order preserved otherwise.
-    metas.sort_by_key(|e| usize::from(e.name.as_ref() != MODULE_ABC));
+    // Stable sort (`N20`): `modules.abc` first, `modules_static.abc` second,
+    // CD order preserved otherwise.
+    metas.sort_by_key(|e| harmony_entry_rank(&e.name));
     metas
 }
 
@@ -139,6 +160,14 @@ pub struct AbcModule<'a> {
 }
 
 impl AbcModule<'_> {
+    /// Peek the [`AbcDialectHint`] of this `.abc` payload from its header
+    /// magic and 4-byte format version, returning `None` when the payload
+    /// lacks a valid >= 16-byte `PANDA\0\0\0` header.
+    #[must_use]
+    pub fn abc_dialect_hint(&self) -> Option<AbcDialectHint> {
+        peek_abc_dialect(self.data.as_slice())
+    }
+
     /// Parse [`ManifestSummary`] from this module's `module_json` payload
     /// (`module.json` or `config.json`), returning `None` when absent or
     /// malformed.
@@ -364,12 +393,20 @@ pub fn abc_modules_with_limits(bytes: &[u8], limits: Limits) -> Result<Vec<AbcMo
 }
 
 /// Deterministic (`N20`) index partition of unpacked [`PkgModule`] entries by
-/// magic-verified [`BytecodeKind`].
+/// magic-verified [`BytecodeKind`] and `.abc` header [`AbcDialectHint`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModulePartition {
     /// Ordered indices into the unpacked [`PkgModule`] slice carrying
-    /// [`BytecodeKind::Abc`] payloads (for example `ets/modules.abc`).
+    /// [`BytecodeKind::Abc`] payloads (for example `ets/modules.abc` or
+    /// `ets/modules_static.abc`).
     pub abc_indices: Vec<usize>,
+    /// Ordered indices into the unpacked [`PkgModule`] slice carrying dynamic
+    /// ArkTS 1.0/1.1 / JS `.abc` payloads ([`AbcDialectHint::DynamicLegacy`] or
+    /// [`AbcDialectHint::DynamicModern`]).
+    pub dynamic_abc_indices: Vec<usize>,
+    /// Ordered indices into the unpacked [`PkgModule`] slice carrying static
+    /// ArkTS 1.2 (`static_core`) `.abc` payloads ([`AbcDialectHint::Static`]).
+    pub static_abc_indices: Vec<usize>,
     /// Ordered indices into the unpacked [`PkgModule`] slice carrying standard
     /// execution-form [`BytecodeKind::Hbc`] payloads (for example
     /// `resources/rawfile/bundle.harmony.js` or `assets/index.android.bundle`).
@@ -389,24 +426,65 @@ impl ModulePartition {
     pub fn is_hybrid_abc_hbc(&self) -> bool {
         !self.abc_indices.is_empty() && !self.hbc_indices.is_empty()
     }
+
+    /// Returns `true` when the partition contains at least one static
+    /// ArkTS 1.2 (`static_core`: `0.0.0.5`, `0.0.0.6`, or `0.1.0.7`) `.abc`
+    /// payload.
+    #[must_use]
+    #[inline]
+    pub fn has_static_abc(&self) -> bool {
+        !self.static_abc_indices.is_empty()
+    }
+
+    /// Returns `true` when the partition contains at least one dynamic
+    /// ArkTS 1.0/1.1 / JS `.abc` payload (`0.0.0.2`, `0.0.0.3`, or
+    /// `9.0.0.0`..=`24.0.0.0`+).
+    #[must_use]
+    #[inline]
+    pub fn has_dynamic_abc(&self) -> bool {
+        !self.dynamic_abc_indices.is_empty()
+    }
+
+    /// Returns `true` when the partition contains at least one dynamic `.abc`
+    /// payload and at least one static `.abc` payload (hybrid ArkTS 1.1 + 1.2
+    /// container).
+    #[must_use]
+    #[inline]
+    pub fn is_hybrid_arkts_1_1_and_1_2(&self) -> bool {
+        self.has_dynamic_abc() && self.has_static_abc()
+    }
 }
 
-/// Partition an unpacked [`PkgModule`] slice into deterministic `.abc`,
-/// execution-form `.hbc`, and `.hbc`-delta index lists by [`BytecodeKind`].
+/// Partition an unpacked [`PkgModule`] slice into deterministic `.abc`
+/// (including dynamic vs. static `.abc` dialect subsets), execution-form `.hbc`,
+/// and `.hbc`-delta index lists by [`BytecodeKind`] and [`AbcDialectHint`].
 #[must_use]
 pub fn partition_modules(modules: &[PkgModule<'_>]) -> ModulePartition {
     let mut abc_indices = Vec::new();
+    let mut dynamic_abc_indices = Vec::new();
+    let mut static_abc_indices = Vec::new();
     let mut hbc_indices = Vec::new();
     let mut hbc_delta_indices = Vec::new();
     for (idx, module) in modules.iter().enumerate() {
         match module.kind {
-            BytecodeKind::Abc => abc_indices.push(idx),
+            BytecodeKind::Abc => {
+                abc_indices.push(idx);
+                match module.abc_dialect_hint() {
+                    Some(AbcDialectHint::Static) => static_abc_indices.push(idx),
+                    Some(AbcDialectHint::DynamicLegacy | AbcDialectHint::DynamicModern) => {
+                        dynamic_abc_indices.push(idx);
+                    }
+                    None => {}
+                }
+            }
             BytecodeKind::Hbc => hbc_indices.push(idx),
             BytecodeKind::HbcDelta => hbc_delta_indices.push(idx),
         }
     }
     ModulePartition {
         abc_indices,
+        dynamic_abc_indices,
+        static_abc_indices,
         hbc_indices,
         hbc_delta_indices,
     }

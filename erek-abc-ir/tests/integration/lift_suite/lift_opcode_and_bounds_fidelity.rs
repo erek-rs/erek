@@ -727,7 +727,7 @@ fn r3_d2_a6_h9_typed_catch_synthesizes_external_class_and_deduplicates_source_co
         version: Version::new(12, 0, 6, 0),
         checksum: 0,
         size: 0,
-        file_type: FileType::Static,
+        file_type: FileType::Dynamic,
         strings,
         classes: [(desc, class)].into_iter().collect(),
         literal_arrays: vec![root_lit, shared_inner],
@@ -1211,12 +1211,15 @@ fn module_dialect_and_pre_method_es_module_visibility() {
     .unwrap();
     assert_eq!(m_leg.dialect, erek_ir::Dialect::DynamicEcma);
 
-    let m_stat = lift_file(&make_dialect_file(
+    let err_stat = lift_file(&make_dialect_file(
         Version::new(0, 1, 0, 7),
         FileType::Static,
     ))
-    .unwrap();
-    assert_eq!(m_stat.dialect, erek_ir::Dialect::StaticArkTS);
+    .expect_err("Dialect::Static requires lift_static_file (#66)");
+    assert!(
+        matches!(err_stat, LiftError::StaticFileRequiresStaticLifter),
+        "got {err_stat:?}"
+    );
 
     // 2. Standalone `_ESModuleRecord` interned AFTER `L_GLOBAL;` (so `L_GLOBAL;`
     //    sorts earlier in `file.classes` `BTreeMap`) is STILL already lifted into

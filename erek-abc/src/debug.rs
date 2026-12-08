@@ -70,7 +70,14 @@ pub struct ParamInfo {
 // Pure-Rust bounded DWARF / LineNumberProgram decoder (D2)
 // ---------------------------------------------------------------------------
 
-fn primitive_type_signature(type_id_raw: u8) -> Option<&'static str> {
+fn primitive_type_signature_for(type_id_raw: u8, is_static_file: bool) -> Option<&'static str> {
+    if is_static_file {
+        match type_id_raw {
+            crate::isa::STATIC_TYPE_ID_TAGGED => return Some("A"),
+            crate::isa::STATIC_TYPE_ID_REFERENCE => return Some("L"),
+            _ => {}
+        }
+    }
     match TypeId::try_from(type_id_raw).ok()? {
         TypeId::Void => Some("V"),
         TypeId::U1 => Some("Z"),
@@ -354,6 +361,12 @@ pub(crate) fn decode_method_debug_item<S: DebugSink>(
     };
 
     if num_params > 0 {
+        let is_static_file = reader.file_type() == crate::FileType::Static;
+        let ref_code = if is_static_file {
+            crate::isa::STATIC_TYPE_ID_REFERENCE
+        } else {
+            TypeId::Reference as u8
+        };
         let is_static = (method.access_flags & sys::AbcAccessFlags_ABC_ACC_STATIC) != 0;
         let proto_num_args = proto_opt.as_ref().map_or(0, |p| p.num_args() as u32);
         let proto_ref_num = proto_opt
@@ -362,7 +375,7 @@ pub(crate) fn decode_method_debug_item<S: DebugSink>(
         let mut idx_arg = 0u32;
         let mut idx_ref = if proto_opt
             .as_ref()
-            .is_some_and(|p| p.return_type_raw() == TypeId::Reference as u8)
+            .is_some_and(|p| p.return_type_raw() == ref_code)
         {
             1u32
         } else {
@@ -396,7 +409,7 @@ pub(crate) fn decode_method_debug_item<S: DebugSink>(
                 };
                 let arg_tid = proto.arg_type_raw(idx_arg as usize);
                 idx_arg += 1;
-                if arg_tid == TypeId::Reference as u8 {
+                if arg_tid == ref_code {
                     if idx_ref >= proto_ref_num {
                         return Err(Error::DebugInfoExtraction);
                     }
@@ -407,8 +420,8 @@ pub(crate) fn decode_method_debug_item<S: DebugSink>(
                     let sig = decode_debug_cstr(reader, ref_off)?;
                     sink.push_param(name, sig)?;
                 } else {
-                    let sig =
-                        primitive_type_signature(arg_tid).ok_or(Error::DebugInfoExtraction)?;
+                    let sig = primitive_type_signature_for(arg_tid, is_static_file)
+                        .ok_or(Error::DebugInfoExtraction)?;
                     sink.push_param(name, RawDebugStr::Static(sig))?;
                 }
             }

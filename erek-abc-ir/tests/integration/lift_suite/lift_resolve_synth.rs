@@ -557,10 +557,10 @@ fn field_value_string_lifts_to_string_constant() {
         annotations: Default::default(),
     };
     let file = erek_abc::File {
-        version: Version::new(0, 1, 0, 7),
+        version: Version::new(12, 0, 6, 0),
         checksum: 0,
         size: 0,
-        file_type: FileType::Static,
+        file_type: FileType::Dynamic,
         strings,
         classes: [(desc, cls)].into_iter().collect(),
         literal_arrays: Vec::new(),
@@ -568,7 +568,7 @@ fn field_value_string_lifts_to_string_constant() {
     };
     let mut m = lift_file(&file).expect("FieldValue::String lifts cleanly");
     verify_clean(&m);
-    assert_eq!(m.dialect, erek_ir::Dialect::StaticArkTS);
+    assert_eq!(m.dialect, erek_ir::Dialect::DynamicEcma);
     let want_sym = m.sym.intern("hello arkts");
     let init_cid = m.classes[0].fields[0]
         .initial_value
@@ -782,4 +782,218 @@ fn unreachable_sealed_single_pred_cycle_lifts_and_verifies() {
     );
     let m = lift_file(&file).expect("lift dead cycle without hanging");
     verify_clean(&m);
+}
+
+// ── Static container boundary & `BigInt` / `AsyncMethod` literal tags (`#63`–`#65`) ──
+
+#[test]
+fn literal_value_bigint_and_async_method_lift_and_do_not_alias_in_base_entity_index() {
+    use erek_abc_ir::lower::LowerError;
+
+    // 1. `LiteralValue::BigInt` lifts to `Const::Int64` and resolves back to its
+    //    pre-existing `LiteralArrayIdx` through `BaseEntityIndex`.
+    let mut bigint_file = literal_consumer_file(
+        vec![
+            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
+            Bytecode::Return,
+        ],
+        vec![vec![
+            LiteralValue::BigInt(i64::MIN),
+            LiteralValue::BigInt(-42),
+            LiteralValue::BigInt(i64::MAX),
+        ]],
+    );
+    bigint_file.classes.values_mut().next().unwrap().methods[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .entities
+        .insert(
+            (EntityKind::LiteralarrayId, 0),
+            EntityRef::LiteralArray(LiteralArrayIdx(0)),
+        );
+
+    let (mut m_bi, shape_bi) = lifted_array_shape(&bigint_file);
+    let c_min = m_bi.consts.intern(Const::Int64(i64::MIN));
+    let c_neg = m_bi.consts.intern(Const::Int64(-42));
+    let c_max = m_bi.consts.intern(Const::Int64(i64::MAX));
+    assert_eq!(
+        m_bi.consts.get(shape_bi),
+        Some(&Const::ArrayLiteral(vec![c_min, c_neg, c_max])),
+    );
+
+    let lowered_bi = erek_abc_ir::lower_function(&m_bi, erek_ir::FuncId::new(0))
+        .expect("lower function referencing pre-existing BigInt literal array");
+    let body_bi =
+        erek_abc_ir::to_method_body(&m_bi, erek_ir::FuncId::new(0), &lowered_bi, &bigint_file)
+            .expect("relocate pre-existing BigInt literal array");
+    assert_eq!(
+        body_bi.entities.get(&(EntityKind::LiteralarrayId, 0)),
+        Some(&EntityRef::LiteralArray(LiteralArrayIdx(0))),
+    );
+
+    // 2. `BaseEntityIndex` keeps `LiteralValue::AsyncMethod` strictly distinct from
+    //    `LiteralValue::Method`: when slot 0 is `[AsyncMethod(0)]` and slot 1 is
+    //    `[Method(0)]`, lowering `Const::MethodRef(FuncId(0), LitMethodKind::Method)`
+    //    MUST select slot 1 (`Method`), never aliasing slot 0 (`AsyncMethod`)!
+    let mut non_alias_file = literal_consumer_file(
+        vec![
+            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
+            Bytecode::Return,
+        ],
+        vec![
+            vec![LiteralValue::AsyncMethod(MethodIdx(0))],
+            vec![LiteralValue::Method(MethodIdx(0))],
+        ],
+    );
+    non_alias_file.classes.values_mut().next().unwrap().methods[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .entities
+        .insert(
+            (EntityKind::LiteralarrayId, 0),
+            EntityRef::LiteralArray(LiteralArrayIdx(1)),
+        );
+
+    let (mut m_method, shape_method) = lifted_array_shape(&non_alias_file);
+    let c_mref = m_method.consts.intern(Const::method_ref_with_kind(
+        erek_ir::FuncId::new(0),
+        LitMethodKind::Method,
+    ));
+    assert_eq!(
+        m_method.consts.get(shape_method),
+        Some(&Const::ArrayLiteral(vec![c_mref])),
+    );
+    let lowered_m = erek_abc_ir::lower_function(&m_method, erek_ir::FuncId::new(0))
+        .expect("lower plain Method array");
+    let body_m = erek_abc_ir::to_method_body(
+        &m_method,
+        erek_ir::FuncId::new(0),
+        &lowered_m,
+        &non_alias_file,
+    )
+    .expect("resolve plain Method array past leading AsyncMethod slot");
+    assert_eq!(
+        body_m.entities.get(&(EntityKind::LiteralarrayId, 0)),
+        Some(&EntityRef::LiteralArray(LiteralArrayIdx(1))),
+        "BaseEntityIndex must select slot 1 (Method) and never alias slot 0 (AsyncMethod)"
+    );
+
+    // And when a file contains ONLY `[AsyncMethod(0)]`, `to_method_body` rejects
+    // a plain `LitMethodKind::Method` array as `UntraceableEntity(LiteralarrayId)`.
+    let mut async_only_file = non_alias_file;
+    async_only_file.literal_arrays.truncate(1);
+    let alias_err = erek_abc_ir::to_method_body(
+        &m_method,
+        erek_ir::FuncId::new(0),
+        &lowered_m,
+        &async_only_file,
+    )
+    .expect_err("plain Method shape must not alias AsyncMethod-only literal array");
+    assert!(matches!(
+        alias_err,
+        LowerError::UntraceableEntity {
+            kind: EntityKind::LiteralarrayId,
+            ..
+        }
+    ));
+
+    // 3. Out-of-range `AsyncMethod(MethodIdx)` fails cleanly with `LiftError::UnresolvedEntity`.
+    let bad_file = literal_consumer_file(
+        vec![
+            Bytecode::DeprecatedCreatearraywithbuffer(Imm(0)),
+            Bytecode::Returnundefined,
+        ],
+        vec![vec![LiteralValue::AsyncMethod(MethodIdx(99))]],
+    );
+    let err = lift_file(&bad_file).expect_err("out-of-range AsyncMethod index");
+    assert!(
+        matches!(err, LiftError::UnresolvedEntity(99)),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn static_abc_builder_file_returns_typed_lift_error_without_panicking() {
+    use erek_abc::isa::StaticBytecode;
+    use erek_abc::static_builder::{StaticAbcBuilder, StaticLiteralElem, StaticType};
+    use erek_abc::{Dialect as AbcDialect, decode, decode_lazy};
+    use erek_abc_ir::lift::{LiftOptions, lift_file_with_options};
+
+    // 1. Supported static container versions (`0.0.0.6` and `0.1.0.7`) with methods & literals.
+    for version in [Version::new(0, 0, 0, 6), Version::new(0, 1, 0, 7)] {
+        let mut b = StaticAbcBuilder::with_version(version);
+        let iface = b.add_class(
+            "Lcom/example/IRunnable;",
+            AccessFlags::PUBLIC | AccessFlags::INTERFACE | AccessFlags::ABSTRACT,
+        );
+        let cls = b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+        let proto_void = b.add_proto(StaticType::Void, &[]);
+        let _m_abs = b.add_method(
+            iface,
+            "run",
+            proto_void,
+            AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+        );
+        let m_main = b.add_method(
+            cls,
+            "main",
+            proto_void,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        b.method_set_body(m_main, 1, 0, &[StaticBytecode::ReturnVoid])
+            .expect("encode static main");
+        let _lit = b.add_literal_array(vec![
+            StaticLiteralElem::BigInt(-9_000_000_000_000),
+            StaticLiteralElem::AsyncMethod(m_main),
+        ]);
+        let bytes = b.finalize().expect("finalize static .abc");
+
+        for decoded in [
+            decode(&bytes).expect("eager decode static .abc"),
+            decode_lazy(bytes.into()).expect("lazy decode static .abc"),
+        ] {
+            assert_eq!(decoded.dialect(), Some(AbcDialect::Static));
+            let err_par = lift_file(&decoded).expect_err("static .abc must return typed Err");
+            assert!(
+                matches!(err_par, LiftError::StaticFileRequiresStaticLifter),
+                "expected StaticFileRequiresStaticLifter for {version}, got {err_par:?}"
+            );
+            let err_seq = lift_file_with_options(
+                &decoded,
+                &LiftOptions {
+                    retain_tail_capacity: false,
+                    parallel: false,
+                },
+            )
+            .expect_err("sequential lift_file on static .abc must return typed Err");
+            assert!(
+                matches!(err_seq, LiftError::StaticFileRequiresStaticLifter),
+                "expected StaticFileRequiresStaticLifter for {version}, got {err_seq:?}"
+            );
+        }
+    }
+
+    // 2. Empty `0.1.0.7` `Dialect::Static` container with zero methods (class/external-only)
+    //    is ALSO rejected unconditionally at the top of `lift_file_impl` (`P2-1`).
+    let mut empty_b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let _empty_cls = empty_b.add_class("Lcom/example/EmptyHeaderOnly;", AccessFlags::PUBLIC);
+    let empty_bytes = empty_b
+        .finalize()
+        .expect("finalize empty 0.1.0.7 static .abc");
+    for decoded_empty in [
+        decode(&empty_bytes).expect("eager decode empty static .abc"),
+        decode_lazy(empty_bytes.into()).expect("lazy decode empty static .abc"),
+    ] {
+        assert_eq!(decoded_empty.dialect(), Some(AbcDialect::Static));
+        assert_eq!(decoded_empty.all_methods().count(), 0);
+        let err = lift_file(&decoded_empty).expect_err(
+            "zero-method Dialect::Static .abc must still return StaticFileRequiresStaticLifter",
+        );
+        assert!(
+            matches!(err, LiftError::StaticFileRequiresStaticLifter),
+            "expected StaticFileRequiresStaticLifter on zero-method static .abc, got {err:?}"
+        );
+    }
 }

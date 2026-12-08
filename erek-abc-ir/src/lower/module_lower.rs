@@ -82,6 +82,15 @@ pub fn rewrite_file_owned(
     base_file: File,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    crate::lower::reject_static_dialect_module(module)?;
+    if base_file.dialect() == Some(erek_abc::Dialect::Static) {
+        return Err(LowerError::UnsupportedInstruction {
+            func: FuncId::new(0),
+            message:
+                "Dialect::Static base .abc container cannot be rewritten via dynamic .abc lowering"
+                    .to_string(),
+        });
+    }
     let standalone_esm = validate_and_resolve_standalone_es_module(module)?;
     let mut out = base_file;
     // Index `out`'s original strings (`HashTable<u32>`), `source_offset`
@@ -697,6 +706,13 @@ pub fn lower_module_with_options(
     version: Version,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    crate::lower::reject_static_dialect_module(module)?;
+    if erek_abc::Dialect::is_static_version(version) {
+        return Err(LowerError::UnsupportedInstruction {
+            func: FuncId::new(0),
+            message: format!("static .abc version {version} has no dynamic lowering target"),
+        });
+    }
     let standalone_esm = validate_and_resolve_standalone_es_module(module)?;
     let mut file = File {
         version,

@@ -1361,3 +1361,293 @@ fn h4_fail_closed_unbound_super_and_load_function() {
         ));
     }
 }
+
+#[test]
+fn static_arkts_modules_functions_and_all_28_static_ops_return_unsupported_instruction() {
+    use erek_ir::{
+        EtsAsyncKind, FieldData, FieldId, FuncBuilder, Signature, SourceLang, StaticBinOp,
+        StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticTy, StaticUnOp,
+    };
+
+    // 1) Verified `Dialect::StaticArkTS` module with static class/fields and static typed ops.
+    {
+        let mut m = Module::with_dialect(Dialect::StaticArkTS);
+        let obj_desc = m.sym.intern("Lstd/core/Object;");
+        let obj_name = m.sym.intern("Object");
+        let mut obj_cls = ClassData::new(obj_desc, obj_name);
+        obj_cls.source_lang = SourceLang::ArkTS;
+        obj_cls.modifiers = Modifiers::PUBLIC | Modifiers::EXTERNAL;
+        let obj_cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(obj_cls);
+
+        let box_desc = m.sym.intern("Lpkg/Box;");
+        let box_name = m.sym.intern("Box");
+        let val_sym = m.sym.intern("val");
+        let mut box_cls = ClassData::new(box_desc, box_name);
+        box_cls.source_lang = SourceLang::ArkTS;
+        box_cls.modifiers = Modifiers::PUBLIC | Modifiers::FINAL;
+        box_cls.super_class = Some(obj_cid);
+        box_cls.fields.push(FieldData {
+            name: val_sym,
+            ty: Ty::Static(StaticTy::I32),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        let box_cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(box_cls);
+
+        let fn_sym = m.sym.intern("compute");
+        let mut fb = FuncBuilder::in_class(
+            &mut m,
+            box_cid,
+            fn_sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            FrameAbi::for_static_arkts(true),
+            &[Ty::Static(StaticTy::I32), Ty::Static(StaticTy::I32)],
+        );
+        fb.set_modifiers(Modifiers::PUBLIC | Modifiers::STATIC);
+        fb.set_sig(Some(Signature {
+            return_ty: Some(Ty::Static(StaticTy::I32)),
+            param_tys: vec![Ty::Static(StaticTy::I32), Ty::Static(StaticTy::I32)],
+        }));
+        let p0 = fb.param(0).unwrap();
+        let p1 = fb.param(1).unwrap();
+        let sum = fb.emit_val(
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: p0,
+                rhs: p1,
+            },
+            Ty::Static(StaticTy::I32),
+        );
+        let inst = fb.emit_val(
+            Op::NewObject { class: box_cid },
+            Ty::Static(StaticTy::Reference(box_cid)),
+        );
+        fb.emit_void(Op::StoreField {
+            obj: inst,
+            class: box_cid,
+            field: FieldId::new(0),
+            val: sum,
+        });
+        let loaded = fb.emit_val(
+            Op::LoadField {
+                obj: inst,
+                class: box_cid,
+                field: FieldId::new(0),
+            },
+            Ty::Static(StaticTy::I32),
+        );
+        fb.ret(Some(loaded));
+        let fid = fb.finish();
+
+        assert!(
+            verify_module(&m).is_ok(),
+            "synthetic StaticArkTS module must verify cleanly: {:?}",
+            verify_module(&m)
+        );
+        assert!(matches!(
+            lower_to_hbc_v99(&m),
+            Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+        ));
+    }
+
+    // 2) Verified `Dialect::StaticArkTS` function with zero static ops (only `Return`)
+    //    must still fail fast before mislowering `H = 0` static ABI parameter slots.
+    {
+        let mut m = Module::with_dialect(Dialect::StaticArkTS);
+        let fn_sym = m.sym.intern("id");
+        let mut fb = FuncBuilder::new(
+            &mut m,
+            fn_sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            FrameAbi::for_static_arkts(true),
+            &[Ty::Static(StaticTy::I32)],
+        );
+        fb.set_modifiers(Modifiers::PUBLIC | Modifiers::STATIC);
+        fb.set_sig(Some(Signature {
+            return_ty: Some(Ty::Static(StaticTy::I32)),
+            param_tys: vec![Ty::Static(StaticTy::I32)],
+        }));
+        let p0 = fb.param(0).unwrap();
+        fb.ret(Some(p0));
+        let fid = fb.finish();
+
+        assert!(verify_module(&m).is_ok());
+        assert!(matches!(
+            lower_to_hbc_v99(&m),
+            Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+        ));
+    }
+
+    // 3) Empty `Module::with_dialect(Dialect::StaticArkTS)` fails fast without emitting a JS stub.
+    {
+        let m = Module::with_dialect(Dialect::StaticArkTS);
+        assert!(verify_module(&m).is_ok());
+        assert!(matches!(
+            lower_to_hbc_v99(&m),
+            Err(LowerError::UnsupportedInstruction { .. })
+        ));
+    }
+
+    // 4) Exhaustive check across all 28 `Dialect::StaticArkTS` `Op` variants inside a
+    //    `Dialect::DynamicEcma` function (exercising `select_inst` and `classify_coro_func` arms).
+    let make_all_28_ops = |v0: ValueId, v1: ValueId, sym: erek_ir::Sym| -> Vec<Op> {
+        let cid = ClassId::new(0);
+        let fid = FieldId::new(0);
+        let callee = FuncId::new(0);
+        vec![
+            Op::StaticUnary {
+                op: StaticUnOp::Neg,
+                ty: StaticScalarTy::I32,
+                src: v0,
+            },
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: v0,
+                rhs: v1,
+            },
+            Op::StaticCompare {
+                op: StaticCmpOp::Lt,
+                ty: StaticCmpTy::I32,
+                lhs: v0,
+                rhs: v1,
+            },
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I64,
+                src: v0,
+            },
+            Op::CheckCast {
+                val: v0,
+                target: cid,
+                non_null: false,
+            },
+            Op::StaticInstanceOf {
+                val: v0,
+                target: cid,
+            },
+            Op::LoadType { class: cid },
+            Op::NewObject { class: cid },
+            Op::NewArray {
+                array_class: cid,
+                len: v0,
+            },
+            Op::ArrayLen { arr: v0 },
+            Op::LoadField {
+                obj: v0,
+                class: cid,
+                field: fid,
+            },
+            Op::StoreField {
+                obj: v0,
+                class: cid,
+                field: fid,
+                val: v1,
+            },
+            Op::LoadStaticField {
+                class: cid,
+                field: fid,
+            },
+            Op::StoreStaticField {
+                class: cid,
+                field: fid,
+                val: v0,
+            },
+            Op::LoadElem {
+                arr: v0,
+                idx: v1,
+                elem_ty: StaticElemTy::I32,
+            },
+            Op::StoreElem {
+                arr: v0,
+                idx: v1,
+                val: v0,
+                elem_ty: StaticElemTy::I32,
+            },
+            Op::CallStatic {
+                callee,
+                args: Box::new([v0]),
+            },
+            Op::CallVirt {
+                callee,
+                receiver: v0,
+                args: Box::new([v1]),
+            },
+            Op::EtsLoadByName {
+                obj: v0,
+                field: sym,
+            },
+            Op::EtsStoreByName {
+                obj: v0,
+                field: sym,
+                val: v1,
+            },
+            Op::EtsCallByName {
+                receiver: v0,
+                method: sym,
+                args: Box::new([v1]),
+            },
+            Op::EtsNullCheck { val: v0 },
+            Op::EtsEquals {
+                strict: true,
+                lhs: v0,
+                rhs: v1,
+            },
+            Op::EtsTypeOf { val: v0 },
+            Op::EtsIsTrue { val: v0 },
+            Op::EtsNullValue,
+            Op::EtsIsNullValue { val: v0 },
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Await,
+                arg: Some(v0),
+            },
+        ]
+    };
+
+    let probe_count = {
+        let mut tmp = MiniIr::new();
+        let (_, _, gp) = tmp.add_func_abi(
+            "global",
+            FuncRole::ModuleInit,
+            FunctionKind::Function,
+            FrameAbi::HERMES_DEFAULT,
+            2,
+        );
+        let sym = tmp.m.sym.intern("prop");
+        make_all_28_ops(gp[1], gp[2], sym).len()
+    };
+    assert_eq!(probe_count, 28);
+
+    for idx in 0..probe_count {
+        let mut b = MiniIr::new();
+        let (gfid, gbb, gp) = b.add_func_abi(
+            "global",
+            FuncRole::ModuleInit,
+            FunctionKind::Function,
+            FrameAbi::HERMES_DEFAULT,
+            2,
+        );
+        let sym = b.m.sym.intern("prop");
+        let op = make_all_28_ops(gp[1], gp[2], sym).swap_remove(idx);
+        if op.has_result() {
+            let v = b.emit_val(gbb, op, 1);
+            b.emit_void(gbb, Op::Return { value: Some(v) }, 1);
+        } else {
+            b.emit_void(gbb, op, 1);
+            b.emit_void(gbb, Op::Return { value: Some(gp[1]) }, 1);
+        }
+        assert!(
+            matches!(
+                lower_to_hbc_v99(&b.m),
+                Err(LowerError::UnsupportedInstruction { func, .. }) if func == gfid
+            ),
+            "static op variant #{idx} must return LowerError::UnsupportedInstruction"
+        );
+    }
+}

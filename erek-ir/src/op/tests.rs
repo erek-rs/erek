@@ -168,11 +168,11 @@ fn operands_and_operands_mut_agree() {
     }
 }
 
-/// All 97 variants' operand accessors (`operands`, `for_each_operand`,
-/// `has_operand`, `operands_mut`), entity visitors, and fixed `arity()` agree
-/// in exact order on distinct `ValueId`s.
+/// All 125 variants' operand accessors (`operands`, `for_each_operand`,
+/// `has_operand`, `operands_mut`), entity visitors, `Display`, and fixed
+/// `arity()` agree in exact order on distinct `ValueId`s.
 #[test]
-fn all_97_variants_operand_visitors_agree_in_order() {
+fn all_125_variants_operand_visitors_agree_in_order() {
     use crate::function::EdgeKind;
 
     assert!(
@@ -583,6 +583,123 @@ fn all_97_variants_operand_visitors_agree_in_order() {
         Op::Unreachable,
         // Debug (1)
         Op::Debugger,
+        // Static typed compute, OOP & ETS (28)
+        Op::StaticUnary {
+            op: StaticUnOp::Neg,
+            ty: StaticScalarTy::I32,
+            src: v(),
+        },
+        Op::StaticBinary {
+            op: StaticBinOp::Add,
+            ty: StaticScalarTy::I64,
+            lhs: v(),
+            rhs: v(),
+        },
+        Op::StaticCompare {
+            op: StaticCmpOp::Lt,
+            ty: StaticCmpTy::I32,
+            lhs: v(),
+            rhs: v(),
+        },
+        Op::StaticCast {
+            from: StaticScalarTy::I32,
+            to: StaticScalarTy::F64,
+            src: v(),
+        },
+        Op::CheckCast {
+            val: v(),
+            target: ClassId::new(1),
+            non_null: true,
+        },
+        Op::StaticInstanceOf {
+            val: v(),
+            target: ClassId::new(2),
+        },
+        Op::LoadType {
+            class: ClassId::new(3),
+        },
+        Op::NewObject {
+            class: ClassId::new(4),
+        },
+        Op::NewArray {
+            array_class: ClassId::new(5),
+            len: v(),
+        },
+        Op::ArrayLen { arr: v() },
+        Op::LoadField {
+            obj: v(),
+            class: ClassId::new(6),
+            field: FieldId::new(1),
+        },
+        Op::StoreField {
+            obj: v(),
+            class: ClassId::new(6),
+            field: FieldId::new(2),
+            val: v(),
+        },
+        Op::LoadStaticField {
+            class: ClassId::new(7),
+            field: FieldId::new(0),
+        },
+        Op::StoreStaticField {
+            class: ClassId::new(7),
+            field: FieldId::new(3),
+            val: v(),
+        },
+        Op::LoadElem {
+            arr: v(),
+            idx: v(),
+            elem_ty: StaticElemTy::I32,
+        },
+        Op::StoreElem {
+            arr: v(),
+            idx: v(),
+            val: v(),
+            elem_ty: StaticElemTy::Ref,
+        },
+        Op::CallStatic {
+            callee: f,
+            args: Box::new([v(), v()]),
+        },
+        Op::CallVirt {
+            callee: f,
+            receiver: v(),
+            args: Box::new([v(), v()]),
+        },
+        Op::EtsLoadByName { obj: v(), field: s },
+        Op::EtsStoreByName {
+            obj: v(),
+            field: s,
+            val: v(),
+        },
+        Op::EtsCallByName {
+            receiver: v(),
+            method: s,
+            args: Box::new([v(), v()]),
+        },
+        Op::EtsNullCheck { val: v() },
+        Op::EtsEquals {
+            strict: false,
+            lhs: v(),
+            rhs: v(),
+        },
+        Op::EtsEquals {
+            strict: true,
+            lhs: v(),
+            rhs: v(),
+        },
+        Op::EtsTypeOf { val: v() },
+        Op::EtsIsTrue { val: v() },
+        Op::EtsNullValue,
+        Op::EtsIsNullValue { val: v() },
+        Op::EtsAsyncOp {
+            kind: EtsAsyncKind::Dispatch,
+            arg: None,
+        },
+        Op::EtsAsyncOp {
+            kind: EtsAsyncKind::Await,
+            arg: Some(v()),
+        },
     ];
 
     let absent = ValueId::new(u32::MAX);
@@ -665,6 +782,15 @@ fn all_97_variants_operand_visitors_agree_in_order() {
         });
         assert_eq!(s_imm, s_mut, "sym visitor mismatch: {op:?}");
 
+        let mut fld_imm = Vec::new();
+        let mut fld_mut = Vec::new();
+        op.for_each_field_ref(|cls_id, fld_id| fld_imm.push((cls_id, fld_id)));
+        op.for_each_field_ref_mut(|cls_id, fld_id| {
+            fld_mut.push((cls_id, *fld_id));
+            *fld_id = FieldId::new(fld_id.0 + 10);
+        });
+        assert_eq!(fld_imm, fld_mut, "field_ref visitor mismatch: {op:?}");
+
         let mut cls_imm = Vec::new();
         let mut cls_mut = Vec::new();
         op.for_each_class_id(|id| cls_imm.push(id));
@@ -673,12 +799,159 @@ fn all_97_variants_operand_visitors_agree_in_order() {
             *id = ClassId::new(id.0 + 10);
         });
         assert_eq!(cls_imm, cls_mut, "class_id visitor mismatch: {op:?}");
+
+        let rendered = format!("{op}");
+        assert!(!rendered.is_empty(), "empty Display output on {op:?}");
     }
     assert_eq!(
         distinct_discriminants.len(),
-        97,
-        "test must cover all 97 Op variants"
+        125,
+        "test must cover all 125 Op variants"
     );
+}
+
+#[test]
+fn static_scalar_cmp_elem_binop_and_async_algebra_and_display() {
+    assert_eq!(std::mem::size_of::<StaticScalarTy>(), 1);
+    assert_eq!(std::mem::size_of::<StaticCmpTy>(), 1);
+    assert_eq!(std::mem::size_of::<StaticElemTy>(), 1);
+    assert_eq!(std::mem::size_of::<StaticUnOp>(), 1);
+    assert_eq!(std::mem::size_of::<StaticBinOp>(), 1);
+    assert_eq!(std::mem::size_of::<StaticCmpOp>(), 1);
+    assert_eq!(std::mem::size_of::<EtsAsyncKind>(), 1);
+
+    let scalars = [
+        (StaticScalarTy::U1, StaticTy::U1, false, false, 1, "u1"),
+        (StaticScalarTy::I8, StaticTy::I8, false, true, 8, "i8"),
+        (StaticScalarTy::U8, StaticTy::U8, false, false, 8, "u8"),
+        (StaticScalarTy::I16, StaticTy::I16, false, true, 16, "i16"),
+        (StaticScalarTy::U16, StaticTy::U16, false, false, 16, "u16"),
+        (StaticScalarTy::I32, StaticTy::I32, false, true, 32, "i32"),
+        (StaticScalarTy::U32, StaticTy::U32, false, false, 32, "u32"),
+        (StaticScalarTy::I64, StaticTy::I64, false, true, 64, "i64"),
+        (StaticScalarTy::U64, StaticTy::U64, false, false, 64, "u64"),
+        (StaticScalarTy::F32, StaticTy::F32, true, true, 32, "f32"),
+        (StaticScalarTy::F64, StaticTy::F64, true, true, 64, "f64"),
+    ];
+    for (sty, expected_ty, is_flt, is_sgn, bits, text) in scalars {
+        assert_eq!(sty.to_static_ty(), expected_ty);
+        assert_eq!(StaticScalarTy::from_static_ty(expected_ty), Some(sty));
+        assert_eq!(sty.is_float(), is_flt);
+        assert_eq!(sty.is_integer(), !is_flt);
+        assert_eq!(sty.is_signed(), is_sgn);
+        assert_eq!(sty.bit_width(), bits);
+        assert_eq!(format!("{sty}"), text);
+    }
+    assert_eq!(
+        StaticScalarTy::from_static_ty(StaticTy::Reference(ClassId::new(0))),
+        None
+    );
+    assert_eq!(StaticScalarTy::from_static_ty(StaticTy::Void), None);
+
+    assert!(StaticCmpTy::F32.is_float());
+    assert!(StaticCmpTy::F64.is_float());
+    assert!(!StaticCmpTy::I32.is_float());
+    assert!(StaticCmpTy::Ref.is_ref());
+    assert!(!StaticCmpTy::U64.is_ref());
+    assert_eq!(format!("{}", StaticCmpTy::Ref), "ref");
+
+    assert_eq!(StaticElemTy::I32.scalar_ty(), Some(StaticScalarTy::I32));
+    assert_eq!(StaticElemTy::F64.scalar_ty(), Some(StaticScalarTy::F64));
+    assert_eq!(StaticElemTy::Ref.scalar_ty(), None);
+    assert_eq!(format!("{}", StaticElemTy::Ref), "ref");
+
+    for op in [
+        StaticBinOp::Div,
+        StaticBinOp::UDiv,
+        StaticBinOp::Rem,
+        StaticBinOp::URem,
+    ] {
+        assert!(op.may_trap(), "{op:?} must may_trap");
+        assert!(!op.is_three_way_cmp());
+        assert_eq!(op.result_ty(StaticScalarTy::I64), StaticScalarTy::I64);
+    }
+    for op in [
+        StaticBinOp::Add,
+        StaticBinOp::Sub,
+        StaticBinOp::Mul,
+        StaticBinOp::Shl,
+        StaticBinOp::Shr,
+        StaticBinOp::Ashr,
+        StaticBinOp::BitAnd,
+        StaticBinOp::BitOr,
+        StaticBinOp::BitXor,
+    ] {
+        assert!(!op.may_trap(), "{op:?} must not may_trap");
+        assert!(!op.is_three_way_cmp());
+        assert_eq!(op.result_ty(StaticScalarTy::F64), StaticScalarTy::F64);
+    }
+    for op in [
+        StaticBinOp::Cmp,
+        StaticBinOp::UCmp,
+        StaticBinOp::FCmpg,
+        StaticBinOp::FCmpl,
+    ] {
+        assert!(!op.may_trap(), "{op:?} must not may_trap");
+        assert!(op.is_three_way_cmp());
+        assert_eq!(op.result_ty(StaticScalarTy::F64), StaticScalarTy::I32);
+    }
+
+    let cmp_inverses = [
+        (StaticCmpOp::Eq, StaticCmpOp::Ne, StaticCmpOp::Eq),
+        (StaticCmpOp::Ne, StaticCmpOp::Eq, StaticCmpOp::Ne),
+        (StaticCmpOp::Lt, StaticCmpOp::Ge, StaticCmpOp::Gt),
+        (StaticCmpOp::Le, StaticCmpOp::Gt, StaticCmpOp::Ge),
+        (StaticCmpOp::Gt, StaticCmpOp::Le, StaticCmpOp::Lt),
+        (StaticCmpOp::Ge, StaticCmpOp::Lt, StaticCmpOp::Le),
+    ];
+    for (op, inv, swapped) in cmp_inverses {
+        assert_eq!(op.invert(), inv);
+        assert_eq!(inv.invert(), op);
+        assert_eq!(op.swap_operands(), swapped);
+    }
+
+    let recv = ValueId::new(10);
+    let a0 = ValueId::new(11);
+    let a1 = ValueId::new(12);
+    let cv = Op::CallVirt {
+        callee: FuncId::new(2),
+        receiver: recv,
+        args: Box::new([a0, a1]),
+    };
+    assert!(cv.has_result());
+    assert_eq!(cv.operands(), vec![recv, a0, a1]);
+
+    let ecn = Op::EtsCallByName {
+        receiver: recv,
+        method: Sym::new(3),
+        args: Box::new([a0, a1]),
+    };
+    assert!(ecn.has_result());
+    assert_eq!(ecn.operands(), vec![recv, a0, a1]);
+
+    assert!(
+        !Op::EtsAsyncOp {
+            kind: EtsAsyncKind::Dispatch,
+            arg: None,
+        }
+        .has_result()
+    );
+    for kind in [
+        EtsAsyncKind::Await,
+        EtsAsyncKind::Unpack,
+        EtsAsyncKind::Resolve,
+        EtsAsyncKind::Reject,
+    ] {
+        assert!(kind.has_result());
+        assert!(kind.expects_arg());
+        assert!(
+            Op::EtsAsyncOp {
+                kind,
+                arg: Some(a0),
+            }
+            .has_result()
+        );
+    }
 }
 
 #[test]

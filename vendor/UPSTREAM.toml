@@ -286,3 +286,19 @@ subtrees = ["isa", "libpandafile", "libpandabase", "assembler", "templates", "pl
 "templates/options/options.h.erb" = "7e7eb8b355fd3b750c22ec18ef68f8a29af6ab7082bf5168e33d46b70a6c762d"
 "templates/plugin_options.rb" = "e7514f5e5253bceff675310875ae2fb78fafce224793e737cb63d0b0a33217de"
 "templates/plugin_options.yaml" = "3a8277f44f203c7c5457c0c08edd683b095b04c1b87e3b80150d4ad6c0006ff7"
+
+[static_core]
+repository = "https://github.com/openharmony/arkcompiler_runtime_core.git"
+tag = "OpenHarmony-v7.0-Release"
+commit = "4fba38ecc7a9264159a60a87048af831932f2c21"
+
+[static_core.files]
+"static_core/LICENSE" = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+"static_core/isa/combine.rb" = "7e03ab160048a78ee49b4cca6dda09b099918e90b7d25482f57c65fdce549fe6"
+"static_core/isa/isa.yaml" = "61e9e8eb2311602fa9ffe4217917883990bd76808e153d3b64ef24cc7dfd1d5b"
+"static_core/isa/isapi.rb" = "cbc1c161278bc39dfcf9b8d50a5a899c654ed0d8d131168c86c19ab1dc67e730"
+"static_core/libarkfile/pandafile_isapi.rb" = "449ea281213f85ef692d0e2ee04083f978aa259a8e0b6452beb1aa42d33f1f12"
+"static_core/libarkfile/types.yaml" = "8da84d3388e5995930ec24509fc322db0692ccf2bdd4f7ba5f42b2070d350f5a"
+"static_core/plugins/ets/ets_plugin_options.yaml" = "c181d471d814d7cde013630e95a5bfe84400e100de544f50cbb41612a1f7fdc7"
+"static_core/plugins/ets/isa/isa.yaml" = "a225cd87045cc00d0daf0d97d180ad155a8015022737ba66454435d824979bee"
+"static_core/templates/plugin_options.yaml" = "db0343976d984ce49a8ae3931f10474cb3fa283624addc43e52894957c67e3e1"

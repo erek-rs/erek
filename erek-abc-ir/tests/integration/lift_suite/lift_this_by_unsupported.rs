@@ -214,12 +214,14 @@ fn stthisbyvalue_lifts_store_prop_dyn_with_reg_key_and_acc_value() {
 }
 
 #[test]
-fn this_by_access_respects_static_arkts_instance_and_no_this_fallback() {
-    // 1. StaticArkTS (`0.1.0.7`) non-static instance method binds `this` at `params[0]`.
+fn this_by_access_respects_explicit_this_at_param_zero_and_no_this_fallback() {
+    // 1. Explicit `callType = 0b0001` (`this`-only `FrameAbi`) binds `this` at `params[0]`.
     let mut strings = StringPool::default();
     let desc = strings.get_or_intern("LWidget;");
     let m_name = strings.get_or_intern("getVal");
     let field_str = strings.get_or_intern("count");
+    let ct_cls = strings.get_or_intern("L_ESCallTypeAnnotation;");
+    let ct_elem = strings.get_or_intern("callType");
     let inst_method = Method {
         name: m_name,
         offset: 0x100,
@@ -244,7 +246,16 @@ fn this_by_access_respects_static_arkts_instance_and_no_this_fallback() {
             try_blocks: Vec::new(),
             ic_size: None,
         }),
-        annotations: Default::default(),
+        annotations: erek_abc::Annotations {
+            compile_time: vec![erek_abc::Annotation {
+                class_descriptor: ct_cls,
+                elements: vec![erek_abc::AnnotationElem {
+                    name: ct_elem,
+                    value: erek_abc::AnnotationValue::U32(0b0001),
+                }],
+            }],
+            ..Default::default()
+        },
         param_annotations: Default::default(),
         debug: None,
     };
@@ -261,20 +272,20 @@ fn this_by_access_respects_static_arkts_instance_and_no_this_fallback() {
         fields: Vec::new(),
         annotations: Default::default(),
     };
-    let static_file = File {
-        version: Version::new(0, 1, 0, 7),
+    let dyn_this0_file = File {
+        version: Version::new(12, 0, 6, 0),
         checksum: 0,
         size: 0,
-        file_type: FileType::Static,
+        file_type: FileType::Dynamic,
         strings,
         classes: [(desc, cls)].into_iter().collect(),
         literal_arrays: Vec::new(),
         literal_array_header_offsets: Vec::new(),
     };
-    let m_static = lift_file(&static_file).expect("lift StaticArkTS instance ldthisbyname");
-    verify_clean(&m_static);
-    assert_eq!(m_static.dialect, Dialect::StaticArkTS);
-    let obj_static = m_static
+    let m_this0 = lift_file(&dyn_this0_file).expect("lift explicit this-at-0 ldthisbyname");
+    verify_clean(&m_this0);
+    assert_eq!(m_this0.dialect, Dialect::DynamicEcma);
+    let obj_this0 = m_this0
         .insts
         .iter()
         .find_map(|i| match &i.op {
@@ -283,8 +294,8 @@ fn this_by_access_respects_static_arkts_instance_and_no_this_fallback() {
         })
         .expect("LoadProp");
     assert_eq!(
-        obj_static, m_static.functions[0].params[0],
-        "StaticArkTS instance method binds `this` to params[0]"
+        obj_this0, m_this0.functions[0].params[0],
+        "callType=0b0001 instance method binds `this` to params[0]"
     );
 
     // 2. Dynamic method with `num_args = 0` (shorter than implicit prefix) falls back to Undefined.

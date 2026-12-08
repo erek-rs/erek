@@ -1,3 +1,4 @@
+use super::generated::static_generated::StaticBytecode;
 use super::generated::{Bytecode, Label, ModernDecodeFault};
 
 /// Errors from [`decode`].
@@ -57,6 +58,62 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<(Bytecode, u32)>, DecodeError> {
     }
 
     // Label uses u32 indices; guard against > u32::MAX 1-byte instructions on 64-bit platforms.
+    if out.len() > u32::MAX as usize {
+        return Err(DecodeError::TooManyInstructions(out.len()));
+    }
+
+    // Pass 2: resolve jump byte displacements to instruction indices via binary search.
+    for (insn_idx, insn_offset, raw_imm) in jumps {
+        let raw_target = insn_offset as i128 + raw_imm as i128;
+        let target_offset =
+            u32::try_from(raw_target).map_err(|_| DecodeError::InvalidJumpTarget {
+                offset: insn_offset,
+                target: raw_target.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            })?;
+        let target_insn = out
+            .binary_search_by_key(&target_offset, |&(_, off)| off)
+            .map_err(|_| DecodeError::InvalidJumpTarget {
+                offset: insn_offset,
+                target: i64::from(target_offset),
+            })?;
+        out[insn_idx].0.set_label(Label(target_insn as u32));
+    }
+
+    Ok(out)
+}
+
+/// Decode a static (`0.0.0.5`, `0.0.0.6`, `0.1.0.7`) `static_core` / ArkTS 1.2
+/// bytecode byte slice into `(instruction, byte_offset)` pairs with resolved
+/// [`Label`] jump targets.
+pub fn decode_static(bytes: &[u8]) -> Result<Vec<(StaticBytecode, u32)>, DecodeError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<(StaticBytecode, u32)> = Vec::with_capacity(bytes.len() / 3);
+    // (insn_index, insn_byte_offset, raw_jump_offset)
+    let mut jumps: Vec<(usize, usize, i64)> = Vec::new();
+    let mut offset: usize = 0;
+
+    // Pass 1: pure-Rust linear scan of static instructions and byte offsets.
+    while offset < bytes.len() {
+        let (bc, size, jump_offset) =
+            StaticBytecode::decode_one(&bytes[offset..]).map_err(|fault| match fault {
+                ModernDecodeFault::InvalidOpcode => DecodeError::InvalidOpcode(offset),
+                ModernDecodeFault::Truncated => DecodeError::Truncated(offset),
+            })?;
+
+        let off_u32 = u32::try_from(offset)
+            .map_err(|_| DecodeError::TooManyInstructions(out.len().saturating_add(1)))?;
+
+        if let Some(raw_imm) = jump_offset {
+            jumps.push((out.len(), offset, raw_imm));
+        }
+
+        out.push((bc, off_u32));
+        offset += size;
+    }
+
     if out.len() > u32::MAX as usize {
         return Err(DecodeError::TooManyInstructions(out.len()));
     }

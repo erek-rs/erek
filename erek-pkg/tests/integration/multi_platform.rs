@@ -290,6 +290,9 @@ fn rnoh_hybrid_hap_and_app_extract_both_abc_and_hbc_while_abc_modules_keeps_only
         module_name: Some("rnoh_entry".to_string()),
         module_type: Some("entry".to_string()),
         is_stage_model: true,
+        arkts_mode: None,
+        src_entry: None,
+        static_dep_modules: Vec::new(),
     });
     assert_eq!(hap_pkg[0].manifest_summary(), expected_summary);
     assert_eq!(hap_pkg[1].manifest_summary(), expected_summary);

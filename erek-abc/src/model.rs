@@ -11,7 +11,7 @@ use std::ops::Index;
 use std::sync::Arc;
 
 use crate::FileType;
-use crate::isa::{Bytecode, Version};
+use crate::isa::{Bytecode, StaticBytecode, StaticEntityKind, Version};
 use crate::types::{AccessFlags, FunctionKind, HasAccessFlags, SourceLang, Type};
 use crate::{StringId, StringPool};
 
@@ -107,6 +107,120 @@ impl EntityRef {
     }
 
     /// Construct a literal-array entity reference.
+    #[inline]
+    #[must_use]
+    pub const fn literal_array(idx: LiteralArrayIdx) -> Self {
+        Self::LiteralArray(idx)
+    }
+}
+
+/// Typed target of a `static_core` / ArkTS 1.2 bytecode entity operand in
+/// [`StaticMethodCode::entities`] (`#63`, `#64`).
+///
+/// Kept strictly isolated from dynamic [`EntityRef`] so dynamic pipelines
+/// never carry unreachable static arms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StaticEntityRef {
+    /// String entity (`StaticEntityKind::StringId`): interned string + optional
+    /// wire offset provenance.
+    String {
+        id: StringId,
+        source_offset: Option<u32>,
+    },
+    /// Type/class entity (`StaticEntityKind::TypeId`): resolved [`Type`] +
+    /// interned descriptor + optional wire offset provenance.
+    Type {
+        ty: Type,
+        descriptor: StringId,
+        source_offset: Option<u32>,
+    },
+    /// Method entity (`StaticEntityKind::MethodId`) → [`MethodIdx`] in
+    /// [`File::all_methods`] (including `is_external: true` methods attached
+    /// to their foreign [`Class`] in [`File::classes`]).
+    Method(MethodIdx),
+    /// Forensic fallback when an unowned external method cannot be placed on a
+    /// [`Class`].
+    ExternalMethod {
+        class: StringId,
+        name: StringId,
+        source_offset: u32,
+    },
+    /// Field entity (`StaticEntityKind::FieldId`) → [`FieldIdx`] in
+    /// [`File::all_fields`] (including `is_external: true` fields attached
+    /// to their foreign [`Class`] in [`File::classes`]).
+    Field(FieldIdx),
+    /// Forensic fallback when an unowned external field cannot be placed on a
+    /// [`Class`].
+    ExternalField {
+        class: StringId,
+        name: StringId,
+        field_type: Type,
+        is_static: bool,
+        source_offset: u32,
+    },
+    /// Literal-array entity (`StaticEntityKind::LiteralarrayId`) →
+    /// [`LiteralArrayIdx`] in [`File::literal_arrays`].
+    LiteralArray(LiteralArrayIdx),
+}
+
+impl StaticEntityRef {
+    /// Construct an offsetless static string entity reference.
+    #[inline]
+    #[must_use]
+    pub const fn string(id: StringId) -> Self {
+        Self::String {
+            id,
+            source_offset: None,
+        }
+    }
+
+    /// Construct a static string entity reference carrying wire offset provenance.
+    #[inline]
+    #[must_use]
+    pub const fn string_with_offset(id: StringId, off: u32) -> Self {
+        Self::String {
+            id,
+            source_offset: Some(off),
+        }
+    }
+
+    /// Construct an offsetless static type entity reference.
+    #[inline]
+    #[must_use]
+    pub const fn ty(ty: Type, descriptor: StringId) -> Self {
+        Self::Type {
+            ty,
+            descriptor,
+            source_offset: None,
+        }
+    }
+
+    /// Construct a static type entity reference carrying wire offset provenance.
+    #[inline]
+    #[must_use]
+    pub const fn ty_with_offset(ty: Type, descriptor: StringId, off: u32) -> Self {
+        Self::Type {
+            ty,
+            descriptor,
+            source_offset: Some(off),
+        }
+    }
+
+    /// Construct a static method entity reference.
+    #[inline]
+    #[must_use]
+    pub const fn method(idx: MethodIdx) -> Self {
+        Self::Method(idx)
+    }
+
+    /// Construct a static field entity reference.
+    #[inline]
+    #[must_use]
+    pub const fn field(idx: FieldIdx) -> Self {
+        Self::Field(idx)
+    }
+
+    /// Construct a static literal-array entity reference.
     #[inline]
     #[must_use]
     pub const fn literal_array(idx: LiteralArrayIdx) -> Self {
@@ -392,13 +506,339 @@ impl PartialEq for MethodSpan {
 
 impl Eq for MethodSpan {}
 
-/// Dual-mode method instruction storage (`#49`): either eagerly materialized
-/// [`Bytecode`]s or a validated zero-copy [`MethodSpan`] into the source `.abc`
-/// backing buffer.
+/// Validated zero-copy byte range inside a shared `Arc<[u8]>` static `.abc`
+/// backing buffer for lazy static method-body decoding (`#63`).
+#[derive(Clone, Debug)]
+pub struct StaticMethodSpan {
+    pub backing: Arc<[u8]>,
+    pub offset: u32,
+    pub len: u32,
+    pub insn_count: u32,
+}
+
+impl StaticMethodSpan {
+    /// Borrow the raw instruction slice inside [`Self::backing`].
+    #[inline]
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        let start = self.offset as usize;
+        let end = start.saturating_add(self.len as usize);
+        self.backing.get(start..end).unwrap_or(&[])
+    }
+
+    fn decode_static_bytecodes(&self) -> Vec<StaticBytecode> {
+        let raw = self.bytes();
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        match crate::isa::decode_static(raw) {
+            Ok(pairs) => pairs.into_iter().map(|(bc, _)| bc).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for StaticMethodSpan {
+    fn eq(&self, other: &Self) -> bool {
+        self.insn_count == other.insn_count && self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for StaticMethodSpan {}
+
+#[inline]
+const fn static_entity_key_rank(key: &(StaticEntityKind, u32)) -> (u8, u32) {
+    (key.0 as u8, key.1)
+}
+
+#[inline]
+fn static_entity_key_cmp(lhs: &(StaticEntityKind, u32), rhs: &(StaticEntityKind, u32)) -> Ordering {
+    static_entity_key_rank(lhs).cmp(&static_entity_key_rank(rhs))
+}
+
+/// Compact sorted `(StaticEntityKind, raw_operand_id) -> StaticEntityRef`
+/// table on [`StaticMethodCode`] (`#63`, `N20` deterministic binary search).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticMethodEntities {
+    entries: Vec<((StaticEntityKind, u32), StaticEntityRef)>,
+}
+
+impl StaticMethodEntities {
+    /// Construct an empty static entity table.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Construct an empty static entity table with pre-reserved capacity.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Number of stored `(StaticEntityKind, raw_id)` mappings.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the static entity table is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Remove all entries from the table.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Whether `key` is present in the table.
+    #[inline]
+    #[must_use]
+    pub fn contains_key(&self, key: &(StaticEntityKind, u32)) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Binary-search lookup by `&(StaticEntityKind, raw_id)`.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, key: &(StaticEntityKind, u32)) -> Option<&StaticEntityRef> {
+        let pos = self
+            .entries
+            .binary_search_by(|(k, _)| static_entity_key_cmp(k, key))
+            .ok()?;
+        Some(&self.entries[pos].1)
+    }
+
+    /// Mutable binary-search lookup by `&(StaticEntityKind, raw_id)`.
+    #[inline]
+    pub fn get_mut(&mut self, key: &(StaticEntityKind, u32)) -> Option<&mut StaticEntityRef> {
+        let pos = self
+            .entries
+            .binary_search_by(|(k, _)| static_entity_key_cmp(k, key))
+            .ok()?;
+        Some(&mut self.entries[pos].1)
+    }
+
+    /// Insert or replace `(key, value)`, returning any displaced [`StaticEntityRef`].
+    pub fn insert(
+        &mut self,
+        key: (StaticEntityKind, u32),
+        value: StaticEntityRef,
+    ) -> Option<StaticEntityRef> {
+        if let Some((last_k, _)) = self.entries.last()
+            && static_entity_key_cmp(last_k, &key).is_lt()
+        {
+            self.entries.push((key, value));
+            return None;
+        }
+        match self
+            .entries
+            .binary_search_by(|(k, _)| static_entity_key_cmp(k, &key))
+        {
+            Ok(pos) => Some(std::mem::replace(&mut self.entries[pos].1, value)),
+            Err(pos) => {
+                self.entries.insert(pos, (key, value));
+                None
+            }
+        }
+    }
+
+    /// Remove `key` from the table, returning its [`StaticEntityRef`] if present.
+    pub fn remove(&mut self, key: &(StaticEntityKind, u32)) -> Option<StaticEntityRef> {
+        let pos = self
+            .entries
+            .binary_search_by(|(k, _)| static_entity_key_cmp(k, key))
+            .ok()?;
+        Some(self.entries.remove(pos).1)
+    }
+
+    /// Iterate `(&(StaticEntityKind, raw_id), &StaticEntityRef)` in canonical order.
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&(StaticEntityKind, u32), &StaticEntityRef)>
+    + DoubleEndedIterator
+    + '_ {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    /// Iterate `&(StaticEntityKind, raw_id)` keys in canonical order.
+    pub fn keys(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &(StaticEntityKind, u32)> + DoubleEndedIterator + '_ {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    /// Iterate `&StaticEntityRef` values in canonical order.
+    pub fn values(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &StaticEntityRef> + DoubleEndedIterator + '_ {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    /// Mutably iterate `&mut StaticEntityRef` values in canonical order.
+    pub fn values_mut(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = &mut StaticEntityRef> + DoubleEndedIterator + '_ {
+        self.entries.iter_mut().map(|(_, v)| v)
+    }
+}
+
+impl Index<&(StaticEntityKind, u32)> for StaticMethodEntities {
+    type Output = StaticEntityRef;
+
+    fn index(&self, key: &(StaticEntityKind, u32)) -> &Self::Output {
+        match self.get(key) {
+            Some(v) => v,
+            None => panic!("no entry found for key {key:?} in StaticMethodEntities"),
+        }
+    }
+}
+
+impl FromIterator<((StaticEntityKind, u32), StaticEntityRef)> for StaticMethodEntities {
+    fn from_iter<T: IntoIterator<Item = ((StaticEntityKind, u32), StaticEntityRef)>>(
+        iter: T,
+    ) -> Self {
+        let raw: Vec<_> = iter.into_iter().collect();
+        if raw.is_empty() {
+            return Self::new();
+        }
+        let mut indexed: Vec<_> = raw.into_iter().enumerate().collect();
+        indexed.sort_by(|(ia, (ka, _)), (ib, (kb, _))| {
+            static_entity_key_cmp(ka, kb).then_with(|| ia.cmp(ib))
+        });
+        let mut entries: Vec<((StaticEntityKind, u32), StaticEntityRef)> =
+            Vec::with_capacity(indexed.len());
+        for (_, (k, v)) in indexed {
+            if let Some((last_k, last_v)) = entries.last_mut()
+                && *last_k == k
+            {
+                *last_v = v;
+            } else {
+                entries.push((k, v));
+            }
+        }
+        Self { entries }
+    }
+}
+
+impl From<HashMap<(StaticEntityKind, u32), StaticEntityRef>> for StaticMethodEntities {
+    fn from(map: HashMap<(StaticEntityKind, u32), StaticEntityRef>) -> Self {
+        let mut entries: Vec<_> = map.into_iter().collect();
+        entries.sort_by(|(ka, _), (kb, _)| static_entity_key_cmp(ka, kb));
+        Self { entries }
+    }
+}
+
+impl<'a> IntoIterator for &'a StaticMethodEntities {
+    type Item = (&'a (StaticEntityKind, u32), &'a StaticEntityRef);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, ((StaticEntityKind, u32), StaticEntityRef)>,
+        fn(
+            &'a ((StaticEntityKind, u32), StaticEntityRef),
+        ) -> (&'a (StaticEntityKind, u32), &'a StaticEntityRef),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl IntoIterator for StaticMethodEntities {
+    type Item = ((StaticEntityKind, u32), StaticEntityRef);
+    type IntoIter = std::vec::IntoIter<((StaticEntityKind, u32), StaticEntityRef)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+/// Dual-mode static instruction storage (`#63`): eagerly materialized
+/// [`StaticBytecode`]s or a validated zero-copy [`StaticMethodSpan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaticCodeStorage {
+    Decoded(Vec<StaticBytecode>),
+    Span(StaticMethodSpan),
+}
+
+impl Default for StaticCodeStorage {
+    #[inline]
+    fn default() -> Self {
+        Self::Decoded(Vec::new())
+    }
+}
+
+impl From<Vec<StaticBytecode>> for StaticCodeStorage {
+    #[inline]
+    fn from(v: Vec<StaticBytecode>) -> Self {
+        Self::Decoded(v)
+    }
+}
+
+impl StaticCodeStorage {
+    /// Number of static instructions without materializing lazy spans.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Decoded(v) => v.len(),
+            Self::Span(s) => s.insn_count as usize,
+        }
+    }
+
+    /// Whether the static method contains zero instructions.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrow decoded static instructions directly when eager, or decode
+    /// transiently on the fly when backed by a [`StaticMethodSpan`].
+    #[must_use]
+    pub fn decode_cow(&self) -> Cow<'_, [StaticBytecode]> {
+        match self {
+            Self::Decoded(v) => Cow::Borrowed(v.as_slice()),
+            Self::Span(s) => Cow::Owned(s.decode_static_bytecodes()),
+        }
+    }
+
+    /// Consume `self` and return an owned `Vec<StaticBytecode>`.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<StaticBytecode> {
+        match self {
+            Self::Decoded(v) => v,
+            Self::Span(s) => s.decode_static_bytecodes(),
+        }
+    }
+}
+
+/// Isolated static (`0.0.0.5` / `0.0.0.6` / `0.1.0.7`) method payload pairing
+/// [`StaticCodeStorage`] with [`StaticMethodEntities`] (`#63`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticMethodCode {
+    pub storage: StaticCodeStorage,
+    pub entities: StaticMethodEntities,
+}
+
+/// Dual-mode method instruction storage (`#49`, `#63`): eagerly materialized
+/// dynamic [`Bytecode`]s, a validated zero-copy dynamic [`MethodSpan`], or an
+/// isolated [`StaticMethodCode`] for `Dialect::Static` containers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MethodCode {
     Decoded(Vec<Bytecode>),
     Span(MethodSpan),
+    Static(StaticMethodCode),
 }
 
 impl Default for MethodCode {
@@ -416,39 +856,124 @@ impl From<Vec<Bytecode>> for MethodCode {
 }
 
 impl MethodCode {
-    /// Number of instructions in the method without materializing lazy spans.
+    /// Whether this body holds `static_core` / ArkTS 1.2 [`StaticBytecode`]
+    /// instructions ([`MethodCode::Static`]) rather than dynamic [`Bytecode`]s.
+    #[inline]
+    #[must_use]
+    pub const fn is_static(&self) -> bool {
+        matches!(self, Self::Static(_))
+    }
+
+    /// Number of instructions in the method across **both** dynamic and static
+    /// dialects without materializing lazy spans.
+    ///
+    /// Prefer [`Self::insn_count`] when querying dialect-agnostic instruction
+    /// counts; note that on [`MethodCode::Static`], `len()` / `insn_count()` is
+    /// the static instruction count whereas dynamic [`Self::decode_cow`] and
+    /// [`Self::into_vec`] return empty slices/vectors (use
+    /// [`Self::static_bytecodes`] or [`Self::into_static_vec`] instead).
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         match self {
             Self::Decoded(v) => v.len(),
             Self::Span(s) => s.insn_count as usize,
+            Self::Static(s) => s.storage.len(),
         }
     }
 
-    /// Whether the method contains zero instructions.
+    /// Dialect-agnostic instruction count across both dynamic ([`Bytecode`]) and
+    /// static ([`StaticBytecode`]) method bodies without materializing lazy spans.
+    #[inline]
+    #[must_use]
+    pub fn insn_count(&self) -> usize {
+        self.len()
+    }
+
+    /// Whether the method contains zero instructions (covers both dynamic and
+    /// static dialects).
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Borrow decoded instructions directly when eager, or decode transiently
-    /// on the fly when backed by a [`MethodSpan`].
+    /// Yield decoded **dynamic** [`Bytecode`] instructions (borrowing directly
+    /// when eager [`MethodCode::Decoded`] or decoding transiently from a dynamic
+    /// [`MethodSpan`]).
+    ///
+    /// Returns an empty slice (`&[]`) when `self` is [`MethodCode::Static`],
+    /// even when [`Self::insn_count`] / [`Self::len`] is non-zero; use
+    /// [`Self::static_bytecodes`] (or [`MethodBody::static_bytecodes`]) to read
+    /// [`StaticBytecode`] streams.
     #[must_use]
     pub fn decode_cow(&self) -> Cow<'_, [Bytecode]> {
         match self {
             Self::Decoded(v) => Cow::Borrowed(v.as_slice()),
             Self::Span(s) => Cow::Owned(s.decode_bytecodes()),
+            Self::Static(_) => Cow::Borrowed(&[]),
         }
     }
 
-    /// Consume `self` and return an owned `Vec<Bytecode>`.
+    /// Yield decoded **static** (`0.0.0.6` / `0.1.0.7`) [`StaticBytecode`]
+    /// instructions when [`MethodCode::Static`], or return `&[]` for dynamic
+    /// method bodies.
+    #[must_use]
+    pub fn static_bytecodes(&self) -> Cow<'_, [StaticBytecode]> {
+        self.decode_static_cow()
+    }
+
+    /// Alias for [`Self::static_bytecodes`]: borrow or transiently decode
+    /// [`StaticBytecode`]s when [`MethodCode::Static`], or return `&[]` for
+    /// dynamic method bodies.
+    #[must_use]
+    pub fn decode_static_cow(&self) -> Cow<'_, [StaticBytecode]> {
+        match self {
+            Self::Static(s) => s.storage.decode_cow(),
+            Self::Decoded(_) | Self::Span(_) => Cow::Borrowed(&[]),
+        }
+    }
+
+    /// Borrow the static entity table if this is a [`MethodCode::Static`] body.
+    #[inline]
+    #[must_use]
+    pub fn static_entities(&self) -> Option<&StaticMethodEntities> {
+        match self {
+            Self::Static(s) => Some(&s.entities),
+            Self::Decoded(_) | Self::Span(_) => None,
+        }
+    }
+
+    /// Mutably borrow the static entity table if this is a [`MethodCode::Static`] body.
+    #[inline]
+    pub fn static_entities_mut(&mut self) -> Option<&mut StaticMethodEntities> {
+        match self {
+            Self::Static(s) => Some(&mut s.entities),
+            Self::Decoded(_) | Self::Span(_) => None,
+        }
+    }
+
+    /// Consume `self` and return an owned dynamic `Vec<Bytecode>`.
+    ///
+    /// Returns an empty `Vec` when `self` is [`MethodCode::Static`] (even if
+    /// [`Self::insn_count`] > 0); use [`Self::into_static_vec`] to extract
+    /// owned [`StaticBytecode`] instructions from static method bodies.
     #[must_use]
     pub fn into_vec(self) -> Vec<Bytecode> {
         match self {
             Self::Decoded(v) => v,
             Self::Span(s) => s.decode_bytecodes(),
+            Self::Static(_) => Vec::new(),
+        }
+    }
+
+    /// Consume `self` and return an owned static `Vec<StaticBytecode>` (empty
+    /// for dynamic [`MethodCode::Decoded`] / [`MethodCode::Span`] bodies).
+    #[must_use]
+    pub fn into_static_vec(self) -> Vec<StaticBytecode> {
+        match self {
+            Self::Static(s) => s.storage.into_vec(),
+            Self::Decoded(_) | Self::Span(_) => Vec::new(),
         }
     }
 }
@@ -634,18 +1159,39 @@ pub struct MethodBody {
 }
 
 impl MethodBody {
-    /// Borrow decoded instructions directly when eager, or decode transiently
-    /// on the fly when backed by a lazy [`MethodSpan`].
+    /// Yield decoded **dynamic** [`Bytecode`] instructions directly when eager
+    /// or transiently from a lazy [`MethodSpan`].
+    ///
+    /// Returns `&[]` when [`Self::code`] is [`MethodCode::Static`] (even when
+    /// [`Self::insn_count`] > 0); use [`Self::static_bytecodes`] for static
+    /// ArkTS 1.2 method bodies.
     #[must_use]
     pub fn bytecodes(&self) -> Cow<'_, [Bytecode]> {
         self.code.decode_cow()
     }
 
-    /// Number of instructions in this method body without materializing lazy spans.
+    /// Yield decoded **static** (`0.0.0.6` / `0.1.0.7`) [`StaticBytecode`]
+    /// instructions when [`MethodCode::Static`], or return `&[]` for dynamic
+    /// method bodies.
+    #[must_use]
+    pub fn static_bytecodes(&self) -> Cow<'_, [StaticBytecode]> {
+        self.code.static_bytecodes()
+    }
+
+    /// Borrow the static entity table when [`MethodCode::Static`], or `None`
+    /// for dynamic method bodies.
+    #[inline]
+    #[must_use]
+    pub fn static_entities(&self) -> Option<&StaticMethodEntities> {
+        self.code.static_entities()
+    }
+
+    /// Dialect-agnostic instruction count across both dynamic and static method
+    /// bodies without materializing lazy spans.
     #[inline]
     #[must_use]
     pub fn insn_count(&self) -> usize {
-        self.code.len()
+        self.code.insn_count()
     }
 }
 

@@ -30,15 +30,20 @@ fn built_file_is_dynamic() {
 
 #[test]
 fn static_version_header_is_static() {
-    // Hand-craft a header with magic + STATIC_VERSION {0,1,0,7} and a
-    // consistent file_size — the rest of the file is irrelevant for typing.
-    // (OpenHarmony v7.0 detects FILE_STATIC only for this exact version;
-    // master's older {0,0,0,6} legacy marker no longer exists there.)
-    let mut data = vec![0u8; 60];
+    // Valid 72-byte `0.1.0.7` static header classifies as `FileType::Static`.
+    let mut data = vec![0u8; 72];
     data[..8].copy_from_slice(b"PANDA\0\0\0");
     data[12..16].copy_from_slice(&[0, 1, 0, 7]);
-    data[16..20].copy_from_slice(&60u32.to_le_bytes());
+    data[16..20].copy_from_slice(&72u32.to_le_bytes());
     assert_eq!(file_type(&data), FileType::Static);
+
+    // Truncated 60-byte `0.1.0.7` buffer MUST NOT fall back to the 60B dynamic
+    // header parser — it must report `FileType::Invalid`.
+    let mut short = vec![0u8; 60];
+    short[..8].copy_from_slice(b"PANDA\0\0\0");
+    short[12..16].copy_from_slice(&[0, 1, 0, 7]);
+    short[16..20].copy_from_slice(&60u32.to_le_bytes());
+    assert_eq!(file_type(&short), FileType::Invalid);
 }
 
 #[test]

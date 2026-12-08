@@ -538,46 +538,27 @@ fn d4_and_d6_encode_options_and_dialect_gating() {
         encode_with_options(&file, EncodeOptions { verify: false }).expect("unverified encode");
     assert_eq!(verified_bytes, fast_bytes);
 
-    // Static container model is rejected on `encode`.
+    // Static container model is rejected on `encode` with `UnsupportedOutputVersion`.
     let mut static_model = file;
     static_model.file_type = FileType::Static;
     static_model.version = Version::new(0, 1, 0, 7);
     assert_eq!(static_model.dialect(), Some(Dialect::Static));
     assert!(matches!(
         encode(&static_model),
-        Err(Error::Malformed {
-            field: "file_type",
-            ..
-        })
+        Err(Error::UnsupportedOutputVersion(v)) if v == Version::new(0, 1, 0, 7)
     ));
 
-    // Static container binary (`0.1.0.7`) reports `FileType::Static` / `Dialect::Static`
-    // on metadata-only `inspect_summary(..., false)` (without misrouting static method
-    // bodies into dynamic ISA decoding), and is rejected on `inspect_summary(..., true)`,
-    // `decode`, and `encode`.
-    let mut static_bytes = bytes;
-    static_bytes[12..16].copy_from_slice(&[0, 1, 0, 7]);
-    assert_eq!(erek_abc::file_type(&static_bytes), FileType::Static);
-    let static_summary =
-        inspect_summary(&static_bytes, false).expect("header/metadata summary on static .abc");
-    assert_eq!(static_summary.file_type, FileType::Static);
-    assert_eq!(static_summary.dialect(), Some(Dialect::Static));
-    assert_eq!(static_summary.methods_with_body, 1);
-    assert!(static_summary.verify.is_none());
+    // Patching `0.1.0.7` onto a 60-byte dynamic `.abc` buffer MUST NOT fall back
+    // to the 60-byte dynamic header layout — it fails 72-byte static header
+    // validation directly (`FileType::Invalid` / `Error::Open`).
+    let mut patched_dyn = bytes;
+    patched_dyn[12..16].copy_from_slice(&[0, 1, 0, 7]);
+    assert_eq!(erek_abc::file_type(&patched_dyn), FileType::Invalid);
     assert!(matches!(
-        inspect_summary(&static_bytes, true),
-        Err(Error::Malformed {
-            field: "file_type",
-            ..
-        })
+        inspect_summary(&patched_dyn, false),
+        Err(Error::Open(_))
     ));
-    assert!(matches!(
-        decode(&static_bytes),
-        Err(Error::Malformed {
-            field: "file_type",
-            ..
-        })
-    ));
+    assert!(matches!(decode(&patched_dyn), Err(Error::Open(_))));
 }
 
 // ---------------------------------------------------------------------------

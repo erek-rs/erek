@@ -44,6 +44,7 @@
 
 mod insn_ctor;
 mod parse;
+mod static_emit;
 
 pub use parse::{DEFAULT_VERSION, ParseError, parse_file, parse_file_with_version};
 
@@ -72,6 +73,9 @@ pub fn emit_file_to_writer<W: io::Write>(
     source_name: &str,
     out: &mut W,
 ) -> io::Result<()> {
+    if file.dialect() == Some(crate::Dialect::Static) {
+        return static_emit::emit_static_file_to_writer(file, source_name, out);
+    }
     Emitter::new(file).emit_to_writer(source_name, out)
 }
 
@@ -1103,6 +1107,10 @@ impl<'f> Emitter<'f> {
                 out.extend_from_slice(&self.str_bytes(*sid));
                 out.push(b'"');
             }
+            LiteralValue::BigInt(v) => {
+                let _ = write!(out, "i64:{v}");
+            }
+            LiteralValue::AsyncMethod(idx) => self.method_name_item(b"async_method", *idx, out),
             LiteralValue::EtsImplements(sid) => {
                 out.extend_from_slice(b"ets_implements:\"");
                 out.extend_from_slice(&self.str_bytes(*sid));

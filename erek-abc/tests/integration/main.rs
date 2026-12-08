@@ -45,6 +45,7 @@ mod param_annotations;
 mod proto_queries;
 mod reader_bounds_hardening;
 mod roundtrip;
+mod static_container;
 mod string_boundaries;
 mod string_terminator_mutation;
 mod summary_and_streaming;

@@ -37,7 +37,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional Meta He
 | [`src/lower/regalloc.rs`](src/lower/regalloc.rs) | HBC scratch/environment slot reservation (`r0` copy temp, `r1..=r5` `Reg8` scratches, optional `r6..=r8` env/args trackers), delegation to `erek_ir::regalloc` (`ColorConfig::register_vm` + `verify_coloring`), and `SHLocals` call-tail frame sizing (`num_local_regs + max_call_argc + 7`) |
 | [`src/lower/copy_resolve.rs`](src/lower/copy_resolve.rs) | Physical `Reg` parallel-copy sequentialization (`erek_ir::parallel_copy::resolve_parallel_copies`) with deterministic `r0` cycle breaking and `Mov` emission (`N20`) |
 | [`src/lower/pool.rs`](src/lower/pool.rs) | Deterministic (`N20`) identifier vs. literal string pre-classification, lone-surrogate UTF-16 preservation (`ADR-09`), `BigInt` / `RegExp` compilation, and iterative V1 `ShapeTable` + `SLD` literal pooling |
-| [`src/lower/isel/`](src/lower/isel/mod.rs) | Exhaustive 97-variant `erek_ir::Op` → `v99` `HbcOp` instruction selection across `compute`, `prop_env`, `calls_cls`, and `control_iter` |
+| [`src/lower/isel/`](src/lower/isel/mod.rs) | Exhaustive 125-variant `erek_ir::Op` → `v99` `HbcOp` instruction selection across `compute`, `prop_env`, `calls_cls`, and `control_iter` |
 | [`src/lower/layout.rs`](src/lower/layout.rs) | RPO basic-block flattening, fallthrough `Jmp` elision, deduplicated parallel-copy trampolines, and inner-first `LabelExceptionHandler` interval coalescing (`N21`) |
 | [`src/lower/error.rs`](src/lower/error.rs) | `LowerOptions`, `LowerStats`, and typed `LowerError` variants |
 
@@ -45,7 +45,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional Meta He
 
 1. **Zero Recursion & `N20` Bit-Exact Determinism**: Every CFG partitioner, micro-diamond expander, literal/shape walker, dominance-tree register allocator, parallel-copy resolver, and Rayon fragment merger runs on explicit heap workstacks (`256 KiB`-stack verified) with deterministic dense-ID / `BTreeMap` ordering.
 2. **Zero Exception-Edge Copies (`N21`)**: `try`-protected register writes split cleanly during lifting (`R2-D1`), and `lower` isolates catch-handler `Op::Phi` webs via write-through CSSA stores (`HandlerStorePlan`) without emitting exception-edge trampolines.
-3. **Exhaustive Opcode & IR Coverage (`ADR-07`, `ADR-26`)**: `lift` handles all `202` `HbcOp` and `66` `HbcBuiltin` variants across `v84`–`v99`; `lower` matches all `97` `erek_ir::Op` variants without wildcard arms, returning typed `LowerError::UnsupportedInstruction` only for non-ECMAScript static ops or `AsyncGenerator` constructs unsupported by upstream Hermes V1.
+3. **Exhaustive Opcode & IR Coverage (`ADR-07`, `ADR-26`)**: `lift` handles all `202` `HbcOp` and `66` `HbcBuiltin` variants across `v84`–`v99`; `lower` matches all `125` `erek_ir::Op` variants without wildcard arms, returning typed `LowerError::UnsupportedInstruction` only for non-ECMAScript static ops or `AsyncGenerator` constructs unsupported by upstream Hermes V1.
 
 ## Quick Start
 

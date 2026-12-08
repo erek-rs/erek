@@ -10,7 +10,7 @@ use erek_hbc::{
 };
 use erek_ir::cfg::compute_rpo;
 use erek_ir::{
-    ClassRole, Const, EnvBase, FuncId, FuncRole, FunctionKind, Loc, Modifiers, Module,
+    ClassRole, Const, Dialect, EnvBase, FuncId, FuncRole, FunctionKind, Loc, Modifiers, Module,
     ModuleRecordKind, Op, Sym, ValueId,
 };
 
@@ -360,6 +360,24 @@ pub fn lower_to_hbc_builder_v99(
     module: &Module,
     opts: &LowerOptions,
 ) -> Result<(HbcBuilder, LowerStats), LowerError> {
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.dialect == Dialect::StaticArkTS {
+            return Err(LowerError::UnsupportedInstruction {
+                func: FuncId::new(idx_u32(fi)?),
+                message:
+                    "Dialect::StaticArkTS functions cannot be lowered to Meta Hermes v99 dynamic JS"
+                        .to_owned(),
+            });
+        }
+    }
+    if module.dialect == Dialect::StaticArkTS {
+        return Err(LowerError::UnsupportedInstruction {
+            func: FuncId::new(0),
+            message: "Dialect::StaticArkTS modules cannot be lowered to Meta Hermes v99 dynamic JS"
+                .to_owned(),
+        });
+    }
+
     let prepared = lower_coroutines(module)?;
     let m: &Module = &prepared.module;
 
@@ -790,6 +808,14 @@ fn build_v99_container(
 
     for (fi, fd) in m.functions.iter().enumerate() {
         let fid = FuncId::new(idx_u32(fi)?);
+        if fd.dialect == Dialect::StaticArkTS {
+            return Err(LowerError::UnsupportedInstruction {
+                func: fid,
+                message:
+                    "Dialect::StaticArkTS functions cannot be lowered to Meta Hermes v99 dynamic JS"
+                        .to_owned(),
+            });
+        }
         let name_id = pool.intern_sym(m, fd.name, false);
         let (kind, prohibit_invoke) = if let Some(&ov) = func_overrides.get(&fi) {
             ov

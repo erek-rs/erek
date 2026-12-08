@@ -85,15 +85,106 @@ fn corrupt_abc_is_a_tool_error() {
 
 #[test]
 fn static_version_header_reports_static_type() {
-    // The vendored GetFileType keys `static` off the header version field
-    // (bytes 12..16) equal to 0.1.0.7; decode does not reject the type.
-    let mut abc = common::tiny_abc();
-    abc[12..16].copy_from_slice(&[0, 1, 0, 7]);
+    let abc = common::tiny_static_abc();
     let modules = input::load_bytes(&abc, "static.abc", ModuleSelection::Single).unwrap();
-    let report = info::report(&modules[0], false).unwrap();
-    assert_eq!(report.file_type, "static");
-    let text = info::render_text(&report);
-    assert!(text.contains("file type:       static"), "{text}");
+
+    for verify in [false, true] {
+        let report = info::report(&modules[0], verify).unwrap();
+        assert_eq!(report.file_type, "static");
+        assert_eq!(report.format_version, "0.1.0.7");
+        let text = info::render_text(&report);
+        assert!(text.contains("file type:       static"), "{text}");
+        if verify {
+            assert!(
+                text.contains("verify:          ok (1 methods, 1 instructions decoded)"),
+                "{text}"
+            );
+        }
+    }
+
+    // Overwriting a dynamic `.abc` header's version bytes (`12..16`) with
+    // `0.1.0.7` must fail cleanly as a tool error rather than silently
+    // decoding under the wrong container header / ISA.
+    let mut patched = common::tiny_abc();
+    patched[12..16].copy_from_slice(&[0, 1, 0, 7]);
+    let bad_modules = input::load_bytes(&patched, "patched.abc", ModuleSelection::Single).unwrap();
+    for verify in [false, true] {
+        let err = info::report(&bad_modules[0], verify).unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            2,
+            "patched dynamic header must fail cleanly as a tool error (verify={verify})"
+        );
+    }
+}
+
+#[test]
+fn hybrid_arkts_hap_orders_dynamic_before_static_across_info_and_dis() {
+    use erek::abc::{AccessFlags, Builder, Bytecode, SourceLang, Type, isa};
+    use erek::pkg::{MODULE_ABC, MODULE_JSON, MODULE_STATIC_ABC, StoredZipBuilder};
+    use erek_cli::dis;
+
+    let dyn_abc = {
+        let mut b = Builder::new();
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        b.class_set_source_lang(cls, SourceLang::EcmaScript);
+        let proto = b.create_proto(Type::Void, &[]);
+        let (code, _) = isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let main = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 0, 3);
+        b.method_set_source_lang(main, SourceLang::EcmaScript);
+        b.deduplicate();
+        b.finalize().unwrap()
+    };
+    let static_abc = common::tiny_static_abc();
+    let manifest = common::module_json("entry");
+
+    // Insert `ets/modules_static.abc` ahead of `ets/modules.abc` in the ZIP
+    // central directory to verify canonical `[ets/modules.abc, ets/modules_static.abc]`
+    // extraction ordering (`N20`).
+    let mut zip = StoredZipBuilder::new();
+    zip.add_file(MODULE_JSON, &manifest).unwrap();
+    zip.add_file(MODULE_STATIC_ABC, &static_abc).unwrap();
+    zip.add_file(MODULE_ABC, &dyn_abc).unwrap();
+    let hap = zip.finish().unwrap();
+
+    let modules = input::load_bytes(&hap, "hybrid.hap", ModuleSelection::All).unwrap();
+    assert_eq!(modules.len(), 2);
+    assert_eq!(
+        [
+            modules[0].provenance.as_str(),
+            modules[1].provenance.as_str()
+        ],
+        [
+            "hybrid.hap::ets/modules.abc",
+            "hybrid.hap::ets/modules_static.abc",
+        ]
+    );
+    assert_eq!(
+        [modules[0].name.as_str(), modules[1].name.as_str()],
+        ["entry", "entry__modules_static"]
+    );
+
+    let dyn_report = info::report(&modules[0], true).unwrap();
+    assert_eq!(dyn_report.file_type, "dynamic");
+    assert_eq!(dyn_report.verify.unwrap().verdict, "ok");
+
+    let static_report = info::report(&modules[1], true).unwrap();
+    assert_eq!(static_report.file_type, "static");
+    assert_eq!(static_report.format_version, "0.1.0.7");
+    assert_eq!(static_report.verify.unwrap().verdict, "ok");
+
+    let dyn_pa = String::from_utf8(dis::disassemble(&modules[0]).unwrap()).unwrap();
+    assert!(dyn_pa.contains("# source binary: modules.abc"), "{dyn_pa}");
+    assert!(dyn_pa.contains(".language ECMAScript"), "{dyn_pa}");
+
+    let static_pa = String::from_utf8(dis::disassemble(&modules[1]).unwrap()).unwrap();
+    assert!(
+        static_pa.contains("# source binary: modules_static.abc"),
+        "{static_pa}"
+    );
+    assert!(static_pa.contains(".language eTS"), "{static_pa}");
+    assert!(static_pa.contains("return.void"), "{static_pa}");
 }
 
 #[test]

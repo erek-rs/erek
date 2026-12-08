@@ -25,6 +25,15 @@ pub enum Error {
     CodeRelocation(String),
     #[error("unsupported ABC output version {0}")]
     UnsupportedOutputVersion(crate::Version),
+    /// Static `.abc` container version is outside the pinned `static_core`
+    /// `MIN_VERSION..=VERSION` decoding range (`0.0.0.6`..=`0.1.0.7`; upstream
+    /// `0.0.0.5` reused one version tuple across incompatible `0xFF` `ets.*`
+    /// sub-opcode tables).
+    #[error("static .abc version {found} is below minimum {minimum} required by static_core")]
+    StaticVersionBelowMinimum {
+        found: crate::Version,
+        minimum: crate::Version,
+    },
     /// Bytecode encoding failed during encode.
     #[error("bytecode encode error: {0}")]
     BytecodeEncode(String),

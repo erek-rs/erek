@@ -137,6 +137,26 @@ pub fn tiny_abc() -> Vec<u8> {
     b.finalize().expect("tiny_abc must finalize")
 }
 
+/// Minimal valid `0.1.0.7` static (`static_core` / ArkTS 1.2) `.abc`:
+/// one defined class `LETSGLOBAL;` with one static method `main(): void { return.void; }`.
+pub fn tiny_static_abc() -> Vec<u8> {
+    use erek_abc::static_builder::StaticType;
+    use erek_abc::{StaticAbcBuilder, StaticBytecode};
+
+    let mut b = StaticAbcBuilder::new();
+    let cls = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+    let proto = b.add_proto(StaticType::Void, &[]);
+    let main = b.add_method(
+        cls,
+        "main",
+        proto,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(main, 0, 0, &[StaticBytecode::ReturnVoid])
+        .expect("encode static body");
+    b.finalize().expect("tiny_static_abc must finalize")
+}
+
 /// Decode-ok / lift-fail fixture: `f()` carrying `jeqnull` (`ADR-07`).
 /// The fused compare-and-branch family has zero comparison semantics in
 /// `isa.yaml` and FATALs in the C++ interpreter, so the lifter rejects it

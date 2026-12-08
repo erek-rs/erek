@@ -50,7 +50,9 @@ use erek_abc::{
     CatchBlock, EntityRef, File, LiteralArrayIdx, LiteralValue, MethodBody, MethodCode,
     MethodEntities, MethodIdx, StringId, StringPool, TryBlock,
 };
-use erek_ir::{Const, ConstId, FuncId, LitMethodKind, Module, Sym, TypedArrayTag};
+use erek_ir::{
+    Const, ConstId, FuncId, LitMethodKind as IrLitMethodKind, Module, Sym, TypedArrayTag,
+};
 use hashbrown::HashTable;
 use rayon::prelude::*;
 
@@ -89,6 +91,15 @@ pub fn lower_module_bodies(
     file: &File,
     options: LowerOptions,
 ) -> Result<Vec<Option<MethodBody>>, LowerError> {
+    crate::lower::reject_static_dialect_module(module)?;
+    if file.dialect() == Some(erek_abc::Dialect::Static) {
+        return Err(LowerError::UnsupportedInstruction {
+            func: FuncId::new(0),
+            message:
+                "Dialect::Static .abc container cannot receive dynamic MethodCode::Decoded bodies"
+                    .to_string(),
+        });
+    }
     let resolver = EntityResolver::new(module, file);
     let results: Vec<Result<Option<MethodBody>, LowerError>> = (0..module.functions.len())
         .into_par_iter()
@@ -193,6 +204,33 @@ impl StringMutf8Index {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ShapeId(u32);
 
+/// Container-exact method-literal tag kind for [`FlatLitElem::MethodRef`],
+/// keeping `static_core` `LiteralValue::AsyncMethod` (`0x18`) strictly distinct
+/// from `LiteralValue::Method` in [`BaseEntityIndex`] so static async-method
+/// literal arrays never alias plain method literal arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LitMethodKind {
+    Method,
+    GeneratorMethod,
+    AsyncGeneratorMethod,
+    AsyncMethod,
+    Getter,
+    Setter,
+}
+
+impl From<IrLitMethodKind> for LitMethodKind {
+    #[inline]
+    fn from(kind: IrLitMethodKind) -> Self {
+        match kind {
+            IrLitMethodKind::Method => Self::Method,
+            IrLitMethodKind::GeneratorMethod => Self::GeneratorMethod,
+            IrLitMethodKind::AsyncGeneratorMethod => Self::AsyncGeneratorMethod,
+            IrLitMethodKind::Getter => Self::Getter,
+            IrLitMethodKind::Setter => Self::Setter,
+        }
+    }
+}
+
 /// Tag-exact, non-recursive canonical element of a literal-array shape (`#57`
 /// `R3-H9`), keeping `Integer8` / `Integer` / `Float` / `Double` / `Accessor` /
 /// `MethodAffiliate` / `BuiltinTypeIndex` / `EtsImplements` / `LitMethodKind` /
@@ -202,6 +240,7 @@ enum FlatLitElem {
     Bool(bool),
     Int8(u8),
     Int32(u32),
+    Int64(i64),
     Float32(u32),
     Double(u64),
     String(Sym),
@@ -398,6 +437,15 @@ impl<'a> EntityResolver<'a> {
         func_id: FuncId,
         result: &LayoutResult,
     ) -> Result<MethodBody, LowerError> {
+        crate::lower::reject_static_dialect_func(self.module, func_id)?;
+        if self.file.dialect() == Some(erek_abc::Dialect::Static) {
+            return Err(LowerError::UnsupportedInstruction {
+                func: func_id,
+                message:
+                    "Dialect::Static .abc container cannot receive dynamic MethodCode::Decoded bodies"
+                        .to_string(),
+            });
+        }
         let param_count = self
             .module
             .func(func_id)
@@ -429,6 +477,15 @@ impl<'a> EntityResolver<'a> {
         func_id: FuncId,
         mut result: LayoutResult,
     ) -> Result<MethodBody, LowerError> {
+        crate::lower::reject_static_dialect_func(self.module, func_id)?;
+        if self.file.dialect() == Some(erek_abc::Dialect::Static) {
+            return Err(LowerError::UnsupportedInstruction {
+                func: func_id,
+                message:
+                    "Dialect::Static .abc container cannot receive dynamic MethodCode::Decoded bodies"
+                        .to_string(),
+            });
+        }
         let param_count = self
             .module
             .func(func_id)
@@ -1112,6 +1169,7 @@ fn resolve_const_shape_id(
                 Const::Bool(b) => FlatLitElem::Bool(*b),
                 Const::Int8(n) => FlatLitElem::Int8(*n),
                 Const::Int32(n) => FlatLitElem::Int32(*n),
+                Const::Int64(n) => FlatLitElem::Int64(*n),
                 Const::Float32(bits) => FlatLitElem::Float32(*bits),
                 Const::Number(bits) => FlatLitElem::Double(*bits),
                 Const::Accessor(n) => FlatLitElem::Accessor(*n),
@@ -1121,13 +1179,12 @@ fn resolve_const_shape_id(
                 Const::String(s) => FlatLitElem::String(*s),
                 Const::MethodRef { func, kind } => FlatLitElem::MethodRef {
                     func: *func,
-                    kind: *kind,
+                    kind: LitMethodKind::from(*kind),
                 },
                 Const::LitNull(n) => FlatLitElem::LitNull(*n),
                 Const::Null => FlatLitElem::LitNull(0),
                 Const::Undefined
                 | Const::Hole
-                | Const::Int64(_)
                 | Const::UInt64(_)
                 | Const::BigInt(_)
                 | Const::ArrayLiteral(_)
@@ -1310,6 +1367,7 @@ fn scalar_literal_value_elem(
         LiteralValue::Bool(vb) => Some(FlatLitElem::Bool(*vb)),
         LiteralValue::Integer8(n) => Some(FlatLitElem::Int8(*n)),
         LiteralValue::Integer(n) => Some(FlatLitElem::Int32(*n)),
+        LiteralValue::BigInt(n) => Some(FlatLitElem::Int64(*n)),
         LiteralValue::Float(x) => Some(FlatLitElem::Float32(x.to_bits())),
         LiteralValue::Double(x) => Some(FlatLitElem::Double(x.to_bits())),
         LiteralValue::Accessor(n) => Some(FlatLitElem::Accessor(*n)),
@@ -1326,6 +1384,7 @@ fn scalar_literal_value_elem(
         LiteralValue::AsyncGeneratorMethod(midx) => {
             method_elem(*midx, LitMethodKind::AsyncGeneratorMethod)
         }
+        LiteralValue::AsyncMethod(midx) => method_elem(*midx, LitMethodKind::AsyncMethod),
         LiteralValue::Getter(midx) => method_elem(*midx, LitMethodKind::Getter),
         LiteralValue::Setter(midx) => method_elem(*midx, LitMethodKind::Setter),
         LiteralValue::NullValue(n) => Some(FlatLitElem::LitNull(*n)),

@@ -8,7 +8,7 @@ use erek_hbc::isa::{CALLER_EXTRA_REGISTERS_AT_END_V98, Reg};
 use erek_ir::cfg::compute_rpo;
 use erek_ir::collections::{DetHashMap, det_hash_map_with_capacity};
 use erek_ir::regalloc::{ColorConfig, ColorError, HandlerStorePlan};
-use erek_ir::{BlockId, CallKind, EnvBase, FuncId, Module, Op, ValueId};
+use erek_ir::{BlockId, CallKind, Dialect, EnvBase, FuncId, Module, Op, ValueId};
 
 use crate::lower::error::LowerError;
 
@@ -155,6 +155,14 @@ pub(crate) fn allocate_registers_ext(
     let func = module
         .func(func_id)
         .ok_or(LowerError::EmptyFunction(func_id))?;
+    if func.dialect == Dialect::StaticArkTS {
+        return Err(LowerError::UnsupportedInstruction {
+            func: func_id,
+            message:
+                "Dialect::StaticArkTS functions cannot be lowered to Meta Hermes v99 dynamic JS"
+                    .to_owned(),
+        });
+    }
     if func.blocks.is_empty() {
         if func.is_external {
             return Ok(RegAlloc {
@@ -221,8 +229,8 @@ pub(crate) fn allocate_registers_ext(
 mod tests {
     use super::*;
     use erek_ir::{
-        BinOp, Catch, Dialect, Edge, EdgeKind, FrameAbi, FuncBuilder, FunctionKind, LexEnvKind,
-        TryRegion, Ty,
+        BinOp, Catch, Edge, EdgeKind, FrameAbi, FuncBuilder, FunctionKind, LexEnvKind, TryRegion,
+        Ty,
     };
 
     #[test]
@@ -347,5 +355,28 @@ mod tests {
         assert_eq!(alloc.store_plan.after_def(entry, v_mov), &[phi]);
         assert!(alloc.store_plan.at_block_entry(entry).is_empty());
         assert_ne!(alloc.allocation[&phi], alloc.allocation[&exc]);
+    }
+
+    #[test]
+    fn static_arkts_function_rejected_before_register_allocation() {
+        let mut module = Module::with_dialect(Dialect::StaticArkTS);
+        let name = module.sym.intern("static_id");
+        let mut b = FuncBuilder::new(
+            &mut module,
+            name,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            FrameAbi::for_static_arkts(true),
+            &[Ty::Static(erek_ir::StaticTy::I32)],
+        );
+        b.set_modifiers(erek_ir::Modifiers::PUBLIC | erek_ir::Modifiers::STATIC);
+        let p0 = b.param(0).unwrap();
+        b.ret(Some(p0));
+        let fid = b.finish();
+
+        assert!(matches!(
+            allocate_registers(&module, fid),
+            Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+        ));
     }
 }

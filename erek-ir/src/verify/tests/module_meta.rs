@@ -121,17 +121,36 @@ fn const_method_ref_out_of_range_is_error() {
     );
 }
 
-/// Valid shapes: a class with a super class and interfaces verifies clean.
+/// Valid shapes: a class with an acyclic super class and interfaces verifies clean,
+/// whereas a cyclic `super_class` chain is rejected with `ClassInheritanceCycle`.
 #[test]
 fn valid_super_class_and_interfaces_pass() {
     let (mut m, _f) = minimal_func_module();
-    m.classes[0].super_class = Some(ClassId::new(0)); // self
-    m.classes[0].interfaces.push(ClassId::new(0));
+    let base_sym = m.sym.intern("LBase;");
+    let iface_sym = m.sym.intern("LIface;");
+    let base_cid = ClassId::new(m.classes.len() as u32);
+    m.classes.push(ClassData::new(base_sym, base_sym));
+    let iface_cid = ClassId::new(m.classes.len() as u32);
+    let mut iface = ClassData::new(iface_sym, iface_sym);
+    iface.modifiers = crate::module::Modifiers::INTERFACE;
+    m.classes.push(iface);
+
+    m.classes[0].super_class = Some(base_cid);
+    m.classes[0].interfaces.push(iface_cid);
     let r = verify_module(&m);
     assert!(
         r.is_ok(),
         "valid super/interfaces must pass: {:?}",
         r.errors
+    );
+
+    // Self-inheritance cycle `ClassId(0) -> ClassId(0)` must be rejected.
+    m.classes[0].super_class = Some(ClassId::new(0));
+    let r_self = verify_module(&m);
+    expect_error(
+        &r_self,
+        |k| matches!(k, VerifyErrorKind::ClassInheritanceCycle(c) if *c == ClassId::new(0)),
+        "ClassInheritanceCycle(self)",
     );
 }
 
@@ -646,23 +665,21 @@ fn module_record_entry_class_mismatch_and_frame_abi_invariants_are_verified() {
     fd_dyn_zero.is_external = true;
     fd_dyn_zero.frame_abi = FrameAbi::from_call_type_bits(0);
 
-    let mut fd_st_inst = FunctionData::with_dialect_and_modifiers(
+    let fd_st_inst = FunctionData::with_dialect_and_modifiers(
         ClassId::new(0),
         n_st_inst,
         FunctionKind::Function,
         Dialect::StaticArkTS,
-        Modifiers::PUBLIC,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
     );
-    fd_st_inst.is_external = true;
 
-    let mut fd_st_stat = FunctionData::with_dialect_and_modifiers(
+    let fd_st_stat = FunctionData::with_dialect_and_modifiers(
         ClassId::new(0),
         n_st_stat,
         FunctionKind::Function,
         Dialect::StaticArkTS,
-        Modifiers::PUBLIC | Modifiers::STATIC,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
     );
-    fd_st_stat.is_external = true;
 
     for fd in [fd_dyn_h, fd_dyn_zero, fd_st_inst, fd_st_stat] {
         let fid = FuncId::new(m_abi.functions.len() as u32);
@@ -717,7 +734,7 @@ fn module_record_entry_class_mismatch_and_frame_abi_invariants_are_verified() {
 
     //    (b2) `StaticArkTS` method whose `STATIC` modifier disagrees with `frame_abi`,
     //         then repaired via `FunctionData::set_modifiers`.
-    m_abi.functions[3].modifiers = Modifiers::PUBLIC; // still carriesSTATIC_STATIC frame_abi!
+    m_abi.functions[3].modifiers = Modifiers::PUBLIC | Modifiers::EXTERNAL; // still carries STATIC_STATIC frame_abi!
     let r_bad_b2 = verify_func(&m_abi, FuncId::new(3));
     expect_error(
         &r_bad_b2,
@@ -732,6 +749,6 @@ fn module_record_entry_class_mismatch_and_frame_abi_invariants_are_verified() {
         },
         "InvalidFrameAbi(StaticArkTS modifier/frame_abi desync)",
     );
-    m_abi.functions[3].set_modifiers(Modifiers::PUBLIC);
+    m_abi.functions[3].set_modifiers(Modifiers::PUBLIC | Modifiers::EXTERNAL);
     assert!(verify_func(&m_abi, FuncId::new(3)).is_ok());
 }

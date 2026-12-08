@@ -64,24 +64,40 @@ mod generated {
     pub(crate) mod legacy_table {
         include!("generated/legacy_table.rs");
     }
+    pub(crate) mod static_generated {
+        include!("generated/static_bytecode.rs");
+    }
 }
 
+pub use generated::static_generated::{
+    STATIC_ETS_CCTOR_NAME, STATIC_ETS_CTOR_NAME, STATIC_ETS_DIRECTIVE_NAME,
+    STATIC_ETS_STRING_CLASS_DESCRIPTOR, STATIC_JMP_IMM32_OPCODE, STATIC_MIN_VERSION_BYTES,
+    STATIC_NOP_OPCODE, STATIC_SOURCE_LANG_ETS, STATIC_VERSION_BYTES, StaticBytecode,
+    StaticBytecodeFlags, StaticEntityKind, StaticExceptionType, StaticOperand,
+    static_entity_id_slot, static_insn,
+};
+pub(crate) use generated::static_generated::{
+    STATIC_TYPE_ID_F32, STATIC_TYPE_ID_F64, STATIC_TYPE_ID_I8, STATIC_TYPE_ID_I16,
+    STATIC_TYPE_ID_I32, STATIC_TYPE_ID_I64, STATIC_TYPE_ID_REFERENCE, STATIC_TYPE_ID_TAGGED,
+    STATIC_TYPE_ID_U1, STATIC_TYPE_ID_U8, STATIC_TYPE_ID_U16, STATIC_TYPE_ID_U32,
+    STATIC_TYPE_ID_U64, STATIC_TYPE_ID_VOID,
+};
 pub use generated::{
     Bytecode, BytecodeFlags, EntityId, EntityKind, ExceptionType, Imm, Label, MIN_PREFIX_OPCODE,
-    ModernDecodeFault, Operand, Reg, insn,
+    ModernDecodeFault, ModernEntitySlotFault, Operand, Reg, insn,
 };
 
 mod decoder;
-pub use decoder::{DecodeError, decode};
+pub use decoder::{DecodeError, decode, decode_static};
 
 mod legacy;
 pub use legacy::decode_legacy;
 
 mod emitter;
-pub use emitter::{EncodeError, encode};
+pub use emitter::{EncodeError, encode, encode_static};
 
 mod relocation;
-pub use relocation::{RelocationError, relocate_entity_id};
+pub use relocation::{RelocationError, relocate_entity_id, relocate_static_entity_id};
 
 mod version;
 pub use version::Version;

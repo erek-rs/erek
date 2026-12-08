@@ -401,6 +401,7 @@ fn step_literal_value<'f, B: LiftBackend<'f>>(
         LiteralValue::Bool(b) => LitStep::Ready(Const::Bool(*b)),
         LiteralValue::Integer8(n) => LitStep::Ready(Const::Int8(*n)),
         LiteralValue::Integer(n) => LitStep::Ready(Const::Int32(*n)),
+        LiteralValue::BigInt(n) => LitStep::Ready(Const::Int64(*n)),
         LiteralValue::Float(f) => LitStep::Ready(Const::float32(*f)),
         LiteralValue::Double(d) => LitStep::Ready(Const::number(*d)),
         LiteralValue::String(sid) => {
@@ -426,6 +427,10 @@ fn step_literal_value<'f, B: LiftBackend<'f>>(
         LiteralValue::AsyncGeneratorMethod(idx) => LitStep::Ready(Const::method_ref_with_kind(
             func_of_idx(lf, *idx)?,
             LitMethodKind::AsyncGeneratorMethod,
+        )),
+        LiteralValue::AsyncMethod(idx) => LitStep::Ready(Const::method_ref_with_kind(
+            func_of_idx(lf, *idx)?,
+            LitMethodKind::Method,
         )),
         LiteralValue::Getter(idx) => LitStep::Ready(Const::method_ref_with_kind(
             func_of_idx(lf, *idx)?,
