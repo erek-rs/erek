@@ -1,14 +1,22 @@
-//! The IR type lattice (`design/ir.md`).
+//! The IR type lattice (`design/ir.md`, `design/static-core.md` §4).
 //!
-//! Dynamic-first: JS/TS values lift to [`Ty::Any`] / [`Ty::DynPrim`];
-//! ArkTS static types are *annotations* on the same instruction stream and
-//! never change dynamic semantics. File-bound payloads are illegal by
-//! construction: [`StaticTy::Reference`] carries a [`ClassId`] into the
-//! module's own class table — never a file string-pool index
-//! (`design/decisions.md` N46).
+//! Dialect-aware type semantics:
+//! - Under [`crate::Dialect::DynamicEcma`], JS/TS values lift to [`Ty::Any`] /
+//!   [`Ty::DynPrim`]; [`Ty::Static`] acts as an optional declaration/refinement
+//!   annotation and never alters dynamic ECMAScript coercion rules.
+//! - Under [`crate::Dialect::StaticArkTS`] (`static_core` / ArkTS 1.2),
+//!   [`crate::Value::ty`] carries **binding execution semantics**:
+//!   `Ty::Static(StaticTy)` denotes fixed-width primitives, class/interface
+//!   references, and array types, while [`Ty::Any`] denotes `any` / `tagged`
+//!   values.
+//! - Array descriptors (`[I`, `[Lstd/core/String;`, `[[D`, …) map directly to
+//!   [`crate::ClassData`] entries in [`crate::Module::classes`] via
+//!   [`StaticTy::Reference(ClassId)`](StaticTy::Reference), keeping
+//!   [`StaticTy`] `Copy` with zero recursive type wrappers and zero file-pool
+//!   indices (`design/decisions.md` N46).
 //!
 //! `Signature` (a declaration, see [`crate::module::Signature`]) is kept
-//! separate from `Ty` (an analysis value).
+//! separate from `Ty` (a value's type).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -17,6 +25,13 @@ use std::hash::{Hash, Hasher};
 use crate::id::ClassId;
 
 /// An SSA value's type.
+///
+/// Under [`crate::Dialect::DynamicEcma`], [`Ty::Any`] and [`Ty::DynPrim`] form
+/// the dynamic value lattice while [`Ty::Static`] carries optional type
+/// annotations. Under [`crate::Dialect::StaticArkTS`], [`crate::Value::ty`]
+/// carries **binding execution semantics**: `Ty::Static(StaticTy)` for typed
+/// primitives, class/interface references, and arrays (via
+/// [`StaticTy::Reference`]), and [`Ty::Any`] for `any` / `tagged` values.
 ///
 /// [`Ty::union`] constructs canonical unions: nested unions are flattened
 /// iteratively on a heap stack, [`Ty::Never`] is dropped, [`Ty::Any`] absorbs
@@ -28,14 +43,16 @@ use crate::id::ClassId;
 /// unions never overflow the call stack.
 #[derive(Default)]
 pub enum Ty {
-    /// The full dynamic JS tagged type (top of the value-type lattice).
+    /// The full dynamic JS tagged type, or `any` / `tagged` under
+    /// [`crate::Dialect::StaticArkTS`] (top of the value-type lattice).
     #[default]
     Any,
     /// Uninhabited bottom type (empty union identity; never-returning control).
     Never,
     /// A single dynamic primitive class.
     DynPrim(DynPrim),
-    /// A static (ArkTS) annotation.
+    /// A static type (optional annotation under [`crate::Dialect::DynamicEcma`];
+    /// **binding execution semantics** under [`crate::Dialect::StaticArkTS`]).
     Static(StaticTy),
     /// A finite set of possibilities.
     Union(Box<[Ty]>),
@@ -344,11 +361,20 @@ pub enum DynPrim {
     Object,
 }
 
-/// A static (ArkTS declaration) type. There is deliberately no `Tagged`
-/// variant: that is [`Ty::Any`].
+/// A fixed-width primitive, class/array reference, or `void` static type.
+///
+/// Under [`crate::Dialect::StaticArkTS`], `Ty::Static(StaticTy)` on
+/// [`crate::Value::ty`] carries **binding execution semantics**; there is
+/// deliberately no `Tagged` variant because `any` / `tagged` values are
+/// represented as [`Ty::Any`].
+///
+/// Array descriptors (`[I`, `[Lstd/core/String;`, …) resolve to
+/// [`crate::ClassData`] entries in [`crate::Module::classes`] via
+/// [`StaticTy::Reference(ClassId)`](Self::Reference), keeping `StaticTy` `Copy`
+/// with zero recursive types (`design/static-core.md` §4, `N46`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StaticTy {
-    /// 1-bit unsigned.
+    /// 1-bit unsigned (`boolean` / `u1`).
     U1,
     /// 8-bit signed.
     I8,
@@ -370,10 +396,11 @@ pub enum StaticTy {
     F32,
     /// 64-bit float.
     F64,
-    /// A reference to a class in the module's own class table — never a
-    /// file pool index (`design/decisions.md` N46).
+    /// A reference to a class, interface, or array descriptor (`[I`,
+    /// `[Lstd/core/String;`, …) in [`crate::Module::classes`] — never a file
+    /// pool index (`design/decisions.md` N46).
     Reference(ClassId),
-    /// No value (void methods).
+    /// No value (`void` return signatures).
     Void,
 }
 

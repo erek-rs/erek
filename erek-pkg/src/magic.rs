@@ -55,6 +55,37 @@ impl BytecodeKind {
     }
 }
 
+/// Header-version dialect hint for a magic-verified ArkCompiler Panda `.abc`
+/// payload (`design/static-core.md` §1–§2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AbcDialectHint {
+    /// Legacy dynamic ArkTS / JS `0.0.0.2` (`60B` header).
+    DynamicLegacy,
+    /// Modern dynamic ArkTS 1.0/1.1 / JS `.abc` (`60B` header, including
+    /// `0.0.0.3` quickfix and `9.0.0.0`..=`24.0.0.0`).
+    DynamicModern,
+    /// Static ArkTS 1.2 (`static_core` / eTS) `.abc` (`0.0.0.5` `64B`,
+    /// `0.0.0.6` `72B`, or `0.1.0.7` `72B`).
+    Static,
+}
+
+impl AbcDialectHint {
+    /// Returns `true` when this `.abc` header version belongs to the static
+    /// ArkTS 1.2 (`static_core`) track (`0.0.0.5`, `0.0.0.6`, `0.1.0.7`).
+    #[must_use]
+    pub const fn is_static(self) -> bool {
+        matches!(self, Self::Static)
+    }
+
+    /// Returns `true` when this `.abc` header version belongs to the dynamic
+    /// ArkTS 1.0/1.1 / JS track ([`Self::DynamicLegacy`] or
+    /// [`Self::DynamicModern`]).
+    #[must_use]
+    pub const fn is_dynamic(self) -> bool {
+        matches!(self, Self::DynamicLegacy | Self::DynamicModern)
+    }
+}
+
 /// Top-level binary format sniffed from leading magic bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PayloadKind {
@@ -129,12 +160,29 @@ pub fn peek_abc_version(bytes: &[u8]) -> Option<[u8; 4]> {
     bytes.get(12..16)?.try_into().ok()
 }
 
+/// Peek the ArkCompiler `.abc` track dialect ([`AbcDialectHint`]) from the
+/// 4-byte format version at byte offset `12..16` when `bytes` begins with
+/// [`PANDA_MAGIC`].
+///
+/// - `[0, 0, 0, 5]`, `[0, 0, 0, 6]`, `[0, 1, 0, 7]` -> [`AbcDialectHint::Static`]
+/// - `[0, 0, 0, 2]` -> [`AbcDialectHint::DynamicLegacy`]
+/// - Any other valid `PANDA\0\0\0` `.abc` version (including `[0, 0, 0, 3]`
+///   quickfix and `9.0.0.0`..=`24.0.0.0`) -> [`AbcDialectHint::DynamicModern`]
+#[must_use]
+pub fn peek_abc_dialect(bytes: &[u8]) -> Option<AbcDialectHint> {
+    match peek_abc_version(bytes)? {
+        [0, 0, 0, 5] | [0, 0, 0, 6] | [0, 1, 0, 7] => Some(AbcDialectHint::Static),
+        [0, 0, 0, 2] => Some(AbcDialectHint::DynamicLegacy),
+        _ => Some(AbcDialectHint::DynamicModern),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
+        AbcDialectHint, BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
         ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
-        detect_bytecode_kind, peek_abc_version, peek_hbc_version,
+        detect_bytecode_kind, peek_abc_dialect, peek_abc_version, peek_hbc_version,
     };
 
     #[test]
@@ -159,7 +207,36 @@ mod tests {
         assert!(BytecodeKind::Abc.is_abc());
         assert!(!BytecodeKind::Abc.is_hbc());
         assert_eq!(peek_abc_version(&abc), Some([12, 0, 6, 0]));
+        assert_eq!(peek_abc_dialect(&abc), Some(AbcDialectHint::DynamicModern));
+        assert!(AbcDialectHint::DynamicModern.is_dynamic());
+        assert!(!AbcDialectHint::DynamicModern.is_static());
         assert_eq!(peek_hbc_version(&abc), None);
+
+        for static_ver in [[0, 0, 0, 5], [0, 0, 0, 6], [0, 1, 0, 7]] {
+            let mut s = Vec::from(PANDA_MAGIC);
+            s.extend_from_slice(&0u32.to_le_bytes());
+            s.extend_from_slice(&static_ver);
+            assert_eq!(peek_abc_dialect(&s), Some(AbcDialectHint::Static));
+            assert!(AbcDialectHint::Static.is_static());
+            assert!(!AbcDialectHint::Static.is_dynamic());
+        }
+
+        let mut legacy = Vec::from(PANDA_MAGIC);
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&[0, 0, 0, 2]);
+        assert_eq!(
+            peek_abc_dialect(&legacy),
+            Some(AbcDialectHint::DynamicLegacy)
+        );
+        assert!(AbcDialectHint::DynamicLegacy.is_dynamic());
+
+        let mut quickfix = Vec::from(PANDA_MAGIC);
+        quickfix.extend_from_slice(&0u32.to_le_bytes());
+        quickfix.extend_from_slice(&[0, 0, 0, 3]);
+        assert_eq!(
+            peek_abc_dialect(&quickfix),
+            Some(AbcDialectHint::DynamicModern)
+        );
 
         let mut hbc = Vec::from(HBC_MAGIC_U64.to_le_bytes());
         hbc.extend_from_slice(&96u32.to_le_bytes());
@@ -168,6 +245,7 @@ mod tests {
         assert!(!BytecodeKind::Hbc.is_abc());
         assert_eq!(peek_hbc_version(&hbc), Some(96));
         assert_eq!(peek_abc_version(&hbc), None);
+        assert_eq!(peek_abc_dialect(&hbc), None);
 
         assert_eq!(classify_payload(&ZIP_LOCAL_MAGIC), PayloadKind::Zip);
         assert_eq!(classify_payload(&ZIP_EMPTY_EOCD_MAGIC), PayloadKind::Zip);

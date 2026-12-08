@@ -2,7 +2,7 @@
 //!
 //! Lowers register-allocated [`erek_ir::FunctionData`] CFGs into `v99`-valid
 //! [`erek_hbc::isa::HbcOp`] streams with:
-//! - exhaustive `97`-variant `match &inst.op` coverage (**zero** `_ =>` wildcard);
+//! - exhaustive `125`-variant `match &inst.op` coverage (**zero** `_ =>` wildcard);
 //! - `Reg8` (`0..=255`) staging via [`ISEL_SCRATCH_REGS`] + `MovLong`;
 //! - `SHLocals` outgoing call-tail staging via [`call_this_reg_for`] / [`call_arg_reg_for`];
 //! - dense inline-cache (`IC`) slot allocation (`0..=254`, saturating at `0xFF`);
@@ -21,8 +21,8 @@ use erek_hbc::isa::{
 };
 use erek_ir::regalloc::HandlerStorePlan;
 use erek_ir::{
-    BinOp, BlockId, CallKind, Const, EdgeKind, FuncId, FunctionData, Loc, Modifiers, Module, Op,
-    OwnStoreKind, Sym, ValueDef, ValueId,
+    BinOp, BlockId, CallKind, Const, Dialect, EdgeKind, FuncId, FunctionData, Loc, Modifiers,
+    Module, Op, OwnStoreKind, Sym, ValueDef, ValueId,
 };
 
 use crate::lower::copy_resolve::{emit_reg_copy, resolve_reg_copies};
@@ -863,6 +863,14 @@ pub(crate) fn lower_function(
     next_template_id: &mut u32,
     next_string_switch_id: &mut u32,
 ) -> Result<FunctionLowerOut, LowerError> {
+    if func.dialect == Dialect::StaticArkTS {
+        return Err(LowerError::UnsupportedInstruction {
+            func: func_id,
+            message:
+                "Dialect::StaticArkTS functions cannot be lowered to Meta Hermes v99 dynamic JS"
+                    .to_owned(),
+        });
+    }
     if alloc.rpo.is_empty() {
         return Err(LowerError::EmptyFunction(func_id));
     }
@@ -1075,7 +1083,7 @@ pub(crate) fn lower_function(
         param_count_incl_this,
     })
 }
-/// Exhaustive 97-variant `erek_ir::Op` instruction selector (zero `_ =>` wildcard).
+/// Exhaustive 125-variant `erek_ir::Op` instruction selector (zero `_ =>` wildcard).
 fn select_inst(ctx: &mut IselCtx<'_, '_>, res: Option<ValueId>, op: &Op) -> Result<(), LowerError> {
     match op {
         // ── Compute, Allocations & Frame Loaders (`compute.rs`) ──────────────
@@ -1310,6 +1318,43 @@ fn select_inst(ctx: &mut IselCtx<'_, '_>, res: Option<ValueId>, op: &Op) -> Resu
             func: ctx.func_id,
             message: format!("unlowered coroutine instruction {:?}", op),
         }),
+
+        // ── Static typed compute, OOP & ETS (`Dialect::StaticArkTS`, `#65`) ──
+        Op::StaticUnary { .. }
+        | Op::StaticBinary { .. }
+        | Op::StaticCompare { .. }
+        | Op::StaticCast { .. }
+        | Op::CheckCast { .. }
+        | Op::StaticInstanceOf { .. }
+        | Op::LoadType { .. }
+        | Op::NewObject { .. }
+        | Op::NewArray { .. }
+        | Op::ArrayLen { .. }
+        | Op::LoadField { .. }
+        | Op::StoreField { .. }
+        | Op::LoadStaticField { .. }
+        | Op::StoreStaticField { .. }
+        | Op::LoadElem { .. }
+        | Op::StoreElem { .. }
+        | Op::CallStatic { .. }
+        | Op::CallVirt { .. }
+        | Op::EtsLoadByName { .. }
+        | Op::EtsStoreByName { .. }
+        | Op::EtsCallByName { .. }
+        | Op::EtsNullCheck { .. }
+        | Op::EtsEquals { .. }
+        | Op::EtsTypeOf { .. }
+        | Op::EtsIsTrue { .. }
+        | Op::EtsNullValue
+        | Op::EtsIsNullValue { .. }
+        | Op::EtsAsyncOp { .. } => Err(LowerError::UnsupportedInstruction {
+            func: ctx.func_id,
+            message: format!(
+                "static ArkTS instruction {:?} cannot be lowered to Meta Hermes v99 dynamic JS",
+                op
+            ),
+        }),
+
         Op::Branch { dest } => control_iter::lower_branch(ctx, *dest),
         Op::CondBranch {
             cond,

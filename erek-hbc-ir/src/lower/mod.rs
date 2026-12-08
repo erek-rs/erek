@@ -14,7 +14,7 @@
 //!    Hack–Grund–Goos dominance-tree chordal coloring (`r0` parallel-copy temp, `r1..=r5`
 //!    `Reg8` staging scratches, optional `r6` lexical environment tracker) and lowers
 //!    catch-handler `Phi`s via write-through CSSA stores without exception-edge splitting.
-//! 3. **Exhaustive `v99` Instruction Selection**: Covers all `97` [`erek_ir::Op`] variants with
+//! 3. **Exhaustive `v99` Instruction Selection**: Covers all `125` [`erek_ir::Op`] variants with
 //!    zero wildcard arms, staging `Reg32` (`> 255`) operands via `MovLong`, staging `SHLocals`
 //!    outgoing call frames via [`erek_hbc::isa::call_arg_reg_for`], and assigning dense inline
 //!    cache slots (`0..=254`, saturating at `0xFF`).

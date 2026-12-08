@@ -1,14 +1,14 @@
 //! # erek-ir — the SSA IR
 //!
 //! Format-independent Static Single Assignment intermediate representation
-//! (`design/ir.md`; design rulings in `design/decisions.md`): identity tables,
-//! module/function arenas, the 97-op taxonomy, the effects table, the type
-//! lattice, per-function calling conventions ([`FrameAbi`],
-//! [`FunctionData::dialect`]), first-class lexical environments ([`EnvBase`]),
-//! standalone [`ModuleRecord`]s, iterative Semi-NCA dominance, and the
-//! structural verifier. Lifting (`erek-abc-lift`, container → IR), optimization
-//! (`erek-opt`, IR → IR), and lowering (`erek-abc-lower`, IR → container) live
-//! in separate crates.
+//! (`design/ir.md`, `design/static-core.md` §4; design rulings in
+//! `design/decisions.md`): identity tables, module/function arenas, the 125-op
+//! taxonomy, the effects table, the type lattice, per-function calling
+//! conventions ([`FrameAbi`], [`FunctionData::dialect`]), first-class lexical
+//! environments ([`EnvBase`]), standalone [`ModuleRecord`]s, iterative Semi-NCA
+//! dominance, and the structural verifier. Lifting (`erek-abc-lift`, container
+//! → IR), optimization (`erek-opt`, IR → IR), and lowering (`erek-abc-lower`,
+//! IR → container) live in separate crates.
 //!
 //! ## Format independence (structurally enforced)
 //!
@@ -120,13 +120,14 @@ pub use module::{
 };
 pub use op::{
     Arity, AsyncSettlement, BinOp, CallKind, CmpOp, CoroutinePayloadKind, DefineClassData, EnvBase,
-    LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode, SuperCheck,
+    EtsAsyncKind, LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode,
+    StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp, SuperCheck,
     SuperKey, SwitchData, UnOp,
 };
 pub use parallel_copy::{CopyResolveError, resolve_parallel_copies};
 pub use query::{
     const_id_of, const_str, const_string_sym, peel_closure_func, peel_movs,
-    peel_movs_and_hole_checks,
+    peel_movs_and_check_casts, peel_movs_and_hole_checks,
 };
 pub use remap::{FragmentRemapper, IdRemapper, modules_structurally_eq, remap_module_body};
 pub use scc::tarjan_scc;

@@ -460,6 +460,7 @@ pub fn select_with_options(
     let Some(func) = module.func(func_id) else {
         return Err(LowerError::EmptyFunction(func_id));
     };
+    crate::lower::reject_static_dialect_func(module, func_id)?;
     let entry_block = func.entry().ok_or(LowerError::EmptyFunction(func_id))?;
 
     // R3-X4: handler block → all of its distinct `ExceptionParam` values across
@@ -2583,6 +2584,52 @@ impl<'a> IselCtx<'a> {
                 codes.push(Bytecode::ThrowDeletesuperproperty);
             }
 
+            // ── Static typed compute, OOP & ETS (`#65`, `Dialect::StaticArkTS`) ──
+            Op::StaticUnary { .. } => return Err(static_op_unsupported(func_id, "StaticUnary")),
+            Op::StaticBinary { .. } => return Err(static_op_unsupported(func_id, "StaticBinary")),
+            Op::StaticCompare { .. } => {
+                return Err(static_op_unsupported(func_id, "StaticCompare"));
+            }
+            Op::StaticCast { .. } => return Err(static_op_unsupported(func_id, "StaticCast")),
+            Op::CheckCast { .. } => return Err(static_op_unsupported(func_id, "CheckCast")),
+            Op::StaticInstanceOf { .. } => {
+                return Err(static_op_unsupported(func_id, "StaticInstanceOf"));
+            }
+            Op::LoadType { .. } => return Err(static_op_unsupported(func_id, "LoadType")),
+            Op::NewObject { .. } => return Err(static_op_unsupported(func_id, "NewObject")),
+            Op::NewArray { .. } => return Err(static_op_unsupported(func_id, "NewArray")),
+            Op::ArrayLen { .. } => return Err(static_op_unsupported(func_id, "ArrayLen")),
+            Op::LoadField { .. } => return Err(static_op_unsupported(func_id, "LoadField")),
+            Op::StoreField { .. } => return Err(static_op_unsupported(func_id, "StoreField")),
+            Op::LoadStaticField { .. } => {
+                return Err(static_op_unsupported(func_id, "LoadStaticField"));
+            }
+            Op::StoreStaticField { .. } => {
+                return Err(static_op_unsupported(func_id, "StoreStaticField"));
+            }
+            Op::LoadElem { .. } => return Err(static_op_unsupported(func_id, "LoadElem")),
+            Op::StoreElem { .. } => return Err(static_op_unsupported(func_id, "StoreElem")),
+            Op::CallStatic { .. } => return Err(static_op_unsupported(func_id, "CallStatic")),
+            Op::CallVirt { .. } => return Err(static_op_unsupported(func_id, "CallVirt")),
+            Op::EtsLoadByName { .. } => {
+                return Err(static_op_unsupported(func_id, "EtsLoadByName"));
+            }
+            Op::EtsStoreByName { .. } => {
+                return Err(static_op_unsupported(func_id, "EtsStoreByName"));
+            }
+            Op::EtsCallByName { .. } => {
+                return Err(static_op_unsupported(func_id, "EtsCallByName"));
+            }
+            Op::EtsNullCheck { .. } => return Err(static_op_unsupported(func_id, "EtsNullCheck")),
+            Op::EtsEquals { .. } => return Err(static_op_unsupported(func_id, "EtsEquals")),
+            Op::EtsTypeOf { .. } => return Err(static_op_unsupported(func_id, "EtsTypeOf")),
+            Op::EtsIsTrue { .. } => return Err(static_op_unsupported(func_id, "EtsIsTrue")),
+            Op::EtsNullValue => return Err(static_op_unsupported(func_id, "EtsNullValue")),
+            Op::EtsIsNullValue { .. } => {
+                return Err(static_op_unsupported(func_id, "EtsIsNullValue"));
+            }
+            Op::EtsAsyncOp { .. } => return Err(static_op_unsupported(func_id, "EtsAsyncOp")),
+
             // ── Terminators (`R3-X1`, `R3-A7`) ───────────────────────────
             Op::Branch { dest } => {
                 codes.push(Bytecode::Jmp(Label(dest.0)));
@@ -2895,6 +2942,16 @@ impl<'a> IselCtx<'a> {
         };
         codes.push(bc);
         Ok(())
+    }
+}
+
+#[inline]
+fn static_op_unsupported(func: FuncId, op_name: &'static str) -> LowerError {
+    LowerError::UnsupportedInstruction {
+        func,
+        message: format!(
+            "`Op::{op_name}` is a `Dialect::StaticArkTS` instruction and has no dynamic .abc bytecode encoding"
+        ),
     }
 }
 

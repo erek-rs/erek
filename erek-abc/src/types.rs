@@ -401,7 +401,23 @@ impl Dialect {
     }
 }
 
-/// Convert `FieldItem::type_off` encoding (`vendor/generated/type.h`
+/// Convert a raw `ProtoItem` shorty nibble into [`TypeId`], accounting for
+/// `static_core/libarkfile`'s swapped `TAGGED (0x0d)` / `REFERENCE (0x0e)`
+/// discriminants under [`Dialect::Static`] (`#63`).
+#[inline]
+pub(crate) fn type_id_from_shorty(v: u8, dialect: Dialect) -> Result<TypeId, Error> {
+    if dialect == Dialect::Static {
+        match v {
+            crate::isa::STATIC_TYPE_ID_TAGGED => Ok(TypeId::Tagged),
+            crate::isa::STATIC_TYPE_ID_REFERENCE => Ok(TypeId::Reference),
+            other => TypeId::try_from(other),
+        }
+    } else {
+        TypeId::try_from(v)
+    }
+}
+
+/// Convert dynamic `FieldItem::type_off` encoding (`vendor/generated/type.h`
 /// `Type::GetTypeFromFieldEncoding`) into [`TypeId`].
 #[inline]
 pub(crate) const fn field_encoding_to_type_id(enc: u32) -> TypeId {
@@ -418,6 +434,28 @@ pub(crate) const fn field_encoding_to_type_id(enc: u32) -> TypeId {
         0x09 => TypeId::I64,
         0x0a => TypeId::U64,
         0x0c => TypeId::Tagged,
+        _ => TypeId::Reference,
+    }
+}
+
+/// Convert `static_core/libarkfile` `FieldItem::type_off` encoding (`code - 2`
+/// from `static_core/libarkfile/types.yaml`: `0x00..=0x0a` = `u1..u64`,
+/// `0x0b` = `Tagged`, `0x0c` or `>= header_size` = `Reference`) into [`TypeId`].
+#[inline]
+pub(crate) const fn static_field_encoding_to_type_id(enc: u32) -> TypeId {
+    match enc {
+        0x00 => TypeId::U1,
+        0x01 => TypeId::I8,
+        0x02 => TypeId::U8,
+        0x03 => TypeId::I16,
+        0x04 => TypeId::U16,
+        0x05 => TypeId::I32,
+        0x06 => TypeId::U32,
+        0x07 => TypeId::F32,
+        0x08 => TypeId::F64,
+        0x09 => TypeId::I64,
+        0x0a => TypeId::U64,
+        0x0b => TypeId::Tagged,
         _ => TypeId::Reference,
     }
 }

@@ -52,6 +52,16 @@ impl Modifiers {
     pub const SENDABLE: Self = Self(1 << 12);
     /// ECMAScript "use strict" function execution mode.
     pub const STRICT: Self = Self(1 << 13);
+    /// External / foreign class, method, or field declaration (e.g. SDK /
+    /// `etsstdlib.abc`) carrying no body in this compilation unit.
+    pub const EXTERNAL: Self = Self(1 << 14);
+    /// Compiler-synthesized entity (`ACC_SYNTHETIC`: lambda carrier, partial,
+    /// or accessor helper).
+    pub const SYNTHETIC: Self = Self(1 << 15);
+    /// Variable-arity callable (`ACC_VARARGS`).
+    pub const VARARGS: Self = Self(1 << 16);
+    /// Volatile field (`ACC_VOLATILE`).
+    pub const VOLATILE: Self = Self(1 << 17);
 
     /// Whether `other` is fully contained in this set.
     #[must_use]
@@ -69,6 +79,12 @@ impl Modifiers {
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// Difference of two sets (`self` with all bits in `other` cleared).
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 }
 
@@ -254,7 +270,8 @@ pub struct Annotation {
 pub struct FieldData {
     /// Field name.
     pub name: Sym,
-    /// Field type annotation.
+    /// Field type (`Ty::Static` or `Ty::Any` with binding execution semantics
+    /// under [`Dialect::StaticArkTS`]).
     pub ty: Ty,
     /// Modifiers.
     pub modifiers: Modifiers,
@@ -262,6 +279,24 @@ pub struct FieldData {
     pub initial_value: Option<ConstId>,
     /// Annotations (single folded list).
     pub annotations: Vec<Annotation>,
+}
+
+impl FieldData {
+    /// Whether this field carries [`Modifiers::EXTERNAL`] (declared on an
+    /// external / foreign class).
+    #[must_use]
+    #[inline]
+    pub const fn is_external(&self) -> bool {
+        self.modifiers.contains(Modifiers::EXTERNAL)
+    }
+
+    /// Whether this field carries [`Modifiers::SYNTHETIC`] (`ACC_SYNTHETIC`
+    /// compiler-synthesized capture or backing field).
+    #[must_use]
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        self.modifiers.contains(Modifiers::SYNTHETIC)
+    }
 }
 
 /// Class structure metadata.
@@ -318,6 +353,22 @@ impl ClassData {
             module_record: None,
             scope_names: None,
         }
+    }
+
+    /// Whether this class carries [`Modifiers::EXTERNAL`] (an external /
+    /// foreign class declaration with no body in this compilation unit).
+    #[must_use]
+    #[inline]
+    pub const fn is_external(&self) -> bool {
+        self.modifiers.contains(Modifiers::EXTERNAL)
+    }
+
+    /// Whether this class carries [`Modifiers::SYNTHETIC`] (`ACC_SYNTHETIC`
+    /// compiler-synthesized lambda, partial, or accessor carrier).
+    #[must_use]
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        self.modifiers.contains(Modifiers::SYNTHETIC)
     }
 }
 
@@ -744,8 +795,8 @@ mod tests {
     }
 
     #[test]
-    fn modifiers_strict_is_bit_orthogonal_to_all_existing_modifiers() {
-        let existing = [
+    fn modifiers_strict_and_static_oop_bits_are_orthogonal_and_helpers_work() {
+        let all_flags = [
             Modifiers::PUBLIC,
             Modifiers::PRIVATE,
             Modifiers::PROTECTED,
@@ -759,27 +810,49 @@ mod tests {
             Modifiers::NATIVE,
             Modifiers::CONCURRENT,
             Modifiers::SENDABLE,
+            Modifiers::STRICT,
+            Modifiers::EXTERNAL,
+            Modifiers::SYNTHETIC,
+            Modifiers::VARARGS,
+            Modifiers::VOLATILE,
         ];
 
         assert_eq!(Modifiers::STRICT, Modifiers(1 << 13));
-        assert!(!Modifiers::NONE.intersects(Modifiers::STRICT));
+        assert_eq!(Modifiers::EXTERNAL, Modifiers(1 << 14));
+        assert_eq!(Modifiers::SYNTHETIC, Modifiers(1 << 15));
+        assert_eq!(Modifiers::VARARGS, Modifiers(1 << 16));
+        assert_eq!(Modifiers::VOLATILE, Modifiers(1 << 17));
 
-        let mut prior_union = Modifiers::NONE;
-        for (i, &flag) in existing.iter().enumerate() {
+        let mut union_all = Modifiers::NONE;
+        for (i, &flag) in all_flags.iter().enumerate() {
             assert_eq!(flag.0.count_ones(), 1);
-            assert!(!Modifiers::STRICT.intersects(flag));
-            assert!(!flag.contains(Modifiers::STRICT));
-            assert!(!Modifiers::STRICT.contains(flag));
-            for &other in &existing[i + 1..] {
+            assert!(!Modifiers::NONE.intersects(flag));
+            for &other in &all_flags[i + 1..] {
                 assert!(!flag.intersects(other));
+                assert!(!flag.contains(other));
             }
-            prior_union |= flag;
+            union_all |= flag;
         }
+        assert_eq!(union_all.0.count_ones() as usize, all_flags.len());
 
-        assert!(!prior_union.intersects(Modifiers::STRICT));
-        let all = prior_union | Modifiers::STRICT;
-        assert!(all.contains(Modifiers::STRICT));
-        assert!(all.contains(prior_union));
-        assert_eq!(all.0.count_ones() as usize, existing.len() + 1);
+        let mut cls = ClassData::new(Sym::new(0), Sym::new(0));
+        assert!(!cls.is_external());
+        assert!(!cls.is_synthetic());
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::EXTERNAL | Modifiers::SYNTHETIC;
+        assert!(cls.is_external());
+        assert!(cls.is_synthetic());
+
+        let mut fld = FieldData {
+            name: Sym::new(1),
+            ty: Ty::Any,
+            modifiers: Modifiers::VOLATILE,
+            initial_value: None,
+            annotations: Vec::new(),
+        };
+        assert!(!fld.is_external());
+        assert!(!fld.is_synthetic());
+        fld.modifiers |= Modifiers::EXTERNAL | Modifiers::SYNTHETIC;
+        assert!(fld.is_external());
+        assert!(fld.is_synthetic());
     }
 }

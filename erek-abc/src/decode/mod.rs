@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::file::{AbcReader, RawClass, RawField, RawMethod, StringItemCache};
 use crate::literal::{decode_literal_array_values, walk_raw_literal_array};
 use crate::model::*;
-use crate::types::{AccessFlags, Dialect, FileType, FunctionKind, SourceLang};
+use crate::types::{AccessFlags, Dialect, FileType, FunctionKind, SourceLang, Type, TypeId};
 use crate::vendor_enums as sys;
 use crate::{StringId, StringPool};
 
@@ -116,10 +116,22 @@ pub const TYPE_SUMMARY_OFFSET_FIELD: &str = "typeSummaryOffset";
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(super) fn decode_source_lang(raw: Option<u8>) -> Result<SourceLang, Error> {
-    match raw {
-        None | Some(u8::MAX) => Ok(SourceLang::PandaAssembly),
-        Some(v) => SourceLang::try_from(v),
+pub(super) fn decode_source_lang_for(
+    raw: Option<u8>,
+    dialect: Dialect,
+) -> Result<SourceLang, Error> {
+    if dialect == Dialect::Static {
+        match raw {
+            None | Some(u8::MAX) | Some(1) => Ok(SourceLang::PandaAssembly),
+            Some(0) => Ok(SourceLang::EcmaScript),
+            Some(crate::isa::STATIC_SOURCE_LANG_ETS) => Ok(SourceLang::ArkTs),
+            Some(v) => Err(Error::UnknownSourceLang(v)),
+        }
+    } else {
+        match raw {
+            None | Some(u8::MAX) => Ok(SourceLang::PandaAssembly),
+            Some(v) => SourceLang::try_from(v),
+        }
     }
 }
 
@@ -150,13 +162,14 @@ pub(super) fn check_supported_dialect(
     file_type: FileType,
     version: crate::isa::Version,
 ) -> Result<Dialect, Error> {
-    match Dialect::from_header(file_type, version) {
-        Some(Dialect::Static) | None => Err(Error::Malformed {
-            field: "file_type",
-            context: format!("static .abc container (version {version}) is not supported"),
-        }),
-        Some(d) => Ok(d),
+    let dialect = Dialect::from_header(file_type, version).ok_or_else(|| Error::Malformed {
+        field: "file_type",
+        context: format!("invalid .abc container header (version {version})"),
+    })?;
+    if dialect == Dialect::Static {
+        crate::file::check_static_decode_version(version)?;
     }
+    Ok(dialect)
 }
 
 /// Legacy (`0.0.0.2`) literal-array global table `(num_literalarrays, literalarray_idx_off)`.
@@ -231,20 +244,27 @@ pub fn decode_with_options(
 // ---------------------------------------------------------------------------
 
 pub(super) struct RawEntityOp {
-    kind: crate::isa::EntityKind,
-    raw_id: u32,
-    mnemonic: &'static str,
+    pub kind: crate::isa::EntityKind,
+    pub raw_id: u32,
+    pub mnemonic: &'static str,
+}
+
+pub(super) struct RawStaticEntityOp {
+    pub kind: crate::isa::StaticEntityKind,
+    pub raw_id: u32,
+    pub mnemonic: &'static str,
 }
 
 pub(super) struct RawLegacyBufOp {
-    global_idx: i64,
-    mnemonic: &'static str,
+    pub global_idx: i64,
+    pub mnemonic: &'static str,
 }
 
 pub(super) struct PendingMethodOps {
-    method_off: u32,
-    entity_ops: Vec<RawEntityOp>,
-    legacy_buf_ops: Vec<RawLegacyBufOp>,
+    pub method_off: u32,
+    pub entity_ops: Vec<RawEntityOp>,
+    pub static_entity_ops: Vec<RawStaticEntityOp>,
+    pub legacy_buf_ops: Vec<RawLegacyBufOp>,
 }
 
 struct StagedClass<'a> {
@@ -285,6 +305,38 @@ fn decode_core(
         }
     }
 
+    if dialect == Dialect::Static {
+        match reader.exported_class_offsets() {
+            Ok(export_offs) => {
+                for off in export_offs {
+                    if off != 0 && reader.get_span(off).is_none() {
+                        let err = Error::InvalidOffset(off);
+                        if forensic {
+                            diagnostics.push(DecodeDiagnostic {
+                                kind: "export_table",
+                                offset: Some(off),
+                                message: err.to_string(),
+                            });
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if forensic {
+                    diagnostics.push(DecodeDiagnostic {
+                        kind: "export_table",
+                        offset: None,
+                        message: err.to_string(),
+                    });
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     let legacy_lit_table = if legacy {
         legacy_literalarray_table(reader.bytes())
     } else {
@@ -312,6 +364,8 @@ fn decode_core(
     let mut entity_map: HashMap<u32, StringId> = HashMap::new();
     let num_classes = reader.num_classes();
     let mut staged_classes = Vec::with_capacity(num_classes.min((size / 4) as usize));
+    let mut class_off_to_staged: HashMap<u32, usize> = HashMap::new();
+    let mut ext_desc_to_staged: HashMap<StringId, usize> = HashMap::new();
 
     for i in 0..num_classes {
         let class_off = reader.class_off_by_idx(i).unwrap_or(ABSENT);
@@ -330,6 +384,9 @@ fn decode_core(
         if reader.is_external(class_off) {
             if let Some(sid) = str_cache.intern_lossy(&reader, class_off, &mut strings) {
                 entity_map.insert(class_off, sid);
+                let sidx = staged_classes.len();
+                class_off_to_staged.insert(class_off, sidx);
+                ext_desc_to_staged.entry(sid).or_insert(sidx);
                 staged_classes.push(StagedClass {
                     class_off,
                     descriptor: sid,
@@ -396,6 +453,8 @@ fn decode_core(
             }
         }
 
+        let sidx = staged_classes.len();
+        class_off_to_staged.insert(class_off, sidx);
         staged_classes.push(StagedClass {
             class_off,
             descriptor: desc_sid,
@@ -405,6 +464,133 @@ fn decode_core(
             raw_fields,
             raw_methods,
         });
+    }
+
+    // Under `Dialect::Static`, discover foreign (`is_external: true`) classes,
+    // fields, and methods referenced across `RegionHeader::{class_idx, field_idx,
+    // method_idx}` in deterministic `N20` ascending offset order and attach them
+    // onto their owning `Class` so `MethodIdx` and `FieldIdx` cover both local
+    // and external static members.
+    if dialect == Dialect::Static {
+        let ensure_ext_class = |owner_off: u32,
+                                staged: &mut Vec<StagedClass<'_>>,
+                                off_map: &mut HashMap<u32, usize>,
+                                desc_map: &mut HashMap<StringId, usize>,
+                                ent_map: &mut HashMap<u32, StringId>,
+                                sc: &mut StringItemCache,
+                                pool: &mut StringPool|
+         -> Option<usize> {
+            if let Some(&idx) = off_map.get(&owner_off) {
+                return Some(idx);
+            }
+            if !reader.is_external(owner_off) {
+                return None;
+            }
+            let sid = sc.intern_lossy(&reader, owner_off, pool)?;
+            ent_map.insert(owner_off, sid);
+            if let Some(&existing) = desc_map.get(&sid) {
+                off_map.insert(owner_off, existing);
+                return Some(existing);
+            }
+            let sidx = staged.len();
+            let desc_str = pool.resolve(sid).unwrap_or_default().to_owned();
+            staged.push(StagedClass {
+                class_off: owner_off,
+                descriptor: sid,
+                descriptor_str: desc_str,
+                is_external: true,
+                raw_cls: None,
+                raw_fields: Vec::new(),
+                raw_methods: Vec::new(),
+            });
+            off_map.insert(owner_off, sidx);
+            desc_map.insert(sid, sidx);
+            Some(sidx)
+        };
+
+        for class_off in reader.all_region_class_offsets() {
+            if reader.is_external(class_off) {
+                let _ = ensure_ext_class(
+                    class_off,
+                    &mut staged_classes,
+                    &mut class_off_to_staged,
+                    &mut ext_desc_to_staged,
+                    &mut entity_map,
+                    &mut str_cache,
+                    &mut strings,
+                );
+            }
+        }
+
+        for field_off in reader.all_region_field_offsets() {
+            if !reader.is_external(field_off) {
+                continue;
+            }
+            let Some(raw_f) = reader.open_field(field_off) else {
+                let err = Error::InvalidOffset(field_off);
+                if forensic {
+                    diagnostics.push(DecodeDiagnostic {
+                        kind: "field",
+                        offset: Some(field_off),
+                        message: err.to_string(),
+                    });
+                    continue;
+                }
+                return Err(err);
+            };
+            if raw_f.name_off != ABSENT
+                && let Some(sid) = str_cache.intern_lossy(&reader, raw_f.name_off, &mut strings)
+            {
+                entity_map.insert(raw_f.offset, sid);
+            }
+            if let Some(owner_off) = reader.resolve_class_index(field_off, raw_f.class_idx)
+                && let Some(sidx) = ensure_ext_class(
+                    owner_off,
+                    &mut staged_classes,
+                    &mut class_off_to_staged,
+                    &mut ext_desc_to_staged,
+                    &mut entity_map,
+                    &mut str_cache,
+                    &mut strings,
+                )
+            {
+                staged_classes[sidx].raw_fields.push(raw_f);
+            }
+        }
+
+        for method_off in reader.all_region_method_offsets() {
+            if !reader.is_external(method_off) {
+                continue;
+            }
+            let Some(raw_m) = reader.open_method(method_off) else {
+                let err = Error::InvalidOffset(method_off);
+                if forensic {
+                    diagnostics.push(DecodeDiagnostic {
+                        kind: "method",
+                        offset: Some(method_off),
+                        message: err.to_string(),
+                    });
+                    continue;
+                }
+                return Err(err);
+            };
+            if let Some(sid) = str_cache.intern_method_name(&reader, raw_m.name_off, &mut strings) {
+                entity_map.insert(raw_m.offset, sid);
+            }
+            if let Some(owner_off) = reader.resolve_class_index(method_off, raw_m.class_idx)
+                && let Some(sidx) = ensure_ext_class(
+                    owner_off,
+                    &mut staged_classes,
+                    &mut class_off_to_staged,
+                    &mut ext_desc_to_staged,
+                    &mut entity_map,
+                    &mut str_cache,
+                    &mut strings,
+                )
+            {
+                staged_classes[sidx].raw_methods.push(raw_m);
+            }
+        }
     }
 
     // Pass 2: materialize `Class`, `Method`, `Field`, `Annotations`, and `MethodDebugInfo`.
@@ -438,6 +624,75 @@ fn decode_core(
         }
 
         if staged.is_external && staged.raw_cls.is_none() {
+            let mut methods = Vec::with_capacity(staged.raw_methods.len());
+            let mut cls_method_ops = Vec::with_capacity(staged.raw_methods.len());
+            for raw_m in &staged.raw_methods {
+                match decode_method_item(
+                    &reader,
+                    raw_m,
+                    staged.class_off,
+                    None,
+                    dialect,
+                    lazy_backing,
+                    forensic,
+                    &mut diagnostics,
+                    &entity_map,
+                    &mut strings,
+                    &mut str_cache,
+                    &mut ann_visiting,
+                    &mut ann_budget,
+                    &mut lnp_budget,
+                ) {
+                    Ok((m, m_ops)) => {
+                        methods.push(m);
+                        cls_method_ops.push(m_ops);
+                    }
+                    Err(err) => {
+                        if forensic {
+                            diagnostics.push(DecodeDiagnostic {
+                                kind: "method",
+                                offset: Some(raw_m.offset),
+                                message: err.to_string(),
+                            });
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            let mut fields = Vec::with_capacity(staged.raw_fields.len());
+            for raw_f in &staged.raw_fields {
+                match decode_field_item(
+                    &reader,
+                    raw_f,
+                    dialect,
+                    forensic,
+                    &mut diagnostics,
+                    &entity_map,
+                    &mut strings,
+                    &mut str_cache,
+                    &mut ann_visiting,
+                    &mut ann_budget,
+                    &mut lit_probe_cache,
+                    &staged.descriptor_str,
+                    &mut module_data_offsets,
+                    &mut scope_names_offsets,
+                    &mut phase_blob_offsets,
+                ) {
+                    Ok(fl) => fields.push(fl),
+                    Err(err) => {
+                        if forensic {
+                            diagnostics.push(DecodeDiagnostic {
+                                kind: "field",
+                                offset: Some(raw_f.offset),
+                                message: err.to_string(),
+                            });
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
             classes.insert(
                 staged.descriptor,
                 Class {
@@ -449,12 +704,12 @@ fn decode_core(
                     is_external: true,
                     super_class: None,
                     interfaces: Vec::new(),
-                    methods: Vec::new(),
-                    fields: Vec::new(),
+                    methods,
+                    fields,
                     annotations: Annotations::default(),
                 },
             );
-            pending_ops_by_class.insert(staged.descriptor, Vec::new());
+            pending_ops_by_class.insert(staged.descriptor, cls_method_ops);
             continue;
         }
 
@@ -481,7 +736,7 @@ fn decode_core(
             }
         };
 
-        let source_lang = match decode_source_lang(raw_cls.source_lang) {
+        let source_lang = match decode_source_lang_for(raw_cls.source_lang, dialect) {
             Ok(lang) => lang,
             Err(err) => {
                 if forensic {
@@ -539,6 +794,7 @@ fn decode_core(
             match decode_field_item(
                 &reader,
                 raw_f,
+                dialect,
                 forensic,
                 &mut diagnostics,
                 &entity_map,
@@ -617,7 +873,11 @@ fn decode_core(
         let source_file = raw_cls
             .source_file_off
             .and_then(|sf_off| str_cache.intern_utf8(&reader, sf_off, &mut strings));
-        let access_flags = AccessFlags::from_bits_truncate(raw_cls.access_flags);
+        let access_flags = if dialect == Dialect::Static {
+            AccessFlags::from_bits_retain(raw_cls.access_flags)
+        } else {
+            AccessFlags::from_bits_truncate(raw_cls.access_flags)
+        };
         let super_class = raw_cls
             .super_class_off
             .and_then(|off| entity_map.get(&off).copied());
@@ -677,6 +937,7 @@ fn decode_core(
     // (using the compact `PendingMethodOps` extracted during Pass 2 so lazy
     // `MethodCode::Span` never re-decodes instructions!).
     let mut pending_code_lit_refs: Vec<(usize, u32, u32)> = Vec::new();
+    let mut pending_static_code_lit_refs: Vec<(usize, u32, u32)> = Vec::new();
     let mut flat_idx = 0usize;
     let file_slice = reader.bytes();
 
@@ -689,6 +950,269 @@ fn decode_core(
                 continue;
             };
             let mut body_corrupt = false;
+
+            if dialect == Dialect::Static {
+                let mut static_pairs: Vec<((crate::isa::StaticEntityKind, u32), StaticEntityRef)> =
+                    Vec::with_capacity(ops.static_entity_ops.len());
+
+                for op in ops.static_entity_ops {
+                    use crate::isa::StaticEntityKind as SEK;
+                    let invalid = || Error::Malformed {
+                        field: "bytecode entity reference",
+                        context: format!(
+                            "{} in method {:#x}: {:?} index {}",
+                            op.mnemonic, ops.method_off, op.kind, op.raw_id
+                        ),
+                    };
+                    let handle_err =
+                        |err: Error, diagnostics: &mut DecodeDiagnostics| -> Result<bool, Error> {
+                            if forensic {
+                                diagnostics.push(DecodeDiagnostic {
+                                    kind: "bytecode_entity",
+                                    offset: Some(ops.method_off),
+                                    message: err.to_string(),
+                                });
+                                Ok(true)
+                            } else {
+                                Err(err)
+                            }
+                        };
+
+                    match op.kind {
+                        SEK::TypeId => {
+                            let Some(raw) = u16::try_from(op.raw_id)
+                                .ok()
+                                .and_then(|idx| reader.resolve_class_index(ops.method_off, idx))
+                            else {
+                                if handle_err(invalid(), &mut diagnostics)? {
+                                    body_corrupt = true;
+                                    break;
+                                }
+                                continue;
+                            };
+                            if raw < reader.header_size() {
+                                let tid = crate::types::static_field_encoding_to_type_id(raw);
+                                let Ok(ty) = Type::from_raw(tid, None) else {
+                                    if handle_err(invalid(), &mut diagnostics)? {
+                                        body_corrupt = true;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let prim_str = match ty {
+                                    Type::Bool => "u1",
+                                    Type::I8 => "i8",
+                                    Type::U8 => "u8",
+                                    Type::I16 => "i16",
+                                    Type::U16 => "u16",
+                                    Type::I32 => "i32",
+                                    Type::U32 => "u32",
+                                    Type::F32 => "f32",
+                                    Type::F64 => "f64",
+                                    Type::I64 => "i64",
+                                    Type::U64 => "u64",
+                                    Type::Tagged => "any",
+                                    _ => "void",
+                                };
+                                let Ok(desc_sid) = strings.try_get_or_intern(prim_str) else {
+                                    if handle_err(invalid(), &mut diagnostics)? {
+                                        body_corrupt = true;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                static_pairs.push((
+                                    (op.kind, op.raw_id),
+                                    StaticEntityRef::ty(ty, desc_sid),
+                                ));
+                            } else {
+                                let sid_opt = entity_map.get(&raw).copied().or_else(|| {
+                                    let s = str_cache.intern_lossy(&reader, raw, &mut strings)?;
+                                    entity_map.insert(raw, s);
+                                    Some(s)
+                                });
+                                let Some(desc_sid) = sid_opt else {
+                                    if handle_err(invalid(), &mut diagnostics)? {
+                                        body_corrupt = true;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let ty = {
+                                    let desc_str = strings.resolve(desc_sid).unwrap_or("");
+                                    Type::from_descriptor(desc_str, desc_sid)
+                                };
+                                static_pairs.push((
+                                    (op.kind, op.raw_id),
+                                    StaticEntityRef::ty_with_offset(ty, desc_sid, raw),
+                                ));
+                            }
+                        }
+                        SEK::MethodId => {
+                            let Some(offset) = u16::try_from(op.raw_id)
+                                .ok()
+                                .and_then(|idx| reader.resolve_method_index(ops.method_off, idx))
+                            else {
+                                if handle_err(invalid(), &mut diagnostics)? {
+                                    body_corrupt = true;
+                                    break;
+                                }
+                                continue;
+                            };
+                            let eref = if let Some(&midx) = method_offset_to_idx.get(&offset) {
+                                StaticEntityRef::Method(midx)
+                            } else {
+                                let fallback = reader.open_method(offset).and_then(|rm| {
+                                    let name = str_cache.intern_method_name(
+                                        &reader,
+                                        rm.name_off,
+                                        &mut strings,
+                                    )?;
+                                    let class_off =
+                                        reader.resolve_class_index(offset, rm.class_idx)?;
+                                    let class_sid =
+                                        entity_map.get(&class_off).copied().or_else(|| {
+                                            let s = str_cache.intern_lossy(
+                                                &reader,
+                                                class_off,
+                                                &mut strings,
+                                            )?;
+                                            entity_map.insert(class_off, s);
+                                            Some(s)
+                                        })?;
+                                    Some(StaticEntityRef::ExternalMethod {
+                                        class: class_sid,
+                                        name,
+                                        source_offset: offset,
+                                    })
+                                });
+                                let Some(ext) = fallback else {
+                                    if handle_err(invalid(), &mut diagnostics)? {
+                                        body_corrupt = true;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                ext
+                            };
+                            static_pairs.push(((op.kind, op.raw_id), eref));
+                        }
+                        SEK::FieldId => {
+                            let Some(offset) = u16::try_from(op.raw_id)
+                                .ok()
+                                .and_then(|idx| reader.resolve_field_index(ops.method_off, idx))
+                            else {
+                                if handle_err(invalid(), &mut diagnostics)? {
+                                    body_corrupt = true;
+                                    break;
+                                }
+                                continue;
+                            };
+                            let eref = if let Some(&fidx) = field_offset_to_idx.get(&offset) {
+                                StaticEntityRef::Field(fidx)
+                            } else {
+                                let fallback = reader.open_field(offset).and_then(|rf| {
+                                    let name = str_cache.intern_lossy(
+                                        &reader,
+                                        rf.name_off,
+                                        &mut strings,
+                                    )?;
+                                    let class_off =
+                                        reader.resolve_class_index(offset, rf.class_idx)?;
+                                    let class_sid =
+                                        entity_map.get(&class_off).copied().or_else(|| {
+                                            let s = str_cache.intern_lossy(
+                                                &reader,
+                                                class_off,
+                                                &mut strings,
+                                            )?;
+                                            entity_map.insert(class_off, s);
+                                            Some(s)
+                                        })?;
+                                    let field_type = if rf.type_id == TypeId::Reference {
+                                        let tsid = entity_map.get(&rf.type_off).copied().or_else(
+                                            || {
+                                                let s = str_cache.intern_lossy(
+                                                    &reader,
+                                                    rf.type_off,
+                                                    &mut strings,
+                                                )?;
+                                                entity_map.insert(rf.type_off, s);
+                                                Some(s)
+                                            },
+                                        )?;
+                                        Type::Reference(tsid)
+                                    } else {
+                                        Type::from_raw(rf.type_id, None).ok()?
+                                    };
+                                    let is_static =
+                                        (rf.access_flags & AccessFlags::STATIC.bits()) != 0;
+                                    Some(StaticEntityRef::ExternalField {
+                                        class: class_sid,
+                                        name,
+                                        field_type,
+                                        is_static,
+                                        source_offset: offset,
+                                    })
+                                });
+                                let Some(ext) = fallback else {
+                                    if handle_err(invalid(), &mut diagnostics)? {
+                                        body_corrupt = true;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                ext
+                            };
+                            static_pairs.push(((op.kind, op.raw_id), eref));
+                        }
+                        SEK::StringId => {
+                            let offset = op.raw_id;
+                            if offset <= reader.header_size() || (offset as usize) >= data.len() {
+                                if handle_err(invalid(), &mut diagnostics)? {
+                                    body_corrupt = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            let sid_opt = entity_map.get(&offset).copied().or_else(|| {
+                                let s = str_cache.intern_lossy(&reader, offset, &mut strings)?;
+                                entity_map.insert(offset, s);
+                                Some(s)
+                            });
+                            let Some(sid) = sid_opt else {
+                                if handle_err(invalid(), &mut diagnostics)? {
+                                    body_corrupt = true;
+                                    break;
+                                }
+                                continue;
+                            };
+                            static_pairs.push((
+                                (op.kind, op.raw_id),
+                                StaticEntityRef::string_with_offset(sid, offset),
+                            ));
+                        }
+                        SEK::LiteralarrayId => {
+                            let Some(offset) = reader.literal_array_off_by_idx(op.raw_id) else {
+                                if handle_err(invalid(), &mut diagnostics)? {
+                                    body_corrupt = true;
+                                    break;
+                                }
+                                continue;
+                            };
+                            pending_static_code_lit_refs.push((cur_flat, op.raw_id, offset));
+                        }
+                    }
+                }
+
+                if body_corrupt {
+                    method.body = None;
+                } else if let Some(ents) = body.code.static_entities_mut() {
+                    *ents = StaticMethodEntities::from_iter(static_pairs);
+                }
+                continue;
+            }
+
             let mut entity_pairs: Vec<((crate::isa::EntityKind, u32), EntityRef)> =
                 Vec::with_capacity(ops.entity_ops.len());
             for op in ops.entity_ops {
@@ -902,6 +1426,7 @@ fn decode_core(
     // --- literal arrays ---
     let mut referenced_literal_offsets: HashSet<u32> = pending_code_lit_refs
         .iter()
+        .chain(&pending_static_code_lit_refs)
         .map(|&(_, _, off)| off)
         .chain(scope_names_offsets.iter().copied())
         .collect();
@@ -969,6 +1494,29 @@ fn decode_core(
                 }
             }
             cursor = group_end;
+        }
+
+        let mut static_cursor = 0usize;
+        while static_cursor < pending_static_code_lit_refs.len() {
+            let fidx = pending_static_code_lit_refs[static_cursor].0;
+            let group_end = pending_static_code_lit_refs[static_cursor..]
+                .iter()
+                .position(|&(f, _, _)| f != fidx)
+                .map_or(pending_static_code_lit_refs.len(), |d| static_cursor + d);
+            let slice = &pending_static_code_lit_refs[static_cursor..group_end];
+            if let Some(m) = methods_mut.get_mut(fidx)
+                && let Some(body) = m.body.as_mut()
+                && let Some(static_ents) = body.code.static_entities_mut()
+            {
+                for &(_, raw_id, off) in slice {
+                    let table_idx = literal_array_offsets.get(&off).copied().unwrap_or(ABSENT);
+                    static_ents.insert(
+                        (crate::isa::StaticEntityKind::LiteralarrayId, raw_id),
+                        StaticEntityRef::LiteralArray(LiteralArrayIdx(table_idx)),
+                    );
+                }
+            }
+            static_cursor = group_end;
         }
     }
     for class in classes.values_mut() {

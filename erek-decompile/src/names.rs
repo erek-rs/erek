@@ -1108,8 +1108,17 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
         | Op::TryGetGlobal { name, .. }
         | Op::StoreGlobal { name, .. }
         | Op::StoreGlobalRecord { name, .. }
-        | Op::TryStoreGlobal { name, .. } => Some(sym_str(module, *name)),
-        Op::DefineFunc { body, .. } => module.func(*body).map(|f| sym_str(module, f.name)),
+        | Op::TryStoreGlobal { name, .. }
+        | Op::EtsLoadByName { field: name, .. }
+        | Op::EtsStoreByName { field: name, .. }
+        | Op::EtsCallByName { method: name, .. } => Some(sym_str(module, *name)),
+        Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => module
+            .class(*class)
+            .and_then(|c| c.fields.get(field.index()))
+            .map(|fd| sym_str(module, fd.name)),
+        Op::DefineFunc { body, .. }
+        | Op::CallStatic { callee: body, .. }
+        | Op::CallVirt { callee: body, .. } => module.func(*body).map(|f| sym_str(module, f.name)),
         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
             module.func(cls.ctor).map(|f| sym_str(module, f.name))
         }

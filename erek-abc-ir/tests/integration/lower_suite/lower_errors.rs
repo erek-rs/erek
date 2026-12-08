@@ -1026,3 +1026,335 @@ fn explicit_lex_env_value_and_require_module_surface_typed_lower_errors() {
         Err(LowerError::RequireModule { func }) if func == f_req
     ));
 }
+
+#[test]
+fn static_arkts_dialect_and_all_28_static_ops_return_unsupported_instruction() {
+    use erek_abc::isa::{StaticBytecode, Version};
+    use erek_abc::static_builder::{StaticAbcBuilder, StaticType};
+    use erek_abc::{AccessFlags, Builder, Type, decode};
+    use erek_abc_ir::lower::{
+        LowerOptions, lower_module, lower_module_bodies, rewrite_file_owned, to_method_body,
+    };
+    use erek_ir::{
+        Block, BlockId, ClassData, ClassId, Dialect, EtsAsyncKind, FieldId, FunctionData, Inst,
+        Modifiers, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp,
+        Sym,
+    };
+
+    let dyn_ver = Version::new(12, 0, 6, 0);
+
+    // 1. `Dialect::StaticArkTS` module / function is rejected cleanly across
+    //    `lower_module`, `lower_function`, `rewrite_file_owned`, `lower_module_bodies`,
+    //    and `to_method_body` without panicking.
+    let mut static_mod = Module::with_dialect(Dialect::StaticArkTS);
+    let cls_sym = static_mod.sym.intern("Lcom/example/ETSGLOBAL;");
+    let fn_sym = static_mod.sym.intern("main");
+    let cid = ClassId::new(0);
+    let fid = FuncId::new(0);
+    let mut cls_data = ClassData::new(cls_sym, cls_sym);
+    cls_data.modifiers = Modifiers::PUBLIC;
+    cls_data.methods.push(fid);
+    static_mod.classes.push(cls_data);
+
+    let mut fn_data =
+        FunctionData::with_dialect(cid, fn_sym, FunctionKind::Function, Dialect::StaticArkTS);
+    fn_data.set_modifiers(Modifiers::PUBLIC | Modifiers::STATIC);
+    let entry = BlockId::new(0);
+    static_mod.blocks.push(Block {
+        preds: Vec::new(),
+        insts: vec![InstId::new(0)],
+    });
+    static_mod.insts.push(Inst {
+        op: Op::Return { value: None },
+        result: None,
+        block: entry,
+        loc: None,
+    });
+    fn_data.blocks.push(entry);
+    static_mod.functions.push(fn_data);
+
+    assert!(matches!(
+        lower_module(&static_mod, dyn_ver),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+    ));
+    assert!(matches!(
+        lower_function(&static_mod, fid),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+    ));
+
+    // Also reject a `Dialect::DynamicEcma` module carrying a `Dialect::StaticArkTS` function,
+    // and reject lowering/relocating against a `Dialect::Static` `.abc` file.
+    let mut mixed_mod = static_mod.clone();
+    mixed_mod.dialect = Dialect::DynamicEcma;
+    assert!(matches!(
+        lower_module(&mixed_mod, dyn_ver),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+    ));
+
+    let mut dyn_builder = Builder::new();
+    dyn_builder.set_api(12, "");
+    let g = dyn_builder.add_global_class();
+    let p = dyn_builder.create_proto(Type::Void, &[]);
+    let (ret_bc, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    dyn_builder.class_add_method(
+        g,
+        "main",
+        p,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        &ret_bc,
+        0,
+        3,
+    );
+    let dyn_file = decode(&dyn_builder.finalize().unwrap()).unwrap();
+
+    assert!(matches!(
+        rewrite_file_owned(&static_mod, dyn_file.clone(), LowerOptions::default()),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+    ));
+    assert!(matches!(
+        lower_module_bodies(&static_mod, &dyn_file, LowerOptions::default()),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+    ));
+
+    let mut dyn_only_mod = Module::new();
+    let dyn_fid = V2Builder::create_function(&mut dyn_only_mod, "main", FunctionKind::Function);
+    {
+        let mut b = V2Builder::new(&mut dyn_only_mod, dyn_fid);
+        b.emit_void(Op::Return { value: None });
+    }
+    let dyn_layout = lower_function(&dyn_only_mod, dyn_fid).expect("lower dynamic main");
+    assert!(matches!(
+        to_method_body(&static_mod, fid, &dyn_layout, &dyn_file),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == fid
+    ));
+
+    let mut sb = StaticAbcBuilder::new();
+    let scls = sb.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let sproto = sb.add_proto(StaticType::Void, &[]);
+    let sm = sb.add_method(
+        scls,
+        "main",
+        sproto,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    sb.method_set_body(sm, 0, 0, &[StaticBytecode::ReturnVoid])
+        .unwrap();
+    let static_file = decode(&sb.finalize().unwrap()).unwrap();
+    assert!(matches!(
+        to_method_body(&dyn_only_mod, dyn_fid, &dyn_layout, &static_file),
+        Err(LowerError::UnsupportedInstruction { func, .. }) if func == dyn_fid
+    ));
+
+    // 2. All 28 `Dialect::StaticArkTS` `Op` variants fail honestly in `isel`
+    //    with `LowerError::UnsupportedInstruction` naming `Op::<Variant>`.
+    let v0 = ValueId::new(0);
+    let target_cls = ClassId::new(0);
+    let target_field = FieldId::new(0);
+    let target_fn = FuncId::new(0);
+    let sym = Sym::new(0);
+    let static_ops: Vec<(&str, Op, bool)> = vec![
+        (
+            "StaticUnary",
+            Op::StaticUnary {
+                op: StaticUnOp::Neg,
+                ty: StaticScalarTy::I32,
+                src: v0,
+            },
+            true,
+        ),
+        (
+            "StaticBinary",
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: v0,
+                rhs: v0,
+            },
+            true,
+        ),
+        (
+            "StaticCompare",
+            Op::StaticCompare {
+                op: StaticCmpOp::Lt,
+                ty: StaticCmpTy::I32,
+                lhs: v0,
+                rhs: v0,
+            },
+            true,
+        ),
+        (
+            "StaticCast",
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I64,
+                src: v0,
+            },
+            true,
+        ),
+        (
+            "CheckCast",
+            Op::CheckCast {
+                val: v0,
+                target: target_cls,
+                non_null: false,
+            },
+            true,
+        ),
+        (
+            "StaticInstanceOf",
+            Op::StaticInstanceOf {
+                val: v0,
+                target: target_cls,
+            },
+            true,
+        ),
+        ("LoadType", Op::LoadType { class: target_cls }, true),
+        ("NewObject", Op::NewObject { class: target_cls }, true),
+        (
+            "NewArray",
+            Op::NewArray {
+                array_class: target_cls,
+                len: v0,
+            },
+            true,
+        ),
+        ("ArrayLen", Op::ArrayLen { arr: v0 }, true),
+        (
+            "LoadField",
+            Op::LoadField {
+                obj: v0,
+                class: target_cls,
+                field: target_field,
+            },
+            true,
+        ),
+        (
+            "StoreField",
+            Op::StoreField {
+                obj: v0,
+                class: target_cls,
+                field: target_field,
+                val: v0,
+            },
+            false,
+        ),
+        (
+            "LoadStaticField",
+            Op::LoadStaticField {
+                class: target_cls,
+                field: target_field,
+            },
+            true,
+        ),
+        (
+            "StoreStaticField",
+            Op::StoreStaticField {
+                class: target_cls,
+                field: target_field,
+                val: v0,
+            },
+            false,
+        ),
+        (
+            "LoadElem",
+            Op::LoadElem {
+                arr: v0,
+                idx: v0,
+                elem_ty: StaticElemTy::I32,
+            },
+            true,
+        ),
+        (
+            "StoreElem",
+            Op::StoreElem {
+                arr: v0,
+                idx: v0,
+                val: v0,
+                elem_ty: StaticElemTy::I32,
+            },
+            false,
+        ),
+        (
+            "CallStatic",
+            Op::CallStatic {
+                callee: target_fn,
+                args: Box::new([v0]),
+            },
+            true,
+        ),
+        (
+            "CallVirt",
+            Op::CallVirt {
+                callee: target_fn,
+                receiver: v0,
+                args: Box::new([]),
+            },
+            true,
+        ),
+        (
+            "EtsLoadByName",
+            Op::EtsLoadByName {
+                obj: v0,
+                field: sym,
+            },
+            true,
+        ),
+        (
+            "EtsStoreByName",
+            Op::EtsStoreByName {
+                obj: v0,
+                field: sym,
+                val: v0,
+            },
+            false,
+        ),
+        (
+            "EtsCallByName",
+            Op::EtsCallByName {
+                receiver: v0,
+                method: sym,
+                args: Box::new([]),
+            },
+            true,
+        ),
+        ("EtsNullCheck", Op::EtsNullCheck { val: v0 }, false),
+        (
+            "EtsEquals",
+            Op::EtsEquals {
+                strict: true,
+                lhs: v0,
+                rhs: v0,
+            },
+            true,
+        ),
+        ("EtsTypeOf", Op::EtsTypeOf { val: v0 }, true),
+        ("EtsIsTrue", Op::EtsIsTrue { val: v0 }, true),
+        ("EtsNullValue", Op::EtsNullValue, true),
+        ("EtsIsNullValue", Op::EtsIsNullValue { val: v0 }, true),
+        (
+            "EtsAsyncOp",
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Await,
+                arg: Some(v0),
+            },
+            true,
+        ),
+    ];
+    assert_eq!(static_ops.len(), 28);
+
+    for (name, op, has_res) in static_ops {
+        let (m, func) = lower_one_param(|b, _p| {
+            if has_res {
+                b.emit_val(op);
+            } else {
+                b.emit_void(op);
+            }
+        });
+        let err = lower_function(&m, func).unwrap_err();
+        let msg = unsupported_message(&err, func);
+        assert!(
+            msg.contains(&format!("Op::{name}")),
+            "expected UnsupportedInstruction naming Op::{name}, got {msg:?}"
+        );
+    }
+}

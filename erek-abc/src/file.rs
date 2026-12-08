@@ -3,7 +3,7 @@
 //! Replaces all C++ `libpandafile` reader FFI handles with bounds-checked
 //! cursor readers over `&[u8]`, supporting dynamic (`0.0.0.2`, `0.0.0.3`,
 //! `9.0.0.0`–`24.0.0.0`, 60-byte header) and static (`0.0.0.5` 64-byte header,
-//! `0.0.0.6` 72-byte header, `0.1.0.7` 72-byte / 60-byte header) containers.
+//! `0.0.0.6` 72-byte header, `0.1.0.7` 72-byte header) containers.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,9 @@ use crate::isa::Version;
 
 use crate::error::Error;
 use crate::string_pool::{StringId, StringPool};
-use crate::types::{Dialect, FileType, TypeId, field_encoding_to_type_id};
+use crate::types::{
+    Dialect, FileType, TypeId, field_encoding_to_type_id, static_field_encoding_to_type_id,
+};
 use crate::vendor_enums as sys;
 
 const MAGIC: [u8; 8] = *b"PANDA\0\0\0";
@@ -163,13 +165,81 @@ pub fn validate_checksum(data: &[u8]) -> bool {
 /// Validates magic, declared `file_size <= data.len()` (accepting trailing
 /// zero-alignment padding as well as exact-length buffers), and header table
 /// bounds across dynamic (`60B`) and static (`0.0.0.5` `64B`, `0.0.0.6` `72B`,
-/// `0.1.0.7` `60B`/`72B`) layouts.
+/// `0.1.0.7` `72B`) layouts.
 #[must_use]
 pub fn file_type(data: &[u8]) -> FileType {
     match AbcReader::open(data) {
         Ok(reader) => reader.file_type(),
         Err(_) => FileType::Invalid,
     }
+}
+
+/// Validate that a `Dialect::Static` container version lies within the pinned
+/// `static_core` `STATIC_MIN_VERSION_BYTES..=STATIC_VERSION_BYTES` range
+/// (`0.0.0.6`..=`0.1.0.7`), rejecting `0.0.0.5` with
+/// [`Error::StaticVersionBelowMinimum`].
+#[inline]
+pub(crate) fn check_static_decode_version(version: Version) -> Result<(), Error> {
+    let [min_a, min_b, min_c, min_d] = crate::isa::STATIC_MIN_VERSION_BYTES;
+    let minimum = Version::new(min_a, min_b, min_c, min_d);
+    let found_bytes = *version.as_bytes();
+    if found_bytes < crate::isa::STATIC_MIN_VERSION_BYTES
+        || found_bytes > crate::isa::STATIC_VERSION_BYTES
+    {
+        return Err(Error::StaticVersionBelowMinimum {
+            found: version,
+            minimum,
+        });
+    }
+    Ok(())
+}
+
+/// Read the exported class descriptors from a static (`0.0.0.6`, `0.1.0.7`)
+/// `.abc` header export table (`#63`).
+///
+/// Returns an empty vector for dynamic `.abc` containers or static containers
+/// with an empty export table, and returns
+/// [`Error::StaticVersionBelowMinimum`] on pre-`0.0.0.6` (`0.0.0.5`) static
+/// headers.
+pub fn inspect_exported_classes(data: &[u8]) -> Result<Vec<String>, Error> {
+    let reader = AbcReader::open(data)?;
+    if reader.file_type() == FileType::Static {
+        check_static_decode_version(reader.version())?;
+    }
+    let offsets = reader.exported_class_offsets()?;
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut utf16_scratch = Vec::with_capacity(64);
+    let mut out = Vec::with_capacity(offsets.len());
+    for class_off in offsets {
+        if class_off == 0 {
+            continue;
+        }
+        if let Some(decoded) = reader.read_string_item(class_off, &mut utf16_scratch) {
+            let s = match decoded {
+                DecodedString::Utf8Borrowed(b) => b.to_owned(),
+                DecodedString::Utf8Owned(o) => o,
+                DecodedString::LossyRaw { lossy, .. } => lossy,
+            };
+            out.push(s);
+        } else if let Some(raw) = reader.raw_cstr_at(class_off) {
+            out.push(String::from_utf8_lossy(raw).into_owned());
+        } else {
+            return Err(Error::InvalidOffset(class_off));
+        }
+    }
+    Ok(out)
+}
+
+/// Read the raw unpadded `0.1.0.7` export metadata blob (`has_metadata == 1`)
+/// from a static `.abc` header export table, if present (`#63`, `#69`).
+pub fn inspect_export_metadata(data: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let reader = AbcReader::open(data)?;
+    if reader.file_type() == FileType::Static {
+        check_static_decode_version(reader.version())?;
+    }
+    reader.export_metadata().map(|opt| opt.map(<[u8]>::to_vec))
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +385,7 @@ fn parse_and_validate_layout(
 
     let min_off = header_size as u32;
     let fsize = u64::from(file_size);
+    let logical_raw = &raw[..file_size as usize];
 
     if !check_table(foreign_off, foreign_size, 1, 1, min_off, fsize, false) {
         return Err(Error::Open("invalid foreign region in header".into()));
@@ -322,11 +393,35 @@ fn parse_and_validate_layout(
     if !check_table(class_idx_off, num_classes, 4, 4, min_off, fsize, false) {
         return Err(Error::Open("invalid class index table in header".into()));
     }
-    if header_size == STATIC_V6_V7_HEADER_SIZE
-        && ((export_elem_size == 1
-            && export_raw_size != u32::MAX
-            && !export_raw_size.is_multiple_of(4))
-            || !check_table(
+    if header_size == STATIC_V6_V7_HEADER_SIZE {
+        let export_ok = if export_elem_size == 1 {
+            // `>= 0.0.0.7` (`0.1.0.7`): `export_raw_size` is the exact byte
+            // length of `[flag: u32, ...]` where `MetadataItem` has 1-byte
+            // alignment (`static_core/libarkfile/file_item_container.cpp:882-908`).
+            if export_raw_size == 0 {
+                u64::from(export_off) <= fsize
+            } else if export_off < min_off || export_raw_size < 4 {
+                false
+            } else if let Some(end) = u64::from(export_off).checked_add(u64::from(export_raw_size))
+                && end <= fsize
+            {
+                let base = export_off as usize;
+                match read_u32_at(logical_raw, base) {
+                    Some(0) => (export_raw_size - 4).is_multiple_of(4),
+                    Some(1) => {
+                        export_raw_size >= 8
+                            && read_u32_at(logical_raw, base + 4).is_some_and(|meta_len| {
+                                meta_len <= export_raw_size - 8
+                                    && (export_raw_size - 8 - meta_len).is_multiple_of(4)
+                            })
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            check_table(
                 export_off,
                 export_raw_size,
                 export_elem_size,
@@ -334,18 +429,24 @@ fn parse_and_validate_layout(
                 min_off,
                 fsize,
                 true,
-            ))
-    {
-        return Err(Error::Open("invalid export table in static header".into()));
+            )
+        };
+        if !export_ok {
+            return Err(Error::Open("invalid export table in static header".into()));
+        }
     }
-    if !check_table(lnp_idx_off, num_lnps, 4, 4, min_off, fsize, false) {
+    // In `>= 0.0.0.7` (`export_elem_size == 1`), `literalarray_idx_off`,
+    // `index_section_off`, and `lnp_idx_off` follow `export_table_off +
+    // export_raw_size` directly without 4-byte padding when `meta_len % 4 != 0`.
+    let tail_align = if export_elem_size == 1 { 1 } else { 4 };
+    if !check_table(lnp_idx_off, num_lnps, 4, tail_align, min_off, fsize, false) {
         return Err(Error::Open("invalid lnp index table in header".into()));
     }
     if !check_table(
         literalarray_idx_off,
         num_literalarrays,
         4,
-        4,
+        tail_align,
         min_off,
         fsize,
         true,
@@ -358,7 +459,7 @@ fn parse_and_validate_layout(
         index_section_off,
         num_indexes,
         INDEX_HEADER_BYTE_SIZE,
-        4,
+        tail_align,
         min_off,
         fsize,
         false,
@@ -419,14 +520,8 @@ impl<'a> AbcReader<'a> {
         let header = match version.as_bytes() {
             [0, 0, 0, 5] => parse_and_validate_layout(raw, STATIC_V5_HEADER_SIZE, 0)?,
             [0, 0, 0, 6] => parse_and_validate_layout(raw, STATIC_V6_V7_HEADER_SIZE, 4)?,
-            [0, 1, 0, 7] => {
-                // Real HarmonyOS 7.0 `0.1.0.7` containers use a 72-byte header
-                // (`export_raw_size` in bytes); synthetic L1 fixtures built by
-                // patching `12..16` on a 60-byte dynamic header fall back cleanly.
-                match parse_and_validate_layout(raw, STATIC_V6_V7_HEADER_SIZE, 1) {
-                    Ok(h) => h,
-                    Err(_) => parse_and_validate_layout(raw, BASE_HEADER_SIZE, 0)?,
-                }
+            _ if Dialect::is_static_version(version) => {
+                parse_and_validate_layout(raw, STATIC_V6_V7_HEADER_SIZE, 1)?
             }
             _ => parse_and_validate_layout(raw, BASE_HEADER_SIZE, 0)?,
         };
@@ -434,6 +529,7 @@ impl<'a> AbcReader<'a> {
         let fsize = header.file_size as usize;
         let data = &raw[..fsize];
         let fsize_u64 = u64::from(header.file_size);
+        let require_subtable_align4 = header.export_elem_size != 1;
 
         let mut index_regions = Vec::with_capacity(header.num_indexes as usize);
         let base_ih = header.index_section_off as usize;
@@ -459,7 +555,10 @@ impl<'a> AbcReader<'a> {
                     let Some(bytes) = u64::from(count).checked_mul(4) else {
                         return false;
                     };
-                    if bytes > fsize_u64 || !off.is_multiple_of(4) {
+                    if bytes > fsize_u64
+                        || u64::from(off) > fsize_u64 - bytes
+                        || (require_subtable_align4 && !off.is_multiple_of(4))
+                    {
                         return false;
                     }
                 }
@@ -614,11 +713,16 @@ impl<'a> AbcReader<'a> {
         if self.header.num_literalarrays == u32::MAX {
             return false;
         }
+        let align = if self.header.export_elem_size == 1 {
+            1
+        } else {
+            4
+        };
         check_table(
             self.header.literalarray_idx_off,
             self.header.num_literalarrays,
             4,
-            4,
+            align,
             self.header.header_size,
             u64::from(self.header.file_size),
             false,
@@ -638,6 +742,163 @@ impl<'a> AbcReader<'a> {
             }
         }
         out
+    }
+
+    #[inline]
+    pub fn literal_array_off_by_idx(&self, index: u32) -> Option<u32> {
+        if !self.has_valid_literalarray_table() || index >= self.header.num_literalarrays {
+            return None;
+        }
+        let pos = (self.header.literalarray_idx_off as usize) + (index as usize) * 4;
+        let off = read_u32_at(self.data, pos)?;
+        (off != ABSENT_OFFSET && off > self.header.header_size && (off as usize) < self.data.len())
+            .then_some(off)
+    }
+
+    /// Parse and validate the static export table (`0.0.0.6` entry-count layout
+    /// vs. `0.1.0.7` `[has_metadata: u32, ...]` byte-size layout), returning
+    /// the raw `u32` class offsets listed in the export table.
+    pub fn exported_class_offsets(&self) -> Result<Vec<u32>, Error> {
+        if self.header.header_size != STATIC_V6_V7_HEADER_SIZE as u32
+            || self.header.export_raw_size == 0
+            || self.header.export_raw_size == ABSENT_OFFSET
+        {
+            return Ok(Vec::new());
+        }
+        let base = self.header.export_off as usize;
+        if self.header.export_elem_size == 4 {
+            // `0.0.0.6`: `export_raw_size` is entry count (`N * 4` bytes).
+            let count = self.header.export_raw_size as usize;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = read_u32_at(self.data, base + i * 4).ok_or_else(|| Error::Malformed {
+                    field: "export_table",
+                    context: "truncated 0.0.0.6 export table".into(),
+                })?;
+                out.push(off);
+            }
+            return Ok(out);
+        }
+
+        // `0.1.0.7`: `export_raw_size` is byte size.
+        let byte_size = self.header.export_raw_size as usize;
+        if byte_size < 4 {
+            return Err(Error::Malformed {
+                field: "export_table",
+                context: format!("0.1.0.7 export table byte size {byte_size} < 4"),
+            });
+        }
+        let has_meta = read_u32_at(self.data, base).ok_or_else(|| Error::Malformed {
+            field: "export_table",
+            context: "truncated 0.1.0.7 export table header".into(),
+        })?;
+        let (offs_start, offs_end) = match has_meta {
+            0 => (base + 4, base + byte_size),
+            1 => {
+                if byte_size < 8 {
+                    return Err(Error::Malformed {
+                        field: "export_table",
+                        context: format!("0.1.0.7 metadata export table byte size {byte_size} < 8"),
+                    });
+                }
+                let meta_len = read_u32_at(self.data, base + 4).ok_or_else(|| Error::Malformed {
+                    field: "export_table",
+                    context: "truncated 0.1.0.7 export metadata length".into(),
+                })? as usize;
+                let Some(payload_avail) = byte_size.checked_sub(8) else {
+                    return Err(Error::Malformed {
+                        field: "export_table",
+                        context: "0.1.0.7 export table underflow".into(),
+                    });
+                };
+                if meta_len > payload_avail || !(payload_avail - meta_len).is_multiple_of(4) {
+                    return Err(Error::Malformed {
+                        field: "export_table",
+                        context: format!(
+                            "0.1.0.7 export table meta_len {meta_len} invalid for size {byte_size}"
+                        ),
+                    });
+                }
+                (base + 8, base + byte_size - meta_len)
+            }
+            other => {
+                return Err(Error::Malformed {
+                    field: "export_table",
+                    context: format!("invalid 0.1.0.7 export table has_metadata flag {other}"),
+                });
+            }
+        };
+        if !(offs_end - offs_start).is_multiple_of(4) {
+            return Err(Error::Malformed {
+                field: "export_table",
+                context: "unaligned 0.1.0.7 export class offset region".into(),
+            });
+        }
+        let count = (offs_end - offs_start) / 4;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off =
+                read_u32_at(self.data, offs_start + i * 4).ok_or_else(|| Error::Malformed {
+                    field: "export_table",
+                    context: "truncated 0.1.0.7 export class entry".into(),
+                })?;
+            out.push(off);
+        }
+        Ok(out)
+    }
+
+    /// Return the raw unpadded `0.1.0.7` export metadata slice (`has_metadata == 1`),
+    /// or `Ok(None)` when no metadata blob is present.
+    pub fn export_metadata(&self) -> Result<Option<&'a [u8]>, Error> {
+        if self.header.header_size != STATIC_V6_V7_HEADER_SIZE as u32
+            || self.header.export_elem_size != 1
+            || self.header.export_raw_size == 0
+        {
+            return Ok(None);
+        }
+        let base = self.header.export_off as usize;
+        let byte_size = self.header.export_raw_size as usize;
+        let has_meta = read_u32_at(self.data, base).ok_or_else(|| Error::Malformed {
+            field: "export_table",
+            context: "truncated 0.1.0.7 export table header".into(),
+        })?;
+        match has_meta {
+            0 => Ok(None),
+            1 => {
+                if byte_size < 8 {
+                    return Err(Error::Malformed {
+                        field: "export_table",
+                        context: format!("0.1.0.7 metadata export table byte size {byte_size} < 8"),
+                    });
+                }
+                let meta_len = read_u32_at(self.data, base + 4).ok_or_else(|| Error::Malformed {
+                    field: "export_table",
+                    context: "truncated 0.1.0.7 export metadata length".into(),
+                })? as usize;
+                let payload_avail = byte_size - 8;
+                if meta_len > payload_avail || !(payload_avail - meta_len).is_multiple_of(4) {
+                    return Err(Error::Malformed {
+                        field: "export_table",
+                        context: format!(
+                            "0.1.0.7 export table meta_len {meta_len} invalid for size {byte_size}"
+                        ),
+                    });
+                }
+                let start = base + byte_size - meta_len;
+                let end = base + byte_size;
+                self.data
+                    .get(start..end)
+                    .map(Some)
+                    .ok_or_else(|| Error::Malformed {
+                        field: "export_table",
+                        context: "truncated 0.1.0.7 export metadata payload".into(),
+                    })
+            }
+            other => Err(Error::Malformed {
+                field: "export_table",
+                context: format!("invalid 0.1.0.7 export table has_metadata flag {other}"),
+            }),
+        }
     }
 
     /// Check whether `array_off` overlaps any top-level header table
@@ -732,12 +993,67 @@ impl<'a> AbcReader<'a> {
             .filter(|&off| off != ABSENT_OFFSET)
     }
 
+    /// Resolve a 16-bit field index relative to `context_off`, mapping
+    /// `u32::MAX` to `None`.
+    #[inline]
+    pub fn resolve_field_index(&self, context_off: u32, idx: u16) -> Option<u32> {
+        let reg = self.find_region(context_off)?;
+        self.read_region_table(reg.field_idx_off, reg.field_idx_size, idx)
+            .filter(|&off| off != ABSENT_OFFSET)
+    }
+
     /// Resolve a 16-bit proto index relative to `context_off` (returns raw
     /// entry including `u32::MAX` when valid, or `None` if OOB / no region).
     #[inline]
     pub fn resolve_proto_index_raw(&self, context_off: u32, idx: u16) -> Option<u32> {
         let reg = self.find_region(context_off)?;
         self.read_region_table(reg.proto_idx_off, reg.proto_idx_size, idx)
+    }
+
+    fn collect_region_subtable(&self, pick: impl Fn(&IndexRegion) -> (u32, u32)) -> Vec<u32> {
+        let fsize = u64::from(self.header.file_size);
+        let min_off = self.header.header_size;
+        let mut out = Vec::new();
+        for reg in &self.index_regions {
+            let (off, count) = pick(reg);
+            if count == 0 || count == ABSENT_OFFSET {
+                continue;
+            }
+            let byte_len = u64::from(count) * 4;
+            if u64::from(off) > fsize || byte_len > fsize || u64::from(off) > fsize - byte_len {
+                continue;
+            }
+            let base = off as usize;
+            for i in 0..(count as usize) {
+                if let Some(entry) = read_u32_at(self.data, base + i * 4)
+                    && entry != ABSENT_OFFSET
+                    && entry > min_off
+                {
+                    out.push(entry);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Sorted, deduplicated class/type offsets (`> header_size`) across all
+    /// `IndexHeader::class_idx` subtables (`N20`-deterministic ascending order).
+    pub fn all_region_class_offsets(&self) -> Vec<u32> {
+        self.collect_region_subtable(|r| (r.class_idx_off, r.class_idx_size))
+    }
+
+    /// Sorted, deduplicated method offsets (`> header_size`) across all
+    /// `IndexHeader::method_idx` subtables (`N20`-deterministic ascending order).
+    pub fn all_region_method_offsets(&self) -> Vec<u32> {
+        self.collect_region_subtable(|r| (r.method_idx_off, r.method_idx_size))
+    }
+
+    /// Sorted, deduplicated field offsets (`> header_size`) across all
+    /// `IndexHeader::field_idx` subtables (`N20`-deterministic ascending order).
+    pub fn all_region_field_offsets(&self) -> Vec<u32> {
+        self.collect_region_subtable(|r| (r.field_idx_off, r.field_idx_size))
     }
 
     // -- StringItem Decoding (`GetStringData` + `ConvertMUtf8ToUtf16Pair`) --
@@ -987,21 +1303,32 @@ impl<'a> AbcReader<'a> {
         // both `class_idx_` and `type_idx_` and throws if out of region bounds.
         let _class_off = self.resolve_class_index_raw(field_off, class_idx)?;
         let type_raw = self.resolve_class_index_raw(field_off, type_idx)?;
-        let type_id = field_encoding_to_type_id(type_raw);
+        let type_id = if self.file_type == FileType::Static {
+            static_field_encoding_to_type_id(type_raw)
+        } else {
+            field_encoding_to_type_id(type_raw)
+        };
         let is_external = self.is_external(field_off);
 
         if is_external {
+            let (access_flags, byte_size) = if self.file_type == FileType::Static {
+                let flags = read_uleb128(&mut sp)?;
+                (flags, (start_sp.len() - sp.len()) as u32)
+            } else {
+                (0, 8)
+            };
             return Some(RawField {
                 offset: field_off,
+                class_idx,
                 name_off,
                 type_id,
                 type_off: type_raw,
-                access_flags: 0,
+                access_flags,
                 is_external: true,
                 raw_value: None,
                 annotations: Vec::new(),
                 runtime_annotations: Vec::new(),
-                byte_size: 8,
+                byte_size,
             });
         }
 
@@ -1046,6 +1373,7 @@ impl<'a> AbcReader<'a> {
 
         Some(RawField {
             offset: field_off,
+            class_idx,
             name_off,
             type_id,
             type_off: type_raw,
@@ -1062,7 +1390,7 @@ impl<'a> AbcReader<'a> {
     pub fn open_method(&self, method_off: u32) -> Option<RawMethod> {
         let start_sp = self.get_span(method_off)?;
         let mut sp = start_sp;
-        let _class_idx = read_u16_le(&mut sp)?;
+        let class_idx = read_u16_le(&mut sp)?;
         let proto_idx = read_u16_le(&mut sp)?;
         let name_off = read_u32_le(&mut sp)?;
         let access_flags = read_uleb128(&mut sp)?;
@@ -1072,6 +1400,7 @@ impl<'a> AbcReader<'a> {
             let byte_size = (start_sp.len() - sp.len()) as u32;
             return Some(RawMethod {
                 offset: method_off,
+                class_idx,
                 proto_idx,
                 name_off,
                 access_flags,
@@ -1108,6 +1437,7 @@ impl<'a> AbcReader<'a> {
 
         Some(RawMethod {
             offset: method_off,
+            class_idx,
             proto_idx,
             name_off,
             access_flags,
@@ -1147,6 +1477,11 @@ impl<'a> AbcReader<'a> {
     /// or its shorty stream is truncated, `open_proto` returns `None`, which
     /// callers map to `Error::UnknownTypeId(0xFF)` on return-type read.
     pub fn open_proto(&self, proto_off: u32) -> Option<RawProto<'a>> {
+        let ref_code = if self.file_type == FileType::Static {
+            crate::isa::STATIC_TYPE_ID_REFERENCE
+        } else {
+            TypeId::Reference as u8
+        };
         let mut sp = self.get_span(proto_off)?;
         let mut shorty = Vec::with_capacity(4);
         let mut num_ref = 0usize;
@@ -1159,7 +1494,7 @@ impl<'a> AbcReader<'a> {
                 break;
             }
             shorty.push(elem);
-            if elem == (TypeId::Reference as u8) {
+            if elem == ref_code {
                 num_ref += 1;
             }
             elem_num += 1;
@@ -1535,6 +1870,7 @@ impl RawFieldValue {
 
 pub(crate) struct RawField {
     pub offset: u32,
+    pub class_idx: u16,
     pub name_off: u32,
     pub type_id: TypeId,
     pub type_off: u32,
@@ -1548,6 +1884,7 @@ pub(crate) struct RawField {
 
 pub(crate) struct RawMethod {
     pub offset: u32,
+    pub class_idx: u16,
     pub proto_idx: u16,
     pub name_off: u32,
     pub access_flags: u32,

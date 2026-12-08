@@ -8,19 +8,20 @@
 
 | Path | Contents & Ownership |
 | :--- | :--- |
-| `vendor/UPSTREAM.toml` | Pinned upstream repository URL, release tag/commit (`OpenHarmony-v7.0-Release`), and per-file SHA-256 manifest |
-| `vendor/arkcompiler_runtime_core/` | Read-only upstream C++/YAML snapshot (`281` files); **never hand-edit** |
+| `vendor/UPSTREAM.toml` | Pinned upstream repository URL, release tag/commit (`OpenHarmony-v7.0-Release`), dynamic `[files]` SHA-256 manifest, and independent `[static_core]` + `[static_core.files]` SHA-256 manifest |
+| `vendor/arkcompiler_runtime_core/` | Read-only upstream dynamic C++/YAML snapshot (`281` files); **never hand-edit** |
+| `vendor/static_core/` | Read-only upstream `static_core` + `ets` YAML/generator spec snapshot (`9` files, zero C/C++); **never hand-edit** |
 | `vendor/shim/` | Minimal cross-platform C++ shims (`platform_compat.h`, `utils/logger.h` silent sink + `FATAL` exception throw, `utils/span.h` release-checked `Span<T>`, `securec.h` hardened `memcpy_s`) |
 | `vendor/generated/` | Pre-generated upstream C++ ISA/version headers + `file_bridge_enum_checks.h` (`109` C++17 `static_assert`s) |
 | `oracles/abc-cpp/erek-abc-isa-sys/` | Excluded C++17 ISA FFI bridge (`bridge/generated/`, `src/generated/bindings.rs`) |
 | `oracles/abc-cpp/erek-abc-file-sys/` | Excluded C++17 `libpandafile` FFI bridge (`src/generated/bindings.rs`, `src/generated/enum_bindings.rs`) |
 | `oracles/abc-cpp/abc-cpp-oracle/tests/generated/` | Pre-generated C++ differential oracle decoder (`oracle_decode.rs`) |
-| `erek-abc/src/isa/generated/` | Pre-generated pure-Rust `Bytecode` model (`bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), and `.abc` version table (`version_table.rs`) |
+| `erek-abc/src/isa/generated/` | Pre-generated pure-Rust dynamic `Bytecode` model (`bytecode.rs`), isolated ArkTS 1.2 `StaticBytecode` model (`static_bytecode.rs`), `0.0.0.2` translator (`legacy_table.rs`), and `.abc` version table (`version_table.rs`) |
 | `erek-abc/src/generated/`, `erek-abc/src/pandasm/generated/` | Pre-generated pure-Rust upstream enum/flag constants (`vendor_enums.rs`) and `pandasm` mnemonic constructor table (`insn_ctor.rs`) |
 | `vendor/hermes/v{84,85,89,90,94,96,98,99}/`, `vendor/hermes/UPSTREAM.toml` | Verbatim MIT-licensed upstream Hermes header/def snapshots (`BytecodeList.def`, `Builtins.def`, `BytecodeFileFormat.h`, `BytecodeVersion.h`, `StringKind.h`, `DebugInfo.h`, `RegexBytecode.h`, `SHLocals.h`, `LICENSE`) and SHA-256 manifest; **never hand-edit** |
 | `erek-hbc/src/isa/generated/`, `erek-hbc/spec/overlay.toml` | Pre-generated pure-Rust `v84`–`v99` `HbcOp` (`202` ops) / `HbcBuiltin` (`66` builtins) decode/encode tables and crate-owned semantic overlay verified by `vendor-gen.py` |
-| `vendor/ohos-sdk/`, `erek-model-ohos/src/generated/` | Apache-2.0 `openharmony/interface_sdk-js` (`OpenHarmony-v7.0-Release`) per-file SHA-256 manifest (`UPSTREAM.toml`), extracted compact structural surface (`surface.json`), declarative semantic archetypes + clean-room `@hms.*` overlay (`semantics.toml`), and pre-generated pure-Rust SDK alias/factory/property/Promise/ArkUI/summary tables (`sdk_tables.rs`, `#130`) |
-| `scripts/vendor-gen.py`, `scripts/panda_codegen.py`, `scripts/hermes_codegen.py`, `scripts/ohos_sdk_codegen.py` | Zero-recursion pure-Python offline maintenance & YAML/def/`.d.ts` codegen tools (`sync`, `codegen`, `verify` — zero Ruby, zero `bindgen`, zero `node`/`tsc`) |
+| `vendor/ohos-sdk/`, `erek-model-ohos/src/generated/` | Apache-2.0 `openharmony/interface_sdk-js` (`OpenHarmony-v7.0-Release`) per-file SHA-256 manifest (`UPSTREAM.toml`), extracted compact structural surface (`surface.json`), declarative semantic archetypes + clean-room `@hms.*` overlay (`semantics.toml`), and pre-generated pure-Rust SDK alias/factory/property/Promise/ArkUI/summary tables (`sdk_tables.rs`, `arkui_tables.rs`, `#130`, `#35`) |
+| `scripts/vendor-gen.py`, `scripts/panda_codegen.py`, `scripts/panda_static_codegen.py`, `scripts/hermes_codegen.py`, `scripts/ohos_sdk_codegen.py` | Zero-recursion pure-Python offline maintenance & YAML/def/`.d.ts` codegen tools (`sync`, `codegen`, `verify` — zero Ruby, zero `bindgen`, zero `node`/`tsc`) |
 
 ---
 

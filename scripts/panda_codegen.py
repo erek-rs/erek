@@ -200,7 +200,17 @@ def parse_simple_yaml(path: pathlib.Path) -> Dict[str, Any]:
 
         top_indent, top_obj, top_key = stack[-1]
         if top_key is not None:
-            new_c: Any = [] if content.startswith("- ") else {}
+            if content.startswith("- "):
+                new_c: Any = []
+            elif YAML_KEY_RE.match(content):
+                new_c = {}
+            else:
+                val, idx = consume_yaml_plain_continuation(
+                    raw_lines, idx + 1, top_indent, content
+                )
+                top_obj[top_key] = val
+                stack[-1] = (top_indent, top_obj, None)
+                continue
             top_obj[top_key] = new_c
             stack[-1] = (top_indent, top_obj, None)
             stack.append((indent, new_c, None))

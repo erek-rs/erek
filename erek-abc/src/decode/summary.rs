@@ -15,14 +15,14 @@ use crate::file::{
 };
 use crate::literal::{LiteralWalkError, RawLiteralElem, walk_raw_literal_array};
 use crate::model::MethodHandleType;
-use crate::types::{AnnotationValueType, Dialect, Type, TypeId};
+use crate::types::{AnnotationValueType, Dialect, Type, TypeId, type_id_from_shorty};
 
 use super::items::read_annotation_array_from_elem;
 use super::{
     ABSENT, ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR, JSON_FILE_CONTENT_FIELD,
     MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, SCOPE_NAMES_FIELD,
     TYPE_SUMMARY_OFFSET_FIELD, check_supported_dialect, decode_function_kind_from_flags,
-    decode_source_lang, is_plausible_literal_array_offset, legacy_literalarray_table,
+    decode_source_lang_for, is_plausible_literal_array_offset, legacy_literalarray_table,
     probe_literal_array_valid,
 };
 
@@ -408,11 +408,15 @@ fn inspect_summary_with_reader(
 ) -> Result<FileSummary, Error> {
     let version = reader.version();
     let file_type = reader.file_type();
-    let dialect = if verify {
-        check_supported_dialect(file_type, version)?
-    } else {
-        Dialect::from_header(file_type, version).unwrap_or(Dialect::DynamicModern)
-    };
+    let dialect = check_supported_dialect(file_type, version)?;
+    if dialect == Dialect::Static {
+        let export_offs = reader.exported_class_offsets()?;
+        for off in export_offs {
+            if off != 0 && reader.get_span(off).is_none() {
+                return Err(Error::InvalidOffset(off));
+            }
+        }
+    }
     let legacy = dialect == Dialect::DynamicLegacy;
     let legacy_lit_table = if legacy {
         legacy_literalarray_table(reader.bytes())
@@ -428,9 +432,11 @@ fn inspect_summary_with_reader(
     let mut initial_entities = CompactU32Set::default();
     let mut valid_method_names = CompactU32Set::default();
     let num_classes = reader.num_classes();
-    type StagedSummaryClass<'a> = (u32, Option<(RawClass<'a>, Vec<RawField>, Vec<RawMethod>)>);
+    type StagedSummaryClass<'a> = (u32, Option<RawClass<'a>>, Vec<RawField>, Vec<RawMethod>);
     let mut staged_summary_classes: Vec<StagedSummaryClass<'_>> =
         Vec::with_capacity(num_classes.min((size / 4) as usize));
+    let mut class_off_to_staged: HashMap<u32, usize> = HashMap::new();
+    let mut ext_sym_to_staged: HashMap<SymId, usize> = HashMap::new();
 
     for i in 0..num_classes {
         let class_off = reader.class_off_by_idx(i).unwrap_or(ABSENT);
@@ -438,10 +444,13 @@ fn inspect_summary_with_reader(
             return Err(Error::InvalidOffset(class_off));
         }
         if reader.is_external(class_off) {
-            if strings.intern_offset_lossy(reader, class_off) {
+            if let Some(sym) = strings.intern_offset_lossy_sym(reader, class_off) {
                 initial_entities.insert(class_off);
+                let sidx = staged_summary_classes.len();
+                class_off_to_staged.insert(class_off, sidx);
+                ext_sym_to_staged.entry(sym).or_insert(sidx);
+                staged_summary_classes.push((class_off, None, Vec::new(), Vec::new()));
             }
-            staged_summary_classes.push((class_off, None));
             continue;
         }
         let raw_cls = reader
@@ -470,7 +479,99 @@ fn inspect_summary_with_reader(
                 initial_entities.insert(fl.offset);
             }
         }
-        staged_summary_classes.push((class_off, Some((raw_cls, raw_fields, raw_methods))));
+        let sidx = staged_summary_classes.len();
+        class_off_to_staged.insert(class_off, sidx);
+        staged_summary_classes.push((class_off, Some(raw_cls), raw_fields, raw_methods));
+    }
+
+    if dialect == Dialect::Static {
+        let ensure_ext_class = |owner_off: u32,
+                                staged: &mut Vec<StagedSummaryClass<'_>>,
+                                off_map: &mut HashMap<u32, usize>,
+                                sym_map: &mut HashMap<SymId, usize>,
+                                init_ents: &mut CompactU32Set,
+                                ss: &mut SummaryStrings|
+         -> Option<usize> {
+            if let Some(&idx) = off_map.get(&owner_off) {
+                return Some(idx);
+            }
+            if !reader.is_external(owner_off) {
+                return None;
+            }
+            let sym = ss.intern_offset_lossy_sym(reader, owner_off)?;
+            init_ents.insert(owner_off);
+            if let Some(&existing) = sym_map.get(&sym) {
+                off_map.insert(owner_off, existing);
+                return Some(existing);
+            }
+            let sidx = staged.len();
+            staged.push((owner_off, None, Vec::new(), Vec::new()));
+            off_map.insert(owner_off, sidx);
+            sym_map.insert(sym, sidx);
+            Some(sidx)
+        };
+
+        for class_off in reader.all_region_class_offsets() {
+            if reader.is_external(class_off) {
+                let _ = ensure_ext_class(
+                    class_off,
+                    &mut staged_summary_classes,
+                    &mut class_off_to_staged,
+                    &mut ext_sym_to_staged,
+                    &mut initial_entities,
+                    &mut strings,
+                );
+            }
+        }
+
+        for field_off in reader.all_region_field_offsets() {
+            if !reader.is_external(field_off) {
+                continue;
+            }
+            let raw_f = reader
+                .open_field(field_off)
+                .ok_or(Error::InvalidOffset(field_off))?;
+            if raw_f.name_off != ABSENT && strings.intern_offset_lossy(reader, raw_f.name_off) {
+                initial_entities.insert(raw_f.offset);
+            }
+            if let Some(owner_off) = reader.resolve_class_index(field_off, raw_f.class_idx)
+                && let Some(sidx) = ensure_ext_class(
+                    owner_off,
+                    &mut staged_summary_classes,
+                    &mut class_off_to_staged,
+                    &mut ext_sym_to_staged,
+                    &mut initial_entities,
+                    &mut strings,
+                )
+            {
+                staged_summary_classes[sidx].2.push(raw_f);
+            }
+        }
+
+        for method_off in reader.all_region_method_offsets() {
+            if !reader.is_external(method_off) {
+                continue;
+            }
+            let raw_m = reader
+                .open_method(method_off)
+                .ok_or(Error::InvalidOffset(method_off))?;
+            if strings.intern_method_name(reader, raw_m.name_off) {
+                valid_method_names.insert(raw_m.offset);
+                initial_entities.insert(raw_m.offset);
+            }
+            if let Some(owner_off) = reader.resolve_class_index(method_off, raw_m.class_idx)
+                && let Some(sidx) = ensure_ext_class(
+                    owner_off,
+                    &mut staged_summary_classes,
+                    &mut class_off_to_staged,
+                    &mut ext_sym_to_staged,
+                    &mut initial_entities,
+                    &mut strings,
+                )
+            {
+                staged_summary_classes[sidx].3.push(raw_m);
+            }
+        }
     }
 
     // Pass 2: stream classes, methods, fields, and annotations with zero retention.
@@ -486,8 +587,8 @@ fn inspect_summary_with_reader(
     let mut lnp_budget = crate::debug::initial_lnp_budget(size);
     let mut lit_probe_cache: HashMap<u32, bool> = HashMap::new();
 
-    for (class_off, parsed_opt) in staged_summary_classes {
-        let Some((raw_cls, raw_fields, raw_methods)) = parsed_opt else {
+    for (class_off, raw_cls_opt, raw_fields, raw_methods) in staged_summary_classes {
+        let Some(raw_cls) = raw_cls_opt else {
             if let Some(desc_sym) = strings.intern_offset_lossy_sym(reader, class_off) {
                 if classes.contains_key(&desc_sym) {
                     let dup = strings.resolve_utf8(desc_sym).unwrap_or("?").to_owned();
@@ -496,13 +597,53 @@ fn inspect_summary_with_reader(
                         context: format!("duplicate class descriptor {dup:?}"),
                     });
                 }
-                classes.insert(
-                    desc_sym,
-                    ClassSummary {
-                        is_external: true,
-                        ..ClassSummary::default()
-                    },
-                );
+                let mut cls_summary = ClassSummary {
+                    is_external: true,
+                    ..ClassSummary::default()
+                };
+                for raw_m in &raw_methods {
+                    inspect_method_item(
+                        reader,
+                        raw_data,
+                        raw_m,
+                        class_off,
+                        None,
+                        dialect,
+                        legacy_lit_table,
+                        &valid_method_names,
+                        &initial_entities,
+                        &mut extra_entities,
+                        &mut strings,
+                        &mut referenced_literal_offsets,
+                        &mut ann_nested_raw_targets,
+                        &mut ann_visiting,
+                        &mut ann_verified,
+                        &mut lnp_budget,
+                        &mut lit_probe_cache,
+                        &mut cls_summary,
+                    )?;
+                }
+                for raw_f in &raw_fields {
+                    inspect_field_item(
+                        reader,
+                        raw_f,
+                        dialect,
+                        desc_sym,
+                        false,
+                        false,
+                        &initial_entities,
+                        &mut strings,
+                        &mut module_data_offsets,
+                        &mut scope_names_offsets,
+                        &mut phase_blob_offsets,
+                        &mut ann_nested_raw_targets,
+                        &mut ann_visiting,
+                        &mut ann_verified,
+                        &mut lit_probe_cache,
+                    )?;
+                    cls_summary.fields += 1;
+                }
+                classes.insert(desc_sym, cls_summary);
             }
             continue;
         };
@@ -524,7 +665,7 @@ fn inspect_summary_with_reader(
                 context: format!("class {desc_text}"),
             });
         }
-        decode_source_lang(raw_cls.source_lang)?;
+        decode_source_lang_for(raw_cls.source_lang, dialect)?;
         let is_mod_rec_cls = strings.resolve_utf8(desc_sym) == Some(ES_MODULE_RECORD_DESCRIPTOR);
         let is_scope_rec_cls =
             strings.resolve_utf8(desc_sym) == Some(ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
@@ -561,6 +702,7 @@ fn inspect_summary_with_reader(
             inspect_field_item(
                 reader,
                 raw_f,
+                dialect,
                 desc_sym,
                 is_mod_rec_cls,
                 is_scope_rec_cls,
@@ -719,13 +861,24 @@ fn inspect_method_item(
     if dialect != Dialect::Static {
         decode_function_kind_from_flags(raw_m.access_flags)?;
     }
-    decode_source_lang(raw_m.source_lang)?;
+    decode_source_lang_for(raw_m.source_lang, dialect)?;
 
     let mut code_size = 0u32;
     if let Some(code_off) = raw_m.code_off {
         cls_summary.methods_with_body += 1;
-        if dialect != Dialect::Static {
-            let (insns, csize) = inspect_code_at(
+        let (insns, csize) = if dialect == Dialect::Static {
+            inspect_static_code_at(
+                reader,
+                raw_data,
+                method_off,
+                code_off,
+                initial_entities,
+                extra_entities,
+                strings,
+                referenced_literal_offsets,
+            )?
+        } else {
+            inspect_code_at(
                 reader,
                 raw_data,
                 method_off,
@@ -736,14 +889,14 @@ fn inspect_method_item(
                 extra_entities,
                 strings,
                 referenced_literal_offsets,
-            )?;
-            cls_summary.instructions_decoded += insns;
-            code_size = csize;
-        }
+            )?
+        };
+        cls_summary.instructions_decoded += insns;
+        code_size = csize;
     }
 
     if let Some(proto_off) = reader.method_proto_off(raw_m) {
-        inspect_proto_types(reader, proto_off, initial_entities)?;
+        inspect_proto_types(reader, proto_off, dialect, initial_entities, strings)?;
     }
 
     for list in [
@@ -981,6 +1134,138 @@ fn inspect_code_at(
     Ok((insn_count, raw_insns.len() as u32))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming static code inspector resolves operands directly into summary sets without allocating MethodBody"
+)]
+fn inspect_static_code_at(
+    reader: &AbcReader<'_>,
+    raw_data: &[u8],
+    method_off: u32,
+    code_off: u32,
+    initial_entities: &CompactU32Set,
+    extra_entities: &mut CompactU32Set,
+    strings: &mut SummaryStrings,
+    referenced_literal_offsets: &mut CompactU32Set,
+) -> Result<(usize, u32), Error> {
+    let raw_code = reader
+        .open_code(code_off)
+        .ok_or(Error::InvalidOffset(code_off))?;
+    let raw_insns = raw_code.instructions;
+
+    let decoded = crate::isa::decode_static(raw_insns).map_err(|source| Error::BytecodeDecode {
+        method_offset: method_off,
+        source,
+    })?;
+
+    validate_try_block_spans_with(
+        reader,
+        method_off,
+        &raw_code,
+        raw_insns.len() as u32,
+        |pc| decoded.binary_search_by_key(&pc, |&(_, off)| off).is_ok(),
+        initial_entities,
+        strings,
+    )?;
+
+    let insn_count = decoded.len();
+    for (bytecode, _) in &decoded {
+        let (ops, ops_len) = bytecode.entity_operands_inline();
+        for &(kind, id) in &ops[..ops_len] {
+            use crate::isa::StaticEntityKind as SEK;
+            let invalid = || Error::Malformed {
+                field: "bytecode entity reference",
+                context: format!(
+                    "{} in method {:#x}: {:?} index {}",
+                    bytecode.mnemonic(),
+                    method_off,
+                    kind,
+                    id.0
+                ),
+            };
+            match kind {
+                SEK::TypeId => {
+                    let index = u16::try_from(id.0).map_err(|_| invalid())?;
+                    let raw = reader
+                        .resolve_class_index(method_off, index)
+                        .ok_or_else(invalid)?;
+                    if raw < reader.header_size() {
+                        let tid = crate::types::static_field_encoding_to_type_id(raw);
+                        let ty = Type::from_raw(tid, None).map_err(|_| invalid())?;
+                        let prim_str = match ty {
+                            Type::Bool => "u1",
+                            Type::I8 => "i8",
+                            Type::U8 => "u8",
+                            Type::I16 => "i16",
+                            Type::U16 => "u16",
+                            Type::I32 => "i32",
+                            Type::U32 => "u32",
+                            Type::F32 => "f32",
+                            Type::F64 => "f64",
+                            Type::I64 => "i64",
+                            Type::U64 => "u64",
+                            Type::Tagged => "any",
+                            _ => "void",
+                        };
+                        strings.intern_utf8_str(prim_str)?;
+                    } else if !initial_entities.contains(raw) && !extra_entities.contains(raw) {
+                        if !strings.intern_offset_lossy(reader, raw) {
+                            return Err(invalid());
+                        }
+                        extra_entities.insert(raw);
+                    }
+                }
+                SEK::MethodId => {
+                    let index = u16::try_from(id.0).map_err(|_| invalid())?;
+                    let offset = reader
+                        .resolve_method_index(method_off, index)
+                        .ok_or_else(invalid)?;
+                    if !initial_entities.contains(offset) && !extra_entities.contains(offset) {
+                        let rm = reader.open_method(offset).ok_or_else(invalid)?;
+                        if !strings.intern_method_name(reader, rm.name_off) {
+                            return Err(invalid());
+                        }
+                        extra_entities.insert(offset);
+                    }
+                }
+                SEK::FieldId => {
+                    let index = u16::try_from(id.0).map_err(|_| invalid())?;
+                    let offset = reader
+                        .resolve_field_index(method_off, index)
+                        .ok_or_else(invalid)?;
+                    if !initial_entities.contains(offset) && !extra_entities.contains(offset) {
+                        let rf = reader.open_field(offset).ok_or_else(invalid)?;
+                        if rf.name_off == ABSENT
+                            || !strings.intern_offset_lossy(reader, rf.name_off)
+                        {
+                            return Err(invalid());
+                        }
+                        extra_entities.insert(offset);
+                    }
+                }
+                SEK::StringId => {
+                    let offset = id.0;
+                    if offset <= reader.header_size() || (offset as usize) >= raw_data.len() {
+                        return Err(invalid());
+                    }
+                    if !initial_entities.contains(offset) && !extra_entities.contains(offset) {
+                        if !strings.intern_offset_lossy(reader, offset) {
+                            return Err(invalid());
+                        }
+                        extra_entities.insert(offset);
+                    }
+                }
+                SEK::LiteralarrayId => {
+                    let offset = reader.literal_array_off_by_idx(id.0).ok_or_else(invalid)?;
+                    referenced_literal_offsets.insert(offset);
+                }
+            }
+        }
+    }
+
+    Ok((insn_count, raw_insns.len() as u32))
+}
+
 fn validate_try_block_spans(
     reader: &AbcReader<'_>,
     method_off: u32,
@@ -990,19 +1275,36 @@ fn validate_try_block_spans(
     initial_entities: &CompactU32Set,
     strings: &mut SummaryStrings,
 ) -> Result<(), Error> {
+    validate_try_block_spans_with(
+        reader,
+        method_off,
+        raw_code,
+        code_byte_len,
+        |pc| decoded.binary_search_by_key(&pc, |&(_, off)| off).is_ok(),
+        initial_entities,
+        strings,
+    )
+}
+
+fn validate_try_block_spans_with(
+    reader: &AbcReader<'_>,
+    method_off: u32,
+    raw_code: &crate::file::RawCode<'_>,
+    code_byte_len: u32,
+    is_boundary: impl Fn(u32) -> bool,
+    initial_entities: &CompactU32Set,
+    strings: &mut SummaryStrings,
+) -> Result<(), Error> {
     let check_pc = |pc: u32, field: &'static str, label: &str| -> Result<(), Error> {
-        if pc == code_byte_len {
+        if pc == code_byte_len || is_boundary(pc) {
             return Ok(());
         }
-        decoded
-            .binary_search_by_key(&pc, |&(_, off)| off)
-            .map(|_| ())
-            .map_err(|_| Error::Malformed {
-                field,
-                context: format!(
-                    "method at offset {method_off:#x}: {label} PC {pc:#x} is not on an instruction boundary"
-                ),
-            })
+        Err(Error::Malformed {
+            field,
+            context: format!(
+                "method at offset {method_off:#x}: {label} PC {pc:#x} is not on an instruction boundary"
+            ),
+        })
     };
 
     let raw_tries = raw_code.read_try_blocks().ok_or_else(|| Error::Malformed {
@@ -1061,7 +1363,9 @@ fn validate_try_block_spans(
 fn inspect_proto_types(
     reader: &AbcReader<'_>,
     proto_off: u32,
+    dialect: Dialect,
     initial_entities: &CompactU32Set,
+    strings: &mut SummaryStrings,
 ) -> Result<usize, Error> {
     let Some(proto) = reader.open_proto(proto_off) else {
         return Err(Error::UnknownTypeId(u8::MAX));
@@ -1078,7 +1382,12 @@ fn inspect_proto_types(
             }
             let off = proto.reference_type_off(reader, next_ref);
             next_ref += 1;
-            if !off.is_some_and(|o| initial_entities.contains(o)) {
+            if !off.is_some_and(|o| {
+                initial_entities.contains(o)
+                    || (dialect == Dialect::Static
+                        && reader.is_external(o)
+                        && strings.intern_offset_lossy(reader, o))
+            }) {
                 return Err(Error::Malformed {
                     field: "reference_type",
                     context: ctx.to_string(),
@@ -1090,11 +1399,11 @@ fn inspect_proto_types(
         }
     };
 
-    let raw_ret = TypeId::try_from(proto.return_type_raw())?;
+    let raw_ret = type_id_from_shorty(proto.return_type_raw(), dialect)?;
     check_type(raw_ret, "return type")?;
 
     for idx in 0..proto.num_args() {
-        let raw = TypeId::try_from(proto.arg_type_raw(idx))?;
+        let raw = type_id_from_shorty(proto.arg_type_raw(idx), dialect)?;
         check_type(raw, &format!("arg {idx}"))?;
     }
     Ok(proto.num_args())
@@ -1164,6 +1473,7 @@ fn inspect_param_annotations(
 fn inspect_field_item(
     reader: &AbcReader<'_>,
     raw_f: &RawField,
+    dialect: Dialect,
     class_desc_sym: SymId,
     is_mod_rec_cls: bool,
     is_scope_rec_cls: bool,
@@ -1194,7 +1504,11 @@ fn inspect_field_item(
 
     let type_id = raw_f.type_id;
     if type_id == TypeId::Reference {
-        if !initial_entities.contains(raw_f.type_off) {
+        if !initial_entities.contains(raw_f.type_off)
+            && !(dialect == Dialect::Static
+                && reader.is_external(raw_f.type_off)
+                && strings.intern_offset_lossy(reader, raw_f.type_off))
+        {
             let fname = strings.resolve_utf8(name_sym).unwrap_or("?").to_owned();
             return Err(Error::Malformed {
                 field: "field_type",
@@ -1209,20 +1523,26 @@ fn inspect_field_item(
         && let Some(rv) = raw_f.raw_value
     {
         let offset = rv.as_u32();
-        let is_array_ref = reader
-            .raw_cstr_at(raw_f.type_off)
-            .is_some_and(|b| b.starts_with(b"["));
+        let raw_type_cstr = reader.raw_cstr_at(raw_f.type_off);
+        let is_array_ref = raw_type_cstr.is_some_and(|b| b.starts_with(b"["));
         if is_array_ref {
             if offset == 0 || reader.get_span(offset).is_none() {
                 return Err(Error::InvalidOffset(offset));
             }
             scope_names_offsets.insert(offset);
-        } else if offset == 0 || !strings.intern_offset_lossy(reader, offset) {
+        } else if (dialect != Dialect::Static
+            || raw_type_cstr.is_some_and(|b| {
+                b == crate::isa::STATIC_ETS_STRING_CLASS_DESCRIPTOR.as_bytes()
+                    || b == b"Lpanda/String;"
+            }))
+            && (offset == 0 || !strings.intern_offset_lossy(reader, offset))
+        {
             return Err(Error::InvalidString(offset));
         }
     }
 
-    if type_id == TypeId::U32
+    if dialect != Dialect::Static
+        && type_id == TypeId::U32
         && let Some(rv) = raw_f.raw_value
     {
         let off = rv.as_i32();

@@ -1,3 +1,6 @@
+use super::generated::static_generated::{
+    STATIC_JMP_IMM32_OPCODE, STATIC_NOP_OPCODE, StaticBytecode,
+};
 use super::generated::{
     Bytecode, EncodeInsnKind, JMP_IMM32_OPCODE, JumpEncodeMeta, NOP_OPCODE, WideJumpKind,
 };
@@ -136,62 +139,14 @@ fn relax_jump_site(
     true
 }
 
-/// Encode a sequence of instructions into bytecode bytes in pure Safe Rust.
-///
-/// [`Label`](super::Label) operands in jump instructions are interpreted as
-/// instruction indices into `instructions`.
-///
-/// Uses Szymanski monotone narrow-to-wide span relaxation backed by a Fenwick
-/// prefix-sum tree (`O(N + P * J log N)` where `P <= 3` on typical control flow
-/// and `P <= 2J` worst-case). Returns `(bytes, offsets)` where `offsets[i]` is
-/// the starting byte offset of instruction `i` within `bytes`
-/// (`offsets.len() == instructions.len()` even when a far `> 32 KiB`
-/// conditional jump expands into an inverted-branch + `jmp.32` trampoline).
-///
-/// ```
-/// use erek_abc::isa::{Bytecode, Label, encode, insn};
-///
-/// let program: &[Bytecode] = &[
-///     insn::Jmp::new(Label(1)),
-///     insn::Ldundefined::new(),
-/// ];
-/// let (bytes, offsets) = encode(program)?;
-/// assert_eq!(offsets, vec![0, 2]);
-/// assert_eq!(bytes.len(), 3);
-/// # Ok::<(), erek_abc::isa::EncodeError>(())
-/// ```
-pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
-    let n = instructions.len();
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if n > u32::MAX as usize {
-        return Err(EncodeError::TooManyInstructions(n));
-    }
-
-    // 1. Pre-pack fixed instructions and collect jump sites at minimal (`imm8`) width.
-    let mut kinds: Vec<EncodeInsnKind> = Vec::with_capacity(n);
-    let mut sizes: Vec<u8> = Vec::with_capacity(n);
-    let mut jumps: Vec<(usize, JumpEncodeMeta, u8)> = Vec::new();
-
-    for (idx, bc) in instructions.iter().enumerate() {
-        let kind = bc
-            .classify_for_encode()
-            .map_err(|()| EncodeError::OperandOutOfRange)?;
-        match kind {
-            EncodeInsnKind::Fixed { len, .. } => {
-                sizes.push(len);
-            }
-            EncodeInsnKind::Jump(meta) => {
-                if meta.target.0 as usize >= n {
-                    return Err(EncodeError::LabelOutOfBounds(meta.target.0, n));
-                }
-                sizes.push(jump_tier_size(&meta, 0, idx + 1 == n));
-                jumps.push((idx, meta, 0));
-            }
-        }
-        kinds.push(kind);
-    }
+fn relax_and_emit(
+    kinds: &[EncodeInsnKind],
+    mut sizes: Vec<u8>,
+    mut jumps: Vec<(usize, JumpEncodeMeta, u8)>,
+    jmp_imm32_opcode: u8,
+    nop_opcode: u8,
+) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
+    let n = kinds.len();
 
     // 2. Deterministic Fenwick-tree monotone branch relaxation (`O(N + P * J log N)`).
     if !jumps.is_empty() {
@@ -284,10 +239,10 @@ pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeEr
                                 i32::try_from(disp).map_err(|_| EncodeError::OperandOutOfRange)?;
                             out.push(inv_op8);
                             out.push(7u8);
-                            out.push(JMP_IMM32_OPCODE);
+                            out.push(jmp_imm32_opcode);
                             out.extend_from_slice(&disp32.to_le_bytes());
                             if is_last {
-                                out.push(NOP_OPCODE); // trailing `nop` fallthrough target
+                                out.push(nop_opcode); // trailing `nop` fallthrough target
                             }
                         }
                         WideJumpKind::InvertV8Imm8(inv_op8) => {
@@ -299,10 +254,10 @@ pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeEr
                             out.push(inv_op8);
                             out.push(r);
                             out.push(8u8);
-                            out.push(JMP_IMM32_OPCODE);
+                            out.push(jmp_imm32_opcode);
                             out.extend_from_slice(&disp32.to_le_bytes());
                             if is_last {
-                                out.push(NOP_OPCODE); // trailing `nop` fallthrough target
+                                out.push(nop_opcode); // trailing `nop` fallthrough target
                             }
                         }
                     },
@@ -313,4 +268,108 @@ pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeEr
 
     debug_assert_eq!(out.len(), total_bytes);
     Ok((out, offsets))
+}
+
+/// Encode a sequence of instructions into bytecode bytes in pure Safe Rust.
+///
+/// [`Label`](super::Label) operands in jump instructions are interpreted as
+/// instruction indices into `instructions`.
+///
+/// Uses Szymanski monotone narrow-to-wide span relaxation backed by a Fenwick
+/// prefix-sum tree (`O(N + P * J log N)` where `P <= 3` on typical control flow
+/// and `P <= 2J` worst-case). Returns `(bytes, offsets)` where `offsets[i]` is
+/// the starting byte offset of instruction `i` within `bytes`
+/// (`offsets.len() == instructions.len()` even when a far `> 32 KiB`
+/// conditional jump expands into an inverted-branch + `jmp.32` trampoline).
+///
+/// ```
+/// use erek_abc::isa::{Bytecode, Label, encode, insn};
+///
+/// let program: &[Bytecode] = &[
+///     insn::Jmp::new(Label(1)),
+///     insn::Ldundefined::new(),
+/// ];
+/// let (bytes, offsets) = encode(program)?;
+/// assert_eq!(offsets, vec![0, 2]);
+/// assert_eq!(bytes.len(), 3);
+/// # Ok::<(), erek_abc::isa::EncodeError>(())
+/// ```
+pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
+    let n = instructions.len();
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if n > u32::MAX as usize {
+        return Err(EncodeError::TooManyInstructions(n));
+    }
+
+    // 1. Pre-pack fixed instructions and collect jump sites at minimal (`imm8`) width.
+    let mut kinds: Vec<EncodeInsnKind> = Vec::with_capacity(n);
+    let mut sizes: Vec<u8> = Vec::with_capacity(n);
+    let mut jumps: Vec<(usize, JumpEncodeMeta, u8)> = Vec::new();
+
+    for (idx, bc) in instructions.iter().enumerate() {
+        let kind = bc
+            .classify_for_encode()
+            .map_err(|()| EncodeError::OperandOutOfRange)?;
+        match kind {
+            EncodeInsnKind::Fixed { len, .. } => {
+                sizes.push(len);
+            }
+            EncodeInsnKind::Jump(meta) => {
+                if meta.target.0 as usize >= n {
+                    return Err(EncodeError::LabelOutOfBounds(meta.target.0, n));
+                }
+                sizes.push(jump_tier_size(&meta, 0, idx + 1 == n));
+                jumps.push((idx, meta, 0));
+            }
+        }
+        kinds.push(kind);
+    }
+
+    relax_and_emit(&kinds, sizes, jumps, JMP_IMM32_OPCODE, NOP_OPCODE)
+}
+
+/// Encode a sequence of `static_core` / ArkTS 1.2 [`StaticBytecode`] instructions
+/// into raw bytecode bytes using deterministic Fenwick-tree branch relaxation,
+/// automatic narrowest format selection, and inverted-condition far-jump trampolines.
+pub fn encode_static(program: &[StaticBytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
+    let n = program.len();
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if n > u32::MAX as usize {
+        return Err(EncodeError::TooManyInstructions(n));
+    }
+
+    let mut kinds: Vec<EncodeInsnKind> = Vec::with_capacity(n);
+    let mut sizes: Vec<u8> = Vec::with_capacity(n);
+    let mut jumps: Vec<(usize, JumpEncodeMeta, u8)> = Vec::new();
+
+    for (idx, bc) in program.iter().enumerate() {
+        let kind = bc
+            .classify_for_encode()
+            .map_err(|()| EncodeError::OperandOutOfRange)?;
+        match kind {
+            EncodeInsnKind::Fixed { len, .. } => {
+                sizes.push(len);
+            }
+            EncodeInsnKind::Jump(meta) => {
+                if meta.target.0 as usize >= n {
+                    return Err(EncodeError::LabelOutOfBounds(meta.target.0, n));
+                }
+                sizes.push(jump_tier_size(&meta, 0, idx + 1 == n));
+                jumps.push((idx, meta, 0));
+            }
+        }
+        kinds.push(kind);
+    }
+
+    relax_and_emit(
+        &kinds,
+        sizes,
+        jumps,
+        STATIC_JMP_IMM32_OPCODE,
+        STATIC_NOP_OPCODE,
+    )
 }

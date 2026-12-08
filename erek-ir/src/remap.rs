@@ -855,13 +855,15 @@ impl SwitchData {
 }
 
 impl Op {
-    /// Remap all SSA operands, [`BlockId`], [`ConstId`], [`FuncId`], [`ClassId`],
-    /// and [`Sym`] payloads directly carried by this [`Op`].
+    /// Remap all SSA operands, [`BlockId`], [`ConstId`], [`FuncId`],
+    /// `(ClassId, FieldId)` field references, [`ClassId`], and [`Sym`] payloads
+    /// directly carried by this [`Op`].
     pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
         self.for_each_operand_mut(|v| *v = remapper.remap_value(*v));
         self.for_each_block_id_mut(|b| *b = remapper.remap_block(*b));
         self.for_each_const_id_mut(|c| *c = remapper.remap_const(*c));
         self.for_each_func_id_mut(|f| *f = remapper.remap_func(*f));
+        self.for_each_field_ref_mut(|pre_cls, fid| *fid = remapper.remap_field(pre_cls, *fid));
         self.for_each_class_id_mut(|c| *c = remapper.remap_class(*c));
         self.for_each_sym_mut(|s| *s = remapper.remap_sym(*s));
     }

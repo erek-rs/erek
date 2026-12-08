@@ -2,6 +2,7 @@
 //! multi-platform application containers:
 //!
 //! - **OpenHarmony / HarmonyOS** (`.hap`, `.hsp`, `.hqf`, `.app`, including
+//!   ArkTS 1.2 static `ets/modules_static.abc`, hybrid ArkTS 1.1 + 1.2, and
 //!   RNOH hybrid packages carrying `ets/modules.abc` + `resources/rawfile/*`)
 //! - **Android** (`.apk`, `.aab`)
 //! - **iOS** (`.ipa`)
@@ -60,14 +61,14 @@ mod zip;
 
 pub use container::{
     AbcModule, CONFIG_JSON, Container, MAX_CONTAINER_DEPTH, MODULE_ABC, MODULE_JSON,
-    ModulePartition, PATCH_JSON, abc_modules, abc_modules_with_limits, partition_modules,
-    unpack_and_partition,
+    MODULE_STATIC_ABC, ModulePartition, PATCH_JSON, abc_modules, abc_modules_with_limits,
+    partition_modules, unpack_and_partition,
 };
 pub use error::Error;
 pub use magic::{
-    BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
+    AbcDialectHint, BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
     ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
-    detect_bytecode_kind, peek_abc_version, peek_hbc_version,
+    detect_bytecode_kind, peek_abc_dialect, peek_abc_version, peek_hbc_version,
 };
 pub use manifest::{ManifestSummary, parse_manifest_summary};
 pub use pkg::{ContainerKind, PkgModule, pkg_modules, pkg_modules_with_limits};

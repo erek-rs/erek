@@ -18,7 +18,7 @@ pub mod method_body;
 pub mod module_lower;
 pub mod regalloc;
 
-use erek_ir::{BlockId, FuncId, Module, ModuleRecordId, ValueId};
+use erek_ir::{BlockId, Dialect, FuncId, Module, ModuleRecordId, ValueId};
 
 pub use self::layout::{LayoutResult, LoweredCatchBlock, LoweredTryBlock};
 pub use self::method_body::{EntityResolver, lower_module_bodies, to_method_body};
@@ -281,6 +281,49 @@ pub enum LowerError {
     },
 }
 
+pub(crate) fn reject_static_dialect_func(
+    module: &Module,
+    func_id: FuncId,
+) -> Result<(), LowerError> {
+    if let Some(fd) = module.func(func_id)
+        && fd.dialect == Dialect::StaticArkTS
+    {
+        return Err(LowerError::UnsupportedInstruction {
+            func: func_id,
+            message: "Dialect::StaticArkTS function has no dynamic .abc bytecode encoding"
+                .to_string(),
+        });
+    }
+    if module.dialect == Dialect::StaticArkTS {
+        return Err(LowerError::UnsupportedInstruction {
+            func: func_id,
+            message: "Dialect::StaticArkTS module has no dynamic .abc bytecode encoding"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_static_dialect_module(module: &Module) -> Result<(), LowerError> {
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.dialect == Dialect::StaticArkTS {
+            return Err(LowerError::UnsupportedInstruction {
+                func: FuncId::new(fi as u32),
+                message: "Dialect::StaticArkTS function has no dynamic .abc bytecode encoding"
+                    .to_string(),
+            });
+        }
+    }
+    if module.dialect == Dialect::StaticArkTS {
+        return Err(LowerError::UnsupportedInstruction {
+            func: FuncId::new(0),
+            message: "Dialect::StaticArkTS module has no dynamic .abc bytecode encoding"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Lower a single IR function back to bytecodes with default [`LowerOptions`].
 pub fn lower_function(module: &Module, func_id: FuncId) -> Result<LayoutResult, LowerError> {
     lower_function_with_options(module, func_id, LowerOptions::default())
@@ -295,6 +338,7 @@ pub fn lower_function_with_options(
     let func = module
         .func(func_id)
         .ok_or(LowerError::EmptyFunction(func_id))?;
+    reject_static_dialect_func(module, func_id)?;
     if func.blocks.is_empty() {
         return Err(LowerError::EmptyFunction(func_id));
     }

@@ -39,7 +39,7 @@ use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecord
 use crate::module::{
     AnnValue, Dialect, EsModule, ExportDecl, ImportDecl, Modifiers, Module, ModuleRecordKind,
 };
-use crate::op::{CallKind, EnvBase, LexEnvKind, Op, OwnStoreKind};
+use crate::op::{CallKind, EnvBase, EtsAsyncKind, LexEnvKind, Op, OwnStoreKind};
 use crate::ty::{StaticTy, Ty};
 
 /// The error taxonomy. All variants derive their messages via thiserror
@@ -379,6 +379,21 @@ pub enum VerifyErrorKind {
         /// `FunctionData::class_id` recorded on `entry_func`.
         actual_class: ClassId,
     },
+    /// Static vs. instance field access disagrees with `FieldData::modifiers` (`STATIC`).
+    #[error(
+        "field {field} of class {class} static modifier mismatch (expected static={expected_static})"
+    )]
+    FieldStaticMismatch {
+        /// The referenced class.
+        class: ClassId,
+        /// The referenced field id.
+        field: FieldId,
+        /// `true` for `LoadStaticField`/`StoreStaticField`, `false` for `LoadField`/`StoreField`.
+        expected_static: bool,
+    },
+    /// `ClassData` supertype graph (`super_class` and `interfaces`) contains a cycle.
+    #[error("class {0} participates in a super_class/interface inheritance cycle")]
+    ClassInheritanceCycle(ClassId),
 }
 
 /// The warning taxonomy (non-fatal findings).
@@ -627,7 +642,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         kind,
     };
 
-    if func.is_external && !func.blocks.is_empty() {
+    if func.is_external() && !func.blocks.is_empty() {
         report
             .errors
             .push(err(None, None, VerifyErrorKind::ExternalFunctionHasBody));
@@ -707,7 +722,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
 
     // External functions carry no body (T6).
     if func.blocks.is_empty() {
-        if !func.is_external {
+        if !func.is_external() {
             report
                 .errors
                 .push(err(None, None, VerifyErrorKind::MissingBody));
@@ -1099,6 +1114,13 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 {
                     Some("StoreOwnPropIdx only allows OwnProp or ClassField")
                 }
+                Op::EtsAsyncOp {
+                    kind: EtsAsyncKind::Dispatch,
+                    arg: Some(_),
+                } => Some("EtsAsyncKind::Dispatch must not carry an operand (arg must be None)"),
+                Op::EtsAsyncOp { kind, arg: None } if kind.expects_arg() => Some(
+                    "EtsAsyncOp Await/Unpack/Resolve/Reject requires an operand (arg must be Some)",
+                ),
                 _ => None,
             };
             if let Some(detail) = invalid_mod {
@@ -1195,6 +1217,71 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     ));
                 }
             });
+            inst.op.for_each_class_id(|cid| {
+                if module.class(cid).is_none() {
+                    report.errors.push(err(
+                        Some(bb),
+                        Some(inst_id),
+                        VerifyErrorKind::ClassOutOfRange(cid),
+                    ));
+                }
+            });
+            match &inst.op {
+                Op::LoadField { class, field, .. } | Op::StoreField { class, field, .. } => {
+                    if let Some(cls) = module.class(*class) {
+                        match cls.fields.get(field.index()) {
+                            None => report.errors.push(err(
+                                Some(bb),
+                                Some(inst_id),
+                                VerifyErrorKind::FieldOutOfRange {
+                                    class: *class,
+                                    field: *field,
+                                },
+                            )),
+                            Some(f_data) if f_data.modifiers.contains(Modifiers::STATIC) => {
+                                report.errors.push(err(
+                                    Some(bb),
+                                    Some(inst_id),
+                                    VerifyErrorKind::FieldStaticMismatch {
+                                        class: *class,
+                                        field: *field,
+                                        expected_static: false,
+                                    },
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                Op::LoadStaticField { class, field }
+                | Op::StoreStaticField { class, field, .. } => {
+                    if let Some(cls) = module.class(*class) {
+                        match cls.fields.get(field.index()) {
+                            None => report.errors.push(err(
+                                Some(bb),
+                                Some(inst_id),
+                                VerifyErrorKind::FieldOutOfRange {
+                                    class: *class,
+                                    field: *field,
+                                },
+                            )),
+                            Some(f_data) if !f_data.modifiers.contains(Modifiers::STATIC) => {
+                                report.errors.push(err(
+                                    Some(bb),
+                                    Some(inst_id),
+                                    VerifyErrorKind::FieldStaticMismatch {
+                                        class: *class,
+                                        field: *field,
+                                        expected_static: true,
+                                    },
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
             inst.op.for_each_sym(|sym| {
                 if module.sym.resolve(sym).is_none() {
                     report.errors.push(err(
@@ -1874,6 +1961,62 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                         }));
                 }
                 Some(_) => {}
+            }
+        }
+    }
+
+    // Iterative `O(V + E)` 3-color acyclic supertype (`super_class` + `interfaces`)
+    // verification (`0 = unvisited`, `1 = on active DFS stack`, `2 = verified acyclic`,
+    // zero recursion).
+    let num_classes = module.classes.len();
+    let mut class_color = vec![0u8; num_classes];
+    let mut class_dfs: Vec<(usize, usize)> = Vec::new();
+    for start in 0..num_classes {
+        if class_color[start] != 0 {
+            continue;
+        }
+        class_color[start] = 1;
+        class_dfs.push((start, 0));
+        while let Some((ci_ref, edge_pos)) = class_dfs.last_mut() {
+            let cur = *ci_ref;
+            let cls = &module.classes[cur];
+            let next_super = if *edge_pos == 0 {
+                *edge_pos = 1;
+                if let Some(sup) = cls.super_class {
+                    Some(sup)
+                } else {
+                    continue;
+                }
+            } else {
+                let iface_idx = *edge_pos - 1;
+                if let Some(&iface) = cls.interfaces.get(iface_idx) {
+                    *edge_pos += 1;
+                    Some(iface)
+                } else {
+                    None
+                }
+            };
+            if let Some(target_cid) = next_super {
+                let target_idx = target_cid.index();
+                if target_idx < num_classes {
+                    match class_color[target_idx] {
+                        0 => {
+                            class_color[target_idx] = 1;
+                            class_dfs.push((target_idx, 0));
+                        }
+                        1 => {
+                            report
+                                .errors
+                                .push(module_err(VerifyErrorKind::ClassInheritanceCycle(
+                                    target_cid,
+                                )));
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                class_color[cur] = 2;
+                class_dfs.pop();
             }
         }
     }

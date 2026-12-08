@@ -61,6 +61,14 @@ fn classify_coro_func(
     func_id: FuncId,
     fd: &FunctionData,
 ) -> Result<CoroFlavor, LowerError> {
+    if fd.dialect == Dialect::StaticArkTS {
+        return Err(LowerError::UnsupportedInstruction {
+            func: func_id,
+            message:
+                "Dialect::StaticArkTS functions cannot be lowered to Meta Hermes v99 dynamic JS"
+                    .to_owned(),
+        });
+    }
     if fd.kind == FunctionKind::AsyncGenerator {
         return Err(LowerError::UnsupportedInstruction {
             func: func_id,
@@ -85,6 +93,13 @@ fn classify_coro_func(
                     return Err(LowerError::UnsupportedInstruction {
                         func: func_id,
                         message: "async generator instructions are unsupported in Hermes v99"
+                            .to_owned(),
+                    });
+                }
+                Op::EtsAsyncOp { .. } => {
+                    return Err(LowerError::UnsupportedInstruction {
+                        func: func_id,
+                        message: "static ETS coroutine instruction Op::EtsAsyncOp is unsupported in Hermes v99"
                             .to_owned(),
                     });
                 }

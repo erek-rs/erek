@@ -2495,22 +2495,23 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
         literal_arrays: Vec::new(),
         literal_array_header_offsets: Vec::new(),
     };
-    let sm = lift_file(&static_file).expect("lift StaticArkTS model");
-    verify_clean(&sm);
-    assert_eq!(sm.dialect, erek_ir::Dialect::StaticArkTS);
-    assert_eq!(sm.classes[0].role, erek_ir::ClassRole::Normal);
-    let f_static = &sm.functions[0];
-    assert_eq!(f_static.dialect, erek_ir::Dialect::StaticArkTS);
+    let static_err = lift_file(&static_file)
+        .expect_err("Dialect::Static file must return StaticFileRequiresStaticLifter (#66)");
+    assert!(
+        matches!(static_err, LiftError::StaticFileRequiresStaticLifter),
+        "got {static_err:?}"
+    );
     assert_eq!(
-        f_static.frame_abi,
+        erek_ir::FrameAbi::for_dialect(
+            erek_ir::Dialect::StaticArkTS,
+            erek_ir::Modifiers::PUBLIC | erek_ir::Modifiers::STATIC,
+        ),
         erek_ir::FrameAbi::for_static_arkts(true)
     );
-    assert_eq!(erek_ir::this_param_index(&sm, f_static), None);
-
-    let f_inst = &sm.functions[1];
-    assert_eq!(f_inst.dialect, erek_ir::Dialect::StaticArkTS);
-    assert_eq!(f_inst.frame_abi, erek_ir::FrameAbi::for_static_arkts(false));
-    assert_eq!(erek_ir::this_param_index(&sm, f_inst), Some(0));
+    assert_eq!(
+        erek_ir::FrameAbi::for_dialect(erek_ir::Dialect::StaticArkTS, erek_ir::Modifiers::PUBLIC),
+        erek_ir::FrameAbi::for_static_arkts(false)
+    );
 
     // 2. Dynamic EcmaScript: `NewLexEnvWithName` + `DefineFunc` `EnvBase::Current` + `I32`/`U8` `callType`.
     let dyn_file = build(|b| {

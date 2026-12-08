@@ -971,17 +971,18 @@ fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
     use Bytecode::*;
     use erek_abc::isa::{EntityId, EntityKind, Version};
     use erek_abc::{
-        AccessFlags, Class, EntityRef, Field, FieldValue, File, FileType,
-        FunctionKind as FileFunctionKind, LiteralArray, LiteralArrayIdx, LiteralValue, Method,
-        MethodIdx, ModuleData, ModuleRecord, SourceLang as FileSourceLang, StringPool,
+        AccessFlags, Annotation, AnnotationElem, AnnotationValue, Annotations, Class, EntityRef,
+        Field, FieldValue, File, FileType, FunctionKind as FileFunctionKind, LiteralArray,
+        LiteralArrayIdx, LiteralValue, Method, MethodIdx, ModuleData, ModuleRecord,
+        SourceLang as FileSourceLang, StringPool,
     };
 
     #[derive(Clone, Copy)]
     enum Mode {
         DynamicEcma,
         DynamicWithEsModule,
-        StaticInstance,
-        StaticNoThis,
+        ExplicitThisOnly,
+        ExplicitNoThis,
     }
 
     let eid = EntityId(0);
@@ -1097,16 +1098,16 @@ fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
             Mode::DynamicEcma,
         ),
         (
-            "ldthis_static_instance",
+            "ldthis_explicit_this_only",
             vec![Ldthis, Returnundefined],
             0,
-            Mode::StaticInstance,
+            Mode::ExplicitThisOnly,
         ),
         (
-            "ldthis_static_no_this",
+            "ldthis_explicit_no_this",
             vec![Ldthis, Returnundefined],
             0,
-            Mode::StaticNoThis,
+            Mode::ExplicitNoThis,
         ),
         (
             "ldfunction",
@@ -1546,18 +1547,45 @@ fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
         let test_name = strings.get_or_intern("test_fn");
         let str_ent = strings.get_or_intern("123");
         let mod_field = strings.get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
+        let call_type_cls = strings.get_or_intern("L_ESCallTypeAnnotation;");
+        let call_type_elem = strings.get_or_intern("callType");
 
-        let (file_type, source_lang, access_flags) = match mode {
+        let (file_type, source_lang, access_flags, test_annotations) = match mode {
             Mode::DynamicEcma | Mode::DynamicWithEsModule => (
                 FileType::Dynamic,
                 FileSourceLang::EcmaScript,
                 AccessFlags::PUBLIC | AccessFlags::STATIC,
+                Annotations::default(),
             ),
-            Mode::StaticInstance => (FileType::Static, FileSourceLang::ArkTs, AccessFlags::PUBLIC),
-            Mode::StaticNoThis => (
-                FileType::Static,
+            Mode::ExplicitThisOnly => (
+                FileType::Dynamic,
+                FileSourceLang::ArkTs,
+                AccessFlags::PUBLIC,
+                Annotations {
+                    compile_time: vec![Annotation {
+                        class_descriptor: call_type_cls,
+                        elements: vec![AnnotationElem {
+                            name: call_type_elem,
+                            value: AnnotationValue::U32(0b0001),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            Mode::ExplicitNoThis => (
+                FileType::Dynamic,
                 FileSourceLang::ArkTs,
                 AccessFlags::PUBLIC | AccessFlags::STATIC,
+                Annotations {
+                    compile_time: vec![Annotation {
+                        class_descriptor: call_type_cls,
+                        elements: vec![AnnotationElem {
+                            name: call_type_elem,
+                            value: AnnotationValue::U32(0b0000),
+                        }],
+                    }],
+                    ..Default::default()
+                },
             ),
         };
 
@@ -1607,7 +1635,7 @@ fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
                 try_blocks: Vec::new(),
                 ic_size: None,
             }),
-            annotations: Default::default(),
+            annotations: test_annotations,
             param_annotations: Default::default(),
             debug: None,
         };

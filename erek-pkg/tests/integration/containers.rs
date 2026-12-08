@@ -639,6 +639,9 @@ fn multi_abc_shared_manifest_uses_single_arc_under_tight_limits() {
             module_name: Some("shared_entry".to_string()),
             module_type: Some("entry".to_string()),
             is_stage_model: true,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 }
@@ -689,6 +692,9 @@ fn app_with_duplicate_named_hap_entries_extracts_both_payloads() {
             module_name: Some("first_mod".to_string()),
             module_type: Some("entry".to_string()),
             is_stage_model: true,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
     assert_eq!(
@@ -697,6 +703,9 @@ fn app_with_duplicate_named_hap_entries_extracts_both_payloads() {
             module_name: Some("second_mod".to_string()),
             module_type: Some("feature".to_string()),
             is_stage_model: true,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 }

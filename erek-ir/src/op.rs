@@ -1,10 +1,14 @@
-//! The 97-variant semantic op taxonomy (`design/ir.md`, `ADR-26` `#107`).
+//! The 125-variant semantic op taxonomy (`design/ir.md`, `design/static-core.md` §4,
+//! `ADR-26` `#107`, `#65`).
 //!
 //! [`Op`] is a *closed* enum of frontend-neutral semantic variants — zero
 //! bytecode width or encoding concepts: width variants, typed/dynamic twins,
 //! stack vs. SSA lexical environments ([`EnvBase`]), module loaders,
-//! [`Op::Switch`], and the call family all fold into this set at lift;
-//! encoding selection is a lowering concern.
+//! [`Op::Switch`], the dynamic call family, and orthogonal static typed
+//! compute/OOP/coroutine operations ([`StaticUnary`](Op::StaticUnary),
+//! [`StaticBinary`](Op::StaticBinary), [`LoadField`](Op::LoadField),
+//! [`CallVirt`](Op::CallVirt), …) all fold into this set at lift; encoding
+//! selection is a lowering concern.
 //!
 //! Every consumer (passes, verifier, analyses) compiles against ONLY the
 //! single-point interfaces [`Op::operands`], [`Op::for_each_operand`],
@@ -12,9 +16,16 @@
 //! [`Op::has_result`], and [`Op::is_terminator`] — never against a
 //! hand-maintained variant list, so variant lists cannot drift.
 
+mod display;
+mod static_ops;
+
+pub use static_ops::{
+    EtsAsyncKind, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp,
+};
+
 use crate::consts::Const;
 use crate::function::{Edge, ValueDef};
-use crate::id::{BlockId, ClassId, ConstId, FuncId, Sym, ValueId};
+use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, Sym, ValueId};
 use crate::module::{FunctionKind, Module};
 use crate::ty::{DynPrim, StaticTy, Ty};
 
@@ -1229,6 +1240,225 @@ pub enum Op {
         value: ValueId,
     },
 
+    // ── Static typed compute, OOP & ETS (`#65`) ────────────────────────
+    /// Orthogonal static fixed-width unary operation (`neg`, `not`, `fneg`).
+    StaticUnary {
+        /// Unary operator kind.
+        op: StaticUnOp,
+        /// Operand and result scalar width.
+        ty: StaticScalarTy,
+        /// Input operand.
+        src: ValueId,
+    },
+    /// Orthogonal static fixed-width binary operation (`lhs OP rhs`,
+    /// left-to-right; zero coercion).
+    StaticBinary {
+        /// Binary operator kind.
+        op: StaticBinOp,
+        /// Operand scalar width (and result width except three-way `Cmp`/`UCmp`/`FCmpg`/`FCmpl`, which yield `I32`).
+        ty: StaticScalarTy,
+        /// Left-hand side operand (dividend for `Div`/`UDiv`/`Rem`/`URem`).
+        lhs: ValueId,
+        /// Right-hand side operand (divisor for `Div`/`UDiv`/`Rem`/`URem`).
+        rhs: ValueId,
+    },
+    /// Orthogonal static comparison (`lhs OP rhs`, producing a `U1` boolean).
+    StaticCompare {
+        /// Comparison predicate.
+        op: StaticCmpOp,
+        /// Operand comparison domain (`I32`, `U32`, `I64`, `U64`, `F32`, `F64`, `Ref`).
+        ty: StaticCmpTy,
+        /// Left-hand side operand.
+        lhs: ValueId,
+        /// Right-hand side operand.
+        rhs: ValueId,
+    },
+    /// Fixed-width primitive widening, narrowing, sign, or float/int conversion.
+    StaticCast {
+        /// Source scalar width.
+        from: StaticScalarTy,
+        /// Target scalar width.
+        to: StaticScalarTy,
+        /// Input value.
+        src: ValueId,
+    },
+    /// Runtime reference type check (`checkcast` / `checkcast.nonnull`),
+    /// returning the narrowed reference value (or throwing `ClassCastError`).
+    CheckCast {
+        /// Checked reference value.
+        val: ValueId,
+        /// Target class or interface in [`Module::classes`].
+        target: ClassId,
+        /// When `true` (`checkcast.nonnull`), `null` also throws `ClassCastError`.
+        non_null: bool,
+    },
+    /// Static `isinstance` predicate (`false` on `null`, never throws).
+    StaticInstanceOf {
+        /// Tested reference value.
+        val: ValueId,
+        /// Target class or interface in [`Module::classes`].
+        target: ClassId,
+    },
+    /// Load runtime `Type` / class object literal (`lda.type`).
+    LoadType {
+        /// Referenced class or array descriptor in [`Module::classes`].
+        class: ClassId,
+    },
+    /// Allocate an uninitialized class instance (`newobj`; `initobj*` lifts to
+    /// `NewObject` followed by `CallStatic` on `<ctor>`).
+    NewObject {
+        /// Allocated class in [`Module::classes`].
+        class: ClassId,
+    },
+    /// Allocate a typed single-dimensional array of length `len` (`newarr`).
+    NewArray {
+        /// Array descriptor class (e.g. `[I`, `[Lstd/core/String;`) in [`Module::classes`].
+        array_class: ClassId,
+        /// Element count (`i32`; throws `NegativeArraySizeError` if `< 0`).
+        len: ValueId,
+    },
+    /// Read the `i32` length of an array (`lenarr`; throws on `null`).
+    ArrayLen {
+        /// Array reference.
+        arr: ValueId,
+    },
+    /// Typed instance field load (`ldobj*`).
+    LoadField {
+        /// Receiver object reference.
+        obj: ValueId,
+        /// Declaring/resolved class in [`Module::classes`].
+        class: ClassId,
+        /// Non-static field index in `module.classes[class].fields`.
+        field: FieldId,
+    },
+    /// Typed instance field store (`stobj*`; void).
+    StoreField {
+        /// Receiver object reference.
+        obj: ValueId,
+        /// Declaring/resolved class in [`Module::classes`].
+        class: ClassId,
+        /// Non-static field index in `module.classes[class].fields`.
+        field: FieldId,
+        /// Value to store.
+        val: ValueId,
+    },
+    /// Typed static field load (`ldstatic*`).
+    LoadStaticField {
+        /// Owning class in [`Module::classes`].
+        class: ClassId,
+        /// `Modifiers::STATIC` field index in `module.classes[class].fields`.
+        field: FieldId,
+    },
+    /// Typed static field store (`ststatic*`; void).
+    StoreStaticField {
+        /// Owning class in [`Module::classes`].
+        class: ClassId,
+        /// `Modifiers::STATIC` field index in `module.classes[class].fields`.
+        field: FieldId,
+        /// Value to store.
+        val: ValueId,
+    },
+    /// Typed array element load (`ldarr*` / `fldarr*`).
+    LoadElem {
+        /// Array reference.
+        arr: ValueId,
+        /// Element index (`i32`).
+        idx: ValueId,
+        /// Element storage type.
+        elem_ty: StaticElemTy,
+    },
+    /// Typed array element store (`starr*` / `fstarr*`; void).
+    StoreElem {
+        /// Array reference.
+        arr: ValueId,
+        /// Element index (`i32`).
+        idx: ValueId,
+        /// Stored element value.
+        val: ValueId,
+        /// Element storage type.
+        elem_ty: StaticElemTy,
+    },
+    /// Direct static or non-virtual method/constructor call (`call*` / `initobj*` `<ctor>`).
+    CallStatic {
+        /// Target function in [`Module::functions`].
+        callee: FuncId,
+        /// Call arguments in callee parameter order (including `this` at `args[0]` for `<ctor>` / direct instance calls).
+        args: Box<[ValueId]>,
+    },
+    /// Virtual or interface method dispatch (`call.virt*`).
+    CallVirt {
+        /// Declared base/interface method in [`Module::functions`].
+        callee: FuncId,
+        /// Explicit receiver (`this`, visited first in [`Op::operands`]).
+        receiver: ValueId,
+        /// Remaining formal arguments after `receiver`.
+        args: Box<[ValueId]>,
+    },
+    /// ArkTS 1.2 named field or getter read (`ets.ldobj.name*`).
+    EtsLoadByName {
+        /// Receiver object reference.
+        obj: ValueId,
+        /// Field / property symbol.
+        field: Sym,
+    },
+    /// ArkTS 1.2 named field or setter write (`ets.stobj.name*`; void).
+    EtsStoreByName {
+        /// Receiver object reference.
+        obj: ValueId,
+        /// Field / property symbol.
+        field: Sym,
+        /// Stored value.
+        val: ValueId,
+    },
+    /// ArkTS 1.2 named method call (`ets.call.name*`).
+    EtsCallByName {
+        /// Explicit receiver (`this`, visited first in [`Op::operands`]).
+        receiver: ValueId,
+        /// Method name symbol.
+        method: Sym,
+        /// Formal arguments after `receiver`.
+        args: Box<[ValueId]>,
+    },
+    /// ArkTS 1.2 non-null assertion (`ets.nullcheck`; void, throws `NullPointerError` on `null`).
+    EtsNullCheck {
+        /// Checked reference value.
+        val: ValueId,
+    },
+    /// ArkTS 1.2 reference/value equality (`ets.equals` when `!strict`,
+    /// `ets.strictequals` when `strict`).
+    EtsEquals {
+        /// `true` for `ets.strictequals`, `false` for `ets.equals`.
+        strict: bool,
+        /// Left-hand side reference.
+        lhs: ValueId,
+        /// Right-hand side reference.
+        rhs: ValueId,
+    },
+    /// ArkTS 1.2 runtime `typeof` string (`ets.typeof`).
+    EtsTypeOf {
+        /// Inspected reference value.
+        val: ValueId,
+    },
+    /// ArkTS 1.2 extended truthiness test (`ets.istrue`).
+    EtsIsTrue {
+        /// Tested reference value.
+        val: ValueId,
+    },
+    /// Materialize the ArkTS 1.2 `nullvalue` sentinel (`ets.ldnullvalue` / `ets.movnullvalue`).
+    EtsNullValue,
+    /// Check whether `val` is the ArkTS 1.2 `nullvalue` sentinel (`ets.isnullvalue`).
+    EtsIsNullValue {
+        /// Tested reference value.
+        val: ValueId,
+    },
+    /// ArkTS 1.2 stackless coroutine operation (`ets.async.{await,dispatch,unpack,resolve,reject}`).
+    EtsAsyncOp {
+        /// Coroutine primitive flavor (`Dispatch` has `arg == None` and `has_result() == false`).
+        kind: EtsAsyncKind,
+        /// Promise/value/error operand (`None` for [`EtsAsyncKind::Dispatch`], `Some` otherwise).
+        arg: Option<ValueId>,
+    },
+
     // ── Control ────────────────────────────────────────────────────────
     /// Unconditional branch.
     Branch {
@@ -1517,6 +1747,56 @@ impl Op {
                     f(v)?;
                 }
             }
+            StaticUnary { src, .. }
+            | StaticCast { src, .. }
+            | CheckCast { val: src, .. }
+            | StaticInstanceOf { val: src, .. }
+            | NewArray { len: src, .. }
+            | ArrayLen { arr: src }
+            | LoadField { obj: src, .. }
+            | StoreStaticField { val: src, .. }
+            | EtsLoadByName { obj: src, .. }
+            | EtsNullCheck { val: src }
+            | EtsTypeOf { val: src }
+            | EtsIsTrue { val: src }
+            | EtsIsNullValue { val: src } => f(*src)?,
+            StaticBinary { lhs, rhs, .. }
+            | StaticCompare { lhs, rhs, .. }
+            | StoreField {
+                obj: lhs, val: rhs, ..
+            }
+            | LoadElem {
+                arr: lhs, idx: rhs, ..
+            }
+            | EtsStoreByName {
+                obj: lhs, val: rhs, ..
+            }
+            | EtsEquals { lhs, rhs, .. } => {
+                f(*lhs)?;
+                f(*rhs)?;
+            }
+            StoreElem { arr, idx, val, .. } => {
+                f(*arr)?;
+                f(*idx)?;
+                f(*val)?;
+            }
+            LoadType { .. } | NewObject { .. } | LoadStaticField { .. } | EtsNullValue => {}
+            CallStatic { args, .. } => {
+                for &arg in args {
+                    f(arg)?;
+                }
+            }
+            CallVirt { receiver, args, .. } | EtsCallByName { receiver, args, .. } => {
+                f(*receiver)?;
+                for &arg in args {
+                    f(arg)?;
+                }
+            }
+            EtsAsyncOp { arg, .. } => {
+                if let Some(v) = arg {
+                    f(*v)?;
+                }
+            }
         }
         Continue(())
     }
@@ -1793,6 +2073,56 @@ impl Op {
                     f(v);
                 }
             }
+            StaticUnary { src, .. }
+            | StaticCast { src, .. }
+            | CheckCast { val: src, .. }
+            | StaticInstanceOf { val: src, .. }
+            | NewArray { len: src, .. }
+            | ArrayLen { arr: src }
+            | LoadField { obj: src, .. }
+            | StoreStaticField { val: src, .. }
+            | EtsLoadByName { obj: src, .. }
+            | EtsNullCheck { val: src }
+            | EtsTypeOf { val: src }
+            | EtsIsTrue { val: src }
+            | EtsIsNullValue { val: src } => f(src),
+            StaticBinary { lhs, rhs, .. }
+            | StaticCompare { lhs, rhs, .. }
+            | StoreField {
+                obj: lhs, val: rhs, ..
+            }
+            | LoadElem {
+                arr: lhs, idx: rhs, ..
+            }
+            | EtsStoreByName {
+                obj: lhs, val: rhs, ..
+            }
+            | EtsEquals { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            StoreElem { arr, idx, val, .. } => {
+                f(arr);
+                f(idx);
+                f(val);
+            }
+            LoadType { .. } | NewObject { .. } | LoadStaticField { .. } | EtsNullValue => {}
+            CallStatic { args, .. } => {
+                for arg in args {
+                    f(arg);
+                }
+            }
+            CallVirt { receiver, args, .. } | EtsCallByName { receiver, args, .. } => {
+                f(receiver);
+                for arg in args {
+                    f(arg);
+                }
+            }
+            EtsAsyncOp { arg, .. } => {
+                if let Some(v) = arg {
+                    f(v);
+                }
+            }
         }
     }
 
@@ -1830,6 +2160,15 @@ impl Op {
                 | StoreGlobalRecord { .. }
                 | TryStoreGlobal { .. }
                 | StoreModuleVar { .. }
+                | StoreField { .. }
+                | StoreStaticField { .. }
+                | StoreElem { .. }
+                | EtsStoreByName { .. }
+                | EtsNullCheck { .. }
+                | EtsAsyncOp {
+                    kind: EtsAsyncKind::Dispatch,
+                    ..
+                }
                 | SetGeneratorState { .. }
                 | NotifyConcurrentResult { .. }
                 | Throw { .. }
@@ -1875,9 +2214,29 @@ impl Op {
     pub fn arity(&self) -> Arity {
         use Op::*;
         match self {
-            BinaryOp { .. } | Compare { .. } => Arity::Exact(2),
+            BinaryOp { .. }
+            | Compare { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StoreField { .. }
+            | LoadElem { .. }
+            | EtsStoreByName { .. }
+            | EtsEquals { .. } => Arity::Exact(2),
             UnaryOp { .. }
             | Mov { .. }
+            | StaticUnary { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreStaticField { .. }
+            | EtsLoadByName { .. }
+            | EtsNullCheck { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsIsNullValue { .. }
             | AllocClosure { .. }
             | LoadProp { .. }
             | GetIterator { .. }
@@ -1930,7 +2289,11 @@ impl Op {
             | ThrowDeleteSuperProperty
             | Debugger
             | Branch { .. }
-            | Unreachable => Arity::Exact(0),
+            | Unreachable
+            | LoadType { .. }
+            | NewObject { .. }
+            | LoadStaticField { .. }
+            | EtsNullValue => Arity::Exact(0),
             StoreProp { .. }
             | StoreOwnPropName { .. }
             | DefineMethod { .. }
@@ -1950,7 +2313,7 @@ impl Op {
             | AsyncGeneratorReject { .. } => Arity::Exact(2),
             StorePropIdx { .. } | StorePropDyn { .. } => Arity::Exact(3),
             StoreOwnPropDyn { .. } | StoreOwnPropIdx { .. } => Arity::Exact(3),
-            ArraySpread { .. } | AsyncGeneratorResolve { .. } => Arity::Exact(3),
+            ArraySpread { .. } | AsyncGeneratorResolve { .. } | StoreElem { .. } => Arity::Exact(3),
             DefineGetterSetterByValue { .. } => Arity::Exact(5),
             NewLexEnv { .. }
             | NewLexEnvWithName { .. }
@@ -1960,6 +2323,10 @@ impl Op {
             | TestProp { .. }
             | TryGetGlobal { .. }
             | Call { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsCallByName { .. }
+            | EtsAsyncOp { .. }
             | DefineFunc { .. }
             | DefineClass(_)
             | DefineSendableClass(_)
@@ -2078,7 +2445,35 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2086,7 +2481,9 @@ impl Op {
     pub fn for_each_func_id<F: FnMut(FuncId)>(&self, mut f: F) {
         use Op::*;
         match self {
-            DefineFunc { body, .. } => f(*body),
+            DefineFunc { body, .. }
+            | CallStatic { callee: body, .. }
+            | CallVirt { callee: body, .. } => f(*body),
             DefineClass(d) | DefineSendableClass(d) => f(d.ctor),
             BinaryOp { .. }
             | UnaryOp { .. }
@@ -2181,7 +2578,33 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2199,7 +2622,10 @@ impl Op {
             | StoreGlobal { name, .. }
             | StoreGlobalRecord { name, .. }
             | TryStoreGlobal { name, .. }
-            | ThrowUndefinedIfHoleWithName { name, .. } => f(*name),
+            | ThrowUndefinedIfHoleWithName { name, .. }
+            | EtsLoadByName { field: name, .. }
+            | EtsStoreByName { field: name, .. }
+            | EtsCallByName { method: name, .. } => f(*name),
             TestProp { key, .. } => {
                 if let PropKey::Name(s) = key {
                     f(*s);
@@ -2297,7 +2723,32 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2417,7 +2868,35 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2535,7 +3014,35 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2671,7 +3178,35 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2680,7 +3215,9 @@ impl Op {
     pub fn for_each_func_id_mut<'a, F: FnMut(&'a mut FuncId)>(&'a mut self, mut f: F) {
         use Op::*;
         match self {
-            DefineFunc { body, .. } => f(body),
+            DefineFunc { body, .. }
+            | CallStatic { callee: body, .. }
+            | CallVirt { callee: body, .. } => f(body),
             DefineClass(d) | DefineSendableClass(d) => f(&mut d.ctor),
             BinaryOp { .. }
             | UnaryOp { .. }
@@ -2775,7 +3312,33 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
@@ -2793,7 +3356,10 @@ impl Op {
             | StoreGlobal { name, .. }
             | StoreGlobalRecord { name, .. }
             | TryStoreGlobal { name, .. }
-            | ThrowUndefinedIfHoleWithName { name, .. } => f(name),
+            | ThrowUndefinedIfHoleWithName { name, .. }
+            | EtsLoadByName { field: name, .. }
+            | EtsStoreByName { field: name, .. }
+            | EtsCallByName { method: name, .. } => f(name),
             TestProp { key, .. } => {
                 if let PropKey::Name(s) = key {
                     f(s);
@@ -2891,17 +3457,53 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
     /// Visit every [`ClassId`] referenced directly by this op.
     ///
-    /// Exhaustive over all 97 [`Op`] variants so adding any class-referencing
+    /// Exhaustive over all 125 [`Op`] variants so adding any class-referencing
     /// payload in the future is enforced at compile time.
-    pub fn for_each_class_id<F: FnMut(ClassId)>(&self, mut _f: F) {
+    pub fn for_each_class_id<F: FnMut(ClassId)>(&self, mut f: F) {
         use Op::*;
         match self {
+            CheckCast { target: cid, .. }
+            | StaticInstanceOf { target: cid, .. }
+            | LoadType { class: cid }
+            | NewObject { class: cid }
+            | NewArray {
+                array_class: cid, ..
+            }
+            | LoadField { class: cid, .. }
+            | StoreField { class: cid, .. }
+            | LoadStaticField { class: cid, .. }
+            | StoreStaticField { class: cid, .. } => f(*cid),
             BinaryOp { .. }
             | UnaryOp { .. }
             | Compare { .. }
@@ -2998,15 +3600,45 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | ArrayLen { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
     /// Visit each mutable [`ClassId`] referenced directly by this op in exact
     /// [`Op::for_each_class_id`] order.
-    pub fn for_each_class_id_mut<'a, F: FnMut(&'a mut ClassId)>(&'a mut self, mut _f: F) {
+    pub fn for_each_class_id_mut<'a, F: FnMut(&'a mut ClassId)>(&'a mut self, mut f: F) {
         use Op::*;
         match self {
+            CheckCast { target: cid, .. }
+            | StaticInstanceOf { target: cid, .. }
+            | LoadType { class: cid }
+            | NewObject { class: cid }
+            | NewArray {
+                array_class: cid, ..
+            }
+            | LoadField { class: cid, .. }
+            | StoreField { class: cid, .. }
+            | LoadStaticField { class: cid, .. }
+            | StoreStaticField { class: cid, .. } => f(cid),
             BinaryOp { .. }
             | UnaryOp { .. }
             | Compare { .. }
@@ -3103,20 +3735,321 @@ impl Op {
             | Return { .. }
             | Phi { .. }
             | Unreachable
-            | Debugger => {}
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | ArrayLen { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
         }
     }
 
-    /// Whether this op unconditionally produces an ECMAScript boolean result
-    /// from its opcode semantics alone (`Compare`, boolean `UnaryOp`,
-    /// `TestProp`, `TestPrivate`, `DeleteProp`).
+    /// Visit every `(ClassId, FieldId)` pair referenced directly by this op.
+    ///
+    /// Exhaustive over all 125 [`Op`] variants so adding any field-referencing
+    /// payload in the future is enforced at compile time.
+    pub fn for_each_field_ref<F: FnMut(ClassId, FieldId)>(&self, mut f: F) {
+        use Op::*;
+        match self {
+            LoadField { class, field, .. }
+            | StoreField { class, field, .. }
+            | LoadStaticField { class, field }
+            | StoreStaticField { class, field, .. } => f(*class, *field),
+            BinaryOp { .. }
+            | UnaryOp { .. }
+            | Compare { .. }
+            | Mov { .. }
+            | LoadConst(_)
+            | AllocObject { .. }
+            | AllocArray { .. }
+            | AllocRegExp { .. }
+            | AllocClosure { .. }
+            | LoadProp { .. }
+            | StoreProp { .. }
+            | LoadPropIdx { .. }
+            | StorePropIdx { .. }
+            | LoadPropDyn { .. }
+            | StorePropDyn { .. }
+            | StoreOwnPropName { .. }
+            | StoreOwnPropDyn { .. }
+            | StoreOwnPropIdx { .. }
+            | DefineMethod { .. }
+            | DeleteProp { .. }
+            | TestProp { .. }
+            | CopyDataProps { .. }
+            | SetObjectWithProto { .. }
+            | ArraySpread { .. }
+            | CreateObjectWithExcludedKeys { .. }
+            | DefineGetterSetterByValue { .. }
+            | GetTemplateObject { .. }
+            | CreateIterResultObj { .. }
+            | GetIterator { .. }
+            | GetAsyncIterator { .. }
+            | IteratorNext { .. }
+            | IteratorReturn { .. }
+            | IteratorThrow { .. }
+            | GetPropIterator { .. }
+            | NextPropName { .. }
+            | NewLexEnv { .. }
+            | NewLexEnvWithName { .. }
+            | PopLexEnv
+            | GetEnv { .. }
+            | GetLexVar { .. }
+            | PutLexVar { .. }
+            | TryGetGlobal { .. }
+            | StoreGlobal { .. }
+            | StoreGlobalRecord { .. }
+            | TryStoreGlobal { .. }
+            | LoadModuleVar { .. }
+            | StoreModuleVar { .. }
+            | GetModuleNamespace { .. }
+            | DynamicImport { .. }
+            | RequireModule { .. }
+            | Call { .. }
+            | DefineFunc { .. }
+            | DefineClass(_)
+            | DefineSendableClass(_)
+            | LoadPrivate { .. }
+            | StorePrivate { .. }
+            | DefinePrivate { .. }
+            | TestPrivate { .. }
+            | CreatePrivateNames { .. }
+            | Throw { .. }
+            | ThrowIfSuperNotCalled { .. }
+            | ThrowUndefinedIfHole { .. }
+            | ThrowUndefinedIfHoleWithName { .. }
+            | ThrowNotExists
+            | ThrowPatternNonCoercible
+            | ThrowDeleteSuperProperty
+            | ThrowConstAssignment { .. }
+            | ThrowIfNotObject { .. }
+            | CreateGenerator { .. }
+            | CreateAsyncGenerator { .. }
+            | SetGeneratorState { .. }
+            | SuspendGenerator { .. }
+            | ResumeGenerator { .. }
+            | GetResumeMode { .. }
+            | Await { .. }
+            | AwaitUncaught { .. }
+            | AsyncFunctionEnter
+            | AsyncResolve { .. }
+            | AsyncReject { .. }
+            | AsyncGeneratorResolve { .. }
+            | AsyncGeneratorReject { .. }
+            | NotifyConcurrentResult { .. }
+            | LoadSymbol
+            | LoadNewTarget
+            | LoadGlobalObject
+            | LoadFunction
+            | GetUnmappedArgs
+            | CopyRestArgs { .. }
+            | LoadSuper { .. }
+            | StoreSuper { .. }
+            | Branch { .. }
+            | CondBranch { .. }
+            | Switch(_)
+            | Return { .. }
+            | Phi { .. }
+            | Unreachable
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
+        }
+    }
+
+    /// Visit each `(owning_class, &mut FieldId)` referenced directly by this op
+    /// in exact [`Op::for_each_field_ref`] order (`owning_class` is passed by
+    /// value so callers can inspect the pre-remap [`ClassId`] before mutating
+    /// [`ClassId`] slots via [`Op::for_each_class_id_mut`]).
+    pub fn for_each_field_ref_mut<'a, F: FnMut(ClassId, &'a mut FieldId)>(&'a mut self, mut f: F) {
+        use Op::*;
+        match self {
+            LoadField { class, field, .. }
+            | StoreField { class, field, .. }
+            | LoadStaticField { class, field }
+            | StoreStaticField { class, field, .. } => f(*class, field),
+            BinaryOp { .. }
+            | UnaryOp { .. }
+            | Compare { .. }
+            | Mov { .. }
+            | LoadConst(_)
+            | AllocObject { .. }
+            | AllocArray { .. }
+            | AllocRegExp { .. }
+            | AllocClosure { .. }
+            | LoadProp { .. }
+            | StoreProp { .. }
+            | LoadPropIdx { .. }
+            | StorePropIdx { .. }
+            | LoadPropDyn { .. }
+            | StorePropDyn { .. }
+            | StoreOwnPropName { .. }
+            | StoreOwnPropDyn { .. }
+            | StoreOwnPropIdx { .. }
+            | DefineMethod { .. }
+            | DeleteProp { .. }
+            | TestProp { .. }
+            | CopyDataProps { .. }
+            | SetObjectWithProto { .. }
+            | ArraySpread { .. }
+            | CreateObjectWithExcludedKeys { .. }
+            | DefineGetterSetterByValue { .. }
+            | GetTemplateObject { .. }
+            | CreateIterResultObj { .. }
+            | GetIterator { .. }
+            | GetAsyncIterator { .. }
+            | IteratorNext { .. }
+            | IteratorReturn { .. }
+            | IteratorThrow { .. }
+            | GetPropIterator { .. }
+            | NextPropName { .. }
+            | NewLexEnv { .. }
+            | NewLexEnvWithName { .. }
+            | PopLexEnv
+            | GetEnv { .. }
+            | GetLexVar { .. }
+            | PutLexVar { .. }
+            | TryGetGlobal { .. }
+            | StoreGlobal { .. }
+            | StoreGlobalRecord { .. }
+            | TryStoreGlobal { .. }
+            | LoadModuleVar { .. }
+            | StoreModuleVar { .. }
+            | GetModuleNamespace { .. }
+            | DynamicImport { .. }
+            | RequireModule { .. }
+            | Call { .. }
+            | DefineFunc { .. }
+            | DefineClass(_)
+            | DefineSendableClass(_)
+            | LoadPrivate { .. }
+            | StorePrivate { .. }
+            | DefinePrivate { .. }
+            | TestPrivate { .. }
+            | CreatePrivateNames { .. }
+            | Throw { .. }
+            | ThrowIfSuperNotCalled { .. }
+            | ThrowUndefinedIfHole { .. }
+            | ThrowUndefinedIfHoleWithName { .. }
+            | ThrowNotExists
+            | ThrowPatternNonCoercible
+            | ThrowDeleteSuperProperty
+            | ThrowConstAssignment { .. }
+            | ThrowIfNotObject { .. }
+            | CreateGenerator { .. }
+            | CreateAsyncGenerator { .. }
+            | SetGeneratorState { .. }
+            | SuspendGenerator { .. }
+            | ResumeGenerator { .. }
+            | GetResumeMode { .. }
+            | Await { .. }
+            | AwaitUncaught { .. }
+            | AsyncFunctionEnter
+            | AsyncResolve { .. }
+            | AsyncReject { .. }
+            | AsyncGeneratorResolve { .. }
+            | AsyncGeneratorReject { .. }
+            | NotifyConcurrentResult { .. }
+            | LoadSymbol
+            | LoadNewTarget
+            | LoadGlobalObject
+            | LoadFunction
+            | GetUnmappedArgs
+            | CopyRestArgs { .. }
+            | LoadSuper { .. }
+            | StoreSuper { .. }
+            | Branch { .. }
+            | CondBranch { .. }
+            | Switch(_)
+            | Return { .. }
+            | Phi { .. }
+            | Unreachable
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => {}
+        }
+    }
+
+    /// Whether this op unconditionally produces a boolean (`Bool` / `U1`) result
+    /// from its opcode semantics alone.
     #[must_use]
     pub const fn produces_bool(&self) -> bool {
         match self {
             Op::Compare { .. }
             | Op::TestProp { .. }
             | Op::TestPrivate { .. }
-            | Op::DeleteProp { .. } => true,
+            | Op::DeleteProp { .. }
+            | Op::StaticCompare { .. }
+            | Op::StaticInstanceOf { .. }
+            | Op::EtsEquals { .. }
+            | Op::EtsIsTrue { .. }
+            | Op::EtsIsNullValue { .. }
+            | Op::StaticCast {
+                to: StaticScalarTy::U1,
+                ..
+            }
+            | Op::LoadElem {
+                elem_ty: StaticElemTy::U1,
+                ..
+            } => true,
             Op::UnaryOp { op, .. } => op.is_boolean_result(),
             _ => false,
         }

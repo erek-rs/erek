@@ -112,12 +112,17 @@ pub enum LiteralValue {
     Double(f64),
     /// Interned string content.
     String(crate::StringId),
+    /// 64-bit integer / BigInt literal (`static_core` `LiteralTag::BIGINT = 0x06`).
+    BigInt(i64),
     /// Method reference — index into [`File::all_methods`](crate::File::all_methods).
     Method(crate::MethodIdx),
     /// Generator method reference — index into [`File::all_methods`](crate::File::all_methods).
     GeneratorMethod(crate::MethodIdx),
     /// Async generator method reference — index into [`File::all_methods`](crate::File::all_methods).
     AsyncGeneratorMethod(crate::MethodIdx),
+    /// Async method reference (`static_core` `LiteralTag::ASYNCMETHOD = 0x18`) —
+    /// index into [`File::all_methods`](crate::File::all_methods).
+    AsyncMethod(crate::MethodIdx),
     /// Getter method reference — index into [`File::all_methods`](crate::File::all_methods).
     Getter(crate::MethodIdx),
     /// Setter method reference — index into [`File::all_methods`](crate::File::all_methods).
@@ -187,13 +192,14 @@ impl LiteralValue {
             Self::Method(idx)
             | Self::GeneratorMethod(idx)
             | Self::AsyncGeneratorMethod(idx)
+            | Self::AsyncMethod(idx)
             | Self::Getter(idx)
             | Self::Setter(idx) => Some(idx),
             _ => None,
         }
     }
 
-    /// If this item is one of the five method-reference tags, return its [`MethodIdx`](crate::MethodIdx).
+    /// If this item is a method-reference tag, return its [`MethodIdx`](crate::MethodIdx).
     #[inline]
     #[must_use]
     pub const fn method_idx(&self) -> Option<crate::MethodIdx> {
@@ -201,6 +207,7 @@ impl LiteralValue {
             Self::Method(idx)
             | Self::GeneratorMethod(idx)
             | Self::AsyncGeneratorMethod(idx)
+            | Self::AsyncMethod(idx)
             | Self::Getter(idx)
             | Self::Setter(idx) => Some(*idx),
             _ => None,
@@ -213,6 +220,7 @@ pub(crate) enum RawLiteralElem<'a> {
     TagValue(u8),
     Bool(bool),
     Integer(u32),
+    BigInt(i64),
     Float(f32),
     Double(f64),
     String(u32),
@@ -220,6 +228,7 @@ pub(crate) enum RawLiteralElem<'a> {
     Method(u32),
     GeneratorMethod(u32),
     AsyncGeneratorMethod(u32),
+    AsyncMethod(u32),
     Getter(u32),
     Setter(u32),
     Accessor(u8),
@@ -256,6 +265,189 @@ fn typed_array_elem_size(tag: LiteralTag) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticLiteralTag {
+    Common(LiteralTag),
+    BigInt,
+    AsyncMethod,
+}
+
+impl TryFrom<u8> for StaticLiteralTag {
+    type Error = Error;
+    fn try_from(v: u8) -> Result<Self, Error> {
+        match v {
+            0x00 => Ok(Self::Common(LiteralTag::TagValue)),
+            0x01 => Ok(Self::Common(LiteralTag::Bool)),
+            0x02 => Ok(Self::Common(LiteralTag::Integer)),
+            0x03 => Ok(Self::Common(LiteralTag::Float)),
+            0x04 => Ok(Self::Common(LiteralTag::Double)),
+            0x05 => Ok(Self::Common(LiteralTag::String)),
+            0x06 => Ok(Self::BigInt),
+            0x07 => Ok(Self::Common(LiteralTag::Method)),
+            0x08 => Ok(Self::Common(LiteralTag::GeneratorMethod)),
+            0x09 => Ok(Self::Common(LiteralTag::Accessor)),
+            0x0a => Ok(Self::Common(LiteralTag::MethodAffiliate)),
+            0x0b => Ok(Self::Common(LiteralTag::ArrayU1)),
+            0x0c => Ok(Self::Common(LiteralTag::ArrayU8)),
+            0x0d => Ok(Self::Common(LiteralTag::ArrayI8)),
+            0x0e => Ok(Self::Common(LiteralTag::ArrayU16)),
+            0x0f => Ok(Self::Common(LiteralTag::ArrayI16)),
+            0x10 => Ok(Self::Common(LiteralTag::ArrayU32)),
+            0x11 => Ok(Self::Common(LiteralTag::ArrayI32)),
+            0x12 => Ok(Self::Common(LiteralTag::ArrayU64)),
+            0x13 => Ok(Self::Common(LiteralTag::ArrayI64)),
+            0x14 => Ok(Self::Common(LiteralTag::ArrayF32)),
+            0x15 => Ok(Self::Common(LiteralTag::ArrayF64)),
+            0x16 => Ok(Self::Common(LiteralTag::ArrayString)),
+            0x17 => Ok(Self::Common(LiteralTag::AsyncGeneratorMethod)),
+            0x18 => Ok(Self::AsyncMethod),
+            0x19 => Ok(Self::Common(LiteralTag::LiteralArray)),
+            0xff => Ok(Self::Common(LiteralTag::NullValue)),
+            _ => Err(Error::UnknownLiteralTag(v)),
+        }
+    }
+}
+
+fn walk_raw_static_literal_array<'a, F>(
+    reader: &AbcReader<'a>,
+    array_off: u32,
+    mut on_elem: F,
+) -> Result<(), LiteralWalkError>
+where
+    F: FnMut(RawLiteralElem<'a>) -> Result<(), Error>,
+{
+    if reader.overlaps_header_tables(array_off) {
+        return Err(LiteralWalkError::Structural);
+    }
+    let mut sp = reader
+        .get_span(array_off)
+        .ok_or(LiteralWalkError::Structural)?;
+    let count = read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)? as usize;
+    if count > sp.len() {
+        return Err(LiteralWalkError::Structural);
+    }
+
+    let mut i = 0usize;
+    while i < count {
+        let raw_tag = read_u8(&mut sp).ok_or(LiteralWalkError::Structural)?;
+        let stag = StaticLiteralTag::try_from(raw_tag)
+            .map_err(|_| LiteralWalkError::UnknownTag(raw_tag))?;
+
+        if let StaticLiteralTag::Common(tag) = stag
+            && let Some(elem_size) = typed_array_elem_size(tag)
+        {
+            if i != 0 {
+                return Err(LiteralWalkError::Structural);
+            }
+            // Accept both canonical `AsmEmitter` (`[2 + arr_len: u32, ARRAY_*: u8,
+            // arr_len: u32, raw_elements...]`) and compact (`[num_elems: u32,
+            // ARRAY_*: u8, raw_elements...]`) static homogeneous array layouts.
+            let arr_len = if sp.len() >= 4 {
+                let cand_len = u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]) as usize;
+                if count == cand_len.saturating_add(2)
+                    && cand_len
+                        .checked_mul(elem_size)
+                        .is_some_and(|bl| sp.len() >= 4usize.saturating_add(bl))
+                {
+                    sp = &sp[4..];
+                    cand_len
+                } else {
+                    count
+                }
+            } else {
+                count
+            };
+            let byte_len = arr_len
+                .checked_mul(elem_size)
+                .ok_or(LiteralWalkError::Structural)?;
+            let payload = sp.get(..byte_len).ok_or(LiteralWalkError::Structural)?;
+            if tag == LiteralTag::ArrayString {
+                let mut check_sp = payload;
+                for _ in 0..arr_len {
+                    let str_off = read_u32_le(&mut check_sp).ok_or(LiteralWalkError::Structural)?;
+                    if reader.get_span(str_off).is_none() {
+                        return Err(LiteralWalkError::Structural);
+                    }
+                }
+            }
+            let _ = on_elem(RawLiteralElem::TypedArray {
+                tag,
+                elem_count: arr_len,
+                payload,
+            });
+            return Ok(());
+        }
+
+        if i + 1 >= count {
+            return Err(LiteralWalkError::Structural);
+        }
+
+        let elem = match stag {
+            StaticLiteralTag::BigInt => RawLiteralElem::BigInt(
+                read_u64_le(&mut sp).ok_or(LiteralWalkError::Structural)? as i64,
+            ),
+            StaticLiteralTag::AsyncMethod => RawLiteralElem::AsyncMethod(
+                read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+            ),
+            StaticLiteralTag::Common(LiteralTag::TagValue) => {
+                RawLiteralElem::TagValue(read_u8(&mut sp).ok_or(LiteralWalkError::Structural)?)
+            }
+            StaticLiteralTag::Common(LiteralTag::Bool) => {
+                RawLiteralElem::Bool(read_u8(&mut sp).ok_or(LiteralWalkError::Structural)? != 0)
+            }
+            StaticLiteralTag::Common(LiteralTag::Accessor) => {
+                RawLiteralElem::Accessor(read_u8(&mut sp).ok_or(LiteralWalkError::Structural)?)
+            }
+            StaticLiteralTag::Common(LiteralTag::NullValue) => {
+                RawLiteralElem::NullValue(read_u8(&mut sp).ok_or(LiteralWalkError::Structural)?)
+            }
+            StaticLiteralTag::Common(LiteralTag::MethodAffiliate) => {
+                RawLiteralElem::MethodAffiliate(
+                    read_u16_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+                )
+            }
+            StaticLiteralTag::Common(LiteralTag::Integer) => {
+                RawLiteralElem::Integer(read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?)
+            }
+            StaticLiteralTag::Common(LiteralTag::LiteralArray) => RawLiteralElem::LiteralArray(
+                read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+            ),
+            StaticLiteralTag::Common(LiteralTag::Float) => RawLiteralElem::Float(f32::from_bits(
+                read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+            )),
+            StaticLiteralTag::Common(LiteralTag::Double) => RawLiteralElem::Double(f64::from_bits(
+                read_u64_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+            )),
+            StaticLiteralTag::Common(LiteralTag::String) => {
+                let off = read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?;
+                if reader.get_span(off).is_none() {
+                    return Err(LiteralWalkError::Structural);
+                }
+                RawLiteralElem::String(off)
+            }
+            StaticLiteralTag::Common(LiteralTag::Method) => {
+                RawLiteralElem::Method(read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?)
+            }
+            StaticLiteralTag::Common(LiteralTag::GeneratorMethod) => {
+                RawLiteralElem::GeneratorMethod(
+                    read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+                )
+            }
+            StaticLiteralTag::Common(LiteralTag::AsyncGeneratorMethod) => {
+                RawLiteralElem::AsyncGeneratorMethod(
+                    read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?,
+                )
+            }
+            StaticLiteralTag::Common(_) => return Err(LiteralWalkError::UnknownTag(raw_tag)),
+        };
+
+        let _ = on_elem(elem);
+        i += 2;
+    }
+
+    Ok(())
+}
+
 /// Pure Safe Rust bounds-checked walk of a tagged `LiteralArray` item at
 /// `array_off`, matching `abc_literal_enumerate_vals_checked` (`file_bridge.cpp:1767`).
 pub(crate) fn walk_raw_literal_array<'a, F>(
@@ -266,6 +458,9 @@ pub(crate) fn walk_raw_literal_array<'a, F>(
 where
     F: FnMut(RawLiteralElem<'a>) -> Result<(), Error>,
 {
+    if reader.file_type() == crate::FileType::Static {
+        return walk_raw_static_literal_array(reader, array_off, on_elem);
+    }
     if reader.overlaps_header_tables(array_off) {
         return Err(LiteralWalkError::Structural);
     }
@@ -378,7 +573,7 @@ where
             LiteralTag::Setter => {
                 RawLiteralElem::Setter(read_u32_le(&mut sp).ok_or(LiteralWalkError::Structural)?)
             }
-            _ => unreachable!("typed array tags returned above"),
+            _ => return Err(LiteralWalkError::UnknownTag(raw_tag)),
         };
 
         // Note: like `collect_literal_val_cb`, even if `on_elem` records a semantic
@@ -410,6 +605,7 @@ pub(crate) fn decode_literal_array_values(
             RawLiteralElem::TagValue(v) => LiteralValue::Integer8(v),
             RawLiteralElem::Bool(v) => LiteralValue::Bool(v),
             RawLiteralElem::Integer(v) => LiteralValue::Integer(v),
+            RawLiteralElem::BigInt(v) => LiteralValue::BigInt(v),
             RawLiteralElem::Float(v) => LiteralValue::Float(v),
             RawLiteralElem::Double(v) => LiteralValue::Double(v),
             RawLiteralElem::String(off) => match str_cache.intern_lossy(reader, off, strings) {
@@ -437,6 +633,7 @@ pub(crate) fn decode_literal_array_values(
             RawLiteralElem::AsyncGeneratorMethod(off) => {
                 LiteralValue::AsyncGeneratorMethod(crate::MethodIdx(off))
             }
+            RawLiteralElem::AsyncMethod(off) => LiteralValue::AsyncMethod(crate::MethodIdx(off)),
             RawLiteralElem::Getter(off) => LiteralValue::Getter(crate::MethodIdx(off)),
             RawLiteralElem::Setter(off) => LiteralValue::Setter(crate::MethodIdx(off)),
             RawLiteralElem::Accessor(v) => LiteralValue::Accessor(v),
@@ -534,7 +731,11 @@ pub(crate) fn decode_literal_array_values(
                     }
                     LiteralValue::ArrayString(out)
                 }
-                _ => unreachable!("non-array tag on TypedArray"),
+                _ => {
+                    let e = Error::UnknownLiteralTag(tag as u8);
+                    first_err = Some(e.clone());
+                    return Err(e);
+                }
             },
         };
         values.push(val);

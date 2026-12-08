@@ -4,11 +4,14 @@ use crate::cfg::normal_succs;
 use crate::consts::Const;
 use crate::frame::FrameAbi;
 use crate::function::{Block, Edge, EdgeKind, FunctionData, Inst, Loc, TryRegion, Value, ValueDef};
-use crate::id::{BlockId, ClassId, FuncId, InstId, Sym, ValueId};
+use crate::id::{BlockId, ClassId, FieldId, FuncId, InstId, Sym, ValueId};
 use crate::module::{
     ClassData, ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, Module, Signature,
 };
-use crate::op::Op;
+use crate::op::{
+    EtsAsyncKind, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy,
+    StaticUnOp,
+};
 use crate::ty::{DynPrim, StaticTy, Ty};
 
 #[inline]
@@ -207,11 +210,21 @@ impl<'a> FuncBuilder<'a> {
         }
     }
 
-    /// Update [`FunctionData::modifiers`] (synchronizing static-dialect [`FrameAbi`] if needed).
+    /// Update [`FunctionData::modifiers`] (synchronizing [`FunctionData::is_external`]
+    /// and static-dialect [`FrameAbi`] if needed).
     #[inline]
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         if let Some(fd) = self.module.functions.get_mut(self.func_id.index()) {
             fd.set_modifiers(modifiers);
+        }
+    }
+
+    /// Update external status on both [`FunctionData::is_external`] and
+    /// [`Modifiers::EXTERNAL`] in [`FunctionData::modifiers`].
+    #[inline]
+    pub fn set_external(&mut self, is_external: bool) {
+        if let Some(fd) = self.module.functions.get_mut(self.func_id.index()) {
+            fd.set_external(is_external);
         }
     }
 
@@ -464,6 +477,291 @@ impl<'a> FuncBuilder<'a> {
     /// Emit `Op::Throw { value: exc }` in [`Self::current_block`].
     pub fn throw(&mut self, exc: ValueId) -> InstId {
         self.emit_void(Op::Throw { value: exc })
+    }
+
+    // ── Static typed compute, OOP & ETS builders (`#65`) ───────────────
+
+    /// Emit [`Op::StaticUnary`] with result type `Ty::Static(ty.to_static_ty())`.
+    pub fn static_unary(&mut self, op: StaticUnOp, ty: StaticScalarTy, src: ValueId) -> ValueId {
+        self.emit_val(
+            Op::StaticUnary { op, ty, src },
+            Ty::Static(ty.to_static_ty()),
+        )
+    }
+
+    /// Emit [`Op::StaticBinary`] with result type `Ty::Static(op.result_ty(ty).to_static_ty())`.
+    pub fn static_binary(
+        &mut self,
+        op: StaticBinOp,
+        ty: StaticScalarTy,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> ValueId {
+        let res_ty = Ty::Static(op.result_ty(ty).to_static_ty());
+        self.emit_val(Op::StaticBinary { op, ty, lhs, rhs }, res_ty)
+    }
+
+    /// Emit [`Op::StaticCompare`] with result type `Ty::Static(StaticTy::U1)`.
+    pub fn static_compare(
+        &mut self,
+        op: StaticCmpOp,
+        ty: StaticCmpTy,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> ValueId {
+        self.emit_val(
+            Op::StaticCompare { op, ty, lhs, rhs },
+            Ty::Static(StaticTy::U1),
+        )
+    }
+
+    /// Emit [`Op::StaticCast`] with result type `Ty::Static(to.to_static_ty())`.
+    pub fn static_cast(
+        &mut self,
+        from: StaticScalarTy,
+        to: StaticScalarTy,
+        src: ValueId,
+    ) -> ValueId {
+        self.emit_val(
+            Op::StaticCast { from, to, src },
+            Ty::Static(to.to_static_ty()),
+        )
+    }
+
+    /// Emit [`Op::CheckCast`] yielding narrowed reference type
+    /// `Ty::Static(StaticTy::Reference(target))`.
+    pub fn check_cast(&mut self, val: ValueId, target: ClassId, non_null: bool) -> ValueId {
+        self.emit_val(
+            Op::CheckCast {
+                val,
+                target,
+                non_null,
+            },
+            Ty::Static(StaticTy::Reference(target)),
+        )
+    }
+
+    /// Emit [`Op::StaticInstanceOf`] yielding `Ty::Static(StaticTy::U1)`.
+    pub fn static_instance_of(&mut self, val: ValueId, target: ClassId) -> ValueId {
+        self.emit_val(
+            Op::StaticInstanceOf { val, target },
+            Ty::Static(StaticTy::U1),
+        )
+    }
+
+    /// Emit [`Op::LoadType`] with result type `ty`.
+    pub fn load_type(&mut self, class: ClassId, ty: Ty) -> ValueId {
+        self.emit_val(Op::LoadType { class }, ty)
+    }
+
+    /// Emit [`Op::NewObject`] yielding `Ty::Static(StaticTy::Reference(class))`.
+    pub fn new_object(&mut self, class: ClassId) -> ValueId {
+        self.emit_val(
+            Op::NewObject { class },
+            Ty::Static(StaticTy::Reference(class)),
+        )
+    }
+
+    /// Emit [`Op::NewArray`] yielding `Ty::Static(StaticTy::Reference(array_class))`.
+    pub fn new_array(&mut self, array_class: ClassId, len: ValueId) -> ValueId {
+        self.emit_val(
+            Op::NewArray { array_class, len },
+            Ty::Static(StaticTy::Reference(array_class)),
+        )
+    }
+
+    /// Emit [`Op::ArrayLen`] yielding `Ty::Static(StaticTy::I32)`.
+    pub fn array_len(&mut self, arr: ValueId) -> ValueId {
+        self.emit_val(Op::ArrayLen { arr }, Ty::Static(StaticTy::I32))
+    }
+
+    /// Emit [`Op::LoadField`], inferring the field's declared [`Ty`] from
+    /// `module.classes[class].fields[field]` (`Ty::Any` fallback if out-of-bounds).
+    pub fn load_field(&mut self, obj: ValueId, class: ClassId, field: FieldId) -> ValueId {
+        let ty = self
+            .module
+            .class(class)
+            .and_then(|c| c.fields.get(field.index()))
+            .map_or(Ty::Any, |f| f.ty.clone());
+        self.emit_val(Op::LoadField { obj, class, field }, ty)
+    }
+
+    /// Emit [`Op::StoreField`].
+    pub fn store_field(
+        &mut self,
+        obj: ValueId,
+        class: ClassId,
+        field: FieldId,
+        val: ValueId,
+    ) -> InstId {
+        self.emit_void(Op::StoreField {
+            obj,
+            class,
+            field,
+            val,
+        })
+    }
+
+    /// Emit [`Op::LoadStaticField`], inferring the field's declared [`Ty`] from
+    /// `module.classes[class].fields[field]` (`Ty::Any` fallback if out-of-bounds).
+    pub fn load_static_field(&mut self, class: ClassId, field: FieldId) -> ValueId {
+        let ty = self
+            .module
+            .class(class)
+            .and_then(|c| c.fields.get(field.index()))
+            .map_or(Ty::Any, |f| f.ty.clone());
+        self.emit_val(Op::LoadStaticField { class, field }, ty)
+    }
+
+    /// Emit [`Op::StoreStaticField`].
+    pub fn store_static_field(&mut self, class: ClassId, field: FieldId, val: ValueId) -> InstId {
+        self.emit_void(Op::StoreStaticField { class, field, val })
+    }
+
+    /// Emit [`Op::LoadElem`] with explicit result [`Ty`] (`Ty::Static` scalar or
+    /// element reference class).
+    pub fn load_elem(
+        &mut self,
+        arr: ValueId,
+        idx: ValueId,
+        elem_ty: StaticElemTy,
+        ty: Ty,
+    ) -> ValueId {
+        self.emit_val(Op::LoadElem { arr, idx, elem_ty }, ty)
+    }
+
+    /// Emit [`Op::StoreElem`].
+    pub fn store_elem(
+        &mut self,
+        arr: ValueId,
+        idx: ValueId,
+        val: ValueId,
+        elem_ty: StaticElemTy,
+    ) -> InstId {
+        self.emit_void(Op::StoreElem {
+            arr,
+            idx,
+            val,
+            elem_ty,
+        })
+    }
+
+    /// Emit [`Op::CallStatic`], inferring the return [`Ty`] from `callee`'s
+    /// [`Signature::return_ty`] (`Ty::Any` fallback if absent or out-of-bounds).
+    pub fn call_static(&mut self, callee: FuncId, args: impl Into<Box<[ValueId]>>) -> ValueId {
+        let ty = self
+            .module
+            .func(callee)
+            .and_then(|f| f.sig.as_ref())
+            .and_then(|s| s.return_ty.clone())
+            .unwrap_or(Ty::Any);
+        self.emit_val(
+            Op::CallStatic {
+                callee,
+                args: args.into(),
+            },
+            ty,
+        )
+    }
+
+    /// Emit [`Op::CallVirt`], inferring the return [`Ty`] from `callee`'s
+    /// [`Signature::return_ty`] (`Ty::Any` fallback if absent or out-of-bounds).
+    pub fn call_virt(
+        &mut self,
+        callee: FuncId,
+        receiver: ValueId,
+        args: impl Into<Box<[ValueId]>>,
+    ) -> ValueId {
+        let ty = self
+            .module
+            .func(callee)
+            .and_then(|f| f.sig.as_ref())
+            .and_then(|s| s.return_ty.clone())
+            .unwrap_or(Ty::Any);
+        self.emit_val(
+            Op::CallVirt {
+                callee,
+                receiver,
+                args: args.into(),
+            },
+            ty,
+        )
+    }
+
+    /// Emit [`Op::EtsLoadByName`] with result type `ty`.
+    pub fn ets_load_by_name(&mut self, obj: ValueId, field: Sym, ty: Ty) -> ValueId {
+        self.emit_val(Op::EtsLoadByName { obj, field }, ty)
+    }
+
+    /// Emit [`Op::EtsStoreByName`].
+    pub fn ets_store_by_name(&mut self, obj: ValueId, field: Sym, val: ValueId) -> InstId {
+        self.emit_void(Op::EtsStoreByName { obj, field, val })
+    }
+
+    /// Emit [`Op::EtsCallByName`] with result type `ty`.
+    pub fn ets_call_by_name(
+        &mut self,
+        receiver: ValueId,
+        method: Sym,
+        args: impl Into<Box<[ValueId]>>,
+        ty: Ty,
+    ) -> ValueId {
+        self.emit_val(
+            Op::EtsCallByName {
+                receiver,
+                method,
+                args: args.into(),
+            },
+            ty,
+        )
+    }
+
+    /// Emit [`Op::EtsNullCheck`].
+    pub fn ets_null_check(&mut self, val: ValueId) -> InstId {
+        self.emit_void(Op::EtsNullCheck { val })
+    }
+
+    /// Emit [`Op::EtsEquals`] yielding `Ty::Static(StaticTy::U1)`.
+    pub fn ets_equals(&mut self, strict: bool, lhs: ValueId, rhs: ValueId) -> ValueId {
+        self.emit_val(Op::EtsEquals { strict, lhs, rhs }, Ty::Static(StaticTy::U1))
+    }
+
+    /// Emit [`Op::EtsTypeOf`] with result type `ty`.
+    pub fn ets_type_of(&mut self, val: ValueId, ty: Ty) -> ValueId {
+        self.emit_val(Op::EtsTypeOf { val }, ty)
+    }
+
+    /// Emit [`Op::EtsIsTrue`] yielding `Ty::Static(StaticTy::U1)`.
+    pub fn ets_is_true(&mut self, val: ValueId) -> ValueId {
+        self.emit_val(Op::EtsIsTrue { val }, Ty::Static(StaticTy::U1))
+    }
+
+    /// Emit [`Op::EtsNullValue`] yielding `Ty::Any`.
+    pub fn ets_null_value(&mut self) -> ValueId {
+        self.emit_val(Op::EtsNullValue, Ty::Any)
+    }
+
+    /// Emit [`Op::EtsIsNullValue`] yielding `Ty::Static(StaticTy::U1)`.
+    pub fn ets_is_null_value(&mut self, val: ValueId) -> ValueId {
+        self.emit_val(Op::EtsIsNullValue { val }, Ty::Static(StaticTy::U1))
+    }
+
+    /// Emit [`Op::EtsAsyncOp`]: emits a void instruction returning `None` for
+    /// [`EtsAsyncKind::Dispatch`], and a result-producing instruction returning
+    /// `Some(result)` with `ty` for `Await | Unpack | Resolve | Reject`.
+    pub fn ets_async_op(
+        &mut self,
+        kind: EtsAsyncKind,
+        arg: Option<ValueId>,
+        ty: Ty,
+    ) -> Option<ValueId> {
+        let op = Op::EtsAsyncOp { kind, arg };
+        if kind.has_result() {
+            Some(self.emit_val(op, ty))
+        } else {
+            let _ = self.emit_void(op);
+            None
+        }
     }
 
     /// Attach a [`TryRegion`] to the function and wire deduplicated

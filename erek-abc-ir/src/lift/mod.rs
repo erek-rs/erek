@@ -244,6 +244,10 @@ pub enum LiftError {
         /// Total instruction count.
         bytecode_len: usize,
     },
+    /// A `static_core` / ArkTS 1.2 static `.abc` container (`Dialect::Static`)
+    /// or `MethodCode::Static` method body requires the dedicated static lifter (`#66`).
+    #[error("static .abc container (`Dialect::Static`) requires the static lifter (#66)")]
+    StaticFileRequiresStaticLifter,
 }
 
 /// Shared interface over sequential [`Lifter`] and worker-local
@@ -591,6 +595,17 @@ fn lift_file_impl(
     options: &LiftOptions,
     force_parallel: bool,
 ) -> Result<Module, LiftError> {
+    if file.dialect() == Some(erek_abc::Dialect::Static)
+        || file.all_methods().any(|(_, m)| {
+            matches!(
+                m.body.as_ref().map(|b| &b.code),
+                Some(erek_abc::MethodCode::Static(_))
+            )
+        })
+    {
+        return Err(LiftError::StaticFileRequiresStaticLifter);
+    }
+
     let mut lf = Lifter::new(file);
 
     let total_classes = file.classes.len();
@@ -774,6 +789,13 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         fd.annotations.shrink_to_fit();
         return Ok(fd);
     };
+
+    match &body.code {
+        erek_abc::MethodCode::Static(_) => {
+            return Err(LiftError::StaticFileRequiresStaticLifter);
+        }
+        erek_abc::MethodCode::Decoded(_) | erek_abc::MethodCode::Span(_) => {}
+    }
 
     // Borrow `Decoded` in O(1) or transiently decode `MethodSpan` ONCE for this
     // method (`#49`), dropping any temporary `Vec<Bytecode>` when returning.

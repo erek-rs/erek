@@ -4,9 +4,9 @@
 
 use crate::common::{ZipEntry, build_zip, hermes_hbc_payload, panda_abc_payload};
 use erek_pkg::{
-    BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
+    AbcDialectHint, BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
     ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
-    detect_bytecode_kind, peek_abc_version, peek_hbc_version,
+    detect_bytecode_kind, peek_abc_dialect, peek_abc_version, peek_hbc_version,
 };
 
 #[test]
@@ -49,12 +49,37 @@ fn detect_and_peek_panda_abc_versions_and_truncations() {
 
     let abc_legacy = panda_abc_payload([0, 0, 0, 2], 0x55, 44);
     assert_eq!(peek_abc_version(&abc_legacy), Some([0, 0, 0, 2]));
+    assert_eq!(
+        peek_abc_dialect(&abc_legacy),
+        Some(AbcDialectHint::DynamicLegacy)
+    );
+
+    let abc_quickfix = panda_abc_payload([0, 0, 0, 3], 0x66, 44);
+    assert_eq!(
+        peek_abc_dialect(&abc_quickfix),
+        Some(AbcDialectHint::DynamicModern)
+    );
+
+    for major in 9u8..=24 {
+        let modern = panda_abc_payload([major, 0, 0, 0], major, 44);
+        assert_eq!(
+            peek_abc_dialect(&modern),
+            Some(AbcDialectHint::DynamicModern)
+        );
+    }
+
+    for static_ver in [[0, 0, 0, 5], [0, 0, 0, 6], [0, 1, 0, 7]] {
+        let static_abc = panda_abc_payload(static_ver, 0x77, 56);
+        assert_eq!(peek_abc_version(&static_abc), Some(static_ver));
+        assert_eq!(peek_abc_dialect(&static_abc), Some(AbcDialectHint::Static));
+    }
 
     // Slices shorter than 8 bytes never match PANDA_MAGIC.
     for cut in 0..8 {
         assert_eq!(detect_bytecode_kind(&abc_v12[..cut]), None);
         assert_eq!(classify_payload(&abc_v12[..cut]), PayloadKind::Unknown);
         assert_eq!(peek_abc_version(&abc_v12[..cut]), None);
+        assert_eq!(peek_abc_dialect(&abc_v12[..cut]), None);
     }
 
     // 8..16 bytes: magic is recognized as Abc, but version requires >= 16 bytes.
@@ -64,8 +89,13 @@ fn detect_and_peek_panda_abc_versions_and_truncations() {
             Some(BytecodeKind::Abc)
         );
         assert_eq!(peek_abc_version(&abc_v12[..cut]), None);
+        assert_eq!(peek_abc_dialect(&abc_v12[..cut]), None);
     }
     assert_eq!(peek_abc_version(&abc_v12[..16]), Some([12, 0, 6, 0]));
+    assert_eq!(
+        peek_abc_dialect(&abc_v12[..16]),
+        Some(AbcDialectHint::DynamicModern)
+    );
 
     // Near-miss `"PANDA\0fa"` (missing trailing two NULs) is rejected.
     assert_eq!(detect_bytecode_kind(b"PANDA\x00fake-abc"), None);

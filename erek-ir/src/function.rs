@@ -37,12 +37,19 @@ pub enum ValueDef {
     ExceptionParam(BlockId),
 }
 
-/// An SSA value: its definition and its (analysis) type.
+/// An SSA value: its definition and its type.
+///
+/// Under [`Dialect::DynamicEcma`], `ty` represents dynamic value-lattice
+/// knowledge (`Ty::Any` / `Ty::DynPrim`, with optional `Ty::Static` declaration
+/// hints). Under [`Dialect::StaticArkTS`], `ty` carries **binding execution
+/// semantics** (`Ty::Static(StaticTy)` for fixed-width primitives, class/interface
+/// references, and array classes; `Ty::Any` for `any` / `tagged`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value {
     /// The definition point.
     pub def: ValueDef,
-    /// The value's type (dynamic-first lattice; statics are annotations).
+    /// The value's type (dynamic value lattice under [`Dialect::DynamicEcma`];
+    /// binding static execution type under [`Dialect::StaticArkTS`]).
     pub ty: Ty,
 }
 
@@ -308,7 +315,7 @@ impl FunctionData {
             dialect,
             frame_abi: FrameAbi::for_dialect(dialect, modifiers),
             role: FuncRole::Normal,
-            is_external: false,
+            is_external: modifiers.contains(Modifiers::EXTERNAL),
             params: Vec::new(),
             frame_init_consts: Vec::new(),
             blocks: Vec::new(),
@@ -318,14 +325,46 @@ impl FunctionData {
         }
     }
 
-    /// Update [`Self::modifiers`] and, when [`Self::dialect`] is
-    /// [`Dialect::StaticArkTS`], synchronize [`Self::frame_abi`] to
+    /// Update [`Self::modifiers`], synchronizing [`Self::is_external`] to
+    /// `modifiers.contains(Modifiers::EXTERNAL)` (both setting and clearing)
+    /// and, when [`Self::dialect`] is [`Dialect::StaticArkTS`], synchronizing
+    /// [`Self::frame_abi`] to
     /// `FrameAbi::for_static_arkts(modifiers.contains(Modifiers::STATIC))`.
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
+        self.is_external = modifiers.contains(Modifiers::EXTERNAL);
         if self.dialect == Dialect::StaticArkTS {
             self.frame_abi = FrameAbi::for_static_arkts(modifiers.contains(Modifiers::STATIC));
         }
+    }
+
+    /// Update external status on both [`Self::is_external`] and
+    /// [`Modifiers::EXTERNAL`] in [`Self::modifiers`] so the two fields remain
+    /// synchronized.
+    pub fn set_external(&mut self, is_external: bool) {
+        self.is_external = is_external;
+        if is_external {
+            self.modifiers = self.modifiers.union(Modifiers::EXTERNAL);
+        } else {
+            self.modifiers = self.modifiers.without(Modifiers::EXTERNAL);
+        }
+    }
+
+    /// Whether this function is external (`self.is_external` or
+    /// [`Modifiers::EXTERNAL`], carrying no body blocks in this compilation
+    /// unit; T6).
+    #[must_use]
+    #[inline]
+    pub const fn is_external(&self) -> bool {
+        self.is_external || self.modifiers.contains(Modifiers::EXTERNAL)
+    }
+
+    /// Whether this function carries [`Modifiers::SYNTHETIC`] (`ACC_SYNTHETIC`
+    /// compiler-synthesized lambda, partial, or accessor callable).
+    #[must_use]
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        self.modifiers.contains(Modifiers::SYNTHETIC)
     }
 
     /// The entry block (`blocks[0]`); `None` when the function has no
@@ -382,5 +421,49 @@ mod tests {
         d_fn.set_modifiers(Modifiers::PUBLIC | Modifiers::CONCURRENT);
         assert_eq!(d_fn.modifiers, Modifiers::PUBLIC | Modifiers::CONCURRENT);
         assert_eq!(d_fn.frame_abi, FrameAbi::HERMES_DEFAULT);
+        assert!(!d_fn.is_external());
+        assert!(!d_fn.is_synthetic());
+
+        // 3. FunctionData::is_external() and Modifiers::EXTERNAL stay synchronized
+        //    across construction, set_modifiers (both setting and clearing!), and set_external.
+        let mut ext_fn = FunctionData::with_dialect_and_modifiers(
+            cid,
+            fname,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::EXTERNAL | Modifiers::SYNTHETIC | Modifiers::VARARGS,
+        );
+        assert!(ext_fn.is_external);
+        assert!(ext_fn.is_external());
+        assert!(ext_fn.modifiers.contains(Modifiers::EXTERNAL));
+        assert!(ext_fn.is_synthetic());
+
+        // Clearing Modifiers::EXTERNAL via set_modifiers clears `is_external` too!
+        ext_fn.set_modifiers(Modifiers::PUBLIC | Modifiers::STATIC);
+        assert!(!ext_fn.is_external);
+        assert!(!ext_fn.is_external());
+        assert!(!ext_fn.modifiers.contains(Modifiers::EXTERNAL));
+        assert!(!ext_fn.is_synthetic());
+        assert_eq!(ext_fn.frame_abi, FrameAbi::for_static_arkts(true));
+
+        // Re-adding via set_modifiers sets both again.
+        ext_fn.set_modifiers(Modifiers::PUBLIC | Modifiers::EXTERNAL);
+        assert!(ext_fn.is_external);
+        assert!(ext_fn.is_external());
+        assert!(ext_fn.modifiers.contains(Modifiers::EXTERNAL));
+        assert_eq!(ext_fn.frame_abi, FrameAbi::for_static_arkts(false));
+
+        // `set_external` updates both `is_external` and `Modifiers::EXTERNAL` in lockstep.
+        ext_fn.set_external(false);
+        assert!(!ext_fn.is_external);
+        assert!(!ext_fn.is_external());
+        assert!(!ext_fn.modifiers.contains(Modifiers::EXTERNAL));
+        assert!(ext_fn.modifiers.contains(Modifiers::PUBLIC));
+
+        ext_fn.set_external(true);
+        assert!(ext_fn.is_external);
+        assert!(ext_fn.is_external());
+        assert!(ext_fn.modifiers.contains(Modifiers::EXTERNAL));
+        assert!(ext_fn.modifiers.contains(Modifiers::PUBLIC));
     }
 }

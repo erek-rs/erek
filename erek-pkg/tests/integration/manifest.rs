@@ -43,13 +43,16 @@ fn stage_manifest_extracts_module_name_and_type_ignoring_nested_abilities() {
             module_name: Some("entry_stage".to_string()),
             module_type: Some("entry".to_string()),
             is_stage_model: true,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 
     // When `module.name` is absent, nested ability `name` fields must never leak up.
     let no_top_name = br#"{
         "module": {
-            "abilities": [{"name": "OnlyAbility", "type": "page"}],
+            "abilities": [{"name": "OnlyAbility", "type": "page", "srcEntry": "./ets/OnlyAbility.ets"}],
             "type": "shared"
         }
     }"#;
@@ -59,6 +62,9 @@ fn stage_manifest_extracts_module_name_and_type_ignoring_nested_abilities() {
             module_name: None,
             module_type: Some("shared".to_string()),
             is_stage_model: true,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 }
@@ -95,6 +101,9 @@ fn fa_manifest_distro_wins_over_ability_package_module_name_in_any_key_order() {
             module_name: Some("fa_entry".to_string()),
             module_type: Some("entry".to_string()),
             is_stage_model: false,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 
@@ -106,7 +115,10 @@ fn fa_manifest_distro_wins_over_ability_package_module_name_in_any_key_order() {
                 "moduleName": "fa_feature"
             },
             "name": "com.example.fademo.MyApplication",
-            "type": "ignored_stage_field"
+            "type": "ignored_stage_field",
+            "arkTSMode": "ignored_in_fa",
+            "srcEntry": "./ignored_in_fa.ets",
+            "staticDepModuleInfos": ["ignored_in_fa"]
         }
     }"#;
     assert_eq!(
@@ -115,6 +127,9 @@ fn fa_manifest_distro_wins_over_ability_package_module_name_in_any_key_order() {
             module_name: Some("fa_feature".to_string()),
             module_type: Some("feature".to_string()),
             is_stage_model: false,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 
@@ -134,6 +149,9 @@ fn fa_manifest_distro_wins_over_ability_package_module_name_in_any_key_order() {
             module_name: None,
             module_type: Some("entry".to_string()),
             is_stage_model: false,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 }
@@ -230,6 +248,9 @@ fn abc_module_manifest_summary_handles_stage_fa_hqf_and_corrupt_json() {
             module_name: Some("stage_mod".to_string()),
             module_type: Some("entry".to_string()),
             is_stage_model: true,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 
@@ -249,6 +270,9 @@ fn abc_module_manifest_summary_handles_stage_fa_hqf_and_corrupt_json() {
             module_name: Some("fa_mod".to_string()),
             module_type: Some("feature".to_string()),
             is_stage_model: false,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     );
 
@@ -270,4 +294,51 @@ fn abc_module_manifest_summary_handles_stage_fa_hqf_and_corrupt_json() {
     .bytes;
     let bad_mods = abc_modules(&bad_json_hap).expect("container remains valid");
     assert_eq!(bad_mods[0].manifest_summary(), None);
+}
+
+#[test]
+fn stage_manifest_extracts_arkts_mode_src_entry_and_static_dep_modules_deterministically() {
+    let json = br#"{
+        "module": {
+            "name": "hybrid_entry",
+            "type": "entry",
+            "arkTSMode": "hybrid",
+            "srcEntry": "./ets/entryability/EntryAbility.ets",
+            "staticDepModuleInfos": [
+                "dep_alpha",
+                {"version": "1.0.0", "moduleName": "dep_beta"},
+                {"nested": {"moduleName": "must_not_leak"}, "extra": ["must_not_leak_arr"]},
+                "",
+                {"moduleName": ""},
+                {},
+                "dep_gamma",
+                {"moduleName": "dep_\u0064elta"}
+            ],
+            "abilities": [
+                {
+                    "name": "EntryAbility",
+                    "srcEntry": "./ets/abilities/SubAbility.ets",
+                    "arkTSMode": "dynamic",
+                    "staticDepModuleInfos": ["ability_nested_ignored"]
+                }
+            ]
+        }
+    }"#;
+
+    assert_eq!(
+        parse_manifest_summary(json),
+        Some(ManifestSummary {
+            module_name: Some("hybrid_entry".to_string()),
+            module_type: Some("entry".to_string()),
+            is_stage_model: true,
+            arkts_mode: Some("hybrid".to_string()),
+            src_entry: Some("./ets/entryability/EntryAbility.ets".to_string()),
+            static_dep_modules: vec![
+                "dep_alpha".to_string(),
+                "dep_beta".to_string(),
+                "dep_gamma".to_string(),
+                "dep_delta".to_string(),
+            ],
+        })
+    );
 }

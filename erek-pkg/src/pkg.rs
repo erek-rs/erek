@@ -15,10 +15,10 @@
 
 use crate::Error;
 use crate::container::{
-    CONFIG_JSON, MODULE_ABC, MODULE_JSON, PATCH_JSON, coerce, has_ascii_ext_ignore_case,
+    CONFIG_JSON, MODULE_JSON, PATCH_JSON, coerce, harmony_entry_rank, has_ascii_ext_ignore_case,
     is_nested_module_name, read_checked, read_optional_checked,
 };
-use crate::magic::{BytecodeKind, detect_bytecode_kind};
+use crate::magic::{AbcDialectHint, BytecodeKind, detect_bytecode_kind, peek_abc_dialect};
 use crate::manifest::{ManifestSummary, parse_manifest_summary};
 use crate::zip::{Compression, EntryData, EntryMeta, Limits, ZipArchive};
 
@@ -150,6 +150,18 @@ pub struct PkgModule<'a> {
 }
 
 impl PkgModule<'_> {
+    /// Peek the [`AbcDialectHint`] when this payload is [`BytecodeKind::Abc`]
+    /// and carries at least 16 header bytes (`8`-byte magic, `4`-byte checksum,
+    /// and `4`-byte version), returning `None` for `.hbc` payloads or
+    /// truncated `< 16`-byte `.abc` prefixes.
+    #[must_use]
+    pub fn abc_dialect_hint(&self) -> Option<AbcDialectHint> {
+        if !self.kind.is_abc() {
+            return None;
+        }
+        peek_abc_dialect(self.data.as_slice())
+    }
+
     /// Parse [`ManifestSummary`] from this module's `module_json` payload
     /// (`module.json` or `config.json`), returning `None` when absent or
     /// malformed.
@@ -233,13 +245,13 @@ fn is_peek_candidate(meta: &EntryMeta<'_>, layout_kind: ContainerKind) -> bool {
     true
 }
 
-fn is_primary_entry(name: &str, layout_kind: ContainerKind) -> bool {
+fn entry_sort_rank(name: &str, layout_kind: ContainerKind) -> u8 {
     match layout_kind {
-        ContainerKind::HarmonyModule | ContainerKind::HarmonyApp => name == MODULE_ABC,
-        ContainerKind::AndroidApk => name == ANDROID_APK_MAIN_BUNDLE,
-        ContainerKind::AndroidAab => name == ANDROID_AAB_BASE_BUNDLE,
-        ContainerKind::IosIpa => is_ios_main_jsbundle(name),
-        ContainerKind::GenericZip => false,
+        ContainerKind::HarmonyModule | ContainerKind::HarmonyApp => harmony_entry_rank(name),
+        ContainerKind::AndroidApk => u8::from(name != ANDROID_APK_MAIN_BUNDLE),
+        ContainerKind::AndroidAab => u8::from(name != ANDROID_AAB_BASE_BUNDLE),
+        ContainerKind::IosIpa => u8::from(!is_ios_main_jsbundle(name)),
+        ContainerKind::GenericZip => 0,
     }
 }
 
@@ -259,9 +271,10 @@ fn extract_flat_pkg_modules<'a>(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    // Stable sort (`N20`): primary bundle first, all other entries in
-    // central-directory order.
-    candidates.sort_by_key(|e| usize::from(!is_primary_entry(&e.name, layout_kind)));
+    // Stable sort (`N20`): canonical primary bundle(s) first (`ets/modules.abc`
+    // rank 0, `ets/modules_static.abc` rank 1 for Harmony), all other entries
+    // in central-directory order.
+    candidates.sort_by_key(|e| entry_sort_rank(&e.name, layout_kind));
 
     let attach_harmony_manifests = matches!(
         layout_kind,

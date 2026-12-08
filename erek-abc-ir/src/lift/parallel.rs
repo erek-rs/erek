@@ -568,6 +568,7 @@ fn validate_literal_array(
                 erek_abc::LiteralValue::Method(midx)
                 | erek_abc::LiteralValue::GeneratorMethod(midx)
                 | erek_abc::LiteralValue::AsyncGeneratorMethod(midx)
+                | erek_abc::LiteralValue::AsyncMethod(midx)
                 | erek_abc::LiteralValue::Getter(midx)
                 | erek_abc::LiteralValue::Setter(midx) => {
                     if midx.index() >= method_count {
@@ -605,6 +606,7 @@ fn validate_literal_array(
                 erek_abc::LiteralValue::Bool(_)
                 | erek_abc::LiteralValue::Integer8(_)
                 | erek_abc::LiteralValue::Integer(_)
+                | erek_abc::LiteralValue::BigInt(_)
                 | erek_abc::LiteralValue::Float(_)
                 | erek_abc::LiteralValue::Double(_)
                 | erek_abc::LiteralValue::Accessor(_)

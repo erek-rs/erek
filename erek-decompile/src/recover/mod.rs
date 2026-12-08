@@ -43,7 +43,7 @@ use erek_ir::{ConstId, Sym, UseDefChains};
 
 use crate::consts::{lit_of, lit_of_sym, render_regexp_flags, sym_regexp_pattern, sym_str};
 use crate::expr::{Expr, IterOp, Lit, NodeStatus, ObjEntry};
-use crate::fitness::{Fitness, elision_reason, fallback_note, fitness_of, op_name};
+use crate::fitness::{Fitness, elision_reason, fallback_note, fitness_of, is_static_op, op_name};
 use crate::legalize::{Legalizer, is_legal_ident, sanitize};
 use crate::names::{
     DecompileIndex, NameScopes, local_name_in, module_slot_fallback, module_slot_names,
@@ -669,7 +669,7 @@ pub(super) fn provably_hole_in_func(module: &Module, func: FuncId, v: ValueId) -
 /// adjustment): hard-7 → Fallback; the desugaring-plumbing set →
 /// Plumbing; everything else → Expressed.
 pub(super) fn base_outcome(op: &Op) -> Outcome {
-    if matches!(fitness_of(op), Fitness::Hard) {
+    if matches!(fitness_of(op), Fitness::Hard) || is_static_op(op) {
         return Outcome::Fallback;
     }
     match op {
@@ -720,6 +720,15 @@ pub(super) fn is_statement_op(op: &Op) -> bool {
             | Op::Throw { .. }
             | Op::ThrowIfNotObject { .. }
             | Op::ThrowDeleteSuperProperty
+            | Op::StoreField { .. }
+            | Op::StoreStaticField { .. }
+            | Op::StoreElem { .. }
+            | Op::EtsStoreByName { .. }
+            | Op::EtsNullCheck { .. }
+            | Op::EtsAsyncOp {
+                kind: erek_ir::EtsAsyncKind::Dispatch,
+                ..
+            }
             | Op::Branch { .. }
             | Op::CondBranch { .. }
             | Op::Switch(_)
@@ -1579,13 +1588,14 @@ impl<'m> Recover<'m> {
                     continue;
                 };
                 let ok = if let Some(&use_iid) = plain.first() {
-                    let guard_use = matches!(
-                        self.module.inst(use_iid).map(|u| &u.op),
-                        Some(Op::ThrowIfNotObject { .. })
-                    ) && !inst.op.effects_in(self.module).is_pure();
+                    let use_op = self.module.inst(use_iid).map(|u| &u.op);
+                    let guard_use = matches!(use_op, Some(Op::ThrowIfNotObject { .. }))
+                        && !inst.op.effects_in(self.module).is_pure();
+                    let unprinted_fallback_use = use_op.is_some_and(is_static_op);
                     match self.inst_pos.get(&use_iid) {
                         Some(&(use_block, use_pos)) => {
                             !guard_use
+                                && !unprinted_fallback_use
                                 && use_block == def_block
                                 && use_pos > def_pos
                                 && self.barrier_count(def_block, def_pos, use_pos) == 0

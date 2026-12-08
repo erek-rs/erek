@@ -65,7 +65,8 @@ pub(crate) mod vendor_enums {
 pub mod isa;
 pub use isa::{
     Bytecode, BytecodeFlags, EntityId, EntityKind, ExceptionType, Imm, Label, MIN_PREFIX_OPCODE,
-    ModernDecodeFault, Operand, Reg, Version, insn,
+    ModernDecodeFault, Operand, Reg, StaticBytecode, StaticBytecodeFlags, StaticEntityKind,
+    StaticExceptionType, StaticOperand, Version, insn, static_insn,
 };
 
 pub mod string_pool;
@@ -100,11 +101,16 @@ mod annotation;
 mod code;
 mod debug;
 pub(crate) mod file;
-pub use file::{adler32_abc, file_type, validate_checksum};
+pub use file::{
+    adler32_abc, file_type, inspect_export_metadata, inspect_exported_classes, validate_checksum,
+};
 mod literal;
 mod module;
 
 pub mod pandasm;
+
+pub mod static_builder;
+pub use static_builder::StaticAbcBuilder;
 
 mod encode;
 pub use encode::{

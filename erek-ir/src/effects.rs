@@ -653,6 +653,84 @@ impl Op {
                 may_call: CallEffect::UnknownCallee,
                 ..Effects::PURE
             },
+
+            // ── Static typed compute, OOP & ETS (`#65`) ────────────────
+            StaticUnary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. } => Effects::PURE,
+            StaticBinary { op, ty, .. } => {
+                if op.may_trap() && !ty.is_float() {
+                    Effects {
+                        may_throw: true,
+                        ..Effects::PURE
+                    }
+                } else {
+                    Effects::PURE
+                }
+            }
+            CheckCast { .. } | EtsNullCheck { .. } => Effects {
+                may_throw: true,
+                ..Effects::PURE
+            },
+            // First-use class static initialization: in `static_core`, `newobj`,
+            // `ldstatic*`, and `ststatic*` trigger the target class's static
+            // initializer on first use, which may invoke arbitrary methods,
+            // read/write any heap or static state, allocate objects, or throw.
+            NewObject { .. } => Effects {
+                reads: MemClasses::ALL,
+                writes: MemClasses::ALL,
+                may_throw: true,
+                may_call: CallEffect::UnknownCallee,
+                allocs: AllocKind::Object,
+            },
+            NewArray { .. } => Effects {
+                allocs: AllocKind::Array,
+                may_throw: true,
+                ..Effects::PURE
+            },
+            ArrayLen { .. } | LoadField { .. } | LoadElem { .. } => Effects {
+                reads: MemClasses::HEAP,
+                may_throw: true,
+                ..Effects::PURE
+            },
+            StoreField { .. } | StoreElem { .. } => Effects {
+                reads: MemClasses::HEAP,
+                writes: MemClasses::HEAP,
+                may_throw: true,
+                ..Effects::PURE
+            },
+            LoadStaticField { .. } | StoreStaticField { .. } => Effects {
+                reads: MemClasses::ALL,
+                writes: MemClasses::ALL,
+                may_throw: true,
+                may_call: CallEffect::UnknownCallee,
+                allocs: AllocKind::Unknown,
+            },
+            CallStatic { .. }
+            | CallVirt { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsCallByName { .. } => Effects {
+                reads: MemClasses::ALL,
+                writes: MemClasses::ALL,
+                may_throw: true,
+                may_call: CallEffect::UnknownCallee,
+                allocs: AllocKind::Unknown,
+            },
+            EtsAsyncOp { .. } => Effects {
+                reads: MemClasses::ITERATOR | MemClasses::HEAP,
+                writes: MemClasses::ITERATOR | MemClasses::HEAP,
+                may_throw: true,
+                may_call: CallEffect::UnknownCallee,
+                ..Effects::PURE
+            },
         }
     }
 
@@ -744,6 +822,16 @@ impl Op {
                 match (proven_prim(module, *lhs), proven_prim(module, *rhs)) {
                     (Some(l), Some(r)) if is_cmp_safe(l) && is_cmp_safe(r) => Effects::PURE,
                     _ => self.effects(),
+                }
+            }
+            Op::StaticBinary { op, ty, rhs, .. } => {
+                if !op.may_trap() || ty.is_float() {
+                    return Effects::PURE;
+                }
+                if static_int_const_val(module, *rhs, ty.to_static_ty()).is_some_and(|d| d != 0) {
+                    Effects::PURE
+                } else {
+                    self.effects()
                 }
             }
             _ => self.effects(),

@@ -903,29 +903,33 @@ fn static_headers_v0005_v0006_v0107_and_dynamic_v0003_classify_accurately() {
     assert_eq!(dec_v3.dialect(), Some(Dialect::DynamicModern));
     assert_eq!(dec_v3.classes.len(), 1);
 
-    // 2. Static `0.0.0.5` (HarmonyOS 6.0, 64B header).
+    // 2. Static `0.0.0.5` (HarmonyOS 6.0, 64B header) — header-level `file_type`
+    //    reports `FileType::Static`, while `decode` / `inspect_summary` reject
+    //    `version < STATIC_MIN_VERSION_BYTES (0.0.0.6)` with `StaticVersionBelowMinimum`.
     let st_v5 = synth_container_header([0, 0, 0, 5], 64, 0, 0);
     assert_eq!(file_type(&st_v5), FileType::Static);
     assert!(validate_checksum(&st_v5));
-    let sum_v5 = inspect_summary(&st_v5, false).expect("0.0.0.5 summary");
-    assert_eq!(sum_v5.file_type, FileType::Static);
-    assert_eq!(sum_v5.dialect(), Some(Dialect::Static));
-    assert_eq!(sum_v5.classes, 1);
-    assert_eq!(sum_v5.external_classes, 1);
-    assert!(matches!(
-        decode(&st_v5),
-        Err(Error::Malformed {
-            field: "file_type",
-            ..
+    assert_eq!(
+        inspect_summary(&st_v5, false),
+        Err(Error::StaticVersionBelowMinimum {
+            found: Version::new(0, 0, 0, 5),
+            minimum: Version::new(0, 0, 0, 6),
         })
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         inspect_summary(&st_v5, true),
-        Err(Error::Malformed {
-            field: "file_type",
-            ..
+        Err(Error::StaticVersionBelowMinimum {
+            found: Version::new(0, 0, 0, 5),
+            minimum: Version::new(0, 0, 0, 6),
         })
-    ));
+    );
+    assert_eq!(
+        decode(&st_v5).map(|_| ()),
+        Err(Error::StaticVersionBelowMinimum {
+            found: Version::new(0, 0, 0, 5),
+            minimum: Version::new(0, 0, 0, 6),
+        })
+    );
 
     // 3. Static `0.0.0.6` (HarmonyOS 6.1, 72B header, `+0x28` = entry count `2` -> `8` bytes).
     let st_v6 = synth_container_header([0, 0, 0, 6], 72, 2, 8);

@@ -23,6 +23,20 @@ pub struct ManifestSummary {
     /// `module.distro`); `false` when `module.distro` (FA `config.json`) is
     /// present.
     pub is_stage_model: bool,
+    /// Stage-model ArkTS execution/language mode (`module.arkTSMode`, such as
+    /// `"static"`, `"dynamic"`, or `"hybrid"`). Always `None` for FA
+    /// `config.json` manifests.
+    pub arkts_mode: Option<String>,
+    /// Stage-model module entry path (`module.srcEntry`, such as
+    /// `"./ets/entryability/EntryAbility.ets"`). Always `None` for FA
+    /// `config.json` manifests.
+    pub src_entry: Option<String>,
+    /// Stage-model static dependency module names collected from
+    /// `module.staticDepModuleInfos` in deterministic encounter order
+    /// (accepting direct string elements as well as `"moduleName"` string
+    /// fields on object elements). Always empty for FA `config.json`
+    /// manifests.
+    pub static_dep_modules: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +44,13 @@ enum ObjRole {
     Root,
     Module,
     Distro,
+    StaticDepItem,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayRole {
+    StaticDepInfos,
     Other,
 }
 
@@ -39,9 +60,14 @@ enum FieldTarget {
     RootModule,
     ModuleName,
     ModuleType,
+    ModuleArktsMode,
+    ModuleSrcEntry,
+    ModuleStaticDepInfos,
     ModuleDistro,
     DistroModuleName,
     DistroModuleType,
+    StaticDepElement,
+    StaticDepModuleName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +88,7 @@ enum ArrayStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Frame {
     Object { role: ObjRole, step: ObjStep },
-    Array { step: ArrayStep },
+    Array { role: ArrayRole, step: ArrayStep },
 }
 
 fn skip_ws(raw: &[u8], mut pos: usize) -> usize {
@@ -81,9 +107,13 @@ fn classify_field(role: ObjRole, key: &str) -> FieldTarget {
         (ObjRole::Root, "module") => FieldTarget::RootModule,
         (ObjRole::Module, "name") => FieldTarget::ModuleName,
         (ObjRole::Module, "type") => FieldTarget::ModuleType,
+        (ObjRole::Module, "arkTSMode") => FieldTarget::ModuleArktsMode,
+        (ObjRole::Module, "srcEntry") => FieldTarget::ModuleSrcEntry,
+        (ObjRole::Module, "staticDepModuleInfos") => FieldTarget::ModuleStaticDepInfos,
         (ObjRole::Module, "distro") => FieldTarget::ModuleDistro,
         (ObjRole::Distro, "moduleName") => FieldTarget::DistroModuleName,
         (ObjRole::Distro, "moduleType") => FieldTarget::DistroModuleType,
+        (ObjRole::StaticDepItem, "moduleName") => FieldTarget::StaticDepModuleName,
         _ => FieldTarget::None,
     }
 }
@@ -244,8 +274,8 @@ fn parse_number(raw: &[u8], pos: &mut usize) -> Option<()> {
 ///   `module.distro.{moduleName, moduleType}` take precedence over FA's
 ///   `AbilityPackage` `module.name`, and `is_stage_model` is `false`.
 /// - Otherwise, when `module` is present as a JSON object without `distro`
-///   (Stage `module.json`), `module.{name, type}` are extracted and
-///   `is_stage_model` is `true`.
+///   (Stage `module.json`), `module.{name, type, arkTSMode, srcEntry,
+///   staticDepModuleInfos}` are extracted and `is_stage_model` is `true`.
 /// - Returns `None` on malformed JSON, non-UTF-8 bytes, or JSON documents
 ///   lacking a top-level `"module"` object.
 pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
@@ -270,6 +300,10 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
     let mut saw_distro_obj = false;
     let mut stage_name: Option<String> = None;
     let mut stage_type: Option<String> = None;
+    let mut stage_arkts_mode: Option<String> = None;
+    let mut stage_src_entry: Option<String> = None;
+    let mut stage_static_dep_modules: Vec<String> = Vec::new();
+    let mut current_dep_item_name: Option<String> = None;
     let mut distro_name: Option<String> = None;
     let mut distro_type: Option<String> = None;
 
@@ -283,16 +317,22 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 step: step @ (ObjStep::Start | ObjStep::NeedKey),
             } => {
                 if *step == ObjStep::Start && b == b'}' {
+                    let popped_role = *role;
                     pos += 1;
                     stack.pop();
+                    if popped_role == ObjRole::StaticDepItem {
+                        current_dep_item_name = None;
+                    }
                     continue;
                 }
                 if b != b'"' {
                     return None;
                 }
                 let role_copy = *role;
-                let need_key =
-                    matches!(role_copy, ObjRole::Root | ObjRole::Module | ObjRole::Distro);
+                let need_key = matches!(
+                    role_copy,
+                    ObjRole::Root | ObjRole::Module | ObjRole::Distro | ObjRole::StaticDepItem
+                );
                 let key = parse_string(text, &mut pos, need_key)?;
                 let target = classify_field(role_copy, key.as_ref());
                 pos = skip_ws(raw, pos);
@@ -320,8 +360,14 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 step: ObjStep::AfterValue,
             } => {
                 if b == b'}' {
+                    let popped_role = *role;
                     pos += 1;
                     stack.pop();
+                    if popped_role == ObjRole::StaticDepItem
+                        && let Some(dep) = current_dep_item_name.take()
+                    {
+                        stage_static_dep_modules.push(dep);
+                    }
                 } else if b == b',' {
                     pos += 1;
                     let role_copy = *role;
@@ -337,6 +383,7 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 continue;
             }
             Frame::Array {
+                role,
                 step: step @ ArrayStep::Start,
             } => {
                 if b == b']' {
@@ -344,17 +391,29 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     stack.pop();
                     continue;
                 }
+                let elem_target = if *role == ArrayRole::StaticDepInfos {
+                    FieldTarget::StaticDepElement
+                } else {
+                    FieldTarget::None
+                };
                 *step = ArrayStep::AfterValue;
-                FieldTarget::None
+                elem_target
             }
             Frame::Array {
+                role,
                 step: step @ ArrayStep::NeedValue,
             } => {
+                let elem_target = if *role == ArrayRole::StaticDepInfos {
+                    FieldTarget::StaticDepElement
+                } else {
+                    FieldTarget::None
+                };
                 *step = ArrayStep::AfterValue;
-                FieldTarget::None
+                elem_target
             }
             Frame::Array {
                 step: step @ ArrayStep::AfterValue,
+                ..
             } => {
                 if b == b']' {
                     pos += 1;
@@ -369,6 +428,22 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
             }
         };
 
+        if target == FieldTarget::ModuleStaticDepInfos {
+            stage_static_dep_modules.clear();
+        }
+        if b != b'"' {
+            match target {
+                FieldTarget::ModuleName => stage_name = None,
+                FieldTarget::ModuleType => stage_type = None,
+                FieldTarget::ModuleArktsMode => stage_arkts_mode = None,
+                FieldTarget::ModuleSrcEntry => stage_src_entry = None,
+                FieldTarget::DistroModuleName => distro_name = None,
+                FieldTarget::DistroModuleType => distro_type = None,
+                FieldTarget::StaticDepModuleName => current_dep_item_name = None,
+                _ => {}
+            }
+        }
+
         match b {
             b'{' => {
                 pos += 1;
@@ -380,6 +455,10 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     FieldTarget::ModuleDistro => {
                         saw_distro_obj = true;
                         ObjRole::Distro
+                    }
+                    FieldTarget::StaticDepElement => {
+                        current_dep_item_name = None;
+                        ObjRole::StaticDepItem
                     }
                     _ => ObjRole::Other,
                 };
@@ -393,7 +472,13 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     invalid_module_field = true;
                 }
                 pos += 1;
+                let array_role = if target == FieldTarget::ModuleStaticDepInfos {
+                    ArrayRole::StaticDepInfos
+                } else {
+                    ArrayRole::Other
+                };
                 stack.push(Frame::Array {
+                    role: array_role,
                     step: ArrayStep::Start,
                 });
             }
@@ -405,8 +490,12 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     target,
                     FieldTarget::ModuleName
                         | FieldTarget::ModuleType
+                        | FieldTarget::ModuleArktsMode
+                        | FieldTarget::ModuleSrcEntry
                         | FieldTarget::DistroModuleName
                         | FieldTarget::DistroModuleType
+                        | FieldTarget::StaticDepElement
+                        | FieldTarget::StaticDepModuleName
                 );
                 let val = parse_string(text, &mut pos, need_val)?;
                 let non_empty = if need_val && !val.is_empty() {
@@ -417,8 +506,16 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 match target {
                     FieldTarget::ModuleName => stage_name = non_empty,
                     FieldTarget::ModuleType => stage_type = non_empty,
+                    FieldTarget::ModuleArktsMode => stage_arkts_mode = non_empty,
+                    FieldTarget::ModuleSrcEntry => stage_src_entry = non_empty,
                     FieldTarget::DistroModuleName => distro_name = non_empty,
                     FieldTarget::DistroModuleType => distro_type = non_empty,
+                    FieldTarget::StaticDepElement => {
+                        if let Some(dep) = non_empty {
+                            stage_static_dep_modules.push(dep);
+                        }
+                    }
+                    FieldTarget::StaticDepModuleName => current_dep_item_name = non_empty,
                     _ => {}
                 }
             }
@@ -472,12 +569,60 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
             module_name: distro_name,
             module_type: distro_type,
             is_stage_model: false,
+            arkts_mode: None,
+            src_entry: None,
+            static_dep_modules: Vec::new(),
         })
     } else {
         Some(ManifestSummary {
             module_name: stage_name,
             module_type: stage_type,
             is_stage_model: true,
+            arkts_mode: stage_arkts_mode,
+            src_entry: stage_src_entry,
+            static_dep_modules: stage_static_dep_modules,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ManifestSummary, parse_manifest_summary};
+
+    #[test]
+    fn parses_arkts_1_2_stage_fields_and_mixed_static_dep_module_infos() {
+        let json = br#"{
+            "module": {
+                "name": "entry_static",
+                "type": "entry",
+                "arkTSMode": "static",
+                "srcEntry": "./ets/entryability/EntryAbility.ets",
+                "staticDepModuleInfos": [
+                    "har_direct_str",
+                    {"moduleName": "hsp_shared_static", "versionCode": 1000000},
+                    {"extra": {"moduleName": "nested_ignored"}, "moduleName": "hsp_tail"},
+                    {"versionCode": 2}
+                ],
+                "abilities": [
+                    {"name": "EntryAbility", "srcEntry": "./ets/ignored/Ability.ets"}
+                ]
+            }
+        }"#;
+
+        assert_eq!(
+            parse_manifest_summary(json),
+            Some(ManifestSummary {
+                module_name: Some("entry_static".to_string()),
+                module_type: Some("entry".to_string()),
+                is_stage_model: true,
+                arkts_mode: Some("static".to_string()),
+                src_entry: Some("./ets/entryability/EntryAbility.ets".to_string()),
+                static_dep_modules: vec![
+                    "har_direct_str".to_string(),
+                    "hsp_shared_static".to_string(),
+                    "hsp_tail".to_string(),
+                ],
+            })
+        );
     }
 }
