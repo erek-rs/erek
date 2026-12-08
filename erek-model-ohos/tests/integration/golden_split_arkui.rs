@@ -179,5 +179,7 @@ mod dec_common;
 mod arkui_regressions;
 #[path = "decompile_suite/arkui_struct_and_ui.rs"]
 mod arkui_struct_and_ui;
+#[path = "decompile_suite/arkui_v2_and_advanced.rs"]
+mod arkui_v2_and_advanced;
 #[path = "decompile_suite/split_and_ohmurl.rs"]
 mod split_and_ohmurl;

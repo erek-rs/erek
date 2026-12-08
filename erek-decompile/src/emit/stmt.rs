@@ -86,6 +86,10 @@ pub(in crate::emit) enum PrintTask<'b> {
         idx: usize,
         leading_comma: bool,
     },
+    OptionalSteps {
+        steps: &'b [crate::expr::OptionalStep],
+        idx: usize,
+    },
     EnterInlineFunc {
         func: FuncId,
         indent: usize,
@@ -95,6 +99,7 @@ pub(in crate::emit) enum PrintTask<'b> {
         func: FuncId,
         prev_kind: FunctionKind,
         prev_hoisted: BTreeSet<String>,
+        prev_dec_scope: TsDecoratorScope<'b>,
         closing: String,
     },
     StartClassBody {
@@ -103,11 +108,17 @@ pub(in crate::emit) enum PrintTask<'b> {
         ctor: FuncId,
         members: erek_ir::ConstId,
         member_attrs: &'b [erek_ir::op::MemberAttrs],
+        decorators: Option<&'b crate::decorators::ClassDecorators>,
     },
     ClassMethods {
         pad: String,
         indent: usize,
-        methods: std::vec::IntoIter<(String, FuncId, Option<&'b erek_ir::op::MemberAttrs>)>,
+        methods: std::vec::IntoIter<(
+            String,
+            FuncId,
+            Option<&'b erek_ir::op::MemberAttrs>,
+            Vec<&'b Expr>,
+        )>,
         skipped: usize,
     },
     EmitClassMethod {
@@ -116,10 +127,246 @@ pub(in crate::emit) enum PrintTask<'b> {
         name: String,
         func: FuncId,
         attrs: Option<&'b erek_ir::op::MemberAttrs>,
+        decorators: Vec<&'b Expr>,
     },
     CloseClass {
         pad: String,
     },
+}
+
+pub(in crate::emit) struct TsDecoratorScope<'b> {
+    pub(in crate::emit) map: Option<&'b BTreeMap<String, crate::decorators::ClassDecorators>>,
+    pub(in crate::emit) consumed_classes: HashSet<String>,
+    pub(in crate::emit) used_names: HashSet<String>,
+}
+
+impl<'b> TsDecoratorScope<'b> {
+    pub(in crate::emit) fn new(
+        map: Option<&'b BTreeMap<String, crate::decorators::ClassDecorators>>,
+        nodes: &[SNode],
+        params: &[String],
+    ) -> Self {
+        let mut used_names = HashSet::new();
+        if map.is_some() {
+            for p in params {
+                let raw = p.strip_prefix("...").unwrap_or(p);
+                used_names.insert(raw.to_string());
+                used_names.insert(sanitize(raw));
+            }
+            collect_used_names_in_nodes(nodes, &mut used_names);
+        }
+        Self {
+            map,
+            consumed_classes: HashSet::new(),
+            used_names,
+        }
+    }
+
+    fn from_root(
+        map: Option<&'b BTreeMap<String, crate::decorators::ClassDecorators>>,
+        root: &PrintRoot<'_>,
+    ) -> Self {
+        let mut used_names = HashSet::new();
+        if map.is_some() {
+            match root {
+                PrintRoot::Nodes(s, _) => collect_used_names_in_nodes(s, &mut used_names),
+                PrintRoot::Node(n, _) => {
+                    collect_used_names_in_nodes(std::slice::from_ref(*n), &mut used_names);
+                }
+                PrintRoot::Leaf(l, _) => collect_used_names_in_leaf(l, &mut used_names),
+                PrintRoot::Stmt(s, _) => collect_used_names_in_stmt(s, &mut used_names),
+                PrintRoot::Expr(e, _) => collect_used_names_in_expr(e, &mut used_names),
+                PrintRoot::ClassMethod { .. } => {}
+            }
+        }
+        Self {
+            map,
+            consumed_classes: HashSet::new(),
+            used_names,
+        }
+    }
+
+    pub(in crate::emit) fn take(
+        &mut self,
+        name: &str,
+    ) -> Option<&'b crate::decorators::ClassDecorators> {
+        let decs = self.map?.get(name)?;
+        if !self.consumed_classes.insert(name.to_string()) {
+            return None;
+        }
+        Some(decs)
+    }
+
+    pub(in crate::emit) fn mint_local_class_name(
+        &mut self,
+        slot_name: &str,
+        hoisted: &BTreeSet<String>,
+        module_predecls: &BTreeSet<String>,
+    ) -> String {
+        let base = sanitize(slot_name);
+        let first = format!("{base}$cls");
+        if !self.used_names.contains(&first)
+            && !hoisted.contains(&first)
+            && !module_predecls.contains(&first)
+        {
+            self.used_names.insert(first.clone());
+            return first;
+        }
+        let mut n = 1usize;
+        loop {
+            let cand = format!("{base}$cls{n}");
+            if !self.used_names.contains(&cand)
+                && !hoisted.contains(&cand)
+                && !module_predecls.contains(&cand)
+            {
+                self.used_names.insert(cand.clone());
+                return cand;
+            }
+            n += 1;
+        }
+    }
+}
+
+fn collect_used_names_in_expr(root: &Expr, out: &mut HashSet<String>) {
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Ident(n) | Expr::Temp { name: n, .. } => {
+                out.insert(n.clone());
+            }
+            _ => {}
+        }
+        stack.extend(crate::folds::expr_children(cur));
+    }
+}
+
+fn collect_used_names_in_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Declare { name, .. } | Stmt::PhiDecl { name, .. } | Stmt::CatchBind { name } => {
+            out.insert(name.clone());
+        }
+        Stmt::PhiAssign { target, .. } => {
+            out.insert(target.clone());
+        }
+        Stmt::LexStore { name, .. }
+        | Stmt::GlobalStore { name, .. }
+        | Stmt::ModuleStore { name, .. } => {
+            out.insert(name.clone());
+            out.insert(sanitize(name));
+        }
+        _ => {}
+    }
+    for e in stmt_exprs(s) {
+        collect_used_names_in_expr(e, out);
+    }
+}
+
+fn collect_used_names_in_leaf(leaf: &Leaf, out: &mut HashSet<String>) {
+    match leaf {
+        Leaf::Raw(s) => collect_used_names_in_stmt(s, out),
+        Leaf::Destructure { obj, keys, rest } => {
+            out.insert(rest.clone());
+            for (_, t) in keys {
+                out.insert(t.clone());
+            }
+            collect_used_names_in_expr(obj, out);
+        }
+        Leaf::ObjDestructure { obj, keys, .. } => {
+            for (_, t) in keys {
+                out.insert(t.clone());
+            }
+            collect_used_names_in_expr(obj, out);
+        }
+        Leaf::Decl { name, value, .. } => {
+            out.insert(name.clone());
+            if let Some(v) = value {
+                collect_used_names_in_expr(v, out);
+            }
+        }
+        Leaf::Assign { target, value } => {
+            out.insert(target.clone());
+            collect_used_names_in_expr(value, out);
+        }
+    }
+}
+
+fn collect_used_names_in_nodes(nodes: &[SNode], out: &mut HashSet<String>) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        collect_used_names_in_leaf(l, out);
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    collect_used_names_in_expr(cond, out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        collect_used_names_in_expr(c, out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    collect_used_names_in_expr(cond, out);
+                    stack.push(body);
+                }
+                SNode::ForOf {
+                    binding,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    out.insert(binding.clone());
+                    collect_used_names_in_expr(iter, out);
+                    stack.push(body);
+                }
+                SNode::ForIn {
+                    binding, obj, body, ..
+                } => {
+                    out.insert(binding.clone());
+                    collect_used_names_in_expr(obj, out);
+                    stack.push(body);
+                }
+                SNode::Block(body) | SNode::Labeled { body, .. } => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        if let Some(b) = &c.binding {
+                            out.insert(b.clone());
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    collect_used_names_in_expr(disc, out);
+                    for c in cases {
+                        for t in &c.tests {
+                            collect_used_names_in_expr(t, out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
 }
 
 fn scan_expr_inline_funcs(
@@ -158,7 +405,9 @@ fn scan_leaf_inline_funcs(
 ) {
     match leaf {
         Leaf::Raw(s) => scan_stmt_inline_funcs(method_refs, s, out),
-        Leaf::Destructure { obj, .. } => scan_expr_inline_funcs(method_refs, obj, out),
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+            scan_expr_inline_funcs(method_refs, obj, out);
+        }
         Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {
             scan_expr_inline_funcs(method_refs, v, out);
         }
@@ -339,13 +588,36 @@ impl<'m> Emitter<'m> {
 
         let mut inline_pool: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
         while let Some(fid) = queue.pop() {
-            if self.emitting_funcs.contains(&fid) || inline_pool.contains_key(&fid) {
+            if self.emitting_funcs.contains(&fid)
+                || inline_pool.contains_key(&fid)
+                || ((self.opts.ts || self.opts.extension.is_some())
+                    && self.ts_enums.contains_key(&fid))
+            {
                 continue;
             }
             let pre = self.take_or_prepare_inline(fid);
             scan_nodes_inline_funcs(method_refs, &pre.body, &mut queue);
             inline_pool.insert(fid, pre);
         }
+
+        let mut inline_decorators: BTreeMap<FuncId, crate::decorators::ClassDecoratorPlan> =
+            BTreeMap::new();
+        if self.opts.ts && self.opts.extension.is_none() {
+            for (&fid, pre) in &mut inline_pool {
+                let mut plan = crate::decorators::extract_ts_decorators(&pre.body, &[]);
+                plan.retain_claimed_in_module_with_index(self.module, self.index, &pre.body);
+                if !plan.is_empty() {
+                    plan.strip_consumed(&mut pre.body);
+                    inline_decorators.insert(fid, plan);
+                }
+            }
+        }
+
+        let top_decorators = std::mem::take(&mut self.active_ts_decorators);
+        let mut dec_scope = TsDecoratorScope::from_root(
+            (!top_decorators.is_empty()).then_some(&top_decorators),
+            &root,
+        );
 
         let mut negated_ifs: std::collections::HashMap<*const SNode, Expr> =
             std::collections::HashMap::new();
@@ -379,6 +651,7 @@ impl<'m> Emitter<'m> {
                 name: name.to_string(),
                 func,
                 attrs,
+                decorators: Vec::new(),
             }),
         }
 
@@ -424,10 +697,10 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 PrintTask::Leaf { leaf, indent } => {
-                    self.step_print_leaf(leaf, indent, &mut tasks, out);
+                    self.step_print_leaf(leaf, indent, &mut dec_scope, &mut tasks, out);
                 }
                 PrintTask::Stmt { stmt, indent } => {
-                    self.step_print_stmt(stmt, indent, &mut tasks, out);
+                    self.step_print_stmt(stmt, indent, &mut dec_scope, &mut tasks, out);
                 }
                 PrintTask::SwitchCases { cases, indent } => {
                     if let Some((case, rest)) = cases.split_first() {
@@ -590,22 +863,75 @@ impl<'m> Emitter<'m> {
                         tasks.push(PrintTask::Expr { expr: arg, prec: 0 });
                     }
                 }
+                PrintTask::OptionalSteps { steps, idx } => {
+                    if let Some(st) = steps.get(idx) {
+                        if idx + 1 < steps.len() {
+                            tasks.push(PrintTask::OptionalSteps {
+                                steps,
+                                idx: idx + 1,
+                            });
+                        }
+                        match st {
+                            crate::expr::OptionalStep::PropName {
+                                optional,
+                                name,
+                                dot_legal,
+                            } => {
+                                if *dot_legal {
+                                    let pfx = if *optional { "?." } else { "." };
+                                    out.push_str(&format!("{pfx}{name}"));
+                                } else {
+                                    let pfx = if *optional { "?.[" } else { "[" };
+                                    out.push_str(&format!(
+                                        "{pfx}{}]",
+                                        render_pool_string(self.module, name)
+                                    ));
+                                }
+                            }
+                            crate::expr::OptionalStep::PropDyn { optional, key } => {
+                                out.push_str(if *optional { "?.[" } else { "[" });
+                                tasks.push(PrintTask::Raw("]"));
+                                tasks.push(PrintTask::Expr { expr: key, prec: 0 });
+                            }
+                            crate::expr::OptionalStep::Call { optional, args } => {
+                                out.push_str(if *optional { "?.(" } else { "(" });
+                                tasks.push(PrintTask::Raw(")"));
+                                tasks.push(PrintTask::CallArgs {
+                                    args,
+                                    idx: 0,
+                                    leading_comma: false,
+                                });
+                            }
+                        }
+                    }
+                }
                 PrintTask::EnterInlineFunc {
                     func,
                     indent,
                     style,
                 } => {
-                    self.step_enter_inline_func(func, indent, style, &inline_pool, &mut tasks, out);
+                    self.step_enter_inline_func(
+                        func,
+                        indent,
+                        style,
+                        &inline_pool,
+                        inline_decorators.get(&func),
+                        &mut dec_scope,
+                        &mut tasks,
+                        out,
+                    );
                 }
                 PrintTask::ExitInlineFunc {
                     func,
                     prev_kind,
                     prev_hoisted,
+                    prev_dec_scope,
                     closing,
                 } => {
                     self.emitting_funcs.remove(&func);
                     self.current_kind = prev_kind;
                     self.hoisted = prev_hoisted;
+                    dec_scope = prev_dec_scope;
                     out.push_str(&closing);
                 }
                 PrintTask::StartClassBody {
@@ -614,6 +940,7 @@ impl<'m> Emitter<'m> {
                     ctor,
                     members,
                     member_attrs,
+                    decorators,
                 } => {
                     self.step_start_class_body(
                         pad,
@@ -621,6 +948,7 @@ impl<'m> Emitter<'m> {
                         ctor,
                         members,
                         member_attrs,
+                        decorators,
                         &mut tasks,
                         out,
                     );
@@ -631,7 +959,7 @@ impl<'m> Emitter<'m> {
                     mut methods,
                     skipped,
                 } => {
-                    if let Some((mname, f, attrs)) = methods.next() {
+                    if let Some((mname, f, attrs, decorators)) = methods.next() {
                         tasks.push(PrintTask::ClassMethods {
                             pad: pad.clone(),
                             indent,
@@ -644,6 +972,7 @@ impl<'m> Emitter<'m> {
                             name: mname,
                             func: f,
                             attrs,
+                            decorators,
                         });
                     } else if skipped > 0 {
                         out.push_str(&format!(
@@ -657,6 +986,7 @@ impl<'m> Emitter<'m> {
                     name,
                     func,
                     attrs,
+                    decorators,
                 } => {
                     self.step_emit_class_method(
                         &pad,
@@ -664,6 +994,7 @@ impl<'m> Emitter<'m> {
                         &name,
                         func,
                         attrs,
+                        &decorators,
                         &inline_pool,
                         &mut tasks,
                         out,
@@ -675,6 +1006,7 @@ impl<'m> Emitter<'m> {
                 }
             }
         }
+        self.active_ts_decorators = top_decorators;
     }
 
     /// Emit a slice of structured [`SNode`]s at `indent` (2 spaces per level)
@@ -929,6 +1261,7 @@ impl<'m> Emitter<'m> {
         &mut self,
         l: &'b Leaf,
         indent: usize,
+        dec_scope: &mut TsDecoratorScope<'b>,
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
@@ -953,12 +1286,75 @@ impl<'m> Emitter<'m> {
                 tasks.push(PrintTask::Raw(";\n"));
                 tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
             }
+            Leaf::ObjDestructure { mutable, keys, obj } => {
+                let pad = "  ".repeat(indent);
+                let kw = if *mutable { "let" } else { "const" };
+                let parts: Vec<String> = keys
+                    .iter()
+                    .map(|(k, t)| {
+                        if k == t && is_legal_ident(k) {
+                            k.clone()
+                        } else if crate::legalize::is_ident_name(k) {
+                            format!("{k}: {t}")
+                        } else {
+                            format!("{}: {t}", render_pool_string(self.module, k))
+                        }
+                    })
+                    .collect();
+                out.push_str(&format!("{pad}{kw} {{ {} }} = ", parts.join(", ")));
+                tasks.push(PrintTask::Raw(";\n"));
+                tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
+            }
             Leaf::Decl {
                 name,
                 mutable,
                 value,
             } => {
                 let pad = "  ".repeat(indent);
+                if self.opts.ts
+                    && self.opts.extension.is_none()
+                    && let Some(Expr::Class {
+                        ctor,
+                        heritage,
+                        members,
+                        member_attrs,
+                        sendable,
+                        ..
+                    }) = value
+                    && let Some(cls_decs) = dec_scope.take(name)
+                {
+                    if self.emitting_funcs.len() == 1 && self.module_predecls.contains(name) {
+                        self.step_start_assigned_decorated_class(
+                            &pad,
+                            indent,
+                            name,
+                            *ctor,
+                            heritage.as_deref(),
+                            *members,
+                            member_attrs,
+                            *sendable,
+                            cls_decs,
+                            dec_scope,
+                            tasks,
+                            out,
+                        );
+                    } else {
+                        self.step_start_class(
+                            &pad,
+                            indent,
+                            name,
+                            *ctor,
+                            heritage.as_deref(),
+                            *members,
+                            member_attrs,
+                            *sendable,
+                            Some(cls_decs),
+                            tasks,
+                            out,
+                        );
+                    }
+                    return;
+                }
                 let kw = if *mutable { "let" } else { "const" };
                 match value {
                     Some(v) => {
@@ -971,6 +1367,34 @@ impl<'m> Emitter<'m> {
             }
             Leaf::Assign { target, value } => {
                 let pad = "  ".repeat(indent);
+                if self.opts.ts
+                    && self.opts.extension.is_none()
+                    && let Expr::Class {
+                        ctor,
+                        heritage,
+                        members,
+                        member_attrs,
+                        sendable,
+                        ..
+                    } = value
+                    && let Some(cls_decs) = dec_scope.take(target)
+                {
+                    self.step_start_assigned_decorated_class(
+                        &pad,
+                        indent,
+                        target,
+                        *ctor,
+                        heritage.as_deref(),
+                        *members,
+                        member_attrs,
+                        *sendable,
+                        cls_decs,
+                        dec_scope,
+                        tasks,
+                        out,
+                    );
+                    return;
+                }
                 out.push_str(&format!("{pad}{target} = "));
                 tasks.push(PrintTask::Raw(";\n"));
                 tasks.push(PrintTask::Expr {
@@ -982,6 +1406,45 @@ impl<'m> Emitter<'m> {
     }
 
     #[allow(
+        clippy::too_many_arguments,
+        reason = "decorated class store emission threads pad, indent, target binding, class fields, decorators, scope, tasks, and output"
+    )]
+    fn step_start_assigned_decorated_class<'b>(
+        &mut self,
+        pad: &str,
+        indent: usize,
+        assign_target: &str,
+        ctor: FuncId,
+        heritage: Option<&'b Expr>,
+        members: erek_ir::ConstId,
+        member_attrs: &'b [erek_ir::op::MemberAttrs],
+        sendable: bool,
+        cls_decs: &'b crate::decorators::ClassDecorators,
+        dec_scope: &mut TsDecoratorScope<'b>,
+        tasks: &mut Vec<PrintTask<'b>>,
+        out: &mut String,
+    ) {
+        let local_name =
+            dec_scope.mint_local_class_name(assign_target, &self.hoisted, &self.module_predecls);
+        tasks.push(PrintTask::RawOwned(format!(
+            "{pad}{assign_target} = {local_name};\n"
+        )));
+        self.step_start_class(
+            pad,
+            indent,
+            &local_name,
+            ctor,
+            heritage,
+            members,
+            member_attrs,
+            sendable,
+            Some(cls_decs),
+            tasks,
+            out,
+        );
+    }
+
+    #[allow(
         clippy::too_many_lines,
         reason = "statement emitter dispatches across all Stage-A Stmt variants"
     )]
@@ -989,6 +1452,7 @@ impl<'m> Emitter<'m> {
         &mut self,
         s: &'b Stmt,
         indent: usize,
+        dec_scope: &mut TsDecoratorScope<'b>,
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
@@ -1016,18 +1480,41 @@ impl<'m> Emitter<'m> {
                     ..
                 } = value
                 {
-                    self.step_start_class(
-                        &pad,
-                        indent,
-                        name,
-                        *ctor,
-                        heritage.as_deref(),
-                        *members,
-                        member_attrs,
-                        *sendable,
-                        tasks,
-                        out,
-                    );
+                    let cls_decs = if self.opts.ts && self.opts.extension.is_none() {
+                        dec_scope.take(name)
+                    } else {
+                        None
+                    };
+                    if hoisted && let Some(decs) = cls_decs {
+                        self.step_start_assigned_decorated_class(
+                            &pad,
+                            indent,
+                            name,
+                            *ctor,
+                            heritage.as_deref(),
+                            *members,
+                            member_attrs,
+                            *sendable,
+                            decs,
+                            dec_scope,
+                            tasks,
+                            out,
+                        );
+                    } else {
+                        self.step_start_class(
+                            &pad,
+                            indent,
+                            name,
+                            *ctor,
+                            heritage.as_deref(),
+                            *members,
+                            member_attrs,
+                            *sendable,
+                            cls_decs,
+                            tasks,
+                            out,
+                        );
+                    }
                     return;
                 }
                 if hoisted {
@@ -1053,6 +1540,13 @@ impl<'m> Emitter<'m> {
                 });
             }
             Stmt::Expr(expr) => {
+                if (self.opts.ts || self.opts.extension.is_some())
+                    && let Some(fid) = crate::ts_enum::match_enum_marker_stmt(s)
+                    && let Some(decl) = self.ts_enums.get(&fid)
+                    && emit_ts_enum_decl(self.module, decl, &pad, out)
+                {
+                    return;
+                }
                 let wrap = expr::expr_needs_stmt_parens(expr);
                 out.push_str(&pad);
                 if wrap {
@@ -1216,7 +1710,37 @@ impl<'m> Emitter<'m> {
                 }
             },
             Stmt::LexStore { name, value, .. } => {
-                out.push_str(&format!("{pad}{} = ", sanitize(name)));
+                let clean = sanitize(name);
+                if self.opts.ts
+                    && self.opts.extension.is_none()
+                    && is_legal_ident(&clean)
+                    && let Expr::Class {
+                        ctor,
+                        heritage,
+                        members,
+                        member_attrs,
+                        sendable,
+                        ..
+                    } = value
+                    && let Some(cls_decs) = dec_scope.take(&clean)
+                {
+                    self.step_start_assigned_decorated_class(
+                        &pad,
+                        indent,
+                        &clean,
+                        *ctor,
+                        heritage.as_deref(),
+                        *members,
+                        member_attrs,
+                        *sendable,
+                        cls_decs,
+                        dec_scope,
+                        tasks,
+                        out,
+                    );
+                    return;
+                }
+                out.push_str(&format!("{pad}{clean} = "));
                 tasks.push(PrintTask::Raw(";\n"));
                 tasks.push(PrintTask::Expr {
                     expr: value,
@@ -1224,6 +1748,35 @@ impl<'m> Emitter<'m> {
                 });
             }
             Stmt::GlobalStore { name, value, .. } => {
+                if self.opts.ts
+                    && self.opts.extension.is_none()
+                    && is_legal_ident(name)
+                    && let Expr::Class {
+                        ctor,
+                        heritage,
+                        members,
+                        member_attrs,
+                        sendable,
+                        ..
+                    } = value
+                    && let Some(cls_decs) = dec_scope.take(name)
+                {
+                    self.step_start_assigned_decorated_class(
+                        &pad,
+                        indent,
+                        name,
+                        *ctor,
+                        heritage.as_deref(),
+                        *members,
+                        member_attrs,
+                        *sendable,
+                        cls_decs,
+                        dec_scope,
+                        tasks,
+                        out,
+                    );
+                    return;
+                }
                 let target = if is_legal_ident(name) {
                     name.clone()
                 } else {
@@ -1237,6 +1790,35 @@ impl<'m> Emitter<'m> {
                 });
             }
             Stmt::ModuleStore { name, value, .. } => {
+                if self.opts.ts
+                    && self.opts.extension.is_none()
+                    && is_legal_ident(name)
+                    && let Expr::Class {
+                        ctor,
+                        heritage,
+                        members,
+                        member_attrs,
+                        sendable,
+                        ..
+                    } = value
+                    && let Some(cls_decs) = dec_scope.take(name)
+                {
+                    self.step_start_assigned_decorated_class(
+                        &pad,
+                        indent,
+                        name,
+                        *ctor,
+                        heritage.as_deref(),
+                        *members,
+                        member_attrs,
+                        *sendable,
+                        cls_decs,
+                        dec_scope,
+                        tasks,
+                        out,
+                    );
+                    return;
+                }
                 out.push_str(&format!("{pad}{name} = "));
                 tasks.push(PrintTask::Raw(";\n"));
                 tasks.push(PrintTask::Expr {
@@ -1337,10 +1919,18 @@ impl<'m> Emitter<'m> {
             }
             Stmt::Elided { op, reason, loc } => {
                 *self.stats.elided_comments.entry(op).or_insert(0) += 1;
-                out.push_str(&format!(
-                    "{pad}/* elided {op}: {reason}{} */\n",
-                    fmt_loc(*loc)
-                ));
+                let suppress = self.opts.suppress_elided_comments
+                    || self
+                        .opts
+                        .extension
+                        .as_ref()
+                        .is_some_and(|e| e.suppress_elided_comments());
+                if !suppress {
+                    out.push_str(&format!(
+                        "{pad}/* elided {op}: {reason}{} */\n",
+                        fmt_loc(*loc)
+                    ));
+                }
             }
             Stmt::Fallback { op, note, loc } => {
                 *self.stats.fallback_comments.entry(op).or_insert(0) += 1;
@@ -1514,7 +2104,7 @@ pub fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
 /// (d-P4 dream gate: sibling `try` blocks aliasing to the same scope
 /// path hid destructuring's `next` escape — "next is not defined";
 /// and an earlier leaf-level model broke do-while's in-scope cond.)
-pub(crate) fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
+pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
     /// A position: scope path + node index within it + leaf index.
     type Pos = (Vec<usize>, usize, usize);
     enum EscapeFrame<'a> {
@@ -1580,7 +2170,10 @@ pub(crate) fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                                             collect_uses(e, &pos, uses);
                                         }
                                     }
-                                    Leaf::Destructure { obj, .. } => collect_uses(obj, &pos, uses),
+                                    Leaf::Destructure { obj, .. }
+                                    | Leaf::ObjDestructure { obj, .. } => {
+                                        collect_uses(obj, &pos, uses);
+                                    }
                                     Leaf::Decl { value: Some(v), .. }
                                     | Leaf::Assign { value: v, .. } => collect_uses(v, &pos, uses),
                                     _ => {}
@@ -1754,4 +2347,131 @@ pub(crate) fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
         }
     }
     out
+}
+
+pub(in crate::emit) fn emit_ts_enum_decl(
+    module: &Module,
+    decl: &crate::ts_enum::TsEnumDecl,
+    pad: &str,
+    out: &mut String,
+) -> bool {
+    let mut rendered_members: Vec<(String, String)> = Vec::with_capacity(decl.members.len());
+    for (k, v) in &decl.members {
+        let Some(val_str) = try_format_ts_enum_val(module, v) else {
+            return false;
+        };
+        let key_str = if crate::legalize::is_ident_name(k) {
+            k.clone()
+        } else {
+            render_pool_string(module, k)
+        };
+        rendered_members.push((key_str, val_str));
+    }
+    out.push_str(&format!("{pad}enum {} {{\n", decl.name));
+    for (key_str, val_str) in rendered_members {
+        out.push_str(&format!("{pad}  {key_str} = {val_str},\n"));
+    }
+    out.push_str(&format!("{pad}}}\n"));
+    true
+}
+
+fn try_format_ts_enum_val(module: &Module, root: &Expr) -> Option<String> {
+    enum EnumTask<'a> {
+        Raw(&'static str),
+        RawOwned(String),
+        Expr(&'a Expr, u8),
+        ExprInner(&'a Expr),
+    }
+
+    if !crate::ts_enum::is_valid_ts_enum_expr(root) {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut tasks: Vec<EnumTask<'_>> = vec![EnumTask::Expr(root, 0)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            EnumTask::Raw(s) => out.push_str(s),
+            EnumTask::RawOwned(s) => out.push_str(&s),
+            EnumTask::Expr(e, prec) => {
+                if e.precedence() < prec {
+                    out.push('(');
+                    tasks.push(EnumTask::Raw(")"));
+                    tasks.push(EnumTask::ExprInner(e));
+                } else {
+                    tasks.push(EnumTask::ExprInner(e));
+                }
+            }
+            EnumTask::ExprInner(e) => match e {
+                Expr::Lit(Lit::String(s)) => out.push_str(&render_pool_string(module, s)),
+                Expr::Lit(lit @ Lit::Utf16(_)) => {
+                    out.push_str(&crate::consts::render_lit_ex(lit, true));
+                }
+                Expr::Lit(Lit::Number(bits)) => {
+                    let f = f64::from_bits(*bits);
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    let s = crate::ts_enum::exact_f64_i64_str(f)
+                        .unwrap_or_else(|| render_lit_m(module, &Lit::Number(*bits)));
+                    out.push_str(&s);
+                }
+                Expr::Lit(Lit::Int64(v)) => out.push_str(&v.to_string()),
+                Expr::Lit(Lit::UInt64(v)) => out.push_str(&v.to_string()),
+                Expr::Ident(name) => out.push_str(name),
+                Expr::PropName {
+                    object,
+                    name,
+                    dot_legal: true,
+                } => {
+                    tasks.push(EnumTask::RawOwned(format!(".{name}")));
+                    tasks.push(EnumTask::Expr(object, 19));
+                }
+                Expr::Unary { op, operand } => match op {
+                    UnOp::Minus => {
+                        out.push('-');
+                        if expr::is_emitted_unary_lhs(operand) {
+                            out.push('(');
+                            tasks.push(EnumTask::Raw(")"));
+                            tasks.push(EnumTask::ExprInner(operand));
+                        } else {
+                            tasks.push(EnumTask::Expr(operand, 17));
+                        }
+                    }
+                    UnOp::ToNumber | UnOp::ToNumeric => {
+                        out.push('+');
+                        if expr::is_emitted_unary_lhs(operand) {
+                            out.push('(');
+                            tasks.push(EnumTask::Raw(")"));
+                            tasks.push(EnumTask::ExprInner(operand));
+                        } else {
+                            tasks.push(EnumTask::Expr(operand, 17));
+                        }
+                    }
+                    UnOp::BitNot => {
+                        out.push('~');
+                        tasks.push(EnumTask::Expr(operand, 17));
+                    }
+                    _ => return None,
+                },
+                Expr::Binary { op, left, right } => {
+                    let prec = e.precedence();
+                    let left_prec = if *op == BinOp::Exp { 17 } else { prec };
+                    let right_prec = if *op == BinOp::Exp { prec } else { prec + 1 };
+                    let force_left_parens = *op == BinOp::Exp && expr::is_emitted_unary_lhs(left);
+                    tasks.push(EnumTask::Expr(right, right_prec));
+                    tasks.push(EnumTask::RawOwned(format!(" {} ", expr::binop_sym(*op))));
+                    if force_left_parens {
+                        tasks.push(EnumTask::Raw(")"));
+                        tasks.push(EnumTask::ExprInner(left));
+                        tasks.push(EnumTask::Raw("("));
+                    } else {
+                        tasks.push(EnumTask::Expr(left, left_prec));
+                    }
+                }
+                _ => return None,
+            },
+        }
+    }
+    Some(out)
 }

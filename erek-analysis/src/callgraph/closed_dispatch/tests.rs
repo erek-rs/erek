@@ -2964,3 +2964,342 @@ fn root_registration_call_keeps_page_sealed_under_mutator_presence() {
     assert!(ref_cg.edge_at(helper_call).unwrap().resolution_complete);
     assert_eq!(ref_cg.callees_of_call_at(helper_call), &[my_helper]);
 }
+
+#[test]
+fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
+    let mut m = mk_module();
+
+    // Three classes sharing method name `run`, plus an unrelated dynamic mutator helper
+    // so Pass-3 `inst_mutator_funcs` is active.
+    let (sealed_ctor, sc_bb, sc_p) = add_fn(&mut m, "SealedItem", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        sc_bb,
+        Op::Return {
+            value: Some(sc_p[2]),
+        },
+    );
+    let (sealed_run, sr_bb, _) = add_fn(&mut m, "run", FunctionKind::Function, 0);
+    emit_void(&mut m, sr_bb, Op::Return { value: None });
+
+    let (local_ctor, lc_bb, lc_p) = add_fn(&mut m, "LocalItem", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        lc_bb,
+        Op::Return {
+            value: Some(lc_p[2]),
+        },
+    );
+    let (local_run, lr_bb, _) = add_fn(&mut m, "run", FunctionKind::Function, 0);
+    emit_void(&mut m, lr_bb, Op::Return { value: None });
+
+    let (esc_ctor, ec_bb, ec_p) = add_fn(&mut m, "LoopEscapedItem", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        ec_bb,
+        Op::Return {
+            value: Some(ec_p[2]),
+        },
+    );
+    let (esc_run, er_bb, _) = add_fn(&mut m, "run", FunctionKind::Function, 0);
+    emit_void(&mut m, er_bb, Op::Return { value: None });
+
+    // Unrelated dynamic-callable mutator function (`inst_mutator_funcs` non-empty).
+    let (noop_fn, nf_bb, _) = add_fn(&mut m, "noop", FunctionKind::Function, 0);
+    emit_void(&mut m, nf_bb, Op::Return { value: None });
+    let (mut_helper, mh_bb, mh_p) = add_fn(&mut m, "dynMutator", FunctionKind::Function, 2);
+    let mh_clos = make_closure(&mut m, mh_bb, noop_fn, 0);
+    emit_void(
+        &mut m,
+        mh_bb,
+        Op::StorePropDyn {
+            object: mh_p[3],
+            key: mh_p[4],
+            value: mh_clos,
+        },
+    );
+    emit_void(&mut m, mh_bb, Op::Return { value: None });
+
+    // Factory 1: defines and constructs `new SealedItem()` and returns it; caller keeps it non-escaped.
+    let (make_sealed, ms_bb, _) = add_fn(&mut m, "makeSealed", FunctionKind::Function, 0);
+    let ms_cls = define_class(
+        &mut m,
+        ms_bb,
+        sealed_ctor,
+        None,
+        &[("run", sealed_run, FunctionKind::Function, false)],
+    );
+    let (_, ms_inst) = emit_call(&mut m, ms_bb, ms_cls, None, vec![], CallKind::New);
+    emit_void(
+        &mut m,
+        ms_bb,
+        Op::Return {
+            value: Some(ms_inst),
+        },
+    );
+
+    // Factory 2: defines and constructs `new LocalItem()`, calls `.run()` locally, and returns
+    // `undefined` (NOT `rv`), while caller escapes the returned `undefined` to an external sink.
+    let (make_local, ml_bb, _) = add_fn(&mut m, "makeLocalOnly", FunctionKind::Function, 0);
+    let ml_cls = define_class(
+        &mut m,
+        ml_bb,
+        local_ctor,
+        None,
+        &[("run", local_run, FunctionKind::Function, false)],
+    );
+    let (_, ml_inst) = emit_call(&mut m, ml_bb, ml_cls, None, vec![], CallKind::New);
+    let ml_run_cal = load_prop(&mut m, ml_bb, ml_inst, "run");
+    let (local_run_call, _) = emit_call(
+        &mut m,
+        ml_bb,
+        ml_run_cal,
+        Some(ml_inst),
+        vec![],
+        CallKind::Dynamic,
+    );
+    let ml_undef = load_undef(&mut m, ml_bb);
+    emit_void(
+        &mut m,
+        ml_bb,
+        Op::Return {
+            value: Some(ml_undef),
+        },
+    );
+
+    // Consumer of `SealedItem` called via a resolved direct closure edge from `driver_fn`.
+    let (consume_sealed, cs_bb, cs_p) = add_fn(&mut m, "consumeSealed", FunctionKind::Function, 1);
+    let sealed_run_cal = load_prop(&mut m, cs_bb, cs_p[3], "run");
+    let (sealed_run_call, _) = emit_call(
+        &mut m,
+        cs_bb,
+        sealed_run_cal,
+        Some(cs_p[3]),
+        vec![],
+        CallKind::Dynamic,
+    );
+    emit_void(&mut m, cs_bb, Op::Return { value: None });
+
+    // Factory 3: defines and constructs `new LoopEscapedItem()`, calls `.run()`, and returns it;
+    // caller threads the result through `Op::Mov` + cyclic back-edge `Op::Phi` to `extSink`.
+    let (make_esc, me_bb, _) = add_fn(&mut m, "makeLoopEscaped", FunctionKind::Function, 0);
+    let me_cls = define_class(
+        &mut m,
+        me_bb,
+        esc_ctor,
+        None,
+        &[("run", esc_run, FunctionKind::Function, false)],
+    );
+    let (_, me_inst) = emit_call(&mut m, me_bb, me_cls, None, vec![], CallKind::New);
+    let esc_run_cal = load_prop(&mut m, me_bb, me_inst, "run");
+    let (esc_run_call, _) = emit_call(
+        &mut m,
+        me_bb,
+        esc_run_cal,
+        Some(me_inst),
+        vec![],
+        CallKind::Dynamic,
+    );
+    emit_void(
+        &mut m,
+        me_bb,
+        Op::Return {
+            value: Some(me_inst),
+        },
+    );
+
+    // Clean caller `driver_fn` (not in `inst_mutator_funcs` and zero shared non-primitive stores)
+    // so `caller_escapes_call_result` + `caller_uses_cache` decide whether returned instances escape.
+    let (driver_fn, entry_bb, _) = add_fn(&mut m, "driver", FunctionKind::Function, 0);
+    let hdr_bb = add_block(&mut m, driver_fn);
+    let latch_bb = add_block(&mut m, driver_fn);
+    let exit_bb = add_block(&mut m, driver_fn);
+
+    let ms_clos = make_closure(&mut m, entry_bb, make_sealed, 0);
+    let (ms_call_iid, sealed_obj) =
+        emit_call(&mut m, entry_bb, ms_clos, None, vec![], CallKind::Direct);
+    let console_obj = try_global(&mut m, entry_bb, "console");
+    let console_log = load_prop(&mut m, entry_bb, console_obj, "log");
+    let _ = emit_call(
+        &mut m,
+        entry_bb,
+        console_log,
+        Some(console_obj),
+        vec![sealed_obj],
+        CallKind::Dynamic,
+    );
+    let json_obj = try_global(&mut m, entry_bb, "JSON");
+    let json_stringify = load_prop(&mut m, entry_bb, json_obj, "stringify");
+    let _ = emit_call(
+        &mut m,
+        entry_bb,
+        json_stringify,
+        Some(json_obj),
+        vec![sealed_obj],
+        CallKind::Dynamic,
+    );
+    let cs_clos = make_closure(&mut m, entry_bb, consume_sealed, 1);
+    let _ = emit_call(
+        &mut m,
+        entry_bb,
+        cs_clos,
+        None,
+        vec![sealed_obj],
+        CallKind::Direct,
+    );
+
+    // Pad `driver_fn` into a large caller so `caller_uses_cache` indexes a non-trivial body once
+    // and reuses the cached def-use map across all call-result escape queries on `driver_fn`.
+    let mut pad_v = load_undef(&mut m, entry_bb);
+    for _ in 0..64 {
+        pad_v = emit(&mut m, entry_bb, Op::Mov { src: pad_v });
+    }
+    let (_, unused_sealed_obj) =
+        emit_call(&mut m, entry_bb, ms_clos, None, vec![], CallKind::Direct);
+    let _ = (pad_v, unused_sealed_obj);
+
+    let ext_sink = try_global(&mut m, entry_bb, "extSink");
+    let ml_clos = make_closure(&mut m, entry_bb, make_local, 0);
+    let (ml_call_iid, ml_ret) =
+        emit_call(&mut m, entry_bb, ml_clos, None, vec![], CallKind::Direct);
+    let _ = emit_call(
+        &mut m,
+        entry_bb,
+        ext_sink,
+        None,
+        vec![ml_ret],
+        CallKind::Dynamic,
+    );
+
+    let init_undef = load_undef(&mut m, entry_bb);
+    let me_clos = make_closure(&mut m, entry_bb, make_esc, 0);
+    let loop_cond = try_global(&mut m, entry_bb, "loopCond");
+    emit_void(&mut m, entry_bb, Op::Branch { dest: hdr_bb });
+    link(&mut m, entry_bb, hdr_bb);
+
+    // `hdr_bb` precedes `latch_bb` in `driver_fn.blocks`: cyclic back-edge `Phi`.
+    let entry_edge = erek_ir::Edge {
+        from: entry_bb,
+        kind: erek_ir::EdgeKind::Normal,
+    };
+    let latch_edge = erek_ir::Edge {
+        from: latch_bb,
+        kind: erek_ir::EdgeKind::Normal,
+    };
+    let phi_v = emit(
+        &mut m,
+        hdr_bb,
+        Op::Phi {
+            entries: vec![(entry_edge, init_undef)],
+        },
+    );
+    let phi_iid = def_inst(&m, phi_v);
+    let _ = emit_call(
+        &mut m,
+        hdr_bb,
+        ext_sink,
+        None,
+        vec![phi_v],
+        CallKind::Dynamic,
+    );
+    emit_void(
+        &mut m,
+        hdr_bb,
+        Op::CondBranch {
+            cond: loop_cond,
+            true_dest: latch_bb,
+            false_dest: exit_bb,
+        },
+    );
+    link(&mut m, hdr_bb, latch_bb);
+    link(&mut m, hdr_bb, exit_bb);
+
+    let (me_call_iid, esc_obj) =
+        emit_call(&mut m, latch_bb, me_clos, None, vec![], CallKind::Direct);
+    let esc_mov = emit(&mut m, latch_bb, Op::Mov { src: esc_obj });
+    emit_void(&mut m, latch_bb, Op::Branch { dest: hdr_bb });
+    link(&mut m, latch_bb, hdr_bb);
+    m.inst_mut(phi_iid).unwrap().op = Op::Phi {
+        entries: vec![(entry_edge, init_undef), (latch_edge, esc_mov)],
+    };
+    emit_void(&mut m, exit_bb, Op::Return { value: None });
+
+    let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+
+    let mut_clos = make_closure(&mut m, main_bb, mut_helper, 2);
+    let ext_target = try_global(&mut m, main_bb, "extTarget");
+    let ext_key = try_global(&mut m, main_bb, "extKey");
+    let _ = emit_call(
+        &mut m,
+        main_bb,
+        mut_clos,
+        None,
+        vec![ext_target, ext_key],
+        CallKind::Direct,
+    );
+    let driver_clos = make_closure(&mut m, main_bb, driver_fn, 0);
+    let _ = emit_call(&mut m, main_bb, driver_clos, None, vec![], CallKind::Direct);
+    emit_void(&mut m, main_bb, Op::Return { value: None });
+
+    let links = ModuleLinkTable::build(&m);
+    let base_cg = CallGraph::build_with_links(&m, &links);
+
+    // Direct white-box verification of `caller_escapes_call_result` + lazy `CallerUsesMap` reuse.
+    let reactive = ReactiveModelIndex::from_es_accessors(&m);
+    let empty_syms = std::collections::HashSet::new();
+    let mut cache_slot: Option<super::reactive_sealing::CallerUsesMap> = None;
+    assert!(!super::reactive_sealing::caller_escapes_call_result(
+        &m,
+        &reactive,
+        &base_cg,
+        &empty_syms,
+        &empty_syms,
+        false,
+        driver_fn,
+        ms_call_iid,
+        &mut cache_slot,
+    ));
+    let cached_entries = cache_slot.as_ref().expect("lazy cache populated").len();
+    assert!(cached_entries > 64);
+    assert!(super::reactive_sealing::caller_escapes_call_result(
+        &m,
+        &reactive,
+        &base_cg,
+        &empty_syms,
+        &empty_syms,
+        false,
+        driver_fn,
+        me_call_iid,
+        &mut cache_slot,
+    ));
+    assert!(super::reactive_sealing::caller_escapes_call_result(
+        &m,
+        &reactive,
+        &base_cg,
+        &empty_syms,
+        &empty_syms,
+        false,
+        driver_fn,
+        ml_call_iid,
+        &mut cache_slot,
+    ));
+    assert_eq!(cache_slot.as_ref().unwrap().len(), cached_entries);
+
+    let closed = ClosedDispatchIndex::build_default(&m, &links, &base_cg, &NoAliasOracle, None);
+
+    assert!(closed.is_call_closed(sealed_run_call));
+    assert_eq!(
+        closed.resolved_callees(sealed_run_call),
+        Some([sealed_run].as_slice())
+    );
+    assert!(closed.is_call_closed(local_run_call));
+    assert_eq!(
+        closed.resolved_callees(local_run_call),
+        Some([local_run].as_slice())
+    );
+    assert!(!closed.is_call_closed(esc_run_call));
+    let ref_cg = CallGraph::refine_with_closed_dispatch(&m, &links, &base_cg, &closed);
+    assert!(ref_cg.edge_at(sealed_run_call).unwrap().resolution_complete);
+    assert!(ref_cg.edge_at(local_run_call).unwrap().resolution_complete);
+    assert!(!ref_cg.edge_at(esc_run_call).unwrap().resolution_complete);
+}

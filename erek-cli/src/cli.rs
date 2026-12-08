@@ -265,7 +265,7 @@ pub struct TaintArgs {
     pub select: SelectArgs,
 }
 
-/// `erek decompile <input> [-o out.js] [--ts] [--line-anchors] [--split-modules] [--arkui] [--name-cache <PATH>]`.
+/// `erek decompile <input> [-o out.js] [--ts] [--line-anchors] [--call-entry] [--guard-comments] [--split-modules] [--arkui] [--name-cache <PATH>]`.
 #[derive(Debug, Args)]
 pub struct DecompileArgs {
     /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
@@ -286,6 +286,9 @@ pub struct DecompileArgs {
     /// top-level functions (off by default: human-facing output stays clean).
     #[arg(long = "call-entry")]
     pub call_entry: bool,
+    /// Emit diagnostic /* elided ... */ guard comments in decompiled output
+    #[arg(long = "guard-comments")]
+    pub guard_comments: bool,
     /// Reconstruct a `--merge-abc` or React Native Metro `.hbc` bundle into a
     /// multi-file directory tree (`.js`/`.ts`/`.ets` and `.json`) under `-o <DIR>`.
     #[arg(long = "split-modules")]
@@ -400,7 +403,7 @@ mod tests {
         };
         assert_eq!(a.input, PathBuf::from("modules.abc"));
         assert_eq!(a.output, None);
-        assert!(!a.ts && !a.line_anchors && !a.call_entry);
+        assert!(!a.ts && !a.line_anchors && !a.call_entry && !a.guard_comments);
     }
 
     #[test]
@@ -414,13 +417,14 @@ mod tests {
             "--ts",
             "--line-anchors",
             "--call-entry",
+            "--guard-comments",
         ])
         .unwrap();
         let Command::Decompile(a) = cli.command else {
             panic!("expected decompile");
         };
         assert_eq!(a.output, Some(PathBuf::from("out.js")));
-        assert!(a.ts && a.line_anchors && a.call_entry);
+        assert!(a.ts && a.line_anchors && a.call_entry && a.guard_comments);
     }
 
     #[test]

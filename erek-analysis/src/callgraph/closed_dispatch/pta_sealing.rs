@@ -450,7 +450,7 @@ pub(super) fn compute_pta_mutated_sites(
                             kind: CallKind::Direct | CallKind::Dynamic | CallKind::New,
                             ..
                         }),
-                    ) => {
+                    ) if !reactive.is_indirect_callback_call(ciid) => {
                         if let Some(&av) = args.get(arg_idx) {
                             trace_stack.push((cf, av));
                         }
@@ -580,7 +580,7 @@ pub(super) fn compute_pta_mutated_sites(
                                 args,
                                 kind: CallKind::Direct | CallKind::Dynamic | CallKind::New,
                                 ..
-                            }) => {
+                            }) if !reactive.is_indirect_callback_call(ciid) => {
                                 if let Some(&av) = args.get(arg_idx) {
                                     trace_stack.push((cf, av));
                                 }

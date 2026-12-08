@@ -366,6 +366,16 @@ fn can_hoist_otherwise_decls(
                         return false;
                     }
                 }
+                Leaf::ObjDestructure { keys, .. } => {
+                    for (_, target) in keys {
+                        if declared_in_seq.contains(target)
+                            || used_after.contains(target)
+                            || !local_seen.insert(target.as_str())
+                        {
+                            return false;
+                        }
+                    }
+                }
                 Leaf::Raw(Stmt::Declare { name, .. })
                     if declared_in_seq.contains(name) || !local_seen.insert(name.as_str()) =>
                 {
@@ -394,6 +404,11 @@ fn record_top_level_decls(nodes: &[SNode], out: &mut BTreeSet<String>) {
                         out.insert(target.clone());
                     }
                     out.insert(rest.clone());
+                }
+                Leaf::ObjDestructure { keys, .. } => {
+                    for (_, target) in keys {
+                        out.insert(target.clone());
+                    }
                 }
                 _ => {}
             }
@@ -443,6 +458,12 @@ fn collect_used_names_in_slice(slice: &[SNode], out: &mut BTreeSet<String>) {
                                     out.insert(t.clone());
                                 }
                                 out.insert(rest.clone());
+                            }
+                            Leaf::ObjDestructure { obj, keys, .. } => {
+                                collect_expr_names(obj, &mut expr_stack, out);
+                                for (_, t) in keys {
+                                    out.insert(t.clone());
+                                }
                             }
                             Leaf::Assign { target, value } => {
                                 out.insert(target.clone());

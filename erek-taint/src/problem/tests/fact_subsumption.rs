@@ -1889,6 +1889,7 @@ fn call_sparse_info_reactive_mask_classifies_watch_foreach_storagelink_and_rende
                 crate::reactive::ForEachUpdateInfo {
                     arr: v_items,
                     gen_funcs: vec![f_fe_gen],
+                    wrap_field: None,
                 },
             );
             gap_edges.entry(watch_call_iid).or_default().push(f_watch);

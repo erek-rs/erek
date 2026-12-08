@@ -1,0 +1,3845 @@
+//! Unified ArkUI V1/V2 decorator, `@Provider`/`@Consumer`, `@Monitor`/`@SyncMonitor`,
+//! `@Computed` (`Object.defineProperty`), `UIUtils`, `AppStorageV2` / `PersistenceV2`,
+//! and `Repeat` fluent-chain structural discovery and pre-analysis lowering (`#35`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use erek_analysis::callgraph::reactive::{AttachedClassAccessor, peel_callable_func};
+use erek_analysis::dataflow::const_strings::{
+    ConstStringAnalysis, is_nullish_val, peel_movs_and_hole_checks,
+};
+use erek_analysis::dataflow::{
+    FieldKey, ParamBinding, StaticLexEnvIndex, classify_dyn_prop_key, const_string_sym,
+    param_binding, peel_movs,
+};
+use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+use erek_ir::function::{Inst, Value};
+use erek_ir::ty::Ty;
+use erek_ir::{
+    BlockId, CallKind, ClassId, Const, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind,
+    Module, Op, Sym, ValueDef, ValueId,
+};
+
+use crate::generated::arkui_tables::{
+    ArkUiDecoratorKind, classify_arkui_decorator_ident, is_arkui_repeat_fluent_method,
+    is_arkui_state_mgmt_v2_global,
+};
+use crate::ohmurl::OhmUrl;
+
+/// Synthetic global marker emitted by [`prepare_ohos_module`] to seed singleton
+/// `AppStorageV2.connect` / `PersistenceV2.{connect, globalConnect}` store objects
+/// into the `AppStorageV2` channel domain across PTA and IFDS.
+pub(crate) const OHOS_V2_STORE_SEED_GLOBAL: &str = "__erek_ohos_v2_store_seed__";
+
+/// Synthetic global marker passed as `args[0]` (`IMonitor` placeholder) on
+/// legacy `@ObservedV2` `@Monitor` / `@SyncMonitor` dispatch calls.
+pub(crate) const OHOS_V2_MONITOR_ARG_GLOBAL: &str = "__erek_ohos_v2_monitor_arg__";
+
+/// Shared synthetic helper method name implementing `IMonitor.value(path?)` on
+/// lowered `@Monitor` / `@SyncMonitor` arguments (`#35`).
+pub(crate) const OHOS_V2_IMONITOR_VALUE_FUNC: &str = "__erek_ohos_v2_imonitor_value__";
+
+const OHOS_V2_IMONITOR_VAL_PROP: &str = "__erek_imonitor_val__";
+const OHOS_V2_SYNTH_MON_PREFIX: &str = "__erek_v2_mon$";
+
+/// Normalize an ArkTS/Panda constructor function name (e.g. `"#=#StoreModel"` or
+/// `"entry/src/main/ets/Model#StoreModel"`) to its clean class identifier (`"StoreModel"`).
+pub(crate) fn clean_arkts_class_name(raw: &str) -> &str {
+    let s = raw
+        .strip_prefix('L')
+        .and_then(|x| x.strip_suffix(';'))
+        .unwrap_or(raw);
+    let tail = s.rsplit(['#', '/', '.']).next().unwrap_or(s);
+    let tail = tail.strip_prefix('=').unwrap_or(tail);
+    tail.trim()
+}
+
+/// Resolve the default `Type.name` channel key `(Sym, clean_name)` for a
+/// `DefineClass` / `DefineSendableClass` instruction site.
+pub(crate) fn resolve_class_default_key_sym(
+    module: &Module,
+    cls_site: InstId,
+) -> Option<(Sym, String)> {
+    let (Op::DefineClass(cls) | Op::DefineSendableClass(cls)) = &module.inst(cls_site)?.op else {
+        return None;
+    };
+    let cfd = module.func(cls.ctor)?;
+    let raw = module.sym.resolve(cfd.name)?;
+    let clean = clean_arkts_class_name(raw);
+    if clean.is_empty() {
+        return None;
+    }
+    let sym = module.sym.get(clean).unwrap_or(cfd.name);
+    Some((sym, clean.to_owned()))
+}
+
+#[derive(Clone, Debug)]
+enum ExplicitKey {
+    Omitted,
+    Const(Sym, String),
+    Dynamic,
+}
+
+/// Discovered ArkUI V2 `@Provider(alias?)` or `@Consumer(alias?)` property registration.
+#[cfg_attr(
+    not(feature = "taint"),
+    allow(dead_code, reason = "consumed by taint::reactive_props")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct V2ContextPropSpec {
+    pub(crate) class_id: ClassId,
+    pub(crate) cls_site: InstId,
+    pub(crate) prop_sym: Sym,
+    /// `Some(sym)` for explicit constant string alias or default property-name alias;
+    /// `None` when a non-nullish dynamic alias expression was supplied.
+    pub(crate) alias_sym: Option<Sym>,
+}
+
+/// Discovered `@Monitor(...)` / `@SyncMonitor(...)` method registration on a class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct V2MonitorMethodSpec {
+    pub(crate) method_sym: Sym,
+    /// Watched property path segments (e.g. `vec![user_sym, name_sym]` from `@Monitor("user.name")`).
+    pub(crate) watched_paths: Vec<Vec<Sym>>,
+    /// `true` when at least one monitor path argument was dynamic/unresolvable.
+    pub(crate) has_dynamic_path: bool,
+}
+
+/// Discovered `AppStorageV2.connect` or `PersistenceV2.{connect, globalConnect}` site.
+#[derive(Clone, Debug)]
+pub(crate) struct V2StoreConnectSpec {
+    pub(crate) func: FuncId,
+    pub(crate) block: BlockId,
+    pub(crate) config_obj_val: Option<ValueId>,
+    pub(crate) type_cls_site: Option<InstId>,
+    pub(crate) key: Option<Sym>,
+    pub(crate) key_name: Option<String>,
+    pub(crate) default_creator_val: Option<ValueId>,
+}
+
+/// Classification of a fluent method step on an ArkUI V2 `Repeat(arr, ...)` builder chain.
+#[derive(Clone, Debug)]
+pub(crate) enum RepeatChainStep {
+    /// `.each(cb)` or `.template(type, cb, opts?)`: formal `0` receives `{ item: arr[*] }`.
+    WrappedItem {
+        arr: ValueId,
+        cb: ValueId,
+        #[cfg_attr(
+            not(feature = "taint"),
+            allow(dead_code, reason = "consumed by taint::view")
+        )]
+        cb_arg_idx: usize,
+    },
+    /// `.key(cb)` or `.templateId(cb)`: formal `0` receives unwrapped `arr[*]`.
+    UnwrappedItem { arr: ValueId, cb: ValueId },
+    /// `.onMove(onMoveCb, itemDragOpts?)`: optional drag/move callbacks without element flow.
+    OnMove { cbs: Vec<ValueId> },
+    /// `Repeat(arr, ...)` root or `.virtualScroll(...)` / `.totalCount(...)` / `.render(...)`.
+    Bookkeeping,
+}
+
+/// Pre-indexed ArkUI V1/V2 decorator, store, accessor, and `Repeat` metadata.
+#[derive(Default)]
+pub(crate) struct ArkUiV2Scan {
+    pub(crate) val_cls: HashMap<ValueId, Vec<InstId>>,
+    pub(crate) proto_to_cls: HashMap<ValueId, InstId>,
+    /// 1-arg class decorator calls (`Cls2 = ObservedV2(Cls)`, `Entry(...)(Cls)`, etc.).
+    pub(crate) class_decorator_1arg_calls: HashSet<InstId>,
+    /// 2-arg `tslib` `__decorate([...], Cls)` calls -> `args[1]` (`Cls`).
+    pub(crate) tslib_class_decorate_2arg_calls: BTreeMap<InstId, ValueId>,
+    /// `DefineClass` sites decorated with `@Observed` or `@ObservedV2`.
+    pub(crate) observed_model_classes: BTreeSet<InstId>,
+    /// `DefineClass` sites decorated with `@Component`, `@ComponentV2`, `@CustomDialog`,
+    /// `@Reusable`, `@ReusableV2` (`__ReusableV2_Inner_Decorator__`), or `@Entry`.
+    pub(crate) view_decorated_classes: BTreeSet<InstId>,
+    /// Non-escaping decorator factory/member/prototype calls and `Object.defineProperty` /
+    /// `Object.getOwnPropertyDescriptor` calls on known classes/prototypes.
+    pub(crate) decorator_bookkeeping_calls: HashSet<InstId>,
+    /// `Object.defineProperty(Cls.prototype | Cls, "prop", { get, set })` accessors.
+    pub(crate) define_property_accessors: Vec<AttachedClassAccessor>,
+    /// `Object.defineProperty(Cls.prototype, "method", { value: fn })` instance data methods.
+    pub(crate) define_property_methods: BTreeMap<(InstId, Sym), Vec<FuncId>>,
+    /// `UIUtils.{makeObserved, getTarget, makeV1Observed}(x)` calls (`call_iid -> x`).
+    pub(crate) ui_utils_identity_calls: BTreeMap<InstId, ValueId>,
+    /// ArkUI V2 `@Provider` and `@Consumer` two-way context channel properties.
+    #[cfg_attr(
+        not(feature = "taint"),
+        allow(dead_code, reason = "consumed by taint::reactive_props")
+    )]
+    pub(crate) v2_context_props: Vec<V2ContextPropSpec>,
+    /// `cls_site` -> ordered `@Monitor` / `@SyncMonitor` method specs.
+    pub(crate) monitor_methods_by_class: BTreeMap<InstId, Vec<V2MonitorMethodSpec>>,
+    /// `AppStorageV2.connect` & `PersistenceV2.{connect, globalConnect}` call sites.
+    pub(crate) v2_store_connects: BTreeMap<InstId, V2StoreConnectSpec>,
+    /// `AppStorageV2.{keys, remove}` & `PersistenceV2.{keys, remove, save}` call sites (`true` = `keys`).
+    pub(crate) v2_store_aux_calls: BTreeMap<InstId, bool>,
+    /// Synthetic [`OHOS_V2_STORE_SEED_GLOBAL`] write calls (`call_iid -> (func, key, val)`).
+    pub(crate) v2_synthetic_store_seeds: BTreeMap<InstId, (FuncId, Option<Sym>, ValueId)>,
+    /// Synthetic `@ObservedV2` `@Monitor` dispatch calls carrying [`OHOS_V2_MONITOR_ARG_GLOBAL`].
+    pub(crate) v2_synthetic_monitor_calls: HashSet<InstId>,
+    /// `Repeat(arr, ...)` fluent chain call steps in deterministic `InstId` order.
+    pub(crate) repeat_steps: BTreeMap<InstId, RepeatChainStep>,
+}
+
+impl ArkUiV2Scan {
+    /// Resolve `@Monitor` / `@SyncMonitor` method `FuncId`s for `cls_site` from inline
+    /// `DefineClass` members and prototype stores/definitions.
+    pub(crate) fn resolved_monitor_funcs(
+        &self,
+        module: &Module,
+        cls_site: InstId,
+    ) -> Vec<(Sym, FuncId)> {
+        let Some(specs) = self.monitor_methods_by_class.get(&cls_site) else {
+            return Vec::new();
+        };
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let method_map = collect_class_instance_methods(module, cls_site, &self.proto_to_cls);
+        let mut out: Vec<(Sym, FuncId)> = Vec::new();
+        for spec in specs {
+            if let Some(fids) = method_map.get(&spec.method_sym) {
+                for &mfid in fids {
+                    if !out.contains(&(spec.method_sym, mfid)) {
+                        out.push((spec.method_sym, mfid));
+                    }
+                }
+            }
+            if let Some(fids) = self
+                .define_property_methods
+                .get(&(cls_site, spec.method_sym))
+            {
+                for &mfid in fids {
+                    if !out.contains(&(spec.method_sym, mfid)) {
+                        out.push((spec.method_sym, mfid));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn is_class_decorator_kind(kind: ArkUiDecoratorKind) -> bool {
+    matches!(
+        kind,
+        ArkUiDecoratorKind::Component
+            | ArkUiDecoratorKind::ComponentV2
+            | ArkUiDecoratorKind::CustomDialog
+            | ArkUiDecoratorKind::Entry
+            | ArkUiDecoratorKind::Observed
+            | ArkUiDecoratorKind::ObservedV2
+            | ArkUiDecoratorKind::Preview
+            | ArkUiDecoratorKind::Reusable
+            | ArkUiDecoratorKind::ReusableV2
+            | ArkUiDecoratorKind::Sendable
+    )
+}
+
+#[inline]
+fn is_view_decorator_kind(kind: ArkUiDecoratorKind) -> bool {
+    matches!(
+        kind,
+        ArkUiDecoratorKind::Component
+            | ArkUiDecoratorKind::ComponentV2
+            | ArkUiDecoratorKind::CustomDialog
+            | ArkUiDecoratorKind::Entry
+            | ArkUiDecoratorKind::Reusable
+            | ArkUiDecoratorKind::ReusableV2
+    )
+}
+
+#[derive(Clone, Debug)]
+struct AppliedDecorator {
+    kind: ArkUiDecoratorKind,
+    factory_args: Option<Vec<ValueId>>,
+}
+
+fn is_global_obj_val(module: &Module, v: ValueId) -> bool {
+    let pv = peel_movs_and_hole_checks(module, v);
+    let Some(ValueDef::Inst(iid)) = module.value(pv).map(|val| val.def) else {
+        return false;
+    };
+    matches!(module.inst(iid).map(|i| &i.op), Some(Op::LoadGlobalObject))
+}
+
+fn is_external_arkui_or_sdk_specifier(raw_spec: &str) -> bool {
+    if OhmUrl::is_sdk_specifier(raw_spec) || raw_spec.starts_with("@arkoala/") {
+        return true;
+    }
+    let s = raw_spec.trim();
+    s.starts_with("@ohos.")
+        || s.starts_with("@kit.")
+        || s.starts_with("@system.")
+        || s.starts_with("@arkts.")
+        || s.starts_with("@hms.")
+}
+
+/// Resolve an unshadowed global or external SDK import identifier (e.g. `"ObservedV2"`,
+/// `"Provider"`, `"UIUtils"`, `"AppStorageV2"`, `"PersistenceV2"`, `"Repeat"`, `"Object"`,
+/// `"__decorate"`).
+fn resolve_sdk_or_helper_ident<'m>(
+    module: &'m Module,
+    links: &ModuleLinkTable,
+    explicit_global_written: &HashSet<Sym>,
+    global_func_defs: &HashMap<Sym, FuncId>,
+    in_func: FuncId,
+    val: ValueId,
+) -> Option<&'m str> {
+    let mut cur = val;
+    for _ in 0..8 {
+        let pv = peel_movs_and_hole_checks(module, cur);
+        let ValueDef::Inst(iid) = module.value(pv)?.def else {
+            return None;
+        };
+        let f_cid = links.func_class(in_func).unwrap_or_else(|| {
+            module
+                .func(in_func)
+                .map_or(ClassId::new(0), |fd| fd.class_id)
+        });
+        match &module.inst(iid)?.op {
+            Op::TryGetGlobal { name, .. } => {
+                let s = module.sym.resolve(*name)?;
+                if s == "__decorate" || s.ends_with("__decorate") {
+                    return Some("__decorate");
+                }
+                if explicit_global_written.contains(name) && !global_func_defs.contains_key(name) {
+                    return None;
+                }
+                if global_func_defs.contains_key(name)
+                    && (classify_arkui_decorator_ident(s).is_some()
+                        || is_arkui_state_mgmt_v2_global(s)
+                        || s == "Object")
+                {
+                    return None;
+                }
+                return Some(s);
+            }
+            Op::LoadProp { object, name } => {
+                let s = module.sym.resolve(*name)?;
+                if is_global_obj_val(module, *object) {
+                    if s == "__decorate" || s.ends_with("__decorate") {
+                        return Some("__decorate");
+                    }
+                    if explicit_global_written.contains(name) {
+                        return None;
+                    }
+                    return Some(s);
+                }
+                let po = peel_movs_and_hole_checks(module, *object);
+                let ValueDef::Inst(oiid) = module.value(po)?.def else {
+                    return None;
+                };
+                match &module.inst(oiid)?.op {
+                    Op::GetModuleNamespace { index } => {
+                        if links.namespace_target(f_cid, *index).is_some() {
+                            if s == "__decorate" {
+                                return Some("__decorate");
+                            }
+                            return None;
+                        }
+                        if s == "__decorate" {
+                            return Some("__decorate");
+                        }
+                        let spec_sym = links.namespace_external(f_cid, *index)?;
+                        let raw_spec = module.sym.resolve(spec_sym)?;
+                        if is_external_arkui_or_sdk_specifier(raw_spec) {
+                            return Some(s);
+                        }
+                        return None;
+                    }
+                    Op::LoadModuleVar { index, kind } if !kind.is_local() => {
+                        let ext = links.external_load(f_cid, *index)?;
+                        if s == "__decorate" {
+                            return Some("__decorate");
+                        }
+                        if !ext.slots.is_empty() || !ext.namespace_classes.is_empty() {
+                            return None;
+                        }
+                        for &(spec_sym, _) in &ext.external_imports {
+                            let raw_spec = module.sym.resolve(spec_sym)?;
+                            if !is_external_arkui_or_sdk_specifier(raw_spec) {
+                                return None;
+                            }
+                        }
+                        return Some(s);
+                    }
+                    _ => return None,
+                }
+            }
+            Op::LoadModuleVar { index, kind } => {
+                if kind.is_local() {
+                    let sr = ModuleSlotRef {
+                        class_id: f_cid,
+                        slot: *index,
+                    };
+                    let &(_, stored_v) = links.stored_values(sr).first()?;
+                    cur = stored_v;
+                    continue;
+                }
+                let ext = links.external_load(f_cid, *index)?;
+                if !ext.slots.is_empty() {
+                    if let [sr] = ext.slots.as_slice()
+                        && let Some(&(_, stored_v)) = links.stored_values(*sr).first()
+                    {
+                        cur = stored_v;
+                        continue;
+                    }
+                    return None;
+                }
+                if !ext.namespace_classes.is_empty() {
+                    return None;
+                }
+                for &(spec_sym, imp_sym) in &ext.external_imports {
+                    let imp_name = module.sym.resolve(imp_sym)?;
+                    if imp_name == "__decorate" {
+                        return Some("__decorate");
+                    }
+                    let raw_spec = module.sym.resolve(spec_sym)?;
+                    if is_external_arkui_or_sdk_specifier(raw_spec) && imp_name != "default" {
+                        return Some(imp_name);
+                    }
+                }
+                return None;
+            }
+            Op::DefineFunc { body, .. } => {
+                let fn_name = module
+                    .func(*body)
+                    .and_then(|f| module.sym.resolve(f.name))?;
+                if fn_name == "__decorate" || fn_name.ends_with("#__decorate") {
+                    return Some("__decorate");
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Build the whole-module [`ArkUiV2Scan`] deterministically (`N20`, zero recursion).
+pub(crate) fn scan_arkui_v2(
+    module: &Module,
+    links: &ModuleLinkTable,
+    lex_env: &StaticLexEnvIndex,
+) -> ArkUiV2Scan {
+    let mut explicit_global_written: HashSet<Sym> = HashSet::new();
+    let mut global_func_defs: HashMap<Sym, FuncId> = HashMap::new();
+    let mut lex_single_val: HashMap<(u32, u16), Option<ValueId>> = HashMap::new();
+
+    for fd in &module.functions {
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::StoreGlobal { name, value }
+                    | Op::StoreGlobalRecord { name, value, .. }
+                    | Op::TryStoreGlobal { name, value } => {
+                        explicit_global_written.insert(*name);
+                        if let Some(bfid) = peel_callable_func(module, *value) {
+                            global_func_defs.insert(*name, bfid);
+                        }
+                    }
+                    Op::StoreProp {
+                        object,
+                        name,
+                        value,
+                    }
+                    | Op::StoreOwnPropName {
+                        object,
+                        name,
+                        value,
+                        ..
+                    } if is_global_obj_val(module, *object) => {
+                        explicit_global_written.insert(*name);
+                        if let Some(bfid) = peel_callable_func(module, *value) {
+                            global_func_defs.insert(*name, bfid);
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } => {
+                        for &eid in lex_env.env_ids_at(iid) {
+                            if *kind == LexEnvKind::Patch {
+                                lex_single_val.insert((eid, *slot), None);
+                            } else {
+                                let pv = peel_movs_and_hole_checks(module, *value);
+                                match lex_single_val.get_mut(&(eid, *slot)) {
+                                    None => {
+                                        lex_single_val.insert((eid, *slot), Some(pv));
+                                    }
+                                    Some(entry) => {
+                                        if *entry != Some(pv) {
+                                            *entry = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let peel_with_lex = |mut v: ValueId| -> ValueId {
+        for _ in 0..8 {
+            let pv = peel_movs_and_hole_checks(module, v);
+            let Some(ValueDef::Inst(giid)) = module.value(pv).map(|val| val.def) else {
+                return pv;
+            };
+            if let Some(Op::GetLexVar { slot, kind, .. }) = module.inst(giid).map(|i| &i.op)
+                && *kind != LexEnvKind::Patch
+            {
+                let eids = lex_env.env_ids_at(giid);
+                if let [eid] = eids
+                    && let Some(Some(sv)) = lex_single_val.get(&(*eid, *slot))
+                    && *sv != pv
+                {
+                    v = *sv;
+                    continue;
+                }
+            }
+            return pv;
+        }
+        peel_movs_and_hole_checks(module, v)
+    };
+
+    // Pass 1: Collect `DefineClass` sites, decorator factory results, array elements
+    // (for `__decorate([d1, d2], target, ...)`), object-literal property bags (for
+    // `Object.defineProperty` descriptors and `PersistenceV2.globalConnect(cfg)`),
+    // and class decorator calls.
+    let mut val_cls: HashMap<ValueId, Vec<InstId>> = HashMap::new();
+    let mut lex_cls: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
+    let mut mod_cls: HashMap<ModuleSlotRef, Vec<InstId>> = HashMap::new();
+    let mut global_cls: HashMap<Sym, Vec<InstId>> = HashMap::new();
+    let mut carrier_insts: Vec<(FuncId, ClassId, InstId)> = Vec::new();
+
+    let mut factory_call_results: HashMap<ValueId, (InstId, AppliedDecorator)> = HashMap::new();
+    let mut array_elems: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut array_idx_overrides: HashMap<ValueId, BTreeMap<usize, ValueId>> = HashMap::new();
+    let mut array_has_dyn_write: HashSet<ValueId> = HashSet::new();
+    let mut obj_props: HashMap<ValueId, BTreeMap<Sym, ValueId>> = HashMap::new();
+
+    let mut class_decorator_1arg_calls: HashSet<InstId> = HashSet::new();
+    let mut class_decorator_1arg_kinds: BTreeMap<InstId, ArkUiDecoratorKind> = BTreeMap::new();
+    let mut tslib_class_decorate_2arg_calls: BTreeMap<InstId, ValueId> = BTreeMap::new();
+    let mut tslib_class_decorate_2arg_arrays: BTreeMap<InstId, ValueId> = BTreeMap::new();
+    let mut decorator_bookkeeping_calls: HashSet<InstId> = HashSet::new();
+
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.blocks.is_empty() {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                        if let Some(r) = inst.result {
+                            val_cls.entry(r).or_default().push(iid);
+                        }
+                    }
+                    Op::AllocArray { shape: _ } => {
+                        if let Some(r) = inst.result {
+                            array_elems.entry(r).or_default();
+                        }
+                    }
+                    Op::AllocObject { shape } => {
+                        if let Some(r) = inst.result {
+                            let map = obj_props.entry(r).or_default();
+                            if let Some(Const::ObjectLiteral { keys, values }) =
+                                module.consts.get(*shape)
+                            {
+                                for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
+                                    let Some(Const::String(ksym)) = module.consts.get(k_cid) else {
+                                        continue;
+                                    };
+                                    // Materialize constant `MethodRef` / `String` values if matched later via LoadConst,
+                                    // or inspect `Const::ObjectLiteral` directly in helpers.
+                                    let _ = (ksym, v_cid, &map);
+                                }
+                            }
+                        }
+                    }
+                    Op::StorePropIdx {
+                        object,
+                        index,
+                        value,
+                    }
+                    | Op::StoreOwnPropIdx {
+                        object,
+                        index,
+                        value,
+                        ..
+                    } => {
+                        let po = peel_with_lex(*object);
+                        if let Some(elems) = array_elems.get_mut(&po) {
+                            elems.push(*value);
+                            if let Some(idx) =
+                                const_array_index(module, *index).filter(|&i| i < 4096)
+                            {
+                                array_idx_overrides
+                                    .entry(po)
+                                    .or_default()
+                                    .insert(idx, *value);
+                            } else {
+                                array_has_dyn_write.insert(po);
+                            }
+                            let pv = peel_with_lex(*value);
+                            if let Some(&(fac_iid, _)) = factory_call_results.get(&pv)
+                                && class_decorator_1arg_calls.remove(&fac_iid)
+                            {
+                                class_decorator_1arg_kinds.remove(&fac_iid);
+                                decorator_bookkeeping_calls.insert(fac_iid);
+                            }
+                        }
+                    }
+                    Op::StoreProp {
+                        object,
+                        name,
+                        value,
+                    }
+                    | Op::StoreOwnPropName {
+                        object,
+                        name,
+                        value,
+                        ..
+                    } => {
+                        let po = peel_with_lex(*object);
+                        if let Some(elems) = array_elems.get_mut(&po)
+                            && let Some(raw_idx) = module
+                                .sym
+                                .resolve(*name)
+                                .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+                        {
+                            elems.push(*value);
+                            if let Some(idx) = raw_idx.parse::<usize>().ok().filter(|&i| i < 4096) {
+                                array_idx_overrides
+                                    .entry(po)
+                                    .or_default()
+                                    .insert(idx, *value);
+                            } else {
+                                array_has_dyn_write.insert(po);
+                            }
+                        }
+                        if let Some(props) = obj_props.get_mut(&po) {
+                            props.insert(*name, *value);
+                        }
+                        if is_global_obj_val(module, *object) {
+                            carrier_insts.push((fid, f_cid, iid));
+                        }
+                    }
+                    Op::StorePropDyn { object, key, value }
+                    | Op::StoreOwnPropDyn {
+                        object, key, value, ..
+                    } => {
+                        let po = peel_with_lex(*object);
+                        if let Some(elems) = array_elems.get_mut(&po) {
+                            let const_idx = const_array_index(module, *key)
+                                .or_else(|| {
+                                    const_string_sym(module, *key)
+                                        .and_then(|ks| module.sym.resolve(ks))
+                                        .filter(|s| {
+                                            !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+                                        })
+                                        .and_then(|s| s.parse::<usize>().ok())
+                                })
+                                .filter(|&i| i < 4096);
+                            if let Some(idx) = const_idx {
+                                elems.push(*value);
+                                array_idx_overrides
+                                    .entry(po)
+                                    .or_default()
+                                    .insert(idx, *value);
+                            } else {
+                                array_has_dyn_write.insert(po);
+                            }
+                        }
+                    }
+                    Op::ArraySpread { dst, .. } | Op::CopyDataProps { dst, .. } => {
+                        let pdst = peel_with_lex(*dst);
+                        if array_elems.contains_key(&pdst) {
+                            array_has_dyn_write.insert(pdst);
+                        }
+                    }
+                    Op::DefineMethod {
+                        object, name, func, ..
+                    } => {
+                        let po = peel_with_lex(*object);
+                        if let Some(props) = obj_props.get_mut(&po) {
+                            props.insert(*name, *func);
+                        }
+                    }
+                    Op::StoreGlobal { .. }
+                    | Op::StoreGlobalRecord { .. }
+                    | Op::TryStoreGlobal { .. }
+                    | Op::TryGetGlobal { .. }
+                    | Op::Mov { .. }
+                    | Op::ThrowUndefinedIfHole { .. }
+                    | Op::ThrowUndefinedIfHoleWithName { .. }
+                    | Op::Phi { .. }
+                    | Op::LoadModuleVar { .. }
+                    | Op::StoreModuleVar { .. } => {
+                        carrier_insts.push((fid, f_cid, iid));
+                    }
+                    Op::PutLexVar { kind, .. } | Op::GetLexVar { kind, .. }
+                        if *kind != LexEnvKind::Patch =>
+                    {
+                        carrier_insts.push((fid, f_cid, iid));
+                    }
+                    Op::Call {
+                        callee,
+                        this,
+                        args,
+                        kind: CallKind::Direct | CallKind::Dynamic,
+                    } => {
+                        let pcal = peel_with_lex(*callee);
+                        // Case A: Direct call to an ArkUI decorator or `__decorate`.
+                        if let Some(ident) = resolve_sdk_or_helper_ident(
+                            module,
+                            links,
+                            &explicit_global_written,
+                            &global_func_defs,
+                            fid,
+                            pcal,
+                        ) {
+                            if ident == "__decorate" {
+                                if args.len() == 2 {
+                                    tslib_class_decorate_2arg_calls.insert(iid, args[1]);
+                                    tslib_class_decorate_2arg_arrays.insert(iid, args[0]);
+                                    carrier_insts.push((fid, f_cid, iid));
+                                } else if args.len() >= 3 {
+                                    decorator_bookkeeping_calls.insert(iid);
+                                }
+                                continue;
+                            }
+                            if let Some((dkind, _)) = classify_arkui_decorator_ident(ident)
+                                && this.is_none_or(|t| is_nullish_val(module, t))
+                            {
+                                if dkind == ArkUiDecoratorKind::Type {
+                                    decorator_bookkeeping_calls.insert(iid);
+                                    if let Some(r) = inst.result {
+                                        factory_call_results.insert(
+                                            r,
+                                            (
+                                                iid,
+                                                AppliedDecorator {
+                                                    kind: dkind,
+                                                    factory_args: Some(args.clone()),
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                if is_class_decorator_kind(dkind) && args.len() == 1 {
+                                    // Tentatively record as 1-arg class decoration (`ObservedV2(Cls)`),
+                                    // while also indexing in `factory_call_results` so if `res` is
+                                    // later invoked as `Entry(opts)(Cls)` or passed into `__decorate`,
+                                    // `iid` demotes cleanly to a bookkeeping factory call.
+                                    let a0_peeled = peel_with_lex(args[0]);
+                                    let a0_is_plain_opts = matches!(
+                                        module.value(a0_peeled).and_then(|v| match v.def {
+                                            ValueDef::Inst(ai) => module.inst(ai).map(|i| &i.op),
+                                            ValueDef::Const(_) => Some(&Op::LoadGlobalObject),
+                                            _ => None,
+                                        }),
+                                        Some(
+                                            Op::AllocObject { .. }
+                                                | Op::LoadConst(_)
+                                                | Op::LoadGlobalObject
+                                        )
+                                    );
+                                    if a0_is_plain_opts {
+                                        decorator_bookkeeping_calls.insert(iid);
+                                    } else {
+                                        class_decorator_1arg_calls.insert(iid);
+                                        class_decorator_1arg_kinds.insert(iid, dkind);
+                                        carrier_insts.push((fid, f_cid, iid));
+                                    }
+                                    if let Some(r) = inst.result {
+                                        factory_call_results.insert(
+                                            r,
+                                            (
+                                                iid,
+                                                AppliedDecorator {
+                                                    kind: dkind,
+                                                    factory_args: Some(args.clone()),
+                                                },
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    // Decorator factory call (`Provider("k")`, `Monitor("a")`, `Entry()`, ...)
+                                    // or direct prototype/member decorator call (`Local(Cls.prototype, "x")`).
+                                    decorator_bookkeeping_calls.insert(iid);
+                                    if let Some(r) = inst.result {
+                                        factory_call_results.insert(
+                                            r,
+                                            (
+                                                iid,
+                                                AppliedDecorator {
+                                                    kind: dkind,
+                                                    factory_args: Some(args.clone()),
+                                                },
+                                            ),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+
+                        // Case B: Call to a factory-returned decorator `Provider("k")(proto, "x")`
+                        // or `Entry({ ... })(Cls)` or `Monitor("a")(proto, "onA", desc)`.
+                        if let Some((fac_iid, app_dec)) = factory_call_results.get(&pcal).cloned() {
+                            if class_decorator_1arg_calls.remove(&fac_iid) {
+                                class_decorator_1arg_kinds.remove(&fac_iid);
+                                decorator_bookkeeping_calls.insert(fac_iid);
+                            }
+                            if is_class_decorator_kind(app_dec.kind) && args.len() == 1 {
+                                class_decorator_1arg_calls.insert(iid);
+                                class_decorator_1arg_kinds.insert(iid, app_dec.kind);
+                                carrier_insts.push((fid, f_cid, iid));
+                            } else {
+                                decorator_bookkeeping_calls.insert(iid);
+                            }
+                            continue;
+                        }
+
+                        if let Some(t) = this {
+                            let pt = peel_with_lex(*t);
+                            if array_elems.contains_key(&pt) {
+                                array_has_dyn_write.insert(pt);
+                            }
+                        }
+                        for &arg_v in args {
+                            let pa = peel_with_lex(arg_v);
+                            if array_elems.contains_key(&pa) {
+                                array_has_dyn_write.insert(pa);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let push_site = |dst: &mut Vec<InstId>, s: InstId| {
+        if !dst.contains(&s) && dst.len() < 32 {
+            dst.push(s);
+        }
+    };
+    if !val_cls.is_empty() {
+        for _pass in 0..4 {
+            for &(_fid, class_id, iid) in &carrier_insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if let Some(r) = inst.result
+                            && let Some(cs) = val_cls.get(src).cloned()
+                        {
+                            let dst = val_cls.entry(r).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        if let Some(r) = inst.result {
+                            let mut acc = Vec::new();
+                            for (_, inc) in entries {
+                                if let Some(cs) = val_cls.get(inc) {
+                                    for &c in cs {
+                                        push_site(&mut acc, c);
+                                    }
+                                }
+                            }
+                            if !acc.is_empty() {
+                                let dst = val_cls.entry(r).or_default();
+                                for c in acc {
+                                    push_site(dst, c);
+                                }
+                            }
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        if let Some(cs) = val_cls.get(value).cloned() {
+                            for &eid in lex_env.env_ids_at(iid) {
+                                let dst = lex_cls.entry((eid, *slot)).or_default();
+                                for c in &cs {
+                                    push_site(dst, *c);
+                                }
+                            }
+                        }
+                    }
+                    Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                        if let Some(r) = inst.result {
+                            for &eid in lex_env.env_ids_at(iid) {
+                                if let Some(cs) = lex_cls.get(&(eid, *slot)).cloned() {
+                                    let dst = val_cls.entry(r).or_default();
+                                    for c in cs {
+                                        push_site(dst, c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::StoreModuleVar { index, value } => {
+                        if let Some(cs) = val_cls.get(value).cloned() {
+                            let sr = ModuleSlotRef {
+                                class_id,
+                                slot: *index,
+                            };
+                            let dst = mod_cls.entry(sr).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    Op::LoadModuleVar { index, kind } => {
+                        if let Some(r) = inst.result {
+                            if kind.is_local() {
+                                let sr = ModuleSlotRef {
+                                    class_id,
+                                    slot: *index,
+                                };
+                                if let Some(cs) = mod_cls.get(&sr).cloned() {
+                                    let dst = val_cls.entry(r).or_default();
+                                    for c in cs {
+                                        push_site(dst, c);
+                                    }
+                                }
+                            } else if let Some(t) = links.external_load(class_id, *index) {
+                                for sr in &t.slots {
+                                    if let Some(cs) = mod_cls.get(sr).cloned() {
+                                        let dst = val_cls.entry(r).or_default();
+                                        for c in cs {
+                                            push_site(dst, c);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::StoreGlobal { name, value }
+                    | Op::StoreGlobalRecord { name, value, .. }
+                    | Op::TryStoreGlobal { name, value } => {
+                        if let Some(cs) = val_cls.get(value).cloned() {
+                            let dst = global_cls.entry(*name).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    Op::StoreProp {
+                        object,
+                        name,
+                        value,
+                    }
+                    | Op::StoreOwnPropName {
+                        object,
+                        name,
+                        value,
+                        ..
+                    } if is_global_obj_val(module, *object) => {
+                        if let Some(cs) = val_cls.get(value).cloned() {
+                            let dst = global_cls.entry(*name).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    Op::TryGetGlobal { name, .. } => {
+                        if let Some(r) = inst.result
+                            && let Some(cs) = global_cls.get(name).cloned()
+                        {
+                            let dst = val_cls.entry(r).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    Op::Call { args, .. } if class_decorator_1arg_calls.contains(&iid) => {
+                        if let Some(r) = inst.result
+                            && let [arg0] = args.as_slice()
+                            && let Some(cs) = val_cls
+                                .get(arg0)
+                                .or_else(|| val_cls.get(&peel_with_lex(*arg0)))
+                                .cloned()
+                        {
+                            let dst = val_cls.entry(r).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    Op::Call { args, .. } => {
+                        let dec_src =
+                            tslib_class_decorate_2arg_calls
+                                .get(&iid)
+                                .copied()
+                                .or_else(|| {
+                                    class_decorator_1arg_calls
+                                        .contains(&iid)
+                                        .then(|| args.first().copied())
+                                        .flatten()
+                                });
+                        if let Some(cls_arg) = dec_src
+                            && let Some(r) = inst.result
+                            && let Some(cs) = val_cls
+                                .get(&cls_arg)
+                                .or_else(|| val_cls.get(&peel_with_lex(cls_arg)))
+                                .cloned()
+                        {
+                            let dst = val_cls.entry(r).or_default();
+                            for c in cs {
+                                push_site(dst, c);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Build `proto_to_cls` across `Cls.prototype`, `Mov`, `ThrowUndefinedIfHole*`, `Phi`, and `LexVar`.
+    let mut proto_to_cls: HashMap<ValueId, InstId> = HashMap::new();
+    let mut lex_proto: HashMap<(u32, u16), InstId> = HashMap::new();
+    for _pass in 0..2 {
+        for fd in &module.functions {
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::LoadProp { object, name }
+                            if module.sym.resolve(*name) == Some("prototype") =>
+                        {
+                            let pobj = peel_with_lex(*object);
+                            if let Some(r) = inst.result
+                                && let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
+                                && let [cls_site] = cs.as_slice()
+                            {
+                                proto_to_cls.insert(r, *cls_site);
+                            }
+                        }
+                        Op::Mov { src }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                            if let Some(r) = inst.result
+                                && let Some(&cls_site) = proto_to_cls.get(src)
+                            {
+                                proto_to_cls.insert(r, cls_site);
+                            }
+                        }
+                        Op::Phi { entries } if !entries.is_empty() => {
+                            if let Some(r) = inst.result {
+                                let mut agreed: Option<InstId> = None;
+                                let mut ok = true;
+                                for (_, inc) in entries {
+                                    match proto_to_cls.get(inc).copied() {
+                                        Some(c) if agreed.is_none_or(|a| a == c) => {
+                                            agreed = Some(c);
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok && let Some(c) = agreed {
+                                    proto_to_cls.insert(r, c);
+                                }
+                            }
+                        }
+                        Op::PutLexVar {
+                            slot, value, kind, ..
+                        } if *kind != LexEnvKind::Patch => {
+                            let pv = peel_movs_and_hole_checks(module, *value);
+                            if let Some(&cls_site) =
+                                proto_to_cls.get(value).or_else(|| proto_to_cls.get(&pv))
+                            {
+                                for &eid in lex_env.env_ids_at(iid) {
+                                    lex_proto.insert((eid, *slot), cls_site);
+                                }
+                            }
+                        }
+                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                            if let Some(r) = inst.result {
+                                let eids = lex_env.env_ids_at(iid);
+                                if let [eid] = eids
+                                    && let Some(&cls_site) = lex_proto.get(&(*eid, *slot))
+                                {
+                                    proto_to_cls.insert(r, cls_site);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let const_strings: std::cell::OnceCell<ConstStringAnalysis> = std::cell::OnceCell::new();
+    let resolve_str_sym = |v: ValueId| -> Option<Sym> {
+        if let Some(s) = const_string_sym(module, v) {
+            return Some(s);
+        }
+        const_strings
+            .get_or_init(|| {
+                let empty_super = HashMap::new();
+                let empty_acc = HashMap::new();
+                ConstStringAnalysis::build_with_lex_env(
+                    module,
+                    links,
+                    lex_env,
+                    &empty_super,
+                    &empty_acc,
+                    &class_decorator_1arg_calls,
+                )
+            })
+            .const_string_sym(module, v)
+    };
+
+    let mut cls_owner_cid: HashMap<InstId, ClassId> = HashMap::new();
+    for (fi, fd) in module.functions.iter().enumerate() {
+        let fid = FuncId::new(fi as u32);
+        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                if matches!(
+                    module.inst(iid).map(|i| &i.op),
+                    Some(Op::DefineClass(_) | Op::DefineSendableClass(_))
+                ) {
+                    cls_owner_cid.insert(iid, f_cid);
+                }
+            }
+        }
+    }
+
+    let resolve_decorator_elem = |in_func: FuncId, elem_val: ValueId| -> Option<AppliedDecorator> {
+        let pv = peel_with_lex(elem_val);
+        if let Some((_, dec)) = factory_call_results.get(&pv) {
+            return Some(dec.clone());
+        }
+        let ident = resolve_sdk_or_helper_ident(
+            module,
+            links,
+            &explicit_global_written,
+            &global_func_defs,
+            in_func,
+            pv,
+        )?;
+        let (kind, _) = classify_arkui_decorator_ident(ident)?;
+        Some(AppliedDecorator {
+            kind,
+            factory_args: None,
+        })
+    };
+
+    // Classify decorated classes (`observed_model_classes`, `view_decorated_classes`).
+    let mut observed_model_classes: BTreeSet<InstId> = BTreeSet::new();
+    let mut view_decorated_classes: BTreeSet<InstId> = BTreeSet::new();
+    for (&dec_iid, &dkind) in &class_decorator_1arg_kinds {
+        if let Some(Op::Call { args, .. }) = module.inst(dec_iid).map(|i| &i.op)
+            && let [arg0] = args.as_slice()
+        {
+            let pa0 = peel_with_lex(*arg0);
+            if let Some(cs) = val_cls.get(arg0).or_else(|| val_cls.get(&pa0)) {
+                for &c in cs {
+                    if matches!(
+                        dkind,
+                        ArkUiDecoratorKind::Observed | ArkUiDecoratorKind::ObservedV2
+                    ) {
+                        observed_model_classes.insert(c);
+                    }
+                    if is_view_decorator_kind(dkind) {
+                        view_decorated_classes.insert(c);
+                    }
+                }
+            }
+        }
+    }
+    for (fi, fd) in module.functions.iter().enumerate() {
+        let fid = FuncId::new(fi as u32);
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(&arr_v) = tslib_class_decorate_2arg_arrays.get(&iid) else {
+                    continue;
+                };
+                let Some(&cls_v) = tslib_class_decorate_2arg_calls.get(&iid) else {
+                    continue;
+                };
+                let p_arr = peel_with_lex(arr_v);
+                let p_cls = peel_with_lex(cls_v);
+                let Some(cs) = val_cls.get(&cls_v).or_else(|| val_cls.get(&p_cls)) else {
+                    continue;
+                };
+                if let Some(elems) = array_elems.get(&p_arr) {
+                    for &ev in elems {
+                        if let Some(dec) = resolve_decorator_elem(fid, ev) {
+                            for &c in cs {
+                                if matches!(
+                                    dec.kind,
+                                    ArkUiDecoratorKind::Observed | ArkUiDecoratorKind::ObservedV2
+                                ) {
+                                    observed_model_classes.insert(c);
+                                }
+                                if is_view_decorator_kind(dec.kind) {
+                                    view_decorated_classes.insert(c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Harvest prototype/member decorators (`@Provider`, `@Consumer`, `@Monitor`,
+    // `@SyncMonitor`), `Object.defineProperty` getters/setters, `UIUtils`, `AppStorageV2` /
+    // `PersistenceV2`, synthetic V2 markers, and `Repeat` fluent chains.
+    let mut define_property_accessors: Vec<AttachedClassAccessor> = Vec::new();
+    let mut define_property_methods: BTreeMap<(InstId, Sym), Vec<FuncId>> = BTreeMap::new();
+    let mut ui_utils_identity_calls: BTreeMap<InstId, ValueId> = BTreeMap::new();
+    let mut v2_context_props: Vec<V2ContextPropSpec> = Vec::new();
+    let mut monitor_methods_by_class: BTreeMap<InstId, Vec<V2MonitorMethodSpec>> = BTreeMap::new();
+    let mut v2_store_connects: BTreeMap<InstId, V2StoreConnectSpec> = BTreeMap::new();
+    let mut v2_store_aux_calls: BTreeMap<InstId, bool> = BTreeMap::new();
+    let mut v2_synthetic_store_seeds: BTreeMap<InstId, (FuncId, Option<Sym>, ValueId)> =
+        BTreeMap::new();
+    let mut v2_synthetic_monitor_calls: HashSet<InstId> = HashSet::new();
+    let mut repeat_steps: BTreeMap<InstId, RepeatChainStep> = BTreeMap::new();
+
+    let mut register_member_decorator =
+        |cls_site: InstId, prop_sym: Sym, dec: &AppliedDecorator| match dec.kind {
+            ArkUiDecoratorKind::Provider | ArkUiDecoratorKind::Consumer => {
+                let alias_sym = match dec.factory_args.as_deref() {
+                    None | Some([]) => Some(prop_sym),
+                    Some([a0, ..]) if is_nullish_val(module, *a0) => Some(prop_sym),
+                    Some([a0, ..]) => resolve_str_sym(*a0),
+                };
+                let class_id = cls_owner_cid
+                    .get(&cls_site)
+                    .copied()
+                    .unwrap_or(ClassId::new(0));
+                let spec = V2ContextPropSpec {
+                    class_id,
+                    cls_site,
+                    prop_sym,
+                    alias_sym,
+                };
+                if !v2_context_props.contains(&spec) {
+                    v2_context_props.push(spec);
+                }
+            }
+            ArkUiDecoratorKind::Monitor | ArkUiDecoratorKind::SyncMonitor => {
+                let mut watched_paths: Vec<Vec<Sym>> = Vec::new();
+                let mut has_dynamic_path = false;
+                if let Some(fargs) = dec.factory_args.as_deref()
+                    && !fargs.is_empty()
+                {
+                    for &pa in fargs {
+                        let mut peeled_arr = pa;
+                        for _ in 0..4 {
+                            let pv = peel_with_lex(peeled_arr);
+                            if array_elems.contains_key(&pv) {
+                                peeled_arr = pv;
+                                break;
+                            }
+                            if let Some(ValueDef::Inst(liid)) = module.value(pv).map(|v| v.def)
+                                && let Some(Op::LoadModuleVar { index, kind }) =
+                                    module.inst(liid).map(|i| &i.op)
+                            {
+                                let l_cid =
+                                    links.inst_class(module, liid).unwrap_or(ClassId::new(0));
+                                if kind.is_local() {
+                                    let sr = ModuleSlotRef {
+                                        class_id: l_cid,
+                                        slot: *index,
+                                    };
+                                    if let [(_, sv)] = links.stored_values(sr) {
+                                        peeled_arr = *sv;
+                                        continue;
+                                    }
+                                } else if let Some(ext) = links.external_load(l_cid, *index)
+                                    && let [sr] = ext.slots.as_slice()
+                                    && let [(_, sv)] = links.stored_values(*sr)
+                                {
+                                    peeled_arr = *sv;
+                                    continue;
+                                }
+                            }
+                            peeled_arr = pv;
+                            break;
+                        }
+
+                        if array_elems.contains_key(&pa) || array_elems.contains_key(&peeled_arr) {
+                            let arr_v = if array_elems.contains_key(&pa) {
+                                pa
+                            } else {
+                                peeled_arr
+                            };
+                            if array_has_dyn_write.contains(&arr_v) {
+                                has_dynamic_path = true;
+                            }
+                            let shape_cids = module
+                                .value(arr_v)
+                                .and_then(|v| match v.def {
+                                    ValueDef::Inst(aiid) => match &module.inst(aiid)?.op {
+                                        Op::AllocArray { shape: Some(scid) } => {
+                                            const_array_items(module, *scid)
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                })
+                                .filter(|cids| !cids.is_empty());
+                            let overrides = array_idx_overrides.get(&arr_v);
+                            if let Some(cids) = shape_cids {
+                                for (slot_idx, &elem_cid) in cids.iter().enumerate() {
+                                    if let Some(&ov_val) = overrides.and_then(|m| m.get(&slot_idx))
+                                    {
+                                        if let Some(psym) = resolve_str_sym(ov_val) {
+                                            record_monitor_path_sym(
+                                                module,
+                                                psym,
+                                                &mut watched_paths,
+                                                &mut has_dynamic_path,
+                                            );
+                                        } else {
+                                            has_dynamic_path = true;
+                                        }
+                                    } else if let Some(Const::String(psym)) =
+                                        module.consts.get(elem_cid)
+                                    {
+                                        record_monitor_path_sym(
+                                            module,
+                                            *psym,
+                                            &mut watched_paths,
+                                            &mut has_dynamic_path,
+                                        );
+                                    } else {
+                                        has_dynamic_path = true;
+                                    }
+                                }
+                                if let Some(ov_map) = overrides {
+                                    for (&ov_idx, &ov_val) in ov_map {
+                                        if ov_idx >= cids.len() {
+                                            if let Some(psym) = resolve_str_sym(ov_val) {
+                                                record_monitor_path_sym(
+                                                    module,
+                                                    psym,
+                                                    &mut watched_paths,
+                                                    &mut has_dynamic_path,
+                                                );
+                                            } else {
+                                                has_dynamic_path = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(ov_map) = overrides.filter(|m| !m.is_empty()) {
+                                for &ov_val in ov_map.values() {
+                                    if let Some(psym) = resolve_str_sym(ov_val) {
+                                        record_monitor_path_sym(
+                                            module,
+                                            psym,
+                                            &mut watched_paths,
+                                            &mut has_dynamic_path,
+                                        );
+                                    } else {
+                                        has_dynamic_path = true;
+                                    }
+                                }
+                            } else if let Some(elems) = array_elems.get(&arr_v) {
+                                for &ev in elems {
+                                    if let Some(psym) = resolve_str_sym(ev) {
+                                        record_monitor_path_sym(
+                                            module,
+                                            psym,
+                                            &mut watched_paths,
+                                            &mut has_dynamic_path,
+                                        );
+                                    } else {
+                                        has_dynamic_path = true;
+                                    }
+                                }
+                            }
+                        } else if let Some(cids) = const_val_array_items(module, peeled_arr) {
+                            for &elem_cid in cids {
+                                if let Some(Const::String(psym)) = module.consts.get(elem_cid) {
+                                    record_monitor_path_sym(
+                                        module,
+                                        *psym,
+                                        &mut watched_paths,
+                                        &mut has_dynamic_path,
+                                    );
+                                } else {
+                                    has_dynamic_path = true;
+                                }
+                            }
+                        } else if let Some(psym) = resolve_str_sym(pa) {
+                            record_monitor_path_sym(
+                                module,
+                                psym,
+                                &mut watched_paths,
+                                &mut has_dynamic_path,
+                            );
+                        } else {
+                            has_dynamic_path = true;
+                        }
+                    }
+                }
+                let list = monitor_methods_by_class.entry(cls_site).or_default();
+                if let Some(existing) = list.iter_mut().find(|m| m.method_sym == prop_sym) {
+                    for path in watched_paths {
+                        if !existing.watched_paths.contains(&path) {
+                            existing.watched_paths.push(path);
+                        }
+                    }
+                    existing.has_dynamic_path |= has_dynamic_path;
+                } else {
+                    list.push(V2MonitorMethodSpec {
+                        method_sym: prop_sym,
+                        watched_paths,
+                        has_dynamic_path,
+                    });
+                }
+            }
+            _ => {}
+        };
+
+    let resolve_proto_cls = |target: ValueId| -> Option<InstId> {
+        let pt = peel_with_lex(target);
+        proto_to_cls
+            .get(&target)
+            .copied()
+            .or_else(|| proto_to_cls.get(&pt).copied())
+    };
+
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.blocks.is_empty() {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        let mut repeat_arr_by_val: HashMap<ValueId, ValueId> = HashMap::new();
+
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if let Some(r) = inst.result
+                            && let Some(&arr) = repeat_arr_by_val.get(src)
+                        {
+                            repeat_arr_by_val.insert(r, arr);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                let Op::Call {
+                    callee,
+                    this,
+                    args,
+                    kind: CallKind::Direct | CallKind::Dynamic,
+                } = &inst.op
+                else {
+                    continue;
+                };
+
+                // Synthetic `@Monitor` / `@SyncMonitor` dispatch call (`__erek_v2_mon$...`).
+                if is_synthetic_monitor_call(module, *callee, args) {
+                    v2_synthetic_monitor_calls.insert(iid);
+                    continue;
+                }
+
+                // Synthetic store seed write `OHOS_V2_STORE_SEED_GLOBAL(key, seed_val)`.
+                if args.len() == 2
+                    && is_synthetic_global_load(module, *callee, OHOS_V2_STORE_SEED_GLOBAL)
+                {
+                    let key_opt = if is_nullish_val(module, args[0]) {
+                        None
+                    } else {
+                        resolve_str_sym(args[0])
+                    };
+                    v2_synthetic_store_seeds.insert(iid, (fid, key_opt, args[1]));
+                    continue;
+                }
+
+                let pcal = peel_with_lex(*callee);
+
+                // 1. Direct global/imported calls: `Repeat(arr, ...)`, `__decorate([...], proto, "prop", ...)`,
+                //    direct `Provider(proto, "prop")` / `Consumer(proto, "prop")` / `Monitor(...)`.
+                if let Some(ident) = resolve_sdk_or_helper_ident(
+                    module,
+                    links,
+                    &explicit_global_written,
+                    &global_func_defs,
+                    fid,
+                    pcal,
+                ) {
+                    if ident == "Repeat" && !args.is_empty() {
+                        repeat_steps.insert(iid, RepeatChainStep::Bookkeeping);
+                        decorator_bookkeeping_calls.insert(iid);
+                        if let Some(r) = inst.result {
+                            repeat_arr_by_val.insert(r, args[0]);
+                        }
+                        continue;
+                    }
+                    if ident == "__decorate" && args.len() >= 3 {
+                        decorator_bookkeeping_calls.insert(iid);
+                        if let Some(cls_site) = resolve_proto_cls(args[1])
+                            && let Some(prop_sym) = resolve_str_sym(args[2])
+                        {
+                            let p_arr = peel_with_lex(args[0]);
+                            if let Some(elems) = array_elems.get(&p_arr) {
+                                for &ev in elems {
+                                    if let Some(dec) = resolve_decorator_elem(fid, ev) {
+                                        register_member_decorator(cls_site, prop_sym, &dec);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((dkind, _)) = classify_arkui_decorator_ident(ident)
+                        && args.len() >= 2
+                        && let Some(cls_site) = resolve_proto_cls(args[0])
+                        && let Some(prop_sym) = resolve_str_sym(args[1])
+                    {
+                        decorator_bookkeeping_calls.insert(iid);
+                        let dec = AppliedDecorator {
+                            kind: dkind,
+                            factory_args: None,
+                        };
+                        register_member_decorator(cls_site, prop_sym, &dec);
+                        continue;
+                    }
+                }
+
+                // 2. Factory-returned decorator application: `Provider("k")(Cls.prototype, "prop")`
+                //    or `Monitor("a")(Cls.prototype, "onA", desc)`.
+                if let Some((_, app_dec)) = factory_call_results.get(&pcal)
+                    && args.len() >= 2
+                {
+                    decorator_bookkeeping_calls.insert(iid);
+                    if let Some(cls_site) = resolve_proto_cls(args[0])
+                        && let Some(prop_sym) = resolve_str_sym(args[1])
+                    {
+                        register_member_decorator(cls_site, prop_sym, app_dec);
+                    }
+                    continue;
+                }
+
+                // 3. Member calls (`recv.<mname>(...)`).
+                let Some(ValueDef::Inst(load_iid)) = module.value(pcal).map(|v| v.def) else {
+                    continue;
+                };
+                let Some(Op::LoadProp { object, name }) = module.inst(load_iid).map(|i| &i.op)
+                else {
+                    continue;
+                };
+                let Some(mname) = module.sym.resolve(*name) else {
+                    continue;
+                };
+                let pobj = peel_with_lex(*object);
+                if this.is_some_and(|t| peel_with_lex(t) != pobj) {
+                    continue;
+                }
+
+                // 3a. `Repeat` fluent chain step (`repeat.each(cb)`, `.template(...)`, `.key(...)`, ...).
+                if let Some(&arr) = repeat_arr_by_val
+                    .get(object)
+                    .or_else(|| repeat_arr_by_val.get(&pobj))
+                    && is_arkui_repeat_fluent_method(mname)
+                {
+                    if let Some(r) = inst.result {
+                        repeat_arr_by_val.insert(r, arr);
+                    }
+                    let step = match mname {
+                        "each" if !args.is_empty() => RepeatChainStep::WrappedItem {
+                            arr,
+                            cb: args[0],
+                            cb_arg_idx: 0,
+                        },
+                        "template" if args.len() >= 2 => RepeatChainStep::WrappedItem {
+                            arr,
+                            cb: args[1],
+                            cb_arg_idx: 1,
+                        },
+                        "key" | "templateId" if !args.is_empty() => {
+                            RepeatChainStep::UnwrappedItem { arr, cb: args[0] }
+                        }
+                        "onMove" if !args.is_empty() => {
+                            let mut cbs = Vec::new();
+                            if !is_nullish_val(module, args[0]) {
+                                cbs.push(args[0]);
+                            }
+                            if let Some(&opts_v) = args.get(1) {
+                                let popts = peel_with_lex(opts_v);
+                                for cb_prop in
+                                    ["onLongPress", "onDragStart", "onMoveThrough", "onDrop"]
+                                {
+                                    if let Some(v) =
+                                        extract_object_prop_val(module, &obj_props, popts, cb_prop)
+                                    {
+                                        cbs.push(v);
+                                    }
+                                }
+                            }
+                            if cbs.is_empty() {
+                                decorator_bookkeeping_calls.insert(iid);
+                                RepeatChainStep::Bookkeeping
+                            } else {
+                                RepeatChainStep::OnMove { cbs }
+                            }
+                        }
+                        _ => {
+                            decorator_bookkeeping_calls.insert(iid);
+                            RepeatChainStep::Bookkeeping
+                        }
+                    };
+                    repeat_steps.insert(iid, step);
+                    continue;
+                }
+
+                // 3b. SDK static/namespace object calls (`UIUtils`, `AppStorageV2`, `PersistenceV2`, `Object`).
+                let Some(recv_ident) = resolve_sdk_or_helper_ident(
+                    module,
+                    links,
+                    &explicit_global_written,
+                    &global_func_defs,
+                    fid,
+                    pobj,
+                ) else {
+                    continue;
+                };
+
+                match (recv_ident, mname) {
+                    ("UIUtils", "makeObserved" | "getTarget" | "makeV1Observed")
+                        if args.len() == 1 =>
+                    {
+                        ui_utils_identity_calls.insert(iid, args[0]);
+                    }
+                    ("Object", "getOwnPropertyDescriptor") if args.len() >= 2 => {
+                        if resolve_proto_cls(args[0]).is_some()
+                            || val_cls.contains_key(&peel_with_lex(args[0]))
+                        {
+                            decorator_bookkeeping_calls.insert(iid);
+                        }
+                    }
+                    ("Object", "defineProperty") if args.len() >= 3 => {
+                        let target = args[0];
+                        let pt = peel_with_lex(target);
+                        let cls_target = if let Some(cs) = resolve_proto_cls(target) {
+                            Some((cs, false))
+                        } else if let Some(cs) = val_cls.get(&target).or_else(|| val_cls.get(&pt))
+                            && let [cls_site] = cs.as_slice()
+                        {
+                            Some((*cls_site, true))
+                        } else {
+                            None
+                        };
+                        if let Some((cls_site, is_static)) = cls_target
+                            && let FieldKey::Named(prop) = classify_dyn_prop_key(module, args[1])
+                            && !matches!(
+                                module.sym.resolve(prop),
+                                Some("__proto__" | "constructor" | "prototype")
+                            )
+                        {
+                            decorator_bookkeeping_calls.insert(iid);
+                            let pdesc = peel_with_lex(args[2]);
+                            let g_fid =
+                                extract_object_method_func(module, &obj_props, pdesc, "get");
+                            let s_fid =
+                                extract_object_method_func(module, &obj_props, pdesc, "set");
+                            if g_fid.is_some() || s_fid.is_some() {
+                                define_property_accessors.push(AttachedClassAccessor {
+                                    attach_inst: Some(iid),
+                                    class_site: cls_site,
+                                    is_static,
+                                    prop,
+                                    getter: g_fid,
+                                    setter: s_fid,
+                                });
+                            } else if !is_static
+                                && let Some(v_fid) =
+                                    extract_object_method_func(module, &obj_props, pdesc, "value")
+                                && !matches!(
+                                    module.func(v_fid).map(|f| f.kind),
+                                    Some(FunctionKind::Getter | FunctionKind::Setter)
+                                )
+                            {
+                                let list =
+                                    define_property_methods.entry((cls_site, prop)).or_default();
+                                if !list.contains(&v_fid) {
+                                    list.push(v_fid);
+                                }
+                            }
+                        }
+                    }
+                    ("AppStorageV2" | "PersistenceV2", "connect") if !args.is_empty() => {
+                        let type_val = args[0];
+                        let ptype = peel_with_lex(type_val);
+                        let type_cls_site = val_cls
+                            .get(&type_val)
+                            .or_else(|| val_cls.get(&ptype))
+                            .and_then(|cs| match cs.as_slice() {
+                                [only] => Some(*only),
+                                _ => None,
+                            });
+                        let (explicit_key, default_creator_val) = match args.get(1).copied() {
+                            None => (ExplicitKey::Omitted, None),
+                            Some(a1) => {
+                                let pa1 = peel_with_lex(a1);
+                                if is_callable_candidate_val(module, pa1) {
+                                    (ExplicitKey::Omitted, Some(a1))
+                                } else if is_nullish_val(module, pa1) {
+                                    let dc = args
+                                        .get(2)
+                                        .copied()
+                                        .filter(|&v| !is_nullish_val(module, v));
+                                    (ExplicitKey::Omitted, dc)
+                                } else {
+                                    let ek = match resolve_str_sym(a1) {
+                                        Some(ksym) => {
+                                            let kname =
+                                                module.sym.resolve(ksym).unwrap_or("").to_owned();
+                                            ExplicitKey::Const(ksym, kname)
+                                        }
+                                        None => ExplicitKey::Dynamic,
+                                    };
+                                    let dc = args
+                                        .get(2)
+                                        .copied()
+                                        .filter(|&v| !is_nullish_val(module, v));
+                                    (ek, dc)
+                                }
+                            }
+                        };
+                        let (key, key_name) =
+                            resolve_store_connect_key(module, explicit_key, type_cls_site);
+                        v2_store_connects.insert(
+                            iid,
+                            V2StoreConnectSpec {
+                                func: fid,
+                                block: b,
+                                config_obj_val: None,
+                                type_cls_site,
+                                key,
+                                key_name,
+                                default_creator_val,
+                            },
+                        );
+                    }
+                    ("PersistenceV2", "globalConnect") if !args.is_empty() => {
+                        let cfg_arg = args[0];
+                        let pcfg = peel_with_lex(cfg_arg);
+                        let type_val = extract_object_prop_val(module, &obj_props, pcfg, "type");
+                        let type_cls_site = type_val
+                            .and_then(|tv| {
+                                let ptv = peel_with_lex(tv);
+                                val_cls
+                                    .get(&tv)
+                                    .or_else(|| val_cls.get(&ptv))
+                                    .and_then(|cs| match cs.as_slice() {
+                                        [only] => Some(*only),
+                                        _ => None,
+                                    })
+                            })
+                            .or_else(|| {
+                                extract_object_prop_class_const(module, pcfg, "type", &val_cls)
+                            });
+                        let explicit_key = if let Some((ksym, kstr)) =
+                            extract_object_const_string_prop(
+                                module,
+                                &obj_props,
+                                &resolve_str_sym,
+                                pcfg,
+                                "key",
+                            ) {
+                            ExplicitKey::Const(ksym, kstr)
+                        } else if let Some(kv) =
+                            extract_object_prop_val(module, &obj_props, pcfg, "key")
+                        {
+                            if is_nullish_val(module, kv) {
+                                ExplicitKey::Omitted
+                            } else {
+                                ExplicitKey::Dynamic
+                            }
+                        } else {
+                            ExplicitKey::Omitted
+                        };
+                        let default_creator_val =
+                            extract_object_prop_val(module, &obj_props, pcfg, "defaultCreator")
+                                .filter(|&v| !is_nullish_val(module, v));
+                        let has_literal_default_creator = default_creator_val.is_some()
+                            || extract_object_method_func(
+                                module,
+                                &obj_props,
+                                pcfg,
+                                "defaultCreator",
+                            )
+                            .is_some();
+                        let (key, key_name) =
+                            resolve_store_connect_key(module, explicit_key, type_cls_site);
+                        v2_store_connects.insert(
+                            iid,
+                            V2StoreConnectSpec {
+                                func: fid,
+                                block: b,
+                                config_obj_val: has_literal_default_creator.then_some(cfg_arg),
+                                type_cls_site,
+                                key,
+                                key_name,
+                                default_creator_val,
+                            },
+                        );
+                    }
+                    ("AppStorageV2", "keys") | ("PersistenceV2", "keys") => {
+                        v2_store_aux_calls.insert(iid, true);
+                    }
+                    ("AppStorageV2", "remove") | ("PersistenceV2", "remove" | "save") => {
+                        v2_store_aux_calls.insert(iid, false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    ArkUiV2Scan {
+        val_cls,
+        proto_to_cls,
+        class_decorator_1arg_calls,
+        tslib_class_decorate_2arg_calls,
+        observed_model_classes,
+        view_decorated_classes,
+        decorator_bookkeeping_calls,
+        define_property_accessors,
+        define_property_methods,
+        ui_utils_identity_calls,
+        v2_context_props,
+        monitor_methods_by_class,
+        v2_store_connects,
+        v2_store_aux_calls,
+        v2_synthetic_store_seeds,
+        v2_synthetic_monitor_calls,
+        repeat_steps,
+    }
+}
+
+fn resolve_store_connect_key(
+    module: &Module,
+    explicit_key: ExplicitKey,
+    type_cls_site: Option<InstId>,
+) -> (Option<Sym>, Option<String>) {
+    match explicit_key {
+        ExplicitKey::Const(ksym, kname) => (Some(ksym), Some(kname)),
+        ExplicitKey::Dynamic => (None, None),
+        ExplicitKey::Omitted => {
+            match type_cls_site.and_then(|cs| resolve_class_default_key_sym(module, cs)) {
+                Some((sym, clean_name)) => (Some(sym), Some(clean_name)),
+                None => (None, None),
+            }
+        }
+    }
+}
+
+fn is_callable_candidate_val(module: &Module, pv: ValueId) -> bool {
+    if peel_callable_func(module, pv).is_some() {
+        return true;
+    }
+    match module.value(pv).map(|v| v.def) {
+        Some(ValueDef::Inst(iid)) => matches!(
+            module.inst(iid).map(|i| &i.op),
+            Some(
+                Op::DefineFunc { .. }
+                    | Op::AllocClosure { .. }
+                    | Op::CreateGenerator { .. }
+                    | Op::CreateAsyncGenerator { .. }
+            )
+        ),
+        Some(ValueDef::Const(cid)) => {
+            matches!(module.consts.get(cid), Some(Const::MethodRef { .. }))
+        }
+        _ => false,
+    }
+}
+
+fn is_synthetic_monitor_call(module: &Module, callee: ValueId, args: &[ValueId]) -> bool {
+    if args.len() != 1 {
+        return false;
+    }
+    if is_synthetic_global_load(module, args[0], OHOS_V2_MONITOR_ARG_GLOBAL) {
+        return true;
+    }
+    let pcal = peel_movs_and_hole_checks(module, callee);
+    let Some(ValueDef::Inst(liid)) = module.value(pcal).map(|v| v.def) else {
+        return false;
+    };
+    matches!(
+        module.inst(liid).map(|i| &i.op),
+        Some(Op::LoadProp { name, .. })
+            if module
+                .sym
+                .resolve(*name)
+                .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
+    )
+}
+
+fn is_synthetic_global_load(module: &Module, val: ValueId, target_name: &str) -> bool {
+    let pv = peel_movs_and_hole_checks(module, val);
+    let Some(ValueDef::Inst(iid)) = module.value(pv).map(|v| v.def) else {
+        return false;
+    };
+    matches!(
+        module.inst(iid).map(|i| &i.op),
+        Some(Op::TryGetGlobal { name, .. }) if module.sym.resolve(*name) == Some(target_name)
+    )
+}
+
+fn extract_object_prop_val(
+    module: &Module,
+    obj_props: &HashMap<ValueId, BTreeMap<Sym, ValueId>>,
+    pobj: ValueId,
+    prop_name: &str,
+) -> Option<ValueId> {
+    let prop_sym = module.sym.get(prop_name)?;
+    obj_props.get(&pobj)?.get(&prop_sym).copied()
+}
+
+fn extract_object_const_string_prop(
+    module: &Module,
+    obj_props: &HashMap<ValueId, BTreeMap<Sym, ValueId>>,
+    resolve_str_sym: &dyn Fn(ValueId) -> Option<Sym>,
+    pobj: ValueId,
+    prop_name: &str,
+) -> Option<(Sym, String)> {
+    if let Some(v) = extract_object_prop_val(module, obj_props, pobj, prop_name)
+        && let Some(ksym) = resolve_str_sym(v)
+    {
+        let kstr = module.sym.resolve(ksym).unwrap_or("").to_owned();
+        return Some((ksym, kstr));
+    }
+    let ValueDef::Inst(iid) = module.value(pobj)?.def else {
+        return None;
+    };
+    let Op::AllocObject { shape } = &module.inst(iid)?.op else {
+        return None;
+    };
+    let Const::ObjectLiteral { keys, values } = module.consts.get(*shape)? else {
+        return None;
+    };
+    for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
+        if let Some(Const::String(ksym)) = module.consts.get(k_cid)
+            && module.sym.resolve(*ksym) == Some(prop_name)
+            && let Some(Const::String(vsym)) = module.consts.get(v_cid)
+        {
+            let vstr = module.sym.resolve(*vsym).unwrap_or("").to_owned();
+            return Some((*vsym, vstr));
+        }
+    }
+    None
+}
+
+fn extract_object_method_func(
+    module: &Module,
+    obj_props: &HashMap<ValueId, BTreeMap<Sym, ValueId>>,
+    pobj: ValueId,
+    prop_name: &str,
+) -> Option<FuncId> {
+    if let Some(v) = extract_object_prop_val(module, obj_props, pobj, prop_name)
+        && let Some(fid) = peel_callable_func(module, v)
+    {
+        return Some(fid);
+    }
+    let ValueDef::Inst(iid) = module.value(pobj)?.def else {
+        return None;
+    };
+    let Op::AllocObject { shape } = &module.inst(iid)?.op else {
+        return None;
+    };
+    let Const::ObjectLiteral { keys, values } = module.consts.get(*shape)? else {
+        return None;
+    };
+    for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
+        if let Some(Const::String(ksym)) = module.consts.get(k_cid)
+            && module.sym.resolve(*ksym) == Some(prop_name)
+            && let Some(Const::MethodRef { func, .. }) = module.consts.get(v_cid)
+        {
+            return Some(*func);
+        }
+    }
+    None
+}
+
+fn extract_object_prop_class_const(
+    module: &Module,
+    pobj: ValueId,
+    prop_name: &str,
+    _val_cls: &HashMap<ValueId, Vec<InstId>>,
+) -> Option<InstId> {
+    let _ = (module, pobj, prop_name);
+    None
+}
+
+fn collect_class_instance_methods(
+    module: &Module,
+    cls_site: InstId,
+    proto_to_cls: &HashMap<ValueId, InstId>,
+) -> BTreeMap<Sym, Vec<FuncId>> {
+    let mut out: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
+    let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
+        module.inst(cls_site).map(|i| &i.op)
+    else {
+        return out;
+    };
+    if let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members) {
+        let mut idx = 0usize;
+        let mut pair_idx = 0usize;
+        while idx + 1 < items.len() {
+            if let (
+                Some(Const::String(nsym)),
+                Some(Const::MethodRef {
+                    func: mfid,
+                    kind: lit_kind,
+                }),
+            ) = (
+                module.consts.get(items[idx]),
+                module.consts.get(items[idx + 1]),
+            ) {
+                let is_static = cls.member_attrs.get(pair_idx).is_some_and(|a| a.is_static);
+                let is_gs = cls
+                    .member_attrs
+                    .get(pair_idx)
+                    .map(|a| matches!(a.kind, FunctionKind::Getter | FunctionKind::Setter))
+                    .unwrap_or_else(|| {
+                        matches!(lit_kind, LitMethodKind::Getter | LitMethodKind::Setter)
+                            || matches!(
+                                module.func(*mfid).map(|f| f.kind),
+                                Some(FunctionKind::Getter | FunctionKind::Setter)
+                            )
+                    });
+                if !is_static && !is_gs {
+                    let list = out.entry(*nsym).or_default();
+                    if !list.contains(mfid) {
+                        list.push(*mfid);
+                    }
+                }
+                pair_idx += 1;
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    for fd in &module.functions {
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::DefineMethod {
+                        object, name, func, ..
+                    }
+                    | Op::StoreProp {
+                        object,
+                        name,
+                        value: func,
+                    }
+                    | Op::StoreOwnPropName {
+                        object,
+                        name,
+                        value: func,
+                        ..
+                    } => {
+                        let pobj = peel_movs(module, *object);
+                        if proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                            == Some(&cls_site)
+                            && !module
+                                .sym
+                                .resolve(*name)
+                                .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
+                            && let Some(mfid) = peel_callable_func(module, *func)
+                            && !matches!(
+                                module.func(mfid).map(|f| f.kind),
+                                Some(FunctionKind::Getter | FunctionKind::Setter)
+                            )
+                        {
+                            let list = out.entry(*name).or_default();
+                            if !list.contains(&mfid) {
+                                list.push(mfid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fast idempotent check returning `true` iff `module` contains unlowered ArkUI V2
+/// `AppStorageV2.connect` / `PersistenceV2.{connect, globalConnect}` store singletons
+/// or `@ObservedV2` / `@ComponentV2` `@Monitor` / `@SyncMonitor` methods requiring
+/// pre-analysis lowering.
+pub(crate) fn needs_prepare_ohos_module(module: &Module) -> bool {
+    if module.sym.get(OHOS_V2_STORE_SEED_GLOBAL).is_some()
+        || module.sym.get(OHOS_V2_MONITOR_ARG_GLOBAL).is_some()
+        || module.sym.get(OHOS_V2_IMONITOR_VALUE_FUNC).is_some()
+    {
+        return false;
+    }
+    let has_v2_sym = module.sym.get("AppStorageV2").is_some()
+        || module.sym.get("PersistenceV2").is_some()
+        || module.sym.get("Monitor").is_some()
+        || module.sym.get("SyncMonitor").is_some();
+    if !has_v2_sym {
+        return false;
+    }
+    if (0..module.sym.len()).any(|si| {
+        module
+            .sym
+            .resolve(Sym::new(si as u32))
+            .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
+    }) {
+        return false;
+    }
+    let links = ModuleLinkTable::build_with_policy(module, None, crate::OHOS_SPECIFIER_POLICY);
+    let lex_env = StaticLexEnvIndex::build(module, &links);
+    let scan = scan_arkui_v2(module, &links, &lex_env);
+    let needs_store_seed = scan
+        .v2_store_connects
+        .values()
+        .any(|c| store_connect_needs_seed(module, c));
+    if needs_store_seed {
+        return true;
+    }
+    scan.monitor_methods_by_class.iter().any(|(&cs, specs)| {
+        let resolved = scan.resolved_monitor_funcs(module, cs);
+        !resolved.is_empty()
+            && specs.iter().any(|s| {
+                (s.has_dynamic_path || !s.watched_paths.is_empty())
+                    && resolved.iter().any(|&(msym, _)| msym == s.method_sym)
+            })
+    })
+}
+
+/// Idempotently lower ArkUI V2 `AppStorageV2` / `PersistenceV2` store seeding and
+/// `@ObservedV2` `@Monitor` / `@SyncMonitor` reactive mutation dispatch in-place on `module`.
+pub(crate) fn prepare_ohos_module(module: &mut Module) {
+    if !needs_prepare_ohos_module(module) {
+        return;
+    }
+    let links = ModuleLinkTable::build_with_policy(module, None, crate::OHOS_SPECIFIER_POLICY);
+    let lex_env = StaticLexEnvIndex::build(module, &links);
+    let mut scan = scan_arkui_v2(module, &links, &lex_env);
+
+    // Pre-intern clean `Type.name` symbols for any connected `DefineClass` so default
+    // class-name keys and explicit string keys share identical `Sym` IDs.
+    let mut class_seed_keys: BTreeMap<InstId, Vec<Option<String>>> = BTreeMap::new();
+    for spec in scan.v2_store_connects.values() {
+        let mut effective_name = spec.key_name.clone();
+        if effective_name.is_none()
+            && let Some(cs) = spec.type_cls_site
+            && let Some((_, clean)) = resolve_class_default_key_sym(module, cs)
+        {
+            let _ = module.sym.intern(&clean);
+            effective_name = Some(clean);
+        } else if let Some(ref kname) = effective_name {
+            let _ = module.sym.intern(kname);
+        }
+        if let Some(cs) = spec.type_cls_site {
+            let list = class_seed_keys.entry(cs).or_default();
+            if !list.contains(&effective_name) {
+                list.push(effective_name);
+            }
+        }
+    }
+
+    let seed_global_sym = module.sym.intern(OHOS_V2_STORE_SEED_GLOBAL);
+    let default_creator_prop_sym = module.sym.intern("defaultCreator");
+    let undef_cid = module.consts.push(Const::Undefined);
+
+    // 1. Emit per-key `new Type()` + `__erek_ohos_v2_store_seed__(key, inst)` at the
+    //    end of each connected `Type`'s defining basic block (preserving SSA dominance
+    //    and keeping distinct store keys on distinct heap allocation sites).
+    for (cls_site, key_names) in class_seed_keys {
+        let Some(cls_inst) = module.inst(cls_site).cloned() else {
+            continue;
+        };
+        let Some(cls_val) = cls_inst.result else {
+            continue;
+        };
+        let def_block = cls_inst.block;
+        let insert_idx = block_before_terminator_pos(module, def_block);
+        let mut new_insts = Vec::new();
+        let undef_v =
+            alloc_detached_inst_val(module, def_block, Op::LoadConst(undef_cid), &mut new_insts);
+        let seed_fn = alloc_detached_inst_val(
+            module,
+            def_block,
+            Op::TryGetGlobal {
+                name: seed_global_sym,
+                default: Some(undef_v),
+            },
+            &mut new_insts,
+        );
+        for key_opt in key_names {
+            let seed_inst = alloc_detached_inst_val(
+                module,
+                def_block,
+                Op::Call {
+                    callee: cls_val,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::New,
+                },
+                &mut new_insts,
+            );
+            let key_val = match key_opt {
+                Some(kstr) => {
+                    let ksym = module.sym.intern(&kstr);
+                    let kcid = module.consts.push(Const::String(ksym));
+                    alloc_detached_inst_val(module, def_block, Op::LoadConst(kcid), &mut new_insts)
+                }
+                None => undef_v,
+            };
+            let _ = alloc_detached_inst_void(
+                module,
+                def_block,
+                Op::Call {
+                    callee: seed_fn,
+                    this: None,
+                    args: vec![key_val, seed_inst],
+                    kind: CallKind::Direct,
+                },
+                &mut new_insts,
+            );
+        }
+        if let Some(bb) = module.block_mut(def_block) {
+            let pos = insert_idx.min(bb.insts.len());
+            bb.insts.splice(pos..pos, new_insts);
+        }
+    }
+
+    // 2. Emit `defaultCreator()` + `__erek_ohos_v2_store_seed__(key, val)` immediately
+    //    before each `connect` / `globalConnect` call site carrying a `defaultCreator`.
+    let mut dom_by_func: HashMap<FuncId, erek_ir::dom::Dominators> = HashMap::new();
+    for (&connect_iid, spec) in &scan.v2_store_connects {
+        if spec.default_creator_val.is_none() && spec.config_obj_val.is_none() {
+            continue;
+        }
+        let b = spec.block;
+        let Some(pos) = module
+            .block(b)
+            .and_then(|bb| bb.insts.iter().position(|&x| x == connect_iid))
+        else {
+            continue;
+        };
+        let creator_dominates =
+            spec.default_creator_val
+                .is_some_and(|cv| match module.value(cv).map(|v| v.def) {
+                    Some(ValueDef::Const(_)) => true,
+                    Some(ValueDef::Param(pidx)) => module
+                        .func(spec.func)
+                        .is_some_and(|fd| fd.params.get(pidx as usize) == Some(&cv)),
+                    Some(ValueDef::Inst(ci)) => {
+                        let Some(ci_inst) = module.inst(ci) else {
+                            return false;
+                        };
+                        let ci_block = ci_inst.block;
+                        if ci_block == b {
+                            module
+                                .block(b)
+                                .is_some_and(|bb| bb.insts[..pos].contains(&ci))
+                        } else {
+                            let dom = dom_by_func.entry(spec.func).or_insert_with(|| {
+                                erek_ir::dom::Dominators::compute(module, spec.func)
+                            });
+                            dom.dominates(ci_block, b)
+                        }
+                    }
+                    Some(ValueDef::ExceptionParam(hb)) => {
+                        if hb == b {
+                            true
+                        } else {
+                            let dom = dom_by_func.entry(spec.func).or_insert_with(|| {
+                                erek_ir::dom::Dominators::compute(module, spec.func)
+                            });
+                            dom.dominates(hb, b)
+                        }
+                    }
+                    None => false,
+                });
+        let cfg_is_alloc_obj = spec
+            .config_obj_val
+            .is_some_and(|cv| is_alloc_object_val(module, cv));
+        if spec.key_name.is_none() && spec.type_cls_site.is_none() {
+            let direct_callable = creator_dominates
+                && spec
+                    .default_creator_val
+                    .is_some_and(|v| peel_callable_func(module, v).is_some());
+            if !direct_callable && !cfg_is_alloc_obj {
+                continue;
+            }
+        }
+        let mut new_insts = Vec::new();
+        let creator_callee = if creator_dominates {
+            match spec.default_creator_val {
+                Some(v) => v,
+                None => continue,
+            }
+        } else if let Some(cfg_v) = spec.config_obj_val {
+            alloc_detached_inst_val(
+                module,
+                b,
+                Op::LoadProp {
+                    object: cfg_v,
+                    name: default_creator_prop_sym,
+                },
+                &mut new_insts,
+            )
+        } else {
+            continue;
+        };
+        let undef_v = alloc_detached_inst_val(module, b, Op::LoadConst(undef_cid), &mut new_insts);
+        let created_v = alloc_detached_inst_val(
+            module,
+            b,
+            Op::Call {
+                callee: creator_callee,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            &mut new_insts,
+        );
+        let key_val = match &spec.key_name {
+            Some(kstr) => {
+                let ksym = module.sym.intern(kstr);
+                let kcid = module.consts.push(Const::String(ksym));
+                alloc_detached_inst_val(module, b, Op::LoadConst(kcid), &mut new_insts)
+            }
+            None => undef_v,
+        };
+        let seed_fn = alloc_detached_inst_val(
+            module,
+            b,
+            Op::TryGetGlobal {
+                name: seed_global_sym,
+                default: Some(undef_v),
+            },
+            &mut new_insts,
+        );
+        let _ = alloc_detached_inst_void(
+            module,
+            b,
+            Op::Call {
+                callee: seed_fn,
+                this: None,
+                args: vec![key_val, created_v],
+                kind: CallKind::Direct,
+            },
+            &mut new_insts,
+        );
+        if let Some(bb) = module.block_mut(b)
+            && let Some(cur_pos) = bb.insts.iter().position(|&x| x == connect_iid)
+        {
+            bb.insts.splice(cur_pos..cur_pos, new_insts);
+        }
+    }
+
+    // 3. Lower `@ObservedV2` and `@ComponentV2` `@Monitor` / `@SyncMonitor` reactive mutation dispatch.
+    scan.lower_v2_monitors(module, &links);
+}
+
+fn const_array_index(module: &Module, v: ValueId) -> Option<usize> {
+    let pv = peel_movs_and_hole_checks(module, v);
+    let cid = match module.value(pv)?.def {
+        ValueDef::Const(c) => c,
+        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
+            Op::LoadConst(c) => *c,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match module.consts.get(cid)? {
+        Const::Int8(n) => Some(*n as usize),
+        Const::Int32(n) => ((*n as i32) >= 0).then_some(*n as usize),
+        Const::Int64(n) => usize::try_from(*n).ok(),
+        Const::UInt64(n) => usize::try_from(*n).ok(),
+        Const::Number(bits) => {
+            let f = f64::from_bits(*bits);
+            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u32::MAX as f64) {
+                Some(f as usize)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn const_array_items(module: &Module, cid: erek_ir::ConstId) -> Option<&[erek_ir::ConstId]> {
+    match module.consts.get(cid)? {
+        Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
+            Some(items.as_slice())
+        }
+        _ => None,
+    }
+}
+
+fn const_val_array_items(module: &Module, v: ValueId) -> Option<&[erek_ir::ConstId]> {
+    let pv = peel_movs_and_hole_checks(module, v);
+    let cid = match module.value(pv)?.def {
+        ValueDef::Const(c) => c,
+        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
+            Op::LoadConst(c) => *c,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    const_array_items(module, cid)
+}
+
+fn record_monitor_path_sym(
+    module: &Module,
+    psym: Sym,
+    watched_paths: &mut Vec<Vec<Sym>>,
+    has_dynamic_path: &mut bool,
+) {
+    let Some(pstr) = module.sym.resolve(psym) else {
+        *has_dynamic_path = true;
+        return;
+    };
+    let trimmed = pstr.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut segs: Vec<Sym> = Vec::new();
+    let mut all_present = true;
+    let mut malformed = false;
+    for raw_seg in trimmed.split('.') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            malformed = true;
+            break;
+        }
+        if let Some(ssym) = module
+            .sym
+            .get(seg)
+            .or_else(|| module.sym.get(&format!("__ob_{seg}")))
+        {
+            segs.push(ssym);
+        } else {
+            all_present = false;
+            break;
+        }
+    }
+    if malformed {
+        *has_dynamic_path = true;
+    } else if all_present && !segs.is_empty() && !watched_paths.contains(&segs) {
+        watched_paths.push(segs);
+    }
+}
+
+fn is_alloc_object_val(module: &Module, val: ValueId) -> bool {
+    let pv = peel_movs_and_hole_checks(module, val);
+    matches!(
+        module.value(pv).and_then(|v| match v.def {
+            ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+            _ => None,
+        }),
+        Some(Op::AllocObject { .. })
+    )
+}
+
+pub(crate) fn is_generic_param_wrapper_connect(
+    module: &Module,
+    call_iid: InstId,
+    spec: &V2StoreConnectSpec,
+) -> bool {
+    if spec.key.is_some() || spec.type_cls_site.is_some() {
+        return false;
+    }
+    let has_concrete_creator = spec
+        .default_creator_val
+        .is_some_and(|v| peel_callable_func(module, v).is_some())
+        || spec
+            .config_obj_val
+            .is_some_and(|cv| is_alloc_object_val(module, cv));
+    if has_concrete_creator {
+        return false;
+    }
+    if spec.default_creator_val.is_none() && spec.config_obj_val.is_none() {
+        return true;
+    }
+    match module.inst(call_iid).map(|i| &i.op) {
+        Some(Op::Call { args, .. }) if !args.is_empty() => matches!(
+            module
+                .value(peel_movs_and_hole_checks(module, args[0]))
+                .map(|v| v.def),
+            Some(ValueDef::Param(_))
+        ),
+        _ => false,
+    }
+}
+
+fn store_connect_needs_seed(module: &Module, spec: &V2StoreConnectSpec) -> bool {
+    if spec.type_cls_site.is_some() {
+        return true;
+    }
+    if spec.default_creator_val.is_none() && spec.config_obj_val.is_none() {
+        return false;
+    }
+    if spec.key_name.is_none() {
+        let direct_callable = spec
+            .default_creator_val
+            .is_some_and(|v| peel_callable_func(module, v).is_some());
+        let cfg_is_alloc_obj = spec
+            .config_obj_val
+            .is_some_and(|cv| is_alloc_object_val(module, cv));
+        return direct_callable || cfg_is_alloc_obj;
+    }
+    true
+}
+
+struct ResolvedClassMonitor {
+    cls_site: InstId,
+    cls_owner_cid: ClassId,
+    cls_block: BlockId,
+    cls_val: ValueId,
+    ctor_fid: FuncId,
+    monitor_fid: FuncId,
+    synth_sym: Sym,
+    watched_paths: Vec<Vec<Sym>>,
+    has_dynamic_path: bool,
+    allow_all_cids: bool,
+    reachable_cids: HashSet<ClassId>,
+}
+
+impl ResolvedClassMonitor {
+    #[inline]
+    fn is_dyn_active_for(&self, caller_cid: ClassId) -> bool {
+        self.has_dynamic_path && (self.allow_all_cids || self.reachable_cids.contains(&caller_cid))
+    }
+}
+
+impl ArkUiV2Scan {
+    fn lower_v2_monitors(&mut self, module: &mut Module, links: &ModuleLinkTable) {
+        let mut class_monitors: Vec<ResolvedClassMonitor> = Vec::new();
+
+        for (&cls_site, specs) in &self.monitor_methods_by_class {
+            let resolved = self.resolved_monitor_funcs(module, cls_site);
+            if resolved.is_empty() {
+                continue;
+            }
+            let Some((cls_block, Some(cls_val), ctor_fid)) =
+                module.inst(cls_site).and_then(|i| match &i.op {
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                        Some((i.block, i.result, cls.ctor))
+                    }
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let cls_owner_cid = links
+                .inst_class(module, cls_site)
+                .or_else(|| module.func(ctor_fid).map(|fd| fd.class_id))
+                .unwrap_or(ClassId::new(0));
+            for spec in specs {
+                for &(msym, mfid) in &resolved {
+                    if msym != spec.method_sym {
+                        continue;
+                    }
+                    if let Some(existing) = class_monitors
+                        .iter_mut()
+                        .find(|cm| cm.cls_site == cls_site && cm.monitor_fid == mfid)
+                    {
+                        existing.has_dynamic_path |= spec.has_dynamic_path;
+                        for path in &spec.watched_paths {
+                            if !existing.watched_paths.contains(path) {
+                                existing.watched_paths.push(path.clone());
+                            }
+                        }
+                    } else {
+                        class_monitors.push(ResolvedClassMonitor {
+                            cls_site,
+                            cls_owner_cid,
+                            cls_block,
+                            cls_val,
+                            ctor_fid,
+                            monitor_fid: mfid,
+                            synth_sym: msym,
+                            watched_paths: spec.watched_paths.clone(),
+                            has_dynamic_path: spec.has_dynamic_path,
+                            allow_all_cids: false,
+                            reachable_cids: HashSet::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        class_monitors.retain(|cm| cm.has_dynamic_path || !cm.watched_paths.is_empty());
+        if class_monitors.is_empty() {
+            return;
+        }
+
+        let mut all_monitor_fids: HashSet<FuncId> = HashSet::new();
+        let mut ctor_monitors_by_fid: BTreeMap<FuncId, Vec<usize>> = BTreeMap::new();
+        for (cm_idx, cm) in class_monitors.iter_mut().enumerate() {
+            let synth_sym = module.sym.intern(&format!(
+                "{OHOS_V2_SYNTH_MON_PREFIX}{}${}",
+                cm.cls_site.index(),
+                cm.monitor_fid.index()
+            ));
+            cm.synth_sym = synth_sym;
+            all_monitor_fids.insert(cm.monitor_fid);
+            let clist = ctor_monitors_by_fid.entry(cm.ctor_fid).or_default();
+            if !clist.contains(&cm_idx) {
+                clist.push(cm_idx);
+            }
+        }
+
+        let (super_map, func_owner_classes) = self.collect_class_ownership_maps(module);
+        let orig_func_count = module.functions.len();
+
+        // Hoist O(1) `watched_leaf_syms` pre-filter across all explicit `watched_paths`
+        // (`path[0]` root-replacement stores and `path.last()` nested-leaf stores, plus
+        // stripped / `__ob_`-prefixed variants).
+        let mut watched_leaf_syms: HashSet<Sym> = HashSet::new();
+        let mut watched_base_names: HashSet<String> = HashSet::new();
+        for cm in &class_monitors {
+            for path in &cm.watched_paths {
+                let Some(&first_seg) = path.first() else {
+                    continue;
+                };
+                let last_seg = *path.last().unwrap_or(&first_seg);
+                for seg_sym in [first_seg, last_seg] {
+                    watched_leaf_syms.insert(seg_sym);
+                    if let Some(raw) = module.sym.resolve(seg_sym) {
+                        let base = raw.strip_prefix("__ob_").unwrap_or(raw);
+                        if let Some(s) = module.sym.get(base) {
+                            watched_leaf_syms.insert(s);
+                        }
+                        if let Some(s) = module.sym.get(&format!("__ob_{base}")) {
+                            watched_leaf_syms.insert(s);
+                        }
+                        watched_base_names.insert(base.to_owned());
+                    }
+                }
+            }
+        }
+        if !watched_base_names.is_empty() {
+            for ls in module.sym.lossy_syms() {
+                if let Some(raw) = module.sym.resolve(ls) {
+                    let base = raw.strip_prefix("__ob_").unwrap_or(raw);
+                    if watched_base_names.contains(base) {
+                        watched_leaf_syms.insert(ls);
+                    }
+                }
+            }
+        }
+
+        // Precompute cross-module reachability for any monitor with `has_dynamic_path`.
+        if class_monitors.iter().any(|cm| cm.has_dynamic_path) {
+            let mut globally_reachable_cls: HashSet<InstId> = HashSet::new();
+            let mut mark_global_cls = |seed_cls: InstId| {
+                let mut stack = vec![seed_cls];
+                while let Some(cur) = stack.pop() {
+                    if !globally_reachable_cls.insert(cur) {
+                        continue;
+                    }
+                    if let Some(sups) = super_map.get(&cur) {
+                        for &s in sups {
+                            if !globally_reachable_cls.contains(&s) {
+                                stack.push(s);
+                            }
+                        }
+                    }
+                }
+            };
+            for spec in self.v2_store_connects.values() {
+                if let Some(cs) = spec.type_cls_site {
+                    mark_global_cls(cs);
+                } else if let Some(dc_fid) = spec
+                    .default_creator_val
+                    .and_then(|v| peel_callable_func(module, v))
+                    && let Some(dc_fd) = module.func(dc_fid)
+                {
+                    for &b in &dc_fd.blocks {
+                        let Some(bb) = module.block(b) else { continue };
+                        for &iid in &bb.insts {
+                            if let Some(Op::Call {
+                                callee,
+                                kind: CallKind::New | CallKind::NewSpread,
+                                ..
+                            }) = module.inst(iid).map(|i| &i.op)
+                            {
+                                let pcal = peel_movs_and_hole_checks(module, *callee);
+                                if let Some(cs) =
+                                    self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal))
+                                {
+                                    for &c in cs {
+                                        mark_global_cls(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut rev_imports: HashMap<ClassId, Vec<ClassId>> = HashMap::new();
+            let mut add_rev_edge = |target_cid: ClassId, importer_cid: ClassId| {
+                if target_cid == importer_cid {
+                    return;
+                }
+                let list = rev_imports.entry(target_cid).or_default();
+                if !list.contains(&importer_cid) {
+                    list.push(importer_cid);
+                }
+            };
+            for ci in 0..module.classes.len() {
+                let importer_cid = ClassId::new(ci as u32);
+                let mut req_idx = 0u32;
+                loop {
+                    if let Some(target_cid) = links.namespace_target(importer_cid, req_idx) {
+                        add_rev_edge(target_cid, importer_cid);
+                    } else if links.namespace_external(importer_cid, req_idx).is_none() {
+                        break;
+                    }
+                    req_idx += 1;
+                }
+                let mut ext_idx = 0u32;
+                while let Some(ext) = links.external_load(importer_cid, ext_idx) {
+                    for sr in &ext.slots {
+                        add_rev_edge(sr.class_id, importer_cid);
+                    }
+                    for &ncid in &ext.namespace_classes {
+                        add_rev_edge(ncid, importer_cid);
+                    }
+                    ext_idx += 1;
+                }
+                if let Some(exp_map) = links.namespace_exports(importer_cid) {
+                    for slots in exp_map.values() {
+                        for sr in slots {
+                            add_rev_edge(sr.class_id, importer_cid);
+                        }
+                    }
+                }
+                if let Some(sub_map) = links.namespace_submodules(importer_cid) {
+                    for cids in sub_map.values() {
+                        for &tcid in cids {
+                            add_rev_edge(tcid, importer_cid);
+                        }
+                    }
+                }
+            }
+
+            for fi in 0..orig_func_count {
+                let fid = FuncId::new(fi as u32);
+                let Some(fd) = module.func(fid) else {
+                    continue;
+                };
+                let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+                for &b in &fd.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        match &inst.op {
+                            Op::DynamicImport { .. } => {
+                                if let Some(targets) = links.dynamic_import_targets(iid) {
+                                    for &tcid in targets {
+                                        add_rev_edge(tcid, f_cid);
+                                    }
+                                }
+                            }
+                            Op::RequireModule { specifier } => {
+                                for efid in
+                                    links.resolve_require_module(module, Some(fid), *specifier)
+                                {
+                                    let tcid = links
+                                        .func_class(efid)
+                                        .or_else(|| module.func(efid).map(|efd| efd.class_id))
+                                        .unwrap_or(ClassId::new(0));
+                                    add_rev_edge(tcid, f_cid);
+                                }
+                            }
+                            Op::StoreGlobal { value, .. }
+                            | Op::StoreGlobalRecord { value, .. }
+                            | Op::TryStoreGlobal { value, .. } => {
+                                self.mark_global_stored_classes(
+                                    module,
+                                    *value,
+                                    &mut mark_global_cls,
+                                );
+                            }
+                            Op::StoreProp { object, value, .. }
+                            | Op::StoreOwnPropName { object, value, .. }
+                            | Op::StorePropDyn { object, value, .. }
+                            | Op::StoreOwnPropDyn { object, value, .. }
+                                if is_global_obj_val(module, *object) =>
+                            {
+                                self.mark_global_stored_classes(
+                                    module,
+                                    *value,
+                                    &mut mark_global_cls,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            for cm in &mut class_monitors {
+                if !cm.has_dynamic_path {
+                    continue;
+                }
+                if globally_reachable_cls.contains(&cm.cls_site) {
+                    cm.allow_all_cids = true;
+                    continue;
+                }
+                let mut reachable: HashSet<ClassId> = HashSet::new();
+                let mut work = vec![cm.cls_owner_cid];
+                reachable.insert(cm.cls_owner_cid);
+                while let Some(cur_cid) = work.pop() {
+                    if let Some(importers) = rev_imports.get(&cur_cid) {
+                        for &imp_cid in importers {
+                            if reachable.insert(imp_cid) {
+                                work.push(imp_cid);
+                            }
+                        }
+                    }
+                }
+                cm.reachable_cids = reachable;
+            }
+        }
+
+        let mut imonitor_helper: Option<IMonitorSynthCtx> = None;
+
+        for fi in 0..orig_func_count {
+            let fid = FuncId::new(fi as u32);
+            if all_monitor_fids.contains(&fid) {
+                continue;
+            }
+            let caller_cid = links
+                .func_class(fid)
+                .or_else(|| module.func(fid).map(|fd| fd.class_id))
+                .unwrap_or(ClassId::new(0));
+            let any_dyn_active_for_caller = class_monitors
+                .iter()
+                .any(|cm| cm.is_dyn_active_for(caller_cid));
+            let enclosing_this = match param_binding(module, fid) {
+                ParamBinding::Precise {
+                    this_slot: Some(ts),
+                    ..
+                } => module
+                    .func(fid)
+                    .and_then(|fd| fd.params.get(ts).copied())
+                    .map(|tv| peel_movs_and_hole_checks(module, tv)),
+                _ => None,
+            };
+            let enclosing_owners = func_owner_classes
+                .get(&fid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let ctor_cm_indices: &[usize] = ctor_monitors_by_fid
+                .get(&fid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let ctor_self_this = (!ctor_cm_indices.is_empty())
+                .then_some(enclosing_this)
+                .flatten();
+            let mut ctor_deferred_cms: Vec<usize> = Vec::new();
+            if ctor_self_this.is_some() {
+                for &cm_idx in ctor_cm_indices {
+                    if class_monitors[cm_idx].has_dynamic_path
+                        && !ctor_deferred_cms.contains(&cm_idx)
+                    {
+                        ctor_deferred_cms.push(cm_idx);
+                    }
+                }
+            }
+
+            let blocks = module
+                .func(fid)
+                .map(|fd| fd.blocks.clone())
+                .unwrap_or_default();
+            for b in &blocks {
+                let b = *b;
+                let orig_insts = module
+                    .block(b)
+                    .map(|bb| bb.insts.clone())
+                    .unwrap_or_default();
+                #[derive(Clone, Copy)]
+                struct MonitorHookTarget {
+                    root_v: ValueId,
+                    cm_idx: usize,
+                    prop_sym_opt: Option<Sym>,
+                    stored_val: ValueId,
+                }
+
+                let mut hooks_to_emit: Vec<(InstId, Vec<MonitorHookTarget>)> = Vec::new();
+                for &iid in &orig_insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::StoreProp {
+                            object: obj_v,
+                            name: prop_sym,
+                            value: stored_val,
+                        }
+                        | Op::StoreOwnPropName {
+                            object: obj_v,
+                            name: prop_sym,
+                            value: stored_val,
+                            ..
+                        } => {
+                            let obj_v = *obj_v;
+                            let prop_sym = *prop_sym;
+                            let stored_val = *stored_val;
+
+                            if !any_dyn_active_for_caller && !watched_leaf_syms.contains(&prop_sym)
+                            {
+                                continue;
+                            }
+
+                            let mut targets: Vec<MonitorHookTarget> = Vec::new();
+                            for (cm_idx, cm) in class_monitors.iter().enumerate() {
+                                let mut candidate_roots: Vec<ValueId> = Vec::new();
+                                if cm.is_dyn_active_for(caller_cid) {
+                                    candidate_roots.push(obj_v);
+                                }
+                                for path in &cm.watched_paths {
+                                    if path.is_empty() {
+                                        continue;
+                                    }
+                                    if monitor_seg_matches(module, prop_sym, path[0])
+                                        && !candidate_roots.contains(&obj_v)
+                                    {
+                                        candidate_roots.push(obj_v);
+                                    }
+                                    if path.len() >= 2
+                                        && let Some(&last_seg) = path.last()
+                                        && monitor_seg_matches(module, prop_sym, last_seg)
+                                        && let Some(root_v) = walk_load_prop_chain(
+                                            module,
+                                            obj_v,
+                                            &path[..path.len() - 1],
+                                        )
+                                        && !candidate_roots.contains(&root_v)
+                                    {
+                                        candidate_roots.push(root_v);
+                                    }
+                                }
+
+                                for root_v in candidate_roots {
+                                    if cm.ctor_fid == fid
+                                        && ctor_self_this.is_some_and(|tv| {
+                                            peel_movs(module, root_v) == peel_movs(module, tv)
+                                                || peel_movs_and_hole_checks(module, root_v) == tv
+                                        })
+                                    {
+                                        if !is_const_primitive_val(module, stored_val)
+                                            && !ctor_deferred_cms.contains(&cm_idx)
+                                        {
+                                            ctor_deferred_cms.push(cm_idx);
+                                        }
+                                        continue;
+                                    }
+                                    if self.receiver_is_unrelated_to_class(
+                                        module,
+                                        &super_map,
+                                        enclosing_this,
+                                        enclosing_owners,
+                                        root_v,
+                                        cm.cls_site,
+                                    ) {
+                                        continue;
+                                    }
+                                    if !targets
+                                        .iter()
+                                        .any(|t| t.root_v == root_v && t.cm_idx == cm_idx)
+                                    {
+                                        targets.push(MonitorHookTarget {
+                                            root_v,
+                                            cm_idx,
+                                            prop_sym_opt: Some(prop_sym),
+                                            stored_val,
+                                        });
+                                    }
+                                }
+                            }
+
+                            if !targets.is_empty() {
+                                hooks_to_emit.push((iid, targets));
+                            }
+                        }
+                        Op::StorePropDyn { object: obj_v, .. }
+                        | Op::StoreOwnPropDyn { object: obj_v, .. } => {
+                            if let Some(tv) = ctor_self_this
+                                && (peel_movs(module, *obj_v) == peel_movs(module, tv)
+                                    || peel_movs_and_hole_checks(module, *obj_v) == tv)
+                            {
+                                for &cm_idx in ctor_cm_indices {
+                                    if !ctor_deferred_cms.contains(&cm_idx) {
+                                        ctor_deferred_cms.push(cm_idx);
+                                    }
+                                }
+                            }
+                        }
+                        Op::Call {
+                            callee,
+                            this,
+                            args,
+                            kind: CallKind::Direct | CallKind::Dynamic,
+                        } if args.len() >= 2 => {
+                            let pcal = peel_movs_and_hole_checks(module, *callee);
+                            let Some(ValueDef::Inst(liid)) = module.value(pcal).map(|v| v.def)
+                            else {
+                                continue;
+                            };
+                            let Some(Op::LoadProp {
+                                object: recv_obj,
+                                name: mname_sym,
+                            }) = module.inst(liid).map(|i| &i.op)
+                            else {
+                                continue;
+                            };
+                            if !matches!(
+                                module.sym.resolve(*mname_sym),
+                                Some("initParam" | "updateParam")
+                            ) {
+                                continue;
+                            }
+                            if this.is_some_and(|t| {
+                                peel_movs_and_hole_checks(module, t)
+                                    != peel_movs_and_hole_checks(module, *recv_obj)
+                            }) {
+                                continue;
+                            }
+                            let root_v = this.unwrap_or(*recv_obj);
+                            let key_arg = args[0];
+                            let stored_val = args[1];
+                            let key_sym_opt = const_string_sym(module, key_arg);
+                            let mut targets: Vec<MonitorHookTarget> = Vec::new();
+                            for (cm_idx, cm) in class_monitors.iter().enumerate() {
+                                let matches_key = cm.is_dyn_active_for(caller_cid)
+                                    || match key_sym_opt {
+                                        Some(ks) => cm.watched_paths.iter().any(|p| {
+                                            p.first().is_some_and(|&s0| {
+                                                monitor_seg_matches(module, ks, s0)
+                                            })
+                                        }),
+                                        None => !cm.watched_paths.is_empty(),
+                                    };
+                                if !matches_key {
+                                    continue;
+                                }
+                                if self.receiver_is_unrelated_to_class(
+                                    module,
+                                    &super_map,
+                                    enclosing_this,
+                                    enclosing_owners,
+                                    root_v,
+                                    cm.cls_site,
+                                ) {
+                                    continue;
+                                }
+                                if !targets
+                                    .iter()
+                                    .any(|t| t.root_v == root_v && t.cm_idx == cm_idx)
+                                {
+                                    targets.push(MonitorHookTarget {
+                                        root_v,
+                                        cm_idx,
+                                        prop_sym_opt: key_sym_opt,
+                                        stored_val,
+                                    });
+                                }
+                            }
+                            if !targets.is_empty() {
+                                hooks_to_emit.push((iid, targets));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                for (hook_iid, targets) in hooks_to_emit {
+                    let hctx = ensure_imonitor_synth_ctx(module, &mut imonitor_helper);
+                    let mut new_insts = Vec::new();
+                    for MonitorHookTarget {
+                        root_v,
+                        cm_idx,
+                        prop_sym_opt,
+                        stored_val,
+                    } in targets
+                    {
+                        let cm = &class_monitors[cm_idx];
+                        let mut val_inputs: Vec<ValueId> = Vec::new();
+                        if let Some(prop_sym) = prop_sym_opt {
+                            let matches_leaf = cm.has_dynamic_path
+                                || cm.watched_paths.iter().any(|p| {
+                                    p.last().is_some_and(|&ls| {
+                                        monitor_seg_matches(module, prop_sym, ls)
+                                    })
+                                });
+                            if matches_leaf {
+                                val_inputs.push(stored_val);
+                            }
+                            for path in &cm.watched_paths {
+                                if path.len() >= 2 && monitor_seg_matches(module, prop_sym, path[0])
+                                {
+                                    let leaves = load_watched_path_vals(
+                                        module,
+                                        b,
+                                        stored_val,
+                                        &path[1..],
+                                        &mut new_insts,
+                                    );
+                                    for lv in leaves {
+                                        if !val_inputs.contains(&lv) {
+                                            val_inputs.push(lv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if val_inputs.is_empty() {
+                            val_inputs.push(stored_val);
+                        }
+                        let mon_arg = build_imonitor_arg_for_vals(
+                            module,
+                            b,
+                            &val_inputs,
+                            &hctx,
+                            &mut new_insts,
+                        );
+                        emit_synth_monitor_call(
+                            module,
+                            b,
+                            root_v,
+                            cm.synth_sym,
+                            mon_arg,
+                            &mut self.v2_synthetic_monitor_calls,
+                            &mut new_insts,
+                        );
+                    }
+                    if let Some(bb) = module.block_mut(b)
+                        && let Some(pos) = bb.insts.iter().position(|&x| x == hook_iid)
+                    {
+                        bb.insts.splice((pos + 1)..(pos + 1), new_insts);
+                    }
+                }
+            }
+
+            if !ctor_deferred_cms.is_empty()
+                && let Some(this_v) = ctor_self_this
+            {
+                // Inside a monitored class constructor, invoke its synthetic prototype monitor
+                // hooks before `Op::Return` so all sibling fields are initialized first and
+                // watched properties initialized on `this` populate `IMonitor.value()?.now`.
+                for b in blocks {
+                    let is_ret = module
+                        .block(b)
+                        .and_then(|bb| bb.insts.last().copied())
+                        .and_then(|li| module.inst(li))
+                        .is_some_and(|i| matches!(i.op, Op::Return { .. }));
+                    if !is_ret {
+                        continue;
+                    }
+                    let hctx = ensure_imonitor_synth_ctx(module, &mut imonitor_helper);
+                    let insert_idx = block_before_terminator_pos(module, b);
+                    let mut new_insts = Vec::new();
+                    for &cm_idx in &ctor_deferred_cms {
+                        let cm = &class_monitors[cm_idx];
+                        let mut loaded_vals: Vec<ValueId> = Vec::new();
+                        for path in &cm.watched_paths {
+                            for lv in
+                                load_watched_path_vals(module, b, this_v, path, &mut new_insts)
+                            {
+                                if !loaded_vals.contains(&lv) {
+                                    loaded_vals.push(lv);
+                                }
+                            }
+                        }
+                        let mon_arg = build_imonitor_arg_for_vals(
+                            module,
+                            b,
+                            &loaded_vals,
+                            &hctx,
+                            &mut new_insts,
+                        );
+                        emit_synth_monitor_call(
+                            module,
+                            b,
+                            this_v,
+                            cm.synth_sym,
+                            mon_arg,
+                            &mut self.v2_synthetic_monitor_calls,
+                            &mut new_insts,
+                        );
+                    }
+                    if let Some(bb) = module.block_mut(b) {
+                        let pos = insert_idx.min(bb.insts.len());
+                        bb.insts.splice(pos..pos, new_insts);
+                    }
+                }
+            }
+        }
+
+        // Attach unique synthetic prototype methods (`__erek_v2_mon$<cls>$<fid>`) onto
+        // each `@ObservedV2` class's `prototype` right after `cls_site` so both
+        // `ClassHierarchyIndex` and Rung-2 PTA filter monitor dispatches by receiver type.
+        let proto_sym = module.sym.intern("prototype");
+        let mut proto_attach_by_cls: BTreeMap<InstId, (BlockId, Vec<InstId>)> = BTreeMap::new();
+        for cm in &class_monitors {
+            let entry = proto_attach_by_cls
+                .entry(cm.cls_site)
+                .or_insert_with(|| (cm.cls_block, Vec::new()));
+            let out = &mut entry.1;
+            let proto_v = alloc_detached_inst_val(
+                module,
+                cm.cls_block,
+                Op::LoadProp {
+                    object: cm.cls_val,
+                    name: proto_sym,
+                },
+                out,
+            );
+            let def_fn_v = alloc_detached_inst_val(
+                module,
+                cm.cls_block,
+                Op::DefineFunc {
+                    body: cm.monitor_fid,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+                out,
+            );
+            let clos_v = alloc_detached_inst_val(
+                module,
+                cm.cls_block,
+                Op::AllocClosure { func: def_fn_v },
+                out,
+            );
+            let _ = alloc_detached_inst_void(
+                module,
+                cm.cls_block,
+                Op::StoreProp {
+                    object: proto_v,
+                    name: cm.synth_sym,
+                    value: clos_v,
+                },
+                out,
+            );
+        }
+        for (cls_site, (cls_block, attach_insts)) in proto_attach_by_cls {
+            if let Some(bb) = module.block_mut(cls_block)
+                && let Some(pos) = bb.insts.iter().position(|&x| x == cls_site)
+            {
+                bb.insts.splice((pos + 1)..(pos + 1), attach_insts);
+            }
+        }
+    }
+
+    fn mark_global_stored_classes(
+        &self,
+        module: &Module,
+        stored_val: ValueId,
+        mark: &mut impl FnMut(InstId),
+    ) {
+        let pv = peel_movs_and_hole_checks(module, stored_val);
+        if let Some(cs) = self
+            .val_cls
+            .get(&stored_val)
+            .or_else(|| self.val_cls.get(&pv))
+        {
+            for &c in cs {
+                mark(c);
+            }
+        }
+        if let Some(ValueDef::Inst(def_iid)) = module.value(pv).map(|v| v.def)
+            && let Some(Op::Call {
+                callee,
+                kind: CallKind::New | CallKind::NewSpread,
+                ..
+            }) = module.inst(def_iid).map(|i| &i.op)
+        {
+            let pcal = peel_movs_and_hole_checks(module, *callee);
+            if let Some(cs) = self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal)) {
+                for &c in cs {
+                    mark(c);
+                }
+            }
+        }
+    }
+
+    fn collect_class_ownership_maps(
+        &self,
+        module: &Module,
+    ) -> (HashMap<InstId, Vec<InstId>>, HashMap<FuncId, Vec<InstId>>) {
+        let mut super_map: HashMap<InstId, Vec<InstId>> = HashMap::new();
+        let mut func_owners: HashMap<FuncId, Vec<InstId>> = HashMap::new();
+        let push_owner = |map: &mut HashMap<FuncId, Vec<InstId>>, fid: FuncId, cls_site: InstId| {
+            let list = map.entry(fid).or_default();
+            if !list.contains(&cls_site) {
+                list.push(cls_site);
+            }
+        };
+
+        for fd in &module.functions {
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            push_owner(&mut func_owners, cls.ctor, iid);
+                            if let Some(hv) = cls.heritage {
+                                let phv = peel_movs_and_hole_checks(module, hv);
+                                if let Some(sups) =
+                                    self.val_cls.get(&hv).or_else(|| self.val_cls.get(&phv))
+                                {
+                                    super_map.insert(iid, sups.clone());
+                                }
+                            }
+                            if let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members)
+                            {
+                                for &cid in items {
+                                    if let Some(Const::MethodRef { func: mfid, .. }) =
+                                        module.consts.get(cid)
+                                    {
+                                        push_owner(&mut func_owners, *mfid, iid);
+                                    }
+                                }
+                            }
+                        }
+                        Op::DefineMethod { object, func, .. }
+                        | Op::StoreProp {
+                            object,
+                            value: func,
+                            ..
+                        }
+                        | Op::StoreOwnPropName {
+                            object,
+                            value: func,
+                            ..
+                        } => {
+                            let pobj = peel_movs_and_hole_checks(module, *object);
+                            if let Some(&owner_cls) = self
+                                .proto_to_cls
+                                .get(object)
+                                .or_else(|| self.proto_to_cls.get(&pobj))
+                                && let Some(mfid) = peel_callable_func(module, *func)
+                            {
+                                push_owner(&mut func_owners, mfid, owner_cls);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for acc in &self.define_property_accessors {
+            for mfid in [acc.getter, acc.setter].into_iter().flatten() {
+                push_owner(&mut func_owners, mfid, acc.class_site);
+            }
+        }
+        for (&(cls_site, _), fids) in &self.define_property_methods {
+            for &mfid in fids {
+                push_owner(&mut func_owners, mfid, cls_site);
+            }
+        }
+        (super_map, func_owners)
+    }
+
+    fn receiver_is_unrelated_to_class(
+        &self,
+        module: &Module,
+        super_map: &HashMap<InstId, Vec<InstId>>,
+        enclosing_this: Option<ValueId>,
+        enclosing_owners: &[InstId],
+        root_v: ValueId,
+        target_cls_site: InstId,
+    ) -> bool {
+        if is_global_obj_val(module, root_v) {
+            return true;
+        }
+        let proot = peel_movs_and_hole_checks(module, root_v);
+        match module.value(proot).map(|v| v.def) {
+            Some(ValueDef::Const(_)) => true,
+            Some(ValueDef::Param(_)) => {
+                if enclosing_this == Some(proot) && !enclosing_owners.is_empty() {
+                    !enclosing_owners
+                        .iter()
+                        .any(|&oc| cls_matches_or_subclasses(oc, target_cls_site, super_map))
+                } else {
+                    false
+                }
+            }
+            Some(ValueDef::Inst(def_iid)) => match module.inst(def_iid).map(|i| &i.op) {
+                Some(
+                    Op::AllocObject { .. }
+                    | Op::AllocArray { .. }
+                    | Op::AllocRegExp { .. }
+                    | Op::AllocClosure { .. }
+                    | Op::DefineFunc { .. }
+                    | Op::DefineClass(_)
+                    | Op::DefineSendableClass(_)
+                    | Op::LoadGlobalObject
+                    | Op::LoadConst(_),
+                ) => true,
+                Some(Op::Call {
+                    callee,
+                    kind: CallKind::New | CallKind::NewSpread,
+                    ..
+                }) => {
+                    let pcal = peel_movs_and_hole_checks(module, *callee);
+                    if let Some(cs) = self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal))
+                        && !cs.is_empty()
+                    {
+                        !cs.iter()
+                            .any(|&c| cls_matches_or_subclasses(c, target_cls_site, super_map))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            Some(ValueDef::ExceptionParam(_)) | None => false,
+        }
+    }
+}
+
+fn is_const_primitive_val(module: &Module, val: ValueId) -> bool {
+    let pv = peel_movs_and_hole_checks(module, val);
+    let cid = match module.value(pv).map(|v| v.def) {
+        Some(ValueDef::Const(c)) => c,
+        Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+            Some(Op::LoadConst(c)) => *c,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    matches!(
+        module.consts.get(cid),
+        Some(
+            Const::Undefined
+                | Const::Null
+                | Const::Hole
+                | Const::Bool(_)
+                | Const::Int8(_)
+                | Const::Int32(_)
+                | Const::Int64(_)
+                | Const::UInt64(_)
+                | Const::Number(_)
+                | Const::String(_)
+                | Const::BigInt(_)
+        )
+    )
+}
+
+pub(crate) fn monitor_seg_matches(module: &Module, prop_sym: Sym, expected_sym: Sym) -> bool {
+    if prop_sym == expected_sym {
+        return true;
+    }
+    let (Some(ps), Some(es)) = (
+        module.sym.resolve(prop_sym),
+        module.sym.resolve(expected_sym),
+    ) else {
+        return false;
+    };
+    ps.strip_prefix("__ob_").unwrap_or(ps) == es.strip_prefix("__ob_").unwrap_or(es)
+}
+
+#[derive(Clone, Copy)]
+struct IMonitorSynthCtx {
+    helper_fid: FuncId,
+    empty_shape: erek_ir::ConstId,
+    now_sym: Sym,
+    before_sym: Sym,
+    imonitor_val_sym: Sym,
+    value_sym: Sym,
+}
+
+fn ensure_imonitor_synth_ctx(
+    module: &mut Module,
+    cached: &mut Option<IMonitorSynthCtx>,
+) -> IMonitorSynthCtx {
+    if let Some(ctx) = *cached {
+        return ctx;
+    }
+    if module.classes.is_empty() {
+        let dsym = module.sym.intern("L_GLOBAL;");
+        module
+            .classes
+            .push(erek_ir::module::ClassData::new(dsym, dsym));
+    }
+    let owner_cid = ClassId::new(0);
+    let fname = module.sym.intern(OHOS_V2_IMONITOR_VALUE_FUNC);
+    let imonitor_val_sym = module.sym.intern(OHOS_V2_IMONITOR_VAL_PROP);
+    let now_sym = module.sym.intern("now");
+    let before_sym = module.sym.intern("before");
+    let value_sym = module.sym.intern("value");
+    let empty_shape = module.consts.push(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+
+    let helper_fid = FuncId::new(module.functions.len() as u32);
+    let mut fd = erek_ir::FunctionData::new(owner_cid, fname, FunctionKind::Function);
+    fd.modifiers |= erek_ir::Modifiers::STATIC;
+    let bid = BlockId::new(module.blocks.len() as u32);
+    module.blocks.push(erek_ir::Block::default());
+    fd.blocks.push(bid);
+
+    // Standard 4-slot JS frame: `(func, newTarget, this, path)`.
+    let mut params = Vec::with_capacity(4);
+    for idx in 0..4u16 {
+        let vid = ValueId::new(module.values.len() as u32);
+        module.values.push(Value {
+            def: ValueDef::Param(idx),
+            ty: Ty::Any,
+        });
+        params.push(vid);
+    }
+    let this_param = params[2];
+    fd.params = params;
+    module.functions.push(fd);
+    module.classes[owner_cid.index()].methods.push(helper_fid);
+
+    let mut body_insts = Vec::new();
+    let val_v = alloc_detached_inst_val(
+        module,
+        bid,
+        Op::LoadProp {
+            object: this_param,
+            name: imonitor_val_sym,
+        },
+        &mut body_insts,
+    );
+    let _ = alloc_detached_inst_void(
+        module,
+        bid,
+        Op::Return { value: Some(val_v) },
+        &mut body_insts,
+    );
+    if let Some(bb) = module.block_mut(bid) {
+        bb.insts = body_insts;
+    }
+
+    let ctx = IMonitorSynthCtx {
+        helper_fid,
+        empty_shape,
+        now_sym,
+        before_sym,
+        imonitor_val_sym,
+        value_sym,
+    };
+    *cached = Some(ctx);
+    ctx
+}
+
+fn load_watched_path_vals(
+    module: &mut Module,
+    b: BlockId,
+    start_v: ValueId,
+    path: &[Sym],
+    out: &mut Vec<InstId>,
+) -> Vec<ValueId> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let mut cur_vals = vec![start_v];
+    for &seg_sym in path {
+        let mut cand_syms = vec![seg_sym];
+        if let Some(raw) = module.sym.resolve(seg_sym) {
+            let base = raw.strip_prefix("__ob_").unwrap_or(raw);
+            if let Some(s) = module.sym.get(base)
+                && !cand_syms.contains(&s)
+            {
+                cand_syms.push(s);
+            }
+            if let Some(s) = module.sym.get(&format!("__ob_{base}"))
+                && !cand_syms.contains(&s)
+            {
+                cand_syms.push(s);
+            }
+        }
+        let mut next_vals = Vec::with_capacity(cur_vals.len() * cand_syms.len());
+        for &cv in &cur_vals {
+            for &csym in &cand_syms {
+                let lv = alloc_detached_inst_val(
+                    module,
+                    b,
+                    Op::LoadProp {
+                        object: cv,
+                        name: csym,
+                    },
+                    out,
+                );
+                next_vals.push(lv);
+            }
+        }
+        cur_vals = next_vals;
+    }
+    cur_vals
+}
+
+fn build_imonitor_arg_for_vals(
+    module: &mut Module,
+    b: BlockId,
+    vals: &[ValueId],
+    hctx: &IMonitorSynthCtx,
+    out: &mut Vec<InstId>,
+) -> ValueId {
+    let val_obj = alloc_detached_inst_val(
+        module,
+        b,
+        Op::AllocObject {
+            shape: hctx.empty_shape,
+        },
+        out,
+    );
+    for &sv in vals {
+        let _ = alloc_detached_inst_void(
+            module,
+            b,
+            Op::StoreProp {
+                object: val_obj,
+                name: hctx.now_sym,
+                value: sv,
+            },
+            out,
+        );
+        let _ = alloc_detached_inst_void(
+            module,
+            b,
+            Op::StoreProp {
+                object: val_obj,
+                name: hctx.before_sym,
+                value: sv,
+            },
+            out,
+        );
+    }
+    let mon_arg = alloc_detached_inst_val(
+        module,
+        b,
+        Op::AllocObject {
+            shape: hctx.empty_shape,
+        },
+        out,
+    );
+    let _ = alloc_detached_inst_void(
+        module,
+        b,
+        Op::StoreProp {
+            object: mon_arg,
+            name: hctx.imonitor_val_sym,
+            value: val_obj,
+        },
+        out,
+    );
+    let fn_v = alloc_detached_inst_val(
+        module,
+        b,
+        Op::DefineFunc {
+            body: hctx.helper_fid,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        out,
+    );
+    let _ = alloc_detached_inst_void(
+        module,
+        b,
+        Op::StoreProp {
+            object: mon_arg,
+            name: hctx.value_sym,
+            value: fn_v,
+        },
+        out,
+    );
+    mon_arg
+}
+
+fn walk_load_prop_chain(module: &Module, mut cur: ValueId, prefix_segs: &[Sym]) -> Option<ValueId> {
+    for &seg in prefix_segs.iter().rev() {
+        let pcur = peel_movs_and_hole_checks(module, cur);
+        let ValueDef::Inst(liid) = module.value(pcur)?.def else {
+            return None;
+        };
+        let Op::LoadProp { object, name } = &module.inst(liid)?.op else {
+            return None;
+        };
+        if !monitor_seg_matches(module, *name, seg) {
+            return None;
+        }
+        cur = *object;
+    }
+    Some(cur)
+}
+
+fn cls_matches_or_subclasses(
+    candidate_cls: InstId,
+    target_cls: InstId,
+    super_map: &HashMap<InstId, Vec<InstId>>,
+) -> bool {
+    if candidate_cls == target_cls {
+        return true;
+    }
+    let mut work = vec![candidate_cls];
+    let mut visited = Vec::with_capacity(8);
+    visited.push(candidate_cls);
+    while let Some(cur) = work.pop() {
+        if let Some(sups) = super_map.get(&cur) {
+            for &s in sups {
+                if s == target_cls {
+                    return true;
+                }
+                if visited.len() < 32 && !visited.contains(&s) {
+                    visited.push(s);
+                    work.push(s);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn emit_synth_monitor_call(
+    module: &mut Module,
+    b: BlockId,
+    root_v: ValueId,
+    synth_sym: Sym,
+    mon_arg: ValueId,
+    synthetic_calls: &mut HashSet<InstId>,
+    out: &mut Vec<InstId>,
+) {
+    let mfn_v = alloc_detached_inst_val(
+        module,
+        b,
+        Op::LoadProp {
+            object: root_v,
+            name: synth_sym,
+        },
+        out,
+    );
+    let (call_iid, _) = alloc_detached_inst_val_id(
+        module,
+        b,
+        Op::Call {
+            callee: mfn_v,
+            this: Some(root_v),
+            args: vec![mon_arg],
+            kind: CallKind::Dynamic,
+        },
+        out,
+    );
+    synthetic_calls.insert(call_iid);
+}
+
+fn block_before_terminator_pos(module: &Module, b: BlockId) -> usize {
+    let Some(bb) = module.block(b) else {
+        return 0;
+    };
+    let Some(&last_iid) = bb.insts.last() else {
+        return 0;
+    };
+    if module.inst(last_iid).is_some_and(|i| i.op.is_terminator()) {
+        bb.insts.len().saturating_sub(1)
+    } else {
+        bb.insts.len()
+    }
+}
+
+fn alloc_detached_inst_val_id(
+    m: &mut Module,
+    b: BlockId,
+    op: Op,
+    out: &mut Vec<InstId>,
+) -> (InstId, ValueId) {
+    let iid = InstId::new(m.insts.len() as u32);
+    let vid = ValueId::new(m.values.len() as u32);
+    m.insts.push(Inst {
+        op,
+        result: Some(vid),
+        block: b,
+        loc: None,
+    });
+    m.values.push(Value {
+        def: ValueDef::Inst(iid),
+        ty: Ty::Any,
+    });
+    out.push(iid);
+    (iid, vid)
+}
+
+fn alloc_detached_inst_val(m: &mut Module, b: BlockId, op: Op, out: &mut Vec<InstId>) -> ValueId {
+    alloc_detached_inst_val_id(m, b, op, out).1
+}
+
+fn alloc_detached_inst_void(m: &mut Module, b: BlockId, op: Op, out: &mut Vec<InstId>) -> InstId {
+    let iid = InstId::new(m.insts.len() as u32);
+    m.insts.push(Inst {
+        op,
+        result: None,
+        block: b,
+        loc: None,
+    });
+    out.push(iid);
+    iid
+}

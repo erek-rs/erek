@@ -19,11 +19,11 @@ use rayon::prelude::*;
 use crate::consts::{render_pool_string, render_sym_string, sym_str};
 use crate::emit::{
     BatchLimits, DecompileExtension, DecompileStats, EmitOptions, Emitter, ExportLocalIndex,
-    ORPHAN_SCAN_BATCH, PreparedFunc, accumulate_decompile_stats, collect_orphans_for_funcs,
-    consumed_functions_cached, emit_esm_imports, func_may_have_orphan_lexenv,
-    index_has_fallback_module_slot, module_facing_name, next_bounded_top_batch_split_cached,
-    orphan_lexenv_names_in_func, precompute_func_inst_weights, prepare_func, prepare_func_only,
-    try_extend_batch_funcs_split_cached,
+    ORPHAN_SCAN_BATCH, OrphanScopeTable, PreparedFunc, accumulate_decompile_stats,
+    collect_orphans_for_funcs, collect_root_init_decls, consumed_functions_cached,
+    emit_esm_imports, func_may_have_orphan_lexenv, index_has_fallback_module_slot,
+    module_facing_name, next_bounded_top_batch_split_cached, precompute_func_inst_weights,
+    prepare_func_only, try_extend_batch_funcs_split_cached,
 };
 use crate::legalize::{Legalizer, sanitize};
 use crate::names::{DecompileIndex, module_slot_fallback};
@@ -485,13 +485,21 @@ where
     // Group all functions and top-level unconsumed functions by `ClassId`.
     let mut class_all_funcs: HashMap<ClassId, Vec<FuncId>> = HashMap::new();
     let mut class_funcs: HashMap<ClassId, Vec<FuncId>> = HashMap::new();
+    let mut unwrapped_inits: BTreeSet<FuncId> = BTreeSet::new();
+    let ext_unwraps_init = !opts.call_entry && opts.extension.is_some();
     for (fi, fdata) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
         class_all_funcs.entry(fdata.class_id).or_default().push(fid);
         if !consumed.contains(&fid) {
             class_funcs.entry(fdata.class_id).or_default().push(fid);
+            if ext_unwraps_init
+                && (fdata.role.is_module_init() || sym_str(module, fdata.name) == "func_main_0")
+            {
+                unwrapped_inits.insert(fid);
+            }
         }
     }
+    let orphan_scope_table = OrphanScopeTable::build(module, &index, &consumed, &unwrapped_inits);
 
     // Plan output paths for all non-synthetic records first so cross-record
     // internal imports can resolve to exact relative paths.
@@ -663,13 +671,98 @@ where
 
         let batch_plans = &planned[batch_start..batch_end];
         let mut batch_prepared: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+        let mut batch_ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl> = BTreeMap::new();
         let mut batch_orphans: HashMap<ClassId, BTreeSet<String>> = HashMap::new();
 
         if single_oversized {
             let cid = batch_plans[0].cid;
             if let Some(all_fids) = class_all_funcs.get(&cid) {
-                let orphans =
-                    collect_orphans_for_funcs(module, &index, all_fids, has_fallback_slot);
+                let rec_inits: Vec<FuncId> = all_fids
+                    .iter()
+                    .copied()
+                    .filter(|f| {
+                        unwrapped_inits.contains(f)
+                            || ((opts.ts || opts.extension.is_some())
+                                && !consumed.contains(f)
+                                && module.func(*f).is_some_and(|fd| {
+                                    fd.role.is_module_init()
+                                        || sym_str(module, fd.name) == "func_main_0"
+                                }))
+                    })
+                    .collect();
+                let mut orphans = BTreeSet::new();
+                let mut covered = BTreeSet::new();
+                if !rec_inits.is_empty() {
+                    let mut w = 0usize;
+                    let _ = try_extend_batch_funcs_split_cached(
+                        module,
+                        &index.const_method_refs,
+                        &inst_weights,
+                        &rec_inits,
+                        &mut covered,
+                        &mut w,
+                        None,
+                        &record_entries,
+                    );
+                    let mut init_prep: BTreeMap<FuncId, PreparedFunc> = covered
+                        .par_iter()
+                        .map(|&fid| {
+                            (
+                                fid,
+                                prepare_func_only(
+                                    module,
+                                    Some(&index),
+                                    fid,
+                                    !consumed.contains(&fid),
+                                ),
+                            )
+                        })
+                        .collect();
+                    crate::folds::desugar_hbc_v1_coroutines(module, &mut init_prep);
+                    crate::folds::desugar_lexical_this_and_new_target(
+                        module,
+                        &index.const_method_refs,
+                        &mut init_prep,
+                    );
+                    if opts.ts || opts.extension.is_some() {
+                        batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
+                            module,
+                            &index.const_method_refs,
+                            &mut init_prep,
+                        ));
+                    }
+                    let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
+                    for &ifid in &rec_inits {
+                        if unwrapped_inits.contains(&ifid)
+                            && let Some(p) = init_prep.get(&ifid)
+                        {
+                            init_decls.insert(ifid, collect_root_init_decls(p));
+                        }
+                    }
+                    let empty = HashSet::new();
+                    for (&fid, p) in &init_prep {
+                        if module.func(fid).map(|fd| fd.class_id) == Some(cid) {
+                            let root = orphan_scope_table.top_emitted_ancestor(module, &index, fid);
+                            let rd = init_decls.get(&root).unwrap_or(&empty);
+                            orphans.extend(
+                                orphan_scope_table.orphans_in_prepared_func(module, &index, p, rd),
+                            );
+                        }
+                    }
+                    batch_prepared = init_prep;
+                }
+                let rem_fids: Vec<FuncId> = all_fids
+                    .iter()
+                    .copied()
+                    .filter(|f| !covered.contains(f))
+                    .collect();
+                orphans.extend(collect_orphans_for_funcs(
+                    module,
+                    &index,
+                    &orphan_scope_table,
+                    &rem_fids,
+                    has_fallback_slot,
+                ));
                 if !orphans.is_empty() {
                     batch_orphans.insert(cid, orphans);
                 }
@@ -698,35 +791,50 @@ where
                 }
             }
 
-            type BatchPrepItem = (FuncId, PreparedFunc, Option<(ClassId, BTreeSet<String>)>);
-            let prepared_and_orphans: Vec<BatchPrepItem> = emit_fids
+            let prepared_items: Vec<(FuncId, PreparedFunc)> = emit_fids
                 .into_par_iter()
                 .map(|fid| {
                     let top_level = !consumed.contains(&fid);
-                    let owner_cid = module.func(fid).map(|fd| fd.class_id);
-                    let need_orphans = owner_cid.is_some_and(|c| batch_cids.contains(&c))
-                        && func_may_have_orphan_lexenv(module, fid, &index, has_fallback_slot);
-                    if let Some(cid) = owner_cid
-                        && need_orphans
-                    {
-                        let (pre, orphans) = prepare_func(module, Some(&index), fid, top_level);
-                        (fid, pre, Some((cid, orphans)))
-                    } else {
-                        let pre = prepare_func_only(module, Some(&index), fid, top_level);
-                        (fid, pre, None)
-                    }
+                    (fid, prepare_func_only(module, Some(&index), fid, top_level))
                 })
                 .collect();
 
-            for (fid, pre, maybe_orphans) in prepared_and_orphans {
-                batch_prepared.insert(fid, pre);
-                if let Some((cid, orphans)) = maybe_orphans
-                    && !orphans.is_empty()
-                {
+            batch_prepared.extend(prepared_items);
+            crate::folds::desugar_hbc_v1_coroutines(module, &mut batch_prepared);
+            crate::folds::desugar_lexical_this_and_new_target(
+                module,
+                &index.const_method_refs,
+                &mut batch_prepared,
+            );
+            if opts.ts || opts.extension.is_some() {
+                batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
+                    module,
+                    &index.const_method_refs,
+                    &mut batch_prepared,
+                ));
+            }
+
+            let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
+            for &ifid in &unwrapped_inits {
+                if let Some(p) = batch_prepared.get(&ifid) {
+                    init_decls.insert(ifid, collect_root_init_decls(p));
+                }
+            }
+            let empty_decls = HashSet::new();
+            for (&fid, pre) in &batch_prepared {
+                let Some(cid) = module.func(fid).map(|fd| fd.class_id) else {
+                    continue;
+                };
+                if !batch_cids.contains(&cid) {
+                    continue;
+                }
+                let root = orphan_scope_table.top_emitted_ancestor(module, &index, fid);
+                let rd = init_decls.get(&root).unwrap_or(&empty_decls);
+                let orphans = orphan_scope_table.orphans_in_prepared_func(module, &index, pre, rd);
+                if !orphans.is_empty() {
                     batch_orphans.entry(cid).or_default().extend(orphans);
                 }
             }
-            crate::folds::desugar_hbc_v1_coroutines(module, &mut batch_prepared);
 
             for chunk in extra_orphan_fids.chunks(ORPHAN_SCAN_BATCH) {
                 let extra: Vec<(ClassId, BTreeSet<String>)> = chunk
@@ -734,7 +842,8 @@ where
                     .filter_map(|&fid| {
                         let cid = module.func(fid)?.class_id;
                         let rf = recover_func_with_index(module, fid, &index);
-                        let orphans = orphan_lexenv_names_in_func(&rf);
+                        let orphans =
+                            orphan_scope_table.orphans_in_recovered_func(module, &index, &rf);
                         (!orphans.is_empty()).then_some((cid, orphans))
                     })
                     .collect();
@@ -799,9 +908,12 @@ where
                 current_kind: FunctionKind::Function,
                 class_depth: 0,
                 hoisted: BTreeSet::new(),
+                module_predecls: BTreeSet::new(),
                 prepared: std::mem::take(&mut batch_prepared),
                 emitting_funcs: HashSet::new(),
                 sugar_components: HashMap::new(),
+                ts_enums: std::mem::take(&mut batch_ts_enums),
+                active_ts_decorators: BTreeMap::new(),
                 split_rewrite: Some(SplitRequireContext {
                     module,
                     my_idx,
@@ -834,6 +946,7 @@ where
                 policy,
             );
             batch_prepared = std::mem::take(&mut em.prepared);
+            batch_ts_enums = std::mem::take(&mut em.ts_enums);
             let file_stats = em.stats;
             accumulate_decompile_stats(&mut total_stats, &file_stats);
             on_file(SplitFile {
@@ -1077,29 +1190,38 @@ fn emit_single_record(
         }
     }
     for g in &globals {
+        em.module_predecls.insert(g.clone());
         out.push_str(&format!("var {g};\n"));
     }
     for g in record_globals.difference(&globals) {
+        em.module_predecls.insert(g.clone());
         out.push_str(&format!("let {g};\n"));
     }
 
-    // 3. Per-record local module-slot predeclarations (never duplicating `import` locals
-    //    or top-level extension declarations!).
+    // 3. Per-record local module-slot predeclarations (never duplicating `import` locals,
+    //    hoisted module-stored `enum`s, or top-level extension declarations!).
     let mut suppressed_lets = BTreeSet::new();
-    if !opts.call_entry
-        && let Some(ext) = opts.extension.as_deref()
-    {
+    let ext_unwraps_init = !opts.call_entry && opts.extension.is_some();
+    if opts.ts || opts.extension.is_some() {
+        let ts_enums = std::mem::take(&mut em.ts_enums);
         for &f in top_funcs {
             if module.func(f).is_some_and(|fd| {
                 fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
             }) {
                 let pre = em.peek_prepared(f, true);
-                suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
+                if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
+                    suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
+                    suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                        &pre.body, &ts_enums,
+                    ));
+                } else {
+                    suppressed_lets.extend(crate::ts_enum::collect_root_module_stored_enum_names(
+                        &pre.body, &ts_enums,
+                    ));
+                }
             }
         }
-        if chunk_top_funcs {
-            em.prepared.clear();
-        }
+        em.ts_enums = ts_enums;
     }
     for sname in &suppressed_lets {
         em.fn_names.reserve(sname);
@@ -1113,6 +1235,7 @@ fn emit_single_record(
             .unwrap_or_else(|| module_slot_fallback(*s));
         em.fn_names.reserve(&name);
         if declared_locals.insert(name.clone()) {
+            em.module_predecls.insert(name.clone());
             out.push_str(&format!("let {name};\n"));
         }
     }
@@ -1136,6 +1259,7 @@ fn emit_single_record(
                     && declared_locals.insert(local.clone())
                 {
                     em.fn_names.reserve(&local);
+                    em.module_predecls.insert(local.clone());
                     out.push_str(&format!("let {local};\n"));
                 }
             }
@@ -1145,12 +1269,19 @@ fn emit_single_record(
     // 4. Orphan lexical-slot predeclarations scoped to this record.
     for name in orphan_names {
         em.fn_names.reserve(&name);
-        out.push_str(&format!("let {name}; /* orphan lexenv slot (G1) */\n"));
+        if !declared_locals.contains(&name)
+            && !globals.contains(&name)
+            && !record_globals.contains(&name)
+        {
+            em.module_predecls.insert(name.clone());
+            out.push_str(&format!("let {name}; /* orphan lexenv slot (G1) */\n"));
+        }
     }
 
     // 5. Top-level functions of this record.
     let mut entry_call: Option<String> = None;
     if chunk_top_funcs {
+        let mut pre_prepared_inits = std::mem::take(&mut em.prepared);
         let owned_cache;
         let method_refs = match em.index {
             Some(idx) => &idx.const_method_refs,
@@ -1171,15 +1302,44 @@ fn emit_single_record(
             );
             let chunk = &top_funcs[cursor..cursor + take];
             cursor += take;
-            let prepared_batch: Vec<(FuncId, PreparedFunc)> = batch_fids
-                .into_par_iter()
-                .map(|fid| {
-                    let top_level = !consumed.contains(&fid);
-                    (fid, prepare_func_only(module, em.index, fid, top_level))
-                })
-                .collect();
-            em.prepared = prepared_batch.into_iter().collect();
+            let mut reused_batch: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+            let mut to_prepare: Vec<FuncId> = Vec::with_capacity(batch_fids.len());
+            for fid in batch_fids {
+                let top_level = !consumed.contains(&fid);
+                if let Some(pre) = pre_prepared_inits.remove(&fid) {
+                    if pre.top_level == top_level {
+                        reused_batch.insert(fid, pre);
+                        continue;
+                    }
+                    pre_prepared_inits.insert(fid, pre);
+                }
+                to_prepare.push(fid);
+            }
+            if !to_prepare.is_empty() {
+                let prepared_batch: Vec<(FuncId, PreparedFunc)> = to_prepare
+                    .into_par_iter()
+                    .map(|fid| {
+                        let top_level = !consumed.contains(&fid);
+                        (fid, prepare_func_only(module, em.index, fid, top_level))
+                    })
+                    .collect();
+                reused_batch.extend(prepared_batch);
+            }
+            em.prepared = reused_batch;
             crate::folds::desugar_hbc_v1_coroutines(module, &mut em.prepared);
+            crate::folds::desugar_lexical_this_and_new_target(
+                module,
+                method_refs,
+                &mut em.prepared,
+            );
+            if opts.ts || opts.extension.is_some() {
+                em.ts_enums
+                    .extend(crate::ts_enum::desugar_ts_enums_in_batch(
+                        module,
+                        method_refs,
+                        &mut em.prepared,
+                    ));
+            }
 
             for &f in chunk {
                 if let Some(ext) = opts.extension.as_deref() {

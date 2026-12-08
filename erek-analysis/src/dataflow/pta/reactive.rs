@@ -53,6 +53,13 @@ pub(super) enum ReactiveCallHandler {
         call_site: InstId,
         caller_ctx: PackedCtx,
     },
+    /// Array-iteration callback whose formal `0` receives an element wrapper object
+    /// `{ [wrap_field]: element }`.
+    WrappedElemGenerator {
+        call_site: InstId,
+        caller_ctx: PackedCtx,
+        wrap_field: Sym,
+    },
     /// Deferred `IDataSource` method dispatch (`getData`, `totalCount`,
     /// `registerDataChangeListener`, `unregisterDataChangeListener`) bound to `recv_obj`.
     InvokeDataSourceMethod {
@@ -131,6 +138,9 @@ impl<'m> Pta<'m> {
         }
         self.note_loc_accessor_funcs(loc, getter, setter);
         let is_new_key = !self.loc_accessors.contains_key(&(loc, prop));
+        if is_new_key {
+            self.loc_accessor_props.entry(loc).or_default().push(prop);
+        }
         let entry = self
             .loc_accessors
             .entry((loc, prop))
@@ -1178,6 +1188,46 @@ impl<'m> Pta<'m> {
                     _ => {}
                 }
             }
+            ReactiveCallHandler::WrappedElemGenerator {
+                call_site,
+                caller_ctx,
+                wrap_field,
+            } => {
+                let elem_ptr =
+                    Ptr::Field(ObjLoc::Site(call_site, caller_ctx), Slot::Named(wrap_field));
+                match o {
+                    Obj::Unknown | Obj::GlobalThis => {
+                        if self.call_unknown.insert((call_site, caller_ctx)) {
+                            self.stats.call_sites_partial += 1;
+                            self.activate_incomplete_call_targets(call_site, caller_ctx);
+                        }
+                        self.register_deferred(elem_ptr, Handler::TaintEscape);
+                    }
+                    Obj::Site { callable, .. } if callable.is_some() => {
+                        if let Some(gen_fid) = callable.to_opt() {
+                            let wrap_obj = Obj::Site {
+                                site: call_site,
+                                ctx: caller_ctx,
+                                callable: PackedFunc::NONE,
+                                keyed: false,
+                            };
+                            self.wire_reactive_callback_deferred(
+                                handler_id,
+                                o,
+                                call_site,
+                                caller_ctx,
+                                o,
+                                gen_fid,
+                                ReactiveThis::None,
+                                ReactiveArg0::Obj(wrap_obj),
+                                None,
+                                true,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
             ReactiveCallHandler::InvokeDataSourceMethod {
                 call_site,
                 caller_ctx,
@@ -1704,6 +1754,18 @@ impl<'m> Pta<'m> {
                             }),
                         );
                     }
+                    ViewRenderCall::Callbacks { cbs } => {
+                        for cb in cbs.iter().copied() {
+                            self.materialize_const_callable(cb, iid, ctx);
+                            self.register(
+                                local(cb),
+                                Handler::ReactiveCall(ReactiveCallHandler::InvokeCallback0 {
+                                    call_site: iid,
+                                    caller_ctx: ctx,
+                                }),
+                            );
+                        }
+                    }
                     ViewRenderCall::ForEachUpdate { arr, generators } => {
                         let item_ptr = Ptr::Field(ObjLoc::Site(iid, ctx), Slot::ReactiveCellVal);
                         self.register(
@@ -1720,6 +1782,33 @@ impl<'m> Pta<'m> {
                                 Handler::ReactiveCall(ReactiveCallHandler::DataSourceGenerator {
                                     call_site: iid,
                                     caller_ctx: ctx,
+                                }),
+                            );
+                        }
+                    }
+                    ViewRenderCall::ForEachWrappedUpdate {
+                        arr,
+                        wrap_field,
+                        generators,
+                    } => {
+                        let wrap_loc = ObjLoc::Site(iid, ctx);
+                        let elem_ptr = Ptr::Field(wrap_loc, Slot::Named(wrap_field));
+                        self.note_bucket(wrap_loc, Slot::Named(wrap_field));
+                        self.register(
+                            local(arr),
+                            Handler::Load {
+                                result: elem_ptr,
+                                read: Read::Index,
+                            },
+                        );
+                        for gen_v in generators.iter().copied() {
+                            self.materialize_const_callable(gen_v, iid, ctx);
+                            self.register(
+                                local(gen_v),
+                                Handler::ReactiveCall(ReactiveCallHandler::WrappedElemGenerator {
+                                    call_site: iid,
+                                    caller_ctx: ctx,
+                                    wrap_field,
                                 }),
                             );
                         }
@@ -1855,7 +1944,7 @@ impl<'m> Pta<'m> {
     /// heap object (`w.<wrapper_op>`, reactive view SDK methods on confirmed
     /// component instances, `subscriber registry.Get()` `.delete` / `.id__`,
     /// `DataChangeListener` stub methods, or reading an unset non-builtin property
-    /// on untainted plain `AllocObject`s).
+    /// on untainted plain `AllocObject`s or `ForEachWrappedUpdate` wrapper sites).
     pub(super) fn should_skip_empty_load_unknown(&self, result: Ptr) -> bool {
         let Ptr::Local(r_vid, ctx) = result else {
             return false;
@@ -1947,10 +2036,18 @@ impl<'m> Pta<'m> {
                             site, ctx: obj_ctx, ..
                         } => {
                             let loc = ObjLoc::Site(site, obj_ctx);
-                            matches!(
+                            (matches!(
                                 self.module.inst(site).map(|i| &i.op),
                                 Some(Op::AllocObject { .. })
-                            ) && !self.tainted_locs.contains(&loc)
+                            ) || self.reactive.view_render_call(site).is_some_and(
+                                |vrc| match vrc {
+                                    ViewRenderCall::ForEachWrappedUpdate { .. } => true,
+                                    ViewRenderCall::ObserveComponent { .. }
+                                    | ViewRenderCall::IfElseBranch { .. }
+                                    | ViewRenderCall::Callbacks { .. }
+                                    | ViewRenderCall::ForEachUpdate { .. } => false,
+                                },
+                            )) && !self.tainted_locs.contains(&loc)
                                 && !self.loc_accessors.contains_key(&(loc, *name))
                                 && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
                                     b.contains(&Slot::Named(*name)) || b.contains(&Slot::Dynamic)

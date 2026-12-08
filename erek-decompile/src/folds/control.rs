@@ -303,6 +303,11 @@ pub(in crate::folds) fn ftok_def_names(toks: &[FTok]) -> Vec<String> {
                 }
                 push(rest);
             }
+            Leaf::ObjDestructure { keys, .. } => {
+                for (_, target) in keys {
+                    push(target);
+                }
+            }
             _ => {}
         }
     }
@@ -431,6 +436,12 @@ pub(in crate::folds) fn canon_tok(t: &mut FTok, map: &std::collections::HashMap<
                 canon_name(target, map);
             }
             canon_name(rest, map);
+        }
+        Leaf::ObjDestructure { obj, keys, .. } => {
+            canon_expr(obj, map);
+            for (_, target) in keys {
+                canon_name(target, map);
+            }
         }
         Leaf::Decl { name, value, .. } => {
             canon_name(name, map);

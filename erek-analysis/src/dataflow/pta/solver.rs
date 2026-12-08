@@ -160,8 +160,17 @@ pub(super) struct Pta<'m> {
     pub(super) mega_storage_direct_objs_seen: [DetHashSet<Obj>; StorageCanaryGroup::COUNT],
     /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..64`).
     pub(super) mega_storage_locs: [BTreeMap<ObjLoc, Obj>; StorageCanaryGroup::VIEW_COUNT],
+    /// Per-view inverted postings: `prop -> BTreeSet<ObjLoc>` for named slots, getters, and bridges.
+    pub(super) mega_view_by_named_prop:
+        [DetHashMap<Sym, BTreeSet<ObjLoc>>; StorageCanaryGroup::VIEW_COUNT],
+    /// Per-view `ObjLoc`s owning `Slot::Dynamic` in `buckets`.
+    pub(super) mega_view_dynamic_locs: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
+    /// Per-view `ObjLoc`s owning `Slot::Index` in `buckets`.
+    pub(super) mega_view_index_locs: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
     /// Reverse 64-bit membership mask (`1u64 << view_idx`) for `O(1)` bucket/accessor re-arming.
     pub(super) mega_loc_membership: DetHashMap<ObjLoc, u64>,
+    /// Mega-canary `ObjLoc`s directly associated with a `DefineClass` site (`inst_classes` or `class_sites`).
+    pub(super) mega_class_dep_locs: DetHashMap<InstId, BTreeSet<ObjLoc>>,
     pub(super) mega_storage_has_global_this: [bool; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_downstream_views: [u64; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_upstream_groups: [u32; StorageCanaryGroup::COUNT],
@@ -169,6 +178,8 @@ pub(super) struct Pta<'m> {
     pub(super) mega_storage_wrapper_gets: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_named_loads:
         [BTreeMap<Sym, BTreeSet<(u32, Ptr)>>; StorageCanaryGroup::VIEW_COUNT],
+    /// Numeric `Sym` keys currently present in `mega_storage_named_loads[vi]` (`N20`-sorted).
+    pub(super) mega_storage_numeric_load_props: [BTreeSet<Sym>; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_index_loads: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
     pub(super) mega_storage_tainted: [bool; StorageCanaryGroup::COUNT],
     pub(super) mega_storage_activated: [bool; StorageCanaryGroup::COUNT],
@@ -188,10 +199,14 @@ pub(super) struct Pta<'m> {
     pub(super) ctor_class_sites: DetHashMap<FuncId, Vec<InstId>>,
     /// Internal superclass `DefineClass` link (`sub_site -> super_site`).
     pub(super) class_super_sites: DetHashMap<InstId, InstId>,
+    /// Reverse subclass `DefineClass` adjacency (`super_site -> Vec<sub_site>`).
+    pub(super) class_sub_sites: DetHashMap<InstId, Vec<InstId>>,
     /// Constructed instance `ObjLoc` → `DefineClass` sites (`#97`).
     pub(super) inst_classes: DetHashMap<ObjLoc, BTreeSet<InstId>>,
     /// Attached non-bridge `(getter, setter)` pairs on `(ObjLoc, prop)` (`#97`).
     pub(super) loc_accessors: DetHashMap<(ObjLoc, Sym), (Option<FuncId>, Option<FuncId>)>,
+    /// Compact reverse index of `prop` keys attached to `ObjLoc` in `loc_accessors`.
+    pub(super) loc_accessor_props: DetHashMap<ObjLoc, Vec<Sym>>,
     /// Property names referenced by any class accessor or constant `DefineGetterSetterByValue`.
     pub(super) accessor_props: DetHashSet<Sym>,
     /// Sorted subset of `accessor_props` satisfying `is_numeric_prop_sym` (`N20`).
@@ -761,13 +776,18 @@ impl<'m> Pta<'m> {
             mega_storage_direct_objs: std::array::from_fn(|_| Vec::new()),
             mega_storage_direct_objs_seen: std::array::from_fn(|_| DetHashSet::default()),
             mega_storage_locs: std::array::from_fn(|_| BTreeMap::new()),
+            mega_view_by_named_prop: std::array::from_fn(|_| DetHashMap::default()),
+            mega_view_dynamic_locs: std::array::from_fn(|_| BTreeSet::new()),
+            mega_view_index_locs: std::array::from_fn(|_| BTreeSet::new()),
             mega_loc_membership: DetHashMap::default(),
+            mega_class_dep_locs: DetHashMap::default(),
             mega_storage_has_global_this: [false; StorageCanaryGroup::VIEW_COUNT],
             mega_storage_downstream_views: [0; StorageCanaryGroup::VIEW_COUNT],
             mega_storage_upstream_groups: [0; StorageCanaryGroup::COUNT],
             mega_storage_wrappers: std::array::from_fn(|_| BTreeSet::new()),
             mega_storage_wrapper_gets: std::array::from_fn(|_| BTreeSet::new()),
             mega_storage_named_loads: std::array::from_fn(|_| BTreeMap::new()),
+            mega_storage_numeric_load_props: std::array::from_fn(|_| BTreeSet::new()),
             mega_storage_index_loads: std::array::from_fn(|_| BTreeSet::new()),
             mega_storage_tainted: [false; StorageCanaryGroup::COUNT],
             mega_storage_activated: [false; StorageCanaryGroup::COUNT],
@@ -783,8 +803,10 @@ impl<'m> Pta<'m> {
             ctor_class_activations: DetHashMap::default(),
             ctor_class_sites,
             class_super_sites: DetHashMap::default(),
+            class_sub_sites: DetHashMap::default(),
             inst_classes: DetHashMap::default(),
             loc_accessors: DetHashMap::default(),
+            loc_accessor_props: DetHashMap::default(),
             accessor_props,
             numeric_accessor_props,
             named_loads_by_loc: DetHashMap::default(),
@@ -1633,7 +1655,16 @@ impl<'m> Pta<'m> {
                                 .push(FireStep::Fire(sst_id, Obj::Proto(sub_super_static)));
 
                             if self.class_sites.contains(&base_site) {
-                                self.class_super_sites.insert(sub_site, base_site);
+                                let prev_super = self.class_super_sites.insert(sub_site, base_site);
+                                let subs = self.class_sub_sites.entry(base_site).or_default();
+                                if !subs.contains(&sub_site) {
+                                    subs.push(sub_site);
+                                }
+                                if prev_super != Some(base_site)
+                                    && !self.mega_class_dep_locs.is_empty()
+                                {
+                                    self.rearm_mega_storage_class_super_deferred(sub_site);
+                                }
                                 let base_proto_loc = ObjLoc::ClassProto(base_site, base_ctx);
                                 let pr_id = self.handlers.len() as u32;
                                 self.handlers.push((

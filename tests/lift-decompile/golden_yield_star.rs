@@ -106,20 +106,15 @@ function func_main_0() {
 };
   let log = [];
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const outer$1 = outer;
-  const v127 = outer$1();
+  const v127 = outer();
   for (const value of v127) {
     /* iterator-cleanup try/catch folded into for-of's implicit cleanup (ECMA-262 §14.7.5) */
     /* try region 2: the protected range cuts a structured region (es2abc ranges are bytecode-contiguous, not structure-aligned) — the try body is placed at the cut boundary */
-    const log$1 = log;
-    const push = log$1.push;
-    push.call(log$1, value);
+    log.push(value);
     continue;
   }
   const print$1 = print;
-  const log$2 = log;
-  const join = log$2.join;
-  const v160 = join.call(log$2, ",");
+  const v160 = log.join(",");
   print$1(v160);
   return;
 }
@@ -146,20 +141,15 @@ function func_main_0() {
 };
   let log = [];
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const outer$1 = outer;
-  const v101 = outer$1();
+  const v101 = outer();
   for (const value of v101) {
     /* iterator-cleanup try/catch folded into for-of's implicit cleanup (ECMA-262 §14.7.5) */
     /* try region 2: the protected range cuts a structured region (es2abc ranges are bytecode-contiguous, not structure-aligned) — the try body is placed at the cut boundary */
-    const log$1 = log;
-    const push = log$1.push;
-    push.call(log$1, value);
+    log.push(value);
     continue;
   }
   const print$1 = print;
-  const log$2 = log;
-  const join = log$2.join;
-  const v134 = join.call(log$2, ",");
+  const v134 = log.join(",");
   print$1(v134);
   return;
 }
@@ -187,8 +177,7 @@ function func_main_0() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
   yield "before";
   const Error$1 = Error;
-  const v26 = new Error$1("delegated-boom");
-  throw v26;
+  throw new Error$1("delegated-boom");
   /* unreachable */
 };
   outer = function* ___outer() {
@@ -199,41 +188,24 @@ function func_main_0() {
   yield "after";
   return undefined;
 };
-  const outer$1 = outer;
-  const v119 = outer$1();
-  let it = v119;
+  let it = outer();
   let log = [];
   try {
     /* try region 0: the handler continuation (the try's join) is nested below the protected run in the region tree — the unprotected tail is hoisted out of the try body to after the try/catch (the VM's PC-range dispatch rejoins there) */
-    const it$1 = it;
-    const next = it$1.next;
-    const v124 = next.call(it$1);
+    const v124 = it.next();
     v125 = v124;
     while (true) {
       var v125; /* phi */
-      const done = v125.done;
-      if (done) {
-        v130 = false;
-      } else {
-        v130 = true;
-      }
-      var v130; /* phi */
+      const v130 = v125.done ? false : true;
       if (!v130) {
         break;
       }
-      const log$1 = log;
-      const push = log$1.push;
-      const value = v125.value;
-      push.call(log$1, value);
-      const it$2 = it;
-      const next$1 = it$2.next;
-      const v141 = next$1.call(it$2);
+      log.push(v125.value);
+      const v141 = it.next();
       v125 = v141;
       continue;
     }
-    const log$2 = log;
-    const push$1 = log$2.push;
-    push$1.call(log$2, "completed");
+    log.push("completed");
   } catch (e) {
     const log$3 = log;
     const push$2 = log$3.push;
@@ -242,9 +214,7 @@ function func_main_0() {
     push$2.call(log$3, v150 + message);
   }
   const print$1 = print;
-  const log$4 = log;
-  const join = log$4.join;
-  const v160 = join.call(log$4, ",");
+  const v160 = log.join(",");
   print$1(v160);
   return;
 }
@@ -346,12 +316,10 @@ fn golden_yield_star_delegate_async_main_for_await() {
     /* rethrow-only try/catch dissolved (semantic no-op) */
     /* iterator-cleanup try/catch folded into for-of's implicit cleanup (ECMA-262 §14.7.5) */
     /* try region 2: the protected range cuts a structured region (es2abc ranges are bytecode-contiguous, not structure-aligned) — the try body is placed at the cut boundary */
-    const push = v8.push;
-    push.call(v8, value);
+    v8.push(value);
   }
   const print$1 = print;
-  const join = v8.join;
-  const v53 = join.call(v8, ",");
+  const v53 = v8.join(",");
   print$1(v53);
   return undefined;
 "#;

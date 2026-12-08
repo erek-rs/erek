@@ -38,6 +38,7 @@
 
 pub mod classfold;
 pub mod consts;
+pub mod decorators;
 pub mod dump;
 pub mod emit;
 pub mod expr;
@@ -50,6 +51,7 @@ pub mod split;
 pub(crate) mod split_records;
 pub mod structure;
 pub mod sugar;
+pub(crate) mod ts_enum;
 
 pub use emit::{
     DecompileExtension, DecompileStats, DecompiledModule, EmitOptions, Emitter, PreparedFunc,

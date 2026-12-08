@@ -181,8 +181,7 @@ fn g03_emit_single_quasi() {
   const v6 = [];
   v6[0.0] = v1; /*own*/
   v6[1.0] = v2; /*own*/
-  const v9 = ((_=>_)`a`);
-  return v9;
+  return ((_=>_)`a`);
 }
 "#;
     assert_eq!(got, want);
@@ -219,8 +218,7 @@ fn g04_emit_multi_part() {
   const v9 = [];
   v9[0.0] = v1; /*own*/
   v9[1.0] = v2; /*own*/
-  const v12 = ((_=>_)`a${0}b`);
-  return v12;
+  return ((_=>_)`a${0}b`);
 }
 "#;
     assert_eq!(got, want);
@@ -286,7 +284,7 @@ fn g06_emit_tagged_call() {
     let d = decompile_module(&m, &EmitOptions::default());
     assert!(d.stats.fallback_comments.is_empty());
     assert!(
-        d.text.contains("const v15 = p1`a${3.0}b`;"),
+        d.text.contains("return p1`a${3.0}b`;"),
         "tagged template call folded cleanly without identity-tag wrapper:\n{}",
         d.text
     );
@@ -328,7 +326,7 @@ fn g07_emit_string_raw_shape() {
     let d = decompile_module(&m, &EmitOptions::default());
     assert!(d.stats.fallback_comments.is_empty());
     assert!(
-        d.text.contains("const v12 = p1.raw`a\\nb`;"),
+        d.text.contains("return p1.raw`a\\nb`;"),
         "method-form tagged template folded cleanly without .call or identity-tag wrapper:\n{}",
         d.text
     );

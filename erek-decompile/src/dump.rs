@@ -767,6 +767,64 @@ fn dump_expr_into(root: &Expr, out: &mut String) {
                         push_comma_exprs(&mut tasks, operands);
                     }
                 }
+                Expr::Logical { op, left, right } => {
+                    let sym = match op {
+                        crate::expr::LogicalOp::And => "&&",
+                        crate::expr::LogicalOp::Or => "||",
+                        crate::expr::LogicalOp::Nullish => "??",
+                    };
+                    out.push('(');
+                    tasks.push(DumpTask::Str(")"));
+                    tasks.push(DumpTask::Expr(right));
+                    tasks.push(DumpTask::Owned(format!(" {sym} ")));
+                    tasks.push(DumpTask::Expr(left));
+                }
+                Expr::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    out.push('(');
+                    tasks.push(DumpTask::Str(")"));
+                    tasks.push(DumpTask::Expr(else_expr));
+                    tasks.push(DumpTask::Str(" : "));
+                    tasks.push(DumpTask::Expr(then_expr));
+                    tasks.push(DumpTask::Str(" ? "));
+                    tasks.push(DumpTask::Expr(cond));
+                }
+                Expr::OptionalChain { base, steps } => {
+                    out.push('(');
+                    tasks.push(DumpTask::Str(")"));
+                    for st in steps.iter().rev() {
+                        match st {
+                            crate::expr::OptionalStep::PropName {
+                                optional,
+                                name,
+                                dot_legal,
+                            } => {
+                                let pfx = if *optional { "?." } else { "." };
+                                let s = if *dot_legal {
+                                    format!("{pfx}{name}")
+                                } else {
+                                    let bpfx = if *optional { "?.[" } else { "[" };
+                                    format!("{bpfx}{}]", crate::consts::render_string(name))
+                                };
+                                tasks.push(DumpTask::Owned(s));
+                            }
+                            crate::expr::OptionalStep::PropDyn { optional, key } => {
+                                tasks.push(DumpTask::Str("]"));
+                                tasks.push(DumpTask::Expr(key));
+                                tasks.push(DumpTask::Str(if *optional { "?.[" } else { "[" }));
+                            }
+                            crate::expr::OptionalStep::Call { optional, args } => {
+                                tasks.push(DumpTask::Str(")"));
+                                push_comma_exprs(&mut tasks, args);
+                                tasks.push(DumpTask::Str(if *optional { "?.(" } else { "(" }));
+                            }
+                        }
+                    }
+                    tasks.push(DumpTask::Expr(base));
+                }
             },
         }
     }

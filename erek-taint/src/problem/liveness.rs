@@ -12,7 +12,7 @@ use erek_ir::{
 use crate::gap;
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::oracle::Oracle;
-use crate::reactive::{ReactiveTaintIndex, is_context_sym};
+use crate::reactive::{ReactiveTaintIndex, is_context_sym, is_scoped_param_sym};
 
 use super::indexes::{ctor_this_of_module, is_global_object};
 use super::{DetHashMap, ParamBinding, ProxyBridgePropIndex, param_binding};
@@ -1023,7 +1023,7 @@ impl FuncAliasLoads {
                         }
                         if let Some(writes) = reactive.channel_write_calls.get(&iid) {
                             for &(csym, val_v) in writes {
-                                if is_context_sym(csym) {
+                                if is_context_sym(csym) || is_scoped_param_sym(csym) {
                                     let pv = peel_movs_fast(module, val_v);
                                     if let Some(ValueDef::Inst(liid)) =
                                         module.value(pv).map(|v| v.def)

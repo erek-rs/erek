@@ -18,6 +18,15 @@ schema_version = 1
 [extra_factory_returns]
 "getContext" = "UIAbilityContext"
 "@ohos.app.ability.common.getContext" = "UIAbilityContext"
+"Repeat" = "Repeat"
+"@ohos.arkui.StateManagement.Repeat" = "Repeat"
+"Repeat.each" = "Repeat"
+"Repeat.template" = "Repeat"
+"Repeat.key" = "Repeat"
+"Repeat.templateId" = "Repeat"
+"Repeat.virtualScroll" = "Repeat"
+"Repeat.totalCount" = "Repeat"
+"Repeat.onMove" = "Repeat"
 
 # Semantic archetypes expanded across `.d.ts` sync, `Promise<T>`, and `AsyncCallback<T>`
 # method overloads in `surface.json`.
@@ -582,4 +591,215 @@ flows = [["param:0", "return"]]
 [[explicit_summaries]]
 name = "ObservedObject.GetRawObject"
 doc = "ArkUI reactive state wrapper; value -> wrapper"
-flows = [["param:0", "return"]]
+flows = [["param:0", "return", true]]
+
+# ArkUI V2 StateManagement (`@ohos.arkui.StateManagement` / `@kit.ArkUI`) & `Repeat`
+[[explicit_summaries]]
+name = "UIUtils.makeObserved"
+doc = "ArkUI V2 UIUtils.makeObserved; target -> observed proxy (alias)"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.UIUtils.makeObserved"
+doc = "ArkUI V2 UIUtils.makeObserved; target -> observed proxy (alias)"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "UIUtils.makeV1Observed"
+doc = "ArkUI V2 UIUtils.makeV1Observed; target -> observed proxy (alias)"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.UIUtils.makeV1Observed"
+doc = "ArkUI V2 UIUtils.makeV1Observed; target -> observed proxy (alias)"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "UIUtils.getTarget"
+doc = "ArkUI V2 UIUtils.getTarget; observed proxy -> raw target (alias)"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.UIUtils.getTarget"
+doc = "ArkUI V2 UIUtils.getTarget; observed proxy -> raw target (alias)"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "UIUtils.makeBinding"
+doc = "ArkUI V2 UIUtils.makeBinding getter callback"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.UIUtils.makeBinding"
+doc = "ArkUI V2 UIUtils.makeBinding getter callback"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "AppStorageV2.connect"
+arity = 2
+doc = "ArkUI V2 AppStorageV2.connect(type, defaultCreator)"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.AppStorageV2.connect"
+arity = 2
+doc = "ArkUI V2 AppStorageV2.connect(type, defaultCreator)"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "AppStorageV2.connect"
+arity = 3
+doc = "ArkUI V2 AppStorageV2.connect(type, key, defaultCreator)"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.AppStorageV2.connect"
+arity = 3
+doc = "ArkUI V2 AppStorageV2.connect(type, key, defaultCreator)"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "AppStorageV2.keys"
+doc = "ArkUI V2 AppStorageV2.keys; primitive key array"
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.AppStorageV2.keys"
+doc = "ArkUI V2 AppStorageV2.keys; primitive key array"
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "AppStorageV2.remove"
+doc = "ArkUI V2 AppStorageV2.remove; void"
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.AppStorageV2.remove"
+doc = "ArkUI V2 AppStorageV2.remove; void"
+
+[[explicit_summaries]]
+name = "PersistenceV2.connect"
+arity = 2
+doc = "ArkUI V2 PersistenceV2.connect(type, defaultCreator)"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.connect"
+arity = 2
+doc = "ArkUI V2 PersistenceV2.connect(type, defaultCreator)"
+spawn_callback = 1
+
+[[explicit_summaries]]
+name = "PersistenceV2.connect"
+arity = 3
+doc = "ArkUI V2 PersistenceV2.connect(type, key, defaultCreator)"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.connect"
+arity = 3
+doc = "ArkUI V2 PersistenceV2.connect(type, key, defaultCreator)"
+spawn_callback = 2
+
+[[explicit_summaries]]
+name = "PersistenceV2.globalConnect"
+doc = "ArkUI V2 PersistenceV2.globalConnect({ type, defaultCreator, defaultSubCreator })"
+prop_callbacks = [[0, "defaultCreator"], [0, "defaultSubCreator"]]
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.globalConnect"
+doc = "ArkUI V2 PersistenceV2.globalConnect({ type, defaultCreator, defaultSubCreator })"
+prop_callbacks = [[0, "defaultCreator"], [0, "defaultSubCreator"]]
+
+[[explicit_summaries]]
+name = "PersistenceV2.notifyOnError"
+doc = "ArkUI V2 PersistenceV2.notifyOnError callback"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.notifyOnError"
+doc = "ArkUI V2 PersistenceV2.notifyOnError callback"
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "PersistenceV2.keys"
+doc = "ArkUI V2 PersistenceV2.keys; primitive key array"
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.keys"
+doc = "ArkUI V2 PersistenceV2.keys; primitive key array"
+returns_primitive = true
+
+[[explicit_summaries]]
+name = "PersistenceV2.remove"
+doc = "ArkUI V2 PersistenceV2.remove; void"
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.remove"
+doc = "ArkUI V2 PersistenceV2.remove; void"
+
+[[explicit_summaries]]
+name = "PersistenceV2.save"
+doc = "ArkUI V2 PersistenceV2.save; void"
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.PersistenceV2.save"
+doc = "ArkUI V2 PersistenceV2.save; void"
+
+[[explicit_summaries]]
+name = "Repeat"
+doc = "ArkUI V2 Repeat(arr) virtualized list builder; arr -> builder"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "@ohos.arkui.StateManagement.Repeat"
+doc = "ArkUI V2 Repeat(arr) virtualized list builder; arr -> builder"
+flows = [["param:0", "return", true]]
+
+[[explicit_summaries]]
+name = "Repeat.each"
+doc = "ArkUI V2 Repeat.each((repeatItem) => ...); arr[*] -> repeatItem"
+flows = [["base", "return", true]]
+spawn_callback = 0
+gap_enters = [["field_any_index", 0], ["base", 0]]
+
+[[explicit_summaries]]
+name = "Repeat.template"
+doc = "ArkUI V2 Repeat.template(type, (repeatItem) => ..., opts); arr[*] -> repeatItem"
+flows = [["base", "return", true]]
+spawn_callback = 1
+gap_enters = [["field_any_index", 0], ["base", 0]]
+
+[[explicit_summaries]]
+name = "Repeat.key"
+doc = "ArkUI V2 Repeat.key((item, index) => ...)"
+flows = [["base", "return", true]]
+spawn_callback = 0
+gap_enters = [["field_any_index", 0], ["base", 0]]
+
+[[explicit_summaries]]
+name = "Repeat.templateId"
+doc = "ArkUI V2 Repeat.templateId((item, index) => ...)"
+flows = [["base", "return", true]]
+spawn_callback = 0
+gap_enters = [["field_any_index", 0], ["base", 0]]
+
+[[explicit_summaries]]
+name = "Repeat.virtualScroll"
+doc = "ArkUI V2 Repeat.virtualScroll(opts); fluent chain"
+flows = [["base", "return", true]]
+
+[[explicit_summaries]]
+name = "Repeat.totalCount"
+doc = "ArkUI V2 Repeat.totalCount(count); fluent chain"
+flows = [["base", "return", true]]
+
+[[explicit_summaries]]
+name = "Repeat.onMove"
+doc = "ArkUI V2 Repeat.onMove(handler); fluent chain"
+flows = [["base", "return", true]]
+spawn_callback = 0
+
+[[explicit_summaries]]
+name = "Repeat.render"
+doc = "ArkUI V2 Repeat.render(isInitialRender); terminal render"

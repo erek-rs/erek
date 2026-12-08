@@ -495,3 +495,150 @@ fn cli_decompile_name_cache_errors_exit_one_without_creating_empty_outputs() {
         );
     }
 }
+
+#[test]
+fn cli_decompile_guard_comments_flag_controls_elided_guard_output() {
+    use clap::Parser;
+    use erek::abc as erek_abc;
+    use erek_abc::isa::{Bytecode, EntityId, Imm};
+    use erek_abc::{AccessFlags, Builder, CodeEntity, Type};
+    use erek_cli::cli::Cli;
+
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let cls = b.add_global_class();
+    let proto = b.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
+    let (code, offsets) = erek_abc::isa::encode(&[
+        Bytecode::Ldai(Imm(0x2a)),
+        Bytecode::ThrowUndefinedifholewithname(placeholder),
+        Bytecode::Return,
+    ])
+    .unwrap();
+    let method = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
+    let s_x = b.add_string("x");
+    b.relocate_code_id(method, offsets[1], 0, CodeEntity::String(s_x))
+        .unwrap();
+    b.deduplicate();
+    let abc = b.finalize().expect("elided-guard .abc must finalize");
+
+    let dir = common::tempdir("decompile-guard-comments");
+    let abc_path = dir.join("modules.abc");
+    std::fs::write(&abc_path, &abc).unwrap();
+
+    // 1) `erek decompile --help` documents `--guard-comments`.
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args(["decompile", "--help"])
+        .output()
+        .expect("spawn erek decompile --help");
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help_stdout.contains("--guard-comments"),
+        "expected --guard-comments in --help:\n{help_stdout}"
+    );
+    assert!(
+        help_stdout
+            .contains("Emit diagnostic /* elided ... */ guard comments in decompiled output"),
+        "expected --guard-comments description in --help:\n{help_stdout}"
+    );
+
+    let body_without_header = |s: &str| -> String {
+        s.lines()
+            .filter(|line| !line.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 2) Default `erek decompile` omits `/* elided ... */` guard comments in emitted code.
+    let plain = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args(["decompile", abc_path.to_str().unwrap()])
+        .output()
+        .expect("spawn erek decompile (default)");
+    assert!(
+        plain.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(plain.stderr.is_empty());
+    let plain_stdout = String::from_utf8(plain.stdout).unwrap();
+    let plain_body = body_without_header(&plain_stdout);
+    assert!(
+        plain_body.contains("function func_main_0(") && plain_body.contains("42"),
+        "expected decompiled body in:\n{plain_stdout}"
+    );
+    assert!(
+        !plain_body.contains("/* elided")
+            && !plain_stdout.contains("/* elided ThrowUndefinedIfHoleWithName"),
+        "default decompile must omit elided guard comments:\n{plain_stdout}"
+    );
+
+    // 3) `erek decompile --guard-comments` emits `/* elided ... */` comments on stdout.
+    let with_guards = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args(["decompile", abc_path.to_str().unwrap(), "--guard-comments"])
+        .output()
+        .expect("spawn erek decompile --guard-comments");
+    assert!(
+        with_guards.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&with_guards.stderr)
+    );
+    assert!(with_guards.stderr.is_empty());
+    let guard_stdout = String::from_utf8(with_guards.stdout).unwrap();
+    let guard_body = body_without_header(&guard_stdout);
+    assert!(
+        guard_body.contains("/* elided")
+            && guard_stdout.contains("/* elided ThrowUndefinedIfHoleWithName"),
+        "--guard-comments must emit elided guard comments:\n{guard_stdout}"
+    );
+
+    // 4) `-o <file>` and `--split-modules -o <dir>` forward `guard_comments` identically.
+    let out_file = dir.join("with_guards.js");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        abc_path.to_str().unwrap(),
+        "--guard-comments",
+        "-o",
+        out_file.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("decompile --guard-comments -o");
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), guard_stdout);
+
+    let split_plain_dir = dir.join("split_plain");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        abc_path.to_str().unwrap(),
+        "--split-modules",
+        "-o",
+        split_plain_dir.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("decompile --split-modules (default)");
+    let split_plain_index = std::fs::read_to_string(split_plain_dir.join("index.js")).unwrap();
+    assert!(
+        !body_without_header(&split_plain_index).contains("/* elided"),
+        "--split-modules default must omit elided guard comments:\n{split_plain_index}"
+    );
+
+    let split_dir = dir.join("split_guards");
+    let cli = Cli::try_parse_from([
+        "erek",
+        "decompile",
+        abc_path.to_str().unwrap(),
+        "--split-modules",
+        "--guard-comments",
+        "-o",
+        split_dir.to_str().unwrap(),
+    ])
+    .unwrap();
+    erek_cli::run(cli).expect("decompile --split-modules --guard-comments");
+    let split_index = std::fs::read_to_string(split_dir.join("index.js")).unwrap();
+    assert!(
+        body_without_header(&split_index).contains("/* elided")
+            && split_index.contains("/* elided ThrowUndefinedIfHoleWithName"),
+        "--split-modules --guard-comments must emit elided guard comments:\n{split_index}"
+    );
+}

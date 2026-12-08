@@ -1046,6 +1046,18 @@ impl<'m> Pta<'m> {
         if self.channel_handle_locs.contains_key(&loc)
             || self.wrapper_locs.contains(&loc)
             || self.reactive.is_channel_api_call(site)
+            || self
+                .reactive
+                .view_render_call(site)
+                .is_some_and(|vrc| match vrc {
+                    crate::callgraph::reactive::ViewRenderCall::ObserveComponent { .. }
+                    | crate::callgraph::reactive::ViewRenderCall::IfElseBranch { .. }
+                    | crate::callgraph::reactive::ViewRenderCall::Callbacks { .. }
+                    | crate::callgraph::reactive::ViewRenderCall::ForEachUpdate { .. }
+                    | crate::callgraph::reactive::ViewRenderCall::ForEachWrappedUpdate { .. } => {
+                        true
+                    }
+                })
             || !self.inst_classes.get(&loc).is_none_or(BTreeSet::is_empty)
         {
             return false;

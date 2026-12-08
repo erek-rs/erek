@@ -65,8 +65,10 @@ pub struct DecompileOptions {
     pub line_anchors: bool,
     /// Append a `func_main_0.call(this);` entry-point call after top-level functions.
     pub call_entry: bool,
-    /// Reconstruct OpenHarmony ArkUI `@Entry` / `@Component struct` & `build()` syntax (`.abc` only).
+    /// Reconstruct OpenHarmony ArkUI `@Entry` / `@Component` / `@ComponentV2 struct` & `build()` syntax (`.abc` only).
     pub arkui: bool,
+    /// Emit diagnostic `/* elided ... */` guard comments (omitted by default in human-facing output).
+    pub guard_comments: bool,
 }
 
 impl From<DecompileOptions> for EmitOptions {
@@ -75,6 +77,7 @@ impl From<DecompileOptions> for EmitOptions {
             line_anchors: o.line_anchors,
             ts: o.ts,
             call_entry: o.call_entry,
+            suppress_elided_comments: !o.guard_comments,
             extension: o.arkui.then(erek_model_ohos::decompile::arkui_extension),
             split_policy: Some(erek_model_ohos::decompile::OHOS_SPLIT_POLICY),
             record_path_map: None,
@@ -113,6 +116,7 @@ pub fn emit_options_for_with_name_cache(
             line_anchors: opts.line_anchors,
             ts: opts.ts,
             call_entry: opts.call_entry,
+            suppress_elided_comments: !opts.guard_comments,
             extension: None,
             split_policy: Some(erek_model_rn::RN_SPLIT_POLICY),
             record_path_map: None,

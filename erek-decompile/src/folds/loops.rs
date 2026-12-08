@@ -726,6 +726,7 @@ pub(in crate::folds) fn match_single_pass_for_in(
                     obj: it_ref,
                     ..
                 },
+            value_id: k_vid,
             ..
         }),
     ] = hdr.as_slice()
@@ -845,11 +846,13 @@ pub(in crate::folds) fn match_single_pass_for_in(
     if subtree_has_continue(body) {
         return None;
     }
+    let mut cloned_body = body.clone();
+    let binding = disambiguate_loop_const_binding(k.clone(), *k_vid, &mut cloned_body);
     Some(SinglePassForIn {
         assign: a,
-        binding: k.clone(),
+        binding,
         obj: obj.as_ref().clone(),
-        body: body.clone(),
+        body: cloned_body,
     })
 }
 
@@ -1309,8 +1312,13 @@ pub(in crate::folds) fn rebuild_loop_body(
                 );
             }
         }
-        let binding = match hdr.last() {
-            Some(Leaf::Raw(Stmt::Declare { name, value, .. })) => {
+        let (binding, binding_vid) = match hdr.last() {
+            Some(Leaf::Raw(Stmt::Declare {
+                name,
+                value,
+                value_id,
+                ..
+            })) => {
                 if let Expr::Iter {
                     op: IterOp::NextPropName,
                     obj,
@@ -1326,7 +1334,7 @@ pub(in crate::folds) fn rebuild_loop_body(
                         value: *it_v,
                     });
                 }
-                name.clone()
+                (name.clone(), *value_id)
             }
             _ => return None,
         };
@@ -1347,6 +1355,7 @@ pub(in crate::folds) fn rebuild_loop_body(
         if nodes_use_any(&out, &folded.extra_internals) {
             return None;
         }
+        let binding = disambiguate_loop_const_binding(binding, binding_vid, &mut out);
         return Some((binding, out));
     }
     let res_name = folded.res_name.clone()?;
@@ -1361,14 +1370,14 @@ pub(in crate::folds) fn rebuild_loop_body(
     // runs tolerated). Under R2-C2, `const x = res.value` sits just
     // before `try_begin` while the rest of the loop body is wrapped in
     // the `IteratorClose` cleanup try.
-    let mut binding: Option<String> = None;
+    let mut binding: Option<(String, ValueId)> = None;
     let mut splice_idx: Option<usize> = None;
     for (bi, n) in out.iter_mut().enumerate() {
         match n {
             SNode::Honest(_) => continue,
             SNode::Stmts(leaves) if leaves.is_empty() => continue,
             SNode::Stmts(leaves) => {
-                if let Some(b) = take_value_declare(leaves, &res_name) {
+                if let Some(b) = take_value_declare_with_id(leaves, &res_name) {
                     binding = Some(b);
                     let empty = leaves.is_empty();
                     let next_idx = if empty {
@@ -1409,7 +1418,7 @@ pub(in crate::folds) fn rebuild_loop_body(
                 // placement) — find the first `Stmts` node.
                 for n2 in tbody.iter_mut() {
                     if let SNode::Stmts(leaves) = n2
-                        && let Some(b) = take_value_declare(leaves, &res_name)
+                        && let Some(b) = take_value_declare_with_id(leaves, &res_name)
                     {
                         binding = Some(b);
                         break;
@@ -1426,7 +1435,7 @@ pub(in crate::folds) fn rebuild_loop_body(
             _ => break,
         }
     }
-    let binding = binding?;
+    let (binding, binding_vid) = binding?;
     if let Some(ti) = splice_idx {
         // Replace the cleanup try with its body (loudly).
         let Some(SNode::Try { body: inner, .. }) = out.get(ti) else {
@@ -1450,6 +1459,7 @@ pub(in crate::folds) fn rebuild_loop_body(
     if nodes_use_any(&out, &internals) {
         return None;
     }
+    let binding = disambiguate_loop_const_binding(binding, binding_vid, &mut out);
     Some((binding, out))
 }
 
@@ -1549,7 +1559,9 @@ pub(in crate::folds) fn subst_temp_in_leaf(l: &mut Leaf, vid: ValueId, replaceme
             }
             _ => {}
         },
-        Leaf::Destructure { obj, .. } => subst_temp_in_expr(obj, vid, replacement),
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+            subst_temp_in_expr(obj, vid, replacement)
+        }
         Leaf::Decl { value: Some(v), .. } => subst_temp_in_expr(v, vid, replacement),
         Leaf::Decl { value: None, .. } => {}
         Leaf::Assign { value, .. } => subst_temp_in_expr(value, vid, replacement),
@@ -1644,23 +1656,274 @@ pub(in crate::folds) fn nodes_declare_or_assign(nodes: &[SNode], name: &str) -> 
 }
 
 /// Take the leading `const v = res.value` declare out of a leaf list.
+#[cfg(test)]
 pub(in crate::folds) fn take_value_declare(
     leaves: &mut Vec<Leaf>,
     res_name: &str,
 ) -> Option<String> {
+    take_value_declare_with_id(leaves, res_name).map(|(name, _)| name)
+}
+
+/// Take the leading `const v = res.value` declare along with its SSA [`ValueId`].
+pub(in crate::folds) fn take_value_declare_with_id(
+    leaves: &mut Vec<Leaf>,
+    res_name: &str,
+) -> Option<(String, ValueId)> {
     match leaves.first() {
         Some(Leaf::Raw(Stmt::Declare {
             name,
             value: Expr::PropName {
                 object, name: prop, ..
             },
+            value_id,
             ..
         })) if prop == "value" && temp_name(object) == Some(res_name) => {
-            let name = name.clone();
+            let out = (name.clone(), *value_id);
             leaves.remove(0);
-            Some(name)
+            Some(out)
         }
         _ => None,
+    }
+}
+
+/// Disambiguate a `for (const <binding> of/in ...)` head binding whenever
+/// `body` also declares or mutates `<binding>` (e.g. `for (let x of arr) { x = ... }`
+/// where debug local names give `"x"` to both the header SSA temp and the
+/// mutable body lexical slot), preventing `const` reassignment `TypeError`s and
+/// `let x = x` self-shadowing TDZ `ReferenceError`s.
+pub(in crate::folds) fn disambiguate_loop_const_binding(
+    binding: String,
+    binding_vid: ValueId,
+    body: &mut [SNode],
+) -> String {
+    if !nodes_bind_or_mutate_name(body, &binding) {
+        return binding;
+    }
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    taken.insert(binding.clone());
+    collect_all_names_in_nodes(body, &mut taken);
+    let base = binding.split('$').next().unwrap_or(&binding);
+    let base = if base.is_empty() { "item" } else { base };
+    let mut idx = 1usize;
+    let fresh = loop {
+        let cand = format!("{base}${idx}");
+        if !taken.contains(&cand) && crate::legalize::is_legal_ident(&cand) {
+            break cand;
+        }
+        idx += 1;
+    };
+    subst_temp_in_nodes(
+        body,
+        binding_vid,
+        &Expr::Temp {
+            value: binding_vid,
+            name: fresh.clone(),
+        },
+    );
+    fresh
+}
+
+fn nodes_bind_or_mutate_name(nodes: &[SNode], target: &str) -> bool {
+    let matches_target = |n: &str| n == target || crate::legalize::sanitize(n) == target;
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        let hit = match l {
+                            Leaf::Decl { name: nm, .. } | Leaf::Assign { target: nm, .. } => {
+                                matches_target(nm)
+                            }
+                            Leaf::Destructure { keys, rest, .. } => {
+                                matches_target(rest) || keys.iter().any(|(_, t)| matches_target(t))
+                            }
+                            Leaf::ObjDestructure { keys, .. } => {
+                                keys.iter().any(|(_, t)| matches_target(t))
+                            }
+                            Leaf::Raw(
+                                Stmt::Declare { name: nm, .. }
+                                | Stmt::PhiDecl { name: nm, .. }
+                                | Stmt::PhiAssign { target: nm, .. }
+                                | Stmt::CatchBind { name: nm }
+                                | Stmt::LexStore { name: nm, .. }
+                                | Stmt::GlobalStore { name: nm, .. }
+                                | Stmt::ModuleStore { name: nm, .. },
+                            ) => matches_target(nm),
+                            _ => false,
+                        };
+                        if hit {
+                            return true;
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::ForOf { binding, body, .. } | SNode::ForIn { binding, body, .. } => {
+                    if matches_target(binding) {
+                        return true;
+                    }
+                    stack.push(body);
+                }
+                SNode::Block(body)
+                | SNode::Labeled { body, .. }
+                | SNode::While { body, .. }
+                | SNode::DoWhile { body, .. } => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches.iter().rev() {
+                        if c.binding.as_deref().is_some_and(matches_target) {
+                            return true;
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+    false
+}
+
+pub(in crate::folds) fn collect_all_names_in_nodes(nodes: &[SNode], out: &mut BTreeSet<String>) {
+    let record_expr = |root: &Expr, out: &mut BTreeSet<String>| {
+        let mut estack = vec![root];
+        while let Some(cur) = estack.pop() {
+            match cur {
+                Expr::Ident(n) | Expr::Temp { name: n, .. } => {
+                    out.insert(n.clone());
+                    out.insert(crate::legalize::sanitize(n));
+                }
+                _ => {}
+            }
+            estack.extend(expr_children(cur));
+        }
+    };
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Decl { name: nm, .. } | Leaf::Assign { target: nm, .. } => {
+                                out.insert(nm.clone());
+                                out.insert(crate::legalize::sanitize(nm));
+                            }
+                            Leaf::Destructure { keys, rest, .. } => {
+                                out.insert(rest.clone());
+                                for (_, t) in keys {
+                                    out.insert(t.clone());
+                                }
+                            }
+                            Leaf::ObjDestructure { keys, .. } => {
+                                for (_, t) in keys {
+                                    out.insert(t.clone());
+                                }
+                            }
+                            Leaf::Raw(
+                                Stmt::Declare { name: nm, .. }
+                                | Stmt::PhiDecl { name: nm, .. }
+                                | Stmt::PhiAssign { target: nm, .. }
+                                | Stmt::CatchBind { name: nm }
+                                | Stmt::LexStore { name: nm, .. }
+                                | Stmt::GlobalStore { name: nm, .. }
+                                | Stmt::ModuleStore { name: nm, .. },
+                            ) => {
+                                out.insert(nm.clone());
+                                out.insert(crate::legalize::sanitize(nm));
+                            }
+                            _ => {}
+                        }
+                        for e in leaf_exprs(l) {
+                            record_expr(e, out);
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    record_expr(cond, out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        record_expr(c, out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    record_expr(cond, out);
+                    stack.push(body);
+                }
+                SNode::ForOf {
+                    binding,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    out.insert(binding.clone());
+                    record_expr(iter, out);
+                    stack.push(body);
+                }
+                SNode::ForIn {
+                    binding, obj, body, ..
+                } => {
+                    out.insert(binding.clone());
+                    record_expr(obj, out);
+                    stack.push(body);
+                }
+                SNode::Block(body) | SNode::Labeled { body, .. } => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches.iter().rev() {
+                        if let Some(b) = &c.binding {
+                            out.insert(b.clone());
+                            out.insert(crate::legalize::sanitize(b));
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    record_expr(disc, out);
+                    for c in cases.iter().rev() {
+                        for t in &c.tests {
+                            record_expr(t, out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
     }
 }
 
@@ -1981,6 +2244,7 @@ pub(in crate::folds) fn walk_cleanup(
                             Leaf::Assign { .. }
                             | Leaf::Decl { .. }
                             | Leaf::Destructure { .. }
+                            | Leaf::ObjDestructure { .. }
                             | Leaf::Raw(
                                 Stmt::StoreProp { .. }
                                 | Stmt::StoreIndex { .. }

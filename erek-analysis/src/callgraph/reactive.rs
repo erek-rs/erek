@@ -358,11 +358,25 @@ pub enum ViewRenderCall {
         /// Branch callback operand.
         cb: ValueId,
     },
+    /// Multi-callback reactive lifecycle/event registration call (`cbs` invoked with primitive/event args).
+    Callbacks {
+        /// Registered callback operands invoked by the host runtime.
+        cbs: Box<[ValueId]>,
+    },
     /// Array iteration update call (`arr` elements passed to `generators`).
     ForEachUpdate {
         /// Source array operand.
         arr: ValueId,
         /// Item/key generator closures.
+        generators: Box<[ValueId]>,
+    },
+    /// Array iteration update call passing a wrapper object `{ [wrap_field]: element }` to `generators`.
+    ForEachWrappedUpdate {
+        /// Source array operand.
+        arr: ValueId,
+        /// Wrapper property symbol holding the yielded array element.
+        wrap_field: Sym,
+        /// Generator closures receiving `{ [wrap_field]: element }` as formal `0`.
         generators: Box<[ValueId]>,
     },
 }

@@ -2414,6 +2414,8 @@ impl<'m> TaintProblem<'m> {
                                 }
 
                                 if let Some(fe) = self.reactive.foreach_update_at(iid) {
+                                    let fe_arr_root =
+                                        crate::names::peel_movs_fast(self.module, fe.arr);
                                     if !raw_callee_hit
                                         && !this_hit
                                         && (in_owner_lex || is_rung2)
@@ -2424,16 +2426,22 @@ impl<'m> TaintProblem<'m> {
                                             .iter()
                                             .all(|f| fe.gen_funcs.contains(f))
                                         && hit_arg_indices.iter().all(|&ai| {
-                                            (ai == 2 || ai == 3) && {
-                                                let fns = crate::gap::resolve_callback_funcs(
-                                                    self.module,
-                                                    &self.oracle.borrow(),
-                                                    args[ai],
-                                                    iid,
-                                                );
-                                                !fns.is_empty()
-                                                    && fns.iter().all(|f| fe.gen_funcs.contains(f))
-                                            }
+                                            let av = args[ai];
+                                            av != fe.arr
+                                                && crate::names::peel_movs_fast(self.module, av)
+                                                    != fe_arr_root
+                                                && {
+                                                    let fns = crate::gap::resolve_callback_funcs(
+                                                        self.module,
+                                                        &self.oracle.borrow(),
+                                                        av,
+                                                        iid,
+                                                    );
+                                                    !fns.is_empty()
+                                                        && fns
+                                                            .iter()
+                                                            .all(|f| fe.gen_funcs.contains(f))
+                                                }
                                         })
                                     {
                                         continue;

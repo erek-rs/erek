@@ -457,6 +457,69 @@ pub enum Expr {
         /// The operand expressions.
         operands: Vec<Expr>,
     },
+    /// Stage-B short-circuit logical / nullish-coalescing expression (`&&`, `||`, `??`).
+    Logical {
+        /// Short-circuit operator.
+        op: LogicalOp,
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand (evaluated conditionally).
+        right: Box<Expr>,
+    },
+    /// Stage-B ternary conditional expression (`cond ? then_expr : else_expr`).
+    Conditional {
+        /// Condition expression.
+        cond: Box<Expr>,
+        /// Consequent expression when `cond` is truthy.
+        then_expr: Box<Expr>,
+        /// Alternate expression when `cond` is falsy.
+        else_expr: Box<Expr>,
+    },
+    /// Stage-B optional chain (`base?.step0.step1(...)`, non-empty `steps` with `steps[0]` optional).
+    OptionalChain {
+        /// Base receiver or callee expression.
+        base: Box<Expr>,
+        /// Non-empty chain steps within a single optional short-circuit scope.
+        steps: Vec<OptionalStep>,
+    },
+}
+
+/// Short-circuit logical or nullish-coalescing operator behind [`Expr::Logical`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LogicalOp {
+    /// Logical AND (`&&`).
+    And,
+    /// Logical OR (`||`).
+    Or,
+    /// Nullish coalescing (`??`).
+    Nullish,
+}
+
+/// One member or call step inside an [`Expr::OptionalChain`].
+pub enum OptionalStep {
+    /// Named property step (`?.name` / `.name`, or `?.["name"]` / `["name"]` when `!dot_legal`).
+    PropName {
+        /// `true` when prefixed with `?.`, `false` for plain `.` / `[...]`.
+        optional: bool,
+        /// Raw property name.
+        name: String,
+        /// Whether `name` is legal in unquoted dot position.
+        dot_legal: bool,
+    },
+    /// Dynamic / indexed property step (`?.[key]` or `[key]`).
+    PropDyn {
+        /// `true` when prefixed with `?.`, `false` for plain `[key]`.
+        optional: bool,
+        /// Key or index expression.
+        key: Box<Expr>,
+    },
+    /// Call step (`?.(args)` or `(args)`).
+    Call {
+        /// `true` when prefixed with `?.`, `false` for plain `(args)`.
+        optional: bool,
+        /// Call arguments in source evaluation order.
+        args: Vec<Expr>,
+    },
 }
 
 /// One entry of a Stage-B folded object literal ([`Expr::ObjectBuild`]).
@@ -563,6 +626,13 @@ impl Expr {
                 _ => 12,
             },
             Expr::PrivateTest { .. } => 12,
+            Expr::Logical { op, .. } => match op {
+                LogicalOp::Nullish => 5,
+                LogicalOp::Or => 6,
+                LogicalOp::And => 7,
+            },
+            Expr::Conditional { .. } => 4,
+            Expr::OptionalChain { .. } => 18,
             Expr::Unary { .. } | Expr::Delete { .. } | Expr::Await { .. } => 17,
             e if e.is_negative_numeric_lit() => 17,
             // `yield`/`yield*` parse as AssignmentExpressions: as the

@@ -478,6 +478,23 @@ pub(super) fn inline_barrier(op: &Op) -> bool {
     }
 }
 
+/// Whether `op` is statically elided to [`Stmt::Elided`] (producing zero
+/// executable JS statements), excluding `AsyncFunctionEnter` when its result
+/// value has live users (checked by [`Recover::is_statically_elided`]).
+pub(super) fn is_statically_elided_inst(module: &Module, func: FuncId, op: &Op) -> bool {
+    elision_reason(op).is_some()
+        && !matches!(
+            op,
+            Op::ThrowConstAssignment { .. } | Op::ThrowIfNotObject { .. }
+        )
+        && !matches!(
+            op,
+            Op::ThrowUndefinedIfHoleWithName { value, .. }
+                | Op::ThrowUndefinedIfHole { value, .. }
+                if provably_hole_in_func(module, func, *value)
+        )
+}
+
 /// A synthetic `new ErrorKind("message")` expression for the
 /// materialized unconditional guards (N74-W4).
 pub(super) fn new_error(kind: &str, message: String) -> Expr {
@@ -999,6 +1016,38 @@ impl<'m> Recover<'m> {
         r
     }
 
+    #[inline]
+    pub(super) fn is_statically_elided(&self, inst: &erek_ir::function::Inst) -> bool {
+        is_statically_elided_inst(self.module, self.func, &inst.op)
+            && !(matches!(inst.op, Op::AsyncFunctionEnter)
+                && inst
+                    .result
+                    .is_some_and(|r| !self.chains.all_users(r).is_empty()))
+    }
+
+    pub(super) fn live_plain_users_of(&self, v: ValueId) -> Vec<InstId> {
+        self.chains
+            .users_of(v)
+            .iter()
+            .copied()
+            .filter(|&uid| {
+                self.module
+                    .inst(uid)
+                    .is_none_or(|uinst| !self.is_statically_elided(uinst))
+            })
+            .collect()
+    }
+
+    #[inline]
+    pub(super) fn has_live_users(&self, v: ValueId) -> bool {
+        !self.chains.phi_users(v).is_empty()
+            || self.chains.users_of(v).iter().any(|&uid| {
+                self.module
+                    .inst(uid)
+                    .is_none_or(|uinst| !self.is_statically_elided(uinst))
+            })
+    }
+
     fn precompute_positions(&mut self) {
         let Some(f) = self.module.func(self.func) else {
             return;
@@ -1014,7 +1063,13 @@ impl<'m> Recover<'m> {
                 let obs = self
                     .module
                     .inst(iid)
-                    .map(|i| inline_barrier(&i.op) as u32)
+                    .map(|i| {
+                        if self.is_statically_elided(i) {
+                            0
+                        } else {
+                            inline_barrier(&i.op) as u32
+                        }
+                    })
                     .unwrap_or(0);
                 prefix.push(prefix[pos] + obs);
             }
@@ -1501,9 +1556,13 @@ impl<'m> Recover<'m> {
                 }
                 // Never inline: phis; observable defs; statement-level
                 // ops (scope markers etc. — handled as statements);
-                // pure SSA environment handles (`GetEnv` / `Mov`) that only
-                // feed `EnvBase::Value(...)`.
-                if inst.op.is_phi() || inline_barrier(&inst.op) || is_statement_op(&inst.op) {
+                // statically elided ops; pure SSA environment handles
+                // (`GetEnv` / `Mov`) that only feed `EnvBase::Value(...)`.
+                if inst.op.is_phi()
+                    || inline_barrier(&inst.op)
+                    || is_statement_op(&inst.op)
+                    || self.is_statically_elided(inst)
+                {
                     continue;
                 }
                 if matches!(inst.op, Op::GetEnv { .. } | Op::Mov { .. })
@@ -1511,7 +1570,7 @@ impl<'m> Recover<'m> {
                 {
                     continue;
                 }
-                let plain = self.chains.users_of(result);
+                let plain = self.live_plain_users_of(result);
                 let phi = self.chains.phi_users(result);
                 if plain.len() + phi.len() != 1 {
                     continue;
@@ -1639,18 +1698,7 @@ impl<'m> Recover<'m> {
                 };
                 eff_of.push(inst.op.effects_in(self.module));
 
-                let is_elided = elision_reason(&inst.op).is_some()
-                    && !matches!(
-                        &inst.op,
-                        Op::ThrowConstAssignment { .. } | Op::ThrowIfNotObject { .. }
-                    )
-                    && !matches!(
-                        &inst.op,
-                        Op::ThrowUndefinedIfHoleWithName { value, .. }
-                            | Op::ThrowUndefinedIfHole { value, .. }
-                            if provably_hole_in_func(self.module, self.func, *value)
-                    );
-                if is_elided {
+                if self.is_statically_elided(inst) {
                     static_skip[pos] = true;
                     continue;
                 }
@@ -1706,7 +1754,7 @@ impl<'m> Recover<'m> {
                         continue;
                     };
                     if !self.inline.contains(&cur_val) && !self.alias.contains_key(&cur_val) {
-                        let dead_pure = self.chains.all_users(cur_val).is_empty()
+                        let dead_pure = !self.has_live_users(cur_val)
                             && inst.op.effects().is_removable_if_unused()
                             && !matches!(inst.op, Op::CopyRestArgs { .. });
                         if !dead_pure {
@@ -1719,7 +1767,7 @@ impl<'m> Recover<'m> {
                     // neither a statement op nor an `alias` passthrough.
                     if !self.alias.contains_key(&cur_val)
                         && self.inline.contains(&cur_val)
-                        && let Some(&use_iid) = self.chains.users_of(cur_val).first()
+                        && let Some(&use_iid) = self.live_plain_users_of(cur_val).first()
                         && let Some(&(ub, upos)) = self.inst_pos.get(&use_iid)
                         && ub == b
                         && upos > pos
@@ -1760,7 +1808,7 @@ impl<'m> Recover<'m> {
                         if !self.inline.contains(&cur_val) {
                             break;
                         }
-                        if let Some(&use_iid) = self.chains.users_of(cur_val).first() {
+                        if let Some(&use_iid) = self.live_plain_users_of(cur_val).first() {
                             if let Some(&(ub, upos)) = self.inst_pos.get(&use_iid)
                                 && ub == b
                             {
@@ -1935,6 +1983,9 @@ impl<'m> Recover<'m> {
                     };
 
                 for (pos, &iid) in inst_ids.iter().enumerate() {
+                    if static_skip[pos] {
+                        continue;
+                    }
                     let Some(inst) = self.module.inst(iid) else {
                         continue;
                     };

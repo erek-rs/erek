@@ -91,9 +91,12 @@ pub(super) fn emitter<'m>(module: &'m Module, opts: &'m EmitOptions) -> Emitter<
         current_kind: FunctionKind::Function,
         class_depth: 0,
         hoisted: BTreeSet::new(),
+        module_predecls: BTreeSet::new(),
         prepared: BTreeMap::new(),
         emitting_funcs: HashSet::new(),
         sugar_components: std::collections::HashMap::new(),
+        ts_enums: BTreeMap::new(),
+        active_ts_decorators: BTreeMap::new(),
         split_rewrite: None,
     }
 }
@@ -1507,8 +1510,7 @@ fn adr26_hermes_frame_abi_and_class_func_roles() {
     assert!(out.stats.fallback_comments.is_empty(), "{}", out.text);
     assert!(
         out.text.contains("function hermesNamed(x, y) {")
-            && out.text.contains("const base = this.base;")
-            && out.text.contains("return base + (x - y);"),
+            && out.text.contains("return this.base + (x - y);"),
         "Hermes named formals + `this` mismatch:\n{}",
         out.text
     );
@@ -2607,4 +2609,5 @@ fn swept_dead_block_definefunc_neither_drops_closure_nor_hoists_dead_globals() {
 // ── Streaming, batching, orphan equivalence & 256 KiB stack tests (#33) ──
 
 mod batch_and_stack;
+mod desugaring;
 mod hermes_strict_globals;

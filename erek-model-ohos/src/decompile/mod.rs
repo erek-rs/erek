@@ -1,8 +1,9 @@
 //! OpenHarmony ArkTS / ArkUI declarative UI sugar recovery and OHMUrl
-//! `--split-modules` path policy (`feature = "decompile"`, `ADR-26` §3, `#109`).
+//! `--split-modules` path policy (`feature = "decompile"`, `ADR-26` §3, `#109`, `#35`).
 //!
-//! Reconstructs `ets_loader` / `ui2abc`-lowered imperative `ViewPU` / `View`
-//! classes back into readable ArkTS declarative `@Entry` / `@Component struct`
+//! Reconstructs `ets_loader` / `ui2abc`-lowered imperative `ViewPU` / `View` /
+//! `ViewV2` / `BaseCustomDialog` / `@Observed*` classes, `Repeat` chains,
+//! `@Extend`, and `@Builder` functions back into readable ArkTS declarative
 //! definitions via [`ArkUiDecompileExtension`], and rewrites `@bundle:`,
 //! `@package:`, and `@normalized:` OHMUrl specifiers into navigable POSIX
 //! relative imports via [`OHOS_SPLIT_POLICY`].
@@ -11,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use erek_decompile::sugar::{
-    DecompileExtension, EmitOptions, Emitter, Expr, Leaf, PreparedFunc, SNode, SplitPathPolicy,
-    Stmt, strip_known_ext,
+    ClassDecoratorPlan, DecompileExtension, EmitOptions, Emitter, Expr, Leaf, Lit, ObjEntry,
+    PreparedFunc, SNode, SplitPathPolicy, Stmt, extract_ts_decorators, sanitize, strip_known_ext,
 };
 use erek_ir::id::FuncId;
+use erek_ir::module::FunctionKind;
 
 use crate::ohmurl::OhmUrl;
 
@@ -24,11 +26,17 @@ mod ui_emit;
 mod ui_node;
 mod ui_tree;
 
-use self::fields::{collect_const_bindings, resolve_expr, string_lit};
+use self::fields::{
+    clean_component_name, collect_const_bindings, resolve_expr, string_lit, walk_leaves,
+};
 use self::struct_emit::{
-    clean_component_name, emit_arkui_struct, extract_entry_registration, is_class_alias_store,
-    is_finalize_construction_polyfill, is_prototype_touch, is_pure_arkui_main_setup,
-    is_view_heritage, precompute_arkui_components,
+    ArkUiClassKind, ExtraClassMember, KNOWN_VOID_ARKUI_CLASS_DECORATORS, classify_arkui_class,
+    classify_arkui_top_level_func, emit_arkui_class_or_struct, extract_accessors_from_descriptor,
+    extract_entry_registration, extract_leaf_class_def, is_class_alias_store,
+    is_finalize_construction_polyfill, is_finalize_construction_polyfill_expr,
+    is_object_define_property_call, is_prototype_touch, is_pure_arkui_main_setup,
+    lookup_merged_class_decorators, parse_extend_func_name, precompute_arkui_components,
+    supplement_arkui_decorators, try_emit_arkui_top_level_func,
 };
 
 fn ohos_extra_record_keys(record_name: &str, out: &mut Vec<String>) {
@@ -74,7 +82,8 @@ pub const OHOS_SPLIT_POLICY: SplitPathPolicy = SplitPathPolicy {
     internal_bundle_lookup_keys: ohos_internal_bundle_lookup_keys,
 };
 
-/// Pluggable ArkTS / ArkUI `@Entry` / `@Component struct` & `build()` syntax-sugar
+/// Pluggable ArkTS / ArkUI `@Entry` / `@Component` / `@ComponentV2 struct`,
+/// `@Observed* class`, `@Extend`, `@Builder` & `build()` syntax-sugar
 /// [`DecompileExtension`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ArkUiDecompileExtension;
@@ -103,6 +112,15 @@ impl DecompileExtension for ArkUiDecompileExtension {
     fn try_emit_module_init(&self, em: &mut Emitter<'_>, func: FuncId, out: &mut String) -> bool {
         try_emit_arkui_main(em, func, out)
     }
+
+    fn try_emit_top_level_func(
+        &self,
+        em: &mut Emitter<'_>,
+        func: FuncId,
+        out: &mut String,
+    ) -> Option<(String, String)> {
+        try_emit_arkui_top_level_func(em, func, None, true, out)
+    }
 }
 
 /// Return a shared [`Arc<dyn DecompileExtension>`] instance for [`ArkUiDecompileExtension`].
@@ -112,10 +130,12 @@ pub fn arkui_extension() -> Arc<dyn DecompileExtension> {
     Arc::clone(EXT.get_or_init(|| Arc::new(ArkUiDecompileExtension)))
 }
 
-/// Build [`EmitOptions`] preconfigured with [`arkui_extension`] and [`OHOS_SPLIT_POLICY`].
+/// Build [`EmitOptions`] preconfigured with [`arkui_extension`],
+/// [`OHOS_SPLIT_POLICY`], and `suppress_elided_comments: true`.
 #[must_use]
 pub fn arkui_emit_options() -> EmitOptions {
     EmitOptions {
+        suppress_elided_comments: true,
         extension: Some(arkui_extension()),
         split_policy: Some(OHOS_SPLIT_POLICY),
         ..EmitOptions::default()
@@ -124,58 +144,137 @@ pub fn arkui_emit_options() -> EmitOptions {
 
 #[derive(Default)]
 struct MainArkUiPlan {
-    has_view_class: bool,
-    view_classes: BTreeSet<String>,
+    has_arkui_construct: bool,
+    dec_plan: ClassDecoratorPlan,
+    arkui_classes: BTreeMap<String, ArkUiClassKind>,
+    class_clean_names: BTreeMap<String, String>,
+    class_aliases: BTreeMap<String, String>,
+    consumed_alias_temps: BTreeSet<String>,
+    arkui_closure_funcs: BTreeMap<String, (FuncId, String)>,
     struct_names: BTreeSet<String>,
     proto_to_class: BTreeMap<String, String>,
-    extra_methods: BTreeMap<String, Vec<(String, FuncId)>>,
+    extra_members: BTreeMap<String, Vec<ExtraClassMember>>,
     dead_temps: BTreeSet<String>,
+    consumed_desc_objs: BTreeSet<String>,
     live_idents: BTreeSet<String>,
     polyfill_phis: BTreeSet<String>,
     entry_targets: BTreeSet<String>,
 }
 
-/// Return the top-level ArkUI `struct` names that [`try_emit_arkui_main`] will
-/// emit for `func`, so module-level `let <StructName>;` predeclarations can be
-/// suppressed in `--split-modules --arkui` output.
+impl MainArkUiPlan {
+    fn resolve_class_key(&self, raw: &str) -> Option<String> {
+        if self.arkui_classes.contains_key(raw) {
+            return Some(raw.to_string());
+        }
+        let san = sanitize(raw);
+        if self.arkui_classes.contains_key(&san) {
+            return Some(san);
+        }
+        if let Some(root) = self
+            .class_aliases
+            .get(raw)
+            .or_else(|| self.class_aliases.get(&san))
+            && self.arkui_classes.contains_key(root)
+        {
+            return Some(root.clone());
+        }
+        None
+    }
+
+    fn resolve_proto_target_class(&self, e: &Expr, env: &BTreeMap<String, Expr>) -> Option<String> {
+        if let Some(pvar) = raw_ident_of(e)
+            && let Some(cls) = self
+                .proto_to_class
+                .get(&pvar)
+                .or_else(|| self.proto_to_class.get(&sanitize(&pvar)))
+        {
+            return Some(cls.clone());
+        }
+        if let Expr::PropName { object, name, .. } = resolve_expr(e, env)
+            && name == "prototype"
+            && let Some(oid) = raw_ident_of(object)
+        {
+            return self.resolve_class_key(&oid);
+        }
+        None
+    }
+
+    fn is_entry_for(&self, bname: &str, cname: &str) -> bool {
+        if self.entry_targets.contains("*") {
+            return true;
+        }
+        let clean_b = clean_component_name(bname);
+        let clean_c = clean_component_name(cname);
+        for t in &self.entry_targets {
+            if t == bname || t == cname {
+                return true;
+            }
+            let ct = clean_component_name(t);
+            if (!clean_b.is_empty() && ct == clean_b) || (!clean_c.is_empty() && ct == clean_c) {
+                return true;
+            }
+            if let Some(root) = self.resolve_class_key(t)
+                && (root == bname || root == cname)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Return the top-level ArkUI `struct` / `@Observed* class` / `@Extend` /
+/// `@Builder` names that [`try_emit_arkui_main`] will emit for `pre`, so
+/// module-level `let <Name>;` predeclarations can be suppressed.
 fn arkui_main_struct_names(pre: &PreparedFunc) -> BTreeSet<String> {
-    let env = collect_const_bindings(pre.body());
-    let mut plan = MainArkUiPlan::default();
-    scan_main_body(pre.body(), &env, &mut plan);
-    if plan.has_view_class {
+    let (_body, _env, plan) = prepare_main_arkui_plan(None, pre.body());
+    if plan.has_arkui_construct {
         plan.struct_names
     } else {
         BTreeSet::new()
     }
 }
 
+fn module_has_sibling_arkui_top_func(em: &mut Emitter<'_>, main_func: FuncId) -> bool {
+    let Some(main_cid) = em.module().func(main_func).map(|fd| fd.class_id) else {
+        return false;
+    };
+    let n = em.module().functions.len();
+    for fi in 0..n {
+        let fid = FuncId::new(fi as u32);
+        if fid == main_func {
+            continue;
+        }
+        let Some(fd) = em.module().func(fid) else {
+            continue;
+        };
+        if fd.class_id == main_cid && classify_arkui_top_level_func(em, fid, None).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Attempt to emit `func_main_0` at module top-level under `--arkui` by
-/// unwrapping `ets_loader`'s `finalizeConstruction` polyfill and
-/// `registerNamedRoute` / `loadDocument` registration calls around `@Component`
-/// classes. Returns `true` if handled.
+/// unwrapping `ets_loader`'s `finalizeConstruction` polyfill, ArkTS top-level
+/// `try { ... } catch` wrappers, prototype decorator/overflow plumbing, and
+/// `registerNamedRoute` / `loadDocument` registration calls.
 fn try_emit_arkui_main(em: &mut Emitter<'_>, func: FuncId, out: &mut String) -> bool {
     if em.module().func(func).is_none() {
         return false;
     }
-    let (env, plan) = {
-        let pre = em.peek_prepared(func, true);
-        let env = collect_const_bindings(pre.body());
-        let mut plan = MainArkUiPlan::default();
-        scan_main_body(pre.body(), &env, &mut plan);
-        if !plan.has_view_class {
-            return false;
-        }
-        (env, plan)
-    };
+    let raw_body = em.peek_prepared(func, true).body().to_vec();
+    let (stripped_body, env, plan) = prepare_main_arkui_plan(Some(em), &raw_body);
+    if !plan.has_arkui_construct && !module_has_sibling_arkui_top_func(em, func) {
+        return false;
+    }
 
-    let (rf, body) = em.func_nodes(func, true);
+    let (rf, _consumed_orig) = em.func_nodes(func, true);
     em.stats_mut().functions += 1;
     em.set_current_fn_has_fallback(false);
     em.set_current_kind(rf.kind);
 
-    for n in &body {
-        emit_arkui_main_node(em, n, &env, &plan, out);
-    }
+    emit_arkui_main_nodes(em, &stripped_body, 0, &env, &plan, out);
 
     if em.current_fn_has_fallback() {
         em.stats_mut().functions_with_fallbacks += 1;
@@ -183,115 +282,542 @@ fn try_emit_arkui_main(em: &mut Emitter<'_>, func: FuncId, out: &mut String) -> 
     true
 }
 
-fn scan_main_body(nodes: &[SNode], env: &BTreeMap<String, Expr>, plan: &mut MainArkUiPlan) {
-    // Pass 1: discover ViewPU/View classes, prototype aliases, and polyfill phis.
-    for n in nodes {
-        match n {
-            SNode::If {
-                cond,
-                then,
-                otherwise,
-            } if is_finalize_construction_polyfill(cond, then, otherwise, env) => {
-                collect_phi_targets(then, &mut plan.polyfill_phis);
-                collect_phi_targets(otherwise, &mut plan.polyfill_phis);
+fn prepare_main_arkui_plan(
+    mut em: Option<&mut Emitter<'_>>,
+    raw_body: &[SNode],
+) -> (Vec<SNode>, BTreeMap<String, Expr>, MainArkUiPlan) {
+    let mut body = raw_body.to_vec();
+    let mut dec_plan = extract_ts_decorators(&body, KNOWN_VOID_ARKUI_CLASS_DECORATORS);
+    dec_plan.strip_consumed(&mut body);
+    let pre_env = collect_const_bindings(&body);
+
+    let mut plan = MainArkUiPlan::default();
+    supplement_arkui_decorators(
+        &mut body,
+        &pre_env,
+        &mut dec_plan,
+        &mut plan.class_aliases,
+        &mut plan.consumed_alias_temps,
+    );
+    plan.dec_plan = dec_plan;
+    let env = collect_const_bindings(&body);
+
+    scan_main_body(&body, &env, &mut em, &mut plan);
+    (body, env, plan)
+}
+
+fn extract_leaf_closure_def(leaf: &Leaf) -> Option<(&str, FuncId)> {
+    match leaf {
+        Leaf::Decl {
+            name,
+            value: Some(Expr::Closure { body, .. }),
+            ..
+        }
+        | Leaf::Raw(
+            Stmt::Declare {
+                name,
+                value: Expr::Closure { body, .. },
+                ..
             }
-            SNode::Stmts(leaves) => {
-                for l in leaves {
-                    let Leaf::Raw(stmt) = l else { continue };
-                    match stmt {
-                        Stmt::Declare { name, value, .. } => {
-                            if let Expr::Class { heritage, .. } = value
-                                && is_view_heritage(heritage.as_deref(), env)
-                            {
-                                plan.has_view_class = true;
-                                plan.view_classes.insert(name.clone());
-                                plan.struct_names.insert(clean_component_name(name));
-                            }
-                            if let Expr::PropName {
-                                object,
-                                name: prop_name,
+            | Stmt::LexStore {
+                name,
+                value: Expr::Closure { body, .. },
+                ..
+            }
+            | Stmt::ModuleStore {
+                name,
+                value: Expr::Closure { body, .. },
+                ..
+            }
+            | Stmt::GlobalStore {
+                name,
+                value: Expr::Closure { body, .. },
+                ..
+            },
+        ) => Some((name.as_str(), *body)),
+        Leaf::Assign {
+            target,
+            value: Expr::Closure { body, .. },
+        } => Some((target.as_str(), *body)),
+        _ => None,
+    }
+}
+
+fn scan_main_body(
+    nodes: &[SNode],
+    env: &BTreeMap<String, Expr>,
+    em: &mut Option<&mut Emitter<'_>>,
+    plan: &mut MainArkUiPlan,
+) {
+    // Pass 1: discover ArkUI View / Observed classes, top-level `@Extend` / `@Builder`
+    // closures, polyfill phis, and entry registrations across top-level AND `Try` / `Block`.
+    let mut nstack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = nstack.pop() {
+        for n in seq {
+            match n {
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } if is_finalize_construction_polyfill(cond, then, otherwise, env) => {
+                    collect_phi_targets(then, &mut plan.polyfill_phis);
+                    collect_phi_targets(otherwise, &mut plan.polyfill_phis);
+                }
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        if let Some((
+                            bname,
+                            Expr::Class {
+                                ctor,
+                                name: cname,
+                                heritage,
+                                members,
                                 ..
-                            } = value
-                                && prop_name == "prototype"
-                                && let Some(cls_var) = raw_ident_of(object)
-                                && plan.view_classes.contains(&cls_var)
-                            {
-                                plan.proto_to_class.insert(name.clone(), cls_var);
+                            },
+                        )) = extract_leaf_class_def(l)
+                        {
+                            let merged_decs =
+                                lookup_merged_class_decorators(&plan.dec_plan, bname, cname);
+                            let ctor_body_opt = em.as_deref_mut().and_then(|em_ref| {
+                                em_ref
+                                    .module()
+                                    .func(*ctor)
+                                    .is_some()
+                                    .then(|| em_ref.peek_prepared(*ctor, false).body().to_vec())
+                            });
+                            let mod_opt = em.as_deref().map(|e| e.module());
+                            if let Some(ckind) = classify_arkui_class(
+                                heritage.as_deref(),
+                                *members,
+                                merged_decs.as_ref(),
+                                env,
+                                mod_opt,
+                                ctor_body_opt.as_deref(),
+                            ) {
+                                plan.has_arkui_construct = true;
+                                let display_raw = if !cname.is_empty() && cname != "_" {
+                                    cname.as_str()
+                                } else {
+                                    bname
+                                };
+                                let clean = clean_component_name(display_raw);
+                                plan.arkui_classes.insert(bname.to_string(), ckind);
+                                plan.arkui_classes.insert(sanitize(bname), ckind);
+                                plan.class_clean_names
+                                    .insert(bname.to_string(), clean.clone());
+                                plan.class_clean_names
+                                    .insert(sanitize(bname), clean.clone());
+                                if !cname.is_empty() && cname != "_" {
+                                    plan.arkui_classes.insert(cname.clone(), ckind);
+                                    plan.arkui_classes.insert(sanitize(cname), ckind);
+                                    plan.class_clean_names.insert(cname.clone(), clean.clone());
+                                    plan.class_clean_names
+                                        .insert(sanitize(cname), clean.clone());
+                                }
+                                plan.struct_names.insert(clean);
+                                plan.struct_names.insert(sanitize(bname));
                             }
-                            if let Some(t) = extract_entry_registration(value, env) {
-                                plan.entry_targets.insert(t);
+                            continue;
+                        }
+
+                        if let Some((bname, fn_id)) = extract_leaf_closure_def(l) {
+                            let classified = if let Some(em_ref) = em.as_deref_mut() {
+                                classify_arkui_top_level_func(em_ref, fn_id, Some(bname))
+                            } else {
+                                parse_extend_func_name(bname).map(|(_, fn_n)| sanitize(fn_n))
+                            };
+                            if let Some(emitted_fn) = classified {
+                                plan.has_arkui_construct = true;
+                                plan.struct_names.insert(emitted_fn.clone());
+                                plan.struct_names.insert(sanitize(bname));
+                                plan.arkui_closure_funcs
+                                    .insert(bname.to_string(), (fn_id, emitted_fn.clone()));
+                                plan.arkui_closure_funcs
+                                    .insert(sanitize(bname), (fn_id, emitted_fn));
+                                continue;
                             }
                         }
-                        Stmt::Expr(e) | Stmt::LexStore { value: e, .. } => {
-                            if let Expr::Class { heritage, .. } = e
-                                && is_view_heritage(heritage.as_deref(), env)
-                            {
-                                plan.has_view_class = true;
-                            }
-                            if let Some(t) = extract_entry_registration(e, env) {
-                                plan.entry_targets.insert(t);
+
+                        // Check entry registrations across expression/declaration leaves.
+                        let expr_opt = match l {
+                            Leaf::Decl { value: Some(v), .. }
+                            | Leaf::Assign { value: v, .. }
+                            | Leaf::Raw(
+                                Stmt::Declare { value: v, .. }
+                                | Stmt::LexStore { value: v, .. }
+                                | Stmt::Expr(v),
+                            ) => Some(v),
+                            _ => None,
+                        };
+                        if let Some(e) = expr_opt
+                            && let Some(t) = extract_entry_registration(e, env, em.as_deref_mut())
+                        {
+                            plan.entry_targets.insert(t);
+                            collect_expr_raw_idents(e, &mut plan.dead_temps);
+                            if let Expr::Call { args, .. } = e {
+                                for a in args {
+                                    collect_expr_raw_idents(
+                                        resolve_expr(a, env),
+                                        &mut plan.dead_temps,
+                                    );
+                                }
                             }
                         }
-                        _ => {}
                     }
                 }
-            }
-            _ => {}
-        }
-    }
-
-    // Pass 2: collect prototype-overflow methods and accessor-descriptor temps
-    // attached to `<ViewClass>.prototype` after `DefineClass`.
-    for n in nodes {
-        let SNode::Stmts(leaves) = n else { continue };
-        for l in leaves {
-            let Leaf::Raw(stmt) = l else { continue };
-            match stmt {
-                Stmt::DefineMethod {
-                    object, name, func, ..
-                }
-                | Stmt::StoreProp {
-                    object,
-                    name,
-                    value: func,
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => nstack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
                     ..
                 } => {
-                    if let Some(pvar) = raw_ident_of(object)
-                        && let Some(cls_var) = plan.proto_to_class.get(&pvar).cloned()
-                        && let Expr::Closure { body: mfid, .. } = resolve_expr(func, env)
-                        && !name.starts_with("#~@")
-                    {
-                        let list = plan.extra_methods.entry(cls_var).or_default();
-                        if !list.iter().any(|(m, f)| m == name || f == mfid) {
-                            list.push((name.clone(), *mfid));
-                        }
+                    if let Some(fin) = finally {
+                        nstack.push(fin);
                     }
-                }
-                Stmt::Expr(Expr::DefineGetterSetter {
-                    obj,
-                    key,
-                    getter,
-                    setter,
-                }) => {
-                    if let Some(pvar) = raw_ident_of(obj)
-                        && plan.proto_to_class.contains_key(&pvar)
-                    {
-                        for operand in [key.as_ref(), getter.as_ref(), setter.as_ref()] {
-                            if let Some(id) = raw_ident_of(operand) {
-                                plan.dead_temps.insert(id);
-                            }
-                        }
+                    for c in catches.iter().rev() {
+                        nstack.push(&c.body);
                     }
+                    nstack.push(body);
                 }
                 _ => {}
             }
         }
     }
 
+    // Pass 2: collect prototype aliases, object property stores (for `Object.defineProperty`
+    // descriptors), prototype-overflow methods, `DefineGetterSetter`, and `Object.defineProperty`.
+    let mut obj_prop_stores: BTreeMap<String, Vec<(String, Expr)>> = BTreeMap::new();
+    walk_leaves(nodes, &mut |leaf| {
+        let decl_opt = match leaf {
+            Leaf::Decl {
+                name,
+                value: Some(v),
+                ..
+            } => Some((name.as_str(), v)),
+            Leaf::Assign { target, value } => Some((target.as_str(), value)),
+            Leaf::Raw(Stmt::Declare { name, value, .. } | Stmt::LexStore { name, value, .. }) => {
+                Some((name.as_str(), value))
+            }
+            _ => None,
+        };
+        if let Some((pname, Expr::PropName { object, name, .. })) = decl_opt
+            && name == "prototype"
+            && let Some(oid) = raw_ident_of(object)
+            && let Some(cls_key) = plan.resolve_class_key(&oid)
+        {
+            plan.proto_to_class
+                .insert(pname.to_string(), cls_key.clone());
+            plan.proto_to_class.insert(sanitize(pname), cls_key);
+        }
+        if let Leaf::Raw(Stmt::StoreProp {
+            object,
+            name,
+            value,
+            ..
+        }) = leaf
+            && let Some(ovar) = raw_ident_of(object)
+        {
+            obj_prop_stores
+                .entry(ovar)
+                .or_default()
+                .push((name.clone(), value.clone()));
+        }
+    });
+
+    walk_leaves(nodes, &mut |leaf| match leaf {
+        Leaf::Raw(
+            Stmt::DefineMethod {
+                object, name, func, ..
+            }
+            | Stmt::StoreProp {
+                object,
+                name,
+                value: func,
+                ..
+            },
+        ) => {
+            if let Some(cls_var) = plan.resolve_proto_target_class(object, env)
+                && let Expr::Closure { body: mfid, .. } = resolve_expr(func, env)
+                && !name.starts_with("#~@")
+            {
+                let list = plan.extra_members.entry(cls_var).or_default();
+                if !list.iter().any(|m| m.name == *name || m.func == *mfid) {
+                    list.push(ExtraClassMember {
+                        name: name.clone(),
+                        func: *mfid,
+                        kind: None,
+                    });
+                }
+            }
+        }
+        Leaf::Raw(Stmt::Expr(Expr::DefineGetterSetter {
+            obj,
+            key,
+            getter,
+            setter,
+        })) => {
+            if let Some(cls_var) = plan.resolve_proto_target_class(obj, env) {
+                for operand in [key.as_ref(), getter.as_ref(), setter.as_ref()] {
+                    if let Some(id) = raw_ident_of(operand) {
+                        plan.dead_temps.insert(id);
+                    }
+                }
+                if let Some(pname) = string_lit(Some(key), env) {
+                    let list = plan.extra_members.entry(cls_var).or_default();
+                    if let Expr::Closure { body: gfid, .. } = resolve_expr(getter, env)
+                        && !list.iter().any(|m| m.func == *gfid)
+                    {
+                        list.push(ExtraClassMember {
+                            name: pname.clone(),
+                            func: *gfid,
+                            kind: Some(FunctionKind::Getter),
+                        });
+                    }
+                    if let Expr::Closure { body: sfid, .. } = resolve_expr(setter, env)
+                        && !list.iter().any(|m| m.func == *sfid)
+                    {
+                        list.push(ExtraClassMember {
+                            name: pname,
+                            func: *sfid,
+                            kind: Some(FunctionKind::Setter),
+                        });
+                    }
+                }
+            }
+        }
+        Leaf::Raw(Stmt::Expr(call))
+        | Leaf::Raw(Stmt::Declare { value: call, .. })
+        | Leaf::Decl {
+            value: Some(call), ..
+        } => {
+            if let Some((target, key_e, desc_e)) = is_object_define_property_call(call, env)
+                && let Some(cls_var) = plan.resolve_proto_target_class(target, env)
+                && let Some(pname) = string_lit(Some(key_e), env)
+            {
+                let mut extracted = Vec::new();
+                if extract_accessors_from_descriptor(
+                    &pname,
+                    desc_e,
+                    &obj_prop_stores,
+                    env,
+                    &mut extracted,
+                ) {
+                    let list = plan.extra_members.entry(cls_var).or_default();
+                    for item in extracted {
+                        if !list.iter().any(|m| m.func == item.func) {
+                            list.push(item);
+                        }
+                    }
+                    if let Some(dvar) = raw_ident_of(desc_e) {
+                        if let Some(stores) = obj_prop_stores.get(&dvar) {
+                            for (_, sv) in stores {
+                                collect_expr_raw_idents(sv, &mut plan.dead_temps);
+                            }
+                        }
+                        plan.consumed_desc_objs.insert(dvar.clone());
+                        plan.dead_temps.insert(dvar);
+                    }
+                    collect_expr_raw_idents(resolve_expr(desc_e, env), &mut plan.dead_temps);
+                    if let Some(kvar) = raw_ident_of(key_e) {
+                        plan.dead_temps.insert(kvar);
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+
     // Pass 3: collect identifier/temp references across all SURVIVING statements
-    // and control-flow headers of `func_main_0` so live `const t = undefined;`
-    // or pure-setup declarations are never stripped while still referenced.
+    // and control-flow headers so live `const t = undefined;` or pure-setup
+    // declarations are never stripped while still referenced.
     collect_surviving_main_uses(nodes, env, plan);
+}
+
+pub(super) fn is_pure_rethrow_catch_body(
+    catch_body: &[SNode],
+    catch_binding: Option<&str>,
+) -> bool {
+    let Some(cb) = catch_binding else {
+        return false;
+    };
+    let cb_san = sanitize(cb);
+    if cb.is_empty() && cb_san.is_empty() {
+        return false;
+    }
+    let mut aliases: BTreeSet<String> = BTreeSet::from([cb.to_string(), cb_san.clone()]);
+    let mut saw_rethrow = false;
+    let mut stack: Vec<std::slice::Iter<'_, SNode>> = vec![catch_body.iter()];
+    while let Some(iter) = stack.last_mut() {
+        let Some(n) = iter.next() else {
+            stack.pop();
+            continue;
+        };
+        match n {
+            SNode::Block(inner) => {
+                stack.push(inner.iter());
+            }
+            SNode::Stmts(leaves) => {
+                for l in leaves {
+                    if saw_rethrow {
+                        if matches!(l, Leaf::Raw(Stmt::Elided { .. })) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    match l {
+                        Leaf::Raw(Stmt::CatchBind { name }) => {
+                            if name != cb && sanitize(name) != cb_san {
+                                return false;
+                            }
+                        }
+                        Leaf::Raw(Stmt::Elided { .. }) => {}
+                        Leaf::Decl {
+                            name,
+                            value: Some(init),
+                            ..
+                        }
+                        | Leaf::Raw(Stmt::Declare {
+                            name, value: init, ..
+                        }) => {
+                            let is_cb_copy = raw_ident_of(init).is_some_and(|id| {
+                                aliases.contains(&id) || aliases.contains(&sanitize(&id))
+                            });
+                            if is_cb_copy {
+                                aliases.insert(name.clone());
+                                aliases.insert(sanitize(name));
+                            } else if matches!(init, Expr::Lit(_))
+                                && name != cb
+                                && sanitize(name) != cb_san
+                            {
+                                aliases.remove(name);
+                                aliases.remove(&sanitize(name));
+                            } else {
+                                return false;
+                            }
+                        }
+                        Leaf::Decl {
+                            name, value: None, ..
+                        } if name != cb && sanitize(name) != cb_san => {
+                            aliases.remove(name);
+                            aliases.remove(&sanitize(name));
+                        }
+                        Leaf::Raw(Stmt::Throw(v))
+                            if raw_ident_of(v).is_some_and(|id| {
+                                aliases.contains(&id) || aliases.contains(&sanitize(&id))
+                            }) =>
+                        {
+                            saw_rethrow = true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_rethrow
+}
+
+fn try_body_has_arkui_init_activity(
+    body: &[SNode],
+    env: &BTreeMap<String, Expr>,
+    plan: &MainArkUiPlan,
+) -> bool {
+    let mut hit = false;
+    let mut stack: Vec<&[SNode]> = vec![body];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    if is_finalize_construction_polyfill(cond, then, otherwise, env) {
+                        return true;
+                    }
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        if let Some((bname, Expr::Class { name: cname, .. })) =
+                            extract_leaf_class_def(l)
+                            && (plan.arkui_classes.contains_key(bname)
+                                || plan.arkui_classes.contains_key(cname))
+                        {
+                            hit = true;
+                            break;
+                        }
+                        if let Some((bname, _)) = extract_leaf_closure_def(l)
+                            && plan.arkui_closure_funcs.contains_key(bname)
+                        {
+                            hit = true;
+                            break;
+                        }
+                        let expr_opt = match l {
+                            Leaf::Decl { value: Some(v), .. }
+                            | Leaf::Assign { value: v, .. }
+                            | Leaf::Raw(
+                                Stmt::Declare { value: v, .. }
+                                | Stmt::LexStore { value: v, .. }
+                                | Stmt::Expr(v),
+                            ) => Some(v),
+                            _ => None,
+                        };
+                        if let Some(e) = expr_opt
+                            && (extract_entry_registration(e, env, None).is_some()
+                                || is_finalize_construction_polyfill_expr(e, env))
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try { body: b, .. } => stack.push(b),
+                _ => {}
+            }
+        }
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unwrappable_arkts_init_try(
+    body: &[SNode],
+    catches: &[erek_decompile::sugar::CatchClause],
+    finally: Option<&Vec<SNode>>,
+    env: &BTreeMap<String, Expr>,
+    plan: &MainArkUiPlan,
+) -> bool {
+    if finally.is_some() || catches.is_empty() {
+        return false;
+    }
+    if !catches
+        .iter()
+        .all(|c| is_pure_rethrow_catch_body(&c.body, c.binding.as_deref()))
+    {
+        return false;
+    }
+    try_body_has_arkui_init_activity(body, env, plan)
+}
+
+fn is_empty_desc_obj_init(e: &Expr) -> bool {
+    match e {
+        Expr::ObjectLit { entries } => entries.is_empty(),
+        Expr::ObjectBuild { entries } => entries.iter().all(|ent| {
+            matches!(
+                ent,
+                ObjEntry::KeyValue(Lit::String(k), _) | ObjEntry::Method(k, _)
+                    if matches!(k.as_str(), "get" | "set" | "value" | "enumerable" | "configurable")
+            )
+        }),
+        _ => false,
+    }
 }
 
 fn collect_expr_raw_idents(root: &Expr, out: &mut BTreeSet<String>) {
@@ -307,6 +833,150 @@ fn collect_expr_raw_idents(root: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
+fn is_candidate_dead_setup_decl<'a>(
+    leaf: &'a Leaf,
+    env: &BTreeMap<String, Expr>,
+    plan: &MainArkUiPlan,
+) -> Option<(&'a str, &'a Expr)> {
+    let (name, value) = match leaf {
+        Leaf::Decl {
+            name,
+            value: Some(value),
+            ..
+        } => (name.as_str(), value),
+        Leaf::Raw(Stmt::Declare { name, value, .. }) => (name.as_str(), value),
+        _ => return None,
+    };
+    if plan.proto_to_class.contains_key(name)
+        || plan.dead_temps.contains(name)
+        || plan.consumed_alias_temps.contains(name)
+        || (plan.consumed_desc_objs.contains(name) && is_empty_desc_obj_init(value))
+        || is_pure_arkui_main_setup(value, env)
+    {
+        Some((name, value))
+    } else {
+        None
+    }
+}
+
+fn leaf_is_handled_at_arkui_scope(
+    leaf: &Leaf,
+    env: &BTreeMap<String, Expr>,
+    plan: &MainArkUiPlan,
+) -> bool {
+    if let Some((bname, Expr::Class { name: cname, .. })) = extract_leaf_class_def(leaf)
+        && (plan.arkui_classes.contains_key(bname) || plan.arkui_classes.contains_key(cname))
+    {
+        return true;
+    }
+    if let Some((bname, _)) = extract_leaf_closure_def(leaf)
+        && plan.arkui_closure_funcs.contains_key(bname)
+    {
+        return true;
+    }
+    match leaf {
+        Leaf::Decl {
+            name, value: None, ..
+        } if plan.arkui_classes.contains_key(name)
+            || plan.struct_names.contains(&clean_component_name(name))
+            || plan.consumed_alias_temps.contains(name) =>
+        {
+            true
+        }
+        Leaf::Decl {
+            name,
+            value: Some(value),
+            ..
+        } if plan.consumed_alias_temps.contains(name)
+            || is_class_alias_store(value, env, &plan.arkui_classes, &plan.class_aliases) =>
+        {
+            true
+        }
+        Leaf::Assign { target, value }
+            if plan.consumed_alias_temps.contains(target)
+                || is_class_alias_store(value, env, &plan.arkui_classes, &plan.class_aliases) =>
+        {
+            true
+        }
+        Leaf::Raw(s) => match s {
+            Stmt::PhiDecl { name, .. } if plan.polyfill_phis.contains(name) => true,
+            Stmt::DefineMethod { object, func, .. }
+            | Stmt::StoreProp {
+                object,
+                value: func,
+                ..
+            } if plan.resolve_proto_target_class(object, env).is_some()
+                && matches!(resolve_expr(func, env), Expr::Closure { .. }) =>
+            {
+                true
+            }
+            Stmt::StoreProp { object, .. }
+                if raw_ident_of(object).is_some_and(|o| plan.consumed_desc_objs.contains(&o)) =>
+            {
+                true
+            }
+            Stmt::StoreDyn {
+                object, key, value, ..
+            } if plan.resolve_proto_target_class(object, env).is_some()
+                && string_lit(Some(key), env).is_some_and(|k| k.starts_with("#~@"))
+                && matches!(resolve_expr(value, env), Expr::Closure { .. }) =>
+            {
+                true
+            }
+            Stmt::Expr(Expr::DefineGetterSetter { obj, .. })
+                if plan.resolve_proto_target_class(obj, env).is_some() =>
+            {
+                true
+            }
+            Stmt::Expr(call) | Stmt::Declare { value: call, .. }
+                if is_object_define_property_call(call, env).is_some_and(|(t, k, _)| {
+                    plan.resolve_proto_target_class(t, env).is_some()
+                        && string_lit(Some(k), env).is_some()
+                }) =>
+            {
+                true
+            }
+            Stmt::ModuleStore { value, .. }
+                if raw_ident_of(value).is_some_and(|v| {
+                    plan.resolve_class_key(&v).is_some()
+                        || plan.arkui_closure_funcs.contains_key(&v)
+                }) =>
+            {
+                true
+            }
+            Stmt::LexStore { name, value, .. } | Stmt::GlobalStore { name, value, .. }
+                if plan.consumed_alias_temps.contains(name)
+                    || is_class_alias_store(
+                        value,
+                        env,
+                        &plan.arkui_classes,
+                        &plan.class_aliases,
+                    ) =>
+            {
+                true
+            }
+            Stmt::Expr(e)
+                if is_prototype_touch(e)
+                    || is_finalize_construction_polyfill_expr(e, env)
+                    || extract_entry_registration(e, env, None).is_some() =>
+            {
+                true
+            }
+            Stmt::Return(None) | Stmt::Elided { .. } => true,
+            _ => false,
+        },
+        Leaf::Decl {
+            value: Some(call), ..
+        } if is_object_define_property_call(call, env).is_some_and(|(t, k, _)| {
+            plan.resolve_proto_target_class(t, env).is_some() && string_lit(Some(k), env).is_some()
+        }) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn collect_surviving_main_uses(
     nodes: &[SNode],
     env: &BTreeMap<String, Expr>,
@@ -314,7 +984,7 @@ fn collect_surviving_main_uses(
 ) {
     let mut candidate_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut nstack: Vec<(&[SNode], bool)> = vec![(nodes, true)];
-    while let Some((slice, at_root)) = nstack.pop() {
+    while let Some((slice, in_arkui_scope)) = nstack.pop() {
         for n in slice {
             match n {
                 SNode::If {
@@ -322,7 +992,9 @@ fn collect_surviving_main_uses(
                     then,
                     otherwise,
                 } => {
-                    if at_root && is_finalize_construction_polyfill(cond, then, otherwise, env) {
+                    if in_arkui_scope
+                        && is_finalize_construction_polyfill(cond, then, otherwise, env)
+                    {
                         continue;
                     }
                     collect_expr_raw_idents(cond, &mut plan.live_idents);
@@ -331,89 +1003,26 @@ fn collect_surviving_main_uses(
                 }
                 SNode::Stmts(leaves) => {
                     for l in leaves {
-                        let Leaf::Raw(s) = l else {
-                            for e in erek_decompile::sugar::leaf_exprs(l) {
-                                collect_expr_raw_idents(e, &mut plan.live_idents);
+                        if in_arkui_scope {
+                            if leaf_is_handled_at_arkui_scope(l, env, plan) {
+                                continue;
                             }
-                            continue;
-                        };
-                        if at_root {
-                            match s {
-                                Stmt::Declare {
-                                    value: Expr::Class { heritage, .. },
-                                    ..
-                                } if is_view_heritage(heritage.as_deref(), env) => {
-                                    continue;
-                                }
-                                Stmt::Declare { name, value, .. }
-                                    if plan.proto_to_class.contains_key(name)
-                                        || plan.dead_temps.contains(name)
-                                        || is_pure_arkui_main_setup(value, env) =>
-                                {
-                                    let mut deps = BTreeSet::new();
-                                    collect_expr_raw_idents(value, &mut deps);
-                                    candidate_deps.insert(name.clone(), deps);
-                                    continue;
-                                }
-                                Stmt::PhiDecl { name, .. } if plan.polyfill_phis.contains(name) => {
-                                    continue;
-                                }
-                                Stmt::DefineMethod { object, func, .. }
-                                | Stmt::StoreProp {
-                                    object,
-                                    value: func,
-                                    ..
-                                } if raw_ident_of(object)
-                                    .is_some_and(|p| plan.proto_to_class.contains_key(&p))
-                                    && matches!(resolve_expr(func, env), Expr::Closure { .. }) =>
-                                {
-                                    continue;
-                                }
-                                Stmt::StoreDyn {
-                                    object, key, value, ..
-                                } if raw_ident_of(object)
-                                    .is_some_and(|p| plan.proto_to_class.contains_key(&p))
-                                    && string_lit(Some(key), env)
-                                        .is_some_and(|k| k.starts_with("#~@"))
-                                    && matches!(resolve_expr(value, env), Expr::Closure { .. }) =>
-                                {
-                                    continue;
-                                }
-                                Stmt::Expr(Expr::DefineGetterSetter { obj, .. })
-                                    if raw_ident_of(obj)
-                                        .is_some_and(|p| plan.proto_to_class.contains_key(&p)) =>
-                                {
-                                    continue;
-                                }
-                                Stmt::ModuleStore { value, .. }
-                                    if raw_ident_of(value)
-                                        .is_some_and(|v| plan.view_classes.contains(&v)) =>
-                                {
-                                    continue;
-                                }
-                                Stmt::LexStore { value, .. }
-                                    if is_class_alias_store(value, env)
-                                        || raw_ident_of(value)
-                                            .is_some_and(|v| plan.view_classes.contains(&v)) =>
-                                {
-                                    continue;
-                                }
-                                Stmt::Expr(e)
-                                    if is_prototype_touch(e)
-                                        || extract_entry_registration(e, env).is_some() =>
-                                {
-                                    continue;
-                                }
-                                Stmt::Return(None) | Stmt::Elided { .. } => continue,
-                                _ => {}
+                            if let Some((name, value)) = is_candidate_dead_setup_decl(l, env, plan)
+                            {
+                                let mut deps = BTreeSet::new();
+                                collect_expr_raw_idents(value, &mut deps);
+                                candidate_deps.insert(name.to_string(), deps);
+                                continue;
                             }
                         }
-                        for e in erek_decompile::sugar::stmt_exprs(s) {
+                        for e in erek_decompile::sugar::leaf_exprs(l) {
                             collect_expr_raw_idents(e, &mut plan.live_idents);
                         }
                     }
                 }
-                SNode::Block(body) | SNode::Labeled { body, .. } => nstack.push((body, false)),
+                SNode::Block(body) | SNode::Labeled { body, .. } => {
+                    nstack.push((body, in_arkui_scope));
+                }
                 SNode::While { cond, body, .. } => {
                     if let Some(c) = cond {
                         collect_expr_raw_idents(c, &mut plan.live_idents);
@@ -438,13 +1047,20 @@ fn collect_surviving_main_uses(
                     finally,
                     ..
                 } => {
+                    if in_arkui_scope
+                        && is_unwrappable_arkts_init_try(body, catches, finally.as_ref(), env, plan)
+                    {
+                        nstack.push((body, true));
+                        continue;
+                    }
+                    let has_inner_arkui = try_body_has_arkui_init_activity(body, env, plan);
                     if let Some(fin) = finally {
                         nstack.push((fin, false));
                     }
                     for c in catches.iter().rev() {
                         nstack.push((&c.body, false));
                     }
-                    nstack.push((body, false));
+                    nstack.push((body, has_inner_arkui));
                 }
                 SNode::Switch { disc, cases } => {
                     collect_expr_raw_idents(disc, &mut plan.live_idents);
@@ -460,7 +1076,7 @@ fn collect_surviving_main_uses(
         }
     }
 
-    // Transitively mark pure-setup candidates referenced by live candidates.
+    // Transitively mark pure-setup candidates referenced by live statements.
     let mut work: Vec<String> = plan.live_idents.iter().cloned().collect();
     while let Some(live) = work.pop() {
         if let Some(deps) = candidate_deps.get(&live) {
@@ -492,112 +1108,388 @@ pub(super) fn raw_ident_of(e: &Expr) -> Option<String> {
     }
 }
 
-fn emit_arkui_main_node(
+fn emit_arkui_main_nodes(
     em: &mut Emitter<'_>,
-    n: &SNode,
+    root_nodes: &[SNode],
+    root_indent: usize,
     env: &BTreeMap<String, Expr>,
     plan: &MainArkUiPlan,
     out: &mut String,
 ) {
-    match n {
-        SNode::If {
-            cond,
-            then,
-            otherwise,
-        } if is_finalize_construction_polyfill(cond, then, otherwise, env) => {}
-        SNode::Stmts(leaves) => {
-            for l in leaves {
-                let Leaf::Raw(s) = l else {
-                    em.emit_leaf(l, 0, out);
+    enum Task<'a> {
+        Nodes {
+            slice: &'a [SNode],
+            indent: usize,
+            in_unwrapped_init_try: bool,
+        },
+        EmitNodesVerbatim {
+            slice: &'a [SNode],
+            indent: usize,
+        },
+        Raw(String),
+    }
+
+    let mut tasks = vec![Task::Nodes {
+        slice: root_nodes,
+        indent: root_indent,
+        in_unwrapped_init_try: false,
+    }];
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Raw(s) => out.push_str(&s),
+            Task::EmitNodesVerbatim { slice, indent } => {
+                em.emit_nodes(slice, indent, out);
+            }
+            Task::Nodes {
+                slice,
+                indent,
+                in_unwrapped_init_try,
+            } => {
+                let Some((n, rest)) = slice.split_first() else {
                     continue;
                 };
-                match s {
-                    Stmt::Declare {
-                        name,
-                        value:
-                            Expr::Class {
-                                ctor,
-                                heritage,
-                                members,
-                                member_attrs,
-                                ..
-                            },
-                        ..
-                    } if is_view_heritage(heritage.as_deref(), env) => {
-                        let is_entry = plan.entry_targets.contains("*")
-                            || plan.entry_targets.contains(name)
-                            || plan
-                                .entry_targets
-                                .iter()
-                                .any(|t| clean_component_name(t) == clean_component_name(name));
-                        let extra = plan
-                            .extra_methods
-                            .get(name)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        let _ = emit_arkui_struct(
-                            em,
-                            "",
-                            0,
-                            name,
-                            *ctor,
-                            *members,
-                            member_attrs,
-                            extra,
-                            is_entry,
-                            out,
-                        );
-                    }
-                    Stmt::Declare { name, value, .. }
-                        if !plan.live_idents.contains(name)
-                            && (plan.proto_to_class.contains_key(name)
-                                || plan.dead_temps.contains(name)
-                                || is_pure_arkui_main_setup(value, env)) => {}
-                    Stmt::PhiDecl { name, .. } if plan.polyfill_phis.contains(name) => {}
-                    Stmt::DefineMethod { object, func, .. }
-                    | Stmt::StoreProp {
-                        object,
-                        value: func,
-                        ..
-                    } if raw_ident_of(object)
-                        .is_some_and(|p| plan.proto_to_class.contains_key(&p))
-                        && matches!(resolve_expr(func, env), Expr::Closure { .. }) => {}
-                    Stmt::StoreDyn {
-                        object, key, value, ..
-                    } if raw_ident_of(object)
-                        .is_some_and(|p| plan.proto_to_class.contains_key(&p))
-                        && string_lit(Some(key), env).is_some_and(|k| k.starts_with("#~@"))
-                        && matches!(resolve_expr(value, env), Expr::Closure { .. }) => {}
-                    Stmt::Expr(Expr::DefineGetterSetter { obj, .. })
-                        if raw_ident_of(obj)
-                            .is_some_and(|p| plan.proto_to_class.contains_key(&p)) => {}
-                    Stmt::ModuleStore {
-                        name: slot_name,
-                        value,
-                        ..
-                    } if raw_ident_of(value).is_some_and(|v| plan.view_classes.contains(&v)) => {
-                        if let Some(cls_var) = raw_ident_of(value) {
-                            let sname = clean_component_name(&cls_var);
-                            if slot_name != &sname {
-                                out.push_str(&format!("{slot_name} = {sname};\n"));
-                            }
+                if !rest.is_empty() {
+                    tasks.push(Task::Nodes {
+                        slice: rest,
+                        indent,
+                        in_unwrapped_init_try,
+                    });
+                }
+                let pad = "  ".repeat(indent);
+                match n {
+                    SNode::If {
+                        cond,
+                        then,
+                        otherwise,
+                    } if is_finalize_construction_polyfill(cond, then, otherwise, env) => {}
+                    SNode::Stmts(leaves) => {
+                        for l in leaves {
+                            emit_arkui_main_leaf(em, l, &pad, indent, env, plan, out);
                         }
                     }
-                    Stmt::LexStore { value, .. }
-                        if is_class_alias_store(value, env)
-                            || raw_ident_of(value)
-                                .is_some_and(|v| plan.view_classes.contains(&v)) => {}
-                    Stmt::Expr(e)
-                        if is_prototype_touch(e)
-                            || extract_entry_registration(e, env).is_some() => {}
-                    Stmt::Return(None) | Stmt::Elided { .. } => {}
-                    _ => em.emit_leaf(l, 0, out),
+                    SNode::Block(body) if try_body_has_arkui_init_activity(body, env, plan) => {
+                        tasks.push(Task::Nodes {
+                            slice: body,
+                            indent,
+                            in_unwrapped_init_try: false,
+                        });
+                    }
+                    SNode::Labeled { label, body }
+                        if try_body_has_arkui_init_activity(body, env, plan) =>
+                    {
+                        out.push_str(&format!("{pad}{label}: {{\n"));
+                        tasks.push(Task::Raw(format!("{pad}}}\n")));
+                        tasks.push(Task::Nodes {
+                            slice: body,
+                            indent: indent + 1,
+                            in_unwrapped_init_try: false,
+                        });
+                    }
+                    SNode::Try {
+                        body,
+                        catches,
+                        note,
+                        finally,
+                    } => {
+                        if is_unwrappable_arkts_init_try(body, catches, finally.as_ref(), env, plan)
+                        {
+                            tasks.push(Task::Nodes {
+                                slice: body,
+                                indent,
+                                in_unwrapped_init_try: true,
+                            });
+                        } else if try_body_has_arkui_init_activity(body, env, plan) {
+                            if let Some(note) = note {
+                                out.push_str(&format!("{pad}/* {note} */\n"));
+                            }
+                            out.push_str(&format!("{pad}try {{\n"));
+                            tasks.push(Task::Raw(format!("{pad}}}\n")));
+                            if let Some(fin) = finally {
+                                tasks.push(Task::EmitNodesVerbatim {
+                                    slice: fin,
+                                    indent: indent + 1,
+                                });
+                                tasks.push(Task::Raw(format!("{pad}}} finally {{\n")));
+                            }
+                            match catches.split_first() {
+                                Some((first_catch, rest_catches)) => {
+                                    let binding = first_catch
+                                        .binding
+                                        .clone()
+                                        .unwrap_or_else(|| "e".to_string());
+                                    let catch_param = if em.hoisted().contains(&binding) {
+                                        format!("{binding}$catch")
+                                    } else {
+                                        binding.clone()
+                                    };
+                                    for extra in rest_catches.iter().rev() {
+                                        tasks.push(Task::EmitNodesVerbatim {
+                                            slice: &extra.body,
+                                            indent: indent + 1,
+                                        });
+                                        let mut hdr = format!(
+                                            "{pad}  /* additional typed-catch handler (no JS surface) — body merged: */\n"
+                                        );
+                                        if let Some(b) = &extra.binding
+                                            && *b != catch_param
+                                        {
+                                            if em.hoisted().contains(b) {
+                                                hdr.push_str(&format!(
+                                                    "{pad}  {b} = {catch_param}; /* merged typed-catch binding */\n"
+                                                ));
+                                            } else {
+                                                hdr.push_str(&format!(
+                                                    "{pad}  const {b} = {catch_param}; /* merged typed-catch binding */\n"
+                                                ));
+                                            }
+                                        }
+                                        tasks.push(Task::Raw(hdr));
+                                    }
+                                    tasks.push(Task::EmitNodesVerbatim {
+                                        slice: &first_catch.body,
+                                        indent: indent + 1,
+                                    });
+                                    if em.hoisted().contains(&binding) {
+                                        tasks.push(Task::Raw(format!(
+                                            "{pad}}} catch ({catch_param}) {{\n{pad}  {binding} = {catch_param};\n"
+                                        )));
+                                    } else {
+                                        tasks.push(Task::Raw(format!(
+                                            "{pad}}} catch ({binding}) {{\n"
+                                        )));
+                                    }
+                                }
+                                None => {
+                                    if finally.is_none() {
+                                        tasks.push(Task::Raw(format!(
+                                            "{pad}}} catch (e) {{\n{pad}  /* handler body unavailable */\n"
+                                        )));
+                                    }
+                                }
+                            }
+                            tasks.push(Task::Nodes {
+                                slice: body,
+                                indent: indent + 1,
+                                in_unwrapped_init_try: false,
+                            });
+                        } else {
+                            em.emit_node(n, indent, out);
+                        }
+                    }
+                    SNode::Honest(note) => {
+                        let belongs_to_unwrapped_init_try = note.starts_with("try region ")
+                            && (in_unwrapped_init_try
+                                || rest.first().is_some_and(|rn| {
+                                    matches!(
+                                        rn,
+                                        SNode::Try {
+                                            body,
+                                            catches,
+                                            finally,
+                                            ..
+                                        } if is_unwrappable_arkts_init_try(
+                                            body,
+                                            catches,
+                                            finally.as_ref(),
+                                            env,
+                                            plan,
+                                        )
+                                    )
+                                }));
+                        if !belongs_to_unwrapped_init_try {
+                            out.push_str(&format!("{pad}/* {note} */\n"));
+                        }
+                    }
+                    _ => em.emit_node(n, indent, out),
                 }
             }
         }
-        SNode::Honest(note) => {
-            out.push_str(&format!("/* {note} */\n"));
+    }
+}
+
+fn emit_arkui_main_leaf(
+    em: &mut Emitter<'_>,
+    leaf: &Leaf,
+    pad: &str,
+    indent: usize,
+    env: &BTreeMap<String, Expr>,
+    plan: &MainArkUiPlan,
+    out: &mut String,
+) {
+    // 1. ArkUI View `struct` or `@Observed* class` across all 6 leaf declaration/store forms!
+    if let Some((
+        bname,
+        Expr::Class {
+            ctor,
+            name: cname,
+            heritage,
+            members,
+            member_attrs,
+            sendable: false,
+        },
+    )) = extract_leaf_class_def(leaf)
+        && let Some(&class_kind) = plan
+            .arkui_classes
+            .get(bname)
+            .or_else(|| plan.arkui_classes.get(cname))
+    {
+        let is_entry = plan.is_entry_for(bname, cname);
+        let mut extra = plan.extra_members.get(bname).cloned().unwrap_or_default();
+        if cname != bname
+            && let Some(more) = plan.extra_members.get(cname)
+        {
+            for m in more {
+                if !extra.iter().any(|x| x.func == m.func) {
+                    extra.push(m.clone());
+                }
+            }
         }
-        _ => em.emit_node(n, 0, out),
+        let cls_decs = lookup_merged_class_decorators(&plan.dec_plan, bname, cname);
+        let display_raw = if !cname.is_empty() && cname != "_" {
+            cname.as_str()
+        } else {
+            bname
+        };
+        let _ = emit_arkui_class_or_struct(
+            em,
+            pad,
+            indent,
+            display_raw,
+            *ctor,
+            heritage.as_deref(),
+            *members,
+            member_attrs,
+            &extra,
+            class_kind,
+            cls_decs.as_ref(),
+            env,
+            is_entry,
+            out,
+        );
+        if let Leaf::Raw(Stmt::ModuleStore {
+            name: slot_name, ..
+        }) = leaf
+        {
+            let sname = clean_component_name(display_raw);
+            if slot_name != &sname {
+                out.push_str(&format!("{pad}{slot_name} = {sname};\n"));
+            }
+        }
+        return;
+    }
+
+    // 2. `func_main_0`-bound `@Extend`, `@Styles`, or standalone `@Builder` closures!
+    if let Some((bname, fn_id)) = extract_leaf_closure_def(leaf)
+        && plan.arkui_closure_funcs.contains_key(bname)
+        && let Some((emitted_fn, _)) =
+            try_emit_arkui_top_level_func(em, fn_id, Some(bname), false, out)
+    {
+        if let Leaf::Raw(Stmt::ModuleStore {
+            name: slot_name, ..
+        }) = leaf
+            && slot_name != &emitted_fn
+        {
+            out.push_str(&format!("{pad}{slot_name} = {emitted_fn};\n"));
+        }
+        return;
+    }
+
+    // 3. Dead setup / decorator / prototype / descriptor declarations.
+    if let Some((name, _)) = is_candidate_dead_setup_decl(leaf, env, plan)
+        && !plan.live_idents.contains(name)
+    {
+        return;
+    }
+
+    match leaf {
+        Leaf::Decl {
+            name, value: None, ..
+        } if plan.arkui_classes.contains_key(name)
+            || plan.struct_names.contains(&clean_component_name(name))
+            || (!plan.live_idents.contains(name) && plan.consumed_alias_temps.contains(name)) => {}
+        Leaf::Decl {
+            name,
+            value: Some(value),
+            ..
+        } if !plan.live_idents.contains(name)
+            && (plan.consumed_alias_temps.contains(name)
+                || is_class_alias_store(value, env, &plan.arkui_classes, &plan.class_aliases)) => {}
+        Leaf::Assign { target, value }
+            if (!plan.live_idents.contains(target)
+                && plan.consumed_alias_temps.contains(target))
+                || is_class_alias_store(value, env, &plan.arkui_classes, &plan.class_aliases) => {}
+        Leaf::Decl {
+            value: Some(call), ..
+        } if is_object_define_property_call(call, env).is_some_and(|(t, k, _)| {
+            plan.resolve_proto_target_class(t, env).is_some() && string_lit(Some(k), env).is_some()
+        }) => {}
+        Leaf::Raw(s) => match s {
+            Stmt::PhiDecl { name, .. } if plan.polyfill_phis.contains(name) => {}
+            Stmt::DefineMethod { object, func, .. }
+            | Stmt::StoreProp {
+                object,
+                value: func,
+                ..
+            } if plan.resolve_proto_target_class(object, env).is_some()
+                && matches!(resolve_expr(func, env), Expr::Closure { .. }) => {}
+            Stmt::StoreProp { object, .. }
+                if raw_ident_of(object).is_some_and(|o| {
+                    !plan.live_idents.contains(&o) && plan.consumed_desc_objs.contains(&o)
+                }) => {}
+            Stmt::StoreDyn {
+                object, key, value, ..
+            } if plan.resolve_proto_target_class(object, env).is_some()
+                && string_lit(Some(key), env).is_some_and(|k| k.starts_with("#~@"))
+                && matches!(resolve_expr(value, env), Expr::Closure { .. }) => {}
+            Stmt::Expr(Expr::DefineGetterSetter { obj, .. })
+                if plan.resolve_proto_target_class(obj, env).is_some() => {}
+            Stmt::Expr(call) | Stmt::Declare { value: call, .. }
+                if is_object_define_property_call(call, env).is_some_and(|(t, k, _)| {
+                    plan.resolve_proto_target_class(t, env).is_some()
+                        && string_lit(Some(k), env).is_some()
+                }) => {}
+            Stmt::ModuleStore {
+                name: slot_name,
+                value,
+                ..
+            } if raw_ident_of(value).is_some_and(|v| {
+                plan.resolve_class_key(&v).is_some() || plan.arkui_closure_funcs.contains_key(&v)
+            }) =>
+            {
+                if let Some(vid) = raw_ident_of(value) {
+                    if let Some(cls_key) = plan.resolve_class_key(&vid) {
+                        let sname = plan
+                            .class_clean_names
+                            .get(&cls_key)
+                            .cloned()
+                            .unwrap_or_else(|| clean_component_name(&cls_key));
+                        if slot_name != &sname {
+                            out.push_str(&format!("{pad}{slot_name} = {sname};\n"));
+                        }
+                    } else if let Some((_, fn_name)) = plan.arkui_closure_funcs.get(&vid)
+                        && slot_name != fn_name
+                    {
+                        out.push_str(&format!("{pad}{slot_name} = {fn_name};\n"));
+                    }
+                }
+            }
+            Stmt::LexStore { name, value, .. } | Stmt::GlobalStore { name, value, .. }
+                if (!plan.live_idents.contains(name)
+                    && plan.consumed_alias_temps.contains(name))
+                    || is_class_alias_store(
+                        value,
+                        env,
+                        &plan.arkui_classes,
+                        &plan.class_aliases,
+                    ) => {}
+            Stmt::Expr(e)
+                if is_prototype_touch(e)
+                    || is_finalize_construction_polyfill_expr(e, env)
+                    || extract_entry_registration(e, env, None).is_some() => {}
+            Stmt::Return(None) => {}
+            Stmt::Elided { .. } => em.emit_stmt(s, indent, out),
+            _ => em.emit_leaf(leaf, indent, out),
+        },
+        _ => em.emit_leaf(leaf, indent, out),
     }
 }

@@ -11,10 +11,11 @@
 
 use std::collections::BTreeSet;
 
-use erek_ir::Sym;
+use erek_ir::{InstId, Sym};
 
 use crate::callgraph::reactive::ChannelDomain;
 
+use super::graph::DetHashSet;
 use super::scan::is_numeric_prop_sym;
 use super::solver::{FireStep, Pta};
 use super::{Handler, Obj, ObjLoc, Ptr, Read, Slot};
@@ -346,15 +347,162 @@ impl<'m> Pta<'m> {
         }
     }
 
+    /// Enumerate every `Sym` on `inst_loc`'s `inst_classes` (`DefineClass` +
+    /// superclass chain, cycle-guarded at 32 hops) for which
+    /// `resolve_class_inst_prop` resolves a reactive bridge or prototype getter.
+    fn collect_inst_classes_active_props(&self, inst_loc: ObjLoc) -> BTreeSet<Sym> {
+        let mut props = BTreeSet::new();
+        let Some(sites) = self.inst_classes.get(&inst_loc) else {
+            return props;
+        };
+        let mut cand_props = BTreeSet::new();
+        for &cls_site in sites {
+            let mut cur = cls_site;
+            let mut steps = 0usize;
+            while steps < 32 {
+                steps += 1;
+                for b in self.reactive.bridges_of_class(cur) {
+                    cand_props.insert(b.prop);
+                }
+                for acc in self.reactive.accessors_of_class(cur) {
+                    if !acc.is_static {
+                        cand_props.insert(acc.prop);
+                    }
+                }
+                match self.class_super_sites.get(&cur).copied() {
+                    Some(sup) => cur = sup,
+                    None => break,
+                }
+            }
+        }
+        for prop in cand_props {
+            let has_bridge_or_getter = sites.iter().any(|&cls_site| {
+                matches!(
+                    self.resolve_class_inst_prop(cls_site, prop),
+                    Some(Ok(_)) | Some(Err((Some(_), _)))
+                )
+            });
+            if has_bridge_or_getter {
+                props.insert(prop);
+            }
+        }
+        props
+    }
+
+    /// Collect all `Sym`s in `O(deg(m_loc))` for which `m_loc` currently owns a
+    /// `Slot::Named(prop)` bucket, an attached `loc_accessors` getter, a class
+    /// instance reactive bridge or prototype getter (`inst_classes`), or a class
+    /// static getter (`static_accessor_for_class_loc`), matching every named branch
+    /// of [`Self::project_mega_loc_named_load_deferred`].
+    fn collect_mega_loc_active_named_props(&self, m_loc: ObjLoc) -> BTreeSet<Sym> {
+        let mut props = BTreeSet::new();
+
+        // (a) Direct per-location getters in `self.loc_accessors`:
+        if let Some(acc_props) = self.loc_accessor_props.get(&m_loc) {
+            for &prop in acc_props {
+                if matches!(self.loc_accessors.get(&(m_loc, prop)), Some(&(Some(_), _))) {
+                    props.insert(prop);
+                }
+            }
+        }
+
+        // (b) Constructed instance class reactive bridges & prototype getters
+        //     (`else if let Some(sites) = self.inst_classes.get(&m_loc)` — also
+        //     reached when `loc_accessors.get(&(m_loc, prop))` is `Some(&(None, Some(setter)))`):
+        if self.inst_classes.contains_key(&m_loc) {
+            props.extend(self.collect_inst_classes_active_props(m_loc));
+        } else if let ObjLoc::Site(cls_site, _) = m_loc
+            && self.class_sites.contains(&cls_site)
+        {
+            // (c) Static class getters (only when `m_loc` is NOT in `self.inst_classes`,
+            //     matching the `if / else if / else if` precedence chain):
+            let mut cand_static_props = BTreeSet::new();
+            let mut cur = cls_site;
+            let mut steps = 0usize;
+            while steps < 32 {
+                steps += 1;
+                for acc in self.reactive.accessors_of_class(cur) {
+                    if acc.is_static {
+                        cand_static_props.insert(acc.prop);
+                    }
+                }
+                match self.class_super_sites.get(&cur).copied() {
+                    Some(sup) => cur = sup,
+                    None => break,
+                }
+            }
+            for prop in cand_static_props {
+                if !props.contains(&prop)
+                    && self.accessor_props.contains(&prop)
+                    && matches!(
+                        self.static_accessor_for_class_loc(m_loc, prop),
+                        Some((Some(_), _))
+                    )
+                {
+                    props.insert(prop);
+                }
+            }
+        }
+
+        // (d) Own/inherited `Slot::Named(prop)` field buckets on `m_loc`:
+        if let Some(b) = self.buckets.get(&m_loc) {
+            for &slot in b {
+                if let Slot::Named(prop) = slot {
+                    props.insert(prop);
+                }
+            }
+        }
+
+        props
+    }
+
     fn insert_mega_loc_into_views_deferred(&mut self, m_loc: ObjLoc, m_obj: Obj, target_mask: u64) {
-        let is_wrapper = self.wrapper_locs.contains(&m_loc);
-        for vi in 0..StorageCanaryGroup::VIEW_COUNT {
-            if (target_mask & (1u64 << vi)) == 0 || self.mega_storage_locs[vi].contains_key(&m_loc)
+        let existing_mask = self.mega_loc_membership.get(&m_loc).copied().unwrap_or(0);
+        let new_mask = target_mask & !existing_mask;
+        if new_mask == 0 {
+            return;
+        }
+        if existing_mask == 0 {
+            if let Some(sites) = self.inst_classes.get(&m_loc) {
+                for &cs in sites {
+                    self.mega_class_dep_locs
+                        .entry(cs)
+                        .or_default()
+                        .insert(m_loc);
+                }
+            } else if let ObjLoc::Site(cs, _) = m_loc
+                && self.class_sites.contains(&cs)
             {
+                self.mega_class_dep_locs
+                    .entry(cs)
+                    .or_default()
+                    .insert(m_loc);
+            }
+        }
+        let is_wrapper = self.wrapper_locs.contains(&m_loc);
+        let active_named_props = self.collect_mega_loc_active_named_props(m_loc);
+        let (has_idx, has_dyn) = self.buckets.get(&m_loc).map_or((false, false), |b| {
+            (b.contains(&Slot::Index), b.contains(&Slot::Dynamic))
+        });
+
+        for vi in 0..StorageCanaryGroup::VIEW_COUNT {
+            if (new_mask & (1u64 << vi)) == 0 || self.mega_storage_locs[vi].contains_key(&m_loc) {
                 continue;
             }
             self.mega_storage_locs[vi].insert(m_loc, m_obj);
             *self.mega_loc_membership.entry(m_loc).or_insert(0) |= 1u64 << vi;
+            for &prop in &active_named_props {
+                self.mega_view_by_named_prop[vi]
+                    .entry(prop)
+                    .or_default()
+                    .insert(m_loc);
+            }
+            if has_idx {
+                self.mega_view_index_locs[vi].insert(m_loc);
+            }
+            if has_dyn {
+                self.mega_view_dynamic_locs[vi].insert(m_loc);
+            }
             if is_wrapper {
                 self.mega_storage_wrappers[vi].insert(m_loc);
                 let wget_dsts: Vec<Ptr> =
@@ -366,30 +514,44 @@ impl<'m> Pta<'m> {
                     ));
                 }
             }
-            let named_loads: Vec<(Sym, u32, Ptr)> = self.mega_storage_named_loads[vi]
-                .iter()
-                .flat_map(|(&prop, set)| set.iter().map(move |&(lid, res)| (prop, lid, res)))
-                .collect();
+            let named_loads: Vec<(Sym, u32, Ptr)> = if has_dyn {
+                self.mega_storage_named_loads[vi]
+                    .iter()
+                    .flat_map(|(&prop, set)| set.iter().map(move |&(lid, res)| (prop, lid, res)))
+                    .collect()
+            } else if has_idx && !self.mega_storage_numeric_load_props[vi].is_empty() {
+                let mut query_props = active_named_props.clone();
+                query_props.extend(self.mega_storage_numeric_load_props[vi].iter().copied());
+                let mut out = Vec::new();
+                for prop in query_props {
+                    if let Some(set) = self.mega_storage_named_loads[vi].get(&prop) {
+                        out.extend(set.iter().map(|&(lid, res)| (prop, lid, res)));
+                    }
+                }
+                out
+            } else {
+                let mut out = Vec::new();
+                for &prop in &active_named_props {
+                    if let Some(set) = self.mega_storage_named_loads[vi].get(&prop) {
+                        out.extend(set.iter().map(|&(lid, res)| (prop, lid, res)));
+                    }
+                }
+                out
+            };
             for (prop, lid, res) in named_loads {
                 self.project_mega_loc_named_load_deferred(lid, m_loc, m_obj, prop, res);
             }
-            if !self.mega_storage_index_loads[vi].is_empty()
-                && let Some(b) = self.buckets.get(&m_loc)
-            {
-                let has_idx = b.contains(&Slot::Index);
-                let has_dyn = b.contains(&Slot::Dynamic);
-                if has_idx || has_dyn {
-                    let idx_dsts: Vec<Ptr> =
-                        self.mega_storage_index_loads[vi].iter().copied().collect();
-                    for res in idx_dsts {
-                        if has_idx {
-                            self.fire_stack
-                                .push(FireStep::AddEdge(Ptr::Field(m_loc, Slot::Index), res));
-                        }
-                        if has_dyn {
-                            self.fire_stack
-                                .push(FireStep::AddEdge(Ptr::Field(m_loc, Slot::Dynamic), res));
-                        }
+            if (has_idx || has_dyn) && !self.mega_storage_index_loads[vi].is_empty() {
+                let idx_dsts: Vec<Ptr> =
+                    self.mega_storage_index_loads[vi].iter().copied().collect();
+                for res in idx_dsts {
+                    if has_idx {
+                        self.fire_stack
+                            .push(FireStep::AddEdge(Ptr::Field(m_loc, Slot::Index), res));
+                    }
+                    if has_dyn {
+                        self.fire_stack
+                            .push(FireStep::AddEdge(Ptr::Field(m_loc, Slot::Dynamic), res));
                     }
                 }
             }
@@ -471,12 +633,14 @@ impl<'m> Pta<'m> {
                 let vi = group.view_idx(is_rec);
                 match read {
                     Read::Named(prop) => {
-                        if !self.mega_storage_named_loads[vi]
-                            .entry(prop)
-                            .or_default()
-                            .insert((load_id, result))
-                        {
+                        let is_numeric = is_numeric_prop_sym(self.module, prop);
+                        let load_set = self.mega_storage_named_loads[vi].entry(prop).or_default();
+                        let was_empty = load_set.is_empty();
+                        if !load_set.insert((load_id, result)) {
                             return;
+                        }
+                        if was_empty && is_numeric {
+                            self.mega_storage_numeric_load_props[vi].insert(prop);
                         }
                         if self.mega_storage_has_global_this[vi] {
                             self.fire_stack
@@ -484,14 +648,28 @@ impl<'m> Pta<'m> {
                             self.fire_stack
                                 .push(FireStep::AddEdge(Ptr::GlobalDynamic, result));
                         }
-                        let locs: Vec<(ObjLoc, Obj)> = self.mega_storage_locs[vi]
-                            .iter()
-                            .map(|(&l, &o)| (l, o))
-                            .collect();
-                        for (m_loc, m_obj) in locs {
-                            self.project_mega_loc_named_load_deferred(
-                                load_id, m_loc, m_obj, prop, result,
-                            );
+                        let mut matching_locs = BTreeSet::new();
+                        if let Some(named_set) = self.mega_view_by_named_prop[vi].get(&prop) {
+                            matching_locs.extend(named_set.iter().copied());
+                        }
+                        matching_locs.extend(self.mega_view_dynamic_locs[vi].iter().copied());
+                        if is_numeric {
+                            matching_locs.extend(self.mega_view_index_locs[vi].iter().copied());
+                        }
+                        if !matching_locs.is_empty() {
+                            let locs: Vec<(ObjLoc, Obj)> = matching_locs
+                                .into_iter()
+                                .filter_map(|m_loc| {
+                                    self.mega_storage_locs[vi]
+                                        .get(&m_loc)
+                                        .map(|&m_obj| (m_loc, m_obj))
+                                })
+                                .collect();
+                            for (m_loc, m_obj) in locs {
+                                self.project_mega_loc_named_load_deferred(
+                                    load_id, m_loc, m_obj, prop, result,
+                                );
+                            }
                         }
                     }
                     Read::Index => {
@@ -502,15 +680,19 @@ impl<'m> Pta<'m> {
                             self.fire_stack
                                 .push(FireStep::AddEdge(Ptr::GlobalDynamic, result));
                         }
-                        for &m_loc in self.mega_storage_locs[vi].keys() {
-                            if let Some(b) = self.buckets.get(&m_loc) {
-                                if b.contains(&Slot::Index) {
+                        if !self.mega_view_index_locs[vi].is_empty()
+                            || !self.mega_view_dynamic_locs[vi].is_empty()
+                        {
+                            let mut matching_locs = self.mega_view_index_locs[vi].clone();
+                            matching_locs.extend(self.mega_view_dynamic_locs[vi].iter().copied());
+                            for m_loc in matching_locs {
+                                if self.mega_view_index_locs[vi].contains(&m_loc) {
                                     self.fire_stack.push(FireStep::AddEdge(
                                         Ptr::Field(m_loc, Slot::Index),
                                         result,
                                     ));
                                 }
-                                if b.contains(&Slot::Dynamic) {
+                                if self.mega_view_dynamic_locs[vi].contains(&m_loc) {
                                     self.fire_stack.push(FireStep::AddEdge(
                                         Ptr::Field(m_loc, Slot::Dynamic),
                                         result,
@@ -544,6 +726,10 @@ impl<'m> Pta<'m> {
             }
             match slot {
                 Slot::Named(prop) => {
+                    self.mega_view_by_named_prop[vi]
+                        .entry(prop)
+                        .or_default()
+                        .insert(loc);
                     if let Some(loads) = self.mega_storage_named_loads[vi].get(&prop) {
                         for &(_, res) in loads {
                             self.fire_stack
@@ -552,12 +738,13 @@ impl<'m> Pta<'m> {
                     }
                 }
                 Slot::Index => {
+                    self.mega_view_index_locs[vi].insert(loc);
                     for &res in &self.mega_storage_index_loads[vi] {
                         self.fire_stack
                             .push(FireStep::AddEdge(Ptr::Field(loc, Slot::Index), res));
                     }
-                    for (&prop, loads) in &self.mega_storage_named_loads[vi] {
-                        if is_numeric_prop_sym(self.module, prop) {
+                    for &prop in &self.mega_storage_numeric_load_props[vi] {
+                        if let Some(loads) = self.mega_storage_named_loads[vi].get(&prop) {
                             for &(_, res) in loads {
                                 self.fire_stack
                                     .push(FireStep::AddEdge(Ptr::Field(loc, Slot::Index), res));
@@ -566,6 +753,7 @@ impl<'m> Pta<'m> {
                     }
                 }
                 Slot::Dynamic => {
+                    self.mega_view_dynamic_locs[vi].insert(loc);
                     for loads in self.mega_storage_named_loads[vi].values() {
                         for &(_, res) in loads {
                             self.fire_stack
@@ -595,6 +783,10 @@ impl<'m> Pta<'m> {
             let Some(&m_obj) = self.mega_storage_locs[vi].get(&loc) else {
                 continue;
             };
+            self.mega_view_by_named_prop[vi]
+                .entry(prop)
+                .or_default()
+                .insert(loc);
             let loads: Vec<(u32, Ptr)> = self.mega_storage_named_loads[vi]
                 .get(&prop)
                 .map(|s| s.iter().copied().collect())
@@ -611,6 +803,18 @@ impl<'m> Pta<'m> {
         let Some(&mask) = self.mega_loc_membership.get(&inst_loc) else {
             return;
         };
+        if let Some(sites) = self.inst_classes.get(&inst_loc) {
+            for &cs in sites {
+                self.mega_class_dep_locs
+                    .entry(cs)
+                    .or_default()
+                    .insert(inst_loc);
+            }
+        }
+        let inst_props = self.collect_inst_classes_active_props(inst_loc);
+        if inst_props.is_empty() {
+            return;
+        }
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
             if (mask & (1u64 << vi)) == 0 {
                 continue;
@@ -618,12 +822,73 @@ impl<'m> Pta<'m> {
             let Some(&m_obj) = self.mega_storage_locs[vi].get(&inst_loc) else {
                 continue;
             };
-            let named_loads: Vec<(Sym, u32, Ptr)> = self.mega_storage_named_loads[vi]
-                .iter()
-                .flat_map(|(&prop, set)| set.iter().map(move |&(lid, res)| (prop, lid, res)))
-                .collect();
+            let mut named_loads = Vec::new();
+            for &prop in &inst_props {
+                self.mega_view_by_named_prop[vi]
+                    .entry(prop)
+                    .or_default()
+                    .insert(inst_loc);
+                if let Some(set) = self.mega_storage_named_loads[vi].get(&prop) {
+                    named_loads.extend(set.iter().map(|&(lid, res)| (prop, lid, res)));
+                }
+            }
             for (prop, lid, res) in named_loads {
                 self.project_mega_loc_named_load_deferred(lid, inst_loc, m_obj, prop, res);
+            }
+        }
+    }
+
+    /// Re-arm postings & projections for any mega-canary `ObjLoc`s depending on
+    /// `sub_site` (or its subclasses) when `Handler::InheritClass` dynamically
+    /// links `sub_site -> base_site` in `self.class_super_sites`.
+    pub(super) fn rearm_mega_storage_class_super_deferred(&mut self, sub_site: InstId) {
+        let mut affected_locs = BTreeSet::new();
+        let mut visited = DetHashSet::default();
+        let mut stack = vec![sub_site];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(locs) = self.mega_class_dep_locs.get(&cur) {
+                affected_locs.extend(locs.iter().copied());
+            }
+            if let Some(children) = self.class_sub_sites.get(&cur) {
+                for &child in children {
+                    if !visited.contains(&child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        for m_loc in affected_locs {
+            let Some(&mask) = self.mega_loc_membership.get(&m_loc) else {
+                continue;
+            };
+            let active_props = self.collect_mega_loc_active_named_props(m_loc);
+            if active_props.is_empty() {
+                continue;
+            }
+            for vi in 0..StorageCanaryGroup::VIEW_COUNT {
+                if (mask & (1u64 << vi)) == 0 {
+                    continue;
+                }
+                let Some(&m_obj) = self.mega_storage_locs[vi].get(&m_loc) else {
+                    continue;
+                };
+                let mut named_loads = Vec::new();
+                for &prop in &active_props {
+                    if self.mega_view_by_named_prop[vi]
+                        .entry(prop)
+                        .or_default()
+                        .insert(m_loc)
+                        && let Some(set) = self.mega_storage_named_loads[vi].get(&prop)
+                    {
+                        named_loads.extend(set.iter().map(|&(lid, res)| (prop, lid, res)));
+                    }
+                }
+                for (prop, lid, res) in named_loads {
+                    self.project_mega_loc_named_load_deferred(lid, m_loc, m_obj, prop, res);
+                }
             }
         }
     }

@@ -4,12 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use erek_analysis::callgraph::reactive::ChannelDomain;
 use erek_analysis::dataflow::heap::peel_movs;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
     CONTEXT_ANY_SYM, ReactiveTaintIndex, ScopedPropKey, WrapperReadPruneCtx, channel_any_sym,
-    is_domain_sym, prune_pure_wrapper_channel_reads,
+    context_sym, is_domain_sym, prune_pure_wrapper_channel_reads,
 };
 
 use crate::reactive::OhosChannelDomains;
@@ -20,6 +21,7 @@ pub(super) fn associate_reactive_props_and_readers(
     ctx: &ReactiveTaintBuildCtx<'_>,
     p1: HarvestedPass1,
     channels: OhosChannelDomains,
+    v2_dom: ChannelDomain,
 ) -> ReactiveTaintIndex {
     let app_dom = channels.app_storage;
     let ls_dom = channels.local_storage;
@@ -52,6 +54,8 @@ pub(super) fn associate_reactive_props_and_readers(
         consume_provider_links,
         val_handles,
         handle_prop_stores,
+        v2_context_props,
+        v2_param_props,
     } = p1;
     // Pass 2: Associate `@Provide` / `@Consume` / `@Storage*` / `@Link` with
     // `(ClassId, Option<DefineClass>, prop)` and collect `w.get()` / `w.set(v)` calls.
@@ -77,6 +81,37 @@ pub(super) fn associate_reactive_props_and_readers(
             }
         }
     };
+
+    let mut v2_direct_read_props: BTreeSet<ScopedPropKey> = BTreeSet::new();
+    for spec in &v2_context_props {
+        let csym = spec.alias_sym.map_or(CONTEXT_ANY_SYM, context_sym);
+        let csite = Some(spec.cls_site);
+        insert_with_peers(&mut readable_map, spec.class_id, csite, spec.prop_sym, csym);
+        insert_with_peers(&mut writable_map, spec.class_id, csite, spec.prop_sym, csym);
+        v2_direct_read_props.insert((spec.class_id, csite, spec.prop_sym));
+        if let Some(peers) = idx.bridged_peers.get(&spec.prop_sym) {
+            for &peer in peers {
+                v2_direct_read_props.insert((spec.class_id, csite, peer));
+            }
+        }
+    }
+    for &(child_cid, cs, prop_sym, psym) in &v2_param_props {
+        let csite = Some(cs);
+        insert_with_peers(&mut readable_map, child_cid, csite, prop_sym, psym);
+        v2_direct_read_props.insert((child_cid, csite, prop_sym));
+        if let Some(peers) = idx.bridged_peers.get(&prop_sym) {
+            for &peer in peers {
+                v2_direct_read_props.insert((child_cid, csite, peer));
+            }
+        }
+        if let Some(raw_name) = module.sym.resolve(prop_sym)
+            && !raw_name.starts_with("__ob_")
+            && let Some(ob_sym) = module.sym.get(&format!("__ob_{raw_name}"))
+        {
+            insert_with_peers(&mut readable_map, child_cid, csite, ob_sym, psym);
+            v2_direct_read_props.insert((child_cid, csite, ob_sym));
+        }
+    }
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
@@ -206,6 +241,8 @@ pub(super) fn associate_reactive_props_and_readers(
                             idx.channel_handles.get(&hs).is_some_and(|info| {
                                 if is_domain_sym(app_dom, info.channel_sym) {
                                     !pre_scan.app_storage_shadowed
+                                } else if is_domain_sym(v2_dom, info.channel_sym) {
+                                    !pre_scan.app_storage_v2_shadowed
                                 } else {
                                     !pre_scan.local_storage_shadowed
                                 }
@@ -303,20 +340,27 @@ pub(super) fn associate_reactive_props_and_readers(
     let mut has_dynamic_provider = providers_by_psym.contains_key(&CONTEXT_ANY_SYM);
     let mut has_dynamic_app_storage_writer = false;
     let mut has_dynamic_local_storage_writer = !local_storage_new_inits.is_empty();
+    let mut has_dynamic_v2_storage_writer = false;
 
     let dom0_any = channel_any_sym(app_dom);
     let dom1_any = channel_any_sym(ls_dom);
+    let dom_v2_any = channel_any_sym(v2_dom);
 
-    let mark_dyn_writer =
-        |csym: Sym, dyn_prov: &mut bool, dyn_app: &mut bool, dyn_local: &mut bool| {
-            if csym == CONTEXT_ANY_SYM {
-                *dyn_prov = true;
-            } else if csym == dom0_any {
-                *dyn_app = true;
-            } else if csym == dom1_any {
-                *dyn_local = true;
-            }
-        };
+    let mark_dyn_writer = |csym: Sym,
+                           dyn_prov: &mut bool,
+                           dyn_app: &mut bool,
+                           dyn_local: &mut bool,
+                           dyn_v2: &mut bool| {
+        if csym == CONTEXT_ANY_SYM {
+            *dyn_prov = true;
+        } else if csym == dom0_any {
+            *dyn_app = true;
+        } else if csym == dom1_any {
+            *dyn_local = true;
+        } else if csym == dom_v2_any {
+            *dyn_v2 = true;
+        }
+    };
 
     for &(csym, _, _) in &channel_value_operands {
         mark_dyn_writer(
@@ -324,6 +368,7 @@ pub(super) fn associate_reactive_props_and_readers(
             &mut has_dynamic_provider,
             &mut has_dynamic_app_storage_writer,
             &mut has_dynamic_local_storage_writer,
+            &mut has_dynamic_v2_storage_writer,
         );
     }
 
@@ -360,6 +405,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 &mut has_dynamic_provider,
                                 &mut has_dynamic_app_storage_writer,
                                 &mut has_dynamic_local_storage_writer,
+                                &mut has_dynamic_v2_storage_writer,
                             );
                             channel_value_operands.push((info.channel_sym, iid, *val_v));
                         }
@@ -367,9 +413,15 @@ pub(super) fn associate_reactive_props_and_readers(
                 }
                 match &inst.op {
                     Op::LoadProp { name, .. } => {
-                        if let Some(syms) = readable_channel_props.get(&(f_cid, cls_site, *name)) {
+                        let key = (f_cid, cls_site, *name);
+                        if let Some(syms) = readable_channel_props.get(&key) {
                             for &sym in syms {
                                 reader_set.insert((sym, fid));
+                            }
+                            if v2_direct_read_props.contains(&key)
+                                && let [only_sym] = syms.as_slice()
+                            {
+                                channel_read_calls.entry(iid).or_insert(*only_sym);
                             }
                         }
                     }
@@ -394,6 +446,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                     &mut has_dynamic_provider,
                                     &mut has_dynamic_app_storage_writer,
                                     &mut has_dynamic_local_storage_writer,
+                                    &mut has_dynamic_v2_storage_writer,
                                 );
                                 channel_value_operands.push((sym, iid, *value));
                             }
@@ -405,7 +458,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 .get(&load_iid)
                                 .filter(|_| !idx.channel_handles.contains_key(&load_iid))
                             {
-                                if csym == dom0_any || csym == dom1_any {
+                                if csym == dom0_any || csym == dom1_any || csym == dom_v2_any {
                                     post_read_dyn_loads.push((load_iid, csym));
                                 }
                                 mark_dyn_writer(
@@ -413,6 +466,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                     &mut has_dynamic_provider,
                                     &mut has_dynamic_app_storage_writer,
                                     &mut has_dynamic_local_storage_writer,
+                                    &mut has_dynamic_v2_storage_writer,
                                 );
                             }
                             if let Some(hs_list) = handle_get_calls.get(&load_iid) {
@@ -422,6 +476,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                     {
                                         if info.channel_sym == dom0_any
                                             || info.channel_sym == dom1_any
+                                            || info.channel_sym == dom_v2_any
                                         {
                                             post_read_dyn_loads.push((load_iid, info.channel_sym));
                                         }
@@ -430,6 +485,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                             &mut has_dynamic_provider,
                                             &mut has_dynamic_app_storage_writer,
                                             &mut has_dynamic_local_storage_writer,
+                                            &mut has_dynamic_v2_storage_writer,
                                         );
                                     }
                                 }
@@ -447,7 +503,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 .get(&load_iid)
                                 .filter(|_| !idx.channel_handles.contains_key(&load_iid))
                             {
-                                if csym == dom0_any || csym == dom1_any {
+                                if csym == dom0_any || csym == dom1_any || csym == dom_v2_any {
                                     post_read_dyn_loads.push((load_iid, csym));
                                 }
                                 mark_dyn_writer(
@@ -455,6 +511,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                     &mut has_dynamic_provider,
                                     &mut has_dynamic_app_storage_writer,
                                     &mut has_dynamic_local_storage_writer,
+                                    &mut has_dynamic_v2_storage_writer,
                                 );
                             }
                             if let Some(hs_list) = handle_get_calls.get(&load_iid) {
@@ -464,6 +521,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                     {
                                         if info.channel_sym == dom0_any
                                             || info.channel_sym == dom1_any
+                                            || info.channel_sym == dom_v2_any
                                         {
                                             post_read_dyn_loads.push((load_iid, info.channel_sym));
                                         }
@@ -472,6 +530,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                             &mut has_dynamic_provider,
                                             &mut has_dynamic_app_storage_writer,
                                             &mut has_dynamic_local_storage_writer,
+                                            &mut has_dynamic_v2_storage_writer,
                                         );
                                     }
                                 }
@@ -503,6 +562,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 &mut has_dynamic_provider,
                                 &mut has_dynamic_app_storage_writer,
                                 &mut has_dynamic_local_storage_writer,
+                                &mut has_dynamic_v2_storage_writer,
                             );
                             channel_value_operands.push((sym, iid, val_v));
                         }
@@ -517,6 +577,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 &mut has_dynamic_provider,
                                 &mut has_dynamic_app_storage_writer,
                                 &mut has_dynamic_local_storage_writer,
+                                &mut has_dynamic_v2_storage_writer,
                             );
                             channel_value_operands.push((sym, iid, val_v));
                         }
@@ -538,6 +599,7 @@ pub(super) fn associate_reactive_props_and_readers(
     idx.has_dynamic_context_writer = has_dynamic_provider;
     idx.has_dynamic_domain_writer[app_dom.idx()] = has_dynamic_app_storage_writer;
     idx.has_dynamic_domain_writer[ls_dom.idx()] = has_dynamic_local_storage_writer;
+    idx.has_dynamic_domain_writer[v2_dom.idx()] = has_dynamic_v2_storage_writer;
     idx.context_provider_links = consume_provider_links;
     idx.channel_value_operands = channel_value_operands;
     idx.readable_channel_props = readable_channel_props;

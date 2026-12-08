@@ -1205,6 +1205,7 @@ fn reactive_custom_calls_global_store_heap_and_any_index_channel() {
                     crate::reactive::ForEachUpdateInfo {
                         arr: rc_arr,
                         gen_funcs: vec![f_fe_gen],
+                        wrap_field: None,
                     },
                 );
                 gap_edges.entry(dw_iid).or_default().push(f_watch);

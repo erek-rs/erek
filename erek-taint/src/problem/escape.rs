@@ -231,7 +231,11 @@ impl<'m> TaintProblem<'m> {
                             let this_hit = this.is_some_and(|t| tracked.contains(&t))
                                 || base_opt.is_some_and(|bv| tracked.contains(&bv));
                             let arg_hit = args.iter().any(|a| tracked.contains(a));
-                            if callee_hit || this_hit || arg_hit {
+                            let fe_arr_hit = self
+                                .reactive
+                                .foreach_update_at(iid)
+                                .is_some_and(|fe| tracked.contains(&fe.arr));
+                            if callee_hit || this_hit || arg_hit || fe_arr_hit {
                                 if !stored_into_container
                                     && !callee_hit
                                     && !this_hit
@@ -314,12 +318,20 @@ impl<'m> TaintProblem<'m> {
                                             continue;
                                         }
                                     }
-                                    if self.reactive.foreach_update_at(iid).is_some()
+                                    if let Some(fe) = self.reactive.foreach_update_at(iid)
                                         && !stored_into_container
-                                        && args
-                                            .iter()
-                                            .enumerate()
-                                            .all(|(ai, av)| ai <= 1 || !tracked.contains(av))
+                                        && args.iter().enumerate().all(|(ai, av)| {
+                                            !tracked.contains(av)
+                                                || *av == fe.arr
+                                                || crate::names::peel_movs_fast(self.module, *av)
+                                                    == crate::names::peel_movs_fast(
+                                                        self.module,
+                                                        fe.arr,
+                                                    )
+                                                || (args.len() >= 3
+                                                    && ai == 0
+                                                    && self.cannot_be_user_heap_site(*av))
+                                        })
                                     {
                                         continue;
                                     }
@@ -1316,7 +1328,7 @@ impl<'m> TaintProblem<'m> {
                                 kind,
                             } => {
                                 let base_opt = call_base_value(self.module, inst);
-                                let (raw_callee_hit, this_hit, arg_hit) = {
+                                let (raw_callee_hit, this_hit, arg_hit, fe_arr_hit) = {
                                     let Some(ts) = tracked_by_func.get(&cur_fid) else {
                                         continue;
                                     };
@@ -1325,9 +1337,12 @@ impl<'m> TaintProblem<'m> {
                                         this.is_some_and(|t| ts.contains(&t))
                                             || base_opt.is_some_and(|bv| ts.contains(&bv)),
                                         args.iter().any(|a| ts.contains(a)),
+                                        self.reactive
+                                            .foreach_update_at(iid)
+                                            .is_some_and(|fe| ts.contains(&fe.arr)),
                                     )
                                 };
-                                if !(raw_callee_hit || this_hit || arg_hit) {
+                                if !(raw_callee_hit || this_hit || arg_hit || fe_arr_hit) {
                                     continue;
                                 }
                                 if !stored_in_container
@@ -1451,18 +1466,40 @@ impl<'m> TaintProblem<'m> {
                                     continue;
                                 }
                                 if let Some(fe) = self.reactive.foreach_update_at(iid) {
-                                    let gen_hit = args.iter().enumerate().any(|(ai, av)| {
-                                        (ai == 2 || ai == 3)
-                                            && tracked_by_func
-                                                .get(&cur_fid)
-                                                .is_some_and(|s| s.contains(av))
-                                    });
-                                    let extra_hit = args.iter().enumerate().any(|(ai, av)| {
-                                        ai >= 4
-                                            && tracked_by_func
-                                                .get(&cur_fid)
-                                                .is_some_and(|s| s.contains(av))
-                                    });
+                                    let fe_arr_root =
+                                        crate::names::peel_movs_fast(self.module, fe.arr);
+                                    let mut gen_hit = false;
+                                    let mut extra_hit = false;
+                                    for (ai, &av) in args.iter().enumerate() {
+                                        let is_tracked = tracked_by_func
+                                            .get(&cur_fid)
+                                            .is_some_and(|s| s.contains(&av));
+                                        if !is_tracked {
+                                            continue;
+                                        }
+                                        if av == fe.arr
+                                            || crate::names::peel_movs_fast(self.module, av)
+                                                == fe_arr_root
+                                            || (args.len() >= 3
+                                                && ai == 0
+                                                && self.cannot_be_user_heap_site(av))
+                                        {
+                                            continue;
+                                        }
+                                        let fns = crate::gap::resolve_callback_funcs(
+                                            self.module,
+                                            &self.oracle.borrow(),
+                                            av,
+                                            iid,
+                                        );
+                                        if !fns.is_empty()
+                                            && fns.iter().all(|f| fe.gen_funcs.contains(f))
+                                        {
+                                            gen_hit = true;
+                                        } else {
+                                            extra_hit = true;
+                                        }
+                                    }
                                     if extra_hit
                                         || (gen_hit
                                             && (stored_in_container || fe.gen_funcs.is_empty()))

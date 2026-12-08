@@ -16,6 +16,7 @@ use crate::names::resolve_namespace_classes_cached;
 use crate::oracle::Oracle;
 use crate::reactive::{
     CONTEXT_ANY_SYM, ChannelDomain, channel_any_sym, channel_domain_of_sym, is_context_sym,
+    is_scoped_param_sym,
 };
 use crate::summary::Endpoint;
 
@@ -341,7 +342,9 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
 
     #[inline]
     fn global_sym_read_by_t(&self, sym: Sym) -> bool {
-        if is_context_sym(sym) {
+        if is_scoped_param_sym(sym) {
+            self.t_globals.contains(&sym)
+        } else if is_context_sym(sym) {
             self.t_globals.contains(&sym)
                 || self.t_globals.contains(&CONTEXT_ANY_SYM)
                 || (sym == CONTEXT_ANY_SYM && self.t_has_context_read)

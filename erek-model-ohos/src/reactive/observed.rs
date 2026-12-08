@@ -46,6 +46,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
     class_super_site: &HashMap<InstId, InstId>,
     val_cls: &HashMap<ValueId, Vec<InstId>>,
     observed_decorator_calls: &HashSet<InstId>,
+    v2_safe_class_calls: &HashSet<InstId>,
     carrier_insts: &[(ClassId, InstId)],
     channels: OhosChannelDomains,
     acc_state: &mut CollectedAccessors,
@@ -129,6 +130,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
         view_class_sites,
         view_related_funcs,
         view_inst_func_owners,
+        val_cls,
         class_super_site,
         own_non_bridge_inst_members,
         &bridges_by_class_prop,
@@ -292,6 +294,25 @@ pub(super) fn finalize_bridges_and_escaped_views(
                             kind: CallKind::Direct | CallKind::Dynamic,
                         } if observed_decorator_calls.contains(&iid) => {
                             *callee != ov && *this != Some(ov) && args.as_slice() == [ov]
+                        }
+                        Op::Call {
+                            callee,
+                            this,
+                            kind: CallKind::Direct | CallKind::Dynamic,
+                            ..
+                        } if get_raw_object_calls.get(&iid) == Some(&ov) => {
+                            *callee != ov && *this != Some(ov)
+                        }
+                        Op::Call {
+                            callee,
+                            this,
+                            kind: CallKind::Direct | CallKind::Dynamic,
+                            ..
+                        } if view_sdk.view_this_bookkeeping_calls.contains(&iid)
+                            || sdk_and_storage.storage_api_calls.contains_key(&iid)
+                            || v2_safe_class_calls.contains(&iid) =>
+                        {
+                            *callee != ov && *this != Some(ov)
                         }
                         Op::Call {
                             callee,

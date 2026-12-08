@@ -263,13 +263,19 @@ fn orphan_lexenv_prefilter_matches_naive_full_module_scan() {
     ));
     assert!(func_may_have_orphan_lexenv(&m, f_lex, &index, false));
     let fast = collect_module_orphan_lexenv_names(&m, &index);
+    let consumed = consumed_functions_cached(&m, &index.const_method_refs);
+    let scope_table = crate::emit::OrphanScopeTable::build(&m, &index, &consumed, &BTreeSet::new());
     let mut naive = BTreeSet::new();
     for i in 0..m.functions.len() {
         let rf = recover_func_with_index(&m, FuncId::new(i as u32), &index);
-        naive.extend(orphan_lexenv_names_in_func(&rf));
+        naive.extend(scope_table.orphans_in_recovered_func(&m, &index, &rf));
     }
     assert_eq!(fast, naive);
-    for expected in ["v0_1", "v3_2", "v4_7", "v5_6", "v7_8", "v9_10"] {
+    assert!(
+        !fast.contains("v0_1") && !fast.contains("v5_6"),
+        "locally-owned slot v0_1 and param v5_6 must not be module-top orphans: {fast:?}"
+    );
+    for expected in ["v3_2", "v4_7", "v7_8", "v9_10"] {
         assert!(fast.contains(expected), "missing {expected} in {fast:?}");
     }
 }
@@ -2550,4 +2556,762 @@ fn single_file_extension_reuses_pre_prepared_module_initializers_once() {
     assert_eq!(multi_tight.stats, multi_default.stats);
     assert_eq!(multi_tight_counts.get(&(f_main, true)), Some(&1));
     assert_eq!(multi_tight_counts.get(&(plain_init, true)), Some(&1));
+}
+
+#[test]
+fn stack_256k_fold_and_emit_1600_deep_binary_inside_1600_deep_if_chain() {
+    let m = mk_module();
+    let opts = EmitOptions::default();
+
+    std::thread::scope(|s| {
+        let handle = std::thread::Builder::new()
+            .name("fold-emit-1600-256k".to_string())
+            .stack_size(256 * 1024)
+            .spawn_scoped(s, || {
+                let mut deep_expr = Expr::Ident("x".to_string());
+                for _ in 0..1_600 {
+                    deep_expr = Expr::Binary {
+                        op: BinOp::Add,
+                        left: Box::new(deep_expr),
+                        right: Box::new(Expr::Lit(Lit::Number(1.0_f64.to_bits()))),
+                    };
+                }
+                let mut body = vec![SNode::Stmts(vec![
+                    Leaf::Raw(Stmt::Declare {
+                        name: "t_leaf".to_string(),
+                        mutable: false,
+                        value: deep_expr,
+                        value_id: ValueId::new(0),
+                    }),
+                    Leaf::Raw(Stmt::Return(Some(Expr::Temp {
+                        value: ValueId::new(0),
+                        name: "t_leaf".to_string(),
+                    }))),
+                ])];
+                for _ in 0..1_600 {
+                    body = vec![SNode::If {
+                        cond: Expr::Ident("c".to_string()),
+                        then: body,
+                        otherwise: Vec::new(),
+                    }];
+                }
+
+                let mut fstats = crate::folds::FoldStats::default();
+                crate::folds::fold(&mut body, &mut fstats);
+                let mut em = emitter(&m, &opts);
+                let mut out = String::new();
+                em.run_print_tasks(PrintRoot::Nodes(&body, 1), &mut out);
+                assert!(out.contains("if (c) {"));
+                assert!(out.contains("return x + 1.0 + 1.0"));
+                assert!(!out.contains("const t_leaf ="));
+                drop(body);
+            })
+            .expect("spawn 256k scoped thread");
+        handle.join().expect("256k thread must not stack-overflow");
+    });
+}
+
+#[test]
+fn wave2a_guard_pass_through_and_extension_hooks() {
+    use erek_ir::function::{Catch, Edge, EdgeKind, TryRegion};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct HookExt {
+        ctor: FuncId,
+    }
+    impl DecompileExtension for HookExt {
+        fn suppress_elided_comments(&self) -> bool {
+            true
+        }
+        fn precompute_components(&self, em: &mut Emitter<'_>, func: FuncId) {
+            let pre = em.peek_prepared(func, true).into_owned();
+            for n in &pre.body {
+                if let SNode::Try { body, .. } = n {
+                    for inner in body {
+                        if let SNode::Stmts(leaves) = inner {
+                            for l in leaves {
+                                if let Leaf::Raw(Stmt::Declare { name, .. }) = l {
+                                    let mut st = DecompileStats::default();
+                                    st.fallback_comments.insert("sugar-stat", 1);
+                                    em.insert_sugar_component(
+                                        self.ctor,
+                                        name.clone(),
+                                        "/* custom-unit */ class Page {}\n".to_string(),
+                                        st,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fn try_emit_top_level_func(
+            &self,
+            em: &mut Emitter<'_>,
+            func: FuncId,
+            out: &mut String,
+        ) -> Option<(String, String)> {
+            let raw = sym_str(em.module(), em.module().func(func)?.name);
+            if raw == "myBuilder" {
+                let _ = em.peek_prepared(func, true);
+                let legal = em.fn_names_mut().mint(&raw);
+                out.push_str(&format!("/* custom-fn */ function {legal}() {{}}\n\n"));
+                return Some((legal, raw));
+            }
+            None
+        }
+    }
+
+    let mut m = mk_module();
+    let sym_app = m.sym.intern("MyApp");
+    let sym_dead = m.sym.intern("DeadSlot");
+    let sym_foo = m.sym.intern("foo");
+    m.exports.push(ExportDecl::Local {
+        local_name: sym_app,
+        export_name: sym_app,
+    });
+    m.exports.push(ExportDecl::Local {
+        local_name: sym_dead,
+        export_name: sym_dead,
+    });
+
+    let ctor = add_ret_fn(&mut m, "__Page");
+    let empty_arr = m.consts.push_array(vec![]);
+    let builder_fn = add_ret_fn(&mut m, "myBuilder");
+    m.classes[0].methods.push(builder_fn);
+
+    let f = add_fn(&mut m, "entryFn");
+    m.classes[0].methods.push(f);
+    let _this = add_param(&mut m, f);
+    let b_try = entry_of(&m, f);
+    let b_after = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(f).unwrap().blocks.push(b_after);
+    let b_catch = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(f).unwrap().blocks.push(b_catch);
+
+    m.block_mut(b_after).unwrap().preds.push(Edge {
+        from: b_try,
+        kind: EdgeKind::Normal,
+    });
+    m.block_mut(b_catch).unwrap().preds.push(Edge {
+        from: b_try,
+        kind: EdgeKind::Exceptional,
+    });
+    let exc = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::ExceptionParam(b_catch),
+        ty: Ty::Any,
+    });
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![b_try],
+        catches: vec![Catch {
+            handler: b_catch,
+            exception: exc,
+            type_class: None,
+        }],
+    });
+
+    let cls_val = emit_val(
+        &mut m,
+        b_try,
+        Op::DefineClass(Box::new(erek_ir::DefineClassData {
+            ctor,
+            heritage: None,
+            members: empty_arr,
+            member_attrs: vec![],
+            count: 0,
+        })),
+    );
+    let app_val = emit_val(
+        &mut m,
+        b_try,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::Local,
+        },
+    );
+    push_inst(
+        &mut m,
+        b_try,
+        Op::ThrowUndefinedIfHoleWithName {
+            name: sym_app,
+            value: app_val,
+        },
+    );
+    let dead_val = emit_val(
+        &mut m,
+        b_try,
+        Op::LoadModuleVar {
+            index: 1,
+            kind: erek_ir::ModuleVarKind::Local,
+        },
+    );
+    push_inst(
+        &mut m,
+        b_try,
+        Op::ThrowUndefinedIfHoleWithName {
+            name: sym_dead,
+            value: dead_val,
+        },
+    );
+    let prop_val = emit_val(
+        &mut m,
+        b_try,
+        Op::LoadProp {
+            object: app_val,
+            name: sym_foo,
+        },
+    );
+    push_inst(&mut m, b_try, Op::Branch { dest: b_after });
+    let sum = emit_val(
+        &mut m,
+        b_after,
+        Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: cls_val,
+            rhs: prop_val,
+        },
+    );
+    push_inst(&mut m, b_after, Op::Return { value: Some(sum) });
+    push_inst(&mut m, b_catch, Op::Return { value: None });
+
+    // 1. Default options: `/* elided ... */` present, zero `MyApp$1` or `DeadSlot` temp.
+    let raw_dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        raw_dec
+            .text
+            .contains("/* elided ThrowUndefinedIfHoleWithName"),
+        "default options must retain elided comments:\n{}",
+        raw_dec.text
+    );
+    assert!(
+        raw_dec.text.contains("MyApp.foo") && !raw_dec.text.contains("MyApp$"),
+        "elided guard must not force MyApp$1 temp:\n{}",
+        raw_dec.text
+    );
+    assert!(
+        !raw_dec.text.contains("const DeadSlot"),
+        "pure load whose only user is an elided guard must become DeadPure:\n{}",
+        raw_dec.text
+    );
+    assert_eq!(
+        raw_dec
+            .stats
+            .elided_comments
+            .get("ThrowUndefinedIfHoleWithName"),
+        Some(&2)
+    );
+
+    // 2. `EmitOptions::suppress_elided_comments`: omits comment text, keeps stats.
+    let sup_dec = decompile_module(
+        &m,
+        &EmitOptions {
+            suppress_elided_comments: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(
+        !sup_dec
+            .text
+            .contains("/* elided ThrowUndefinedIfHoleWithName")
+    );
+    assert_eq!(sup_dec.stats.elided_comments, raw_dec.stats.elided_comments);
+
+    // 3. `DecompileExtension` hooks: `suppress_elided_comments`, `try_emit_top_level_func`,
+    //    and hoisted `sugar_components` splicing without unused `var <cls>;` hoist.
+    let ext_dec = decompile_module(
+        &m,
+        &EmitOptions {
+            extension: Some(Arc::new(HookExt { ctor })),
+            ..EmitOptions::default()
+        },
+    );
+    assert!(
+        !ext_dec
+            .text
+            .contains("/* elided ThrowUndefinedIfHoleWithName")
+    );
+    assert_eq!(
+        ext_dec
+            .stats
+            .elided_comments
+            .get("ThrowUndefinedIfHoleWithName"),
+        Some(&2)
+    );
+    assert!(
+        ext_dec
+            .text
+            .contains("/* custom-fn */ function myBuilder() {}")
+    );
+    assert!(!ext_dec.text.contains("\nfunction myBuilder("));
+    assert!(ext_dec.text.contains("/* custom-unit */ class Page {}"));
+    assert!(
+        !ext_dec.text.contains("var __Page;") && !ext_dec.text.contains("var v1;"),
+        "hoisted sugar component must suppress unused var hoist:\n{}",
+        ext_dec.text
+    );
+    assert_eq!(ext_dec.stats.fallback_comments.get("sugar-stat"), Some(&1));
+}
+
+#[test]
+fn wave2a_folds_method_call_bind_super_leftmost_this_arrow_and_orphans() {
+    let tmp = |v: u32, s: &str| Expr::Temp {
+        value: ValueId::new(v),
+        name: s.to_string(),
+    };
+    let m_ast = mk_module();
+    let opts_ast = EmitOptions::default();
+    let mut ast_body = vec![SNode::Stmts(vec![
+        Leaf::Decl {
+            name: "recv".to_string(),
+            mutable: false,
+            value: Some(id("src_recv")),
+        },
+        // 4a: method .call with absorbed arg temp + non-dot-legal PropName
+        Leaf::Raw(Stmt::Declare {
+            name: "m1".to_string(),
+            mutable: false,
+            value: Expr::PropName {
+                object: Box::new(id("recv")),
+                name: "a-b".to_string(),
+                dot_legal: false,
+            },
+            value_id: ValueId::new(1),
+        }),
+        Leaf::Raw(Stmt::Declare {
+            name: "arg1".to_string(),
+            mutable: false,
+            value: Expr::Binary {
+                op: BinOp::Add,
+                left: bx(id("x")),
+                right: bx(num(1.0)),
+            },
+            value_id: ValueId::new(2),
+        }),
+        Leaf::Raw(Stmt::Expr(Expr::Call {
+            callee: Box::new(Expr::PropName {
+                object: bx(tmp(1, "m1")),
+                name: "call".to_string(),
+                dot_legal: true,
+            }),
+            this: Some(bx(tmp(1, "m1"))),
+            args: vec![id("recv"), tmp(2, "arg1")],
+            kind: CallKind::Dynamic,
+        })),
+        // 4a: .bind(recv) + direct call
+        Leaf::Raw(Stmt::Declare {
+            name: "fn_raw".to_string(),
+            mutable: false,
+            value: Expr::PropName {
+                object: bx(id("recv")),
+                name: "run".to_string(),
+                dot_legal: true,
+            },
+            value_id: ValueId::new(3),
+        }),
+        Leaf::Raw(Stmt::Declare {
+            name: "fn_bound".to_string(),
+            mutable: false,
+            value: Expr::Call {
+                callee: Box::new(Expr::PropName {
+                    object: bx(tmp(3, "fn_raw")),
+                    name: "bind".to_string(),
+                    dot_legal: true,
+                }),
+                this: Some(bx(tmp(3, "fn_raw"))),
+                args: vec![id("recv")],
+                kind: CallKind::Dynamic,
+            },
+            value_id: ValueId::new(4),
+        }),
+        Leaf::Raw(Stmt::Expr(Expr::Call {
+            callee: bx(tmp(4, "fn_bound")),
+            this: None,
+            args: vec![num(2.0)],
+            kind: CallKind::Dynamic,
+        })),
+        // 4a: super.init.call(this, 7.0) -> super.init(7.0)
+        Leaf::Raw(Stmt::Declare {
+            name: "sup_m".to_string(),
+            mutable: false,
+            value: Expr::SuperProp {
+                name: Some("init".to_string()),
+                key: None,
+            },
+            value_id: ValueId::new(5),
+        }),
+        Leaf::Raw(Stmt::Expr(Expr::Call {
+            callee: Box::new(Expr::PropName {
+                object: bx(tmp(5, "sup_m")),
+                name: "call".to_string(),
+                dot_legal: true,
+            }),
+            this: Some(bx(tmp(5, "sup_m"))),
+            args: vec![id("this"), num(7.0)],
+            kind: CallKind::Dynamic,
+        })),
+        // 4b safety bail: detached `const d = obj.m; d();` must NOT become `obj.m();`
+        Leaf::Raw(Stmt::Declare {
+            name: "det_m".to_string(),
+            mutable: false,
+            value: Expr::PropName {
+                object: bx(id("obj")),
+                name: "m".to_string(),
+                dot_legal: true,
+            },
+            value_id: ValueId::new(6),
+        }),
+        Leaf::Raw(Stmt::Expr(Expr::Call {
+            callee: bx(tmp(6, "det_m")),
+            this: None,
+            args: vec![],
+            kind: CallKind::Dynamic,
+        })),
+        // 4b safety bail: `const del_k = obj.x; delete del_k;` must NOT delete `obj.x`
+        Leaf::Raw(Stmt::Declare {
+            name: "del_k".to_string(),
+            mutable: false,
+            value: Expr::PropName {
+                object: bx(id("obj")),
+                name: "x".to_string(),
+                dot_legal: true,
+            },
+            value_id: ValueId::new(7),
+        }),
+        Leaf::Raw(Stmt::Expr(Expr::Delete {
+            target: bx(tmp(7, "del_k")),
+        })),
+    ])];
+
+    let mut fstats = crate::folds::FoldStats::default();
+    crate::folds::fold(&mut ast_body, &mut fstats);
+    let mut em = emitter(&m_ast, &opts_ast);
+    let mut ast_out = String::new();
+    em.run_print_tasks(PrintRoot::Nodes(&ast_body, 0), &mut ast_out);
+    assert!(ast_out.contains(r#"recv["a-b"](x + 1.0);"#), "{ast_out}");
+    assert!(ast_out.contains("recv.run(2.0);"), "{ast_out}");
+    assert!(ast_out.contains("super.init(7.0);"), "{ast_out}");
+    assert!(
+        ast_out.contains("const det_m = obj.m;\ndet_m();"),
+        "detached method call must preserve undefined receiver:\n{ast_out}"
+    );
+    assert!(
+        ast_out.contains("const del_k = obj.x;\ndelete del_k;"),
+        "delete target must not turn value read into property deletion:\n{ast_out}"
+    );
+
+    // Part B: End-to-end IR derived ctor `super(p1)` + dead `new.target` + lexical-`this`
+    // arrow upgrade + tightened `G1` orphan lexenv hygiene.
+    let mut m = mk_module();
+    let sym_ready = m.sym.intern("ready");
+    let sym_cb = m.sym.intern("cb");
+    let base_cls = add_ret_fn(&mut m, "BaseView");
+    m.classes[0].methods.push(base_cls);
+
+    let arrow_cb = add_fn(&mut m, "");
+    {
+        let _cb_this = add_param(&mut m, arrow_cb);
+        let b = entry_of(&m, arrow_cb);
+        let lex_this = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let rdy = emit_val(
+            &mut m,
+            b,
+            Op::LoadProp {
+                object: lex_this,
+                name: sym_ready,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(rdy) });
+    }
+
+    let ctor = add_fn(&mut m, "DerivedView");
+    {
+        let this_p = add_param(&mut m, ctor);
+        let p1 = add_param(&mut m, ctor);
+        let b = entry_of(&m, ctor);
+        let _env = emit_val(
+            &mut m,
+            b,
+            Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
+                num_vars: 2,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let nt = emit_val(&mut m, b, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: nt,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: this_p,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let sup_res = emit_val(
+            &mut m,
+            b,
+            Op::Call {
+                callee: this_p,
+                this: None,
+                args: vec![p1],
+                kind: CallKind::Super,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: sup_res,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
+                body: arrow_cb,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let self_v = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::StoreProp {
+                object: self_v,
+                name: sym_cb,
+                value: clos,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(self_v),
+            },
+        );
+    }
+
+    let f_main = add_fn(&mut m, "func_main_0");
+    m.classes[0].methods.push(f_main);
+    {
+        let _this = add_param(&mut m, f_main);
+        let b = entry_of(&m, f_main);
+        let base_ref = emit_val(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
+                body: base_cls,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let empty_arr = m.consts.push_array(vec![]);
+        let cls = emit_val(
+            &mut m,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor,
+                heritage: Some(base_ref),
+                members: empty_arr,
+                member_attrs: vec![],
+                count: 0,
+            })),
+        );
+        let patch_v = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Patch,
+            },
+        );
+        let res = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: cls,
+                rhs: patch_v,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec.text.contains("super(p1);"),
+        "derived super folded:\n{}",
+        dec.text
+    );
+    assert!(
+        !dec.text.contains("new.target"),
+        "dead new.target removed:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("this.cb = () => {"),
+        "arrow upgraded:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("return this.ready;"),
+        "this recovered:\n{}",
+        dec.text
+    );
+    assert!(
+        !dec.text.contains("let v0_0;"),
+        "no spurious v0_0 G1:\n{}",
+        dec.text
+    );
+    assert!(
+        !dec.text.contains("let v0_1;"),
+        "no spurious v0_1 G1:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("let v999999_0; /* orphan lexenv slot (G1) */")
+    );
+}
+
+#[test]
+fn stack_256k_1600_deep_logical_conditional_and_optional_chain_trees() {
+    std::thread::scope(|s| {
+        let handle = std::thread::Builder::new()
+            .name("desugar-expr-256k".to_string())
+            .stack_size(256 * 1024)
+            .spawn_scoped(s, || {
+                let mut logical = id("x0");
+                let mut cond_tree = id("c0");
+                let mut opt_nested = id("root");
+                let mut opt_steps = Vec::with_capacity(1_600);
+
+                for i in 0..1_600usize {
+                    let op = match i % 3 {
+                        0 => crate::expr::LogicalOp::And,
+                        1 => crate::expr::LogicalOp::Or,
+                        _ => crate::expr::LogicalOp::Nullish,
+                    };
+                    logical = Expr::Logical {
+                        op,
+                        left: Box::new(logical),
+                        right: Box::new(num(i as f64)),
+                    };
+                    cond_tree = Expr::Conditional {
+                        cond: Box::new(id("flag")),
+                        then_expr: Box::new(num(i as f64)),
+                        else_expr: Box::new(cond_tree),
+                    };
+                    opt_nested = Expr::OptionalChain {
+                        base: Box::new(opt_nested),
+                        steps: vec![crate::expr::OptionalStep::PropName {
+                            optional: true,
+                            name: "p".to_string(),
+                            dot_legal: true,
+                        }],
+                    };
+                    opt_steps.push(if i % 3 == 0 {
+                        crate::expr::OptionalStep::PropName {
+                            optional: i == 0,
+                            name: "m".to_string(),
+                            dot_legal: true,
+                        }
+                    } else if i % 3 == 1 {
+                        crate::expr::OptionalStep::PropDyn {
+                            optional: true,
+                            key: Box::new(num(i as f64)),
+                        }
+                    } else {
+                        crate::expr::OptionalStep::Call {
+                            optional: true,
+                            args: vec![num(1.0)],
+                        }
+                    });
+                }
+                let opt_flat = Expr::OptionalChain {
+                    base: Box::new(id("base")),
+                    steps: opt_steps,
+                };
+
+                for e in [&logical, &cond_tree, &opt_nested, &opt_flat] {
+                    let cloned = e.clone();
+                    assert_eq!(&cloned, e);
+                    let dbg = format!("{cloned:?}");
+                    assert!(!dbg.is_empty());
+                    drop(cloned);
+                }
+
+                let mut nodes = vec![SNode::Stmts(vec![
+                    Leaf::Raw(Stmt::Expr(logical)),
+                    Leaf::Raw(Stmt::Expr(cond_tree)),
+                    Leaf::Raw(Stmt::Expr(opt_nested)),
+                    Leaf::Raw(Stmt::Return(Some(opt_flat))),
+                ])];
+                let mut fstats = crate::folds::FoldStats::default();
+                crate::folds::fold(&mut nodes, &mut fstats);
+                crate::folds::fold_obj_destructure(&mut nodes);
+                let plan = crate::decorators::extract_ts_decorators(&nodes, &[]);
+                assert!(plan.is_empty());
+
+                let m = mk_module();
+                let opts = EmitOptions::default();
+                let mut em = emitter(&m, &opts);
+                let mut text = String::new();
+                em.emit_nodes(&nodes, 1, &mut text);
+                assert!(
+                    text.contains("??") && text.contains("?.p") && text.contains("return base?.m")
+                );
+                drop(nodes);
+            })
+            .expect("spawn 256 KiB thread");
+        handle
+            .join()
+            .expect("1,600-deep trees must fit 256 KiB stack");
+    });
 }

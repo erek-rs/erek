@@ -35,8 +35,27 @@ fn convert_endpoint(ep: SdkEndpointSpec) -> Endpoint {
     }
 }
 
+fn is_first_class_repeat_builder_spec(name: &str) -> bool {
+    let tail = name
+        .strip_prefix("@ohos.arkui.StateManagement.")
+        .unwrap_or(name);
+    tail == "Repeat"
+        || tail
+            .strip_prefix("Repeat.")
+            .is_some_and(crate::generated::arkui_tables::is_arkui_repeat_fluent_method)
+}
+
 fn materialize_spec(spec: &SdkSummarySpec) -> (Option<usize>, Summary) {
     let mut sum = Summary::new(spec.doc);
+    if is_first_class_repeat_builder_spec(spec.name) {
+        // `Repeat(arr, ...)` and its fluent builder steps (`.each`, `.template`, `.key`,
+        // `.templateId`, `.virtualScroll`, `.totalCount`, `.onMove`, `.render`) are modeled
+        // directly by `reactive::arkui_v2` + `taint::view` (`ForEachWrappedUpdate` /
+        // `ForEachUpdateInfo` with `wrap_field: Some("item")` vs `None`); keep a clean
+        // flow-free summary here so coarse `arr -> builder` alias flows and unwrapped
+        // `FieldAnyIndex -> formal 0` gap enters do not escape or unwrap `RepeatItem<T>`.
+        return (spec.arity.map(usize::from), sum);
+    }
     for fl in spec.flows {
         let from = convert_endpoint(fl.from);
         let to = convert_endpoint(fl.to);
@@ -70,9 +89,14 @@ fn materialize_spec(spec: &SdkSummarySpec) -> (Option<usize>, Summary) {
         if spec.gap_return_any_index {
             sum = sum.gap_return(any_index_chain());
         }
-        for &(obj_idx, prop_name) in spec.prop_callbacks {
-            sum = sum.gap_prop_callback(obj_idx, prop_name);
-        }
+    } else if !spec.prop_callbacks.is_empty() {
+        // Object-property-only callback specs (such as `PersistenceV2.globalConnect({ defaultCreator })`)
+        // have `callback_param: None`; initialize `CallbackGap` with an out-of-range positional sentinel
+        // (`u16::MAX`, `spawn_always: true`) so `gap_prop_callback` attaches and `scan_gap_edges` spawns them.
+        sum = sum.spawn_callback(u16::MAX);
+    }
+    for &(obj_idx, prop_name) in spec.prop_callbacks {
+        sum = sum.gap_prop_callback(obj_idx, prop_name);
     }
     (spec.arity.map(usize::from), sum)
 }

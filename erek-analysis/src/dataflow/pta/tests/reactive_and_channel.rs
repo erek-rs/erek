@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::callgraph::{
-    CandChannelHandleCall, CandChannelOp, ChannelApiCall, ChannelCanaryPolicy, ChannelDomain,
-    ClosedDispatchOracle, DataSourceIterCall, DataSourceMethodKind, ReactiveModelIndex,
+    AttachedClassAccessor, CandChannelHandleCall, CandChannelOp, ChannelApiCall,
+    ChannelCanaryPolicy, ChannelDomain, ClosedDispatchOracle, DataSourceIterCall,
+    DataSourceMethodKind, ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind,
+    ViewRenderCall, WrapperCallSite,
 };
 use crate::dataflow::const_strings::ConstStringAnalysis;
 use erek_ir::DefineClassData;
@@ -2019,4 +2021,1679 @@ fn channel_registry_16_domains_and_reactive_model_merge_preserve_msb_canary_isol
         oracle.rung2_site_may_escape_to_host(extra15_site),
         Some(true)
     );
+}
+
+#[test]
+fn for_each_wrapped_update_dispatches_element_method_and_skips_unset_sibling_unknown() {
+    let (mut m, cid) = make_esm_module();
+    let s_val = m.sym.intern("val");
+    let s_idx = m.sym.intern("idx");
+    let s_get_val = m.sym.intern("getVal");
+    let s_iter_helper = m.sym.intern("iterWrapped");
+    let s_unknown_cb = m.sym.intern("extGen");
+    let s_slot = m.sym.intern("slot");
+
+    let (fn_get_val, gvb, gvp) = add_cls_fn(&mut m, cid, "getVal", FunctionKind::Function, 0);
+    let val_payload_site = InstId::new(m.insts.len() as u32);
+    let val_payload = alloc_object(&mut m, gvb);
+    let gv_ret_iid = emit_void(
+        &mut m,
+        gvb,
+        Op::Return {
+            value: Some(val_payload),
+        },
+    );
+
+    let (cb_fn, cbb, cbp) = add_cls_fn(&mut m, cid, "renderWrapped", FunctionKind::Function, 1);
+    let w_param = cbp[3];
+    let w_val = emit(
+        &mut m,
+        cbb,
+        Op::LoadProp {
+            object: w_param,
+            name: s_val,
+        },
+    );
+    let gv_callee = emit(
+        &mut m,
+        cbb,
+        Op::LoadProp {
+            object: w_val,
+            name: s_get_val,
+        },
+    );
+    let get_val_call_iid = InstId::new(m.insts.len() as u32);
+    let gv_res = emit(
+        &mut m,
+        cbb,
+        Op::Call {
+            callee: gv_callee,
+            this: Some(w_val),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    let w_idx = emit(
+        &mut m,
+        cbb,
+        Op::LoadProp {
+            object: w_param,
+            name: s_idx,
+        },
+    );
+    // Store `w.idx` alongside a known marker object so any `Obj::Unknown` synthesized
+    // on `w.idx` would pollute `probe_box.slot`.
+    let probe_box = alloc_object(&mut m, cbb);
+    let probe_marker_site = InstId::new(m.insts.len() as u32);
+    let probe_marker = alloc_object(&mut m, cbb);
+    emit_void(
+        &mut m,
+        cbb,
+        Op::StoreProp {
+            object: probe_box,
+            name: s_slot,
+            value: w_idx,
+        },
+    );
+    emit_void(
+        &mut m,
+        cbb,
+        Op::StoreProp {
+            object: probe_box,
+            name: s_slot,
+            value: probe_marker,
+        },
+    );
+    let read_probe = emit(
+        &mut m,
+        cbb,
+        Op::LoadProp {
+            object: probe_box,
+            name: s_slot,
+        },
+    );
+    let cb_ret_iid = emit_void(&mut m, cbb, Op::Return { value: None });
+
+    let (_main, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
+    let c_get_val_k = m.consts.intern(Const::String(s_get_val));
+    let c_get_val_m = m.consts.intern(Const::method_ref(fn_get_val));
+    let elem_shape = m.consts.intern(Const::ObjectLiteral {
+        keys: vec![c_get_val_k],
+        values: vec![c_get_val_m],
+    });
+    let elem_site = InstId::new(m.insts.len() as u32);
+    let elem_obj = emit(&mut m, mb, Op::AllocObject { shape: elem_shape });
+
+    let arr = emit(&mut m, mb, Op::AllocArray { shape: None });
+    let c_zero = m.consts.intern(Const::Int32(0));
+    let zero_v = emit(&mut m, mb, Op::LoadConst(c_zero));
+    emit_void(
+        &mut m,
+        mb,
+        Op::StorePropIdx {
+            object: arr,
+            index: zero_v,
+            value: elem_obj,
+        },
+    );
+    let cb_clos = closure_of(&mut m, mb, cb_fn);
+    let iter_fn = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_iter_helper,
+            default: None,
+        },
+    );
+    let iter_call_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: iter_fn,
+            this: None,
+            args: vec![arr, cb_clos],
+            kind: CallKind::Direct,
+        },
+    );
+
+    // Second wrapped-iteration site with an unknown generator operand to verify
+    // `call_unknown` + `TaintEscape` propagation on yielded elements.
+    let esc_elem_site = InstId::new(m.insts.len() as u32);
+    let esc_elem = alloc_object(&mut m, mb);
+    let esc_arr = emit(&mut m, mb, Op::AllocArray { shape: None });
+    emit_void(
+        &mut m,
+        mb,
+        Op::StorePropIdx {
+            object: esc_arr,
+            index: zero_v,
+            value: esc_elem,
+        },
+    );
+    let unknown_cb = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_unknown_cb,
+            default: None,
+        },
+    );
+    let unk_iter_call_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: iter_fn,
+            this: None,
+            args: vec![esc_arr, unknown_cb],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, mb, Op::Return { value: None });
+
+    let links = ModuleLinkTable::build(&m);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&m);
+    reactive.view_render_calls.insert(
+        iter_call_iid,
+        ViewRenderCall::ForEachWrappedUpdate {
+            arr,
+            wrap_field: s_val,
+            generators: vec![cb_clos].into_boxed_slice(),
+        },
+    );
+    reactive.view_render_calls.insert(
+        unk_iter_call_iid,
+        ViewRenderCall::ForEachWrappedUpdate {
+            arr: esc_arr,
+            wrap_field: s_val,
+            generators: vec![unknown_cb].into_boxed_slice(),
+        },
+    );
+
+    let base = CallGraph::build_with_reactive(&m, &links, &reactive);
+    let cfg = PtaConfig {
+        reactive_model: Some(Arc::new(reactive)),
+        ..PtaConfig::default()
+    };
+    let (pta_cg, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    assert!(!stats.capped);
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    assert_eq!(pta_cg.callees_of_call_at(iter_call_iid), &[cb_fn]);
+    assert_eq!(pta_cg.callees_of_call_at(get_val_call_iid), &[fn_get_val]);
+    assert!(
+        pta_cg
+            .edge_at(get_val_call_iid)
+            .is_some_and(|e| e.resolution_complete)
+    );
+
+    let q_val = oracle.query(w_val, cb_ret_iid);
+    assert!(!q_val.has_unknown, "expected exact elemObj, got {q_val:?}");
+    assert_eq!(q_val.sites.as_slice(), &[elem_site]);
+
+    let q_this = oracle.query(gvp[2], gv_ret_iid);
+    assert!(
+        !q_this.has_unknown,
+        "expected exact receiver, got {q_this:?}"
+    );
+    assert_eq!(q_this.sites.as_slice(), &[elem_site]);
+
+    let q_res = oracle.query(gv_res, cb_ret_iid);
+    assert!(
+        !q_res.has_unknown,
+        "expected exact getVal return, got {q_res:?}"
+    );
+    assert_eq!(q_res.sites.as_slice(), &[val_payload_site]);
+    assert_eq!(oracle.site_may_escape_to_host(elem_site), Some(false));
+
+    // Unset sibling property `w.idx` stays empty and does NOT synthesize `Obj::Unknown`.
+    assert!(oracle.query(w_idx, cb_ret_iid).sites.is_empty());
+    assert_eq!(
+        oracle.scanned_concrete_sites_at(w_idx),
+        Some(AllocSiteSet::new())
+    );
+    let q_probe = oracle.query(read_probe, cb_ret_iid);
+    assert!(
+        !q_probe.has_unknown,
+        "w.idx synthesized Obj::Unknown into probe_box.slot: {q_probe:?}"
+    );
+    assert_eq!(q_probe.sites.as_slice(), &[probe_marker_site]);
+
+    // Unknown generator marks its call site incomplete and escapes yielded elements.
+    assert!(
+        !pta_cg
+            .edge_at(unk_iter_call_iid)
+            .is_some_and(|e| e.resolution_complete)
+    );
+    assert_eq!(oracle.site_may_escape_to_host(esc_elem_site), Some(true));
+}
+
+#[test]
+fn view_render_callbacks_activates_all_callbacks_and_seals_local_allocs() {
+    let (mut m, cid) = make_esm_module();
+    let s_get_state = m.sym.intern("getState");
+    let s_render = m.sym.intern("render");
+    let s_slot = m.sym.intern("slot");
+    let s_on_secondary = m.sym.intern("onSecondary");
+    let s_on_tertiary = m.sym.intern("onTertiary");
+    let s_register_hooks = m.sym.intern("__registerLifecycleCallbacks");
+
+    let (ctor_fn, ctor_bb, ctor_p) =
+        add_cls_fn(&mut m, cid, "ListHost", FunctionKind::Constructor, 0);
+    emit_void(
+        &mut m,
+        ctor_bb,
+        Op::Return {
+            value: Some(ctor_p[2]),
+        },
+    );
+
+    let (fn_get_state, gsb, _) = add_cls_fn(&mut m, cid, "getState", FunctionKind::Function, 0);
+    let state_payload_site = InstId::new(m.insts.len() as u32);
+    let state_payload = alloc_object(&mut m, gsb);
+    emit_void(
+        &mut m,
+        gsb,
+        Op::Return {
+            value: Some(state_payload),
+        },
+    );
+
+    // Callback 1: `(from, to) => { const self = lex[0]; const st = self.getState(); ... }`
+    let (cb1_fn, cb1_bb, _) = add_cls_fn(&mut m, cid, "onPrimaryCb", FunctionKind::Function, 2);
+    let cb1_self = emit(
+        &mut m,
+        cb1_bb,
+        Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let gs_callee = emit(
+        &mut m,
+        cb1_bb,
+        Op::LoadProp {
+            object: cb1_self,
+            name: s_get_state,
+        },
+    );
+    let state_call_iid = InstId::new(m.insts.len() as u32);
+    let state_res = emit(
+        &mut m,
+        cb1_bb,
+        Op::Call {
+            callee: gs_callee,
+            this: Some(cb1_self),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    let box1 = alloc_object(&mut m, cb1_bb);
+    let local1_site = InstId::new(m.insts.len() as u32);
+    let local1 = alloc_object(&mut m, cb1_bb);
+    emit_void(
+        &mut m,
+        cb1_bb,
+        Op::StoreProp {
+            object: box1,
+            name: s_slot,
+            value: local1,
+        },
+    );
+    let read_local1 = emit(
+        &mut m,
+        cb1_bb,
+        Op::LoadProp {
+            object: box1,
+            name: s_slot,
+        },
+    );
+    let cb1_ret_iid = emit_void(&mut m, cb1_bb, Op::Return { value: None });
+
+    // Callback 2: `(idx) => { const self = lex[0]; const local2 = {}; ... }`
+    let (cb2_fn, cb2_bb, _) = add_cls_fn(&mut m, cid, "onSecondaryCb", FunctionKind::Function, 1);
+    let cb2_self = emit(
+        &mut m,
+        cb2_bb,
+        Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let box2 = alloc_object(&mut m, cb2_bb);
+    let local2_site = InstId::new(m.insts.len() as u32);
+    let local2 = alloc_object(&mut m, cb2_bb);
+    emit_void(
+        &mut m,
+        cb2_bb,
+        Op::StoreProp {
+            object: box2,
+            name: s_slot,
+            value: local2,
+        },
+    );
+    let read_local2 = emit(
+        &mut m,
+        cb2_bb,
+        Op::LoadProp {
+            object: box2,
+            name: s_slot,
+        },
+    );
+    let cb2_ret_iid = emit_void(&mut m, cb2_bb, Op::Return { value: None });
+
+    // Callback 3: `(idx) => { const self = lex[0]; const local3 = {}; ... }`
+    let (cb3_fn, cb3_bb, _) = add_cls_fn(&mut m, cid, "onTertiaryCb", FunctionKind::Function, 1);
+    let cb3_self = emit(
+        &mut m,
+        cb3_bb,
+        Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 0,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let box3 = alloc_object(&mut m, cb3_bb);
+    let local3_site = InstId::new(m.insts.len() as u32);
+    let local3 = alloc_object(&mut m, cb3_bb);
+    emit_void(
+        &mut m,
+        cb3_bb,
+        Op::StoreProp {
+            object: box3,
+            name: s_slot,
+            value: local3,
+        },
+    );
+    let read_local3 = emit(
+        &mut m,
+        cb3_bb,
+        Op::LoadProp {
+            object: box3,
+            name: s_slot,
+        },
+    );
+    let cb3_ret_iid = emit_void(&mut m, cb3_bb, Op::Return { value: None });
+
+    // `render()` captures `this`, allocates `cb1`, `cb2`, `cb3` (plus an options bag
+    // `{ onSecondary: cb2, onTertiary: cb3 }`), and invokes the multi-callback hook.
+    let (fn_render, rb, rp) = add_cls_fn(&mut m, cid, "render", FunctionKind::Function, 0);
+    let _ = new_lex_env(&mut m, rb);
+    emit_void(
+        &mut m,
+        rb,
+        Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 0,
+            value: rp[2],
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let cb1 = closure_of(&mut m, rb, cb1_fn);
+    let ValueDef::Inst(cb1_clos_site) = m.value(cb1).unwrap().def else {
+        panic!("expected AllocClosure inst")
+    };
+    let cb2 = closure_of(&mut m, rb, cb2_fn);
+    let ValueDef::Inst(cb2_clos_site) = m.value(cb2).unwrap().def else {
+        panic!("expected AllocClosure inst")
+    };
+    let cb3 = closure_of(&mut m, rb, cb3_fn);
+    let ValueDef::Inst(cb3_clos_site) = m.value(cb3).unwrap().def else {
+        panic!("expected AllocClosure inst")
+    };
+    let opts_site = InstId::new(m.insts.len() as u32);
+    let opts = alloc_object(&mut m, rb);
+    emit_void(
+        &mut m,
+        rb,
+        Op::StoreProp {
+            object: opts,
+            name: s_on_secondary,
+            value: cb2,
+        },
+    );
+    emit_void(
+        &mut m,
+        rb,
+        Op::StoreProp {
+            object: opts,
+            name: s_on_tertiary,
+            value: cb3,
+        },
+    );
+    let hook_fn = emit(
+        &mut m,
+        rb,
+        Op::TryGetGlobal {
+            name: s_register_hooks,
+            default: None,
+        },
+    );
+    let multi_cb_call_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        rb,
+        Op::Call {
+            callee: hook_fn,
+            this: None,
+            args: vec![cb1, opts],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, rb, Op::Return { value: None });
+
+    let (harness_fn, mb, _) = add_cls_fn(&mut m, cid, "entryHarness", FunctionKind::Function, 0);
+    m.func_mut(harness_fn).unwrap().role = erek_ir::FuncRole::SyntheticHarness;
+    let c_gs_k = m.consts.intern(Const::String(s_get_state));
+    let c_gs_m = m.consts.intern(Const::method_ref(fn_get_state));
+    let c_rn_k = m.consts.intern(Const::String(s_render));
+    let c_rn_m = m.consts.intern(Const::method_ref(fn_render));
+    let c_two = m.consts.intern(Const::Int32(2));
+    let members_cid = m
+        .consts
+        .push_array(vec![c_gs_k, c_gs_m, c_rn_k, c_rn_m, c_two]);
+    let host_cls = emit(
+        &mut m,
+        mb,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: ctor_fn,
+            heritage: None,
+            members: members_cid,
+            member_attrs: Vec::new(),
+            count: 2,
+        })),
+    );
+    let host_inst_site = InstId::new(m.insts.len() as u32);
+    let host_inst = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: host_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let render_callee = emit(
+        &mut m,
+        mb,
+        Op::LoadProp {
+            object: host_inst,
+            name: s_render,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: render_callee,
+            this: Some(host_inst),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, mb, Op::Return { value: None });
+
+    let links = ModuleLinkTable::build(&m);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&m);
+    reactive.view_render_calls.insert(
+        multi_cb_call_iid,
+        ViewRenderCall::Callbacks {
+            cbs: Box::new([cb1, cb2, cb3]),
+        },
+    );
+
+    let base = CallGraph::build_with_reactive(&m, &links, &reactive);
+    let cfg = PtaConfig {
+        reactive_model: Some(Arc::new(reactive)),
+        ..PtaConfig::default()
+    };
+    let (pta_cg, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    assert!(!stats.capped);
+    let closed = tables
+        .closed_dispatch()
+        .expect("whole-module closed dispatch")
+        .clone();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    assert_eq!(
+        pta_cg.callees_of_call_at(multi_cb_call_iid),
+        &[cb1_fn, cb2_fn, cb3_fn]
+    );
+    assert!(
+        pta_cg
+            .edge_at(multi_cb_call_iid)
+            .is_some_and(|e| e.resolution_complete)
+    );
+    assert_eq!(pta_cg.callees_of_call_at(state_call_iid), &[fn_get_state]);
+    assert!(
+        pta_cg
+            .edge_at(state_call_iid)
+            .is_some_and(|e| e.resolution_complete)
+    );
+    assert!(closed.is_call_closed(state_call_iid));
+
+    for (self_v, ret_iid) in [
+        (cb1_self, cb1_ret_iid),
+        (cb2_self, cb2_ret_iid),
+        (cb3_self, cb3_ret_iid),
+    ] {
+        let q_self = oracle.query(self_v, ret_iid);
+        assert!(
+            !q_self.has_unknown,
+            "captured self gained Obj::Unknown: {q_self:?}"
+        );
+        assert_eq!(q_self.sites.as_slice(), &[host_inst_site]);
+    }
+
+    let q_state = oracle.query(state_res, cb1_ret_iid);
+    assert!(!q_state.has_unknown, "state result polluted: {q_state:?}");
+    assert_eq!(q_state.sites.as_slice(), &[state_payload_site]);
+
+    for (read_v, ret_iid, expected_site) in [
+        (read_local1, cb1_ret_iid, local1_site),
+        (read_local2, cb2_ret_iid, local2_site),
+        (read_local3, cb3_ret_iid, local3_site),
+    ] {
+        let q_local = oracle.query(read_v, ret_iid);
+        assert!(
+            !q_local.has_unknown,
+            "callback local allocation gained Obj::Unknown: {q_local:?}"
+        );
+        assert_eq!(q_local.sites.as_slice(), &[expected_site]);
+    }
+
+    for sealed_site in [
+        local1_site,
+        local2_site,
+        local3_site,
+        cb1_clos_site,
+        cb2_clos_site,
+        cb3_clos_site,
+        opts_site,
+        host_inst_site,
+        state_payload_site,
+    ] {
+        assert_eq!(
+            oracle.site_may_escape_to_host(sealed_site),
+            Some(false),
+            "expected site {sealed_site:?} to remain sealed from host escape"
+        );
+    }
+}
+
+#[test]
+fn mega_channel_canary_postings_match_exact_catchall_and_scale_2000x2000() {
+    // 1. Exact points-to parity across every `project_mega_loc_named_load_deferred`
+    //    branch and re-arm path (`loc_accessors` getter + setter-only fallthrough +
+    //    own-getter override, `inst_classes` reactive accessor bridge + inherited
+    //    prototype getter across dynamic `InheritClass`, `static_accessor_for_class_loc`,
+    //    `Slot::Named`, `Slot::Index` via both `LoadPropIdx` and numeric `"0"`, and
+    //    `Slot::Dynamic`), comparing:
+    //    (a) exact catch-all mode (`max_exact_catchall_writes = usize::MAX`),
+    //    (b) thresholded mega-canary postings mode (`max_exact_catchall_writes = 2`),
+    //    (c) sliced-then-promoted `PtaSession` (`promote_to_whole_module`).
+    {
+        let (mut m, cid) = make_esm_module();
+        let s_chan0 = m.sym.intern("ChanDomain0");
+        let s_chan1 = m.sym.intern("ChanDomain1");
+        let s_set = m.sym.intern("set");
+        let s_get = m.sym.intern("get");
+        let s_wrap_ctor = m.sym.intern("WrapCell");
+        let s_bridge_prop = m.sym.intern("bridgeProp");
+        let s_backing_prop = m.sym.intern("__bridgeBacking");
+        let s_proto_get = m.sym.intern("protoGet");
+        let s_fallthrough = m.sym.intern("setterOnlyFallthrough");
+        let s_override = m.sym.intern("ownGetterOverride");
+        let s_static_get = m.sym.intern("staticGet");
+        let s_loc_get = m.sym.intern("locGet");
+        let s_late_named = m.sym.intern("lateNamed");
+        let s_late_inst_get = m.sym.intern("lateInstGet");
+        let s_pre_reg = m.sym.intern("preRegisteredProp");
+        let s_ctor_slot = m.sym.intern("ctorSlot");
+        let s_num_zero = m.sym.intern("0");
+        let s_dyn_probe = m.sym.intern("dynProbe");
+        let s_unmatched = m.sym.intern("unmatchedProp");
+        let c_empty = m.consts.intern(Const::ObjectLiteral {
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+        let c_zero = m.consts.intern(Const::Int32(0));
+        let c_undef = m.consts.intern(Const::Undefined);
+
+        let (fn_bridge_stub, bsb, _) =
+            add_cls_fn(&mut m, cid, "bridgeStubGet", FunctionKind::Function, 0);
+        emit_void(&mut m, bsb, Op::Return { value: None });
+
+        let (fn_proto_get, pgb, _) =
+            add_cls_fn(&mut m, cid, "protoGetFn", FunctionKind::Function, 0);
+        let proto_get_site = InstId::new(m.insts.len() as u32);
+        let proto_get_val = emit(&mut m, pgb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            pgb,
+            Op::Return {
+                value: Some(proto_get_val),
+            },
+        );
+
+        let (fn_fallthrough_get, fgb, _) =
+            add_cls_fn(&mut m, cid, "fallthroughGetFn", FunctionKind::Function, 0);
+        let fallthrough_site = InstId::new(m.insts.len() as u32);
+        let fallthrough_val = emit(&mut m, fgb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            fgb,
+            Op::Return {
+                value: Some(fallthrough_val),
+            },
+        );
+
+        let (fn_noop_set, nsb, _) = add_cls_fn(&mut m, cid, "noopSetFn", FunctionKind::Function, 1);
+        emit_void(&mut m, nsb, Op::Return { value: None });
+
+        let (fn_shadowed_proto_get, spgb, _) =
+            add_cls_fn(&mut m, cid, "shadowedProtoGetFn", FunctionKind::Function, 0);
+        let _shadowed_val = emit(&mut m, spgb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            spgb,
+            Op::Return {
+                value: Some(_shadowed_val),
+            },
+        );
+
+        let (fn_own_override_get, oogb, _) =
+            add_cls_fn(&mut m, cid, "ownOverrideGetFn", FunctionKind::Function, 0);
+        let own_override_site = InstId::new(m.insts.len() as u32);
+        let own_override_val = emit(&mut m, oogb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            oogb,
+            Op::Return {
+                value: Some(own_override_val),
+            },
+        );
+
+        let (fn_static_get, sgb, _) =
+            add_cls_fn(&mut m, cid, "staticGetFn", FunctionKind::Function, 0);
+        let static_get_site = InstId::new(m.insts.len() as u32);
+        let static_get_val = emit(&mut m, sgb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            sgb,
+            Op::Return {
+                value: Some(static_get_val),
+            },
+        );
+
+        let (fn_loc_get, lgb, _) = add_cls_fn(&mut m, cid, "locGetFn", FunctionKind::Function, 0);
+        let loc_get_site = InstId::new(m.insts.len() as u32);
+        let loc_get_val = emit(&mut m, lgb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            lgb,
+            Op::Return {
+                value: Some(loc_get_val),
+            },
+        );
+
+        let (fn_late_cls_get, lcgb, _) =
+            add_cls_fn(&mut m, cid, "lateClsGetFn", FunctionKind::Function, 0);
+        let late_cls_get_site = InstId::new(m.insts.len() as u32);
+        let late_cls_get_val = emit(&mut m, lcgb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            lcgb,
+            Op::Return {
+                value: Some(late_cls_get_val),
+            },
+        );
+
+        let (plain_ctor, pcb, pcp) =
+            add_cls_fn(&mut m, cid, "PlainCtor", FunctionKind::Function, 0);
+        emit_void(
+            &mut m,
+            pcb,
+            Op::Return {
+                value: Some(pcp[2]),
+            },
+        );
+
+        let (late_cls_ctor, lccb, lccp) =
+            add_cls_fn(&mut m, cid, "LateClsCtor", FunctionKind::Function, 0);
+        emit_void(
+            &mut m,
+            lccb,
+            Op::Return {
+                value: Some(lccp[2]),
+            },
+        );
+
+        // `BaseCls` returned through a helper function so `SubCls extends getBase()`
+        // resolves `Handler::InheritClass` dynamically via PTA value flow.
+        let (base_ctor, bcb, bcp) = add_cls_fn(&mut m, cid, "BaseCtor", FunctionKind::Function, 0);
+        emit_void(
+            &mut m,
+            bcb,
+            Op::Return {
+                value: Some(bcp[2]),
+            },
+        );
+
+        let (sub_ctor, scb, scp) = add_cls_fn(&mut m, cid, "SubCtor", FunctionKind::Function, 0);
+        let bridge_payload_site = InstId::new(m.insts.len() as u32);
+        let bridge_payload = emit(&mut m, scb, Op::AllocObject { shape: c_empty });
+        let wrap_ctor_g = emit(
+            &mut m,
+            scb,
+            Op::TryGetGlobal {
+                name: s_wrap_ctor,
+                default: None,
+            },
+        );
+        let wrap_call_iid = InstId::new(m.insts.len() as u32);
+        let wrap_cell = emit(
+            &mut m,
+            scb,
+            Op::Call {
+                callee: wrap_ctor_g,
+                this: None,
+                args: vec![bridge_payload],
+                kind: CallKind::New,
+            },
+        );
+        emit_void(
+            &mut m,
+            scb,
+            Op::StoreProp {
+                object: scp[2],
+                name: s_backing_prop,
+                value: wrap_cell,
+            },
+        );
+        emit_void(
+            &mut m,
+            scb,
+            Op::Return {
+                value: Some(scp[2]),
+            },
+        );
+
+        let (fn_id_base, ibb, ibp) = add_cls_fn(&mut m, cid, "idBase", FunctionKind::Function, 1);
+        emit_void(
+            &mut m,
+            ibb,
+            Op::Return {
+                value: Some(ibp[3]),
+            },
+        );
+
+        // Late-mutator helper invoked after reads are already registered in `main_fn`,
+        // exercising `rearm_mega_storage_bucket_deferred`,
+        // `rearm_mega_storage_accessor_deferred`,
+        // `rearm_mega_storage_inst_classes_deferred`, and
+        // `insert_mega_loc_into_views_deferred` against pre-existing `mega_storage_named_loads`.
+        let (fn_late_mutate, lmb, lmp) =
+            add_cls_fn(&mut m, cid, "lateMutate", FunctionKind::Function, 4);
+        let late_named_site = InstId::new(m.insts.len() as u32);
+        let late_named_val = emit(&mut m, lmb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            lmb,
+            Op::StoreProp {
+                object: lmp[3],
+                name: s_late_named,
+                value: late_named_val,
+            },
+        );
+        let late_undef = emit(&mut m, lmb, Op::LoadConst(c_undef));
+        let late_key_loc = load_string(&mut m, lmb, "locGet");
+        let loc_get_ref = load_method_ref(&mut m, lmb, fn_loc_get);
+        let _ = emit(
+            &mut m,
+            lmb,
+            Op::DefineGetterSetterByValue {
+                obj: lmp[4],
+                key: late_key_loc,
+                getter: loc_get_ref,
+                setter: late_undef,
+                set_name: late_undef,
+            },
+        );
+        // Feed `LateCls` into `poly_ctor_box.ctorSlot` (`lmp[5]`) so `poly_inst`
+        // (already inside `mega_storage_locs`) dynamically gains a second class in `inst_classes`!
+        emit_void(
+            &mut m,
+            lmb,
+            Op::StoreProp {
+                object: lmp[5],
+                name: s_ctor_slot,
+                value: lmp[6],
+            },
+        );
+        // Also write a brand-new object into `DOMAIN_0` AFTER `main_fn`'s loads fired!
+        let late_c0 = emit(
+            &mut m,
+            lmb,
+            Op::TryGetGlobal {
+                name: s_chan0,
+                default: None,
+            },
+        );
+        let late_c0_set = emit(
+            &mut m,
+            lmb,
+            Op::LoadProp {
+                object: late_c0,
+                name: s_set,
+            },
+        );
+        let late_written_obj = emit(&mut m, lmb, Op::AllocObject { shape: c_empty });
+        let pre_reg_site = InstId::new(m.insts.len() as u32);
+        let pre_reg_payload = emit(&mut m, lmb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            lmb,
+            Op::StoreProp {
+                object: late_written_obj,
+                name: s_pre_reg,
+                value: pre_reg_payload,
+            },
+        );
+        let late_w_key = load_string(&mut m, lmb, "k_late_obj");
+        let late_w_iid = InstId::new(m.insts.len() as u32);
+        let _ = emit(
+            &mut m,
+            lmb,
+            Op::Call {
+                callee: late_c0_set,
+                this: Some(late_c0),
+                args: vec![late_w_key, late_written_obj],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, lmb, Op::Return { value: None });
+
+        let (main_fn, mb, mp) = add_cls_fn(&mut m, cid, "entryMain", FunctionKind::Function, 1);
+        m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+        let dyn_key = mp[3];
+        let zero_v = emit(&mut m, mb, Op::LoadConst(c_zero));
+        let undef_v = emit(&mut m, mb, Op::LoadConst(c_undef));
+
+        let c0 = emit(
+            &mut m,
+            mb,
+            Op::TryGetGlobal {
+                name: s_chan0,
+                default: None,
+            },
+        );
+        let c0_set = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: c0,
+                name: s_set,
+            },
+        );
+        let c0_get = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: c0,
+                name: s_get,
+            },
+        );
+        let c1 = emit(
+            &mut m,
+            mb,
+            Op::TryGetGlobal {
+                name: s_chan1,
+                default: None,
+            },
+        );
+        let c1_set = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: c1,
+                name: s_set,
+            },
+        );
+        let c1_get = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: c1,
+                name: s_get,
+            },
+        );
+
+        let empty_mem = m.consts.intern(Const::ArrayLiteral(Vec::new()));
+        let base_cls_site = InstId::new(m.insts.len() as u32);
+        let base_cls_val = emit(
+            &mut m,
+            mb,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: base_ctor,
+                heritage: None,
+                members: empty_mem,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let id_base_clo = closure_of(&mut m, mb, fn_id_base);
+        let dyn_base_val = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: id_base_clo,
+                this: None,
+                args: vec![base_cls_val],
+                kind: CallKind::Direct,
+            },
+        );
+        let sub_cls_site = InstId::new(m.insts.len() as u32);
+        let sub_cls_val = emit(
+            &mut m,
+            mb,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: sub_ctor,
+                heritage: Some(dyn_base_val),
+                members: empty_mem,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let sub_inst = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: sub_cls_val,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+
+        // Attach setter-only `(None, Some(fn_noop_set))` on `sub_inst.setterOnlyFallthrough`
+        // (must fall through to `BaseCls` prototype getter!) and own getter
+        // `(Some(fn_own_override_get), None)` on `sub_inst.ownGetterOverride` (must override!).
+        let key_ft = load_string(&mut m, mb, "setterOnlyFallthrough");
+        let noop_set_ref = load_method_ref(&mut m, mb, fn_noop_set);
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::DefineGetterSetterByValue {
+                obj: sub_inst,
+                key: key_ft,
+                getter: undef_v,
+                setter: noop_set_ref,
+                set_name: undef_v,
+            },
+        );
+        let key_ov = load_string(&mut m, mb, "ownGetterOverride");
+        let own_ov_ref = load_method_ref(&mut m, mb, fn_own_override_get);
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::DefineGetterSetterByValue {
+                obj: sub_inst,
+                key: key_ov,
+                getter: own_ov_ref,
+                setter: undef_v,
+                set_name: undef_v,
+            },
+        );
+
+        let arr_val = emit(&mut m, mb, Op::AllocArray { shape: None });
+        let idx_payload_site = InstId::new(m.insts.len() as u32);
+        let idx_payload = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            mb,
+            Op::StorePropIdx {
+                object: arr_val,
+                index: zero_v,
+                value: idx_payload,
+            },
+        );
+
+        let late_bucket_holder = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        let late_acc_holder = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+
+        let plain_cls_val = emit(
+            &mut m,
+            mb,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: plain_ctor,
+                heritage: None,
+                members: empty_mem,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let late_cls_site = InstId::new(m.insts.len() as u32);
+        let late_cls_val = emit(
+            &mut m,
+            mb,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: late_cls_ctor,
+                heritage: None,
+                members: empty_mem,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let poly_ctor_box = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            mb,
+            Op::StoreProp {
+                object: poly_ctor_box,
+                name: s_ctor_slot,
+                value: plain_cls_val,
+            },
+        );
+        let dyn_poly_ctor = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: poly_ctor_box,
+                name: s_ctor_slot,
+            },
+        );
+        let poly_inst = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: dyn_poly_ctor,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+
+        let mut reactive = ReactiveModelIndex::from_es_accessors(&m);
+        reactive.wrapper_calls.insert(
+            wrap_call_iid,
+            WrapperCallSite {
+                func: sub_ctor,
+                kind: ReactiveWrapperKind::ObservedLocal,
+                init_arg: Some(bridge_payload),
+                channel_domain: None,
+                channel_key_val: None,
+                channel_key: None,
+                channel_two_way: false,
+            },
+        );
+        reactive.bridges_by_class_prop.insert(
+            (base_cls_site, s_bridge_prop),
+            ReactiveAccessorBridge {
+                class_site: base_cls_site,
+                prop: s_bridge_prop,
+                backing_prop: s_backing_prop,
+                getter: fn_bridge_stub,
+                setter: None,
+                unwraps_observed: false,
+            },
+        );
+        reactive.class_accessors.push(AttachedClassAccessor {
+            attach_inst: None,
+            class_site: base_cls_site,
+            is_static: false,
+            prop: s_proto_get,
+            getter: Some(fn_proto_get),
+            setter: None,
+        });
+        reactive.class_accessors.push(AttachedClassAccessor {
+            attach_inst: None,
+            class_site: base_cls_site,
+            is_static: false,
+            prop: s_fallthrough,
+            getter: Some(fn_fallthrough_get),
+            setter: None,
+        });
+        reactive.class_accessors.push(AttachedClassAccessor {
+            attach_inst: None,
+            class_site: base_cls_site,
+            is_static: false,
+            prop: s_override,
+            getter: Some(fn_shadowed_proto_get),
+            setter: None,
+        });
+        reactive.class_accessors.push(AttachedClassAccessor {
+            attach_inst: None,
+            class_site: base_cls_site,
+            is_static: true,
+            prop: s_static_get,
+            getter: Some(fn_static_get),
+            setter: None,
+        });
+        reactive.class_accessors.push(AttachedClassAccessor {
+            attach_inst: None,
+            class_site: late_cls_site,
+            is_static: false,
+            prop: s_late_inst_get,
+            getter: Some(fn_late_cls_get),
+            setter: None,
+        });
+        let s_k_late_obj = m.sym.intern("k_late_obj");
+        reactive.channel_api_calls.insert(
+            late_w_iid,
+            ChannelApiCall::Write {
+                domain: ChannelDomain::DOMAIN_0,
+                key: Some(s_k_late_obj),
+                value: late_written_obj,
+            },
+        );
+
+        let _ = sub_cls_site;
+        let domain0_vals = [
+            ("k_sub_inst", sub_inst),
+            ("k_sub_cls", sub_cls_val),
+            ("k_arr", arr_val),
+            ("k_late_b", late_bucket_holder),
+            ("k_late_a", late_acc_holder),
+            ("k_poly", poly_inst),
+        ];
+        for (k_str, val) in domain0_vals {
+            let k_sym = m.sym.intern(k_str);
+            let k_v = load_string(&mut m, mb, k_str);
+            let w_iid = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                mb,
+                Op::Call {
+                    callee: c0_set,
+                    this: Some(c0),
+                    args: vec![k_v, val],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            reactive.channel_api_calls.insert(
+                w_iid,
+                ChannelApiCall::Write {
+                    domain: ChannelDomain::DOMAIN_0,
+                    key: Some(k_sym),
+                    value: val,
+                },
+            );
+        }
+
+        // `DOMAIN_1`: 3 writes (> 2) including a `Slot::Dynamic` object.
+        let dyn_slot_obj = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        let dyn_slot_site = InstId::new(m.insts.len() as u32);
+        let dyn_slot_payload = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        emit_void(
+            &mut m,
+            mb,
+            Op::StorePropDyn {
+                object: dyn_slot_obj,
+                key: dyn_key,
+                value: dyn_slot_payload,
+            },
+        );
+        let d1_pad1 = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        let d1_pad2 = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+        for (k_str, val) in [
+            ("d1_dyn", dyn_slot_obj),
+            ("d1_p1", d1_pad1),
+            ("d1_p2", d1_pad2),
+        ] {
+            let k_sym = m.sym.intern(k_str);
+            let k_v = load_string(&mut m, mb, k_str);
+            let w_iid = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                mb,
+                Op::Call {
+                    callee: c1_set,
+                    this: Some(c1),
+                    args: vec![k_v, val],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            reactive.channel_api_calls.insert(
+                w_iid,
+                ChannelApiCall::Write {
+                    domain: ChannelDomain::DOMAIN_1,
+                    key: Some(k_sym),
+                    value: val,
+                },
+            );
+        }
+
+        let r0_iid = InstId::new(m.insts.len() as u32);
+        let dyn_v0 = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: c0_get,
+                this: Some(c0),
+                args: vec![dyn_key],
+                kind: CallKind::Dynamic,
+            },
+        );
+        reactive.channel_api_calls.insert(
+            r0_iid,
+            ChannelApiCall::Read {
+                domain: ChannelDomain::DOMAIN_0,
+                key: None,
+            },
+        );
+
+        let r1_iid = InstId::new(m.insts.len() as u32);
+        let dyn_v1 = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: c1_get,
+                this: Some(c1),
+                args: vec![dyn_key],
+                kind: CallKind::Dynamic,
+            },
+        );
+        reactive.channel_api_calls.insert(
+            r1_iid,
+            ChannelApiCall::Read {
+                domain: ChannelDomain::DOMAIN_1,
+                key: None,
+            },
+        );
+
+        let q_bridge = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_bridge_prop,
+            },
+        );
+        let q_proto = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_proto_get,
+            },
+        );
+        let q_fallthrough = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_fallthrough,
+            },
+        );
+        let q_override = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_override,
+            },
+        );
+        let q_static = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_static_get,
+            },
+        );
+        let q_loc = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_loc_get,
+            },
+        );
+        let q_late = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_late_named,
+            },
+        );
+        let q_late_inst = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_late_inst_get,
+            },
+        );
+        let q_pre_reg = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_pre_reg,
+            },
+        );
+        let q_num_zero = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_num_zero,
+            },
+        );
+        let q_idx = emit(
+            &mut m,
+            mb,
+            Op::LoadPropIdx {
+                object: dyn_v0,
+                index: zero_v,
+            },
+        );
+        let q_unmatched = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v0,
+                name: s_unmatched,
+            },
+        );
+        let q_d1_named = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: dyn_v1,
+                name: s_dyn_probe,
+            },
+        );
+        let q_d1_idx = emit(
+            &mut m,
+            mb,
+            Op::LoadPropIdx {
+                object: dyn_v1,
+                index: zero_v,
+            },
+        );
+
+        // Trigger `lateMutate(...)` via dynamic closure call so `lateMutate` scans
+        // AFTER `main_fn`'s loads are already registered in `mega_storage_named_loads`.
+        let late_clo = closure_of(&mut m, mb, fn_late_mutate);
+        let _ = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: late_clo,
+                this: None,
+                args: vec![
+                    late_bucket_holder,
+                    late_acc_holder,
+                    poly_ctor_box,
+                    late_cls_val,
+                ],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, mb, Op::Return { value: None });
+
+        reactive.rebuild_derived_tables();
+        let reactive_arc = Arc::new(reactive);
+        let links = ModuleLinkTable::build(&m);
+        let base = CallGraph::build_with_reactive(&m, &links, &reactive_arc);
+
+        let exact_cfg = PtaConfig {
+            reactive_model: Some(Arc::clone(&reactive_arc)),
+            canary_policy: ChannelCanaryPolicy {
+                max_exact_catchall_writes: usize::MAX,
+                max_exact_wildcard_writes: usize::MAX,
+            },
+            ..PtaConfig::default()
+        };
+        let canary_cfg = PtaConfig {
+            reactive_model: Some(Arc::clone(&reactive_arc)),
+            canary_policy: ChannelCanaryPolicy {
+                max_exact_catchall_writes: 2,
+                max_exact_wildcard_writes: 2,
+            },
+            ..PtaConfig::default()
+        };
+
+        let (_, exact_tables, exact_stats) = analyze(&m, &base, &exact_cfg).into_parts();
+        assert!(!exact_stats.capped);
+        let exact_oracle = Rung2AliasOracle::new(&m, exact_tables, exact_stats);
+
+        let (_, canary_tables, canary_stats) = analyze(&m, &base, &canary_cfg).into_parts();
+        assert!(!canary_stats.capped);
+        let canary_oracle = Rung2AliasOracle::new(&m, canary_tables, canary_stats);
+
+        let mut session = PtaSession::new(&m, &links, &base, &canary_cfg);
+        session.expand_roots(Some(&[main_fn]));
+        session.expand_roots(None);
+        let (_, promoted_tables, promoted_stats) = session.finish().into_parts();
+        assert!(!promoted_stats.capped);
+        let promoted_oracle = Rung2AliasOracle::new(&m, promoted_tables, promoted_stats);
+
+        let expected: &[(ValueId, &[InstId], &str)] = &[
+            (q_bridge, &[bridge_payload_site], "reactive accessor bridge"),
+            (q_proto, &[proto_get_site], "inherited prototype getter"),
+            (
+                q_fallthrough,
+                &[fallthrough_site],
+                "setter-only loc_accessors fallthrough to inst_classes",
+            ),
+            (
+                q_override,
+                &[own_override_site],
+                "own loc_accessors getter shadowing prototype getter",
+            ),
+            (
+                q_static,
+                &[static_get_site],
+                "inherited static class getter",
+            ),
+            (q_loc, &[loc_get_site], "late-attached loc_accessors getter"),
+            (
+                q_late,
+                &[late_named_site],
+                "late-rearmed Slot::Named bucket",
+            ),
+            (
+                q_late_inst,
+                &[late_cls_get_site],
+                "late-rearmed inst_classes prototype getter",
+            ),
+            (
+                q_pre_reg,
+                &[pre_reg_site],
+                "late mega-storage write against pre-registered Read::Named load",
+            ),
+            (
+                q_num_zero,
+                &[idx_payload_site],
+                "numeric Read::Named(\"0\")",
+            ),
+            (q_idx, &[idx_payload_site], "Read::Index"),
+            (q_unmatched, &[], "unmatched named load"),
+            (
+                q_d1_named,
+                &[dyn_slot_site],
+                "Slot::Dynamic via Read::Named",
+            ),
+            (q_d1_idx, &[dyn_slot_site], "Slot::Dynamic via Read::Index"),
+        ];
+
+        for &(q_val, exp_sites, label) in expected {
+            let mut want = AllocSiteSet::new();
+            for &s in exp_sites {
+                want.insert(s);
+            }
+            let got_exact = exact_oracle.scanned_concrete_sites_at(q_val);
+            let got_canary = canary_oracle.scanned_concrete_sites_at(q_val);
+            let got_promoted = promoted_oracle.scanned_concrete_sites_at(q_val);
+            assert_eq!(got_canary, Some(want.clone()), "canary mismatch on {label}");
+            assert_eq!(got_exact, got_canary, "exact vs canary mismatch on {label}");
+            assert_eq!(
+                got_promoted, got_canary,
+                "session promote_to_whole_module mismatch on {label}"
+            );
+        }
+    }
+
+    // 2. Large-scale `2,000` mega-storage objects × `2,000` distinct `Read::Named`
+    //    loads regression gate: verifies linear `O(L + Q)` postings scaling and
+    //    exact singleton projection on every load without cross-slot blowup.
+    {
+        const SCALE: usize = 2_000;
+        let (mut m, cid) = make_esm_module();
+        let s_chan0 = m.sym.intern("ScaleChan0");
+        let s_set = m.sym.intern("set");
+        let s_get = m.sym.intern("get");
+        let c_empty = m.consts.intern(Const::ObjectLiteral {
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+
+        let (main_fn, mb, mp) = add_cls_fn(&mut m, cid, "scaleMain", FunctionKind::Function, 1);
+        m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+        let dyn_key = mp[3];
+        let c0 = emit(
+            &mut m,
+            mb,
+            Op::TryGetGlobal {
+                name: s_chan0,
+                default: None,
+            },
+        );
+        let c0_set = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: c0,
+                name: s_set,
+            },
+        );
+        let c0_get = emit(
+            &mut m,
+            mb,
+            Op::LoadProp {
+                object: c0,
+                name: s_get,
+            },
+        );
+
+        let mut reactive = ReactiveModelIndex::from_es_accessors(&m);
+        let mut prop_syms = Vec::with_capacity(SCALE);
+        let mut payload_sites = Vec::with_capacity(SCALE);
+
+        for i in 0..SCALE {
+            let prop_sym = m.sym.intern(&format!("p_{i}"));
+            prop_syms.push(prop_sym);
+            let holder = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+            let payload_site = InstId::new(m.insts.len() as u32);
+            let payload = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
+            payload_sites.push(payload_site);
+            emit_void(
+                &mut m,
+                mb,
+                Op::StoreProp {
+                    object: holder,
+                    name: prop_sym,
+                    value: payload,
+                },
+            );
+            let k_str = format!("sk_{i}");
+            let k_sym = m.sym.intern(&k_str);
+            let k_val = load_string(&mut m, mb, &k_str);
+            let w_iid = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                mb,
+                Op::Call {
+                    callee: c0_set,
+                    this: Some(c0),
+                    args: vec![k_val, holder],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            reactive.channel_api_calls.insert(
+                w_iid,
+                ChannelApiCall::Write {
+                    domain: ChannelDomain::DOMAIN_0,
+                    key: Some(k_sym),
+                    value: holder,
+                },
+            );
+        }
+
+        let r_iid = InstId::new(m.insts.len() as u32);
+        let dyn_val = emit(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: c0_get,
+                this: Some(c0),
+                args: vec![dyn_key],
+                kind: CallKind::Dynamic,
+            },
+        );
+        reactive.channel_api_calls.insert(
+            r_iid,
+            ChannelApiCall::Read {
+                domain: ChannelDomain::DOMAIN_0,
+                key: None,
+            },
+        );
+
+        let mut load_vals = Vec::with_capacity(SCALE);
+        for &prop_sym in &prop_syms {
+            let lv = emit(
+                &mut m,
+                mb,
+                Op::LoadProp {
+                    object: dyn_val,
+                    name: prop_sym,
+                },
+            );
+            load_vals.push(lv);
+        }
+        emit_void(&mut m, mb, Op::Return { value: None });
+
+        reactive.rebuild_derived_tables();
+        let links = ModuleLinkTable::build(&m);
+        let base = CallGraph::build_with_reactive(&m, &links, &reactive);
+        let cfg = PtaConfig {
+            reactive_model: Some(Arc::new(reactive)),
+            ..PtaConfig::default()
+        };
+
+        let t0 = std::time::Instant::now();
+        let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+        let elapsed = t0.elapsed();
+        assert!(!stats.capped);
+        assert!(
+            stats.flow_edges <= SCALE * 8,
+            "expected O(L + Q) flow edges, got {}",
+            stats.flow_edges
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "2000x2000 mega-canary projection regressed to {elapsed:?}"
+        );
+
+        let oracle = Rung2AliasOracle::new(&m, tables, stats);
+        for (i, (&lv, &psite)) in load_vals.iter().zip(payload_sites.iter()).enumerate() {
+            assert_eq!(
+                oracle.scanned_concrete_sites_at(lv),
+                Some(AllocSiteSet::one(psite)),
+                "mismatch at prop p_{i}"
+            );
+        }
+    }
 }

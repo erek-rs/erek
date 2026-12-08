@@ -8,9 +8,10 @@ use crate::folds::loops::subst_temp_in_expr;
 pub(in crate::folds) fn fold_leaves_with_uses(
     leaves: &mut Vec<Leaf>,
     global_uses: Option<&BTreeMap<ValueId, usize>>,
+    escaped: &BTreeSet<String>,
     stats: &mut FoldStats,
 ) {
-    fold_rest_destructure(leaves, stats);
+    fold_rest_destructure_with_escaped(leaves, escaped, stats);
     fold_literal_builders_with_uses(leaves, global_uses, stats);
 }
 
@@ -87,7 +88,9 @@ pub(in crate::folds) fn collect_value_uses_in_leaf(
             }
             _ => {}
         },
-        Leaf::Destructure { obj, .. } => collect_value_uses_in_expr(obj, counts),
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+            collect_value_uses_in_expr(obj, counts)
+        }
         Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {
             collect_value_uses_in_expr(v, counts)
         }
@@ -199,13 +202,22 @@ pub(in crate::folds) fn is_pure_template_setup_leaf(l: &Leaf) -> bool {
 }
 
 pub(in crate::folds) fn leaf_mutates_ident(l: &Leaf, ident: &str) -> bool {
+    let matches_id = |target: &str| target == ident || crate::legalize::sanitize(target) == ident;
     match l {
-        Leaf::Assign { target, .. } => target == ident,
+        Leaf::Assign { target, .. } | Leaf::Decl { name: target, .. } => matches_id(target),
+        Leaf::Destructure { keys, rest, .. } => {
+            matches_id(rest) || keys.iter().any(|(_, t)| matches_id(t))
+        }
+        Leaf::ObjDestructure { keys, .. } => keys.iter().any(|(_, t)| matches_id(t)),
         Leaf::Raw(
-            Stmt::PhiAssign { target, .. }
+            Stmt::Declare { name: target, .. }
+            | Stmt::PhiDecl { name: target, .. }
+            | Stmt::PhiAssign { target, .. }
+            | Stmt::CatchBind { name: target }
             | Stmt::LexStore { name: target, .. }
-            | Stmt::GlobalStore { name: target, .. },
-        ) => target == ident,
+            | Stmt::GlobalStore { name: target, .. }
+            | Stmt::ModuleStore { name: target, .. },
+        ) => matches_id(target),
         _ => false,
     }
 }
@@ -291,6 +303,9 @@ pub(in crate::folds) fn try_rewrite_tagged_call_in_expr(
                             && prior_leaves[c + 1..]
                                 .iter()
                                 .all(is_pure_template_setup_leaf)
+                            && intervening_leaves.iter().all(|l| {
+                                is_pure_template_setup_leaf(l) || is_pure_intervening_for_rest(l)
+                            })
                             && temp_name(recv).is_none_or(|nm| {
                                 !intervening_leaves.iter().any(|l| leaf_mutates_ident(l, nm))
                             })
@@ -1180,17 +1195,79 @@ pub(in crate::folds) fn absorb_one(
     }
 }
 
+/// Post-`calls_and_this` sweep that folds `tag(TemplateObject, ...)` and
+/// `recv.m(TemplateObject, ...)` calls whose single-use template-object and
+/// substitution temps were already inlined in evaluation-order-checked call args.
+pub(in crate::folds) fn fold_inlined_tagged_templates(nodes: &mut [SNode]) {
+    crate::folds::scope::map_exprs_mut(nodes, &mut |e| {
+        let Expr::Call {
+            callee,
+            this,
+            args,
+            kind: erek_ir::op::CallKind::Direct | erek_ir::op::CallKind::Dynamic,
+        } = e
+        else {
+            return;
+        };
+        let Some(Expr::TemplateObject {
+            raw: Some(raw_lits),
+            ..
+        }) = args.first()
+        else {
+            return;
+        };
+        if raw_lits.is_empty() || args.len() != raw_lits.len() {
+            return;
+        }
+        let quasis: Option<Vec<String>> = raw_lits
+            .iter()
+            .map(|l| match l {
+                Lit::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        let Some(quasis) = quasis else {
+            return;
+        };
+        let receiver_ok = match this {
+            None => {
+                !expr_is_property_ref(callee)
+                    && !matches!(
+                        callee.as_ref(),
+                        Expr::PrivateLoad { .. } | Expr::SuperProp { .. }
+                    )
+            }
+            Some(recv) => member_expr_object(callee) == Some(recv.as_ref()),
+        };
+        if receiver_ok {
+            let exprs = args[1..].to_vec();
+            let tag = callee.clone();
+            *e = Expr::TaggedTemplate { tag, quasis, exprs };
+        }
+    });
+}
+
 // ── Fold 2: rest destructuring ───────────────────────────────────────
 
+#[cfg(test)]
 pub(in crate::folds) fn fold_rest_destructure(leaves: &mut Vec<Leaf>, stats: &mut FoldStats) {
+    fold_rest_destructure_with_escaped(leaves, &BTreeSet::new(), stats);
+}
+
+pub(in crate::folds) fn fold_rest_destructure_with_escaped(
+    leaves: &mut Vec<Leaf>,
+    escaped: &BTreeSet<String>,
+    stats: &mut FoldStats,
+) {
     let mut i = 0;
     while i < leaves.len() {
         let (rest_name, obj, keys) = match &leaves[i] {
             Leaf::Raw(Stmt::Declare {
                 name,
+                mutable: false,
                 value: Expr::RestObject { obj, excluded },
                 ..
-            }) => {
+            }) if !escaped.contains(name) && crate::legalize::is_legal_ident(name) => {
                 let keys: Option<Vec<String>> = excluded
                     .iter()
                     .map(|k| match k {
@@ -1229,19 +1306,35 @@ pub(in crate::folds) fn fold_rest_destructure(leaves: &mut Vec<Leaf>, stats: &mu
             i += 1;
             continue;
         }
-        // Find one distinct sibling declare per excluded key: `const t = obj.k`
-        // (or `obj["k"]`) with a structurally equal object expression.
+        // Find one distinct sibling immutable non-escaped declare per excluded
+        // key: `const t = obj.k` (or `obj["k"]`) with a structurally equal object.
         let mut found: Vec<(usize, String, String, ValueId)> = Vec::new();
         let mut used_indices = BTreeSet::new();
+        let mut bound_names = BTreeSet::new();
+        bound_names.insert(rest_name.clone());
         let mut ok = true;
         for key in &keys {
             let hit = leaves.iter().enumerate().find(|(idx, l)| {
                 *idx != i
                     && !used_indices.contains(idx)
-                    && matches!(l, Leaf::Raw(Stmt::Declare { value, .. }) if key_load_target(value, &obj) == Some(key))
+                    && matches!(
+                        l,
+                        Leaf::Raw(Stmt::Declare {
+                            name,
+                            mutable: false,
+                            value,
+                            ..
+                        }) if !escaped.contains(name)
+                            && crate::legalize::is_legal_ident(name)
+                            && key_load_target(value, &obj) == Some(key)
+                    )
             });
             match hit {
                 Some((idx, Leaf::Raw(Stmt::Declare { name, value_id, .. }))) => {
+                    if !bound_names.insert(name.clone()) {
+                        ok = false;
+                        break;
+                    }
                     used_indices.insert(idx);
                     found.push((idx, key.clone(), name.clone(), *value_id));
                 }
@@ -1359,4 +1452,121 @@ pub(in crate::folds) fn key_load_target<'v>(value: &'v Expr, obj: &Expr) -> Opti
         Expr::PropIndex { object, index } if object.as_ref() == obj => lit_str(index),
         _ => None,
     }
+}
+
+fn is_synthetic_ssa_temp_name(name: &str) -> bool {
+    let base = name.split('$').next().unwrap_or(name);
+    base.strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Conservatively fold `const tmp = rhs; const/let a = tmp.a; const/let b = tmp.b; ...`
+/// (`k >= 2` fields, `tmp` dead afterwards) into [`Leaf::ObjDestructure`].
+pub(crate) fn fold_obj_destructure(nodes: &mut [SNode]) {
+    let mut temp_uses = std::collections::BTreeMap::new();
+    crate::folds::count_temp_uses(nodes, &mut temp_uses);
+    let escaped = crate::emit::escaped_temps(nodes);
+
+    crate::folds::walk_stmts_runs_mut(nodes, |leaves| {
+        if leaves.len() < 3 {
+            return;
+        }
+        let mut i = 0usize;
+        while i + 2 < leaves.len() {
+            let (tmp_name, value_id) = match &leaves[i] {
+                Leaf::Raw(Stmt::Declare {
+                    name,
+                    mutable: false,
+                    value: rhs,
+                    value_id,
+                }) if !escaped.contains(name)
+                    && !matches!(
+                        rhs,
+                        Expr::ObjectLit { .. }
+                            | Expr::ObjectBuild { .. }
+                            | Expr::ArrayLit { .. }
+                            | Expr::ArrayBuild { .. }
+                            | Expr::Class { .. }
+                            | Expr::Closure { .. }
+                            | Expr::Yield { .. }
+                            | Expr::YieldStar { .. }
+                            | Expr::Fallback { .. }
+                    ) =>
+                {
+                    (name.clone(), *value_id)
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let total_vid_uses = temp_uses.get(&value_id).copied().unwrap_or(0);
+            if total_vid_uses < 2 {
+                i += 1;
+                continue;
+            }
+            let mut keys: Vec<(String, String)> = Vec::new();
+            let mut seen_targets = std::collections::HashSet::new();
+            let mut common_mut: Option<bool> = None;
+            let mut j = i + 1;
+            while j < leaves.len() && keys.len() < total_vid_uses {
+                let field_match = match &leaves[j] {
+                    Leaf::Decl {
+                        name: target,
+                        mutable,
+                        value: Some(val),
+                    } => Some((target, *mutable, val, true)),
+                    Leaf::Raw(Stmt::Declare {
+                        name: target,
+                        mutable,
+                        value: val,
+                        ..
+                    }) if !is_synthetic_ssa_temp_name(target) && !escaped.contains(target) => {
+                        Some((target, *mutable, val, false))
+                    }
+                    _ => None,
+                };
+                let Some((
+                    target,
+                    mutable,
+                    Expr::PropName {
+                        object, name: key, ..
+                    },
+                    _,
+                )) = field_match
+                else {
+                    break;
+                };
+                let matches_tmp = matches!(
+                    object.as_ref(),
+                    Expr::Temp { value, name } if *value == value_id && name == &tmp_name
+                );
+                if !matches_tmp
+                    || key.is_empty()
+                    || target == &tmp_name
+                    || common_mut.is_some_and(|m| m != mutable)
+                    || !seen_targets.insert(target.clone())
+                {
+                    break;
+                }
+                common_mut = Some(mutable);
+                keys.push((key.clone(), target.clone()));
+                j += 1;
+            }
+            if keys.len() >= 2
+                && keys.len() == total_vid_uses
+                && let Some(decl_mut) = common_mut
+                && matches!(&leaves[i], Leaf::Raw(Stmt::Declare { .. }))
+                && let Leaf::Raw(Stmt::Declare { value: obj, .. }) = leaves.remove(i)
+            {
+                leaves.drain(i..i + keys.len() - 1);
+                leaves[i] = Leaf::ObjDestructure {
+                    mutable: decl_mut,
+                    keys,
+                    obj,
+                };
+            }
+            i += 1;
+        }
+    });
 }

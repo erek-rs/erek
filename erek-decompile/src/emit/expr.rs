@@ -247,6 +247,7 @@ impl<'m> Emitter<'m> {
                     *members,
                     member_attrs,
                     *sendable,
+                    None,
                     tasks,
                     out,
                 );
@@ -564,6 +565,77 @@ impl<'m> Emitter<'m> {
                 self.current_fn_has_fallback = true;
                 out.push_str(&format!("undefined /*fallback {op}: {note}*/"));
             }
+            Expr::Logical { op, left, right } => {
+                let prec = e.precedence();
+                let sym = match op {
+                    crate::expr::LogicalOp::And => " && ",
+                    crate::expr::LogicalOp::Or => " || ",
+                    crate::expr::LogicalOp::Nullish => " ?? ",
+                };
+                let force_left = *op == crate::expr::LogicalOp::Nullish
+                    && matches!(
+                        left.as_ref(),
+                        Expr::Logical {
+                            op: crate::expr::LogicalOp::And | crate::expr::LogicalOp::Or,
+                            ..
+                        }
+                    );
+                let force_right = *op == crate::expr::LogicalOp::Nullish
+                    && matches!(
+                        right.as_ref(),
+                        Expr::Logical {
+                            op: crate::expr::LogicalOp::And | crate::expr::LogicalOp::Or,
+                            ..
+                        }
+                    );
+                if force_right {
+                    tasks.push(PrintTask::Raw(")"));
+                    tasks.push(PrintTask::ExprInner(right));
+                    tasks.push(PrintTask::Raw("("));
+                } else {
+                    tasks.push(PrintTask::Expr {
+                        expr: right,
+                        prec: prec + 1,
+                    });
+                }
+                tasks.push(PrintTask::Raw(sym));
+                if force_left {
+                    tasks.push(PrintTask::Raw(")"));
+                    tasks.push(PrintTask::ExprInner(left));
+                    tasks.push(PrintTask::Raw("("));
+                } else {
+                    tasks.push(PrintTask::Expr { expr: left, prec });
+                }
+            }
+            Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                tasks.push(PrintTask::Expr {
+                    expr: else_expr,
+                    prec: 4,
+                });
+                tasks.push(PrintTask::Raw(" : "));
+                tasks.push(PrintTask::Expr {
+                    expr: then_expr,
+                    prec: 3,
+                });
+                tasks.push(PrintTask::Raw(" ? "));
+                tasks.push(PrintTask::Expr {
+                    expr: cond,
+                    prec: 5,
+                });
+            }
+            Expr::OptionalChain { base, steps } => {
+                if !steps.is_empty() {
+                    tasks.push(PrintTask::OptionalSteps { steps, idx: 0 });
+                }
+                tasks.push(PrintTask::Expr {
+                    expr: base,
+                    prec: 19,
+                });
+            }
         }
     }
 
@@ -724,6 +796,36 @@ impl<'m> Emitter<'m> {
                             });
                             tasks.push(PrintTask::RawOwned(format!(".{name}(")));
                             tasks.push(PrintTask::Expr { expr: t, prec: 19 });
+                        }
+                        Expr::PropName {
+                            object,
+                            name,
+                            dot_legal: false,
+                        } if object.as_ref() == t => {
+                            tasks.push(PrintTask::Raw(")"));
+                            tasks.push(PrintTask::CallArgs {
+                                args,
+                                idx: 0,
+                                leading_comma: false,
+                            });
+                            tasks.push(PrintTask::RawOwned(format!(
+                                "[{}](",
+                                render_pool_string(self.module, name)
+                            )));
+                            tasks.push(PrintTask::Expr { expr: t, prec: 19 });
+                        }
+                        Expr::SuperProp { .. } if matches!(t, Expr::Ident(id) if id == "this") => {
+                            tasks.push(PrintTask::Raw(")"));
+                            tasks.push(PrintTask::CallArgs {
+                                args,
+                                idx: 0,
+                                leading_comma: false,
+                            });
+                            tasks.push(PrintTask::Raw("("));
+                            tasks.push(PrintTask::Expr {
+                                expr: callee,
+                                prec: 19,
+                            });
                         }
                         Expr::PropIndex { object, index: k } | Expr::PropDyn { object, key: k }
                             if object.as_ref() == t =>
@@ -1020,7 +1122,7 @@ pub(in crate::emit) fn peel_truthiness(mut e: &Expr) -> &Expr {
     e
 }
 
-fn is_emitted_unary_lhs(e: &Expr) -> bool {
+pub(in crate::emit) fn is_emitted_unary_lhs(e: &Expr) -> bool {
     match e {
         Expr::Unary {
             op: UnOp::Inc | UnOp::Dec | UnOp::ToPropertyKey,
@@ -1088,6 +1190,33 @@ pub(in crate::emit) fn expr_needs_stmt_parens(mut cur: &Expr) -> bool {
                     return false;
                 }
                 cur = left;
+            }
+            Expr::Logical { op, left, .. } => {
+                let prec = cur.precedence();
+                let force_left = *op == crate::expr::LogicalOp::Nullish
+                    && matches!(
+                        left.as_ref(),
+                        Expr::Logical {
+                            op: crate::expr::LogicalOp::And | crate::expr::LogicalOp::Or,
+                            ..
+                        }
+                    );
+                if force_left || left.precedence() < prec {
+                    return false;
+                }
+                cur = left;
+            }
+            Expr::Conditional { cond, .. } => {
+                if cond.precedence() < 5 {
+                    return false;
+                }
+                cur = cond;
+            }
+            Expr::OptionalChain { base, .. } => {
+                if base.precedence() < 19 {
+                    return false;
+                }
+                cur = base;
             }
             Expr::Iter {
                 op: IterOp::Next | IterOp::Return | IterOp::Throw,

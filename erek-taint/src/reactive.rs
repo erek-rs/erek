@@ -24,7 +24,10 @@ pub type ScopedPropKey = (ClassId, Option<InstId>, Sym);
 /// reactive channel handle is stored onto an object property.
 pub type HandlePropStore = (InstId, ValueId, Vec<InstId>);
 
-/// Synthetic symbol tag for context provider/consumer channel aliases (`0xA000_0000..=0xBFFF_FFFF`).
+/// Synthetic symbol tag for class-scoped one-way component parameter channels (`0x8000_0000..=0x9FFF_FFFE`).
+pub const SCOPED_PARAM_SYM_TAG: u32 = 0x8000_0000;
+
+/// Synthetic symbol tag for context channel aliases (`0xA000_0000..=0xBFFF_FFFF`).
 pub const CONTEXT_SYM_TAG: u32 = 0xA000_0000;
 
 /// Base synthetic symbol value (`0xE000_0000`) for the 16 [`ChannelDomain`] bands
@@ -85,6 +88,23 @@ const MAX_STORAGE_CHANNEL_SYM_RAW: u32 = 0xFFFF_FFFB;
 /// Synthetic `ValueId` tag (`0x7FFF_0000..=0x7FFF_FFFE`) bridging void lazy-iterator
 /// `create` `getData` returns to a paired `pop` call when `create` lacks `inst.result`.
 pub const LAZY_BRIDGE_VAL_TAG: u32 = 0x7FFF_0000;
+
+/// Map a sequential class-scoped component parameter channel index into the
+/// collision-free synthetic [`SCOPED_PARAM_SYM_TAG`] namespace (`0x8000_0000..=0x9FFF_FFFE`).
+#[must_use]
+#[inline]
+pub const fn scoped_param_sym(seq: u32) -> Sym {
+    let payload = if seq > 0x1FFF_FFFE { 0x1FFF_FFFE } else { seq };
+    Sym::new(SCOPED_PARAM_SYM_TAG | payload)
+}
+
+/// Whether `sym` belongs to the synthetic class-scoped component parameter
+/// channel namespace (`0x8000_0000..=0x9FFF_FFFF`), which has no wildcard symbol.
+#[must_use]
+#[inline]
+pub const fn is_scoped_param_sym(sym: Sym) -> bool {
+    (sym.raw() & 0xE000_0000) == SCOPED_PARAM_SYM_TAG
+}
 
 /// Map an interned context-channel alias symbol into the collision-free synthetic
 /// [`CONTEXT_SYM_TAG`] namespace (`0xA000_0000..=0xBFFF_FFFE`).
@@ -201,7 +221,9 @@ pub const fn is_storage_channel_sym(sym: Sym) -> bool {
 #[must_use]
 #[inline]
 pub fn matches_channel_sym(want: Sym, gsym: Sym) -> bool {
-    if want == CONTEXT_ANY_SYM {
+    if is_scoped_param_sym(want) {
+        gsym == want
+    } else if want == CONTEXT_ANY_SYM {
         is_context_sym(gsym)
     } else if is_context_sym(want) {
         gsym == want || gsym == CONTEXT_ANY_SYM
@@ -291,8 +313,15 @@ pub struct RenderClosureInfo {
 pub struct ForEachUpdateInfo {
     /// Source array operand.
     pub arr: ValueId,
-    /// Resolved item/key generator callback bodies.
+    /// Resolved element/key generator callback bodies.
     pub gen_funcs: Vec<FuncId>,
+    /// Optional wrapper property holding each array element on callback formal `0`:
+    /// - `None`: formal `0` of each callback in `gen_funcs` receives `arr[*]` directly.
+    /// - `Some(field_sym)`: formal `0` of each callback in `gen_funcs` receives a wrapper
+    ///   record `{ [field_sym]: arr[*] }`, so taint on `arr[*].rest` maps to
+    ///   `formal0.<field_sym>.rest` while sibling properties on `formal0` (such as an
+    ///   index field) remain untainted.
+    pub wrap_field: Option<Sym>,
 }
 
 /// Pre-indexed metadata for a component parameter synchronization call (`recv[key] = val`).
@@ -1240,7 +1269,14 @@ impl ReactiveTaintIndex {
         }
         for (k, info) in foreach_update_calls {
             match self.foreach_update_calls.get_mut(&k) {
-                Some(existing) => extend_unique_vec(&mut existing.gen_funcs, info.gen_funcs),
+                Some(existing) => {
+                    if existing.gen_funcs.is_empty() {
+                        existing.gen_funcs = info.gen_funcs;
+                        existing.wrap_field = info.wrap_field;
+                    } else if existing.wrap_field == info.wrap_field {
+                        extend_unique_vec(&mut existing.gen_funcs, info.gen_funcs);
+                    }
+                }
                 None => {
                     self.foreach_update_calls.insert(k, info);
                 }
@@ -1753,6 +1789,12 @@ impl ReactiveTaintIndex {
             for &fid in &self.dynamic_context_reader_funcs {
                 out.insert(fid);
             }
+        } else if is_scoped_param_sym(csym) {
+            for &(sym, fid) in &self.channel_global_readers {
+                if sym == csym {
+                    out.insert(fid);
+                }
+            }
         }
         out.into_iter().collect()
     }
@@ -2042,14 +2084,36 @@ mod tests {
             ValueId::new(2),
         ));
 
+        a.foreach_update_calls.insert(
+            InstId::new(12),
+            ForEachUpdateInfo {
+                arr: ValueId::new(1),
+                gen_funcs: vec![FuncId::new(2)],
+                wrap_field: Some(Sym::new(9)),
+            },
+        );
+
         b.set_dynamic_writer(d15);
         b.push_dynamic_reader(d4, FuncId::new(3));
         b.push_dynamic_reader(d15, FuncId::new(7));
         b.insert_scoped_handle_new(d15, InstId::new(20));
         b.channel_value_operands
             .push((channel_any_sym(d15), InstId::new(21), ValueId::new(5)));
+        b.foreach_update_calls.insert(
+            InstId::new(12),
+            ForEachUpdateInfo {
+                arr: ValueId::new(1),
+                gen_funcs: vec![FuncId::new(4)],
+                wrap_field: Some(Sym::new(9)),
+            },
+        );
 
         a.merge(b);
+        let merged_fe = a
+            .foreach_update_at(InstId::new(12))
+            .expect("merged foreach_update_calls entry");
+        assert_eq!(merged_fe.gen_funcs, &[FuncId::new(2), FuncId::new(4)]);
+        assert_eq!(merged_fe.wrap_field, Some(Sym::new(9)));
         assert!(a.has_dynamic_writer(d4));
         assert!(a.has_dynamic_writer(d15));
         assert_eq!(
@@ -2082,5 +2146,156 @@ mod tests {
         empty_idx.rebuild_call_bits(16);
         assert!(empty_idx.call_bits_finalized);
         assert!(!empty_idx.is_scoped_handle_new_call(InstId::new(0)));
+    }
+
+    #[test]
+    fn scoped_param_sym_namespace_is_disjoint_and_exact_match_only() {
+        assert_eq!(SCOPED_PARAM_SYM_TAG, 0x8000_0000);
+        let p0 = scoped_param_sym(0);
+        let p1 = scoped_param_sym(1);
+        let p_clamped = scoped_param_sym(u32::MAX);
+        assert_eq!(p0.raw(), 0x8000_0000);
+        assert_eq!(p1.raw(), 0x8000_0001);
+        assert_eq!(p_clamped.raw(), 0x9FFF_FFFE);
+
+        for ps in [p0, p1, p_clamped] {
+            assert!(is_scoped_param_sym(ps));
+            assert!(!is_context_sym(ps));
+            assert!(!is_storage_channel_sym(ps));
+            assert_eq!(channel_domain_of_sym(ps), None);
+            assert!(matches_channel_sym(ps, ps));
+            assert!(!matches_channel_sym(CONTEXT_ANY_SYM, ps));
+            assert!(!matches_channel_sym(ps, CONTEXT_ANY_SYM));
+            assert!(!matches_channel_sym(context_sym(Sym::new(0)), ps));
+            assert!(!matches_channel_sym(ps, context_sym(Sym::new(0))));
+            for dom in ChannelDomain::ALL {
+                assert!(!is_domain_sym(dom, ps));
+                assert!(!matches_channel_sym(channel_any_sym(dom), ps));
+                assert!(!matches_channel_sym(ps, channel_any_sym(dom)));
+            }
+        }
+        assert!(!matches_channel_sym(p0, p1));
+        assert!(!matches_channel_sym(p1, p0));
+        assert!(!is_scoped_param_sym(Sym::new(0)));
+        assert!(!is_scoped_param_sym(context_sym(Sym::new(0))));
+        assert!(!is_scoped_param_sym(CONTEXT_ANY_SYM));
+        assert!(!is_scoped_param_sym(Sym::new(0xDFFF_FFFF)));
+        for dom in ChannelDomain::ALL {
+            assert!(!is_scoped_param_sym(channel_sym(dom, Sym::new(0))));
+            assert!(!is_scoped_param_sym(channel_any_sym(dom)));
+        }
+
+        let mut idx = ReactiveTaintIndex {
+            channel_global_readers: vec![
+                (p0, FuncId::new(10)),
+                (p1, FuncId::new(11)),
+                (context_sym(Sym::new(2)), FuncId::new(12)),
+                (CONTEXT_ANY_SYM, FuncId::new(13)),
+            ],
+            ..ReactiveTaintIndex::default()
+        };
+        idx.rebuild_derived_channel_tables();
+        assert_eq!(idx.readers_of_channel(p0), vec![FuncId::new(10)]);
+        assert_eq!(idx.readers_of_channel(p1), vec![FuncId::new(11)]);
+        assert_eq!(
+            idx.readers_of_channel(CONTEXT_ANY_SYM),
+            vec![FuncId::new(12), FuncId::new(13)]
+        );
+    }
+
+    #[test]
+    fn reactive_taint_index_merge_guards_foreach_update_wrap_field() {
+        let mut a = ReactiveTaintIndex::default();
+        let mut b = ReactiveTaintIndex::default();
+
+        // Case 1: `existing.wrap_field == None` vs `info.wrap_field == Some(9)` -> must NOT merge.
+        a.foreach_update_calls.insert(
+            InstId::new(1),
+            ForEachUpdateInfo {
+                arr: ValueId::new(10),
+                gen_funcs: vec![FuncId::new(2)],
+                wrap_field: None,
+            },
+        );
+        b.foreach_update_calls.insert(
+            InstId::new(1),
+            ForEachUpdateInfo {
+                arr: ValueId::new(10),
+                gen_funcs: vec![FuncId::new(4)],
+                wrap_field: Some(Sym::new(9)),
+            },
+        );
+
+        // Case 2: `Some(8)` vs `Some(9)` -> must NOT merge.
+        a.foreach_update_calls.insert(
+            InstId::new(2),
+            ForEachUpdateInfo {
+                arr: ValueId::new(11),
+                gen_funcs: vec![FuncId::new(5)],
+                wrap_field: Some(Sym::new(8)),
+            },
+        );
+        b.foreach_update_calls.insert(
+            InstId::new(2),
+            ForEachUpdateInfo {
+                arr: ValueId::new(11),
+                gen_funcs: vec![FuncId::new(6)],
+                wrap_field: Some(Sym::new(9)),
+            },
+        );
+
+        // Case 3: `existing.gen_funcs.is_empty()` -> adopts `info.gen_funcs` and `info.wrap_field`.
+        a.foreach_update_calls.insert(
+            InstId::new(3),
+            ForEachUpdateInfo {
+                arr: ValueId::new(12),
+                gen_funcs: Vec::new(),
+                wrap_field: None,
+            },
+        );
+        b.foreach_update_calls.insert(
+            InstId::new(3),
+            ForEachUpdateInfo {
+                arr: ValueId::new(12),
+                gen_funcs: vec![FuncId::new(7)],
+                wrap_field: Some(Sym::new(9)),
+            },
+        );
+
+        // Case 4: matching `wrap_field` -> merges `gen_funcs`.
+        a.foreach_update_calls.insert(
+            InstId::new(4),
+            ForEachUpdateInfo {
+                arr: ValueId::new(13),
+                gen_funcs: vec![FuncId::new(8)],
+                wrap_field: None,
+            },
+        );
+        b.foreach_update_calls.insert(
+            InstId::new(4),
+            ForEachUpdateInfo {
+                arr: ValueId::new(13),
+                gen_funcs: vec![FuncId::new(9)],
+                wrap_field: None,
+            },
+        );
+
+        a.merge(b);
+
+        let fe1 = a.foreach_update_at(InstId::new(1)).expect("fe1");
+        assert_eq!(fe1.gen_funcs, &[FuncId::new(2)]);
+        assert_eq!(fe1.wrap_field, None);
+
+        let fe2 = a.foreach_update_at(InstId::new(2)).expect("fe2");
+        assert_eq!(fe2.gen_funcs, &[FuncId::new(5)]);
+        assert_eq!(fe2.wrap_field, Some(Sym::new(8)));
+
+        let fe3 = a.foreach_update_at(InstId::new(3)).expect("fe3");
+        assert_eq!(fe3.gen_funcs, &[FuncId::new(7)]);
+        assert_eq!(fe3.wrap_field, Some(Sym::new(9)));
+
+        let fe4 = a.foreach_update_at(InstId::new(4)).expect("fe4");
+        assert_eq!(fe4.gen_funcs, &[FuncId::new(8), FuncId::new(9)]);
+        assert_eq!(fe4.wrap_field, None);
     }
 }

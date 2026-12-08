@@ -116,21 +116,27 @@ use erek_ir::op::{CmpOp, UnOp};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod abrupt_chains;
+mod calls_and_this;
 mod control;
 mod for_await;
 mod literals;
 mod loops;
 pub(crate) mod machines;
 mod scope;
+mod short_circuit;
 
 #[cfg(test)]
 mod tests;
 
+use calls_and_this::fold_calls_and_leftmost_temps_with_params;
 use control::{fold_finally, fold_switches};
 use literals::fold_tagged_templates;
 use loops::{fold_loops, fold_single_pass_for_ins, sweep_dead_loop_exit_throws};
+use short_circuit::fold_short_circuit_and_optional;
 
 pub use abrupt_chains::unnest_deep_abrupt_else_chains;
+pub(crate) use calls_and_this::desugar_lexical_this_and_new_target;
+pub(crate) use literals::fold_obj_destructure;
 pub(crate) use machines::desugar_hbc_v1_coroutines;
 pub use machines::{
     async_driver_fold, async_generator_machine_fold, async_machine_fold, generator_machine_fold,
@@ -215,18 +221,45 @@ pub struct FoldStats {
     pub dead_exit_throw: usize,
 }
 
+/// Whether `e` evaluates in JS to a Property Reference Record (`obj.prop`,
+/// `obj[k]`, `obj.#priv`, `super.prop`, or an `OptionalChain` whose final step
+/// is a property lookup), so invoking it directly as `e(args)` or `e?.(args)`
+/// (even parenthesized `(e)(args)`) binds `this` instead of `undefined`.
+pub(in crate::folds) fn expr_is_property_ref(e: &Expr) -> bool {
+    match e {
+        Expr::PropName { .. }
+        | Expr::PropIndex { .. }
+        | Expr::PropDyn { .. }
+        | Expr::PrivateLoad { .. }
+        | Expr::SuperProp { .. } => true,
+        Expr::OptionalChain { steps, .. } => matches!(
+            steps.last(),
+            Some(
+                crate::expr::OptionalStep::PropName { .. }
+                    | crate::expr::OptionalStep::PropDyn { .. }
+            )
+        ),
+        _ => false,
+    }
+}
+
 /// Run every fold over a structured body.
 pub fn fold(nodes: &mut Vec<SNode>, stats: &mut FoldStats) {
+    fold_with_params(nodes, &[], stats);
+}
+
+/// Run every fold over a structured body with formal parameter names `params`.
+pub(crate) fn fold_with_params(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldStats) {
     fold_seq(nodes, stats);
     fold_tagged_templates(nodes);
+    fold_short_circuit_and_optional(nodes);
+    fold_calls_and_leftmost_temps_with_params(nodes, params);
+    literals::fold_inlined_tagged_templates(nodes);
 }
 
 /// Visit every `SNode::Stmts` leaf run in exact left-to-right DFS pre-order
 /// (matching `scope_fold` Pass 1 and `Emitter`) using an explicit heap stack.
-pub(in crate::folds) fn walk_stmts_runs_mut(
-    nodes: &mut [SNode],
-    mut f: impl FnMut(&mut Vec<Leaf>),
-) {
+pub(crate) fn walk_stmts_runs_mut(nodes: &mut [SNode], mut f: impl FnMut(&mut Vec<Leaf>)) {
     let mut stack: Vec<&mut [SNode]> = vec![nodes];
     while let Some(slice) = stack.pop() {
         let Some((first, rest)) = slice.split_first_mut() else {
@@ -276,7 +309,7 @@ pub(in crate::folds) fn walk_stmts_runs_mut(
 /// Apply `f` to every `Vec<SNode>` sequence in left-to-right depth-first
 /// post-order (children before their enclosing sequence) without call-stack
 /// recursion.
-pub(in crate::folds) fn fold_snode_vecs_postorder(
+pub(crate) fn fold_snode_vecs_postorder(
     nodes: &mut Vec<SNode>,
     mut f: impl FnMut(&mut Vec<SNode>),
 ) {
@@ -441,26 +474,32 @@ pub(in crate::folds) fn fold_snode_vecs_postorder(
     *nodes = done_seqs.pop().unwrap_or_default();
 }
 
-fn fold_all_rest_destructure(nodes: &mut [SNode], stats: &mut FoldStats) {
+fn fold_all_rest_destructure(
+    nodes: &mut [SNode],
+    escaped: &BTreeSet<String>,
+    stats: &mut FoldStats,
+) {
     walk_stmts_runs_mut(nodes, |leaves| {
-        literals::fold_rest_destructure(leaves, stats);
+        literals::fold_rest_destructure_with_escaped(leaves, escaped, stats);
     });
 }
 
 pub(in crate::folds) fn fold_seq(nodes: &mut Vec<SNode>, stats: &mut FoldStats) {
-    fold_all_rest_destructure(nodes, stats);
+    let escaped = crate::emit::escaped_temps(nodes);
+    fold_all_rest_destructure(nodes, &escaped, stats);
     let mut use_counts = BTreeMap::new();
     count_temp_uses(nodes, &mut use_counts);
-    fold_seq_with_uses(nodes, Some(&use_counts), stats);
+    fold_seq_with_uses(nodes, Some(&use_counts), &escaped, stats);
 }
 
 fn fold_seq_with_uses(
     nodes: &mut Vec<SNode>,
     global_uses: Option<&BTreeMap<ValueId, usize>>,
+    escaped: &BTreeSet<String>,
     stats: &mut FoldStats,
 ) {
     walk_stmts_runs_mut(nodes, |leaves| {
-        literals::fold_leaves_with_uses(leaves, global_uses, stats);
+        literals::fold_leaves_with_uses(leaves, global_uses, escaped, stats);
     });
     fold_snode_vecs_postorder(nodes, |seq| {
         dissolve_rethrow_trys(seq);
@@ -563,6 +602,9 @@ pub(in crate::folds) fn leaf_uses_name(l: &Leaf, name: &str) -> bool {
     match l {
         Leaf::Raw(s) => stmt_uses_name(s, name),
         Leaf::Destructure { obj, .. } => expr_uses_name(obj, name),
+        Leaf::ObjDestructure { obj, keys, .. } => {
+            keys.iter().any(|(_, t)| t == name) || expr_uses_name(obj, name)
+        }
         Leaf::Decl { value, .. } => value.as_ref().is_some_and(|v| expr_uses_name(v, name)),
         Leaf::Assign { value, target } => target == name || expr_uses_name(value, name),
     }
@@ -742,6 +784,29 @@ pub fn expr_children(e: &Expr) -> Vec<&Expr> {
             }
         }
         Expr::Fallback { operands, .. } => out.extend(operands.iter()),
+        Expr::Logical { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            out.push(cond);
+            out.push(then_expr);
+            out.push(else_expr);
+        }
+        Expr::OptionalChain { base, steps } => {
+            out.push(base);
+            for st in steps {
+                match st {
+                    crate::expr::OptionalStep::PropName { .. } => {}
+                    crate::expr::OptionalStep::PropDyn { key, .. } => out.push(key),
+                    crate::expr::OptionalStep::Call { args, .. } => out.extend(args.iter()),
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -881,6 +946,29 @@ pub fn expr_children_mut(e: &mut Expr) -> Vec<&mut Expr> {
             }
         }
         Expr::Fallback { operands, .. } => out.extend(operands.iter_mut()),
+        Expr::Logical { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            out.push(cond);
+            out.push(then_expr);
+            out.push(else_expr);
+        }
+        Expr::OptionalChain { base, steps } => {
+            out.push(base);
+            for st in steps {
+                match st {
+                    crate::expr::OptionalStep::PropName { .. } => {}
+                    crate::expr::OptionalStep::PropDyn { key, .. } => out.push(key),
+                    crate::expr::OptionalStep::Call { args, .. } => out.extend(args.iter_mut()),
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -1113,6 +1201,11 @@ pub(crate) fn sweep_dead_decls(nodes: &mut [SNode], dead: &BTreeSet<ValueId>) {
     });
 }
 
+/// All expression positions of a Stage-A [`Stmt`] without cloning into [`Leaf`].
+pub(crate) fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
+    scope::stmt_exprs_of(s)
+}
+
 /// The expressions a leaf carries (for temp-use and inline-function walks).
 pub fn leaf_exprs(l: &Leaf) -> Vec<&Expr> {
     match l {
@@ -1145,7 +1238,7 @@ pub fn leaf_exprs(l: &Leaf) -> Vec<&Expr> {
                 .collect(),
             _ => Vec::new(),
         },
-        Leaf::Destructure { obj, .. } => vec![obj],
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => vec![obj],
         Leaf::Decl { value, .. } => value.iter().collect(),
         Leaf::Assign { value, .. } => vec![value],
     }

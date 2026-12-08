@@ -362,8 +362,9 @@ fn bundled_module_records_single_file_vs_split_and_require_rewrite() {
         app_file
             .text
             .contains("function appFactory(global, require, module, exports) {")
-            && app_file.text.contains(r#"require("./lib/util.js")"#)
-            && app_file.text.contains("compute.call(")
+            && app_file
+                .text
+                .contains(r#"exports.answer = require("./lib/util.js").compute(40.0);"#)
             && app_file.text.contains("require(0.0);")
             && app_file.text.contains("require(999.0);"),
         "unexpected src/App.js:\n{}",

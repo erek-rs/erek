@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::Inst;
-use erek_ir::{CallKind, ClassId, Const, ConstId, FuncId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{
+    CallKind, ClassId, Const, ConstId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
+};
 
 /// Synthetic global marker loaded to represent framework-supplied `Want`
 /// objects passed into Ability / ExtensionAbility lifecycle callbacks.
@@ -58,6 +60,33 @@ pub struct DiscoveredComponent {
     pub methods: BTreeMap<String, Vec<FuncId>>,
 }
 
+fn module_may_have_decorated_view_classes(module: &Module) -> bool {
+    [
+        "__decorate",
+        "Component",
+        "ComponentV2",
+        "CustomDialog",
+        "Entry",
+        "Reusable",
+        "ReusableV2",
+        "__ReusableV2_Inner_Decorator__",
+    ]
+    .iter()
+    .any(|name| module.sym.get(name).is_some())
+}
+
+fn decorated_ctors_from_sites(module: &Module, sites: &BTreeSet<InstId>) -> BTreeSet<FuncId> {
+    let mut set = BTreeSet::new();
+    for &cs in sites {
+        if let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
+            module.inst(cs).map(|i| &i.op)
+        {
+            set.insert(cls.ctor);
+        }
+    }
+    set
+}
+
 /// Discover all OpenHarmony Ability, ExtensionAbility, and ArkUI `ViewPU`/`View`
 /// component classes inside `module`.
 #[must_use]
@@ -66,9 +95,22 @@ pub fn discover_components(
     links: &ModuleLinkTable,
     manifest_json: Option<&str>,
 ) -> Vec<DiscoveredComponent> {
+    discover_components_with_v2_views(module, links, manifest_json, None)
+}
+
+#[must_use]
+pub(crate) fn discover_components_with_v2_views(
+    module: &Module,
+    links: &ModuleLinkTable,
+    manifest_json: Option<&str>,
+    precomputed_view_sites: Option<&BTreeSet<InstId>>,
+) -> Vec<DiscoveredComponent> {
     let manifest_entries = manifest_json
         .map(parse_manifest_src_entries)
         .unwrap_or_default();
+
+    let mut decorated_view_ctors: Option<BTreeSet<FuncId>> =
+        precomputed_view_sites.map(|sites| decorated_ctors_from_sites(module, sites));
 
     let mut out = Vec::new();
     let mut seen_ctors = BTreeSet::new();
@@ -133,7 +175,10 @@ pub fn discover_components(
                             && let Some(mfid) = peel_closure_func(module, *value)
                         {
                             let mname = sym_str(module, *name);
-                            if !mname.is_empty() && !mname.starts_with("#~@") {
+                            if !mname.is_empty()
+                                && !mname.starts_with("#~@")
+                                && !mname.starts_with("__erek_v2_mon$")
+                            {
                                 extra_methods
                                     .entry(cls_val)
                                     .or_default()
@@ -149,7 +194,10 @@ pub fn discover_components(
                             && let Some(mfid) = peel_closure_func(module, *func)
                         {
                             let mname = sym_str(module, *name);
-                            if !mname.is_empty() && !mname.starts_with("#~@") {
+                            if !mname.is_empty()
+                                && !mname.starts_with("#~@")
+                                && !mname.starts_with("__erek_v2_mon$")
+                            {
                                 extra_methods
                                     .entry(cls_val)
                                     .or_default()
@@ -226,9 +274,25 @@ pub fn discover_components(
             let is_route_target =
                 has_register_named_route || route_registered_classes.contains(&cls_val);
             let heritage_kind = heritage.and_then(|h| classify_heritage(module, links, fid, h));
-            let inferred_kind = heritage_kind.or_else(|| {
-                infer_kind_from_methods(module, &methods, in_manifest, is_route_target)
-            });
+            let inferred_kind = heritage_kind
+                .or_else(|| {
+                    let ctors = decorated_view_ctors.get_or_insert_with(|| {
+                        if !module_may_have_decorated_view_classes(module) {
+                            return BTreeSet::new();
+                        }
+                        let lex_env =
+                            erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
+                        let scan =
+                            crate::reactive::arkui_v2::scan_arkui_v2(module, links, &lex_env);
+                        decorated_ctors_from_sites(module, &scan.view_decorated_classes)
+                    });
+                    ctors
+                        .contains(&ctor)
+                        .then_some(OhosComponentKind::ArkUiView)
+                })
+                .or_else(|| {
+                    infer_kind_from_methods(module, &methods, in_manifest, is_route_target)
+                });
             if let Some(kind) = inferred_kind {
                 out.push(DiscoveredComponent {
                     class_id: cid,
@@ -282,10 +346,9 @@ fn classify_heritage(
 
 fn classify_base_class_name(name: &str) -> Option<OhosComponentKind> {
     let leaf = name.rsplit('.').next().unwrap_or(name);
-    if matches!(
-        leaf,
-        "ViewPU" | "View" | "ViewV2" | "BaseCustomDialog" | "CustomComponent"
-    ) {
+    if crate::generated::arkui_tables::classify_arkui_view_base(leaf).is_some()
+        || leaf == "CustomComponent"
+    {
         return Some(OhosComponentKind::ArkUiView);
     }
     if matches!(leaf, "UIAbility" | "Ability" | "AbilityStage") {
@@ -350,6 +413,36 @@ pub fn resolve_heritage_name(
             Op::ThrowUndefinedIfHoleWithName { value, .. }
             | Op::ThrowUndefinedIfHole { value, .. } => {
                 cur = *value;
+            }
+            Op::Call {
+                callee,
+                args,
+                kind: CallKind::Direct | CallKind::Dynamic,
+                ..
+            } => {
+                let pcal = peel_mov(module, *callee);
+                let callee_name = match module.value(pcal).map(|v| v.def) {
+                    Some(ValueDef::Inst(ci)) => match module.inst(ci).map(|i| &i.op) {
+                        Some(Op::TryGetGlobal { name, .. } | Op::LoadProp { name, .. }) => {
+                            Some(sym_str(module, *name))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if callee_name.is_some_and(|s| s == "__decorate" || s.ends_with("__decorate"))
+                    && args.len() == 2
+                {
+                    cur = args[1];
+                } else if args.len() == 1
+                    && callee_name
+                        .and_then(crate::generated::arkui_tables::classify_arkui_decorator_ident)
+                        .is_some()
+                {
+                    cur = args[0];
+                } else {
+                    return None;
+                }
             }
             Op::LoadProp { object, name } => {
                 let leaf = sym_str(module, *name);
@@ -466,7 +559,12 @@ pub(super) fn func_calls_observe(module: &Module, fid: FuncId) -> bool {
             }) = module.inst(iid)
             {
                 let s = sym_str(module, *name);
-                if s == "observeComponentCreation2" || s == "observeComponentCreation" {
+                if matches!(
+                    s,
+                    "observeComponentCreation2"
+                        | "observeComponentCreation"
+                        | "observeRecycleComponentCreation"
+                ) {
                     return true;
                 }
             }

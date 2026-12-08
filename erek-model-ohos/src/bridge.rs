@@ -14,7 +14,7 @@ use erek_analysis::bridge::{
     AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeHostContextSpec,
     BridgeModuleExport, BridgeSurface, const_u32_of,
 };
-use erek_analysis::callgraph::{ChannelCanaryPolicy, ReactiveModelIndex};
+use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
 use erek_analysis::lifecycle::EntryPlan;
 use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy};
@@ -28,8 +28,8 @@ use erek_ir::op::{CallKind, CmpOp, MemberAttrs, Op};
 use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, plan_ohos_entry_model};
 use crate::ohmurl::OHOS_SPECIFIER_POLICY;
 use crate::reactive::{
-    OHOS_CHANNEL_CANARY_POLICY, OhosChannelDomains,
-    build_ohos_reactive_index_with_lex_env_and_channels,
+    DEFAULT_V2_STORAGE_DOMAIN, OHOS_CHANNEL_CANARY_POLICY, OhosChannelDomains,
+    build_ohos_reactive_index_with_lex_env_and_all_channels, default_v2_storage_domain,
 };
 
 const TURBO_BASES: &[&str] = &[
@@ -54,6 +54,7 @@ pub const OHOS_BRIDGE_HOST_CONTEXT: BridgeHostContextSpec = BridgeHostContextSpe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OhosAnalysisModel {
     channels: OhosChannelDomains,
+    v2_storage: ChannelDomain,
     bridge_host: bool,
 }
 
@@ -70,6 +71,7 @@ impl OhosAnalysisModel {
     pub const fn new() -> Self {
         Self {
             channels: OhosChannelDomains::DEFAULT,
+            v2_storage: DEFAULT_V2_STORAGE_DOMAIN,
             bridge_host: false,
         }
     }
@@ -81,6 +83,7 @@ impl OhosAnalysisModel {
     pub const fn bridge_host() -> Self {
         Self {
             channels: OhosChannelDomains::DEFAULT,
+            v2_storage: DEFAULT_V2_STORAGE_DOMAIN,
             bridge_host: true,
         }
     }
@@ -89,6 +92,23 @@ impl OhosAnalysisModel {
     #[must_use]
     pub const fn with_channels(mut self, channels: OhosChannelDomains) -> Self {
         self.channels = channels;
+        self.v2_storage = default_v2_storage_domain(channels);
+        self
+    }
+
+    /// Return a copy of `self` rebound to `channels` and an explicit V2 storage [`ChannelDomain`].
+    #[cfg_attr(
+        not(feature = "taint"),
+        allow(dead_code, reason = "consumed by taint::OhosPlatformModel")
+    )]
+    #[must_use]
+    pub(crate) const fn with_channels_and_v2(
+        mut self,
+        channels: OhosChannelDomains,
+        v2_storage: ChannelDomain,
+    ) -> Self {
+        self.channels = channels;
+        self.v2_storage = v2_storage;
         self
     }
 
@@ -96,6 +116,16 @@ impl OhosAnalysisModel {
     #[must_use]
     pub const fn channels(&self) -> OhosChannelDomains {
         self.channels
+    }
+
+    /// Bound [`ChannelDomain`] for ArkUI V2 `AppStorageV2` / `PersistenceV2`.
+    #[cfg_attr(
+        not(feature = "taint"),
+        allow(dead_code, reason = "consumed by taint::OhosPlatformModel")
+    )]
+    #[must_use]
+    pub(crate) const fn v2_storage_channel(&self) -> ChannelDomain {
+        self.v2_storage
     }
 
     /// Whether hybrid RNOH `TurboModule` host-context field rules are enabled.
@@ -112,11 +142,12 @@ impl OhosAnalysisModel {
         links: &ModuleLinkTable,
         lex_env: &StaticLexEnvIndex,
     ) -> ReactiveModelIndex {
-        build_ohos_reactive_index_with_lex_env_and_channels(
+        build_ohos_reactive_index_with_lex_env_and_all_channels(
             module,
             links,
             lex_env,
             self.channels,
+            self.v2_storage,
             self.bridge_host,
         )
     }
@@ -125,6 +156,14 @@ impl OhosAnalysisModel {
 impl AnalysisPlatform for OhosAnalysisModel {
     fn specifier_policy(&self) -> SpecifierPolicy {
         OHOS_SPECIFIER_POLICY
+    }
+
+    fn needs_prepare_module(&self, module: &Module) -> bool {
+        crate::reactive::arkui_v2::needs_prepare_ohos_module(module)
+    }
+
+    fn prepare_module(&self, module: &mut Module) {
+        crate::reactive::arkui_v2::prepare_ohos_module(module);
     }
 
     fn plan_entry(

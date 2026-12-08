@@ -17,7 +17,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use erek_analysis::bridge::{AnalysisPlatform, BridgeSurface};
-use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelRegistry, ReactiveModelIndex};
+use erek_analysis::callgraph::{
+    ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, ReactiveModelIndex,
+};
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::lifecycle::EntryPlan;
 use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy, SpecifierPolicyChain};
@@ -29,7 +31,7 @@ use erek_taint::reactive::ReactiveTaintIndex;
 use erek_taint::summary::Summary;
 
 use crate::bridge::OhosAnalysisModel;
-use crate::reactive::OhosChannelDomains;
+use crate::reactive::{OhosChannelDomains, default_v2_storage_domain};
 pub use names::{
     OhosBridgeHostNameRules, OhosNameRules, canonicalize_kit_callee, kit_canonical_alias,
     normalize_sdk_specifier, sdk_factory_callback_payload_formal, sdk_factory_return_type,
@@ -75,10 +77,31 @@ impl OhosPlatformModel {
         self
     }
 
+    /// Return a copy of `self` rebound to `channels` and an explicit V2 storage [`ChannelDomain`].
+    #[must_use]
+    pub(crate) const fn with_channels_and_v2(
+        mut self,
+        channels: OhosChannelDomains,
+        v2_storage: ChannelDomain,
+    ) -> Self {
+        self.analysis = self.analysis.with_channels_and_v2(channels, v2_storage);
+        self
+    }
+
     /// Bound [`OhosChannelDomains`] (`AppStorage` and `LocalStorage`) of this model.
     #[must_use]
     pub const fn channels(&self) -> OhosChannelDomains {
         self.analysis.channels()
+    }
+
+    /// Bound [`ChannelDomain`] for ArkUI V2 `AppStorageV2` / `PersistenceV2`.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "paired crate-internal accessor mirroring OhosAnalysisModel::v2_storage_channel"
+    )]
+    pub(crate) const fn v2_storage_channel(&self) -> ChannelDomain {
+        self.analysis.v2_storage_channel()
     }
 
     /// Whether hybrid RNOH `TurboModule` host-context rules are enabled.
@@ -153,8 +176,14 @@ impl TaintPlatformModel for OhosPlatformModel {
     }
 
     fn bind_channels(&self, registry: &mut ChannelRegistry) -> Option<Arc<dyn TaintPlatformModel>> {
-        OhosChannelDomains::allocate(registry)
-            .map(|ch| Arc::new(self.with_channels(ch)) as Arc<dyn TaintPlatformModel>)
+        let mut next = registry.clone();
+        let ch = OhosChannelDomains::allocate(&mut next)?;
+        let v2_dom = default_v2_storage_domain(ch);
+        if next.len() >= ChannelDomain::MAX_DOMAINS || next.name_of(v2_dom).is_some() {
+            return None;
+        }
+        *registry = next;
+        Some(Arc::new(self.with_channels_and_v2(ch, v2_dom)) as Arc<dyn TaintPlatformModel>)
     }
 
     fn build_reactive_model_with_lex_env(
@@ -184,7 +213,11 @@ impl TaintPlatformModel for OhosPlatformModel {
     }
 
     fn build_reactive_taint(&self, ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
-        reactive_index::build_ohos_reactive_taint(ctx, self.analysis.channels())
+        reactive_index::build_ohos_reactive_taint(
+            ctx,
+            self.analysis.channels(),
+            self.analysis.v2_storage_channel(),
+        )
     }
 
     fn populate_reactive_view_edges(

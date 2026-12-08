@@ -1,7 +1,8 @@
 //! Iterative heap-workstack `Drop`, `Clone`, `PartialEq`, `Eq`, and `Debug`
-//! implementations for [`Expr`], [`Lit`], [`ObjEntry`], [`ObjKey`], and [`ArrayElem`].
+//! implementations for [`Expr`], [`Lit`], [`ObjEntry`], [`ObjKey`], [`ArrayElem`],
+//! and [`OptionalStep`].
 
-use super::{ArrayElem, Expr, Lit, ObjEntry, ObjKey};
+use super::{ArrayElem, Expr, Lit, ObjEntry, ObjKey, OptionalStep};
 
 impl Drop for Lit {
     fn drop(&mut self) {
@@ -303,7 +304,38 @@ fn drain_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
         Expr::Fallback { operands, .. } if !operands.is_empty() => {
             stack.extend(std::mem::take(operands));
         }
+        Expr::Logical { left, right, .. } => {
+            stack.push(take_box(left));
+            stack.push(take_box(right));
+        }
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            stack.push(take_box(cond));
+            stack.push(take_box(then_expr));
+            stack.push(take_box(else_expr));
+        }
+        Expr::OptionalChain { base, steps } => {
+            stack.push(take_box(base));
+            for mut st in std::mem::take(steps) {
+                drain_optional_step_children(&mut st, stack);
+            }
+        }
         _ => {}
+    }
+}
+
+fn drain_optional_step_children(step: &mut OptionalStep, stack: &mut Vec<Expr>) {
+    match step {
+        OptionalStep::PropName { .. } => {}
+        OptionalStep::PropDyn { key, .. } => {
+            stack.push(std::mem::replace(key.as_mut(), Expr::SuperMarker));
+        }
+        OptionalStep::Call { args, .. } => {
+            stack.extend(std::mem::take(args));
+        }
     }
 }
 
@@ -546,6 +578,38 @@ impl Clone for Expr {
                             for opnd in operands.iter().rev() {
                                 steps.push(Step::Eval(opnd));
                             }
+                        }
+                        Expr::Logical { left, right, .. } => {
+                            steps.push(Step::Eval(right));
+                            steps.push(Step::Eval(left));
+                        }
+                        Expr::Conditional {
+                            cond,
+                            then_expr,
+                            else_expr,
+                        } => {
+                            steps.push(Step::Eval(else_expr));
+                            steps.push(Step::Eval(then_expr));
+                            steps.push(Step::Eval(cond));
+                        }
+                        Expr::OptionalChain {
+                            base,
+                            steps: chain_steps,
+                        } => {
+                            for st in chain_steps.iter().rev() {
+                                match st {
+                                    OptionalStep::PropName { .. } => {}
+                                    OptionalStep::PropDyn { key, .. } => {
+                                        steps.push(Step::Eval(key));
+                                    }
+                                    OptionalStep::Call { args, .. } => {
+                                        for a in args.iter().rev() {
+                                            steps.push(Step::Eval(a));
+                                        }
+                                    }
+                                }
+                            }
+                            steps.push(Step::Eval(base));
                         }
                         _ => {}
                     }
@@ -825,6 +889,76 @@ impl Clone for Expr {
                                 op,
                                 note,
                                 operands: cloned_ops,
+                            }
+                        }
+                        Expr::Logical { op, .. } => {
+                            let right = Box::new(pop_expr(&mut vals));
+                            let left = Box::new(pop_expr(&mut vals));
+                            Expr::Logical {
+                                op: *op,
+                                left,
+                                right,
+                            }
+                        }
+                        Expr::Conditional { .. } => {
+                            let else_expr = Box::new(pop_expr(&mut vals));
+                            let then_expr = Box::new(pop_expr(&mut vals));
+                            let cond = Box::new(pop_expr(&mut vals));
+                            Expr::Conditional {
+                                cond,
+                                then_expr,
+                                else_expr,
+                            }
+                        }
+                        Expr::OptionalChain {
+                            steps: chain_steps, ..
+                        } => {
+                            let total: usize = chain_steps
+                                .iter()
+                                .map(|st| match st {
+                                    OptionalStep::PropName { .. } => 0,
+                                    OptionalStep::PropDyn { .. } => 1,
+                                    OptionalStep::Call { args, .. } => args.len(),
+                                })
+                                .sum();
+                            let start = vals.len().saturating_sub(total);
+                            let mut drain = vals.drain(start..);
+                            let mut next_val = || drain.next().unwrap_or(Expr::SuperMarker);
+                            let mut out_steps = Vec::with_capacity(chain_steps.len());
+                            for st in chain_steps {
+                                out_steps.push(match st {
+                                    OptionalStep::PropName {
+                                        optional,
+                                        name,
+                                        dot_legal,
+                                    } => OptionalStep::PropName {
+                                        optional: *optional,
+                                        name: name.clone(),
+                                        dot_legal: *dot_legal,
+                                    },
+                                    OptionalStep::PropDyn { optional, .. } => {
+                                        OptionalStep::PropDyn {
+                                            optional: *optional,
+                                            key: Box::new(next_val()),
+                                        }
+                                    }
+                                    OptionalStep::Call { optional, args } => {
+                                        let mut cargs = Vec::with_capacity(args.len());
+                                        for _ in 0..args.len() {
+                                            cargs.push(next_val());
+                                        }
+                                        OptionalStep::Call {
+                                            optional: *optional,
+                                            args: cargs,
+                                        }
+                                    }
+                                });
+                            }
+                            drop(drain);
+                            let cloned_base = Box::new(pop_expr(&mut vals));
+                            Expr::OptionalChain {
+                                base: cloned_base,
+                                steps: out_steps,
                             }
                         }
                         _ => clone_flat_expr(e).unwrap_or(Expr::SuperMarker),
@@ -1378,6 +1512,111 @@ impl PartialEq for Expr {
                     }
                     true
                 }
+                (
+                    Expr::Logical {
+                        op: ox,
+                        left: lx,
+                        right: rx,
+                    },
+                    Expr::Logical {
+                        op: oy,
+                        left: ly,
+                        right: ry,
+                    },
+                ) => {
+                    if ox != oy {
+                        return false;
+                    }
+                    stack.push((rx, ry));
+                    stack.push((lx, ly));
+                    true
+                }
+                (
+                    Expr::Conditional {
+                        cond: cx,
+                        then_expr: tx,
+                        else_expr: ex,
+                    },
+                    Expr::Conditional {
+                        cond: cy,
+                        then_expr: ty,
+                        else_expr: ey,
+                    },
+                ) => {
+                    stack.push((ex, ey));
+                    stack.push((tx, ty));
+                    stack.push((cx, cy));
+                    true
+                }
+                (
+                    Expr::OptionalChain {
+                        base: bx,
+                        steps: sx,
+                    },
+                    Expr::OptionalChain {
+                        base: by,
+                        steps: sy,
+                    },
+                ) => {
+                    if sx.len() != sy.len() {
+                        return false;
+                    }
+                    for (x, y) in sx.iter().zip(sy.iter()).rev() {
+                        match (x, y) {
+                            (
+                                OptionalStep::PropName {
+                                    optional: ox,
+                                    name: nx,
+                                    dot_legal: dx,
+                                },
+                                OptionalStep::PropName {
+                                    optional: oy,
+                                    name: ny,
+                                    dot_legal: dy,
+                                },
+                            ) => {
+                                if ox != oy || dx != dy || nx != ny {
+                                    return false;
+                                }
+                            }
+                            (
+                                OptionalStep::PropDyn {
+                                    optional: ox,
+                                    key: kx,
+                                },
+                                OptionalStep::PropDyn {
+                                    optional: oy,
+                                    key: ky,
+                                },
+                            ) => {
+                                if ox != oy {
+                                    return false;
+                                }
+                                stack.push((kx, ky));
+                            }
+                            (
+                                OptionalStep::Call {
+                                    optional: ox,
+                                    args: ax,
+                                },
+                                OptionalStep::Call {
+                                    optional: oy,
+                                    args: ay,
+                                },
+                            ) => {
+                                if ox != oy || ax.len() != ay.len() {
+                                    return false;
+                                }
+                                for (ax_i, ay_i) in ax.iter().zip(ay.iter()).rev() {
+                                    stack.push((ax_i, ay_i));
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    stack.push((bx, by));
+                    true
+                }
                 _ => false,
             }
         }
@@ -1501,6 +1740,82 @@ impl PartialEq for ArrayElem {
 
 impl Eq for ArrayElem {}
 
+impl Drop for OptionalStep {
+    fn drop(&mut self) {
+        let mut stack: Vec<Expr> = Vec::new();
+        drain_optional_step_children(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            drain_expr_children(&mut cur, &mut stack);
+        }
+    }
+}
+
+impl Clone for OptionalStep {
+    fn clone(&self) -> Self {
+        match self {
+            OptionalStep::PropName {
+                optional,
+                name,
+                dot_legal,
+            } => OptionalStep::PropName {
+                optional: *optional,
+                name: name.clone(),
+                dot_legal: *dot_legal,
+            },
+            OptionalStep::PropDyn { optional, key } => OptionalStep::PropDyn {
+                optional: *optional,
+                key: Box::new((**key).clone()),
+            },
+            OptionalStep::Call { optional, args } => OptionalStep::Call {
+                optional: *optional,
+                args: args.clone(),
+            },
+        }
+    }
+}
+
+impl PartialEq for OptionalStep {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                OptionalStep::PropName {
+                    optional: oa,
+                    name: na,
+                    dot_legal: da,
+                },
+                OptionalStep::PropName {
+                    optional: ob,
+                    name: nb,
+                    dot_legal: db,
+                },
+            ) => oa == ob && da == db && na == nb,
+            (
+                OptionalStep::PropDyn {
+                    optional: oa,
+                    key: ka,
+                },
+                OptionalStep::PropDyn {
+                    optional: ob,
+                    key: kb,
+                },
+            ) => oa == ob && ka == kb,
+            (
+                OptionalStep::Call {
+                    optional: oa,
+                    args: aa,
+                },
+                OptionalStep::Call {
+                    optional: ob,
+                    args: ab,
+                },
+            ) => oa == ob && aa == ab,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for OptionalStep {}
+
 enum LitDebugTask<'a> {
     Lit(&'a Lit),
     Raw(&'static str),
@@ -1564,6 +1879,7 @@ enum ExprDebugTask<'a> {
     ObjEntry(&'a ObjEntry),
     ObjKey(&'a ObjKey),
     ArrayElem(&'a ArrayElem),
+    OptionalStep(&'a OptionalStep),
     Lit(&'a Lit),
     Raw(&'static str),
     Owned(String),
@@ -1571,7 +1887,7 @@ enum ExprDebugTask<'a> {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "iterative heap-workstack Debug formatter across all Expr/ObjEntry/ObjKey/ArrayElem variants"
+    reason = "iterative heap-workstack Debug formatter across all Expr/ObjEntry/ObjKey/ArrayElem/OptionalStep variants"
 )]
 fn run_expr_debug_tasks(
     mut stack: Vec<ExprDebugTask<'_>>,
@@ -1582,6 +1898,33 @@ fn run_expr_debug_tasks(
             ExprDebugTask::Raw(s) => f.write_str(s)?,
             ExprDebugTask::Owned(s) => f.write_str(&s)?,
             ExprDebugTask::Lit(l) => fmt_lit_debug_iter(l, f)?,
+            ExprDebugTask::OptionalStep(st) => match st {
+                OptionalStep::PropName {
+                    optional,
+                    name,
+                    dot_legal,
+                } => {
+                    write!(
+                        f,
+                        "PropName {{ optional: {optional:?}, name: {name:?}, dot_legal: {dot_legal:?} }}"
+                    )?;
+                }
+                OptionalStep::PropDyn { optional, key } => {
+                    write!(f, "PropDyn {{ optional: {optional:?}, key: ")?;
+                    stack.push(ExprDebugTask::Raw(" }"));
+                    stack.push(ExprDebugTask::Expr(key));
+                }
+                OptionalStep::Call { optional, args } => {
+                    write!(f, "Call {{ optional: {optional:?}, args: [")?;
+                    stack.push(ExprDebugTask::Raw("] }"));
+                    for (idx, a) in args.iter().enumerate().rev() {
+                        stack.push(ExprDebugTask::Expr(a));
+                        if idx > 0 {
+                            stack.push(ExprDebugTask::Raw(", "));
+                        }
+                    }
+                }
+            },
             ExprDebugTask::ObjKey(k) => match k {
                 ObjKey::Name(n) => write!(f, "Name({n:?})")?,
                 ObjKey::Computed(e) => {
@@ -1985,6 +2328,38 @@ fn run_expr_debug_tasks(
                         }
                     }
                 }
+                Expr::Logical { op, left, right } => {
+                    write!(f, "Logical {{ op: {op:?}, left: ")?;
+                    stack.push(ExprDebugTask::Raw(" }"));
+                    stack.push(ExprDebugTask::Expr(right));
+                    stack.push(ExprDebugTask::Raw(", right: "));
+                    stack.push(ExprDebugTask::Expr(left));
+                }
+                Expr::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    f.write_str("Conditional { cond: ")?;
+                    stack.push(ExprDebugTask::Raw(" }"));
+                    stack.push(ExprDebugTask::Expr(else_expr));
+                    stack.push(ExprDebugTask::Raw(", else_expr: "));
+                    stack.push(ExprDebugTask::Expr(then_expr));
+                    stack.push(ExprDebugTask::Raw(", then_expr: "));
+                    stack.push(ExprDebugTask::Expr(cond));
+                }
+                Expr::OptionalChain { base, steps } => {
+                    f.write_str("OptionalChain { base: ")?;
+                    stack.push(ExprDebugTask::Raw("] }"));
+                    for (idx, st) in steps.iter().enumerate().rev() {
+                        stack.push(ExprDebugTask::OptionalStep(st));
+                        if idx > 0 {
+                            stack.push(ExprDebugTask::Raw(", "));
+                        }
+                    }
+                    stack.push(ExprDebugTask::Raw(", steps: ["));
+                    stack.push(ExprDebugTask::Expr(base));
+                }
             },
         }
     }
@@ -2012,5 +2387,11 @@ impl std::fmt::Debug for ObjKey {
 impl std::fmt::Debug for ArrayElem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         run_expr_debug_tasks(vec![ExprDebugTask::ArrayElem(self)], f)
+    }
+}
+
+impl std::fmt::Debug for OptionalStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        run_expr_debug_tasks(vec![ExprDebugTask::OptionalStep(self)], f)
     }
 }

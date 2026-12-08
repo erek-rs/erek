@@ -105,8 +105,7 @@ fn s27_try_finally_chain_past_shim_plan() {
   /* try region 1: handler-protecting outer try (finally idiom) — wrapped around region 0's try/catch (wrapper #1) */
   try {
     /* rethrow-only try/catch dissolved (semantic no-op) */
-    const v2 = p1();
-    throw v2;
+    throw p1();
   } catch (e$1) {
     /* try region 1: handler-protecting outer try (finally idiom) — wrapped around region 0's try/catch (wrapper #1) */
     try {
@@ -539,12 +538,10 @@ fn s32_finally_fold() {
   try {
     v12 = undefined;
     p1();
-    const v3 = 3.0;
-    return v3;
+    return 3.0;
   } catch (e) {
     v12 = undefined/*hole*/;
-    const v7 = e + 1.0;
-    return v7;
+    return e + 1.0;
   } finally {
     p1();
   }
@@ -946,8 +943,7 @@ fn s36_multi_catch_merge() {
     let want = r#"function f(p1) {
   /* try region 0: 2 catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order */
   try {
-    const v2 = p1();
-    throw v2;
+    throw p1();
   } catch (e) {
     e();
     return;
