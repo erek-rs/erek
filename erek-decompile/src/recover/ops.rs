@@ -211,8 +211,7 @@ impl<'a> Recover<'a> {
             self.record(op, base_outcome(op));
             return;
         }
-        let users = self.chains.all_users(result);
-        if users.is_empty() {
+        if !self.has_live_users(result) {
             // `CopyRestArgs` is never dead: it carries the rest-param
             // evidence (`...rest` reconstruction, N74-W4) even when the
             // rest array itself is unused (`function(...args) {}` —

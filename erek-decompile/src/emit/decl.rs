@@ -18,7 +18,36 @@ impl<'m> Emitter<'m> {
         func: FuncId,
         out: &mut String,
     ) -> (String, String) {
-        let (rf, body) = self.func_nodes(func, true);
+        if let Some(ext) = self.opts.extension.clone()
+            && let Some((emitted_name, raw_name)) = ext.try_emit_top_level_func(self, func, out)
+        {
+            self.fn_names.reserve(&emitted_name);
+            return (emitted_name, raw_name);
+        }
+        let is_module_init = self.module.func(func).is_some_and(|fd| {
+            fd.role.is_module_init() || sym_str(self.module, fd.name) == "func_main_0"
+        });
+        let (rf, mut body) = self.func_nodes(func, true);
+        if is_module_init && (self.opts.ts || self.opts.extension.is_some()) {
+            self.hoist_module_stored_enums(&mut body, out);
+        }
+        let dec_plan = if self.opts.ts && self.opts.extension.is_none() {
+            let mut plan = crate::decorators::extract_ts_decorators(&body, &[]);
+            plan.retain_claimed_in_module_with_index(self.module, self.index, &body);
+            if !plan.is_empty() {
+                plan.strip_consumed(&mut body);
+            }
+            plan
+        } else {
+            crate::decorators::ClassDecoratorPlan::default()
+        };
+        let mut suppressed_fn_lets = dec_plan.dead_helpers;
+        if self.opts.ts || self.opts.extension.is_some() {
+            suppressed_fn_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                &body,
+                &self.ts_enums,
+            ));
+        }
         self.stats.functions += 1;
         self.current_fn_has_fallback = false;
         self.current_kind = rf.kind;
@@ -36,21 +65,30 @@ impl<'m> Emitter<'m> {
         }
         let ldecls = lex_decls(&body, &rf.params);
         for d in &ldecls {
-            out.push_str(&format!("  let {d};\n"));
+            if !suppressed_fn_lets.contains(d) {
+                out.push_str(&format!("  let {d};\n"));
+            }
         }
         let extra_lex =
             self.own_child_only_lex_decls(func, &rf.params, &body, &ldecls, &self.prepared);
         for d in extra_lex {
-            out.push_str(&format!("  let {d};\n"));
+            if !suppressed_fn_lets.contains(&d) {
+                out.push_str(&format!("  let {d};\n"));
+            }
         }
         for h in self.hoisted.clone() {
+            if self.is_hoisted_sugar_component(&body, &h) {
+                continue;
+            }
             out.push_str(&format!(
                 "  var {h}; /* hoisted temp: used outside its def's block */\n"
             ));
         }
+        let prev_decorators = std::mem::replace(&mut self.active_ts_decorators, dec_plan.classes);
         self.emitting_funcs.insert(func);
         self.emit_nodes(&body, 1, out);
         self.emitting_funcs.remove(&func);
+        self.active_ts_decorators = prev_decorators;
         out.push_str("}\n");
         if self.current_fn_has_fallback {
             self.stats.functions_with_fallbacks += 1;
@@ -58,12 +96,39 @@ impl<'m> Emitter<'m> {
         (name, raw)
     }
 
+    fn hoist_module_stored_enums(&self, body: &mut Vec<SNode>, out: &mut String) {
+        if self.ts_enums.is_empty() {
+            return;
+        }
+        for node in body.iter_mut() {
+            if let SNode::Stmts(leaves) = node {
+                leaves.retain(|leaf| {
+                    if let Some(fid) = crate::ts_enum::match_enum_marker_leaf(leaf)
+                        && let Some(decl) = self.ts_enums.get(&fid)
+                        && decl.storage == crate::ts_enum::TsEnumStorage::ModuleStore
+                        && stmt::emit_ts_enum_decl(self.module, decl, "", out)
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+        body.retain(|n| !matches!(n, SNode::Stmts(ls) if ls.is_empty()));
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "inline function entry threads func id, indent, style, inline pool, decorator plan, task stack, and output"
+    )]
     pub(in crate::emit) fn step_enter_inline_func<'b>(
         &mut self,
         func: FuncId,
         indent: usize,
         style: InlineHeaderStyle,
         inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
+        inline_dec_plan: Option<&'b crate::decorators::ClassDecoratorPlan>,
+        dec_scope: &mut stmt::TsDecoratorScope<'b>,
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
@@ -119,18 +184,37 @@ impl<'m> Emitter<'m> {
             out.push_str(&format!("{body_pad}\"use strict\";\n"));
         }
 
+        let mut suppressed_fn_lets = inline_dec_plan
+            .map(|d| d.dead_helpers.clone())
+            .unwrap_or_default();
+        if self.opts.ts || self.opts.extension.is_some() {
+            suppressed_fn_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                &p.body,
+                &self.ts_enums,
+            ));
+        }
+        let next_dec_scope =
+            stmt::TsDecoratorScope::new(inline_dec_plan.map(|d| &d.classes), &p.body, &p.rf.params);
         let prev_kind = std::mem::replace(&mut self.current_kind, p.rf.kind);
         let prev_hoisted = std::mem::replace(&mut self.hoisted, escaped_temps(&p.body));
+        let prev_dec_scope = std::mem::replace(dec_scope, next_dec_scope);
         let ldecls = lex_decls(&p.body, &p.rf.params);
         for d in &ldecls {
-            out.push_str(&format!("{body_pad}let {d};\n"));
+            if !suppressed_fn_lets.contains(d) {
+                out.push_str(&format!("{body_pad}let {d};\n"));
+            }
         }
         let extra_lex =
             self.own_child_only_lex_decls(func, &p.rf.params, &p.body, &ldecls, inline_pool);
         for d in extra_lex {
-            out.push_str(&format!("{body_pad}let {d};\n"));
+            if !suppressed_fn_lets.contains(&d) {
+                out.push_str(&format!("{body_pad}let {d};\n"));
+            }
         }
         for h in &self.hoisted {
+            if self.is_hoisted_sugar_component(&p.body, h) {
+                continue;
+            }
             out.push_str(&format!(
                 "{body_pad}var {h}; /* hoisted temp: used outside its def's block */\n"
             ));
@@ -139,12 +223,81 @@ impl<'m> Emitter<'m> {
             func,
             prev_kind,
             prev_hoisted,
+            prev_dec_scope,
             closing: style.closing,
         });
         tasks.push(PrintTask::Nodes {
             slice: &p.body,
             indent,
         });
+    }
+
+    fn is_hoisted_sugar_component(&self, body: &[SNode], target: &str) -> bool {
+        if self.opts.extension.is_none() || self.sugar_components.is_empty() {
+            return false;
+        }
+        let mut saw_sugared = false;
+        let mut stack: Vec<&[SNode]> = vec![body];
+        while let Some(slice) = stack.pop() {
+            for n in slice {
+                match n {
+                    SNode::Stmts(leaves) => {
+                        for l in leaves {
+                            if let Leaf::Raw(Stmt::Declare { name, value, .. }) = l
+                                && name == target
+                            {
+                                match value {
+                                    Expr::Class {
+                                        ctor,
+                                        sendable: false,
+                                        ..
+                                    } if self
+                                        .sugar_components
+                                        .contains_key(&(*ctor, name.clone())) =>
+                                    {
+                                        saw_sugared = true;
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                        }
+                    }
+                    SNode::If {
+                        then, otherwise, ..
+                    } => {
+                        stack.push(otherwise);
+                        stack.push(then);
+                    }
+                    SNode::Block(b)
+                    | SNode::While { body: b, .. }
+                    | SNode::DoWhile { body: b, .. }
+                    | SNode::Labeled { body: b, .. }
+                    | SNode::ForOf { body: b, .. }
+                    | SNode::ForIn { body: b, .. } => stack.push(b),
+                    SNode::Try {
+                        body: b,
+                        catches,
+                        finally,
+                        ..
+                    } => {
+                        if let Some(f) = finally {
+                            stack.push(f);
+                        }
+                        for c in catches {
+                            stack.push(&c.body);
+                        }
+                        stack.push(b);
+                    }
+                    SNode::Switch { cases, .. } => {
+                        for c in cases {
+                            stack.push(&c.body);
+                        }
+                    }
+                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+                }
+            }
+        }
+        saw_sugared
     }
 
     // ── Classes & closures ───────────────────────────────────────────
@@ -163,12 +316,12 @@ impl<'m> Emitter<'m> {
         members: erek_ir::ConstId,
         member_attrs: &'b [erek_ir::op::MemberAttrs],
         sendable: bool,
+        cls_decs: Option<&'b crate::decorators::ClassDecorators>,
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
         if self.opts.extension.is_some()
             && !sendable
-            && !self.hoisted.contains(name)
             && let Some((rendered, delta_stats, had_fb)) = self
                 .sugar_components
                 .get(&(ctor, name.to_string()))
@@ -195,26 +348,33 @@ impl<'m> Emitter<'m> {
                 "{pad}/* sendable class (DefineSendableClass — no JS surface syntax) */\n"
             ));
         }
-        if self.hoisted.contains(name) {
-            out.push_str(&format!("{pad}{name} = class {name}"));
-        } else {
-            out.push_str(&format!("{pad}class {name}"));
-        }
+        let has_any_decs = cls_decs.is_some_and(|d| !d.is_empty());
         tasks.push(PrintTask::StartClassBody {
             pad: pad.to_string(),
             indent,
             ctor,
             members,
             member_attrs,
+            decorators: cls_decs,
         });
         match heritage {
             Some(Expr::Lit(Lit::Hole)) | None => {
                 tasks.push(PrintTask::Raw(" {\n"));
             }
             Some(h) => {
-                out.push_str(" extends ");
                 tasks.push(PrintTask::Raw(" {\n"));
                 tasks.push(PrintTask::Expr { expr: h, prec: 0 });
+                tasks.push(PrintTask::Raw(" extends "));
+            }
+        }
+        if self.hoisted.contains(name) && !has_any_decs {
+            tasks.push(PrintTask::RawOwned(format!("{pad}{name} = class {name}")));
+        } else {
+            tasks.push(PrintTask::RawOwned(format!("{pad}class {name}")));
+        }
+        if let Some(decs) = cls_decs {
+            for dec_expr in decs.class_decorators.iter().rev() {
+                push_decorator_line(pad, dec_expr, tasks);
             }
         }
     }
@@ -230,11 +390,11 @@ impl<'m> Emitter<'m> {
         ctor: FuncId,
         members: erek_ir::ConstId,
         member_attrs: &'b [erek_ir::op::MemberAttrs],
+        decorators: Option<&'b crate::decorators::ClassDecorators>,
         tasks: &mut Vec<PrintTask<'b>>,
-        out: &mut String,
+        _out: &mut String,
     ) {
         self.class_depth += 1;
-        out.push_str(&format!("{pad}  constructor("));
 
         let mut priv_names: BTreeSet<String> = BTreeSet::new();
         collect_private_names_with_index(self.module, self.index, ctor, &mut priv_names);
@@ -276,8 +436,9 @@ impl<'m> Emitter<'m> {
 
         tasks.push(PrintTask::CloseClass { pad: pad.clone() });
 
+        let mut method_keys: BTreeSet<crate::decorators::DecoratedMemberKey> = BTreeSet::new();
         if let Some(items) = member_items {
-            let mut methods: Vec<(String, FuncId, Option<&'b erek_ir::op::MemberAttrs>)> =
+            let mut raw_methods: Vec<(String, FuncId, Option<&'b erek_ir::op::MemberAttrs>)> =
                 Vec::new();
             let mut pending: Option<String> = None;
             let mut skipped = 0usize;
@@ -289,11 +450,37 @@ impl<'m> Emitter<'m> {
                         let mname = pending.take().unwrap_or_else(|| format!("m${}", f.index()));
                         let attrs = member_attrs.get(member_idx);
                         member_idx += 1;
-                        methods.push((mname, *f, attrs));
+                        method_keys.insert(crate::decorators::DecoratedMemberKey {
+                            is_static: attrs.is_some_and(|a| a.is_static),
+                            name: mname.clone(),
+                        });
+                        raw_methods.push((mname, *f, attrs));
                     }
                     _ => skipped += 1,
                 }
             }
+            let mut claimed: HashSet<crate::decorators::DecoratedMemberKey> = HashSet::new();
+            let methods: Vec<_> = raw_methods
+                .into_iter()
+                .map(|(mname, f, attrs)| {
+                    let mut mdecs: Vec<&'b Expr> = Vec::new();
+                    if let Some(decs) = decorators {
+                        let mkey = crate::decorators::DecoratedMemberKey {
+                            is_static: attrs.is_some_and(|a| a.is_static),
+                            name: mname.clone(),
+                        };
+                        if claimed.insert(mkey.clone()) {
+                            if let Some(ds) = decs.method_decorators.get(&mkey) {
+                                mdecs.extend(ds.iter());
+                            }
+                            if let Some(ds) = decs.field_decorators.get(&mkey) {
+                                mdecs.extend(ds.iter());
+                            }
+                        }
+                    }
+                    (mname, f, attrs, mdecs)
+                })
+                .collect();
             tasks.push(PrintTask::ClassMethods {
                 pad: pad.clone(),
                 indent,
@@ -320,6 +507,26 @@ impl<'m> Emitter<'m> {
                 closing: format!("{pad}  }}\n"),
             },
         });
+        tasks.push(PrintTask::RawOwned(format!("{pad}  constructor(")));
+
+        if let Some(decs) = decorators {
+            for (mkey, fdecs) in decs.field_decorators.iter().rev() {
+                if method_keys.contains(mkey) {
+                    continue;
+                }
+                let static_pfx = if mkey.is_static { "static " } else { "" };
+                let fkey = if is_legal_ident(&mkey.name) {
+                    mkey.name.clone()
+                } else {
+                    render_pool_string(self.module, &mkey.name)
+                };
+                let field_pad = format!("{pad}  ");
+                tasks.push(PrintTask::RawOwned(format!("{pad}  {static_pfx}{fkey};\n")));
+                for fdec in fdecs.iter().rev() {
+                    push_decorator_line(&field_pad, fdec, tasks);
+                }
+            }
+        }
     }
 
     /// Emit a single class method declaration (`[static] [async|get|set|*] name(...) { ... }`)
@@ -356,9 +563,10 @@ impl<'m> Emitter<'m> {
         name: &str,
         f: FuncId,
         attrs: Option<&'b erek_ir::op::MemberAttrs>,
+        decorators: &[&'b Expr],
         inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
         tasks: &mut Vec<PrintTask<'b>>,
-        out: &mut String,
+        _out: &mut String,
     ) {
         self.stats.class_methods += 1;
         let kind = attrs
@@ -394,7 +602,6 @@ impl<'m> Emitter<'m> {
         } else {
             render_pool_string(self.module, name)
         };
-        out.push_str(&format!("{pad}  {placement}{prefix}{key}("));
         tasks.push(PrintTask::EnterInlineFunc {
             func: f,
             indent: indent + 2,
@@ -405,6 +612,70 @@ impl<'m> Emitter<'m> {
                 closing: format!("{pad}  }}\n"),
             },
         });
+        tasks.push(PrintTask::RawOwned(format!(
+            "{pad}  {placement}{prefix}{key}("
+        )));
+        let method_pad = format!("{pad}  ");
+        for mdec in decorators.iter().rev() {
+            push_decorator_line(&method_pad, mdec, tasks);
+        }
+    }
+}
+
+fn is_bare_decorator_expr(mut cur: &Expr) -> bool {
+    loop {
+        match cur {
+            Expr::Ident(_)
+            | Expr::Temp { .. }
+            | Expr::GlobalThis
+            | Expr::SelfFunction(_)
+            | Expr::ModuleNamespace { .. } => return true,
+            Expr::PropName {
+                object,
+                dot_legal: true,
+                ..
+            }
+            | Expr::PrivateLoad { object, .. } => {
+                cur = object;
+            }
+            Expr::Call {
+                callee,
+                this,
+                kind: CallKind::Direct | CallKind::Dynamic,
+                ..
+            } => match this.as_deref() {
+                None => cur = callee,
+                Some(t) => match callee.as_ref() {
+                    Expr::PropName {
+                        object,
+                        dot_legal: true,
+                        ..
+                    } if object.as_ref() == t => cur = t,
+                    Expr::PropName {
+                        dot_legal: false, ..
+                    }
+                    | Expr::PropIndex { .. }
+                    | Expr::PropDyn { .. } => return false,
+                    _ => cur = callee,
+                },
+            },
+            _ => return false,
+        }
+    }
+}
+
+fn push_decorator_line<'b>(prefix_pad: &str, dec: &'b Expr, tasks: &mut Vec<PrintTask<'b>>) {
+    if is_bare_decorator_expr(dec) {
+        tasks.push(PrintTask::Raw("\n"));
+        tasks.push(PrintTask::Expr {
+            expr: dec,
+            prec: 19,
+        });
+        tasks.push(PrintTask::RawOwned(format!("{prefix_pad}@")));
+    } else {
+        tasks.push(PrintTask::Raw(")\n"));
+        tasks.push(PrintTask::Expr { expr: dec, prec: 0 });
+        tasks.push(PrintTask::RawOwned(format!("{prefix_pad}@(")));
     }
 }
 
@@ -635,7 +906,9 @@ pub(in crate::emit) fn ty_ts(module: &Module, ty: &Ty) -> String {
 /// signature (12+/24 files — format fact #A7), or the signature does
 /// not align with the IR parameter list (never fabricate).
 impl<'m> Emitter<'m> {
-    pub(in crate::emit) fn params_ret(&self, rf: &RecoveredFunc) -> (String, String) {
+    /// Format the visible parameter list and optional TypeScript `: RetTy`
+    /// suffix for `rf` under [`Emitter::opts`].
+    pub fn params_ret(&self, rf: &RecoveredFunc) -> (String, String) {
         let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
         if !self.opts.ts {
             return (visible.join(", "), String::new());
@@ -812,6 +1085,11 @@ fn collect_declared_names_in_nodes(nodes: &[SNode]) -> HashSet<String> {
                             }
                             Leaf::Destructure { keys, rest, .. } => {
                                 out.insert(rest.clone());
+                                for (_, t) in keys {
+                                    out.insert(t.clone());
+                                }
+                            }
+                            Leaf::ObjDestructure { keys, .. } => {
                                 for (_, t) in keys {
                                     out.insert(t.clone());
                                 }

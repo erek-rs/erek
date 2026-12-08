@@ -363,3 +363,35 @@ def test_name_cache_decompile_analyze_taint_and_validation() -> None:
     with pytest.raises(ValueError):
         erek.decompile_bytes(HBC_HDR_V96 + b"\x00" * 116, source_name="app.hbc", name_cache=nc_json)
 
+
+def test_decompile_guard_comments_flag() -> None:
+    tdz_pa = b"""# source binary: tdz.abc
+
+# ====================
+# LITERALS
+
+# ====================
+# RECORDS
+
+# ====================
+# METHODS
+
+.language ECMAScript
+.function any func_main_0(any a0, any a1, any a2) <static> {
+\tldai 0x2a
+\tthrow.undefinedifholewithname "x"
+\treturn
+}
+
+# ====================
+# STRING
+
+[offset:0x40, name_value:x]
+"""
+    abc = erek.assemble_pa(tdz_pa, source_name="tdz.pa", check=True)
+    clean_js = erek.decompile_bytes(abc, source_name="tdz.abc")
+    assert "/* elided ThrowUndefinedIfHoleWithName" not in clean_js
+    diag_js = erek.decompile_bytes(abc, source_name="tdz.abc", guard_comments=True)
+    assert "/* elided ThrowUndefinedIfHoleWithName" in diag_js
+
+

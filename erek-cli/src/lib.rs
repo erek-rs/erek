@@ -544,6 +544,7 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
         line_anchors: args.line_anchors,
         call_entry: args.call_entry,
         arkui: args.arkui,
+        guard_comments: args.guard_comments,
     };
     let name_cache = args
         .name_cache

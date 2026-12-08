@@ -18,7 +18,7 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::call_base_value;
-use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym};
+use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_scoped_param_sym};
 use crate::summary::Endpoint;
 
 use super::channel_index::{AllowedIdBySliceMemo, Batch3cMemo, BatchHpubMemo, ProjRootBatch};
@@ -508,6 +508,7 @@ pub(super) struct ChannelObserverIndex {
     pub(super) proj_emitted_roots: std::cell::RefCell<DetHashMap<ProjKey, FuncBitSet>>,
     pub(super) global_by_sym: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) dyn_global_insts: PidGroupedPostings,
+    pub(super) reactive_scoped_param_by_sym: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) reactive_context_insts: PidGroupedPostings,
     pub(super) reactive_domain_insts: [PidGroupedPostings; ChannelDomain::COUNT],
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), PidGroupedPostings>,
@@ -1248,7 +1249,13 @@ impl<'m> TaintProblem<'m> {
                 if !idx.dyn_global_insts.is_empty() {
                     grouped_buckets.push(&idx.dyn_global_insts);
                 }
-                if is_context_sym(*sym) {
+                if is_scoped_param_sym(*sym) {
+                    if let Some(p) = idx.reactive_scoped_param_by_sym.get(sym)
+                        && !p.is_empty()
+                    {
+                        grouped_buckets.push(p);
+                    }
+                } else if is_context_sym(*sym) {
                     if !idx.reactive_context_insts.is_empty() {
                         grouped_buckets.push(&idx.reactive_context_insts);
                     }

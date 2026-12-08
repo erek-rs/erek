@@ -1370,7 +1370,7 @@ fn unknown_target_put_lex_var_marks_lex_captured_mutated_and_prevents_unsound_st
     let cfg = PtaConfig::default();
     let mut env_steps = 0usize;
     let env_out = env::env_analysis(&m, cfg.max_env_depth, cfg.step_budget, &mut env_steps);
-    let pta_state = solver::Pta::new(
+    let pta_state = solver::Pta::new_boxed(
         &m,
         &links,
         &base,

@@ -113,7 +113,10 @@ pub(super) fn scan_wrappers_and_ui_calls(
     .as_deref()
     {
         Some("Context") => *mask |= SDK_PROP_ANIMATE_TO | SDK_PROP_ANIMATE_TO_IMM,
-        Some("LazyForEach" | "ViewPU" | "View" | "ViewV2" | "BaseCustomDialog") => {
+        Some("LazyForEach") => {
+            *mask |= SDK_PROP_CREATE;
+        }
+        Some(s) if crate::generated::arkui_tables::classify_arkui_view_base(s).is_some() => {
             *mask |= SDK_PROP_CREATE;
         }
         Some("SubscriberManager") => *mask |= SDK_PROP_GET,
@@ -375,50 +378,63 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         // `BaseCustomDialog.create(dlg)` (and member `loadDocument(page)`).
                         if (mname == "loadDocument"
                             || (mname == "create" && (shadowed_sdk_props & SDK_PROP_CREATE) == 0))
-                            && matches!(
-                                resolve_clean_sdk_ident(
-                                    module,
-                                    links,
-                                    global_written_syms,
-                                    explicit_global_written_syms,
-                                    fid,
-                                    *object,
-                                )
-                                .as_deref(),
-                                Some("ViewPU" | "View" | "ViewV2" | "BaseCustomDialog")
+                            && resolve_clean_sdk_ident(
+                                module,
+                                links,
+                                global_written_syms,
+                                explicit_global_written_syms,
+                                fid,
+                                *object,
                             )
+                            .is_some_and(|s| {
+                                crate::generated::arkui_tables::classify_arkui_view_base(&s)
+                                    .is_some()
+                            })
                         {
                             root_registration_calls.insert(iid);
                             continue;
                         }
 
                         // `ViewPU.observeComponentCreation[2](cb, ViewCls)` /
-                        // `ViewV2.observeComponentCreation[2](cb, ViewCls)` static render calls.
+                        // `ViewV2.observeComponentCreation[2](cb, ViewCls)` /
+                        // `ViewPU.observeRecycleComponentCreation(name, cb)` static render calls.
                         if matches!(
                             mname,
-                            "observeComponentCreation" | "observeComponentCreation2"
-                        ) && !args.is_empty()
-                            && matches!(
-                                resolve_clean_sdk_ident(
-                                    module,
-                                    links,
-                                    global_written_syms,
-                                    explicit_global_written_syms,
-                                    fid,
-                                    *object,
-                                )
-                                .as_deref(),
-                                Some("ViewPU" | "View" | "ViewV2" | "BaseCustomDialog")
-                            )
-                        {
-                            static_view_render_calls.insert(
-                                iid,
-                                ViewRenderCall::ObserveComponent {
-                                    cb: args[0],
-                                    view_class: args.get(1).copied(),
-                                },
-                            );
-                            continue;
+                            "observeComponentCreation"
+                                | "observeComponentCreation2"
+                                | "observeRecycleComponentCreation"
+                        ) && resolve_clean_sdk_ident(
+                            module,
+                            links,
+                            global_written_syms,
+                            explicit_global_written_syms,
+                            fid,
+                            *object,
+                        )
+                        .is_some_and(|s| {
+                            crate::generated::arkui_tables::classify_arkui_view_base(&s).is_some()
+                        }) {
+                            if mname == "observeRecycleComponentCreation" {
+                                if args.len() >= 2 {
+                                    static_view_render_calls.insert(
+                                        iid,
+                                        ViewRenderCall::ObserveComponent {
+                                            cb: args[1],
+                                            view_class: None,
+                                        },
+                                    );
+                                    continue;
+                                }
+                            } else if !args.is_empty() {
+                                static_view_render_calls.insert(
+                                    iid,
+                                    ViewRenderCall::ObserveComponent {
+                                        cb: args[0],
+                                        view_class: args.get(1).copied(),
+                                    },
+                                );
+                                continue;
+                            }
                         }
 
                         // `Context.animateTo(param, cb)` / `Context.animateToImmediately(param, cb)`
@@ -467,19 +483,27 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             continue;
                         }
 
-                        // `ObservedObject.GetRawObject(x)`
-                        if mname == "GetRawObject"
-                            && args.len() == 1
-                            && resolve_clean_sdk_ident(
-                                module,
-                                links,
-                                global_written_syms,
-                                explicit_global_written_syms,
-                                fid,
-                                *object,
+                        // `ObservedObject.GetRawObject(x)` & `UIUtils.{makeObserved, getTarget, makeV1Observed}(x)`
+                        if args.len() == 1
+                            && matches!(
+                                (
+                                    resolve_clean_sdk_ident(
+                                        module,
+                                        links,
+                                        global_written_syms,
+                                        explicit_global_written_syms,
+                                        fid,
+                                        *object,
+                                    )
+                                    .as_deref(),
+                                    mname,
+                                ),
+                                (Some("ObservedObject"), "GetRawObject")
+                                    | (
+                                        Some("UIUtils"),
+                                        "makeObserved" | "getTarget" | "makeV1Observed",
+                                    )
                             )
-                            .as_deref()
-                                == Some("ObservedObject")
                         {
                             get_raw_object_calls.insert(iid, args[0]);
                             continue;

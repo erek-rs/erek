@@ -1,18 +1,21 @@
 //! Pass 1 of OpenHarmony [`ReactiveTaintIndex`] construction: wrapper, `@Provide`/`@Consume`,
 //! `AppStorage`/`LocalStorage`, and `ObservedObject.GetRawObject` harvesting.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{ChannelDomain, ReactiveWrapperKind};
+use erek_analysis::dataflow::const_string_sym;
 use erek_analysis::dataflow::heap::peel_movs;
-use erek_ir::{CallKind, FuncId, InstId, Op, Sym, ValueDef, ValueId};
+use erek_analysis::dataflow::ifds::CallGraphOracle;
+use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
     CONTEXT_ANY_SYM, ChannelHandleInfo, HandlePropStore, ReactiveTaintIndex, channel_sym,
-    channel_sym_or_any, context_sym,
+    channel_sym_or_any, context_sym, scoped_param_sym,
 };
 
 use crate::reactive::OhosChannelDomains;
+use crate::reactive::arkui_v2::{V2ContextPropSpec, scan_arkui_v2};
 
 use super::ohos_sdk::{
     is_nullish_val, is_observed_get_raw_object, is_plausible_view_this_recv, is_sdk_storage_ident,
@@ -48,14 +51,17 @@ pub(super) struct HarvestedPass1 {
     pub(super) consume_provider_links: Vec<(InstId, InstId, ValueId)>,
     pub(super) val_handles: HashMap<ValueId, Vec<InstId>>,
     pub(super) handle_prop_stores: Vec<HandlePropStore>,
+    pub(super) v2_context_props: Vec<V2ContextPropSpec>,
+    pub(super) v2_param_props: Vec<(ClassId, InstId, Sym, Sym)>,
 }
 
 pub(super) fn build_ohos_reactive_taint(
     ctx: &ReactiveTaintBuildCtx<'_>,
     channels: OhosChannelDomains,
+    v2_dom: ChannelDomain,
 ) -> ReactiveTaintIndex {
-    match harvest_pass1(ctx, channels) {
-        Ok(p1) => associate_reactive_props_and_readers(ctx, p1, channels),
+    match harvest_pass1(ctx, channels, v2_dom) {
+        Ok(p1) => associate_reactive_props_and_readers(ctx, p1, channels, v2_dom),
         Err(early) => early,
     }
 }
@@ -67,6 +73,7 @@ pub(super) fn build_ohos_reactive_taint(
 fn harvest_pass1(
     ctx: &ReactiveTaintBuildCtx<'_>,
     channels: OhosChannelDomains,
+    v2_dom: ChannelDomain,
 ) -> Result<HarvestedPass1, ReactiveTaintIndex> {
     let app_dom = channels.app_storage;
     let ls_dom = channels.local_storage;
@@ -78,6 +85,104 @@ fn harvest_pass1(
     let global_stores = ctx.global_stores;
 
     let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(module, prop_idx);
+    let v2_scan = scan_arkui_v2(module, links, static_lex_env);
+    {
+        let mut closure_work: std::collections::VecDeque<FuncId> =
+            std::collections::VecDeque::new();
+        for acc in &prop_idx.class_accessors {
+            if !acc.is_static {
+                for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
+                    if let Some(slot) = idx.func_class_sites.get_mut(fn_id.index())
+                        && slot.is_none()
+                    {
+                        *slot = Some(acc.class_site);
+                        closure_work.push_back(fn_id);
+                    }
+                }
+            }
+        }
+        for (&(csite, _), fids) in &v2_scan.define_property_methods {
+            for &mfid in fids {
+                if let Some(slot) = idx.func_class_sites.get_mut(mfid.index())
+                    && slot.is_none()
+                {
+                    *slot = Some(csite);
+                    closure_work.push_back(mfid);
+                }
+            }
+        }
+        if !v2_scan.proto_to_cls.is_empty() {
+            for fd in &module.functions {
+                for &b in &fd.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        match &inst.op {
+                            Op::DefineMethod {
+                                object, func: mval, ..
+                            }
+                            | Op::StoreProp {
+                                object,
+                                value: mval,
+                                ..
+                            }
+                            | Op::StoreOwnPropName {
+                                object,
+                                value: mval,
+                                ..
+                            } => {
+                                let pobj = peel_movs(module, *object);
+                                if let Some(&csite) = v2_scan
+                                    .proto_to_cls
+                                    .get(object)
+                                    .or_else(|| v2_scan.proto_to_cls.get(&pobj))
+                                    && let Some(mfid) =
+                                        erek_analysis::callgraph::reactive::peel_callable_func(
+                                            module, *mval,
+                                        )
+                                    && let Some(slot) = idx.func_class_sites.get_mut(mfid.index())
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(csite);
+                                    closure_work.push_back(mfid);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(enc_fid) = closure_work.pop_front() {
+            let Some(csite) = idx.func_class_sites.get(enc_fid.index()).copied().flatten() else {
+                continue;
+            };
+            let Some(fd) = module.func(enc_fid) else {
+                continue;
+            };
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let inner = match module.inst(iid).map(|i| &i.op) {
+                        Some(Op::DefineFunc { body, .. }) => Some(*body),
+                        Some(Op::AllocClosure { func }) => {
+                            erek_analysis::callgraph::reactive::peel_callable_func(module, *func)
+                        }
+                        _ => None,
+                    };
+                    if let Some(cfid) = inner
+                        && let Some(slot) = idx.func_class_sites.get_mut(cfid.index())
+                        && slot.is_none()
+                    {
+                        *slot = Some(csite);
+                        closure_work.push_back(cfid);
+                    }
+                }
+            }
+        }
+    }
     let mut confirmed_channel_has_calls: HashSet<InstId> = HashSet::new();
     let mut pre_scan = collect_local_storage_and_shadowing(
         module,
@@ -191,8 +296,19 @@ fn harvest_pass1(
         }
     };
 
+    let view_hier_opt =
+        if module.sym.get("initParam").is_some() || module.sym.get("updateParam").is_some() {
+            Some(super::hierarchy::LocalViewHierarchy::build_for_pass1(
+                ctx, &v2_scan,
+            ))
+        } else {
+            None
+        };
+    let mut raw_v2_param_calls: Vec<(InstId, ValueId, ClassId, InstId, Sym)> = Vec::new();
+
     // Pass 1: Harvest wrapper constructors, `@Provide` / `@Consume`, `AppStorage` /
-    // `LocalStorage`, `@Link` (`SynchedTwoWay`), and `ObservedObject.GetRawObject`.
+    // `LocalStorage`, `@Link` (`SynchedTwoWay`), V2 `@Param` (`initParam` / `updateParam`),
+    // and `ObservedObject.GetRawObject`.
     let mut wrapper_channel_read_cands: Vec<(FuncId, InstId, Option<ValueId>)> = Vec::new();
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
@@ -554,6 +670,73 @@ fn harvest_pass1(
                                             _ => {}
                                         }
                                     }
+                                } else if matches!(mname, "initParam" | "updateParam")
+                                    && args.len() >= 2
+                                    && Some(fid) != ctx.harness_func
+                                    && let Some(view_hier) = &view_hier_opt
+                                    && let Some(method_sym) = module.sym.get(mname)
+                                    && !ctx.callgraph.callees_of_call_at(iid).iter().any(|&c| {
+                                        module.func(c).is_some_and(|cfd| {
+                                            !cfd.is_external && !cfd.blocks.is_empty()
+                                        })
+                                    })
+                                {
+                                    let ks = oracle.known_sites_at(recv_obj, iid);
+                                    if !ks.is_empty() {
+                                        let mut targets: BTreeSet<(ClassId, InstId)> =
+                                            BTreeSet::new();
+                                        let all_child_views = ks.iter().all(|s| {
+                                            if !matches!(
+                                                module.inst(s).map(|i| &i.op),
+                                                Some(Op::Call {
+                                                    kind: CallKind::New,
+                                                    ..
+                                                })
+                                            ) {
+                                                return false;
+                                            }
+                                            let cals = ctx.callgraph.callees_of_call_at(s);
+                                            !cals.is_empty()
+                                                && cals.iter().all(|&ctor_fid| {
+                                                    let Some(&cs) =
+                                                        view_hier.ctor_to_class_site.get(&ctor_fid)
+                                                    else {
+                                                        return false;
+                                                    };
+                                                    if !view_hier.is_view_class_site(cs)
+                                                        || view_hier
+                                                            .is_method_overridden_in_hierarchy(
+                                                                cs, method_sym,
+                                                            )
+                                                    {
+                                                        return false;
+                                                    }
+                                                    let child_cid = links
+                                                        .func_class(ctor_fid)
+                                                        .unwrap_or_else(|| {
+                                                            module
+                                                                .func(ctor_fid)
+                                                                .map_or(fd.class_id, |cfd| {
+                                                                    cfd.class_id
+                                                                })
+                                                        });
+                                                    targets.insert((child_cid, cs));
+                                                    true
+                                                })
+                                        });
+                                        if all_child_views
+                                            && let Some(prop_sym) =
+                                                const_string_sym(module, args[0]).or_else(|| {
+                                                    prop_idx
+                                                        .resolve_const_string_sym(module, args[0])
+                                                })
+                                        {
+                                            for (child_cid, cs) in targets {
+                                                raw_v2_param_calls
+                                                    .push((iid, args[1], child_cid, cs, prop_sym));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -571,6 +754,97 @@ fn harvest_pass1(
         }
     }
 
+    for (&iid, &arg_v) in &v2_scan.ui_utils_identity_calls {
+        get_raw_object_calls.insert(iid, arg_v);
+    }
+    for (&iid, &cls_v) in &v2_scan.tslib_class_decorate_2arg_calls {
+        get_raw_object_calls.insert(iid, cls_v);
+    }
+    for &iid in &v2_scan.decorator_bookkeeping_calls {
+        bookkeeping_noop_calls.insert(iid);
+    }
+    for &iid in &v2_scan.v2_synthetic_monitor_calls {
+        bookkeeping_noop_calls.insert(iid);
+    }
+    for &iid in v2_scan.v2_store_aux_calls.keys() {
+        bookkeeping_noop_calls.insert(iid);
+    }
+    if !pre_scan.app_storage_v2_shadowed {
+        for (&iid, spec) in &v2_scan.v2_store_connects {
+            if crate::reactive::arkui_v2::is_generic_param_wrapper_connect(module, iid, spec) {
+                continue;
+            }
+            let ssym = channel_sym_or_any(v2_dom, spec.key);
+            confirmed_storage_reads.insert(iid, v2_dom);
+            channel_read_calls.insert(iid, ssym);
+            let mut creator_fids: Vec<FuncId> = Vec::new();
+            if let Some(cv) = spec.default_creator_val {
+                for f in erek_taint::gap::resolve_callback_funcs(module, oracle, cv, iid) {
+                    if !creator_fids.contains(&f) {
+                        creator_fids.push(f);
+                    }
+                }
+                if let Some(f) = erek_analysis::callgraph::reactive::peel_callable_func(module, cv)
+                    && !creator_fids.contains(&f)
+                {
+                    creator_fids.push(f);
+                }
+            }
+            for cfid in creator_fids {
+                if let Some(cfd) = module.func(cfid) {
+                    for &cb in &cfd.blocks {
+                        let Some(cbb) = module.block(cb) else {
+                            continue;
+                        };
+                        for &ciid in &cbb.insts {
+                            if let Some(Op::Return { value: Some(rv) }) =
+                                module.inst(ciid).map(|i| &i.op)
+                            {
+                                channel_value_operands.push((ssym, ciid, *rv));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (&iid, &(_seed_fid, key_opt, seed_val)) in &v2_scan.v2_synthetic_store_seeds {
+            let ssym = channel_sym_or_any(v2_dom, key_opt);
+            confirmed_storage_writes.insert(iid, v2_dom);
+            channel_write_calls
+                .entry(iid)
+                .or_default()
+                .push((ssym, seed_val));
+            channel_value_operands.push((ssym, iid, seed_val));
+        }
+    }
+
+    let mut v2_param_props: Vec<(ClassId, InstId, Sym, Sym)> = Vec::new();
+    if !raw_v2_param_calls.is_empty() {
+        let mut unique_cs_props: BTreeSet<(InstId, Sym)> = BTreeSet::new();
+        for &(_, _, _, cs, prop_sym) in &raw_v2_param_calls {
+            unique_cs_props.insert((cs, prop_sym));
+        }
+        let mut cs_prop_to_psym: BTreeMap<(InstId, Sym), Sym> = BTreeMap::new();
+        for (seq, key) in unique_cs_props.into_iter().enumerate() {
+            let seq_u32 = u32::try_from(seq).unwrap_or(u32::MAX);
+            let psym = scoped_param_sym(seq_u32);
+            cs_prop_to_psym.insert(key, psym);
+        }
+        let mut param_prop_set: BTreeSet<(ClassId, InstId, Sym, Sym)> = BTreeSet::new();
+        for (iid, val_arg, child_cid, cs, prop_sym) in raw_v2_param_calls {
+            let Some(&psym) = cs_prop_to_psym.get(&(cs, prop_sym)) else {
+                continue;
+            };
+            let writes = channel_write_calls.entry(iid).or_default();
+            if !writes.contains(&(psym, val_arg)) {
+                writes.push((psym, val_arg));
+            }
+            channel_value_operands.push((psym, iid, val_arg));
+            param_prop_set.insert((child_cid, cs, prop_sym, psym));
+        }
+        v2_param_props.extend(param_prop_set);
+    }
+
     // Fast exit for plain non-ArkUI modules.
     if idx.bridged_peers.is_empty()
         && wrapper_sites.is_empty()
@@ -581,6 +855,9 @@ fn harvest_pass1(
         && storage_handles.is_empty()
         && local_storage_new_calls.is_empty()
         && bookkeeping_noop_calls.is_empty()
+        && v2_scan.v2_context_props.is_empty()
+        && v2_scan.repeat_steps.is_empty()
+        && v2_param_props.is_empty()
     {
         idx.wrapper_sites = wrapper_sites;
         idx.wrapper_val_sites = wrapper_val_sites;
@@ -641,5 +918,7 @@ fn harvest_pass1(
         consume_provider_links,
         val_handles,
         handle_prop_stores,
+        v2_context_props: v2_scan.v2_context_props,
+        v2_param_props,
     })
 }

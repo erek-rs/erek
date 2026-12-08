@@ -652,6 +652,13 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::Call { args, .. } => {
+                            if let Some(fe) = self.reactive.foreach_update_at(iid) {
+                                has_idx = true;
+                                has_idx_read = true;
+                                if !has_unk_idx && recv_has_unknown(fe.arr, iid) {
+                                    has_unk_idx = true;
+                                }
+                            }
                             self.reactive.record_prop_touch_at_call(
                                 iid,
                                 fid,

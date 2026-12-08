@@ -11,7 +11,7 @@ use erek_taint::oracle::Oracle;
 
 use super::ohos_sdk::{
     is_nullish_val, is_plausible_view_this_recv, is_sdk_storage_ident, is_storage_api_prop_name,
-    member_call_recv_and_name, peel_movs_and_hole_checks,
+    is_v2_storage_api_prop_name, member_call_recv_and_name, peel_movs_and_hole_checks,
 };
 
 pub(super) struct LocalStoragePreScan {
@@ -21,6 +21,7 @@ pub(super) struct LocalStoragePreScan {
     pub(super) local_storage_new_inits: HashMap<InstId, ValueId>,
     pub(super) app_storage_shadowed: bool,
     pub(super) local_storage_shadowed: bool,
+    pub(super) app_storage_v2_shadowed: bool,
 }
 
 impl LocalStoragePreScan {
@@ -86,6 +87,7 @@ pub(super) fn collect_local_storage_and_shadowing(
     let mut local_storage_new_inits: HashMap<InstId, ValueId> = HashMap::new();
     let mut app_storage_protos: HashSet<ValueId> = HashSet::new();
     let mut local_storage_protos: HashSet<ValueId> = HashSet::new();
+    let mut app_storage_v2_protos: HashSet<ValueId> = HashSet::new();
     let mut carriers: Vec<(FuncId, ClassId, Option<InstId>, InstId)> = Vec::new();
 
     for (fi, fd) in module.functions.iter().enumerate() {
@@ -150,6 +152,9 @@ pub(super) fn collect_local_storage_and_shadowing(
                                 Some("LocalStorage") => {
                                     local_storage_protos.insert(r);
                                 }
+                                Some("AppStorageV2" | "PersistenceV2") => {
+                                    app_storage_v2_protos.insert(r);
+                                }
                                 _ => {}
                             }
                         }
@@ -197,6 +202,9 @@ pub(super) fn collect_local_storage_and_shadowing(
                         }
                         if local_storage_protos.contains(src) {
                             changed |= local_storage_protos.insert(r);
+                        }
+                        if app_storage_v2_protos.contains(src) {
+                            changed |= app_storage_v2_protos.insert(r);
                         }
                     }
                 }
@@ -326,6 +334,7 @@ pub(super) fn collect_local_storage_and_shadowing(
 
     let mut app_storage_shadowed = false;
     let mut local_storage_shadowed = false;
+    let mut app_storage_v2_shadowed = false;
     for fd in &module.functions {
         if fd.blocks.is_empty() {
             continue;
@@ -337,57 +346,75 @@ pub(super) fn collect_local_storage_and_shadowing(
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                let (mutated_obj, touches_api_prop): (Option<ValueId>, bool) = match &inst.op {
+                let (mutated_obj, touches_api_prop, touches_v2_api_prop): (
+                    Option<ValueId>,
+                    bool,
+                    bool,
+                ) = match &inst.op {
                     Op::StoreProp { object, name, .. }
                     | Op::StoreOwnPropName { object, name, .. }
-                    | Op::DefineMethod { object, name, .. } => (
-                        Some(*object),
-                        module
-                            .sym
-                            .resolve(*name)
-                            .is_none_or(is_storage_api_prop_name),
-                    ),
+                    | Op::DefineMethod { object, name, .. } => {
+                        let resolved = module.sym.resolve(*name);
+                        (
+                            Some(*object),
+                            resolved.is_none_or(is_storage_api_prop_name),
+                            resolved.is_none_or(is_v2_storage_api_prop_name),
+                        )
+                    }
                     Op::StorePropDyn { object, key, .. }
                     | Op::StoreOwnPropDyn { object, key, .. }
-                    | Op::DeleteProp { object, key } => (
-                        Some(*object),
-                        prop_idx
+                    | Op::DeleteProp { object, key } => {
+                        let resolved = prop_idx
                             .resolve_const_string_sym(module, *key)
-                            .and_then(|s| module.sym.resolve(s))
-                            .is_none_or(is_storage_api_prop_name),
-                    ),
-                    Op::DefineGetterSetterByValue { obj, key, .. } => (
-                        Some(*obj),
-                        prop_idx
-                            .resolve_const_string_sym(module, *key)
-                            .and_then(|s| module.sym.resolve(s))
-                            .is_none_or(is_storage_api_prop_name),
-                    ),
-                    Op::StorePropIdx { object, .. } | Op::StoreOwnPropIdx { object, .. } => {
-                        (Some(*object), false)
+                            .and_then(|s| module.sym.resolve(s));
+                        (
+                            Some(*object),
+                            resolved.is_none_or(is_storage_api_prop_name),
+                            resolved.is_none_or(is_v2_storage_api_prop_name),
+                        )
                     }
-                    Op::SetObjectWithProto { obj, .. } => (Some(*obj), true),
-                    Op::CopyDataProps { dst, .. } => (Some(*dst), true),
-                    _ => (None, false),
+                    Op::DefineGetterSetterByValue { obj, key, .. } => {
+                        let resolved = prop_idx
+                            .resolve_const_string_sym(module, *key)
+                            .and_then(|s| module.sym.resolve(s));
+                        (
+                            Some(*obj),
+                            resolved.is_none_or(is_storage_api_prop_name),
+                            resolved.is_none_or(is_v2_storage_api_prop_name),
+                        )
+                    }
+                    Op::StorePropIdx { object, .. } | Op::StoreOwnPropIdx { object, .. } => {
+                        (Some(*object), false, false)
+                    }
+                    Op::SetObjectWithProto { obj, .. } => (Some(*obj), true, true),
+                    Op::CopyDataProps { dst, .. } => (Some(*dst), true, true),
+                    _ => (None, false, false),
                 };
-                if let Some(obj) = mutated_obj
-                    && touches_api_prop
-                {
+                if let Some(obj) = mutated_obj {
                     let po = peel_movs_and_hole_checks(module, obj);
                     let sdk_id = is_sdk_storage_ident(module, links, global_stores, f_cid, po);
-                    if sdk_id == Some("AppStorage")
-                        || app_storage_protos.contains(&obj)
-                        || app_storage_protos.contains(&po)
-                    {
-                        app_storage_shadowed = true;
+                    if touches_api_prop {
+                        if sdk_id == Some("AppStorage")
+                            || app_storage_protos.contains(&obj)
+                            || app_storage_protos.contains(&po)
+                        {
+                            app_storage_shadowed = true;
+                        }
+                        if sdk_id == Some("LocalStorage")
+                            || local_storage_vals.contains(&obj)
+                            || local_storage_vals.contains(&po)
+                            || local_storage_protos.contains(&obj)
+                            || local_storage_protos.contains(&po)
+                        {
+                            local_storage_shadowed = true;
+                        }
                     }
-                    if sdk_id == Some("LocalStorage")
-                        || local_storage_vals.contains(&obj)
-                        || local_storage_vals.contains(&po)
-                        || local_storage_protos.contains(&obj)
-                        || local_storage_protos.contains(&po)
+                    if touches_v2_api_prop
+                        && (matches!(sdk_id, Some("AppStorageV2" | "PersistenceV2"))
+                            || app_storage_v2_protos.contains(&obj)
+                            || app_storage_v2_protos.contains(&po))
                     {
-                        local_storage_shadowed = true;
+                        app_storage_v2_shadowed = true;
                     }
                 }
             }
@@ -401,5 +428,6 @@ pub(super) fn collect_local_storage_and_shadowing(
         local_storage_new_inits,
         app_storage_shadowed,
         local_storage_shadowed,
+        app_storage_v2_shadowed,
     }
 }

@@ -17,12 +17,12 @@ use super::eval::{
 use super::harvest::{AccessorAttachCand, ApplyCallSite, ClosedHarvest, MemberAttachCand};
 use super::pta_sealing::{compute_pta_mutated_sites, is_proxy_callee};
 use super::reactive_sealing::{
-    caller_escapes_call_result, func_escaped_as_val_for_ret, is_bound_declare_watch_cb_operand,
-    is_non_mutating_clean_builtin_call, is_non_mutating_reactive_call,
-    is_safe_view_render_class_arg,
+    CallerUsesMap, caller_escapes_call_result, func_escaped_as_val_for_ret,
+    is_bound_declare_watch_cb_operand, is_non_mutating_clean_builtin_call,
+    is_non_mutating_reactive_call, is_safe_view_render_class_arg,
 };
 use crate::callgraph::CallGraph;
-use crate::callgraph::reactive::ReactiveModelIndex;
+use crate::callgraph::reactive::{ReactiveModelIndex, ViewRenderCall};
 use crate::control::CoroutineIndex;
 use crate::dataflow::callable::{
     FuncBitSet, ParamBinding, classify_dyn_prop_key, definitely_not_callable, param_binding,
@@ -388,7 +388,8 @@ pub(super) fn seal_carriers_and_instances(
                                         !cfd.is_external && !cfd.blocks.is_empty()
                                     })
                             });
-                        let call_target_closed = cals_internal_ok
+                        let call_target_closed = !reactive.is_indirect_callback_call(iid)
+                            && cals_internal_ok
                             && (callgraph
                                 .edge_at(iid)
                                 .is_some_and(|e| e.resolution_complete)
@@ -1426,32 +1427,12 @@ pub(super) fn seal_carriers_and_instances(
                     mutator_prop_syms.insert(sname);
                 }
             }
+            let mut caller_uses_cache: Vec<Option<CallerUsesMap>> = vec![None; n_funcs];
             for (fi, fd) in module.functions.iter().enumerate() {
                 let fid = FuncId::new(fi as u32);
                 if Some(fid) == harness_fid || fd.blocks.is_empty() {
                     continue;
                 }
-                let caller_in_mut_cone = !reactive.is_route_factory_func(fid)
-                    && (func_escaped_as_val_for_ret(module, fid, callgraph)
-                        || callgraph.callers_of(fid).iter().any(|&ciid| {
-                            !callgraph
-                                .edge_at(ciid)
-                                .is_some_and(|e| e.resolution_complete)
-                                || links.inst_func(module, ciid).is_some_and(|cf| {
-                                    inst_mutator_funcs.get(cf.index())
-                                        || func_writes_shared_nonprim[cf.index()]
-                                        || caller_escapes_call_result(
-                                            module,
-                                            reactive,
-                                            callgraph,
-                                            &global_written_syms,
-                                            &shadowed_clean_builtin_props,
-                                            has_dyn_global_store,
-                                            cf,
-                                            ciid,
-                                        )
-                                })
-                        }));
                 let mut new_sites: Vec<(InstId, ValueId, Vec<FuncId>)> = Vec::new();
                 for &b in &fd.blocks {
                     let Some(bb) = module.block(b) else { continue };
@@ -1494,6 +1475,7 @@ pub(super) fn seal_carriers_and_instances(
                 if new_sites.is_empty() {
                     continue;
                 }
+                let mut caller_in_mut_cone: Option<bool> = None;
                 let mut uses_of: HashMap<ValueId, Vec<InstId>> = HashMap::new();
                 for &ab in &fd.blocks {
                     let Some(abb) = module.block(ab) else {
@@ -1754,7 +1736,41 @@ pub(super) fn seal_carriers_and_instances(
                                 Some(
                                     Op::Return { value: Some(ret_v) }
                                     | Op::AsyncResolve { value: ret_v, .. },
-                                ) if caller_in_mut_cone => rv_aliases.contains(ret_v),
+                                ) => {
+                                    rv_aliases.contains(ret_v)
+                                        && *caller_in_mut_cone.get_or_insert_with(|| {
+                                            !reactive.is_route_factory_func(fid)
+                                                && (func_escaped_as_val_for_ret(
+                                                    module, fid, callgraph,
+                                                ) || callgraph.callers_of(fid).iter().any(
+                                                    |&ciid| {
+                                                        !callgraph
+                                                            .edge_at(ciid)
+                                                            .is_some_and(|e| e.resolution_complete)
+                                                            || links
+                                                                .inst_func(module, ciid)
+                                                                .is_some_and(|cf| {
+                                                                    inst_mutator_funcs
+                                                                        .get(cf.index())
+                                                                        || func_writes_shared_nonprim
+                                                                            [cf.index()]
+                                                                        || caller_escapes_call_result(
+                                                                            module,
+                                                                            reactive,
+                                                                            callgraph,
+                                                                            &global_written_syms,
+                                                                            &shadowed_clean_builtin_props,
+                                                                            has_dyn_global_store,
+                                                                            cf,
+                                                                            ciid,
+                                                                            &mut caller_uses_cache
+                                                                                [cf.index()],
+                                                                        )
+                                                                })
+                                                    },
+                                                ))
+                                        })
+                                }
                                 Some(
                                     Op::StoreGlobal { value, .. }
                                     | Op::StoreGlobalRecord { value, .. }
@@ -1988,6 +2004,35 @@ pub(super) fn seal_carriers_and_instances(
                             }
                             if let Some(ef) = peel_closure_func_val(module, ov) {
                                 func_escaped_as_val.set(ef.index());
+                            }
+                        }
+                        if let Some(vrc) = reactive.view_render_call(iid) {
+                            let render_cbs: &[ValueId] = match vrc {
+                                ViewRenderCall::ObserveComponent { cb, .. }
+                                | ViewRenderCall::IfElseBranch { cb } => std::slice::from_ref(cb),
+                                ViewRenderCall::Callbacks { cbs } => cbs,
+                                ViewRenderCall::ForEachUpdate { generators, .. }
+                                | ViewRenderCall::ForEachWrappedUpdate { generators, .. } => {
+                                    generators
+                                }
+                            };
+                            for &cb_v in render_cbs {
+                                let pcb = peel_movs(module, cb_v);
+                                if let Some(ValueDef::Inst(oiid)) = module.value(pcb).map(|v| v.def)
+                                    && !sealed_proto_loads.contains_key(&oiid)
+                                    && let Some(
+                                        Op::LoadProp { name, .. }
+                                        | Op::LoadSuper {
+                                            key: SuperKey::Name(name),
+                                            ..
+                                        },
+                                    ) = module.inst(oiid).map(|i| &i.op)
+                                {
+                                    torn_off_prop_syms.insert(*name);
+                                }
+                                if let Some(ef) = peel_closure_func_val(module, cb_v) {
+                                    func_escaped_as_val.set(ef.index());
+                                }
                             }
                         }
                     }

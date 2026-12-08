@@ -866,6 +866,13 @@ pub(in crate::folds) struct LateDeclCx {
     /// to a local `let` would shadow the module-top `var` hoist and leave
     /// `globalThis.<name>` / `this.<name>` reading `undefined`).
     pub(in crate::folds) saw_global_receiver: bool,
+    /// Immutable SSA temporaries holding `Expr::Closure` or `Expr::Class` so
+    /// temp-staged module-top stores (`const v0 = class Foo {}; Foo = v0;`) are
+    /// recognized as `func_valued` rather than shadowing module-top hoists.
+    pub(in crate::folds) func_temps: std::collections::HashSet<String>,
+    /// `(region_id, catch_param_name)` pairs so `late_decl_fold` never emits
+    /// `let <e>` directly inside `catch (<e>) { ... }` (ES2015 `SyntaxError`).
+    pub(in crate::folds) catch_bindings_in_region: std::collections::HashSet<(usize, String)>,
 }
 
 impl LateDeclCx {
@@ -879,6 +886,8 @@ impl LateDeclCx {
             seq: 0,
             scope_edges: Vec::new(),
             saw_global_receiver: false,
+            func_temps: std::collections::HashSet::new(),
+            catch_bindings_in_region: std::collections::HashSet::new(),
         }
     }
 }
@@ -922,6 +931,7 @@ pub(in crate::folds) fn late_decl_census(
             nodes: &'a [SNode],
             capable: bool,
             push_new_id: bool,
+            catch_binding: Option<String>,
         },
         PopRegion,
         Nodes {
@@ -942,10 +952,15 @@ pub(in crate::folds) fn late_decl_census(
                 nodes,
                 capable,
                 push_new_id,
+                catch_binding,
             } => {
                 if push_new_id {
                     let id = cx.next_try;
                     cx.next_try += 1;
+                    if let Some(cb) = catch_binding {
+                        cx.catch_bindings_in_region
+                            .insert((id, crate::legalize::sanitize(&cb)));
+                    }
                     region_stack.push(id);
                     stack.push(Task::PopRegion);
                 }
@@ -1033,7 +1048,8 @@ pub(in crate::folds) fn late_decl_census(
                                         func_valued: matches!(
                                             value,
                                             Expr::Closure { .. } | Expr::Class { .. }
-                                        ),
+                                        ) || crate::folds::temp_name(value)
+                                            .is_some_and(|t| cx.func_temps.contains(t)),
                                         name,
                                         lexical: false,
                                         lexical_record: *lexical_record,
@@ -1045,6 +1061,17 @@ pub(in crate::folds) fn late_decl_census(
                                         stack: region_stack.clone(),
                                         seq: cx.seq,
                                     });
+                                }
+                                Leaf::Raw(Stmt::Declare {
+                                    name,
+                                    mutable: false,
+                                    value,
+                                    ..
+                                }) => {
+                                    if matches!(value, Expr::Closure { .. } | Expr::Class { .. }) {
+                                        cx.func_temps.insert(name.clone());
+                                    }
+                                    collect_ident_uses(value, region_stack, cx);
                                 }
                                 Leaf::Decl { name, value, .. } => {
                                     cx.declared.insert(name.clone());
@@ -1059,12 +1086,25 @@ pub(in crate::folds) fn late_decl_census(
                                     collect_ident_uses(value, region_stack, cx);
                                     cx.uses.push((target.clone(), region_stack.clone()));
                                 }
+                                Leaf::Raw(Stmt::PhiDecl { name, .. }) => {
+                                    cx.declared.insert(name.clone());
+                                }
                                 Leaf::Raw(s) => {
                                     for e in stmt_exprs_of(s) {
                                         collect_ident_uses(e, region_stack, cx);
                                     }
                                 }
-                                Leaf::Destructure { obj, .. } => {
+                                Leaf::Destructure { obj, keys, rest } => {
+                                    cx.declared.insert(rest.clone());
+                                    for (_, t) in keys {
+                                        cx.declared.insert(t.clone());
+                                    }
+                                    collect_ident_uses(obj, region_stack, cx);
+                                }
+                                Leaf::ObjDestructure { obj, keys, .. } => {
+                                    for (_, t) in keys {
+                                        cx.declared.insert(t.clone());
+                                    }
                                     collect_ident_uses(obj, region_stack, cx);
                                 }
                             }
@@ -1079,11 +1119,13 @@ pub(in crate::folds) fn late_decl_census(
                             nodes: otherwise,
                             capable: true,
                             push_new_id: true,
+                            catch_binding: None,
                         });
                         stack.push(Task::EnterRegion {
                             nodes: then,
                             capable: true,
                             push_new_id: true,
+                            catch_binding: None,
                         });
                         collect_ident_uses(cond, region_stack, cx);
                     }
@@ -1108,6 +1150,7 @@ pub(in crate::folds) fn late_decl_census(
                             nodes: body,
                             capable: true,
                             push_new_id: true,
+                            catch_binding: None,
                         });
                     }
                     SNode::ForOf { iter, body, .. } => {
@@ -1135,6 +1178,7 @@ pub(in crate::folds) fn late_decl_census(
                                 nodes: f,
                                 capable: true,
                                 push_new_id: true,
+                                catch_binding: None,
                             });
                         }
                         for c in catches.iter().rev() {
@@ -1142,12 +1186,14 @@ pub(in crate::folds) fn late_decl_census(
                                 nodes: &c.body,
                                 capable: true,
                                 push_new_id: true,
+                                catch_binding: c.binding.clone(),
                             });
                         }
                         stack.push(Task::EnterRegion {
                             nodes: body,
                             capable: true,
                             push_new_id: true,
+                            catch_binding: None,
                         });
                     }
                     SNode::Switch { disc, cases } => {
@@ -1312,7 +1358,11 @@ pub fn late_decl_fold_with_var_global(
         }
         let store_regions: std::collections::HashSet<usize> =
             sites.iter().filter_map(|s| s.region).collect();
-        if store_regions.is_empty() {
+        if store_regions.is_empty()
+            || store_regions
+                .iter()
+                .any(|&rid| cx.catch_bindings_in_region.contains(&(rid, name.clone())))
+        {
             continue;
         }
         let nested = cx.stores.iter().filter(|st| st.name == name).any(|st| {
@@ -1599,7 +1649,7 @@ pub(in crate::folds) fn map_exprs_mut(nodes: &mut [SNode], f: &mut impl FnMut(&m
                 }
                 _ => {}
             },
-            Leaf::Destructure { obj, .. } => one_expr(obj, f),
+            Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => one_expr(obj, f),
             Leaf::Decl { value: Some(v), .. } => one_expr(v, f),
             Leaf::Decl { value: None, .. } => {}
             Leaf::Assign { value, .. } => one_expr(value, f),
@@ -1738,33 +1788,7 @@ pub fn rest_param_fold(
     }
     // Mint a collision-free rest name over every name the body knows.
     let mut taken: BTreeSet<String> = params.iter().cloned().collect();
-    map_exprs_mut(nodes, &mut |e| match e {
-        Expr::Ident(n) => {
-            taken.insert(n.clone());
-        }
-        Expr::Temp { name, .. } => {
-            taken.insert(name.clone());
-        }
-        _ => {}
-    });
-    walk_leaves(nodes, &mut |l| match l {
-        Leaf::Raw(Stmt::Declare { name, .. }) | Leaf::Raw(Stmt::PhiDecl { name, .. }) => {
-            taken.insert(name.clone());
-        }
-        Leaf::Raw(Stmt::PhiAssign { target, .. }) => {
-            taken.insert(target.clone());
-        }
-        Leaf::Raw(Stmt::LexStore { name, .. }) | Leaf::Raw(Stmt::GlobalStore { name, .. }) => {
-            taken.insert(crate::legalize::sanitize(name));
-        }
-        Leaf::Decl { name, .. } => {
-            taken.insert(name.clone());
-        }
-        Leaf::Assign { target, .. } => {
-            taken.insert(target.clone());
-        }
-        _ => {}
-    });
+    crate::folds::loops::collect_all_names_in_nodes(nodes, &mut taken);
     let mut rest = "rest".to_string();
     let mut i = 1usize;
     while taken.contains(&rest) {

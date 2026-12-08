@@ -389,7 +389,8 @@ fn assemble_pa<'py>(
     split_modules = false,
     module = None,
     jobs = None,
-    name_cache = None
+    name_cache = None,
+    guard_comments = false
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -407,12 +408,14 @@ fn decompile_bytes<'py>(
     module: Option<&str>,
     jobs: Option<usize>,
     name_cache: Option<&Bound<'py, PyAny>>,
+    guard_comments: bool,
 ) -> PyResult<PyObject> {
     let opts = DecompileOptions {
         ts,
         line_anchors,
         call_entry,
         arkui,
+        guard_comments,
     };
     let raw_nc = extract_raw_name_cache(name_cache)?;
     let source = source_name.to_owned();

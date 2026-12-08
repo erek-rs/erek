@@ -13,7 +13,7 @@ use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::reactive::{
     CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, channel_sym, is_context_sym,
-    is_domain_sym, matches_channel_sym,
+    is_domain_sym, is_scoped_param_sym, matches_channel_sym,
 };
 
 use super::TaintProblem;
@@ -107,6 +107,8 @@ impl<'m> TaintProblem<'m> {
                     self.collect_raw_channel_write_sites(any, &mut out);
                 }
             }
+        } else if is_scoped_param_sym(want) {
+            self.collect_raw_channel_write_sites(want, &mut out);
         } else {
             self.collect_raw_channel_write_sites(want, &mut out);
             if is_context_sym(want) && self.reactive.has_dynamic_context_writer {
@@ -154,6 +156,8 @@ impl<'m> TaintProblem<'m> {
                     } else {
                         check_sym(want) || (self.reactive.has_dynamic_writer(dom) && check_sym(any))
                     }
+                } else if is_scoped_param_sym(want) {
+                    check_sym(want)
                 } else {
                     check_sym(want)
                         || (is_context_sym(want)
@@ -460,7 +464,7 @@ impl<'m> TaintProblem<'m> {
             for &(csym, val_v) in writes {
                 if self.operand_matches_fact(val_v, fact, call) {
                     out.emit(Fact::of(fact.rebased(TaintBase::Global(csym))));
-                } else if is_context_sym(csym) {
+                } else if is_context_sym(csym) || is_scoped_param_sym(csym) {
                     let pv = peel_movs(self.module, val_v);
                     if let Some(ValueDef::Inst(liid)) = self.module.value(pv).map(|v| v.def)
                         && let Some(Op::LoadProp { object, name }) =
@@ -621,11 +625,11 @@ impl<'m> TaintProblem<'m> {
             return Some(m);
         }
         if let Some(fe) = self.reactive.foreach_update_at(iid) {
-            let any_esc_item = fe
+            let any_esc_elem = fe
                 .gen_funcs
                 .iter()
                 .any(|&gf| (func_esc_mask.get(gf.index()).copied().unwrap_or(u16::MAX) & 2) != 0);
-            return Some(if any_esc_item { mask_of(fe.arr) } else { 0 });
+            return Some(if any_esc_elem { mask_of(fe.arr) } else { 0 });
         }
         if let Some(lf) = self.reactive.lazy_create_at(iid) {
             let any_esc_ds = lf
@@ -769,7 +773,7 @@ impl<'m> TaintProblem<'m> {
                 if !uses.contains(&val_v) {
                     uses.push(val_v);
                 }
-                if is_context_sym(csym) {
+                if is_context_sym(csym) || is_scoped_param_sym(csym) {
                     let pv = peel_movs_fast(self.module, val_v);
                     if let Some(ValueDef::Inst(liid)) = self.module.value(pv).map(|v| v.def)
                         && let Some(Op::LoadProp { object, .. }) =
@@ -829,7 +833,7 @@ impl<'m> TaintProblem<'m> {
                         let pval = peel_movs_fast(module, val_v);
                         val_v == v
                             || pval == pv
-                            || (is_context_sym(csym)
+                            || ((is_context_sym(csym) || is_scoped_param_sym(csym))
                                 && matches!(
                                     module.value(pval).map(|val| val.def),
                                     Some(ValueDef::Inst(liid))
@@ -841,6 +845,19 @@ impl<'m> TaintProblem<'m> {
                                 ))
                     })
                 })
+    }
+
+    #[inline]
+    fn prepend_wrap_field(&self, wrap_field: Option<Sym>, elem_fields: &FieldChain) -> FieldChain {
+        let Some(wf) = wrap_field else {
+            return elem_fields.clone();
+        };
+        let cap = self.cap();
+        let mut chain = FieldChain::new().pushed(FieldKey::Named(wf), cap);
+        for &k in elem_fields.elements() {
+            chain = chain.pushed(k, cap);
+        }
+        chain
     }
 
     pub(super) fn try_reactive_view_call_flow(
@@ -1006,14 +1023,17 @@ impl<'m> TaintProblem<'m> {
                     out.pass_through();
                 }
                 if let TaintBase::Heap(sites) = fact.base {
-                    if self.heap_may_reach(sites, fe.arr, call) {
-                        if let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex) {
-                            emit_formal_zero(fd, binding, fact.with_fields(rest), out);
-                        }
-                    } else if let Some(elem_s) = sites.site()
+                    if self.heap_may_reach(sites, fe.arr, call)
+                        && let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex)
+                    {
+                        let fields = self.prepend_wrap_field(fe.wrap_field, &rest);
+                        emit_formal_zero(fd, binding, fact.with_fields(fields), out);
+                    }
+                    if let Some(elem_s) = sites.site()
                         && self.summary_container_reaches(elem_s, fe.arr, call, true)
                     {
-                        emit_formal_zero(fd, binding, fact.clone(), out);
+                        let fields = self.prepend_wrap_field(fe.wrap_field, &fact.fields);
+                        emit_formal_zero(fd, binding, fact.with_fields(fields), out);
                     }
                 }
                 return true;
@@ -1022,7 +1042,8 @@ impl<'m> TaintProblem<'m> {
                 && self.local_alias_evidence(*lv, fe.arr, call)
                 && let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex)
             {
-                emit_formal_zero(fd, binding, fact.with_fields(rest), out);
+                let fields = self.prepend_wrap_field(fe.wrap_field, &rest);
+                emit_formal_zero(fd, binding, fact.with_fields(fields), out);
             }
             return true;
         }

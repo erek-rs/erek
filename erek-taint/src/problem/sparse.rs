@@ -14,7 +14,8 @@ use erek_ir::{
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::names::{call_base_value, peel_movs_fast, resolve_namespace_classes_cached};
 use crate::reactive::{
-    ChannelDomain, LAZY_BRIDGE_VAL_TAG, channel_domain_of_sym, is_context_sym, matches_channel_sym,
+    ChannelDomain, LAZY_BRIDGE_VAL_TAG, channel_domain_of_sym, is_context_sym, is_scoped_param_sym,
+    matches_channel_sym,
 };
 
 use super::indexes::is_global_object;
@@ -155,6 +156,7 @@ pub(super) struct FuncSparseIndex {
     pub(super) global_by_sym: DetHashMap<Sym, Box<[InstId]>>,
     pub(super) dyn_global_insts: Box<[InstId]>,
     pub(super) reactive_channel_insts: Box<[(InstId, Sym)]>,
+    has_scoped_param_channel_inst: bool,
     has_context_channel_inst: bool,
     has_domain_channel_inst: [bool; ChannelDomain::COUNT],
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), Box<[InstId]>>,
@@ -212,7 +214,9 @@ impl FuncSparseIndex {
 
     #[inline]
     fn has_channel_domain_inst(&self, sym: Sym) -> bool {
-        if is_context_sym(sym) {
+        if is_scoped_param_sym(sym) {
+            self.has_scoped_param_channel_inst
+        } else if is_context_sym(sym) {
             self.has_context_channel_inst
         } else if let Some(dom) = channel_domain_of_sym(sym) {
             self.has_domain_channel_inst[dom.idx()]
@@ -371,6 +375,7 @@ impl<'m> TaintProblem<'m> {
                 global_by_sym: DetHashMap::default(),
                 dyn_global_insts: Box::new([]),
                 reactive_channel_insts: Box::new([]),
+                has_scoped_param_channel_inst: false,
                 has_context_channel_inst: false,
                 has_domain_channel_inst: [false; ChannelDomain::COUNT],
                 modvar_by_slot: DetHashMap::default(),
@@ -958,10 +963,13 @@ impl<'m> TaintProblem<'m> {
         dyn_global_insts.dedup();
         reactive_channel_insts.sort_by_key(|&(iid, sym)| (iid, sym.raw()));
         reactive_channel_insts.dedup();
+        let mut has_scoped_param_channel_inst = false;
         let mut has_context_channel_inst = false;
         let mut has_domain_channel_inst = [false; ChannelDomain::COUNT];
         for &(_, s) in &reactive_channel_insts {
-            if is_context_sym(s) {
+            if is_scoped_param_sym(s) {
+                has_scoped_param_channel_inst = true;
+            } else if is_context_sym(s) {
                 has_context_channel_inst = true;
             } else if let Some(dom) = channel_domain_of_sym(s) {
                 has_domain_channel_inst[dom.idx()] = true;
@@ -1026,6 +1034,7 @@ impl<'m> TaintProblem<'m> {
             global_by_sym: finalize_inst_map(raw_global_by_sym),
             dyn_global_insts: dyn_global_insts.into_boxed_slice(),
             reactive_channel_insts: reactive_channel_insts.into_boxed_slice(),
+            has_scoped_param_channel_inst,
             has_context_channel_inst,
             has_domain_channel_inst,
             modvar_by_slot: finalize_inst_map(raw_modvar_by_slot),
@@ -2048,7 +2057,7 @@ impl<'m> TaintProblem<'m> {
                 if self.operand_matches_fact(val_v, tf, call) {
                     return true;
                 }
-                if is_context_sym(csym) {
+                if is_context_sym(csym) || is_scoped_param_sym(csym) {
                     let pv = peel_movs_fast(module, val_v);
                     if let Some(ValueDef::Inst(liid)) = module.value(pv).map(|v| v.def)
                         && let Some(Op::LoadProp { object, .. }) = module.inst(liid).map(|i| &i.op)

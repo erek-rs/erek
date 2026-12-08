@@ -25,6 +25,16 @@ pub enum Leaf {
         /// The rest binding.
         rest: String,
     },
+    /// `const/let {k0, k1: t1, …} = obj` — multi-field object destructuring
+    /// fold output (`Issue #35` Wave 2B).
+    ObjDestructure {
+        /// `let` (`true`) vs `const` (`false`).
+        mutable: bool,
+        /// `(property_key, target_binding)` pairs in evaluation order.
+        keys: Vec<(String, String)>,
+        /// The destructured source expression.
+        obj: Expr,
+    },
     /// A synthetic `let`/`const` declaration (no SSA provenance).
     Decl {
         /// Binding name (legalized).

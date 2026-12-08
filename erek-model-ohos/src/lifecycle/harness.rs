@@ -64,13 +64,18 @@ const EXTENSION_TEARDOWN: &[(&str, bool, usize)] = &[("onDestroy", false, 0)];
 const ARKUI_CREATE: &[&str] = &["aboutToAppear"];
 
 /// Steady-state render/page hooks dispatched inside `while (*)` on ArkUI
-/// `ViewPU` / `View` instances (`D3`, `#94`).
+/// `ViewPU` / `View` / `ViewV2` instances (`D3`, `#94`).
 const ARKUI_STEADY: &[&str] = &[
     "onPageShow",
     "initialRender",
+    "initialRenderView",
     "build",
+    "onDidBuild",
     "rerender",
     "updateStateVars",
+    "aboutToReuse",
+    "resetStateVarsOnReuse",
+    "onWillApplyTheme",
     "onBackPress",
     "onPageHide",
 ];
@@ -108,7 +113,7 @@ pub fn plan_ohos_entry_model(
             OhosComponentKind::Ability | OhosComponentKind::ExtensionAbility
         )
     });
-    let (shared_preamble, pre_intern_syms) = if has_ability {
+    let (shared_preamble, mut pre_intern_syms) = if has_ability {
         (
             vec![
                 SharedPreambleInit::GlobalLoad(OHOS_WANT_GLOBAL),
@@ -119,6 +124,60 @@ pub fn plan_ohos_entry_model(
     } else {
         (Vec::new(), Vec::new())
     };
+    if module.sym.get("Repeat").is_some() {
+        pre_intern_syms.push("item");
+    }
+
+    let monitor_names_by_ctor =
+        if module.sym.get("Monitor").is_some() || module.sym.get("SyncMonitor").is_some() {
+            let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
+            let scan = crate::reactive::arkui_v2::scan_arkui_v2(module, links, &lex_env);
+            let mut by_ctor: std::collections::BTreeMap<
+                erek_ir::FuncId,
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
+            for (&cls_site, specs) in &scan.monitor_methods_by_class {
+                let Some(erek_ir::Op::DefineClass(cls) | erek_ir::Op::DefineSendableClass(cls)) =
+                    module.inst(cls_site).map(|i| &i.op)
+                else {
+                    continue;
+                };
+                let resolved = scan.resolved_monitor_funcs(module, cls_site);
+                let dst = by_ctor.entry(cls.ctor).or_default();
+                for spec in specs {
+                    let Some(mname) = module.sym.resolve(spec.method_sym) else {
+                        continue;
+                    };
+                    let watches_context_prop = spec.watched_paths.iter().any(|path| {
+                        path.first().is_some_and(|&seg0| {
+                            scan.v2_context_props.iter().any(|cp| {
+                                cp.cls_site == cls_site
+                                    && crate::reactive::arkui_v2::monitor_seg_matches(
+                                        module,
+                                        cp.prop_sym,
+                                        seg0,
+                                    )
+                            })
+                        })
+                    });
+                    let all_lowered = !resolved.is_empty()
+                        && resolved
+                            .iter()
+                            .filter(|&&(msym, _)| msym == spec.method_sym)
+                            .all(|&(_, mfid)| {
+                                let synth_name =
+                                    format!("__erek_v2_mon${}${}", cls_site.index(), mfid.index());
+                                module.sym.get(&synth_name).is_some()
+                            });
+                    if !all_lowered || watches_context_prop {
+                        dst.insert(mname.to_owned());
+                    }
+                }
+            }
+            by_ctor
+        } else {
+            std::collections::BTreeMap::new()
+        };
 
     let mut components = Vec::with_capacity(discovered.len());
     for comp in discovered {
@@ -254,8 +313,11 @@ pub fn plan_ohos_entry_model(
                     {
                         continue;
                     }
+                    let is_monitor = monitor_names_by_ctor
+                        .get(&comp.ctor)
+                        .is_some_and(|set| set.contains(s));
                     for &mfid in fids {
-                        if func_calls_observe(module, mfid) {
+                        if is_monitor || func_calls_observe(module, mfid) {
                             steady_calls.push(LifecycleHookCall {
                                 func: mfid,
                                 args: Vec::new(),

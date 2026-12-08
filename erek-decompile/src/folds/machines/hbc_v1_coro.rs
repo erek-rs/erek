@@ -1507,6 +1507,12 @@ fn nodes_use_name(nodes: &[SNode], name: &str) -> bool {
                                     return true;
                                 }
                             }
+                            Leaf::ObjDestructure { obj, keys, .. } => {
+                                if keys.iter().any(|(_, t)| t == name) || expr_uses_ident(obj, name)
+                                {
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
@@ -2107,7 +2113,9 @@ fn update_closure_kinds_in_leaf(leaf: &mut Leaf, kind_updates: &BTreeMap<FuncId,
             }
             _ => {}
         },
-        Leaf::Destructure { obj, .. } => update_closure_kinds_in_expr(obj, kind_updates),
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+            update_closure_kinds_in_expr(obj, kind_updates);
+        }
         Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {
             update_closure_kinds_in_expr(v, kind_updates);
         }
@@ -2163,6 +2171,13 @@ fn has_top_scope_decl_collision(nodes: &[SNode], params: &[String], hidden_param
                     if hoisted.contains(rest) || !seen_let.insert(rest.clone()) {
                         return true;
                     }
+                    for (_, t) in keys {
+                        if hoisted.contains(t) || !seen_let.insert(t.clone()) {
+                            return true;
+                        }
+                    }
+                }
+                Leaf::ObjDestructure { keys, .. } => {
                     for (_, t) in keys {
                         if hoisted.contains(t) || !seen_let.insert(t.clone()) {
                             return true;

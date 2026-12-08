@@ -88,9 +88,8 @@ fn g01_tdz_guard_names_slot() {
     let got = decompiled(&m);
     let want = r#"let moduleVar;
 function foo() {
-  const moduleVar$1 = moduleVar;
   /* elided ThrowUndefinedIfHoleWithName: TDZ guard (compile-time name); emitted source has no TDZ-hole reads (§5 row 60) */
-  return moduleVar$1;
+  return moduleVar;
 }
 function func_main_0() {
   moduleVar = 1.0;
@@ -218,9 +217,8 @@ function func_main_0() {
     }
   }
   Box = Box$1;
-  const answer$1 = answer;
   /* elided ThrowUndefinedIfHoleWithName: TDZ guard (compile-time name); emitted source has no TDZ-hole reads (§5 row 60) */
-  return answer$1;
+  return answer;
 }
 export { Box as default };
 export { add };
@@ -282,9 +280,8 @@ fn g03_conflicting_names_fall_back() {
     let want = r#"let m0;
 function func_main_0() {
   /* elided ThrowUndefinedIfHoleWithName: TDZ guard (compile-time name); emitted source has no TDZ-hole reads (§5 row 60) */
-  const m0$1 = m0;
   /* elided ThrowUndefinedIfHoleWithName: TDZ guard (compile-time name); emitted source has no TDZ-hole reads (§5 row 60) */
-  return m0$1;
+  return m0;
 }
 export { alpha };
 "#;

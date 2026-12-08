@@ -31,39 +31,22 @@ pub(super) struct IndexedViewSdkCalls {
     pub(super) view_method_loads: HashMap<InstId, ValueId>,
 }
 
-/// Whether `name` is one of the 15 pure void/primitive ArkUI `ViewPU` / `ViewV2`
+/// Whether `name` is one of the pure void/primitive ArkUI `ViewPU` / `ViewV2`
 /// SDK bookkeeping methods.
+#[inline]
 pub(super) fn is_view_bookkeeping_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "finalizeConstruction"
-            | "updateDirtyElements"
-            | "id__"
-            | "aboutToBeDeletedInternal"
-            | "purgeDependencyOnElmtId"
-            | "purgeVariableDependenciesOnElmtId"
-            | "markStatic"
-            | "rerender"
-            | "getUniqueId"
-            | "isFirstRender"
-            | "aboutToReuseInternal"
-            | "aboutToRecycleInternal"
-            | "recycleSelf"
-            | "resetStateVarsOnReuse"
-            | "__mkRepeatAPI"
-    )
+    crate::generated::arkui_tables::is_arkui_view_bookkeeping_method(name)
 }
 
 /// Whether `name` is an ArkUI `ViewPU` / `View` / `ViewV2` / `BaseCustomDialog`
 /// lifecycle/render method invoked by ACE Engine on mounted child components,
 /// returning `Some(takes_params_obj)`.
+#[inline]
 pub(super) fn classify_view_lifecycle_method_name(name: &str) -> Option<bool> {
-    match name {
-        "updateStateVars" | "aboutToReuse" => Some(true),
-        "aboutToAppear" | "onPageShow" | "initialRender" | "build" | "rerender" | "onBackPress"
-        | "onPageHide" | "aboutToDisappear" | "aboutToBeDeleted" => Some(false),
-        _ => None,
+    if name == "initialRenderView" {
+        return Some(false);
     }
+    crate::generated::arkui_tables::classify_arkui_view_lifecycle_method(name)
 }
 
 /// Whether `name` is one of the 21 OpenHarmony Stage/FA SDK lifecycle base
@@ -98,22 +81,20 @@ pub(super) fn is_ohos_lifecycle_sdk_base_name(name: &str) -> bool {
 /// Whether `name` is a native ArkUI or OHOS lifecycle class/wrapper/decorator/singleton
 /// symbol injected by ACE Engine / ArkRuntime (shadowed only by explicit global writes to `name`).
 pub(super) fn is_arkui_core_global_ident(name: &str) -> bool {
-    matches!(
-        name,
-        "ViewPU"
-            | "View"
-            | "ViewV2"
-            | "BaseCustomDialog"
-            | "Observed"
-            | "ObservedV2"
-            | "ObservedObject"
-            | "SubscriberManager"
-            | "AppStorage"
-            | "LocalStorage"
-            | "loadDocument"
-            | "registerNamedRoute"
-    ) || is_ohos_lifecycle_sdk_base_name(name)
+    crate::generated::arkui_tables::classify_arkui_view_base(name).is_some()
+        || crate::generated::arkui_tables::is_arkui_state_mgmt_v2_global(name)
+        || crate::generated::arkui_tables::classify_arkui_decorator_ident(name).is_some()
         || classify_wrapper_ctor_name(name).is_some()
+        || is_ohos_lifecycle_sdk_base_name(name)
+        || matches!(
+            name,
+            "ObservedObject"
+                | "SubscriberManager"
+                | "AppStorage"
+                | "LocalStorage"
+                | "loadDocument"
+                | "registerNamedRoute"
+        )
 }
 
 pub(super) fn view_hierarchy_defines_member_in(
@@ -190,13 +171,14 @@ pub(super) fn index_view_sdk_member_calls(
     view_class_sites: &HashSet<InstId>,
     view_related_funcs: &HashSet<FuncId>,
     view_inst_func_owners: &HashMap<FuncId, Vec<InstId>>,
+    val_cls: &HashMap<ValueId, Vec<InstId>>,
     class_super_site: &HashMap<InstId, InstId>,
     own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
     bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
     accessor_lookup: &AccessorLookup,
 ) -> IndexedViewSdkCalls {
     let mut out = IndexedViewSdkCalls::default();
-    if view_class_sites.is_empty() || view_related_funcs.is_empty() {
+    if view_class_sites.is_empty() {
         return out;
     }
 
@@ -208,15 +190,75 @@ pub(super) fn index_view_sdk_member_calls(
         }
     }
 
-    let view_this_vals =
-        compute_view_this_vals(module, lex_env, view_related_funcs, view_inst_func_owners);
+    let mut view_this_vals = if view_related_funcs.is_empty() {
+        HashMap::new()
+    } else {
+        compute_view_this_vals(module, lex_env, view_related_funcs, view_inst_func_owners)
+    };
+
+    // Also track freshly constructed `new ChildView(...)` instances (e.g. `const c = new ChildV2();`
+    // followed by `c.initParam("k", v)` / `c.finalizeConstruction()` inside parent render closures
+    // or `@Builder` helpers).
+    let mut funcs_with_new_view: HashSet<FuncId> = HashSet::new();
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.blocks.is_empty() {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Call {
+                        callee,
+                        kind: CallKind::New,
+                        ..
+                    } => {
+                        let pcal = peel_movs(module, *callee);
+                        if let Some(r) = inst.result
+                            && let Some(cs) = val_cls.get(callee).or_else(|| val_cls.get(&pcal))
+                            && !cs.is_empty()
+                            && cs.iter().all(|c| view_class_sites.contains(c))
+                        {
+                            funcs_with_new_view.insert(fid);
+                            let dst = view_this_vals.entry(r).or_default();
+                            for &c in cs {
+                                if !dst.contains(&c) && dst.len() < 16 {
+                                    dst.push(c);
+                                }
+                            }
+                        }
+                    }
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if funcs_with_new_view.contains(&fid)
+                            && let Some(r) = inst.result
+                            && let Some(cs) = view_this_vals.get(src).cloned()
+                        {
+                            let dst = view_this_vals.entry(r).or_default();
+                            for c in cs {
+                                if !dst.contains(&c) && dst.len() < 16 {
+                                    dst.push(c);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
         }
         let fid = FuncId::new(fi as u32);
-        if !view_related_funcs.contains(&fid) {
+        if !view_related_funcs.contains(&fid) && !funcs_with_new_view.contains(&fid) {
             continue;
         }
         for &b in &fd.blocks {
@@ -310,6 +352,16 @@ pub(super) fn index_view_sdk_member_calls(
                             ViewRenderCall::ObserveComponent {
                                 cb: args[0],
                                 view_class: args.get(1).copied(),
+                            },
+                        );
+                        out.view_method_loads.insert(load_iid, recv);
+                    }
+                    "observeRecycleComponentCreation" if args.len() >= 2 => {
+                        out.view_render_calls.insert(
+                            iid,
+                            ViewRenderCall::ObserveComponent {
+                                cb: args[1],
+                                view_class: None,
                             },
                         );
                         out.view_method_loads.insert(load_iid, recv);
@@ -658,24 +710,14 @@ pub(super) fn classify_confirmed_storage_recv(
 }
 
 pub(super) fn classify_wrapper_ctor_name(name: &str) -> Option<ReactiveWrapperKind> {
-    match name {
-        "ObservedPropertySimplePU"
-        | "ObservedPropertyObjectPU"
-        | "ObservedPropertySimple"
-        | "ObservedPropertyObject"
-        | "ObservedPropertyAbstractPU" => Some(ReactiveWrapperKind::ObservedLocal),
-        "SynchedPropertySimpleOneWayPU"
-        | "SynchedPropertyObjectOneWayPU"
-        | "SynchedPropertySimpleOneWay"
-        | "SynchedPropertyObjectOneWay" => Some(ReactiveWrapperKind::SynchedOneWay),
-        "SynchedPropertySimpleTwoWayPU"
-        | "SynchedPropertyObjectTwoWayPU"
-        | "SynchedPropertySimpleTwoWay"
-        | "SynchedPropertyObjectTwoWay" => Some(ReactiveWrapperKind::SynchedTwoWay),
-        "SynchedPropertyNesedObjectPU" | "SynchedPropertyNestedObjectPU" => {
-            Some(ReactiveWrapperKind::SynchedObjectLink)
+    use crate::generated::arkui_tables::{ArkUiV1WrapperKind, classify_arkui_v1_wrapper};
+    match classify_arkui_v1_wrapper(name)? {
+        ArkUiV1WrapperKind::State | ArkUiV1WrapperKind::Abstract => {
+            Some(ReactiveWrapperKind::ObservedLocal)
         }
-        _ => None,
+        ArkUiV1WrapperKind::Prop => Some(ReactiveWrapperKind::SynchedOneWay),
+        ArkUiV1WrapperKind::Link => Some(ReactiveWrapperKind::SynchedTwoWay),
+        ArkUiV1WrapperKind::ObjectLink => Some(ReactiveWrapperKind::SynchedObjectLink),
     }
 }
 
@@ -810,10 +852,5 @@ pub(super) fn is_view_prototype_val(
             in_func,
             *object,
         )
-        .is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "ViewPU" | "View" | "ViewV2" | "BaseCustomDialog"
-            )
-        })
+        .is_some_and(|s| crate::generated::arkui_tables::classify_arkui_view_base(&s).is_some())
 }

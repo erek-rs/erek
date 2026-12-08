@@ -127,13 +127,7 @@ fn s01_diamond_phi() {
     emit_void(&mut m, b3, Op::Return { value: Some(phi) });
 
     let want = r#"function f(p1) {
-  if (p1) {
-    v5 = 2.0;
-  } else {
-    v5 = 3.0;
-  }
-  var v5; /* phi */
-  return v5;
+  return p1 ? 2.0 : 3.0;
 }
 "#;
     assert_eq!(decompiled(&m), want);
@@ -916,8 +910,7 @@ fn s14_object_literal_fold() {
     emit_void(&mut m, b, Op::Return { value: Some(obj) });
 
     let want = r#"function f(p1) {
-  const v2 = {a: 1.0, ...p1};
-  return v2;
+  return {a: 1.0, ...p1};
 }
 "#;
     assert_eq!(decompiled(&m), want);
@@ -958,8 +951,7 @@ fn s15_array_literal_fold() {
     emit_void(&mut m, b, Op::Return { value: Some(arr) });
 
     let want = r#"function f(p1) {
-  const v2 = [1.0, ...p1];
-  return v2;
+  return [1.0, ...p1];
 }
 "#;
     assert_eq!(decompiled(&m), want);
@@ -1148,7 +1140,7 @@ fn s19_yield_await() {
     assert!(got.contains("function* gen(p1) {"), "gen:\n{got}");
     assert!(got.contains("const v3 = yield 1.0;"), "yield:\n{got}");
     assert!(got.contains("async function af(p1) {"), "async:\n{got}");
-    assert!(got.contains("const v6 = await p1;"), "await:\n{got}");
+    assert!(got.contains("return await p1;"), "await:\n{got}");
 }
 
 /// s20 — cross-arm fold, terminal shared tail (leaf level): the

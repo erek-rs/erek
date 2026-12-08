@@ -1905,7 +1905,10 @@ impl<'m> TaintProblem<'m> {
                             break;
                         }
                         if let Some(fe) = self.reactive.foreach_update_at(call_iid) {
-                            if fe.gen_funcs.contains(&fid) && arg_idx == 1 {
+                            if fe.wrap_field.is_none()
+                                && fe.gen_funcs.contains(&fid)
+                                && arg_idx == 1
+                            {
                                 any_non_self_caller = true;
                                 continue;
                             }

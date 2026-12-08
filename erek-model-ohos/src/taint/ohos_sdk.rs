@@ -96,7 +96,7 @@ pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
 
 #[inline]
 pub(super) fn is_arkui_view_sdk_base_name(name: &str) -> bool {
-    matches!(name, "ViewPU" | "View" | "ViewV2" | "BaseCustomDialog")
+    crate::generated::arkui_tables::classify_arkui_view_base(name).is_some()
 }
 
 #[inline]
@@ -223,6 +223,22 @@ pub(super) fn is_storage_api_prop_name(name: &str) -> bool {
                 | "unsubscribeFromChangesOf"
                 | "aboutToBeDeleted"
         )
+}
+
+#[inline]
+pub(super) fn is_v2_storage_api_prop_name(name: &str) -> bool {
+    matches!(
+        name,
+        "prototype"
+            | "__proto__"
+            | "constructor"
+            | "connect"
+            | "globalConnect"
+            | "keys"
+            | "remove"
+            | "save"
+            | "notifyOnError"
+    )
 }
 
 #[inline]
@@ -467,13 +483,23 @@ pub(super) fn is_sdk_storage_ident<'m>(
         return None;
     };
     let match_arkui_global = |sym: Sym| -> Option<&'m str> {
-        match module.sym.resolve(sym) {
-            Some(
-                s @ ("AppStorage" | "LocalStorage" | "LazyForEach" | "ViewPU" | "ViewV2" | "View"
-                | "BaseCustomDialog" | "Context" | "SubscriberManager" | "Observed"
-                | "ObservedV2"),
-            ) => Some(s),
-            _ => None,
+        let s = module.sym.resolve(sym)?;
+        if is_arkui_view_sdk_base_name(s)
+            || crate::generated::arkui_tables::is_arkui_state_mgmt_v2_global(s)
+            || crate::generated::arkui_tables::classify_arkui_decorator_ident(s).is_some()
+            || matches!(
+                s,
+                "AppStorage"
+                    | "LocalStorage"
+                    | "LazyForEach"
+                    | "Context"
+                    | "SubscriberManager"
+                    | "ObservedObject"
+            )
+        {
+            Some(s)
+        } else {
+            None
         }
     };
     match &module.inst(iid)?.op {
@@ -568,20 +594,13 @@ pub(super) fn is_observed_get_raw_object(
     f_cid: ClassId,
     callee: ValueId,
 ) -> bool {
-    let Some((po, "GetRawObject")) = member_call_recv_and_name(module, callee, None) else {
+    let Some((po, mname)) = member_call_recv_and_name(module, callee, None) else {
         return false;
     };
-    let Some(ValueDef::Inst(oiid)) = module.value(po).map(|v| v.def) else {
-        return false;
+    let want_recv = match mname {
+        "GetRawObject" => "ObservedObject",
+        "makeObserved" | "getTarget" | "makeV1Observed" => "UIUtils",
+        _ => return false,
     };
-    match module.inst(oiid).map(|i| &i.op) {
-        Some(Op::TryGetGlobal { name: gname, .. }) => {
-            !global_stores.contains_key(gname)
-                && module.sym.resolve(*gname) == Some("ObservedObject")
-        }
-        Some(Op::LoadModuleVar { index, kind }) if !kind.is_local() => links
-            .external_load(f_cid, *index)
-            .is_some_and(|t| t.slots.is_empty() && t.namespace_classes.is_empty()),
-        _ => false,
-    }
+    is_sdk_storage_ident(module, links, global_stores, f_cid, po) == Some(want_recv)
 }

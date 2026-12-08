@@ -166,6 +166,8 @@ impl<'m> TestTaintInspector<'m> {
 mod ability_super_and_sealed;
 #[path = "taint_reactive_suite/ability_super_and_spread.rs"]
 mod ability_super_and_spread;
+#[path = "taint_reactive_suite/arkui_v2_reactive_and_store.rs"]
+mod arkui_v2_reactive_and_store;
 #[path = "taint_reactive_suite/arrow_listeners.rs"]
 mod arrow_listeners;
 #[path = "taint_reactive_suite/channels_and_harness.rs"]

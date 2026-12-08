@@ -1,7 +1,7 @@
 //! Built-in and reactive model
 //! non-mutating / non-escaping call classification for [`super::sealing`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use erek_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
@@ -86,12 +86,21 @@ pub(super) fn is_safe_view_render_class_arg(
     call_iid: InstId,
     v: ValueId,
 ) -> bool {
-    let Some(ViewRenderCall::ObserveComponent {
-        view_class: Some(vc),
-        ..
-    }) = reactive.view_render_call(call_iid)
-    else {
-        return false;
+    let vc = match reactive.view_render_call(call_iid) {
+        Some(ViewRenderCall::ObserveComponent {
+            view_class: Some(vc),
+            ..
+        }) => *vc,
+        Some(
+            ViewRenderCall::ObserveComponent {
+                view_class: None, ..
+            }
+            | ViewRenderCall::IfElseBranch { .. }
+            | ViewRenderCall::Callbacks { .. }
+            | ViewRenderCall::ForEachUpdate { .. }
+            | ViewRenderCall::ForEachWrappedUpdate { .. },
+        )
+        | None => return false,
     };
     let Some(Op::Call {
         callee, this, args, ..
@@ -99,7 +108,7 @@ pub(super) fn is_safe_view_render_class_arg(
     else {
         return false;
     };
-    *vc == v
+    vc == v
         && *callee != v
         && *this != Some(v)
         && args.iter().enumerate().all(|(i, &av)| av != v || i == 1)
@@ -231,9 +240,11 @@ pub(super) fn func_escaped_as_val_for_ret(
             .is_some_and(|fd| crate::module_link::is_singleton_init_func(module, fd))
 }
 
+pub(super) type CallerUsesMap = HashMap<ValueId, Vec<InstId>>;
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "borrows Pass-3 reactive and global/builtin shadowing state when checking caller result escape"
+    reason = "borrows Pass-3 reactive, global/builtin shadowing, and per-caller def-use cache state"
 )]
 pub(super) fn caller_escapes_call_result(
     module: &Module,
@@ -244,6 +255,7 @@ pub(super) fn caller_escapes_call_result(
     has_dyn_global_store: bool,
     caller_fn: FuncId,
     call_iid: InstId,
+    caller_uses_slot: &mut Option<CallerUsesMap>,
 ) -> bool {
     let Some(res_v) = module.inst(call_iid).and_then(|i| i.result) else {
         return false;
@@ -251,10 +263,39 @@ pub(super) fn caller_escapes_call_result(
     let Some(fd) = module.func(caller_fn) else {
         return true;
     };
+    let uses_of = caller_uses_slot.get_or_insert_with(|| {
+        let mut map: CallerUsesMap = HashMap::new();
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else {
+                continue;
+            };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                inst.op.for_each_operand(|ov| {
+                    let list = map.entry(ov).or_default();
+                    if list.last() != Some(&iid) {
+                        list.push(iid);
+                    }
+                });
+            }
+        }
+        map
+    });
+    if !uses_of.contains_key(&res_v) {
+        return false;
+    }
     let mut aliases: HashSet<ValueId> = HashSet::from([res_v]);
-    for &b in &fd.blocks {
-        let Some(bb) = module.block(b) else { continue };
-        for &iid in &bb.insts {
+    let mut alias_list: Vec<ValueId> = vec![res_v];
+    let mut cursor = 0;
+    while cursor < alias_list.len() {
+        let v = alias_list[cursor];
+        cursor += 1;
+        let Some(u_list) = uses_of.get(&v) else {
+            continue;
+        };
+        for &iid in u_list {
             if let Some(inst) = module.inst(iid)
                 && let Some(r) = inst.result
             {
@@ -263,15 +304,21 @@ pub(super) fn caller_escapes_call_result(
                     Op::Phi { entries } => entries.iter().any(|(_, inc)| aliases.contains(inc)),
                     _ => false,
                 };
-                if hit {
-                    aliases.insert(r);
+                if hit && aliases.insert(r) {
+                    alias_list.push(r);
                 }
             }
         }
     }
-    for &b in &fd.blocks {
-        let Some(bb) = module.block(b) else { continue };
-        for &iid in &bb.insts {
+    let mut seen_iid: HashSet<InstId> = HashSet::new();
+    for &av in &alias_list {
+        let Some(u_list) = uses_of.get(&av) else {
+            continue;
+        };
+        for &iid in u_list {
+            if !seen_iid.insert(iid) {
+                continue;
+            }
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
@@ -282,9 +329,6 @@ pub(super) fn caller_escapes_call_result(
                     args,
                     kind,
                 } => {
-                    if is_non_mutating_reactive_call(module, reactive, iid) {
-                        continue;
-                    }
                     let uses_res = aliases.contains(callee)
                         || this.is_some_and(|t| aliases.contains(&t))
                         || args.iter().any(|a| aliases.contains(a));
@@ -293,6 +337,7 @@ pub(super) fn caller_escapes_call_result(
                             .edge_at(iid)
                             .is_some_and(|e| e.resolution_complete)
                             || callgraph.callees_of_call_at(iid).is_empty())
+                        && !is_non_mutating_reactive_call(module, reactive, iid)
                         && !is_non_mutating_clean_builtin_call(
                             module,
                             global_written_syms,

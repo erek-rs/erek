@@ -344,7 +344,7 @@ fn leaf_exprs_mut(leaf: &mut Leaf) -> Vec<&mut Expr> {
                 .collect(),
             _ => Vec::new(),
         },
-        Leaf::Destructure { obj, .. } => vec![obj],
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => vec![obj],
         Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => vec![v],
         Leaf::Decl { value: None, .. } => Vec::new(),
     }

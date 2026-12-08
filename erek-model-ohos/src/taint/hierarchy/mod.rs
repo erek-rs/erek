@@ -5,11 +5,14 @@ mod queries;
 
 use std::collections::{HashMap, HashSet};
 
-use erek_analysis::dataflow::peel_movs;
+use erek_analysis::callgraph::ReactiveModelIndex;
+use erek_analysis::dataflow::{StaticLexEnvIndex, peel_movs};
+use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::{
     CallKind, ClassId, Const, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
-use erek_taint::platform::ReactiveTaintViewCtx;
+use erek_taint::oracle::Oracle;
+use erek_taint::platform::{ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
 
 use super::ohos_sdk::{
     SdkBaseKind, is_nullish_val, is_sdk_storage_ident, peel_movs_and_hole_checks,
@@ -18,24 +21,7 @@ use super::ohos_sdk::{
 
 #[inline]
 pub(super) fn is_view_bookkeeping_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "finalizeConstruction"
-            | "updateDirtyElements"
-            | "id__"
-            | "aboutToBeDeletedInternal"
-            | "purgeDependencyOnElmtId"
-            | "purgeVariableDependenciesOnElmtId"
-            | "markStatic"
-            | "rerender"
-            | "getUniqueId"
-            | "isFirstRender"
-            | "aboutToReuseInternal"
-            | "aboutToRecycleInternal"
-            | "recycleSelf"
-            | "resetStateVarsOnReuse"
-            | "__mkRepeatAPI"
-    )
+    crate::generated::arkui_tables::is_arkui_view_bookkeeping_method(name)
 }
 
 #[inline]
@@ -45,6 +31,7 @@ pub(super) fn is_modeled_sdk_view_method_name(name: &str) -> bool {
         "declareWatch"
             | "observeComponentCreation"
             | "observeComponentCreation2"
+            | "observeRecycleComponentCreation"
             | "ifElseBranchUpdateFunction"
             | "forEachUpdateFunction"
             | "initParam"
@@ -127,11 +114,57 @@ pub(super) struct LocalViewHierarchy {
     non_this_lex_slots: HashSet<(u32, u16)>,
 }
 
+pub(super) struct HierarchyBuildInputs<'a, 'm> {
+    pub(super) module: &'m Module,
+    pub(super) links: &'a ModuleLinkTable,
+    pub(super) static_lex_env: &'a StaticLexEnvIndex,
+    pub(super) reactive_model: Option<&'a ReactiveModelIndex>,
+    pub(super) oracle: &'a Oracle<'m>,
+    pub(super) global_stores: &'a HashMap<Sym, Vec<ValueId>>,
+    pub(super) harness_func: Option<FuncId>,
+    pub(super) v2_scan: &'a crate::reactive::arkui_v2::ArkUiV2Scan,
+}
+
 impl LocalViewHierarchy {
-    pub(super) fn build(ctx: &ReactiveTaintViewCtx<'_, '_>) -> Self {
-        let module = ctx.module();
-        let links = ctx.links();
-        let lex_env = ctx.static_lex_env();
+    pub(super) fn build(
+        ctx: &ReactiveTaintViewCtx<'_, '_>,
+        v2_scan: &crate::reactive::arkui_v2::ArkUiV2Scan,
+    ) -> Self {
+        let oracle = ctx.oracle();
+        Self::build_with_inputs(&HierarchyBuildInputs {
+            module: ctx.module(),
+            links: ctx.links(),
+            static_lex_env: ctx.static_lex_env(),
+            reactive_model: ctx.reactive_model(),
+            oracle: &oracle,
+            global_stores: ctx.global_stores(),
+            harness_func: ctx.harness_func(),
+            v2_scan,
+        })
+    }
+
+    pub(super) fn build_for_pass1(
+        ctx: &ReactiveTaintBuildCtx<'_>,
+        v2_scan: &crate::reactive::arkui_v2::ArkUiV2Scan,
+    ) -> Self {
+        Self::build_with_inputs(&HierarchyBuildInputs {
+            module: ctx.module,
+            links: ctx.links,
+            static_lex_env: ctx.static_lex_env,
+            reactive_model: Some(ctx.reactive_model),
+            oracle: ctx.oracle,
+            global_stores: ctx.global_stores,
+            harness_func: ctx.harness_func,
+            v2_scan,
+        })
+    }
+
+    fn build_with_inputs(inputs: &HierarchyBuildInputs<'_, '_>) -> Self {
+        let module = inputs.module;
+        let links = inputs.links;
+        let lex_env = inputs.static_lex_env;
+        let global_stores = inputs.global_stores;
+        let harness_func = inputs.harness_func;
 
         let mut class_sites_ordered: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
         let mut ctor_to_class_site: HashMap<FuncId, InstId> = HashMap::new();
@@ -146,7 +179,7 @@ impl LocalViewHierarchy {
 
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if Some(fid) == ctx.harness_func() || fd.blocks.is_empty() {
+            if Some(fid) == harness_func || fd.blocks.is_empty() {
                 continue;
             }
             let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
@@ -158,7 +191,7 @@ impl LocalViewHierarchy {
                     };
                     if let Some(r) = inst.result
                         && let Some(sk) =
-                            resolve_sdk_base_kind(module, links, ctx.global_stores(), f_cid, r)
+                            resolve_sdk_base_kind(module, links, global_stores, f_cid, r)
                     {
                         val_sdk.insert(r, Some(sk));
                     }
@@ -207,13 +240,7 @@ impl LocalViewHierarchy {
                             ..
                         } if args.len() == 1 => {
                             if matches!(
-                                is_sdk_storage_ident(
-                                    module,
-                                    links,
-                                    ctx.global_stores(),
-                                    f_cid,
-                                    *callee,
-                                ),
+                                is_sdk_storage_ident(module, links, global_stores, f_cid, *callee,),
                                 Some("Observed" | "ObservedV2")
                             ) {
                                 observed_calls.insert(iid);
@@ -459,8 +486,18 @@ impl LocalViewHierarchy {
             }
         }
 
-        let mut view_class_sites: HashSet<InstId> = HashSet::new();
-        let mut sdk_base_class_sites: HashSet<InstId> = HashSet::new();
+        let v2_scan = inputs.v2_scan;
+        for (v, sites) in &v2_scan.val_cls {
+            let dst = val_cls.entry(*v).or_default();
+            for &s in sites {
+                push_site(dst, s);
+            }
+        }
+
+        let mut view_class_sites: HashSet<InstId> =
+            v2_scan.view_decorated_classes.iter().copied().collect();
+        let mut sdk_base_class_sites: HashSet<InstId> =
+            v2_scan.view_decorated_classes.iter().copied().collect();
         let mut direct_sdk_base_classes: HashSet<InstId> = HashSet::new();
         let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
         let mut class_sub_sites: HashMap<InstId, Vec<InstId>> = HashMap::new();
@@ -478,7 +515,7 @@ impl LocalViewHierarchy {
                 .copied()
                 .flatten()
                 .or_else(|| val_sdk.get(&phv).copied().flatten())
-                .or_else(|| resolve_sdk_base_kind(module, links, ctx.global_stores(), f_cid, hv));
+                .or_else(|| resolve_sdk_base_kind(module, links, global_stores, f_cid, hv));
             if let Some(cs) = cls_cands
                 && !cs.is_empty()
             {
@@ -540,7 +577,7 @@ impl LocalViewHierarchy {
         }
 
         let mut bridged_prop_set: HashSet<(InstId, Sym)> = HashSet::new();
-        if let Some(pi) = ctx.reactive_model() {
+        if let Some(pi) = inputs.reactive_model {
             for &cs in &view_class_sites {
                 for br in pi.bridges_of_class(cs) {
                     bridged_prop_set.insert((cs, br.prop));
@@ -552,7 +589,7 @@ impl LocalViewHierarchy {
         let mut sdk_view_protos: HashSet<ValueId> = HashSet::new();
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if Some(fid) == ctx.harness_func() || fd.blocks.is_empty() {
+            if Some(fid) == harness_func || fd.blocks.is_empty() {
                 continue;
             }
             let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
@@ -581,7 +618,7 @@ impl LocalViewHierarchy {
                                         resolve_sdk_base_kind(
                                             module,
                                             links,
-                                            ctx.global_stores(),
+                                            global_stores,
                                             f_cid,
                                             *object,
                                         )
@@ -631,7 +668,7 @@ impl LocalViewHierarchy {
             non_this_lex_slots: HashSet::new(),
         };
         hier.populate_methods_and_this(
-            ctx,
+            inputs,
             &class_sites_ordered,
             &val_cls,
             &proto_to_cls,

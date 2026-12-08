@@ -4,6 +4,7 @@
 //! `LazyForEach` [`ReactiveModelIndex`] builder (`ADR-26` §3, `#109`).
 
 mod accessors;
+pub(crate) mod arkui_v2;
 mod observed;
 mod sdk;
 mod storage;
@@ -17,7 +18,7 @@ use erek_analysis::callgraph::reactive::{
     ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, DataSourceMethodKind, ReactiveModelIndex,
 };
 use erek_analysis::dataflow::const_strings::{is_nullish_val, peel_movs_and_hole_checks};
-use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
+use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
@@ -34,6 +35,33 @@ pub const OHOS_APP_STORAGE_CHANNEL: &str = "ohos.app_storage";
 
 /// Logical channel name for OpenHarmony `LocalStorage` in [`ChannelRegistry`].
 pub const OHOS_LOCAL_STORAGE_CHANNEL: &str = "ohos.local_storage";
+
+/// Logical channel identifier for OpenHarmony ArkUI V2 `AppStorageV2` / `PersistenceV2`
+/// (isolated in the top-reserved [`ChannelDomain`] slot disjoint from V1
+/// [`OHOS_APP_STORAGE_CHANNEL`] without shifting sequential [`ChannelRegistry`] slots).
+pub const OHOS_APP_STORAGE_V2_CHANNEL: &str = "ohos.app_storage_v2";
+
+/// Default top-reserved [`ChannelDomain`] (`slot 15`) for ArkUI V2
+/// `AppStorageV2` / `PersistenceV2`, preserving sequential `0..3`
+/// [`ChannelRegistry`] indices under `CompositePlatform([ohos, rn])` (`ADR-27`).
+pub(crate) const DEFAULT_V2_STORAGE_DOMAIN: ChannelDomain =
+    ChannelDomain::ALL[ChannelDomain::MAX_DOMAINS - 1];
+
+/// Select the highest [`ChannelDomain`] in [`ChannelDomain::ALL`] disjoint from both
+/// `channels.app_storage` and `channels.local_storage`.
+#[must_use]
+#[inline]
+pub(crate) const fn default_v2_storage_domain(channels: OhosChannelDomains) -> ChannelDomain {
+    let mut i = ChannelDomain::ALL.len();
+    while i > 0 {
+        i -= 1;
+        let cand = ChannelDomain::ALL[i];
+        if cand.raw() != channels.app_storage.raw() && cand.raw() != channels.local_storage.raw() {
+            return cand;
+        }
+    }
+    DEFAULT_V2_STORAGE_DOMAIN
+}
 
 /// Bound [`ChannelDomain`] slots for OpenHarmony `AppStorage` and `LocalStorage`
 /// (`ADR-27`, `#125`).
@@ -193,6 +221,25 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
     channels: OhosChannelDomains,
+    bridge_host: bool,
+) -> ReactiveModelIndex {
+    build_ohos_reactive_index_with_lex_env_and_all_channels(
+        module,
+        links,
+        lex_env,
+        channels,
+        default_v2_storage_domain(channels),
+        bridge_host,
+    )
+}
+
+#[must_use]
+pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
+    module: &Module,
+    links: &ModuleLinkTable,
+    lex_env: &StaticLexEnvIndex,
+    channels: OhosChannelDomains,
+    v2_dom: ChannelDomain,
     bridge_host: bool,
 ) -> ReactiveModelIndex {
     let mut global_written_syms: HashSet<Sym> = HashSet::new();
@@ -484,6 +531,17 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         }
     }
 
+    let v2_scan = arkui_v2::scan_arkui_v2(module, links, lex_env);
+    for &iid in &v2_scan.class_decorator_1arg_calls {
+        observed_decorator_calls.insert(iid);
+    }
+    for (v, sites) in &v2_scan.val_cls {
+        let dst = val_cls.entry(*v).or_default();
+        for &s in sites {
+            push_site(dst, s);
+        }
+    }
+
     let sdk_ident_carriers = build_sdk_ident_carriers(
         module,
         links,
@@ -495,7 +553,8 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
 
     // 2. Identify `ViewPU` / `View` / `ViewV2` / `BaseCustomDialog` and OHOS
     //    lifecycle SDK (`UIAbility` / `*ExtensionAbility` / `AbilityStage`) classes.
-    let mut view_class_sites: HashSet<InstId> = HashSet::new();
+    let mut view_class_sites: HashSet<InstId> =
+        v2_scan.view_decorated_classes.iter().copied().collect();
     let mut sdk_lifecycle_class_sites: HashSet<InstId> = HashSet::new();
     let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
     for &(cls_site, enc_fid, _ctor, heritage) in &class_sites_ordered {
@@ -520,12 +579,7 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
                     hv,
                 )
             })
-            .is_some_and(|s| {
-                matches!(
-                    s.as_str(),
-                    "ViewPU" | "View" | "ViewV2" | "BaseCustomDialog"
-                )
-            })
+            .is_some_and(|s| crate::generated::arkui_tables::classify_arkui_view_base(&s).is_some())
         {
             view_class_sites.insert(cls_site);
         } else if resolve_ohos_lifecycle_base_with_carriers(
@@ -565,6 +619,34 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         &class_super_site,
         &val_cls,
     );
+    for (&pv, &cs) in &v2_scan.proto_to_cls {
+        acc_state.proto_to_cls.entry(pv).or_insert(cs);
+    }
+    for acc in &v2_scan.define_property_accessors {
+        if let Some(att_iid) = acc.attach_inst {
+            acc_state.sealed_accessor_attach_insts.insert(att_iid);
+        }
+        acc_state.class_accessors.push(*acc);
+        if view_class_sites.contains(&acc.class_site) {
+            for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
+                acc_state.view_related_funcs.insert(fn_id);
+                if !acc.is_static {
+                    let list = acc_state.view_inst_func_owners.entry(fn_id).or_default();
+                    if !list.contains(&acc.class_site) && list.len() < 16 {
+                        list.push(acc.class_site);
+                    }
+                }
+            }
+        }
+    }
+    for &view_cs in &view_class_sites {
+        for (msym, mfid) in v2_scan.resolved_monitor_funcs(module, view_cs) {
+            let list = acc_state.view_lifecycle_methods.entry(view_cs).or_default();
+            if !list.iter().any(|&(s, f, _)| s == msym && f == mfid) {
+                list.push((msym, mfid, false));
+            }
+        }
+    }
     let mut wrap_state = scan_wrappers_and_ui_calls(
         module,
         links,
@@ -575,6 +657,14 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         channels,
         &mut acc_state,
     );
+    for (&iid, &arg_v) in &v2_scan.ui_utils_identity_calls {
+        wrap_state.get_raw_object_calls.insert(iid, arg_v);
+    }
+    for (&iid, &cls_v) in &v2_scan.tslib_class_decorate_2arg_calls {
+        wrap_state.get_raw_object_calls.insert(iid, cls_v);
+    }
+    let mut v2_safe_class_calls: HashSet<InstId> = v2_scan.decorator_bookkeeping_calls.clone();
+    v2_safe_class_calls.extend(v2_scan.v2_store_connects.keys().copied());
     let finalized = finalize_bridges_and_escaped_views(
         module,
         links,
@@ -587,6 +677,7 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         &class_super_site,
         &val_cls,
         &observed_decorator_calls,
+        &v2_safe_class_calls,
         &carrier_insts,
         channels,
         &mut acc_state,
@@ -623,24 +714,110 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
         accessor_lookup,
         escaped_view_classes,
         mut view_sdk,
-        sdk_and_storage,
+        mut sdk_and_storage,
     } = finalized;
     for (iid, rc) in static_view_render_calls {
         view_sdk.view_render_calls.entry(iid).or_insert(rc);
     }
-    let mut observed_classes: HashSet<InstId> = HashSet::new();
-    for &dec_iid in &observed_decorator_calls {
-        if let Some(Op::Call { args, .. }) = module.inst(dec_iid).map(|i| &i.op)
-            && let [arg0] = args.as_slice()
-        {
-            let pa0 = peel_movs(module, *arg0);
-            if let Some(cs) = val_cls.get(arg0).or_else(|| val_cls.get(&pa0)) {
-                for &c in cs {
-                    observed_classes.insert(c);
+    for &iid in &v2_scan.decorator_bookkeeping_calls {
+        view_sdk.view_this_bookkeeping_calls.insert(iid);
+    }
+    let item_sym = module.sym.get("item");
+    for (&iid, step) in &v2_scan.repeat_steps {
+        use self::arkui_v2::RepeatChainStep;
+        use erek_analysis::callgraph::reactive::ViewRenderCall;
+        match step {
+            RepeatChainStep::WrappedItem { arr, cb, .. } => {
+                let vrc = match item_sym {
+                    Some(wf) => ViewRenderCall::ForEachWrappedUpdate {
+                        arr: *arr,
+                        wrap_field: wf,
+                        generators: Box::new([*cb]),
+                    },
+                    None => ViewRenderCall::ObserveComponent {
+                        cb: *cb,
+                        view_class: None,
+                    },
+                };
+                view_sdk.view_render_calls.insert(iid, vrc);
+            }
+            RepeatChainStep::UnwrappedItem { arr, cb } => {
+                view_sdk.view_render_calls.insert(
+                    iid,
+                    ViewRenderCall::ForEachUpdate {
+                        arr: *arr,
+                        generators: Box::new([*cb]),
+                    },
+                );
+            }
+            RepeatChainStep::OnMove { cbs } => match cbs.as_slice() {
+                [] => {
+                    view_sdk.view_this_bookkeeping_calls.insert(iid);
                 }
+                [only_cb] => {
+                    view_sdk.view_render_calls.insert(
+                        iid,
+                        ViewRenderCall::ObserveComponent {
+                            cb: *only_cb,
+                            view_class: None,
+                        },
+                    );
+                }
+                _ => {
+                    view_sdk.view_render_calls.insert(
+                        iid,
+                        ViewRenderCall::Callbacks {
+                            cbs: cbs.clone().into_boxed_slice(),
+                        },
+                    );
+                }
+            },
+            RepeatChainStep::Bookkeeping => {
+                view_sdk.view_this_bookkeeping_calls.insert(iid);
             }
         }
     }
+    {
+        use erek_analysis::callgraph::reactive::ChannelApiCall;
+        for (&iid, spec) in &v2_scan.v2_store_connects {
+            if self::arkui_v2::is_generic_param_wrapper_connect(module, iid, spec) {
+                continue;
+            }
+            if spec.key.is_none() {
+                sdk_and_storage.has_any_dyn_storage_read[v2_dom.idx()] = true;
+            }
+            sdk_and_storage.storage_api_calls.insert(
+                iid,
+                ChannelApiCall::Read {
+                    domain: v2_dom,
+                    key: spec.key,
+                },
+            );
+        }
+        for (&iid, &(seed_fid, key_opt, seed_val)) in &v2_scan.v2_synthetic_store_seeds {
+            sdk::record_writer(&mut sdk_and_storage, v2_dom, seed_fid, key_opt);
+            sdk_and_storage.storage_api_calls.insert(
+                iid,
+                ChannelApiCall::Write {
+                    domain: v2_dom,
+                    key: key_opt,
+                    value: seed_val,
+                },
+            );
+        }
+        for (&iid, &is_keys) in &v2_scan.v2_store_aux_calls {
+            sdk_and_storage.storage_api_calls.insert(
+                iid,
+                if is_keys {
+                    ChannelApiCall::Keys
+                } else {
+                    ChannelApiCall::PrimitiveNoop
+                },
+            );
+        }
+    }
+    let observed_classes: HashSet<InstId> =
+        v2_scan.observed_model_classes.iter().copied().collect();
 
     let mut host_injected_inst_props: HashSet<Sym> = HashSet::new();
     let mut host_lifecycle_base_props: HashSet<Sym> = HashSet::new();
@@ -670,7 +847,12 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
     }
 
     let mut entry_set: BTreeSet<FuncId> = BTreeSet::new();
-    for comp in crate::lifecycle::discover_components(module, links, None) {
+    for comp in crate::lifecycle::discover_components_with_v2_views(
+        module,
+        links,
+        None,
+        Some(&v2_scan.view_decorated_classes),
+    ) {
         entry_set.insert(comp.ctor);
         for fids in comp.methods.values() {
             entry_set.extend(fids.iter().copied());

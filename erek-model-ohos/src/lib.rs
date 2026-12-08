@@ -45,9 +45,9 @@ pub use ohmurl::OHOS_SPECIFIER_POLICY;
 pub use ohmurl::{OhmUrl, OhmUrlKind};
 #[cfg(feature = "analysis")]
 pub use reactive::{
-    OHOS_APP_STORAGE_CHANNEL, OHOS_CHANNEL_CANARY_POLICY, OHOS_LOCAL_STORAGE_CHANNEL,
-    OhosChannelDomains, build_ohos_reactive_index, build_ohos_reactive_index_with_lex_env,
-    build_ohos_reactive_index_with_lex_env_and_channels,
+    OHOS_APP_STORAGE_CHANNEL, OHOS_APP_STORAGE_V2_CHANNEL, OHOS_CHANNEL_CANARY_POLICY,
+    OHOS_LOCAL_STORAGE_CHANNEL, OhosChannelDomains, build_ohos_reactive_index,
+    build_ohos_reactive_index_with_lex_env, build_ohos_reactive_index_with_lex_env_and_channels,
 };
 #[cfg(feature = "taint")]
 pub use taint::{

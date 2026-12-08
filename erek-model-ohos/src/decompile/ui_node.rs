@@ -2,6 +2,26 @@
 //! iterative `Clone`, `PartialEq`, `Eq`, `Debug`, and `Drop` implementations
 //! (`0` recursion).
 
+/// Non-recursive clause descriptor for [`UiNode::Repeat`].
+///
+/// Child [`UiNode`] lists for `.each(...)` and `.template(...)` clauses are
+/// stored in the owning [`UiNode::Repeat::bodies`] table and referenced by
+/// `body_idx` so [`RepeatClauseKind`] itself is completely non-recursive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RepeatClauseKind {
+    /// `.each((param) => { bodies[body_idx] })`
+    Each { param: String, body_idx: usize },
+    /// `.template(type_arg, (param) => { bodies[body_idx] }[, opts])`
+    Template {
+        type_arg: String,
+        param: String,
+        body_idx: usize,
+        opts: Option<String>,
+    },
+    /// `.key(args)`, `.templateId(args)`, `.virtualScroll(args)`, `.totalCount(args)`, `.onMove(args)`
+    Modifier { name: String, args: String },
+}
+
 /// Reconstructed declarative UI node inside `build()` or `@Builder`.
 pub(crate) enum UiNode {
     Component {
@@ -26,6 +46,11 @@ pub(crate) enum UiNode {
         idx_param: Option<String>,
         body: Vec<UiNode>,
         key_gen: Option<String>,
+    },
+    Repeat {
+        arr: String,
+        clauses: Vec<RepeatClauseKind>,
+        bodies: Vec<Vec<UiNode>>,
     },
     RawStmt(String),
 }
@@ -52,6 +77,11 @@ impl Clone for UiNode {
                 idx_param: Option<String>,
                 key_gen: Option<String>,
                 len: usize,
+            },
+            FinishRepeat {
+                arr: String,
+                clauses: Vec<RepeatClauseKind>,
+                body_lens: Vec<usize>,
             },
         }
         match self {
@@ -127,6 +157,23 @@ impl Clone for UiNode {
                             steps.push(Step::Eval(c));
                         }
                     }
+                    UiNode::Repeat {
+                        arr,
+                        clauses,
+                        bodies,
+                    } => {
+                        let body_lens = bodies.iter().map(Vec::len).collect();
+                        steps.push(Step::FinishRepeat {
+                            arr: arr.clone(),
+                            clauses: clauses.clone(),
+                            body_lens,
+                        });
+                        for b in bodies.iter().rev() {
+                            for c in b.iter().rev() {
+                                steps.push(Step::Eval(c));
+                            }
+                        }
+                    }
                 },
                 Step::FinishComp {
                     name,
@@ -171,6 +218,22 @@ impl Clone for UiNode {
                         idx_param,
                         body,
                         key_gen,
+                    });
+                }
+                Step::FinishRepeat {
+                    arr,
+                    clauses,
+                    body_lens,
+                } => {
+                    let mut bodies = Vec::with_capacity(body_lens.len());
+                    for blen in body_lens.into_iter().rev() {
+                        bodies.push(vals.split_off(vals.len() - blen));
+                    }
+                    bodies.reverse();
+                    vals.push(UiNode::Repeat {
+                        arr,
+                        clauses,
+                        bodies,
                     });
                 }
             }
@@ -264,6 +327,28 @@ impl PartialEq for UiNode {
                     }
                     stack.extend(b1.iter().zip(b2.iter()));
                 }
+                (
+                    UiNode::Repeat {
+                        arr: a1,
+                        clauses: cl1,
+                        bodies: b1,
+                    },
+                    UiNode::Repeat {
+                        arr: a2,
+                        clauses: cl2,
+                        bodies: b2,
+                    },
+                ) => {
+                    if a1 != a2 || cl1 != cl2 || b1.len() != b2.len() {
+                        return false;
+                    }
+                    for (s1, s2) in b1.iter().zip(b2.iter()) {
+                        if s1.len() != s2.len() {
+                            return false;
+                        }
+                        stack.extend(s1.iter().zip(s2.iter()));
+                    }
+                }
                 (UiNode::RawStmt(s1), UiNode::RawStmt(s2)) => {
                     if s1 != s2 {
                         return false;
@@ -283,6 +368,7 @@ impl std::fmt::Debug for UiNode {
         enum Task<'a> {
             Node(&'a UiNode),
             Nodes(&'a [UiNode]),
+            BodyLists(&'a [Vec<UiNode>]),
             Raw(&'static str),
             Owned(String),
         }
@@ -305,6 +391,15 @@ impl std::fmt::Debug for UiNode {
                             tasks.push(Task::Raw(", "));
                         }
                         tasks.push(Task::Node(first));
+                    }
+                }
+                Task::BodyLists(lists) => {
+                    if let Some((first, rest)) = lists.split_first() {
+                        if !rest.is_empty() {
+                            tasks.push(Task::BodyLists(rest));
+                            tasks.push(Task::Raw(", "));
+                        }
+                        push_list(&mut tasks, first);
                     }
                 }
                 Task::Node(node) => match node {
@@ -351,6 +446,17 @@ impl std::fmt::Debug for UiNode {
                         tasks.push(Task::Owned(format!(", key_gen: {key_gen:?} }}")));
                         push_list(&mut tasks, body);
                     }
+                    UiNode::Repeat {
+                        arr,
+                        clauses,
+                        bodies,
+                    } => {
+                        write!(f, "Repeat {{ arr: {arr:?}, clauses: {clauses:?}, bodies: [")?;
+                        tasks.push(Task::Raw("] }"));
+                        if !bodies.is_empty() {
+                            tasks.push(Task::BodyLists(bodies));
+                        }
+                    }
                 },
             }
         }
@@ -372,6 +478,11 @@ impl Drop for UiNode {
                 stack.extend(std::mem::take(else_body));
             }
             UiNode::ForEach { body, .. } => stack.extend(std::mem::take(body)),
+            UiNode::Repeat { bodies, .. } => {
+                for mut b in std::mem::take(bodies) {
+                    stack.extend(std::mem::take(&mut b));
+                }
+            }
             UiNode::CustomChild { .. } | UiNode::RawStmt(_) => return,
         }
         while let Some(mut cur) = stack.pop() {
@@ -386,8 +497,87 @@ impl Drop for UiNode {
                     stack.extend(std::mem::take(else_body));
                 }
                 UiNode::ForEach { body, .. } => stack.extend(std::mem::take(body)),
+                UiNode::Repeat { bodies, .. } => {
+                    for mut b in std::mem::take(bodies) {
+                        stack.extend(std::mem::take(&mut b));
+                    }
+                }
                 UiNode::CustomChild { .. } | UiNode::RawStmt(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ui_emit::render_ui_nodes;
+    use super::*;
+
+    #[test]
+    fn deep_ui_node_traits_and_render_survive_256k_stack() {
+        let handle = std::thread::Builder::new()
+            .name("arkui-uinode-256k".to_string())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut cur = UiNode::Component {
+                    name: "Text".to_string(),
+                    args: "\"leaf\"".to_string(),
+                    attrs: vec![("fontSize".to_string(), "14".to_string())],
+                    children: Vec::new(),
+                };
+                for depth in 0..640usize {
+                    cur = match depth % 4 {
+                        1 => UiNode::Repeat {
+                            arr: "this.items".to_string(),
+                            clauses: vec![
+                                RepeatClauseKind::Each {
+                                    param: "ri".to_string(),
+                                    body_idx: 0,
+                                },
+                                RepeatClauseKind::Modifier {
+                                    name: "virtualScroll".to_string(),
+                                    args: String::new(),
+                                },
+                            ],
+                            bodies: vec![vec![cur]],
+                        },
+                        2 => UiNode::If {
+                            cond: "this.flag".to_string(),
+                            then_body: vec![cur],
+                            else_body: vec![UiNode::CustomChild {
+                                name: "Badge".to_string(),
+                                props: None,
+                            }],
+                        },
+                        3 => UiNode::ForEach {
+                            is_lazy: false,
+                            arr: "this.rows".to_string(),
+                            item_param: "row".to_string(),
+                            idx_param: None,
+                            body: vec![cur],
+                            key_gen: None,
+                        },
+                        _ => UiNode::Component {
+                            name: "Column".to_string(),
+                            args: String::new(),
+                            attrs: vec![("width".to_string(), "\"100%\"".to_string())],
+                            children: vec![cur],
+                        },
+                    };
+                }
+
+                let cloned = cur.clone();
+                assert_eq!(cur, cloned);
+                let dbg = format!("{cloned:?}");
+                assert!(dbg.contains("Repeat") && dbg.contains("leaf"));
+                let mut emitted = String::new();
+                render_ui_nodes(std::slice::from_ref(&cloned), 1, &mut emitted);
+                assert!(emitted.contains("Repeat(this.items)"));
+                assert!(emitted.contains("Text(\"leaf\")"));
+                drop(cloned);
+                drop(cur);
+            })
+            .expect("spawn 256 KiB thread");
+        handle.join().expect("256 KiB UiNode test panicked");
     }
 }

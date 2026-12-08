@@ -13,7 +13,7 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, Value
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::oracle::Oracle;
-use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym};
+use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_scoped_param_sym};
 
 use super::channel::{
     ACTIVE_USER_CALL_ROOT_TAG, CandInst, ChannelObserverIndex, DYNAMIC_USER_CALL_PUB_TAG,
@@ -659,6 +659,7 @@ impl<'m> TaintProblem<'m> {
         }
         let mut raw_global_by_sym: DetHashMap<Sym, Vec<CandInst>> = DetHashMap::default();
         let mut raw_dyn_global: Vec<CandInst> = Vec::new();
+        let mut raw_reactive_scoped_param: DetHashMap<Sym, Vec<CandInst>> = DetHashMap::default();
         let mut raw_reactive_context: Vec<CandInst> = Vec::new();
         let mut raw_reactive_domain: [Vec<CandInst>; ChannelDomain::COUNT] =
             std::array::from_fn(|_| Vec::new());
@@ -848,7 +849,9 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     }
                     let c = mk_cand(iid);
-                    if is_context_sym(want) {
+                    if is_scoped_param_sym(want) {
+                        raw_reactive_scoped_param.entry(want).or_default().push(c);
+                    } else if is_context_sym(want) {
                         raw_reactive_context.push(c);
                     } else if let Some(dom) = channel_domain_of_sym(want) {
                         raw_reactive_domain[dom.idx()].push(c);
@@ -1457,7 +1460,7 @@ impl<'m> TaintProblem<'m> {
                                 if let Some(writes) = self.reactive.channel_write_calls.get(&iid) {
                                     for &(csym, val_v) in writes {
                                         record_operand_sites(val_v, cand, &mut raw_heap_by_site);
-                                        if is_context_sym(csym) {
+                                        if is_context_sym(csym) || is_scoped_param_sym(csym) {
                                             let pv = peel_movs_fast(module, val_v);
                                             if let Some(ValueDef::Inst(liid)) =
                                                 module.value(pv).map(|v| v.def)
@@ -1586,6 +1589,7 @@ impl<'m> TaintProblem<'m> {
             proj_emitted_roots: std::cell::RefCell::new(DetHashMap::default()),
             global_by_sym: finalize_grouped_postings(raw_global_by_sym),
             dyn_global_insts: PidGroupedPostings::from_vec(raw_dyn_global),
+            reactive_scoped_param_by_sym: finalize_grouped_postings(raw_reactive_scoped_param),
             reactive_context_insts: PidGroupedPostings::from_vec(raw_reactive_context),
             reactive_domain_insts: raw_reactive_domain.map(PidGroupedPostings::from_vec),
             modvar_by_slot: finalize_grouped_postings(raw_modvar_by_slot),

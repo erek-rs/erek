@@ -14,7 +14,7 @@ use crate::names::{call_base_value, resolve_namespace_classes_cached};
 use crate::oracle::Oracle;
 use crate::reactive::{
     CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, is_context_sym, is_domain_sym,
-    is_storage_channel_sym,
+    is_scoped_param_sym, is_storage_channel_sym,
 };
 
 use super::escape::LocalSiteEscape;
@@ -302,7 +302,10 @@ impl<'m> TaintProblem<'m> {
             if let Some(idx) = idx_borrow.as_ref() {
                 if sym == DYN_GLOBAL_ANY_SYM {
                     for (&ksym, funcs) in &idx.by_sym {
-                        if is_context_sym(ksym) || is_storage_channel_sym(ksym) {
+                        if is_scoped_param_sym(ksym)
+                            || is_context_sym(ksym)
+                            || is_storage_channel_sym(ksym)
+                        {
                             continue;
                         }
                         for &fid in funcs {
@@ -318,7 +321,9 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                 }
-                if is_context_sym(sym) {
+                if is_scoped_param_sym(sym) {
+                    // Exact match via `idx.by_sym.get(&sym)` only; no wildcard or dynamic global readers.
+                } else if is_context_sym(sym) {
                     for &fid in self.reactive.dynamic_context_reader_funcs() {
                         if Some(fid) != self.harness.fid
                             && fid.index() < n_funcs

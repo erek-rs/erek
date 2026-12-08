@@ -330,13 +330,13 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     // cleanup-try-wrapped (leading honesty comments tolerated). Under
     // R2-C2, `const x = tmp.value` precedes `try_begin` while the body
     // sits inside the `IteratorClose` cleanup try.
-    let mut binding: Option<String> = None;
+    let mut binding: Option<(String, ValueId)> = None;
     let mut splice_idx: Option<usize> = None;
     for (bi, n) in body_nodes.iter_mut().enumerate() {
         match n {
             SNode::Honest(_) => continue,
             SNode::Stmts(leaves) => {
-                if let Some(b) = take_value_declare(leaves, &await_name) {
+                if let Some(b) = loops::take_value_declare_with_id(leaves, &await_name) {
                     binding = Some(b);
                     let empty = leaves.is_empty();
                     let next_idx = if empty {
@@ -367,7 +367,7 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
             } => {
                 for n2 in tbody.iter_mut() {
                     if let SNode::Stmts(leaves) = n2
-                        && let Some(b) = take_value_declare(leaves, &await_name)
+                        && let Some(b) = loops::take_value_declare_with_id(leaves, &await_name)
                     {
                         binding = Some(b);
                         break;
@@ -384,7 +384,7 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
             _ => break,
         }
     }
-    let binding = binding?;
+    let (binding, binding_vid) = binding?;
     if let Some(bi) = splice_idx {
         // Replace the cleanup try with its body (loudly) — the
         // for-await protocol runs IteratorClose implicitly.
@@ -494,6 +494,10 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     }) {
         return None;
     }
+    if nodes_use_temp(&tail_nodes, binding_vid) || nodes_use_temp(&nodes[i + 1..], binding_vid) {
+        return None;
+    }
+    let binding = loops::disambiguate_loop_const_binding(binding, binding_vid, &mut body_nodes);
     Some(DriverFold {
         iter: iter_expr,
         binding,

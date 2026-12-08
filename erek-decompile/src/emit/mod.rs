@@ -63,6 +63,7 @@ use crate::structure::{Leaf, SNode, StructStats, structure_func};
 
 mod decl;
 mod expr;
+mod orphans;
 
 mod stmt;
 #[cfg(test)]
@@ -70,9 +71,11 @@ mod tests;
 
 use expr::fmt_loc;
 
-pub(crate) use stmt::escaped_temps;
+pub(crate) use orphans::{
+    OrphanScopeTable, collect_module_orphans_with_inits, collect_root_init_decls,
+};
 pub(in crate::emit) use stmt::{InlineHeaderStyle, PrintRoot, PrintTask};
-pub use stmt::{lex_decls, stmt_exprs};
+pub use stmt::{escaped_temps, lex_decls, stmt_exprs};
 
 /// Pluggable syntax-sugar extension for Stage-C emission and multi-module
 /// `--split-modules` directory splitting (`ADR-26` §3).
@@ -94,6 +97,13 @@ pub trait DecompileExtension: std::fmt::Debug + Send + Sync {
     /// standard `// Decompiled by erek-decompile ...` comment preamble on split
     /// source files.
     fn suppress_split_preamble(&self) -> bool {
+        false
+    }
+
+    /// Whether Stage-C emission should omit `/* elided ... */` guard comments
+    /// from output text while still counting them in
+    /// [`DecompileStats::elided_comments`].
+    fn suppress_elided_comments(&self) -> bool {
         false
     }
 
@@ -130,6 +140,19 @@ pub trait DecompileExtension: std::fmt::Debug + Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Attempt to emit a top-level function `func` using extension-specific
+    /// syntax sugar (such as custom declaration wrappers), returning
+    /// `Some((emitted_name, raw_name))` when handled and written to `out`, or
+    /// `None` to fall back to standard top-level function emission.
+    fn try_emit_top_level_func(
+        &self,
+        _em: &mut Emitter<'_>,
+        _func: FuncId,
+        _out: &mut String,
+    ) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// Emitter options.
@@ -156,6 +179,9 @@ pub struct EmitOptions {
     /// `undefined` under es2abc's strict functions (N74). Off by
     /// default — human-facing output stays clean.
     pub call_entry: bool,
+    /// Omit `/* elided ... */` guard comments from emitted text while still
+    /// counting every elided guard in [`DecompileStats::elided_comments`].
+    pub suppress_elided_comments: bool,
     /// Optional syntax-sugar / component recovery extension (`ADR-26` §3).
     /// `None` by default so baseline emission stays pure ECMAScript/TypeScript.
     pub extension: Option<std::sync::Arc<dyn DecompileExtension>>,
@@ -293,7 +319,6 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     let index = DecompileIndex::build(module);
     let consumed = consumed_functions_cached(module, &index.const_method_refs);
     let inst_weights = precompute_func_inst_weights(module);
-    let orphan_names = collect_module_orphan_lexenv_names(module, &index);
 
     let mut em = Emitter {
         module,
@@ -305,9 +330,12 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         current_kind: FunctionKind::Function,
         class_depth: 0,
         hoisted: BTreeSet::new(),
+        module_predecls: BTreeSet::new(),
         prepared: BTreeMap::new(),
         emitting_funcs: HashSet::new(),
         sugar_components: HashMap::new(),
+        ts_enums: BTreeMap::new(),
+        active_ts_decorators: BTreeMap::new(),
         split_rewrite: None,
     };
     out.write_all("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n".as_bytes())?;
@@ -404,6 +432,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         _ => {}
     });
     for g in &globals {
+        em.module_predecls.insert(g.clone());
         writeln!(out, "var {g};")?;
     }
     // N74 residual (decl-lex-configurable-global): a name stored ONLY
@@ -415,6 +444,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     // undefined). Hoist as `let` instead: `sttoglobalrecord`, the
     // declarative record — the global object stays untouched.
     for g in record_globals.difference(&globals) {
+        em.module_predecls.insert(g.clone());
         writeln!(out, "let {g};")?;
     }
     // N74-W4: the hoisted `var` initializes the binding at module
@@ -456,19 +486,19 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         _ => {}
     });
     // Top-level functions (computed ahead of local-slot predeclarations so an
-    // active `DecompileExtension` can suppress duplicate `let <Struct>;` hoists
-    // consistently with `--split-modules`).
+    // active `DecompileExtension` or `--ts` enum hoist can suppress duplicate
+    // `let <Name>;` hoists consistently with `--split-modules`).
     let top_funcs: Vec<FuncId> = (0..module.functions.len())
         .map(|i| FuncId::new(i as u32))
         .filter(|f| !consumed.contains(f))
         .collect();
 
     let mut suppressed_lets = BTreeSet::new();
+    let mut unwrapped_inits = BTreeSet::new();
     let mut pre_prepared_inits: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
-    if !opts.call_entry
-        && !local_slots.is_empty()
-        && let Some(ext) = opts.extension.as_deref()
-    {
+    let enum_enabled = opts.ts || opts.extension.is_some();
+    let ext_unwraps_init = !opts.call_entry && opts.extension.is_some();
+    if ext_unwraps_init || (enum_enabled && !local_slots.is_empty()) {
         let init_funcs: Vec<FuncId> = top_funcs
             .iter()
             .copied()
@@ -478,23 +508,70 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
                 })
             })
             .collect();
-        match init_funcs.as_slice() {
-            [] => {}
-            &[f] => {
-                let pre = prepare_func_only(module, Some(&index), f, true);
-                suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
-                pre_prepared_inits.insert(f, pre);
+        if !init_funcs.is_empty() {
+            if ext_unwraps_init {
+                unwrapped_inits.extend(init_funcs.iter().copied());
             }
-            _ => {
-                let prepared_inits: Vec<(FuncId, PreparedFunc)> = init_funcs
+            let mut init_tree = BTreeSet::new();
+            let mut w = 0usize;
+            let _ = try_extend_batch_funcs_cached(
+                module,
+                &index.const_method_refs,
+                &inst_weights,
+                &init_funcs,
+                &mut init_tree,
+                &mut w,
+                None,
+            );
+            let tree_vec: Vec<FuncId> = init_tree.into_iter().collect();
+            let prepared_tree: Vec<(FuncId, PreparedFunc)> = if tree_vec.len() == 1 {
+                let f = tree_vec[0];
+                vec![(
+                    f,
+                    prepare_func_only(module, Some(&index), f, !consumed.contains(&f)),
+                )]
+            } else {
+                tree_vec
                     .into_par_iter()
-                    .map(|f| (f, prepare_func_only(module, Some(&index), f, true)))
-                    .collect();
-                for (f, pre) in prepared_inits {
-                    suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
-                    pre_prepared_inits.insert(f, pre);
+                    .map(|fid| {
+                        let top_level = !consumed.contains(&fid);
+                        (fid, prepare_func_only(module, Some(&index), fid, top_level))
+                    })
+                    .collect()
+            };
+            pre_prepared_inits.extend(prepared_tree);
+            folds::desugar_hbc_v1_coroutines(module, &mut pre_prepared_inits);
+            folds::desugar_lexical_this_and_new_target(
+                module,
+                &index.const_method_refs,
+                &mut pre_prepared_inits,
+            );
+            let init_enums = crate::ts_enum::desugar_ts_enums_in_batch(
+                module,
+                &index.const_method_refs,
+                &mut pre_prepared_inits,
+            );
+            if !local_slots.is_empty() {
+                for &f in &init_funcs {
+                    if let Some(pre) = pre_prepared_inits.get(&f) {
+                        if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
+                            suppressed_lets.extend(ext.main_suppressed_let_names(pre));
+                            suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                                &pre.body,
+                                &init_enums,
+                            ));
+                        } else {
+                            suppressed_lets.extend(
+                                crate::ts_enum::collect_root_module_stored_enum_names(
+                                    &pre.body,
+                                    &init_enums,
+                                ),
+                            );
+                        }
+                    }
                 }
             }
+            em.ts_enums.extend(init_enums);
         }
     }
     for sname in &suppressed_lets {
@@ -510,6 +587,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             .unwrap_or_else(|| crate::names::module_slot_fallback(*s));
         em.fn_names.reserve(&name);
         if declared_module_locals.insert(name.clone()) {
+            em.module_predecls.insert(name.clone());
             writeln!(out, "let {name};")?;
         }
     }
@@ -517,15 +595,28 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         let name = crate::names::namespace_fallback(*ns_idx);
         em.fn_names.reserve(&name);
         if declared_module_locals.insert(name.clone()) {
+            em.module_predecls.insert(name.clone());
             writeln!(out, "let {name};")?;
         }
     }
 
-    // Orphan lexical-slot predeclarations (G1; see
-    // `orphan_lexenv_names_in_func`).
+    // Orphan lexical-slot predeclarations (G1; see `orphans.rs`).
+    let orphan_names = collect_module_orphans_with_inits(
+        module,
+        &index,
+        &consumed,
+        &unwrapped_inits,
+        &pre_prepared_inits,
+    );
     for name in orphan_names {
         em.fn_names.reserve(&name);
-        writeln!(out, "let {name}; /* orphan lexenv slot (G1) */")?;
+        if !declared_module_locals.contains(&name)
+            && !globals.contains(&name)
+            && !record_globals.contains(&name)
+        {
+            em.module_predecls.insert(name.clone());
+            writeln!(out, "let {name}; /* orphan lexenv slot (G1) */")?;
+        }
     }
 
     // Emit top-level functions in bounded parallel batches.
@@ -566,6 +657,19 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             reused_batch.extend(prepared_batch);
         }
         folds::desugar_hbc_v1_coroutines(module, &mut reused_batch);
+        folds::desugar_lexical_this_and_new_target(
+            module,
+            &index.const_method_refs,
+            &mut reused_batch,
+        );
+        if opts.ts || opts.extension.is_some() {
+            em.ts_enums
+                .extend(crate::ts_enum::desugar_ts_enums_in_batch(
+                    module,
+                    &index.const_method_refs,
+                    &mut reused_batch,
+                ));
+        }
         em.prepared = reused_batch;
 
         for &f in chunk {
@@ -1280,6 +1384,10 @@ pub struct Emitter<'m> {
     /// is not defined` — a class declared inside a `try` block, used
     /// after it.)
     pub(crate) hoisted: BTreeSet<String>,
+    /// Module-top `var` / `let` predeclaration names emitted ahead of top-level
+    /// functions, preventing decorated classes in `func_main_0` from shadowing
+    /// outer module bindings.
+    pub(crate) module_predecls: BTreeSet<String>,
     /// Bounded batch of precomputed per-function Stage A + Stage B + Folds
     /// outputs. Entries are removed (never cloned) on first emission and
     /// dropped immediately after each function finishes emitting; the `< 0.1%`
@@ -1292,6 +1400,12 @@ pub struct Emitter<'m> {
     /// `(ctor, var_name)` so [`Emitter::step_start_class`] splices extension
     /// renderings without mutual call-graph cycles.
     pub(crate) sugar_components: HashMap<(FuncId, String), (String, DecompileStats, bool)>,
+    /// Recovered TypeScript `enum` declarations keyed by their consumed IIFE
+    /// helper [`FuncId`] (populated only when `opts.ts || opts.extension.is_some()`).
+    pub(crate) ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl>,
+    /// Active function-scope TypeScript `@Decorator` attachments keyed by class
+    /// name (populated only when `opts.ts && opts.extension.is_none()`).
+    pub(crate) active_ts_decorators: BTreeMap<String, crate::decorators::ClassDecorators>,
     /// Optional per-record `require(...)` specifier rewrite context active
     /// during `--split-modules` emission (`None` in single-file mode).
     pub(crate) split_rewrite: Option<crate::split_records::SplitRequireContext<'m>>,
@@ -1449,6 +1563,7 @@ pub(crate) fn func_may_have_orphan_lexenv(
 pub(crate) fn collect_orphans_for_funcs(
     module: &Module,
     index: &DecompileIndex,
+    scope_table: &OrphanScopeTable,
     fids: &[FuncId],
     has_fallback_module_slot: bool,
 ) -> BTreeSet<String> {
@@ -1463,7 +1578,7 @@ pub(crate) fn collect_orphans_for_funcs(
             .par_iter()
             .map(|&fid| {
                 let rf = recover_func_with_index(module, fid, index);
-                orphan_lexenv_names_in_func(&rf)
+                scope_table.orphans_in_recovered_func(module, index, &rf)
             })
             .collect();
         for s in sets {
@@ -1475,30 +1590,13 @@ pub(crate) fn collect_orphans_for_funcs(
 
 /// Collect orphan lexenv names across the entire module without retaining
 /// recovered ASTs.
+#[cfg(test)]
 pub(crate) fn collect_module_orphan_lexenv_names(
     module: &Module,
     index: &DecompileIndex,
 ) -> BTreeSet<String> {
-    let has_fallback_slot = index_has_fallback_module_slot(index);
-    let candidates: Vec<FuncId> = (0..module.functions.len())
-        .into_par_iter()
-        .map(|i| FuncId::new(i as u32))
-        .filter(|&fid| func_may_have_orphan_lexenv(module, fid, index, has_fallback_slot))
-        .collect();
-    let mut orphan_names = BTreeSet::new();
-    for chunk in candidates.chunks(ORPHAN_SCAN_BATCH) {
-        let sets: Vec<BTreeSet<String>> = chunk
-            .par_iter()
-            .map(|&fid| {
-                let rf = recover_func_with_index(module, fid, index);
-                orphan_lexenv_names_in_func(&rf)
-            })
-            .collect();
-        for s in sets {
-            orphan_names.extend(s);
-        }
-    }
-    orphan_names
+    let consumed = consumed_functions_cached(module, &index.const_method_refs);
+    collect_module_orphans_with_inits(module, index, &consumed, &BTreeSet::new(), &BTreeMap::new())
 }
 
 /// Orphan lexical bindings (IR gap G1): unnamed lexenv slots get
@@ -1508,6 +1606,7 @@ pub(crate) fn collect_module_orphan_lexenv_names(
 /// gate: for-update-continue-1, "v2_1 is not defined"). Declaring the
 /// fallback names at module top is sound under textual nesting:
 /// functions that DO declare the name shadow it locally.
+#[cfg(test)]
 pub(crate) fn orphan_lexenv_names_in_func(rf: &RecoveredFunc) -> BTreeSet<String> {
     fn walk_expr(root: &Expr, out: &mut BTreeSet<String>) {
         let mut stack: Vec<&Expr> = vec![root];
@@ -1552,7 +1651,7 @@ fn finish_prepare(
     folds::async_machine_fold(&mut structured.body, rf.kind, &mut fstats);
     folds::async_generator_machine_fold(&mut structured.body, rf.kind, &mut fstats);
     folds::yield_star_fold(&mut structured.body, rf.kind, &mut fstats);
-    folds::fold(&mut structured.body, &mut fstats);
+    folds::fold_with_params(&mut structured.body, &rf.params, &mut fstats);
     folds::scope_fold(&mut structured.body, &rf.params, &mut fstats);
     let is_strict_or_hermes = module.func(rf.func).is_some_and(|fd| {
         fd.modifiers.contains(erek_ir::Modifiers::STRICT)
@@ -1574,6 +1673,7 @@ fn finish_prepare(
         allow_var_global_let,
         &mut fstats,
     );
+    folds::fold_obj_destructure(&mut structured.body);
     folds::rest_param_fold(
         &mut structured.body,
         &mut rf.params,
@@ -1606,21 +1706,6 @@ pub(crate) fn prepare_func_only(
     finish_prepare(module, index, rf, top_level)
 }
 
-/// Pure per-function pipeline: Stage A → orphan scan → Stage B → folds.
-pub(crate) fn prepare_func(
-    module: &Module,
-    index: Option<&DecompileIndex>,
-    func: FuncId,
-    top_level: bool,
-) -> (PreparedFunc, BTreeSet<String>) {
-    let rf = match index {
-        Some(idx) => recover_func_with_index(module, func, idx),
-        None => recover_func(module, func),
-    };
-    let orphans = orphan_lexenv_names_in_func(&rf);
-    (finish_prepare(module, index, rf, top_level), orphans)
-}
-
 /// Public state accessors and per-function Stage A → Stage B → folds helpers on [`Emitter`].
 impl<'m> Emitter<'m> {
     /// Underlying [`Module`] being emitted.
@@ -1649,6 +1734,12 @@ impl<'m> Emitter<'m> {
     #[must_use]
     pub fn stats(&self) -> &DecompileStats {
         &self.stats
+    }
+
+    /// Mutable access to the module-scope top-level function name legalizer.
+    #[inline]
+    pub fn fn_names_mut(&mut self) -> &mut Legalizer {
+        &mut self.fn_names
     }
 
     /// Mutable access to the accumulated [`DecompileStats`].
@@ -1722,8 +1813,8 @@ impl<'m> Emitter<'m> {
     }
 
     /// Register a precomputed syntax-sugar component rendering for `(ctor, name)`
-    /// so subsequent non-sendable, non-hoisted `Expr::Class` declarations splice
-    /// `rendered` and fold `stats` / `had_fb` into this [`Emitter`].
+    /// so subsequent non-sendable `Expr::Class` declarations splice `rendered`
+    /// and fold `stats` / `had_fb` into this [`Emitter`].
     #[inline]
     pub fn insert_sugar_component(
         &mut self,

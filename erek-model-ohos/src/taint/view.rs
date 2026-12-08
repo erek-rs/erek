@@ -35,7 +35,9 @@ pub(super) fn populate_ohos_view_edges(
     edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
     let module = ctx.module();
-    let view_hier = LocalViewHierarchy::build(ctx);
+    let v2_scan =
+        crate::reactive::arkui_v2::scan_arkui_v2(module, ctx.links(), ctx.static_lex_env());
+    let view_hier = LocalViewHierarchy::build(ctx, &v2_scan);
 
     let mut synthetic_idx = 0u32;
     let mut lazy_creates: HashMap<InstId, LazyIterCreateInfo> = HashMap::new();
@@ -111,9 +113,13 @@ pub(super) fn populate_ohos_view_edges(
                             f_cid,
                             *object,
                         ) {
-                            Some(
-                                "LazyForEach" | "ViewPU" | "ViewV2" | "View" | "BaseCustomDialog",
-                            ) => shadowed_create = true,
+                            Some("LazyForEach") => shadowed_create = true,
+                            Some(s)
+                                if crate::generated::arkui_tables::classify_arkui_view_base(s)
+                                    .is_some() =>
+                            {
+                                shadowed_create = true;
+                            }
                             Some("Context") => {
                                 shadowed_animate_to = true;
                                 shadowed_animate_to_imm = true;
@@ -441,6 +447,19 @@ pub(super) fn populate_ohos_view_edges(
                             );
                             continue;
                         }
+                        "observeRecycleComponentCreation" if args.len() >= 2 => {
+                            let cb_funcs =
+                                resolve_view_cb_or_method(cls_site, recv_obj, args[1], iid);
+                            insert_gap_callees(edges, iid, &cb_funcs);
+                            render_closure_calls.insert(
+                                iid,
+                                RenderClosureInfo {
+                                    kind: RenderClosureKind::IfElseBranch,
+                                    cb_funcs,
+                                },
+                            );
+                            continue;
+                        }
                         "ifElseBranchUpdateFunction" if args.len() >= 2 => {
                             let cb_funcs =
                                 resolve_view_cb_or_method(cls_site, recv_obj, args[1], iid);
@@ -471,6 +490,7 @@ pub(super) fn populate_ohos_view_edges(
                                 ForEachUpdateInfo {
                                     arr: args[1],
                                     gen_funcs,
+                                    wrap_field: None,
                                 },
                             );
                             continue;
@@ -502,19 +522,74 @@ pub(super) fn populate_ohos_view_edges(
                     }
                 }
 
+                // 3b) `initParam` / `updateParam` / view bookkeeping on constructed child
+                //     `ViewPU` / `ViewV2` instances (`const c = new ChildV2(); c.initParam("k", v);`).
+                if (matches!(mname, "initParam" | "updateParam")
+                    || is_view_bookkeeping_method_name(mname))
+                    && !ctx.call_has_body_callee(iid)
+                {
+                    let is_child_view_inst = {
+                        let ks = ctx.oracle().known_sites_at(recv_obj, iid);
+                        !ks.is_empty()
+                            && ks.iter().all(|s| {
+                                if !matches!(
+                                    module.inst(s).map(|i| &i.op),
+                                    Some(Op::Call {
+                                        kind: CallKind::New,
+                                        ..
+                                    })
+                                ) {
+                                    return false;
+                                }
+                                let cals = ctx.callgraph().callees_of_call_at(s);
+                                !cals.is_empty()
+                                    && cals.iter().all(|cf| {
+                                        view_hier.ctor_to_class_site.get(cf).is_some_and(|&cs| {
+                                            view_hier.is_view_class_site(cs)
+                                                && !view_hier.is_method_overridden_in_hierarchy(
+                                                    cs,
+                                                    *method_sym,
+                                                )
+                                        })
+                                    })
+                            })
+                    };
+                    if is_child_view_inst {
+                        if matches!(mname, "initParam" | "updateParam") && args.len() >= 2 {
+                            let key = match const_string_sym(module, args[0]) {
+                                Some(sym) => FieldKey::Named(sym),
+                                None => FieldKey::AnyDynamic,
+                            };
+                            param_sync_calls.insert(
+                                iid,
+                                ParamSyncCallInfo {
+                                    recv_this: this.unwrap_or(*raw_recv),
+                                    key,
+                                    val: args[1],
+                                },
+                            );
+                            continue;
+                        }
+                        if is_view_bookkeeping_method_name(mname) {
+                            bookkeeping_noop_calls.insert(iid);
+                            continue;
+                        }
+                    }
+                }
+
                 // 4) Global/imported `View*.create`, `Context.animateTo*`, `LazyForEach.create/pop`.
                 let ident =
                     is_sdk_storage_ident(module, ctx.links(), ctx.global_stores(), f_cid, recv_obj);
+                let is_view_base_ident = ident.is_some_and(|s| {
+                    crate::generated::arkui_tables::classify_arkui_view_base(s).is_some()
+                });
                 match (ident, mname) {
-                    (Some("ViewPU" | "ViewV2" | "View" | "BaseCustomDialog"), "create")
-                        if !shadowed_create && args.len() == 1 =>
-                    {
+                    (_, "create") if is_view_base_ident && !shadowed_create && args.len() == 1 => {
                         view_create_calls.insert(iid);
                     }
-                    (
-                        Some("ViewPU" | "ViewV2" | "View" | "BaseCustomDialog"),
-                        "observeComponentCreation" | "observeComponentCreation2",
-                    ) if !args.is_empty() => {
+                    (_, "observeComponentCreation" | "observeComponentCreation2")
+                        if is_view_base_ident && !args.is_empty() =>
+                    {
                         let mut cbs: BTreeSet<FuncId> = BTreeSet::new();
                         {
                             let oracle = ctx.oracle();
@@ -538,6 +613,36 @@ pub(super) fn populate_ohos_view_edges(
                             iid,
                             RenderClosureInfo {
                                 kind: RenderClosureKind::ObserveComponent,
+                                cb_funcs,
+                            },
+                        );
+                    }
+                    (_, "observeRecycleComponentCreation")
+                        if is_view_base_ident && args.len() >= 2 =>
+                    {
+                        let mut cbs: BTreeSet<FuncId> = BTreeSet::new();
+                        {
+                            let oracle = ctx.oracle();
+                            for f in erek_taint::gap::resolve_callback_funcs(
+                                module, &oracle, args[1], iid,
+                            ) {
+                                cbs.insert(f);
+                            }
+                        }
+                        for &f in ctx.callgraph().callees_of_call_at(iid) {
+                            if module
+                                .func(f)
+                                .is_some_and(|cfd| !cfd.is_external && !cfd.blocks.is_empty())
+                            {
+                                cbs.insert(f);
+                            }
+                        }
+                        let cb_funcs: Vec<FuncId> = cbs.into_iter().collect();
+                        insert_gap_callees(edges, iid, &cb_funcs);
+                        render_closure_calls.insert(
+                            iid,
+                            RenderClosureInfo {
+                                kind: RenderClosureKind::IfElseBranch,
                                 cb_funcs,
                             },
                         );
@@ -707,6 +812,97 @@ pub(super) fn populate_ohos_view_edges(
                     bridge_val,
                 },
             );
+        }
+    }
+
+    if !v2_scan.repeat_steps.is_empty() {
+        use crate::reactive::arkui_v2::RepeatChainStep;
+        let item_sym = module.sym.get("item");
+        let resolve_repeat_cb = |cb_val: ValueId, call_iid: InstId| -> Vec<FuncId> {
+            let mut cbs: BTreeSet<FuncId> = BTreeSet::new();
+            {
+                let oracle = ctx.oracle();
+                for f in erek_taint::gap::resolve_callback_funcs(module, &oracle, cb_val, call_iid)
+                {
+                    cbs.insert(f);
+                }
+            }
+            for &f in ctx.callgraph().callees_of_call_at(call_iid) {
+                if module
+                    .func(f)
+                    .is_some_and(|cfd| !cfd.is_external && !cfd.blocks.is_empty())
+                {
+                    cbs.insert(f);
+                }
+            }
+            cbs.into_iter().collect()
+        };
+        for (&iid, step) in &v2_scan.repeat_steps {
+            match step {
+                RepeatChainStep::WrappedItem {
+                    arr,
+                    cb,
+                    cb_arg_idx,
+                } => {
+                    let gen_funcs = resolve_repeat_cb(*cb, iid);
+                    insert_gap_callees(edges, iid, &gen_funcs);
+                    if item_sym.is_some() {
+                        foreach_update_calls.insert(
+                            iid,
+                            ForEachUpdateInfo {
+                                arr: *arr,
+                                gen_funcs,
+                                wrap_field: item_sym,
+                            },
+                        );
+                    } else {
+                        let kind = if *cb_arg_idx == 1 {
+                            RenderClosureKind::IfElseBranch
+                        } else {
+                            RenderClosureKind::ObserveComponent
+                        };
+                        render_closure_calls.insert(
+                            iid,
+                            RenderClosureInfo {
+                                kind,
+                                cb_funcs: gen_funcs,
+                            },
+                        );
+                    }
+                }
+                RepeatChainStep::UnwrappedItem { arr, cb } => {
+                    let gen_funcs = resolve_repeat_cb(*cb, iid);
+                    insert_gap_callees(edges, iid, &gen_funcs);
+                    foreach_update_calls.insert(
+                        iid,
+                        ForEachUpdateInfo {
+                            arr: *arr,
+                            gen_funcs,
+                            wrap_field: None,
+                        },
+                    );
+                }
+                RepeatChainStep::OnMove { cbs } => {
+                    let mut cb_set: BTreeSet<FuncId> = BTreeSet::new();
+                    for &cb_v in cbs {
+                        for f in resolve_repeat_cb(cb_v, iid) {
+                            cb_set.insert(f);
+                        }
+                    }
+                    let cb_vec: Vec<FuncId> = cb_set.into_iter().collect();
+                    if cb_vec.is_empty() && !ctx.call_has_body_callee(iid) {
+                        bookkeeping_noop_calls.insert(iid);
+                    } else {
+                        insert_gap_callees(edges, iid, &cb_vec);
+                        animate_to_calls.insert(iid, cb_vec);
+                    }
+                }
+                RepeatChainStep::Bookkeeping => {
+                    if !ctx.call_has_body_callee(iid) {
+                        bookkeeping_noop_calls.insert(iid);
+                    }
+                }
+            }
         }
     }
 

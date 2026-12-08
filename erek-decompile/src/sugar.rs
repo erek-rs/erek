@@ -8,10 +8,16 @@
 pub use erek_ir::op::MemberAttrs;
 
 pub use crate::consts::{ConstMethodRefCache, lit_of, render_string, sym_str};
-pub use crate::emit::{
-    DecompileExtension, DecompileStats, EmitOptions, Emitter, PreparedFunc, lex_decls, stmt_exprs,
+pub use crate::decorators::{
+    ClassDecoratorPlan, ClassDecorators, DecoratedMemberKey, extract_ts_decorators,
 };
-pub use crate::expr::{ArrayElem, Expr, IterOp, Lit, NodeStatus, ObjEntry, ObjKey};
+pub use crate::emit::{
+    DecompileExtension, DecompileStats, EmitOptions, Emitter, PreparedFunc, escaped_temps,
+    lex_decls, stmt_exprs,
+};
+pub use crate::expr::{
+    ArrayElem, Expr, IterOp, Lit, LogicalOp, NodeStatus, ObjEntry, ObjKey, OptionalStep,
+};
 pub use crate::folds::{expr_children, expr_children_mut, leaf_exprs};
 pub use crate::legalize::{Legalizer, is_ident_name, is_legal_ident, sanitize};
 pub use crate::names::{DecompileIndex, RecordModuleEnv};

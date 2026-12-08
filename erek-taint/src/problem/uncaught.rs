@@ -205,7 +205,7 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        self.uncaught_state = UncaughtState {
+        *self.uncaught_state = UncaughtState {
             observer_cone,
             harness_has_try_regions,
             incomplete_coro_vals,

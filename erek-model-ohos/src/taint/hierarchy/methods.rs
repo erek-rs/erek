@@ -2,6 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use super::{
+    HierarchyBuildInputs, LocalViewHierarchy, is_modeled_sdk_view_method_name, peel_callable_func,
+};
 use erek_analysis::dataflow::{
     ParamBinding, const_string_sym, definitely_not_callable, param_binding, peel_movs,
 };
@@ -9,21 +12,18 @@ use erek_ir::{
     CallKind, Const, ConstId, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind, Op, Sym,
     ValueId,
 };
-use erek_taint::platform::ReactiveTaintViewCtx;
-
-use super::{LocalViewHierarchy, is_modeled_sdk_view_method_name, peel_callable_func};
 
 impl LocalViewHierarchy {
     pub(super) fn populate_methods_and_this(
         &mut self,
-        ctx: &ReactiveTaintViewCtx<'_, '_>,
+        inputs: &HierarchyBuildInputs<'_, '_>,
         class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
         val_cls: &HashMap<ValueId, Vec<InstId>>,
         proto_to_cls: &HashMap<ValueId, InstId>,
         sdk_view_protos: &HashSet<ValueId>,
     ) {
-        let module = ctx.module();
-        let lex_env = ctx.static_lex_env();
+        let module = inputs.module;
+        let lex_env = inputs.static_lex_env;
         let view_class_sites = &self.view_class_sites;
         let sdk_base_class_sites = &self.sdk_base_class_sites;
         let bridged_prop_set = &self.bridged_prop_set;
@@ -214,7 +214,7 @@ impl LocalViewHierarchy {
 
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if Some(fid) == ctx.harness_func() || fd.blocks.is_empty() {
+            if Some(fid) == inputs.harness_func || fd.blocks.is_empty() {
                 continue;
             }
             for &b in &fd.blocks {
@@ -588,9 +588,11 @@ impl LocalViewHierarchy {
                                 {
                                     own_inst_overrides.insert((cs, *name));
                                 }
-                                let oracle = ctx.oracle();
                                 for mf in erek_taint::gap::resolve_callback_funcs(
-                                    module, &oracle, *value, iid,
+                                    module,
+                                    inputs.oracle,
+                                    *value,
+                                    iid,
                                 ) {
                                     push_method(&mut inst_methods_by_class, cs, *name, mf);
                                 }
