@@ -1,5 +1,5 @@
 {
- "$comment": "Project/upstream passed-corpus Dream Gate documented divergences (corpus-abc-v2, #113: 1,536 runtime-passed fixtures = 1,149 v1 + 387 official ets_runtime/test/moduletest & es2panda/test/compiler/{interpreter,sendable} fixtures; 1,475/1,536 pass = 100% of v1 1,149 + 326/387 new upstream rows). Self-cleaning hard-error discipline (--expect-divergences): any unlisted failing/missing row OR any listed row that starts passing fails CI immediately. Residuals tracked for #35 decompiler desugaring.",
+ "$comment": "Project/upstream passed-corpus Dream Gate documented divergences (corpus-abc-v2, #113/#35: 1,536 runtime-passed fixtures = 1,149 v1 + 387 official ets_runtime/test/moduletest & es2panda/test/compiler/{interpreter,sendable} fixtures; 1,478/1,536 pass = 100% of v1 1,149 + 329/387 new upstream rows). Self-cleaning hard-error discipline (--expect-divergences): any unlisted failing/missing row OR any listed row that starts passing fails CI immediately. Residuals tracked for follow-up decompiler passes.",
  "expected-fallback-generator-machinery": [
   "24.0.0.0/upstream/ets_runtime/test/moduletest/call/call/optimized/input.abc"
  ],
@@ -43,9 +43,6 @@
   "24.0.0.0/upstream/ets_runtime/test/moduletest/forawaitof/forawaitof/baseline/input.abc",
   "24.0.0.0/upstream/ets_runtime/test/moduletest/forawaitof/forawaitof/debug-info/input.abc",
   "24.0.0.0/upstream/ets_runtime/test/moduletest/forawaitof/forawaitof/optimized/input.abc",
-  "24.0.0.0/upstream/ets_runtime/test/moduletest/functionapply/functionapply/baseline/input.abc",
-  "24.0.0.0/upstream/ets_runtime/test/moduletest/functionapply/functionapply/debug-info/input.abc",
-  "24.0.0.0/upstream/ets_runtime/test/moduletest/functionapply/functionapply/optimized/input.abc",
   "24.0.0.0/upstream/ets_runtime/test/moduletest/generator/generator/optimized/input.abc",
   "24.0.0.0/upstream/ets_runtime/test/moduletest/getiterator/getiterator/baseline/input.abc",
   "24.0.0.0/upstream/ets_runtime/test/moduletest/getiterator/getiterator/debug-info/input.abc",

@@ -517,50 +517,59 @@ pub(crate) fn run_taint_with_sparse_for_test(
     run_taint_prepared_full_inner(&prepared, config, !enable_sparse)
 }
 
-fn run_taint_prepared_full_inner(
+enum PrebuiltGraphStage<'m> {
+    Rung2 {
+        graph: Box<CallGraph>,
+        oracle: Box<Oracle<'m>>,
+        root_sliced: bool,
+    },
+    Base(Box<CallGraph>),
+}
+
+#[inline(never)]
+fn resolve_effective_driver_config<'a>(
     prepared: &PreparedModule<'_>,
-    config: &TaintConfig,
-    disable_sparse_for_test: bool,
-) -> (TaintReport, IfdsResult<Fact>) {
-    let mut effective_cfg;
-    let config: &TaintConfig = if config.platform_model.is_none()
+    config: &'a TaintConfig,
+    slot: &'a mut Option<Box<TaintConfig>>,
+) -> &'a TaintConfig {
+    if config.platform_model.is_none()
         && let Some(pm) = prepared.platform_model()
     {
-        effective_cfg = config.clone();
-        effective_cfg.platform_model = Some(Arc::clone(pm));
-        &effective_cfg
+        let mut cloned = Box::new(config.clone());
+        cloned.platform_model = Some(Arc::clone(pm));
+        slot.insert(cloned)
     } else {
         config
-    };
-    let work_mod = prepared.module();
-    let links = prepared.links();
-    let harness = prepared.harness();
-    let static_lex_env = prepared.static_lex_env();
-    let reactive_model = prepared.reactive_model();
-    let harness_fid = harness.and_then(|h| h.func).or_else(|| {
-        work_mod
-            .functions
-            .iter()
-            .position(|fd| fd.role == erek_ir::FuncRole::SyntheticHarness)
-            .map(|i| FuncId::new(i as u32))
-    });
-    let has_augmented = harness_fid.is_some();
-    let orig_func_len = harness.map_or(work_mod.functions.len(), |h| h.base_funcs);
-    let orig_inst_len = harness.map_or(work_mod.insts.len(), |h| h.base_insts);
+    }
+}
 
-    let prop_stores = ClassPropStores::build_with_links_and_lex_env(
+#[inline(never)]
+fn build_driver_prop_stores(
+    work_mod: &Module,
+    links: &ModuleLinkTable,
+    static_lex_env: &Arc<StaticLexEnvIndex>,
+) -> Box<ClassPropStores> {
+    Box::new(ClassPropStores::build_with_links_and_lex_env(
         work_mod,
         links,
         Some(Arc::clone(static_lex_env)),
-    );
-    let mut base_graph = Some(CallGraph::build_with_reactive(
+    ))
+}
+
+#[inline(never)]
+fn build_graph_stage<'m>(
+    work_mod: &'m Module,
+    links: &'m ModuleLinkTable,
+    reactive_model: &Arc<ReactiveModelIndex>,
+    config: &TaintConfig,
+    harness_fid: Option<FuncId>,
+) -> PrebuiltGraphStage<'m> {
+    let base_graph = Box::new(CallGraph::build_with_reactive(
         work_mod,
         links,
         reactive_model,
     ));
-    let rung2_parts = if config.alias_rung == 2
-        && let Some(bg) = base_graph.as_ref()
-    {
+    if config.alias_rung == 2 {
         let canary_policy = config.platform_model.as_deref().map_or_else(
             ChannelCanaryPolicy::default,
             AnalysisPlatform::canary_policy,
@@ -577,7 +586,7 @@ fn run_taint_prepared_full_inner(
         let mut outcome = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
             work_mod,
             links,
-            bg,
+            &base_graph,
             &pta_config,
             None,
         );
@@ -585,121 +594,120 @@ fn run_taint_prepared_full_inner(
             drop(outcome);
             let fallback_0cfa = PtaConfig {
                 context_collapse_threshold: Some(0),
-                ..pta_config.clone()
+                ..pta_config
             };
             outcome = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
                 work_mod,
                 links,
-                bg,
+                &base_graph,
                 &fallback_0cfa,
                 None,
             );
         }
-        if outcome.stats().capped {
-            drop(outcome);
-            None
-        } else {
-            Some(outcome.into_parts())
-        }
-    } else {
-        None
-    };
-    if rung2_parts.is_some() {
-        base_graph = None;
-    } else if base_graph.is_none() {
-        base_graph = Some(CallGraph::build_with_reactive(
-            work_mod,
-            links,
-            reactive_model,
-        ));
-    }
-
-    let (refined, oracle, rung_used, pta_root_sliced) = match (config.alias_rung, rung2_parts) {
-        (0, _) => match base_graph.as_ref() {
-            Some(bg) => (
-                None,
-                Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
-                    work_mod,
-                    links,
-                    bg,
-                    harness_fid,
-                )),
-                0u8,
-                false,
-            ),
-            None => unreachable!("base_graph is populated when rung2_parts is None"),
-        },
-        (2, Some((graph, tables, stats))) => {
+        if !outcome.stats().capped {
+            drop(base_graph);
+            let (graph, tables, stats) = outcome.into_parts();
             let root_sliced = stats.root_sliced;
-            (
-                Some(graph),
-                Oracle::rung2(Rung2AliasOracle::new(work_mod, tables, stats)),
-                2u8,
+            let oracle = Box::new(Oracle::rung2(Rung2AliasOracle::new(
+                work_mod, tables, stats,
+            )));
+            return PrebuiltGraphStage::Rung2 {
+                graph: Box::new(graph),
+                oracle,
                 root_sliced,
-            )
+            };
         }
-        _ => match base_graph.as_ref() {
-            Some(bg) => {
-                let engine = Rung1AliasOracle::with_links(work_mod, bg, links, harness_fid);
-                let g = CallGraph::refine_with_points_to(work_mod, bg, &engine);
-                (Some(g), Oracle::rung1(engine), 1u8, false)
-            }
-            None => unreachable!("base_graph is populated when rung2_parts is None"),
-        },
-    };
-    let Some(callgraph) = refined.as_ref().or(base_graph.as_ref()) else {
-        unreachable!("either refined or base_graph is always populated");
-    };
-    let mut registry = if config.builtin_summaries {
+    }
+    PrebuiltGraphStage::Base(base_graph)
+}
+
+#[inline(never)]
+fn build_non_rung2_oracle<'m>(
+    work_mod: &'m Module,
+    links: &'m ModuleLinkTable,
+    bg: &'m CallGraph,
+    alias_rung: u8,
+    harness_fid: Option<FuncId>,
+) -> (Option<Box<CallGraph>>, Box<Oracle<'m>>, u8) {
+    if alias_rung == 0 {
+        (
+            None,
+            Box::new(Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
+                work_mod,
+                links,
+                bg,
+                harness_fid,
+            ))),
+            0u8,
+        )
+    } else {
+        let engine = Rung1AliasOracle::with_links(work_mod, bg, links, harness_fid);
+        let g = Box::new(CallGraph::refine_with_points_to(work_mod, bg, &engine));
+        (Some(g), Box::new(Oracle::rung1(engine)), 1u8)
+    }
+}
+
+#[inline(never)]
+fn build_driver_registry(config: &TaintConfig) -> Box<SummaryRegistry> {
+    let mut registry = Box::new(if config.builtin_summaries {
         SummaryRegistry::with_builtins_and_platform(config.platform_model.clone())
     } else {
         SummaryRegistry::with_platform(config.platform_model.clone())
-    };
+    });
     for (name, arity, summary) in &config.extra_summaries {
         registry.register(name, *arity, summary.clone());
     }
+    registry
+}
 
-    let mut problem = TaintProblem::new_with_indexed_reactive_and_lex_env(
-        work_mod,
-        Cow::Borrowed(links),
-        prop_stores,
-        callgraph,
-        oracle,
-        &registry,
-        config,
-        harness_fid,
-        Some(Arc::clone(reactive_model)),
-        Some(Arc::clone(static_lex_env)),
+#[inline(never)]
+fn solve_ifds_boxed<'m>(
+    work_mod: &'m Module,
+    links: &ModuleLinkTable,
+    callgraph: &'m CallGraph,
+    problem: &TaintProblem<'m>,
+    config: &TaintConfig,
+) -> (Box<GapCallGraph<'m>>, Box<IfdsResult<Fact>>) {
+    let gap_graph = Box::new(
+        GapCallGraph::new(callgraph, problem.gap_edges())
+            .with_extra_edges(problem.require_module_edges()),
     );
-    #[cfg(test)]
-    if disable_sparse_for_test {
-        problem.set_disable_sparse_for_test(true);
-    }
-    #[cfg(not(test))]
-    let _ = disable_sparse_for_test;
-    let gap_graph = GapCallGraph::new(callgraph, problem.gap_edges())
-        .with_extra_edges(problem.require_module_edges());
     let solver = IfdsSolver::new(
         work_mod,
-        &problem,
-        &gap_graph,
+        problem,
+        &*gap_graph,
         IfdsConfig {
             follow_returns_past_seeds: config.follow_returns_past_seeds,
             step_budget: config.ifds_step_budget,
         },
     )
     .with_block_func(links.block_func_slice());
-    let result = solver.solve();
-    problem.reconcile_sparse_skipped_calls(work_mod, &result);
+    let result = Box::new(solver.solve());
+    (gap_graph, result)
+}
 
-    let hits = collect_hits(
-        work_mod,
-        &problem,
-        config,
-        callgraph,
-        &result,
-        orig_inst_len,
-    );
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal post-IFDS report/witness assembler isolated into its own small stack frame"
+)]
+fn assemble_taint_report(
+    work_mod: &Module,
+    links: &ModuleLinkTable,
+    config: &TaintConfig,
+    callgraph: &CallGraph,
+    registry: &SummaryRegistry,
+    mut problem: Box<TaintProblem<'_>>,
+    gap_graph: Box<GapCallGraph<'_>>,
+    result: &IfdsResult<Fact>,
+    rung_used: u8,
+    pta_root_sliced: bool,
+    has_augmented: bool,
+    orig_func_len: usize,
+    orig_inst_len: usize,
+) -> TaintReport {
+    problem.reconcile_sparse_skipped_calls(work_mod, result);
+    let hits = collect_hits(work_mod, &problem, config, callgraph, result, orig_inst_len);
     let applied = problem
         .applied_summaries()
         .into_iter()
@@ -730,14 +738,12 @@ fn run_taint_prepared_full_inner(
     if report.hits.is_empty() {
         drop(gap_graph);
         drop(problem);
-        drop(refined);
-        drop(base_graph);
     } else {
-        problem.shrink_for_path_replay(&result);
-        let path_index = PathIndex::build(work_mod, links, &result);
+        problem.shrink_for_path_replay(result);
+        let path_index = PathIndex::build(work_mod, links, result);
         for hit in &mut report.hits {
             let (mut seed, mut path) =
-                reconstruct_path(work_mod, &problem, &gap_graph, &result, &path_index, hit);
+                reconstruct_path(work_mod, &problem, &*gap_graph, result, &path_index, hit);
             if has_augmented {
                 path.retain(|step| step.inst.index() < orig_inst_len);
                 if path.is_empty()
@@ -764,13 +770,102 @@ fn run_taint_prepared_full_inner(
         drop(path_index);
         drop(gap_graph);
         drop(problem);
-        drop(refined);
-        drop(base_graph);
         report.hits.sort_by(|a, b| {
             (a.call, &a.position, &a.fact, &a.sink).cmp(&(b.call, &b.position, &b.fact, &b.sink))
         });
     }
-    (report, result)
+    report
+}
+
+fn run_taint_prepared_full_inner(
+    prepared: &PreparedModule<'_>,
+    config: &TaintConfig,
+    disable_sparse_for_test: bool,
+) -> (TaintReport, IfdsResult<Fact>) {
+    let mut effective_cfg_slot: Option<Box<TaintConfig>> = None;
+    let config = resolve_effective_driver_config(prepared, config, &mut effective_cfg_slot);
+    let work_mod = prepared.module();
+    let links = prepared.links();
+    let harness = prepared.harness();
+    let static_lex_env = prepared.static_lex_env();
+    let reactive_model = prepared.reactive_model();
+    let harness_fid = harness.and_then(|h| h.func).or_else(|| {
+        work_mod
+            .functions
+            .iter()
+            .position(|fd| fd.role == erek_ir::FuncRole::SyntheticHarness)
+            .map(|i| FuncId::new(i as u32))
+    });
+    let has_augmented = harness_fid.is_some();
+    let orig_func_len = harness.map_or(work_mod.functions.len(), |h| h.base_funcs);
+    let orig_inst_len = harness.map_or(work_mod.insts.len(), |h| h.base_insts);
+
+    let prop_stores = build_driver_prop_stores(work_mod, links, static_lex_env);
+    let mut base_holder: Option<Box<CallGraph>> = None;
+    let mut refined_holder: Option<Box<CallGraph>> = None;
+    let (callgraph, oracle, rung_used, pta_root_sliced): (&CallGraph, Box<Oracle<'_>>, u8, bool) =
+        match build_graph_stage(work_mod, links, reactive_model, config, harness_fid) {
+            PrebuiltGraphStage::Rung2 {
+                graph,
+                oracle,
+                root_sliced,
+            } => {
+                let cg: &CallGraph = refined_holder.insert(graph);
+                (cg, oracle, 2u8, root_sliced)
+            }
+            PrebuiltGraphStage::Base(bg) => {
+                let bg_ref: &CallGraph = base_holder.insert(bg);
+                let (refined, oracle, rung) =
+                    build_non_rung2_oracle(work_mod, links, bg_ref, config.alias_rung, harness_fid);
+                let cg: &CallGraph = match refined {
+                    Some(rg) => refined_holder.insert(rg),
+                    None => bg_ref,
+                };
+                (cg, oracle, rung, false)
+            }
+        };
+    let registry = build_driver_registry(config);
+
+    let problem = TaintProblem::new_boxed_with_indexed_reactive_and_lex_env(
+        work_mod,
+        Cow::Borrowed(links),
+        prop_stores,
+        callgraph,
+        oracle,
+        &registry,
+        config,
+        harness_fid,
+        Some(Arc::clone(reactive_model)),
+        Some(Arc::clone(static_lex_env)),
+    );
+    #[cfg(test)]
+    let mut problem = problem;
+    #[cfg(test)]
+    if disable_sparse_for_test {
+        problem.set_disable_sparse_for_test(true);
+    }
+    #[cfg(not(test))]
+    let _ = disable_sparse_for_test;
+
+    let (gap_graph, result) = solve_ifds_boxed(work_mod, links, callgraph, &problem, config);
+    let report = assemble_taint_report(
+        work_mod,
+        links,
+        config,
+        callgraph,
+        &registry,
+        problem,
+        gap_graph,
+        &result,
+        rung_used,
+        pta_root_sliced,
+        has_augmented,
+        orig_func_len,
+        orig_inst_len,
+    );
+    drop(refined_holder);
+    drop(base_holder);
+    (report, *result)
 }
 
 /// Scan call sites for sink matches with tainted operands.

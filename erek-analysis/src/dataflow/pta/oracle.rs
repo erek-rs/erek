@@ -155,8 +155,9 @@ impl<'m> Pta<'m> {
         clippy::type_complexity,
         reason = "internal destructuring tuple consumed solely by PtaSession::finish"
     )]
+    #[inline(never)]
     pub(super) fn into_solved(
-        mut self,
+        mut self: Box<Self>,
         env_rounds: usize,
         root_sliced: bool,
         roots: Option<&[FuncId]>,
@@ -250,8 +251,6 @@ impl<'m> Pta<'m> {
                 self.pump(&mut finish_steps);
             }
         }
-        let object_assign_shadowed = self.object_assign_shadowed;
-        let external_super_ctors = self.external_super_ctors;
         let Pta {
             module,
             links,
@@ -262,116 +261,26 @@ impl<'m> Pta<'m> {
             static_lex_env,
             reactive,
             global_dyn_written,
-            root_keep,
-            slice_allow,
-            func_hop,
-            max_dyn_hop,
             graph: solver_graph,
-            activated,
-            pending_activations,
             scanned,
-            handlers,
-            fire_stack,
-            dyn_loads_by_obj,
-            buckets,
             tainted_locs,
-            copied_locs,
-            activation_escaped_locs,
-            escaped_class_sites,
-            loc_accessor_funcs,
-            copy_excluded,
-            own_class_members,
-            class_sites,
-            external_super_class_sites,
-            sdk_lifecycle_super_ctors,
+            object_assign_shadowed,
+            external_super_ctors,
             this_filter,
-            channel_handle_locs,
-            storage_link_wrappers,
             mega_storage_write_ptrs,
             mega_storage_direct_objs,
-            ctor_class_activations,
-            ctor_class_sites,
-            class_super_sites,
-            inst_classes,
-            loc_accessors,
-            accessor_props,
-            named_loads_by_loc,
-            wrapper_locs,
-            proto_syms,
-            value_syms,
-            variadic_sinks,
             lex_writers,
-            lex_captured_mutated,
-            ssa_escaped_env_sites_by_kind,
             unknown_target_mutated_active,
-            ctor_inst_methods,
             mut const_method_refs,
-            collapsed_0cfa,
-            counted_collapsed,
-            distinct_call_sites_by_callee,
-            recorded_calls_by_callee,
-            wired,
-            wired_news_by_ctor,
             call_targets,
             call_unknown,
             hop_cut_calls,
-            scanned_calls,
-            untainted_calls,
             tainted_calls,
-            load_results,
-            returns_of,
             stats: stats_engine,
             ..
-        } = self;
+        } = *self;
 
         let pts = solver_graph.into_settled();
-        drop((
-            root_keep,
-            slice_allow,
-            func_hop,
-            max_dyn_hop,
-            activated,
-            pending_activations,
-            handlers,
-            fire_stack,
-            dyn_loads_by_obj,
-            buckets,
-            copied_locs,
-            activation_escaped_locs,
-            escaped_class_sites,
-            loc_accessor_funcs,
-            copy_excluded,
-            own_class_members,
-            class_sites,
-            external_super_class_sites,
-            sdk_lifecycle_super_ctors,
-            channel_handle_locs,
-            storage_link_wrappers,
-            ctor_class_activations,
-            ctor_class_sites,
-            class_super_sites,
-            inst_classes,
-            loc_accessors,
-            accessor_props,
-            named_loads_by_loc,
-            wrapper_locs,
-            proto_syms,
-            value_syms,
-            variadic_sinks,
-            lex_captured_mutated,
-            ssa_escaped_env_sites_by_kind,
-            ctor_inst_methods,
-            collapsed_0cfa,
-            counted_collapsed,
-            distinct_call_sites_by_callee,
-            recorded_calls_by_callee,
-            wired,
-            wired_news_by_ctor,
-            scanned_calls,
-            untainted_calls,
-            load_results,
-            returns_of,
-        ));
 
         let scanned_funcs: BTreeSet<FuncId> = scanned.iter().map(|&(f, _)| f).collect();
         let mut base_scanned = vec![false; module.functions.len()];
@@ -1137,8 +1046,8 @@ fn compute_externally_invocable(
     external_super_ctors: &DetHashSet<FuncId>,
     reactive: &ReactiveModelIndex,
     this_filter: &ThisFilterIndex,
-    mega_storage_write_ptrs: &[Vec<Ptr>; StorageCanaryGroup::COUNT],
-    mega_storage_direct_objs: &[Vec<Obj>; StorageCanaryGroup::COUNT],
+    mega_storage_write_ptrs: &[Vec<Ptr>],
+    mega_storage_direct_objs: &[Vec<Obj>],
     const_method_refs: &mut ConstMethodRefMemo,
 ) -> ExternallyInvocableOut {
     let n_funcs = module.functions.len();
@@ -1272,8 +1181,10 @@ fn compute_externally_invocable(
     // Index object fields `ObjLoc -> Vec<Ptr::Field>` once so transitive
     // heap escape runs in linear time over `pts` in deterministic `PtrId` order (`N20`).
     let mut fields_by_obj: DetHashMap<ObjLoc, Vec<Ptr>> = DetHashMap::default();
-    let mut storage_field_ptrs: [[Vec<Ptr>; 2]; crate::callgraph::reactive::ChannelDomain::COUNT] =
-        std::array::from_fn(|_| [Vec::new(), Vec::new()]);
+    let mut storage_field_ptrs: Box<[[Vec<Ptr>; 2]]> = (0
+        ..crate::callgraph::reactive::ChannelDomain::COUNT)
+        .map(|_| [Vec::new(), Vec::new()])
+        .collect();
     let mut escaped_objs: DetHashSet<Obj> = DetHashSet::default();
     let mut obj_queue: VecDeque<Obj> = VecDeque::new();
     let enqueue_ptr =

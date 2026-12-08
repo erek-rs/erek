@@ -749,533 +749,461 @@ pub enum FallbackStep {
 /// `String.prototype.split`, `Array.prototype.join`, `parseInt`,
 /// `Number.parseInt`, and `Promise` async propagation).
 pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
+    let mut out = Vec::with_capacity(200);
+    push_core_and_object_builtins(&mut out);
+    push_collection_and_typed_array_builtins(&mut out);
+    push_array_builtins(&mut out);
+    push_string_and_regexp_builtins(&mut out);
+    push_async_and_global_builtins(&mut out);
+    out
+}
+
+type BuiltinSummarySpec = (&'static str, Option<usize>, Summary);
+
+#[inline(never)]
+fn push_core_and_object_builtins(out: &mut Vec<BuiltinSummarySpec>) {
     use Endpoint::*;
-    vec![
-        // ── Corpus-evidenced (frequency in the doc string) ───────────
-        // print (3795): the corpus' dominant call; a SINK in the smoke
-        // config. The model is an exclusive no-op: print returns
-        // undefined and mutates nothing.
-        (
-            "print",
-            None,
-            Summary::new("corpus-freq 3795; sink; no propagation, no mutation").exclusive(),
-        ),
-        // Object.is (36): pure comparison; fresh boolean, copies nothing.
-        (
-            "Object.is",
-            Some(2),
-            Summary::new("corpus-freq 36; pure test; fresh boolean result").exclusive(),
-        ),
-        // RegExp (36): constructor; the pattern/flags taint the new
-        // RegExp object (its `.source` and `test` results derive from it).
-        (
-            "RegExp",
-            None,
-            Summary::new("corpus-freq 36; ctor; pattern taint → new RegExp object")
-                .flow(Param(0), Return),
-        ),
-        // Number.isNaN (18): pure test; fresh boolean.
-        (
-            "Number.isNaN",
-            Some(1),
-            Summary::new("corpus-freq 18; pure test; fresh boolean result").exclusive(),
-        ),
-        // Object.setPrototypeOf (18): mutator — the tainted prototype is
-        // reachable through reads on the target (coarse: whole-target
-        // taint; field-precise proto-chain taint is a rung-1 matter).
-        (
-            "Object.setPrototypeOf",
-            Some(2),
-            Summary::new("corpus-freq 18; proto taint → target (coarse)")
-                .alias_flow(Param(1), Param(0)),
-        ),
-        // Proxy (18): constructor; a tainted target's reads flow through
-        // traps (unmodeled user code) — conservatively taint the proxy.
-        (
-            "Proxy",
-            None,
-            Summary::new("corpus-freq 18; ctor; target taint → proxy").flow(Param(0), Return),
-        ),
-        // String.raw (18): template cook; any tainted substitution or
-        // template taints the cooked string (variadic across all arguments).
-        (
-            "String.raw",
-            None,
-            Summary::new("corpus-freq 18; template cook; any tainted part → string")
-                .flow(AnyParamFrom(0), Return)
-                .exclusive(),
-        ),
-        // Symbol (18): the description is carried by the symbol value
-        // (readable via `.description`); conservative param→return.
-        (
-            "Symbol",
-            None,
-            Summary::new("corpus-freq 18; description taint → symbol value")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Uint8Array (18): constructor; source-buffer taint → the typed
-        // array's contents.
-        (
-            "Uint8Array",
-            None,
-            Summary::new("corpus-freq 18; ctor; source taint → typed array").flow(Param(0), Return),
-        ),
-        // ── Canonical namespace builtins (corpus-freq 0, preemptive) ──
-        // JSON.parse: string taint → the whole parsed object graph.
-        (
-            "JSON.parse",
-            Some(1),
-            Summary::new("canonical; string taint → parsed object graph")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // JSON.stringify: value taint → the JSON string.
-        (
-            "JSON.stringify",
-            None,
-            Summary::new("canonical; value taint → JSON string")
-                .flow(Param(0), Return)
-                .exclusive()
-                .with_returns_primitive()
-                .with_json_stringify_like(),
-        ),
-        // Object.keys: the own-key set derives from the object.
-        (
-            "Object.keys",
-            Some(1),
-            Summary::new("canonical; object taint → key array")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Object.values: own values carry the object's field taint.
-        (
-            "Object.values",
-            Some(1),
-            Summary::new("canonical; object field taint → value array")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Object.entries: [key, value] pairs carry the object's taint.
-        (
-            "Object.entries",
-            Some(1),
-            Summary::new("canonical; object taint → entry array")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Object.assign: the mutator — each source's fields flow into
-        // param 0 (alias: the reference is mutated, not copied). The
-        // result IS param 0 (assign returns its target): param
-        // taints therefore also flow to Return, so the
-        // `let o = Object.assign({}, src)` shape is covered (probe
-        // e23; field-precise heap taint matches via `match_flow_endpoint`,
-        // probe e5).
-        (
-            "Object.assign",
-            None,
-            Summary::new("canonical; srcs → dst (mutates param 0); the result IS param 0")
-                .alias_flow(AnyParamFrom(1), Param(0))
-                .flow(Param(0), Return)
-                .flow(AnyParamFrom(1), Return),
-        ),
-        // Object.create: the new object's prototype-chain reads reach
-        // the proto's fields.
-        (
-            "Object.create",
-            Some(1),
-            Summary::new("canonical; prototype taint → new object").flow(Param(0), Return),
-        ),
-        // Object.hasOwn: pure own-property verdict; fresh boolean.
-        (
-            "Object.hasOwn",
-            Some(2),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        // Array.isArray: pure test; fresh boolean.
-        (
-            "Array.isArray",
-            Some(1),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        // Array.from: iterable/element taint → the new array.
-        (
-            "Array.from",
-            None,
-            Summary::new("canonical; iterable taint → new array")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Boolean coercion: operand taint → boolean (`Boolean(x)` never escapes `x`).
-        (
-            "Boolean",
-            None,
-            Summary::new("canonical; coercion; operand taint → boolean")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Number coercion: operand taint → number.
-        (
-            "Number",
-            None,
-            Summary::new("canonical; coercion; operand taint → number")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // String coercion: operand taint → string.
-        (
-            "String",
-            None,
-            Summary::new("canonical; coercion; operand taint → string")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // BigInt coercion: operand taint → bigint.
-        (
-            "BigInt",
-            None,
-            Summary::new("canonical; coercion; operand taint → bigint")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        // Pure numeric predicates (`isNaN`, `isFinite`, `Number.is*`): fresh boolean.
-        (
-            "isNaN",
-            Some(1),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        (
-            "isFinite",
-            Some(1),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        (
-            "Number.isFinite",
-            Some(1),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        (
-            "Number.isInteger",
-            Some(1),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        (
-            "Number.isSafeInteger",
-            Some(1),
-            Summary::new("canonical; pure test; fresh boolean result").exclusive(),
-        ),
-        (
-            "Date.now",
-            Some(0),
-            Summary::new("epoch timestamp -> fresh number"),
-        ),
-        // ── Prototype-family builtins (matched through the ───────────
-        // receiver-type path, prototype.rs — NEVER through direct name
-        // resolution, which produces user-global-qualified names like
-        // `a.pop`). All entries are deliberately NON-exclusive: a
-        // method call never untaints its receiver, and the receiver
-        // type is a may-answer, so application is additive-only (flows
-        // are added, incoming taint is retained — the may-direction
-        // over-approximation is documented in prototype.rs).
-        //
-        // Array.prototype.pop (corpus `a.pop` ×18): removes and
-        // returns the last element. Two flow shapes: whole-array taint
-        // carries to the popped element (Base → Return), and element
-        // taint ([AnyIndex] — the "elements of" tag, the mini-gap's
-        // convention) carries with its leftover chain
-        // (Field([AnyIndex]) → Return). The array's remaining element
-        // taint is retained (weak-update discipline: pop's mutation
-        // kills nothing in the model).
-        (
-            "Array.prototype.pop",
-            Some(0),
-            Summary::new("corpus a.pop ×18; element/whole-array taint → popped value")
-                .flow(Base, Return)
-                .flow(
-                    Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-                    Return,
-                ),
-        ),
-        // Array.prototype.push: the mutator — each pushed value becomes
-        // an element of the base (alias: the reference is stored, not
-        // copied). Variadic across all arguments from index 0.
-        (
-            "Array.prototype.push",
-            None,
-            Summary::new("corpus-evidenced pair of pop; args → base elements (mutates)")
-                .alias_flow(
-                    AnyParamFrom(0),
-                    Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-                ),
-        ),
-        // String.prototype.charCodeAt (corpus `s.charCodeAt` ×36): the
-        // result is a code-unit number DERIVED from the string's
-        // content — content-derived, so base taint carries
-        // (parseInt-consistent; contrast Object.is's fresh boolean,
-        // which carries nothing).
-        (
-            "String.prototype.charCodeAt",
-            Some(1),
-            Summary::new("corpus s.charCodeAt ×36; content-derived code unit → number")
-                .flow(Base, Return),
-        ),
-        // String.prototype.repeat: the repeated string derives from
-        // the base's content; the count argument does NOT taint the
-        // result content (probe e10 pins this against the identity
-        // heuristic, which would taint it).
-        (
-            "String.prototype.repeat",
-            Some(1),
-            Summary::new("content-derived repetition → string; count does not taint")
-                .flow(Base, Return),
-        ),
-        // String.prototype.slice: the substring derives from the
-        // base's content (indices carry nothing).
-        (
-            "String.prototype.slice",
-            None,
-            Summary::new("content-derived substring → string").flow(Base, Return),
-        ),
-        // Iterator.prototype.next (the for-of protocol object over a
-        // builtin array/string iterable — typed via GetIterator,
-        // prototype.rs): returns `{value, done}`; `done` is a fresh
-        // boolean and `value` carries the iteration source's taint.
-        // The wrapper object is modeled as TRANSPARENTLY carrying the
-        // source's taint (Base → Return for whole-source taint,
-        // Field([AnyIndex]) → Return for element taint — a `.value`
-        // read then picks the taint up one step, the load rule's
-        // empty-chain rule). Coarse: field-precise `.value`-only
-        // modeling would need a return-field endpoint the minimal
-        // schema does not have. NON-exclusive on purpose: next() does
-        // not untaint the iterator, which is consulted again on the
-        // next loop iteration.
-        (
-            "Iterator.prototype.next",
-            Some(0),
-            Summary::new("for-of protocol; source/element taint → {value,done} wrapper")
-                .flow(Base, Return)
-                .flow(
-                    Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-                    Return,
-                ),
-        ),
-        // Iterator.prototype.return: the for-of EARLY-EXIT cleanup
-        // call on the same protocol object (present in every for-of /
-        // array-destructuring compile — lifted as a `return` method
-        // call on the iterator). Same wrapper shape as next().
-        (
-            "Iterator.prototype.return",
-            Some(0),
-            Summary::new("for-of cleanup protocol; same wrapper shape as next()")
-                .flow(Base, Return)
-                .flow(
-                    Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-                    Return,
-                ),
-        ),
-        // ── Higher-order array callbacks (forEach / map / filter) ────
-        // The builtin invokes the
-        // callback (param 0) once per element of the base. All three
-        // share the enter rules — the whole-receiver taint (Base) and
-        // the `[AnyIndex]` element taint enter on the callback's formal
-        // 0 (the element; index/array formals 1–2 are unmodeled). They
-        // differ in the RETURN channel:
-        //
-        // forEach: result is undefined — the callback return carries
-        // nothing (`return_to_result: None`). Variadic (thisArg
-        // tolerated, unmodeled). NON-exclusive: forEach neither
-        // sanitizes nor replaces the array.
-        (
-            "Array.prototype.forEach",
-            None,
-            Summary::new("gap: base elements → cb(elem); cb return discarded (undefined result)")
-                .callback(0)
-                .gap_enter(Base, 0)
-                .gap_enter(Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)), 0),
-        ),
-        // map: the result array's elements ARE the callback returns —
-        // the gap return channel writes cb-return taint onto the
-        // result's `[AnyIndex]` chain. A callback that ignores its
-        // parameter taints nothing (the negative-control shape).
-        (
-            "Array.prototype.map",
-            None,
-            Summary::new("gap: base elements → cb(elem); cb return → result[any]")
-                .callback(0)
-                .gap_enter(Base, 0)
-                .gap_enter(Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)), 0)
-                .gap_return(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-        ),
-        // filter: the callback is a PREDICATE — its boolean return
-        // taints nothing (`return_to_result: None`); the result array's
-        // elements are the base's KEPT elements, a static flow
-        // (Field([AnyIndex]) → ReturnField([AnyIndex]), plus the
-        // whole-array Base fallback).
-        (
-            "Array.prototype.filter",
-            None,
-            Summary::new(
-                "gap: base elements → cb(elem) predicate; result[any] ← base elements (cb return is a fresh boolean)",
-            )
+    // ── Corpus-evidenced (frequency in the doc string) ───────────
+    // print (3795): the corpus' dominant call; a SINK in the smoke
+    // config. The model is an exclusive no-op: print returns
+    // undefined and mutates nothing.
+    out.push((
+        "print",
+        None,
+        Summary::new("corpus-freq 3795; sink; no propagation, no mutation").exclusive(),
+    ));
+    // Object.is (36): pure comparison; fresh boolean, copies nothing.
+    out.push((
+        "Object.is",
+        Some(2),
+        Summary::new("corpus-freq 36; pure test; fresh boolean result").exclusive(),
+    ));
+    // RegExp (36): constructor; the pattern/flags taint the new
+    // RegExp object (its `.source` and `test` results derive from it).
+    out.push((
+        "RegExp",
+        None,
+        Summary::new("corpus-freq 36; ctor; pattern taint → new RegExp object")
+            .flow(Param(0), Return),
+    ));
+    // Number.isNaN (18): pure test; fresh boolean.
+    out.push((
+        "Number.isNaN",
+        Some(1),
+        Summary::new("corpus-freq 18; pure test; fresh boolean result").exclusive(),
+    ));
+    // Object.setPrototypeOf (18): mutator — the tainted prototype is
+    // reachable through reads on the target (coarse: whole-target
+    // taint; field-precise proto-chain taint is a rung-1 matter).
+    out.push((
+        "Object.setPrototypeOf",
+        Some(2),
+        Summary::new("corpus-freq 18; proto taint → target (coarse)")
+            .alias_flow(Param(1), Param(0)),
+    ));
+    // Proxy (18): constructor; a tainted target's reads flow through
+    // traps (unmodeled user code) — conservatively taint the proxy.
+    out.push((
+        "Proxy",
+        None,
+        Summary::new("corpus-freq 18; ctor; target taint → proxy").flow(Param(0), Return),
+    ));
+    // String.raw (18): template cook; any tainted substitution or
+    // template taints the cooked string (variadic across all arguments).
+    out.push((
+        "String.raw",
+        None,
+        Summary::new("corpus-freq 18; template cook; any tainted part → string")
+            .flow(AnyParamFrom(0), Return)
+            .exclusive(),
+    ));
+    // Symbol (18): the description is carried by the symbol value
+    // (readable via `.description`); conservative param→return.
+    out.push((
+        "Symbol",
+        None,
+        Summary::new("corpus-freq 18; description taint → symbol value")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Uint8Array (18): constructor; source-buffer taint → the typed
+    // array's contents.
+    out.push((
+        "Uint8Array",
+        None,
+        Summary::new("corpus-freq 18; ctor; source taint → typed array").flow(Param(0), Return),
+    ));
+    // ── Canonical namespace builtins (corpus-freq 0, preemptive) ──
+    // JSON.parse: string taint → the whole parsed object graph.
+    out.push((
+        "JSON.parse",
+        Some(1),
+        Summary::new("canonical; string taint → parsed object graph")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // JSON.stringify: value taint → the JSON string.
+    out.push((
+        "JSON.stringify",
+        None,
+        Summary::new("canonical; value taint → JSON string")
+            .flow(Param(0), Return)
+            .exclusive()
+            .with_returns_primitive()
+            .with_json_stringify_like(),
+    ));
+    // Object.keys: the own-key set derives from the object.
+    out.push((
+        "Object.keys",
+        Some(1),
+        Summary::new("canonical; object taint → key array")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Object.values: own values carry the object's field taint.
+    out.push((
+        "Object.values",
+        Some(1),
+        Summary::new("canonical; object field taint → value array")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Object.entries: [key, value] pairs carry the object's taint.
+    out.push((
+        "Object.entries",
+        Some(1),
+        Summary::new("canonical; object taint → entry array")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Object.assign: the mutator — each source's fields flow into
+    // param 0 (alias: the reference is mutated, not copied). The
+    // result IS param 0 (assign returns its target): param
+    // taints therefore also flow to Return, so the
+    // `let o = Object.assign({}, src)` shape is covered (probe
+    // e23; field-precise heap taint matches via `match_flow_endpoint`,
+    // probe e5).
+    out.push((
+        "Object.assign",
+        None,
+        Summary::new("canonical; srcs → dst (mutates param 0); the result IS param 0")
+            .alias_flow(AnyParamFrom(1), Param(0))
+            .flow(Param(0), Return)
+            .flow(AnyParamFrom(1), Return),
+    ));
+    // Object.create: the new object's prototype-chain reads reach
+    // the proto's fields.
+    out.push((
+        "Object.create",
+        Some(1),
+        Summary::new("canonical; prototype taint → new object").flow(Param(0), Return),
+    ));
+    // Object.hasOwn: pure own-property verdict; fresh boolean.
+    out.push((
+        "Object.hasOwn",
+        Some(2),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+}
+
+#[inline(never)]
+fn push_collection_and_typed_array_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
+    // Array.isArray: pure test; fresh boolean.
+    out.push((
+        "Array.isArray",
+        Some(1),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+    // Array.from: iterable/element taint → the new array.
+    out.push((
+        "Array.from",
+        None,
+        Summary::new("canonical; iterable taint → new array")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Boolean coercion: operand taint → boolean (`Boolean(x)` never escapes `x`).
+    out.push((
+        "Boolean",
+        None,
+        Summary::new("canonical; coercion; operand taint → boolean")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Number coercion: operand taint → number.
+    out.push((
+        "Number",
+        None,
+        Summary::new("canonical; coercion; operand taint → number")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // String coercion: operand taint → string.
+    out.push((
+        "String",
+        None,
+        Summary::new("canonical; coercion; operand taint → string")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // BigInt coercion: operand taint → bigint.
+    out.push((
+        "BigInt",
+        None,
+        Summary::new("canonical; coercion; operand taint → bigint")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    // Pure numeric predicates (`isNaN`, `isFinite`, `Number.is*`): fresh boolean.
+    out.push((
+        "isNaN",
+        Some(1),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+    out.push((
+        "isFinite",
+        Some(1),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+    out.push((
+        "Number.isFinite",
+        Some(1),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+    out.push((
+        "Number.isInteger",
+        Some(1),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+    out.push((
+        "Number.isSafeInteger",
+        Some(1),
+        Summary::new("canonical; pure test; fresh boolean result").exclusive(),
+    ));
+    out.push((
+        "Date.now",
+        Some(0),
+        Summary::new("epoch timestamp -> fresh number"),
+    ));
+}
+
+#[inline(never)]
+fn push_array_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
+    // ── Prototype-family builtins (matched through the ───────────
+    // receiver-type path, prototype.rs — NEVER through direct name
+    // resolution, which produces user-global-qualified names like
+    // `a.pop`). All entries are deliberately NON-exclusive: a
+    // method call never untaints its receiver, and the receiver
+    // type is a may-answer, so application is additive-only (flows
+    // are added, incoming taint is retained — the may-direction
+    // over-approximation is documented in prototype.rs).
+    //
+    // Array.prototype.pop (corpus `a.pop` ×18): removes and
+    // returns the last element.
+    out.push((
+        "Array.prototype.pop",
+        Some(0),
+        Summary::new("corpus a.pop ×18; element/whole-array taint → popped value")
+            .flow(Base, Return)
             .flow(
                 Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-                ReturnField(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-            )
+                Return,
+            ),
+    ));
+    // Array.prototype.push: the mutator — each pushed value becomes
+    // an element of the base (alias: the reference is stored, not
+    // copied). Variadic across all arguments from index 0.
+    out.push((
+        "Array.prototype.push",
+        None,
+        Summary::new("corpus-evidenced pair of pop; args → base elements (mutates)").alias_flow(
+            AnyParamFrom(0),
+            Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+        ),
+    ));
+    // String.prototype.charCodeAt (corpus `s.charCodeAt` ×36): the
+    // result is a code-unit number DERIVED from the string's content.
+    out.push((
+        "String.prototype.charCodeAt",
+        Some(1),
+        Summary::new("corpus s.charCodeAt ×36; content-derived code unit → number")
+            .flow(Base, Return),
+    ));
+    // String.prototype.repeat: the repeated string derives from
+    // the base's content; the count argument does NOT taint the result.
+    out.push((
+        "String.prototype.repeat",
+        Some(1),
+        Summary::new("content-derived repetition → string; count does not taint")
+            .flow(Base, Return),
+    ));
+    // String.prototype.slice: the substring derives from the base's content.
+    out.push((
+        "String.prototype.slice",
+        None,
+        Summary::new("content-derived substring → string").flow(Base, Return),
+    ));
+    // Iterator.prototype.next: returns `{value, done}` wrapper carrying source taint.
+    out.push((
+        "Iterator.prototype.next",
+        Some(0),
+        Summary::new("for-of protocol; source/element taint → {value,done} wrapper")
+            .flow(Base, Return)
             .flow(
-                Base,
-                ReturnField(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
-            )
+                Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+                Return,
+            ),
+    ));
+    // Iterator.prototype.return: for-of early-exit cleanup protocol.
+    out.push((
+        "Iterator.prototype.return",
+        Some(0),
+        Summary::new("for-of cleanup protocol; same wrapper shape as next()")
+            .flow(Base, Return)
+            .flow(
+                Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+                Return,
+            ),
+    ));
+    // ── Higher-order array callbacks (forEach / map / filter) ────
+    out.push((
+        "Array.prototype.forEach",
+        None,
+        Summary::new("gap: base elements → cb(elem); cb return discarded (undefined result)")
             .callback(0)
             .gap_enter(Base, 0)
             .gap_enter(Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)), 0),
-        ),
-        // ── String / RegExp / parseInt builtins ──────────────────────
-        // String.prototype.replace (corpus ×18, regexp.js). DUAL form,
-        // one key (both forms
-        // are arity 2):
-        // - replacement is a STRING: the result's content derives from
-        //   the base (the non-matched parts, plus `$`-substituted group
-        //   text — which is base content) and from the replacement
-        //   (inserted verbatim): Base→Return, Param(1)→Return. The
-        //   PATTERN (param 0) only SELECTS what is replaced — control,
-        //   not content (the repeat-count discipline; probe e17's clean
-        //   sink pins it against the identity heuristic).
-        // - replacement is a FUNCTION: callback gap (`crate::gap`). The
-        //   callback receives
-        //   `(match, …groups, offset, string)` — all base-derived, so
-        //   Base enters on formal 0 (the match; the group/offset/string
-        //   formals are pattern-arity-dependent, unmodeled) — and the
-        //   callback's RETURN is inserted into the result string:
-        //   `return_to_result` is the EMPTY chain (the result is a
-        //   string, not an array — contrast map's `[AnyIndex]`).
-        // Non-exclusive by the prototype-path discipline (a may-typed
-        // receiver never kills). The string form's callback slot holds
-        // a constant — the eager scan's not-a-callback refinement keeps
-        // it out of the `gap_sites_unresolved` counter (probe e18's
-        // counterpart; gap.rs).
-        (
-            "String.prototype.replace",
-            Some(2),
-            Summary::new(
-                "corpus ×18 (regexp.js); dual: string replacement Base+Param(1)→Return (pattern is control); function replacement = gap Base→cb(match), cb return→result",
-            )
-            .flow(Base, Return)
-            .flow(Param(1), Return)
-            .callback(1)
+    ));
+    out.push((
+        "Array.prototype.map",
+        None,
+        Summary::new("gap: base elements → cb(elem); cb return → result[any]")
+            .callback(0)
             .gap_enter(Base, 0)
-            .gap_return(FieldChain::new()),
+            .gap_enter(Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)), 0)
+            .gap_return(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+    ));
+    out.push((
+        "Array.prototype.filter",
+        None,
+        Summary::new(
+            "gap: base elements → cb(elem) predicate; result[any] ← base elements (cb return is a fresh boolean)",
+        )
+        .flow(
+            Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+            ReturnField(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+        )
+        .flow(
+            Base,
+            ReturnField(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
+        )
+        .callback(0)
+        .gap_enter(Base, 0)
+        .gap_enter(Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)), 0),
+    ));
+}
+
+#[inline(never)]
+fn push_string_and_regexp_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
+    // ── String / RegExp builtins ─────────────────────────────────
+    out.push((
+        "String.prototype.replace",
+        Some(2),
+        Summary::new(
+            "corpus ×18 (regexp.js); dual: string replacement Base+Param(1)→Return (pattern is control); function replacement = gap Base→cb(match), cb return→result",
+        )
+        .flow(Base, Return)
+        .flow(Param(1), Return)
+        .callback(1)
+        .gap_enter(Base, 0)
+        .gap_return(FieldChain::new()),
+    ));
+    out.push((
+        "RegExp.prototype.test",
+        Some(1),
+        Summary::new(
+            "corpus r.test ×18; pure match verdict; fresh boolean carries nothing (Object.is discipline)",
         ),
-        // RegExp.prototype.test (corpus `r.test` ×18, regexp.js —
-        // resolved via the constructor-result family arm: es2abc
-        // lowers regexp literals to `new RegExp(...)`, so the receiver
-        // types RegExp only through that arm). A pure match VERDICT —
-        // the result is a fresh boolean that carries no content (the
-        // Object.is discipline: verdicts are control, not data — a
-        // tainted haystack must NOT taint the verdict; probe e19 pins
-        // the summary against the identity heuristic, which would
-        // taint it). No flows.
-        (
-            "RegExp.prototype.test",
-            Some(1),
-            Summary::new(
-                "corpus r.test ×18; pure match verdict; fresh boolean carries nothing (Object.is discipline)",
-            ),
-        ),
-        // String.prototype.split (corpus-freq 0 — canonical preemptive,
-        // probe e20): the result array's pieces derive from the base's
-        // content (Base→Return covers the element reads — the load
-        // rule's empty-chain cut). Variadic (`split()` / `split(sep)` /
-        // `split(sep, limit)`): the separator and limit SELECT —
-        // control, not content.
-        (
-            "String.prototype.split",
-            None,
-            Summary::new(
-                "canonical; content-derived pieces → result array; separator/limit are control",
-            )
-            .flow(Base, Return),
-        ),
-        // Array.prototype.join (corpus-freq 0 — the only corpus use is
-        // a runtime-not-applicable fixture; canonical preemptive, probe
-        // e21): the joined string carries the base/element taint (the
-        // pop/next two-flow shape) AND the separator, which is inserted
-        // verbatim between elements (Param(0)→Return — unlike split's
-        // separator, which is REMOVED).
-        (
-            "Array.prototype.join",
-            None,
-            Summary::new(
-                "canonical; base/element taint + verbatim separator → joined string",
-            )
+    ));
+    out.push((
+        "String.prototype.split",
+        None,
+        Summary::new(
+            "canonical; content-derived pieces → result array; separator/limit are control",
+        )
+        .flow(Base, Return),
+    ));
+    out.push((
+        "Array.prototype.join",
+        None,
+        Summary::new("canonical; base/element taint + verbatim separator → joined string")
             .flow(Base, Return)
             .flow(
                 Field(FieldChain::new().pushed(FieldKey::AnyIndex, 5)),
                 Return,
             )
             .flow(Param(0), Return),
-        ),
-        // parseInt / Number.parseInt (corpus-freq 0 — canonical
-        // preemptive, probe e22): a content-derived digit parse — the
-        // result number derives from the string's content (the
-        // charCodeAt discipline), the radix is control.
-        // NON-EXCLUSIVE: parseInt
-        // is a pure READ of its operand — killing operand taint on the
-        // bypass edge would cause a false negative
-        // for SSA re-use (`let t = …; parseInt(t); print(t)`), while
-        // exclusive's buy (killing the callee-body edge) is vacuous
-        // for a native callee.
-        (
-            "parseInt",
-            None,
-            Summary::new("canonical; content-derived digit parse → number; radix is control")
-                .flow(Param(0), Return),
-        ),
-        (
-            "Number.parseInt",
-            None,
-            Summary::new("canonical; content-derived digit parse → number; radix is control")
-                .flow(Param(0), Return),
-        ),
-        (
-            "parseFloat",
-            None,
-            Summary::new("canonical; content-derived float parse → number").flow(Param(0), Return),
-        ),
-        (
-            "Number.parseFloat",
-            None,
-            Summary::new("canonical; content-derived float parse → number").flow(Param(0), Return),
-        ),
-        // ── Promise async propagation ────────────────────────────────
-        (
-            "Promise.resolve",
-            Some(1),
-            Summary::new("canonical; value taint → resolved Promise")
-                .flow(Param(0), Return)
-                .exclusive(),
-        ),
-        (
-            "Promise.prototype.then",
-            None,
-            Summary::new("gap: fulfilled Promise taint → onFulfilled(val); cb return → chained Promise")
-                .callback(0)
-                .gap_enter(Base, 0)
-                .gap_return(FieldChain::new()),
-        ),
-        (
-            "Promise.prototype.catch",
-            Some(1),
-            Summary::new("fulfilled Promise taint passes through catch")
-                .flow(Base, Return),
-        ),
-        (
-            "Promise.prototype.finally",
-            Some(1),
-            Summary::new("fulfilled Promise taint passes through finally")
-                .flow(Base, Return)
-                .callback(0),
-        ),
-    ]
+    ));
+}
+
+#[inline(never)]
+fn push_async_and_global_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
+    // ── Global parse* & Promise async propagation ────────────────
+    out.push((
+        "parseInt",
+        None,
+        Summary::new("canonical; content-derived digit parse → number; radix is control")
+            .flow(Param(0), Return),
+    ));
+    out.push((
+        "Number.parseInt",
+        None,
+        Summary::new("canonical; content-derived digit parse → number; radix is control")
+            .flow(Param(0), Return),
+    ));
+    out.push((
+        "parseFloat",
+        None,
+        Summary::new("canonical; content-derived float parse → number").flow(Param(0), Return),
+    ));
+    out.push((
+        "Number.parseFloat",
+        None,
+        Summary::new("canonical; content-derived float parse → number").flow(Param(0), Return),
+    ));
+    out.push((
+        "Promise.resolve",
+        Some(1),
+        Summary::new("canonical; value taint → resolved Promise")
+            .flow(Param(0), Return)
+            .exclusive(),
+    ));
+    out.push((
+        "Promise.prototype.then",
+        None,
+        Summary::new(
+            "gap: fulfilled Promise taint → onFulfilled(val); cb return → chained Promise",
+        )
+        .callback(0)
+        .gap_enter(Base, 0)
+        .gap_return(FieldChain::new()),
+    ));
+    out.push((
+        "Promise.prototype.catch",
+        Some(1),
+        Summary::new("fulfilled Promise taint passes through catch").flow(Base, Return),
+    ));
+    out.push((
+        "Promise.prototype.finally",
+        Some(1),
+        Summary::new("fulfilled Promise taint passes through finally")
+            .flow(Base, Return)
+            .callback(0),
+    ));
 }
 
 #[cfg(test)]

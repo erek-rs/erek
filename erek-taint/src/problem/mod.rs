@@ -142,7 +142,7 @@ pub struct TaintProblem<'m> {
     module: &'m Module,
     callgraph: &'m CallGraph,
     links: Cow<'m, ModuleLinkTable>,
-    prop_stores: ClassPropStores,
+    prop_stores: Box<ClassPropStores>,
     global_stores: HashMap<Sym, Vec<ValueId>>,
     has_dyn_global_store: bool,
     /// Scoped `(FuncId, handler BlockId) -> exception ValueId` for intraprocedural
@@ -162,14 +162,14 @@ pub struct TaintProblem<'m> {
     /// Static lexical-environment scope table for Rung 0/1 `LexVar` `level` shift (`R10`).
     static_lex_env: Arc<StaticLexEnvIndex>,
     /// Whole-module explicit SSA lexical-environment index (`EnvBase::Value` + `Op::GetEnv`; `#107`).
-    explicit_lex_env: ExplicitLexEnvIndex,
+    explicit_lex_env: Box<ExplicitLexEnvIndex>,
     /// Pre-indexed synthetic symbols for `#private` class fields (`LoadPrivate`/`StorePrivate`/`DefinePrivate`).
     private_fields: PrivateFieldIndex,
     /// Retained whole-module [`ReactiveModelIndex`] reused by [`Self::ensure_closed_dispatch`]
     /// and released by [`Self::shrink_for_path_replay`].
     reactive_model: Option<Arc<ReactiveModelIndex>>,
     /// Pre-indexed monomorphic reactive property bridges, wrappers, and channel taint tables.
-    reactive: ReactiveTaintIndex,
+    reactive: Box<ReactiveTaintIndex>,
     /// Packed `FuncId::index() -> bool` bitset of functions containing at least one `Op::Return`.
     func_has_return: FuncBitSet,
     /// Packed `FuncId::index() -> bool` bitset of functions named `"func_main_0"`.
@@ -185,7 +185,7 @@ pub struct TaintProblem<'m> {
     func_alias_loads: RefCell<Vec<Option<Box<FuncAliasLoads>>>>,
     /// Cached `(func_idx, block_max_pos, word_masks)` for locals with `value_keep_flag == 2`.
     value_alias_loads: RefCell<DetHashMap<ValueId, ValueAliasLoads>>,
-    oracle: RefCell<Oracle<'m>>,
+    oracle: Box<RefCell<Oracle<'m>>>,
     /// Compact `Op::Throw` operand site cache retained when `oracle` is dropped before path replay.
     throw_replay_sites: HashMap<(InstId, ValueId), AllocSiteSet>,
     registry: &'m SummaryRegistry,
@@ -262,7 +262,7 @@ pub struct TaintProblem<'m> {
     /// one `Fact::Taint` (activates `EntryRoot::UserCall` roots in `ChannelObserverIndex`).
     pub(super) pending_user_call_insts: RefCell<DetHashSet<InstId>>,
     /// Precomputed synthetic lifecycle harness call and allocation-site guard.
-    harness: HarnessGuard,
+    harness: Box<HarnessGuard>,
     /// Reverse callback-gap caller index (`callee FuncId -> caller FuncIds`).
     rev_gap_callers: HashMap<FuncId, Vec<FuncId>>,
     /// Reverse callback-gap call-site index (`callee FuncId -> call InstIds`).
@@ -344,9 +344,9 @@ pub struct TaintProblem<'m> {
     /// Lazy `G_store_all` Tarjan SCC + per-`(c_all, prop_sym)` store-widening index (`#98`, `#99`).
     store_widen_index: RefCell<Option<store_widen::StoreWidenIndex>>,
     /// Sink-corridor (`S_corridor_safe`), Root-SCC `Zero` seeds, and continuation memos (`#99`).
-    corridor_state: CorridorState,
+    corridor_state: Box<CorridorState>,
     /// Precomputed uncaught-exception observer cone and coroutine pairing helpers (`#99`, `#100`).
-    uncaught_state: UncaughtState,
+    uncaught_state: Box<UncaughtState>,
     /// Pre-looked-up `Sym` for `"value"` (used by `Iterator.prototype.{next,return}`; `#99`).
     iter_value_sym: Option<Sym>,
     /// Packed `(checked_bits, result_bits)` memo for `cannot_be_user_heap_site(ValueId)` (`#99`).
@@ -364,6 +364,593 @@ pub struct TaintProblem<'m> {
     disable_sparse_for_test: bool,
     /// `true` after [`Self::shrink_for_path_replay`] drops heavy cone indexes.
     in_path_replay: bool,
+}
+
+struct ProblemCoreTables {
+    global_stores: HashMap<Sym, Vec<ValueId>>,
+    has_dyn_global_store: bool,
+    exc: indexes::ExceptionIndexes,
+    singletons: Option<SingletonSiteClassifier>,
+    static_lex_env: Arc<StaticLexEnvIndex>,
+    explicit_lex_env: Box<ExplicitLexEnvIndex>,
+    private_fields: PrivateFieldIndex,
+    reactive_model: Arc<ReactiveModelIndex>,
+    reactive: Box<ReactiveTaintIndex>,
+    func_has_return: FuncBitSet,
+    func_is_main_0: FuncBitSet,
+    func_has_super_forward_args: FuncBitSet,
+    variadic_ops: VariadicOpsMap,
+    coroutine_idx: CoroutineIndex,
+    harness: Box<HarnessGuard>,
+}
+
+struct ProblemSourceSeeds {
+    param_seeds: Vec<(FuncId, Vec<ValueId>)>,
+    global_sources: HashMap<Sym, u8>,
+    call_return_sources: BTreeSet<InstId>,
+    source_cb_edges: BTreeMap<InstId, Vec<FuncId>>,
+    module_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>>,
+    namespace_import_sources: HashMap<(ClassId, u32), Option<Vec<Sym>>>,
+    require_module_sources: HashMap<InstId, Option<Vec<Sym>>>,
+    require_module_edges: BTreeMap<InstId, Vec<FuncId>>,
+    sink_leaves: HashSet<String>,
+}
+
+#[inline(never)]
+fn empty_boxed_reactive() -> Box<ReactiveTaintIndex> {
+    Box::default()
+}
+
+#[inline(never)]
+fn clone_boxed_reactive(src: &ReactiveTaintIndex) -> Box<ReactiveTaintIndex> {
+    Box::new(src.clone())
+}
+
+#[inline(never)]
+fn wrap_boxed_oracle(oracle: Box<Oracle<'_>>) -> Box<RefCell<Oracle<'_>>> {
+    Box::new(RefCell::new(*oracle))
+}
+
+struct DenseProblemMemoVecs {
+    value_keep_flag: RefCell<Vec<u8>>,
+    func_alias_loads: RefCell<Vec<Option<Box<FuncAliasLoads>>>>,
+    site_local_escape_memo: RefCell<Vec<u8>>,
+    non_heap_val_memo: RefCell<(Vec<u64>, Vec<u64>)>,
+    excl_summary_memo: RefCell<Vec<u64>>,
+    func_sparse_index: RefCell<Vec<Option<Box<sparse::FuncSparseIndex>>>>,
+}
+
+#[inline(never)]
+fn build_dense_problem_memo_vecs(
+    n_funcs: usize,
+    n_vals: usize,
+    n_insts: usize,
+) -> Box<DenseProblemMemoVecs> {
+    let mut alias_loads_init = Vec::with_capacity(n_funcs);
+    alias_loads_init.resize_with(n_funcs, || None);
+    let mut sparse_index_init = Vec::with_capacity(n_funcs);
+    sparse_index_init.resize_with(n_funcs, || None);
+    let value_words = n_vals.div_ceil(64);
+    Box::new(DenseProblemMemoVecs {
+        value_keep_flag: RefCell::new(vec![0u8; n_vals]),
+        func_alias_loads: RefCell::new(alias_loads_init),
+        site_local_escape_memo: RefCell::new(vec![0u8; n_insts]),
+        non_heap_val_memo: RefCell::new((vec![0u64; value_words], vec![0u64; value_words])),
+        excl_summary_memo: RefCell::new(vec![0u64; n_insts.div_ceil(32)]),
+        func_sparse_index: RefCell::new(sparse_index_init),
+    })
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cold reactive-taint builder keeping ReactiveTaintIndex off caller stack"
+)]
+fn build_boxed_reactive_taint(
+    module: &Module,
+    links: &ModuleLinkTable,
+    prop_stores: &ClassPropStores,
+    static_lex_env: &Arc<StaticLexEnvIndex>,
+    reactive_model: &Arc<ReactiveModelIndex>,
+    callgraph: &CallGraph,
+    oracle: &Oracle<'_>,
+    registry: &SummaryRegistry,
+    global_stores: &HashMap<Sym, Vec<ValueId>>,
+    has_dyn_global_store: bool,
+    harness_func: Option<FuncId>,
+    config: &TaintConfig,
+) -> Box<ReactiveTaintIndex> {
+    Box::new(match config.platform_model.as_deref() {
+        Some(model) => model.build_reactive_taint(&ReactiveTaintBuildCtx {
+            module,
+            links,
+            prop_stores,
+            static_lex_env,
+            reactive_model,
+            callgraph,
+            oracle,
+            registry,
+            global_stores,
+            has_dyn_global_store,
+            harness_func,
+        }),
+        None => ReactiveTaintIndex::from_reactive_model_bridges(module, reactive_model),
+    })
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cold table builder isolating pre-IFDS module indexes into a small frame"
+)]
+fn build_problem_core_tables(
+    module: &Module,
+    links: &ModuleLinkTable,
+    prop_stores: &ClassPropStores,
+    callgraph: &CallGraph,
+    oracle: &Oracle<'_>,
+    registry: &SummaryRegistry,
+    config: &TaintConfig,
+    harness_func: Option<FuncId>,
+    reactive_model: Option<Arc<ReactiveModelIndex>>,
+    static_lex_env: Option<Arc<StaticLexEnvIndex>>,
+) -> Box<ProblemCoreTables> {
+    let (global_stores, has_dyn_global_store) = build_global_stores_map(module);
+    let exc = build_exception_indexes(module);
+    let singletons =
+        match oracle {
+            Oracle::Rung2(..) => None,
+            Oracle::Rung0(_) | Oracle::Rung1(..) => Some(
+                SingletonSiteClassifier::build_with_links(module, links, callgraph, harness_func),
+            ),
+        };
+    let static_lex_env =
+        static_lex_env.unwrap_or_else(|| Arc::new(StaticLexEnvIndex::build(module, links)));
+    let explicit_lex_env = Box::new(ExplicitLexEnvIndex::build(module, links));
+    let private_fields =
+        PrivateFieldIndex::build(module, links, &static_lex_env, &explicit_lex_env);
+    let reactive_model = reactive_model.unwrap_or_else(|| {
+        Arc::new(match config.platform_model.as_deref() {
+            Some(model) => model.build_reactive_model(module, links),
+            None => ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                module,
+                links,
+                &static_lex_env,
+            ),
+        })
+    });
+    let reactive = build_boxed_reactive_taint(
+        module,
+        links,
+        prop_stores,
+        &static_lex_env,
+        &reactive_model,
+        callgraph,
+        oracle,
+        registry,
+        &global_stores,
+        has_dyn_global_store,
+        harness_func,
+        config,
+    );
+    Box::new(ProblemCoreTables {
+        global_stores,
+        has_dyn_global_store,
+        exc,
+        singletons,
+        static_lex_env,
+        explicit_lex_env,
+        private_fields,
+        reactive_model,
+        reactive,
+        func_has_return: build_func_has_return(module),
+        func_is_main_0: build_func_is_main_0(module),
+        func_has_super_forward_args: build_func_has_super_forward_args(module),
+        variadic_ops: build_variadic_ops_index(module),
+        coroutine_idx: CoroutineIndex::build(module),
+        harness: Box::new(build_harness_guard(module, harness_func)),
+    })
+}
+
+#[inline(never)]
+fn build_problem_source_seeds(
+    module: &Module,
+    links: &ModuleLinkTable,
+    prop_stores: &ClassPropStores,
+    callgraph: &CallGraph,
+    oracle: &Oracle<'_>,
+    config: &TaintConfig,
+) -> Box<ProblemSourceSeeds> {
+    let name_rules = config.name_rules();
+    let mut param_seeds = Vec::new();
+    let global_sources = resolve_global_sources(module, config);
+    for spec in &config.sources {
+        if let SourceSpec::FunctionParams { name, params } = spec {
+            for (fi, f) in module.functions.iter().enumerate() {
+                if name == "*" || module.sym.resolve(f.name) == Some(name.as_str()) {
+                    let values: Vec<ValueId> = match params {
+                        Some(indices) => indices
+                            .iter()
+                            .filter_map(|&i| f.params.get(i as usize).copied())
+                            .collect(),
+                        None => f.params.clone(),
+                    };
+                    if !values.is_empty() {
+                        param_seeds.push((FuncId::new(fi as u32), values));
+                    }
+                }
+            }
+        }
+    }
+    let module_import_sources = resolve_module_import_sources(module, links, config);
+    let namespace_import_sources = resolve_namespace_import_sources(module, links, config);
+    let require_module_sources = resolve_require_module_sources(module, config);
+    let sink_leaves: HashSet<String> = config
+        .sinks
+        .iter()
+        .map(|s| match s {
+            SinkSpec::Call { name } => name.rsplit('.').next().unwrap_or(name).to_owned(),
+        })
+        .collect();
+
+    let call_source_names: HashSet<&str> = config
+        .sources
+        .iter()
+        .filter_map(|s| match s {
+            SourceSpec::CallReturn { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let callback_param_specs: Vec<(&str, usize, &[u16])> = config
+        .sources
+        .iter()
+        .filter_map(|s| match s {
+            SourceSpec::CallbackParam {
+                name,
+                callback_arg,
+                tainted_params,
+            } if !tainted_params.is_empty() => {
+                Some((name.as_str(), *callback_arg, tainted_params.as_slice()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let registrars = if config.lifecycle_harness {
+        name_rules.map_or(&[][..], PlatformNameRules::jsbridge_registrars)
+    } else {
+        &[][..]
+    };
+
+    let mut call_return_sources = BTreeSet::new();
+    let mut source_cb_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
+    let mut proxy_bridge_props: Option<ProxyBridgePropIndex> = None;
+    if !call_source_names.is_empty() || !callback_param_specs.is_empty() || !registrars.is_empty() {
+        let mut wanted_leaves: HashSet<&str> = call_source_names
+            .iter()
+            .map(|s| s.rsplit('.').next().unwrap_or(s))
+            .collect();
+        for &(spec_name, _, _) in &callback_param_specs {
+            wanted_leaves.insert(spec_name.rsplit('.').next().unwrap_or(spec_name));
+        }
+        for reg in registrars {
+            wanted_leaves.insert(reg.leaf_name);
+        }
+        for (call, edge) in callgraph.sites() {
+            let Some(inst) = module.inst(call) else {
+                continue;
+            };
+            let Op::Call { callee, args, .. } = &inst.op else {
+                continue;
+            };
+            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
+                module,
+                links,
+                prop_stores,
+                name_rules,
+                edge.caller,
+                *callee,
+            ) {
+                let direct_match = module
+                    .sym
+                    .resolve(leaf_sym)
+                    .map(|s| s.rsplit('.').next().unwrap_or(s))
+                    .is_some_and(|l| wanted_leaves.contains(l));
+                let resolved_match = !direct_match
+                    && callgraph.callees_of_call_at(call).iter().any(|f| {
+                        module
+                            .func(*f)
+                            .and_then(|fd| module.sym.resolve(fd.name))
+                            .map(|n| n.rsplit('.').next().unwrap_or(n))
+                            .is_some_and(|l| wanted_leaves.contains(l))
+                    });
+                if !direct_match && !resolved_match {
+                    continue;
+                }
+            }
+            let mut cands = callee_name_candidates_indexed_with_rules(
+                module,
+                links,
+                Some(prop_stores),
+                name_rules,
+                edge.caller,
+                *callee,
+            );
+            for f in callgraph.callees_of_call_at(call) {
+                if let Some(fd) = module.func(*f)
+                    && let Some(n) = module.sym.resolve(fd.name)
+                    && !cands.iter().any(|x| x == n)
+                {
+                    cands.push(n.to_owned());
+                }
+            }
+            if !call_source_names.is_empty()
+                && cands.iter().any(|c| call_source_names.contains(c.as_str()))
+            {
+                call_return_sources.insert(call);
+                if let Some(&last_arg) = args.last() {
+                    let cb_funcs = gap::resolve_callback_funcs(module, oracle, last_arg, call);
+                    if !cb_funcs.is_empty() {
+                        source_cb_edges.insert(call, cb_funcs);
+                    }
+                }
+            }
+            for &(spec_name, cb_arg_idx, tainted_params) in &callback_param_specs {
+                if !cands.iter().any(|c| c == spec_name) {
+                    continue;
+                }
+                let Some(&cb_val) = args.get(cb_arg_idx) else {
+                    continue;
+                };
+                let mut cb_funcs = gap::resolve_callback_funcs(module, oracle, cb_val, call);
+                cb_funcs.sort();
+                cb_funcs.dedup();
+                for cb_fid in cb_funcs {
+                    let Some(fd) = module.func(cb_fid) else {
+                        continue;
+                    };
+                    let formals: Vec<ValueId> = match param_binding(module, cb_fid) {
+                        ParamBinding::Precise { formal_base, .. } => tainted_params
+                            .iter()
+                            .filter_map(|&p| fd.params.get(formal_base + usize::from(p)).copied())
+                            .collect(),
+                        ParamBinding::OverApproxAll => fd.params.clone(),
+                    };
+                    if !formals.is_empty() {
+                        if let Some((_, existing)) =
+                            param_seeds.iter_mut().find(|(f, _)| *f == cb_fid)
+                        {
+                            for v in formals {
+                                if !existing.contains(&v) {
+                                    existing.push(v);
+                                }
+                            }
+                        } else {
+                            let mut deduped = Vec::with_capacity(formals.len());
+                            for v in formals {
+                                if !deduped.contains(&v) {
+                                    deduped.push(v);
+                                }
+                            }
+                            param_seeds.push((cb_fid, deduped));
+                        }
+                    }
+                }
+            }
+            for reg in registrars {
+                if cands.iter().any(|c| c == reg.canonical_callee)
+                    && let Some(&proxy_obj) = args.get(reg.proxy_obj_arg)
+                {
+                    let prop_idx = proxy_bridge_props
+                        .get_or_insert_with(|| build_proxy_bridge_prop_index(module));
+                    collect_proxy_bridge_seeds(
+                        module,
+                        oracle,
+                        prop_idx,
+                        proxy_obj,
+                        reg.method_list_arg.and_then(|mi| args.get(mi).copied()),
+                        call,
+                        &mut param_seeds,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut require_module_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
+    for fd in &module.functions {
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                let Op::RequireModule { specifier } = &inst.op else {
+                    continue;
+                };
+                let info = resolve_require_module_info(
+                    module,
+                    links,
+                    Some(callgraph),
+                    iid,
+                    *specifier,
+                    name_rules,
+                );
+                let mut cals: Vec<FuncId> = info
+                    .entry_funcs
+                    .iter()
+                    .copied()
+                    .filter(|&f| {
+                        module
+                            .func(f)
+                            .is_some_and(|efd| !efd.is_external && !efd.blocks.is_empty())
+                    })
+                    .collect();
+                cals.sort_unstable();
+                cals.dedup();
+                if !cals.is_empty() {
+                    require_module_edges.insert(iid, cals);
+                }
+                if !call_source_names.is_empty() {
+                    let matched_src = call_source_names.contains("require")
+                        || info.spec_str.as_deref().is_some_and(|s| {
+                            call_source_names.contains(s)
+                                || call_source_names.contains(
+                                    normalize_specifier_with_rules(s, name_rules).as_ref(),
+                                )
+                        })
+                        || info.entry_funcs.iter().any(|&ef| {
+                            module
+                                .func(ef)
+                                .and_then(|efd| module.sym.resolve(efd.name))
+                                .is_some_and(|n| call_source_names.contains(n))
+                        });
+                    if matched_src {
+                        call_return_sources.insert(iid);
+                    }
+                }
+            }
+        }
+    }
+
+    Box::new(ProblemSourceSeeds {
+        param_seeds,
+        global_sources,
+        call_return_sources,
+        source_cb_edges,
+        module_import_sources,
+        namespace_import_sources,
+        require_module_sources,
+        require_module_edges,
+        sink_leaves,
+    })
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal boxed struct assembler isolated from pre/post-indexing frames"
+)]
+fn alloc_raw_boxed_problem<'m>(
+    module: &'m Module,
+    links: Cow<'m, ModuleLinkTable>,
+    prop_stores: Box<ClassPropStores>,
+    callgraph: &'m CallGraph,
+    oracle: Box<Oracle<'m>>,
+    registry: &'m SummaryRegistry,
+    config: &'m TaintConfig,
+    core: Box<ProblemCoreTables>,
+    seeds: Box<ProblemSourceSeeds>,
+) -> Box<TaintProblem<'m>> {
+    let n_funcs = module.functions.len();
+    let memos = build_dense_problem_memo_vecs(n_funcs, module.values.len(), module.insts.len());
+    let oracle = wrap_boxed_oracle(oracle);
+
+    Box::new(TaintProblem {
+        module,
+        callgraph,
+        links,
+        prop_stores,
+        global_stores: core.global_stores,
+        has_dyn_global_store: core.has_dyn_global_store,
+        func_handler_exc: core.exc.func_handler_exc,
+        protected_handler_edges: core.exc.protected_handler_edges,
+        catch_entry_insts: core.exc.catch_entry_insts,
+        protected_blocks: core.exc.protected_blocks,
+        catch_all_blocks: core.exc.catch_all_blocks,
+        singletons: core.singletons,
+        static_lex_env: core.static_lex_env,
+        explicit_lex_env: core.explicit_lex_env,
+        private_fields: core.private_fields,
+        reactive_model: Some(core.reactive_model),
+        reactive: core.reactive,
+        func_has_return: core.func_has_return,
+        func_is_main_0: core.func_is_main_0,
+        func_has_super_forward_args: core.func_has_super_forward_args,
+        liveness: LocalLiveness::new(n_funcs),
+        value_keep_flag: memos.value_keep_flag,
+        func_alias_loads: memos.func_alias_loads,
+        value_alias_loads: RefCell::default(),
+        oracle,
+        throw_replay_sites: HashMap::new(),
+        registry,
+        config,
+        sink_leaves: seeds.sink_leaves,
+        sink_call_sites: FuncBitSet::default(),
+        variadic_ops: core.variadic_ops,
+        param_seeds: seeds.param_seeds,
+        global_sources: seeds.global_sources,
+        call_return_sources: seeds.call_return_sources,
+        source_cb_edges: seeds.source_cb_edges,
+        module_import_sources: seeds.module_import_sources,
+        namespace_import_sources: seeds.namespace_import_sources,
+        require_module_sources: seeds.require_module_sources,
+        require_module_edges: seeds.require_module_edges,
+        coroutine_idx: core.coroutine_idx,
+        site_class: RefCell::default(),
+        peek_site_class: RefCell::default(),
+        counted: RefCell::default(),
+        applied: RefCell::default(),
+        applied_seen: RefCell::default(),
+        proto_memo: RefCell::default(),
+        gap_edges: BTreeMap::new(),
+        gap_call_sites: DetHashSet::default(),
+        fresh_memo: RefCell::default(),
+        gap_resolved: 0,
+        gap_unresolved: 0,
+        direct_zero_sources: FuncBitSet::default(),
+        active_funcs: FuncBitSet::default(),
+        zero_needed: FuncBitSet::default(),
+        pending_user_call_insts: RefCell::default(),
+        harness: core.harness,
+        rev_gap_callers: HashMap::new(),
+        rev_gap_call_insts: HashMap::new(),
+        module_slot_users: RefCell::default(),
+        module_var_readers: RefCell::default(),
+        global_reader_index: RefCell::default(),
+        global_readers: RefCell::default(),
+        heap_site_index: RefCell::default(),
+        heap_site_cone: RefCell::default(),
+        sink_or_sum_site_cone: RefCell::default(),
+        outside_site_cone: RefCell::default(),
+        lex_env_reader_index: RefCell::default(),
+        lex_descendants_memo: RefCell::default(),
+        owner_local_env_scope_memo: RefCell::default(),
+        outside_env_slot_cone: RefCell::default(),
+        harness_heap_escape: RefCell::default(),
+        lex_var_readers: RefCell::default(),
+        prop_touch_index: RefCell::default(),
+        prop_touch_cone: RefCell::default(),
+        prop_read_cone: RefCell::default(),
+        prop_unknown_cone: RefCell::default(),
+        prop_write_cone: RefCell::default(),
+        param_ret_or_esc: RefCell::default(),
+        to_json_hazard: RefCell::default(),
+        caller_ancestors: RefCell::default(),
+        caller_obs_memo: RefCell::default(),
+        state_leave_owner_memo: RefCell::default(),
+        site_local_escape_memo: memos.site_local_escape_memo,
+        site_exit_harness_memo: RefCell::default(),
+        site_upward_escape_memo: RefCell::default(),
+        param_owner: RefCell::default(),
+        closed_param_memo: RefCell::default(),
+        channel_write_sites_memo: RefCell::default(),
+        dyn_key_memo: RefCell::default(),
+        dyn_key_writes: RefCell::default(),
+        closed_dispatch: RefCell::default(),
+        store_widen_index: RefCell::default(),
+        corridor_state: Box::default(),
+        uncaught_state: Box::default(),
+        iter_value_sym: module.sym.get("value"),
+        non_heap_val_memo: memos.non_heap_val_memo,
+        excl_summary_memo: memos.excl_summary_memo,
+        func_sparse_index: memos.func_sparse_index,
+        strong_kill_index: RefCell::default(),
+        channel_observer_index: RefCell::default(),
+        disable_sparse_for_test: false,
+        in_path_replay: false,
+    })
 }
 
 impl<'m> TaintProblem<'m> {
@@ -511,6 +1098,39 @@ impl<'m> TaintProblem<'m> {
         reactive_model: Option<Arc<ReactiveModelIndex>>,
         static_lex_env: Option<Arc<StaticLexEnvIndex>>,
     ) -> Self {
+        *Self::new_boxed_with_indexed_reactive_and_lex_env(
+            module,
+            links,
+            Box::new(prop_stores),
+            callgraph,
+            Box::new(oracle),
+            registry,
+            config,
+            harness_func,
+            reactive_model,
+            static_lex_env,
+        )
+    }
+
+    /// Heap-allocate [`TaintProblem`] directly without materializing a `50+ KiB`
+    /// composite frame on the call stack in `-O0` debug builds.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal boxed constructor accepting prebuilt module indexes, harness handle, reactive model, and static lex env"
+    )]
+    pub(crate) fn new_boxed_with_indexed_reactive_and_lex_env(
+        module: &'m Module,
+        links: Cow<'m, ModuleLinkTable>,
+        prop_stores: Box<ClassPropStores>,
+        callgraph: &'m CallGraph,
+        oracle: Box<Oracle<'m>>,
+        registry: &'m SummaryRegistry,
+        config: &'m TaintConfig,
+        harness_func: Option<FuncId>,
+        reactive_model: Option<Arc<ReactiveModelIndex>>,
+        static_lex_env: Option<Arc<StaticLexEnvIndex>>,
+    ) -> Box<Self> {
         let harness_func = harness_func.or_else(|| {
             module
                 .functions
@@ -518,436 +1138,45 @@ impl<'m> TaintProblem<'m> {
                 .position(|fd| fd.role == FuncRole::SyntheticHarness)
                 .map(|i| FuncId::new(i as u32))
         });
-        let name_rules = config.name_rules();
-        let mut param_seeds = Vec::new();
-        let global_sources = resolve_global_sources(module, config);
-        for spec in &config.sources {
-            if let SourceSpec::FunctionParams { name, params } = spec {
-                for (fi, f) in module.functions.iter().enumerate() {
-                    if name == "*" || module.sym.resolve(f.name) == Some(name.as_str()) {
-                        let values: Vec<ValueId> = match params {
-                            Some(indices) => indices
-                                .iter()
-                                .filter_map(|&i| f.params.get(i as usize).copied())
-                                .collect(),
-                            None => f.params.clone(),
-                        };
-                        if !values.is_empty() {
-                            param_seeds.push((FuncId::new(fi as u32), values));
-                        }
-                    }
-                }
-            }
-        }
-        let (global_stores, has_dyn_global_store) = build_global_stores_map(module);
-        let indexes::ExceptionIndexes {
-            func_handler_exc,
-            protected_handler_edges,
-            catch_entry_insts,
-            protected_blocks,
-            catch_all_blocks,
-        } = build_exception_indexes(module);
-        let singletons = match &oracle {
-            Oracle::Rung2(..) => None,
-            Oracle::Rung0(_) | Oracle::Rung1(..) => Some(
-                SingletonSiteClassifier::build_with_links(module, &links, callgraph, harness_func),
-            ),
-        };
-        let static_lex_env =
-            static_lex_env.unwrap_or_else(|| Arc::new(StaticLexEnvIndex::build(module, &links)));
-        let explicit_lex_env = ExplicitLexEnvIndex::build(module, &links);
-        let private_fields =
-            PrivateFieldIndex::build(module, &links, &static_lex_env, &explicit_lex_env);
-        let reactive_model = reactive_model.unwrap_or_else(|| {
-            Arc::new(match config.platform_model.as_deref() {
-                Some(model) => model.build_reactive_model(module, &links),
-                None => ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
-                    module,
-                    &links,
-                    &static_lex_env,
-                ),
-            })
-        });
-        let reactive = match config.platform_model.as_deref() {
-            Some(model) => model.build_reactive_taint(&ReactiveTaintBuildCtx {
-                module,
-                links: &links,
-                prop_stores: &prop_stores,
-                static_lex_env: &static_lex_env,
-                reactive_model: &reactive_model,
-                callgraph,
-                oracle: &oracle,
-                registry,
-                global_stores: &global_stores,
-                has_dyn_global_store,
-                harness_func,
-            }),
-            None => ReactiveTaintIndex::from_reactive_model_bridges(module, &reactive_model),
-        };
-        let func_has_return = build_func_has_return(module);
-        let func_is_main_0 = build_func_is_main_0(module);
-        let func_has_super_forward_args = build_func_has_super_forward_args(module);
-        let module_import_sources = resolve_module_import_sources(module, &links, config);
-        let namespace_import_sources = resolve_namespace_import_sources(module, &links, config);
-        let require_module_sources = resolve_require_module_sources(module, config);
-        let sink_leaves: HashSet<String> = config
-            .sinks
-            .iter()
-            .map(|s| match s {
-                SinkSpec::Call { name } => name.rsplit('.').next().unwrap_or(name).to_owned(),
-            })
-            .collect();
-        let variadic_ops = build_variadic_ops_index(module);
-
-        let call_source_names: HashSet<&str> = config
-            .sources
-            .iter()
-            .filter_map(|s| match s {
-                SourceSpec::CallReturn { name } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-
-        let callback_param_specs: Vec<(&str, usize, &[u16])> = config
-            .sources
-            .iter()
-            .filter_map(|s| match s {
-                SourceSpec::CallbackParam {
-                    name,
-                    callback_arg,
-                    tainted_params,
-                } if !tainted_params.is_empty() => {
-                    Some((name.as_str(), *callback_arg, tainted_params.as_slice()))
-                }
-                _ => None,
-            })
-            .collect();
-
-        let registrars = if config.lifecycle_harness {
-            name_rules.map_or(&[][..], PlatformNameRules::jsbridge_registrars)
-        } else {
-            &[][..]
-        };
-
-        let mut call_return_sources = BTreeSet::new();
-        let mut source_cb_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
-        let mut proxy_bridge_props: Option<ProxyBridgePropIndex> = None;
-        if !call_source_names.is_empty()
-            || !callback_param_specs.is_empty()
-            || !registrars.is_empty()
-        {
-            let mut wanted_leaves: HashSet<&str> = call_source_names
-                .iter()
-                .map(|s| s.rsplit('.').next().unwrap_or(s))
-                .collect();
-            for &(spec_name, _, _) in &callback_param_specs {
-                wanted_leaves.insert(spec_name.rsplit('.').next().unwrap_or(spec_name));
-            }
-            for reg in registrars {
-                wanted_leaves.insert(reg.leaf_name);
-            }
-            for (call, edge) in callgraph.sites() {
-                let Some(inst) = module.inst(call) else {
-                    continue;
-                };
-                let Op::Call { callee, args, .. } = &inst.op else {
-                    continue;
-                };
-                if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
-                    module,
-                    &links,
-                    &prop_stores,
-                    name_rules,
-                    edge.caller,
-                    *callee,
-                ) {
-                    let direct_match = module
-                        .sym
-                        .resolve(leaf_sym)
-                        .map(|s| s.rsplit('.').next().unwrap_or(s))
-                        .is_some_and(|l| wanted_leaves.contains(l));
-                    let resolved_match = !direct_match
-                        && callgraph.callees_of_call_at(call).iter().any(|f| {
-                            module
-                                .func(*f)
-                                .and_then(|fd| module.sym.resolve(fd.name))
-                                .map(|n| n.rsplit('.').next().unwrap_or(n))
-                                .is_some_and(|l| wanted_leaves.contains(l))
-                        });
-                    if !direct_match && !resolved_match {
-                        continue;
-                    }
-                }
-                let mut cands = callee_name_candidates_indexed_with_rules(
-                    module,
-                    &links,
-                    Some(&prop_stores),
-                    name_rules,
-                    edge.caller,
-                    *callee,
-                );
-                for f in callgraph.callees_of_call_at(call) {
-                    if let Some(fd) = module.func(*f)
-                        && let Some(n) = module.sym.resolve(fd.name)
-                        && !cands.iter().any(|x| x == n)
-                    {
-                        cands.push(n.to_owned());
-                    }
-                }
-                if !call_source_names.is_empty()
-                    && cands.iter().any(|c| call_source_names.contains(c.as_str()))
-                {
-                    call_return_sources.insert(call);
-                    if let Some(&last_arg) = args.last() {
-                        let cb_funcs = gap::resolve_callback_funcs(module, &oracle, last_arg, call);
-                        if !cb_funcs.is_empty() {
-                            source_cb_edges.insert(call, cb_funcs);
-                        }
-                    }
-                }
-                for &(spec_name, cb_arg_idx, tainted_params) in &callback_param_specs {
-                    if !cands.iter().any(|c| c == spec_name) {
-                        continue;
-                    }
-                    let Some(&cb_val) = args.get(cb_arg_idx) else {
-                        continue;
-                    };
-                    let mut cb_funcs = gap::resolve_callback_funcs(module, &oracle, cb_val, call);
-                    cb_funcs.sort();
-                    cb_funcs.dedup();
-                    for cb_fid in cb_funcs {
-                        let Some(fd) = module.func(cb_fid) else {
-                            continue;
-                        };
-                        let formals: Vec<ValueId> = match param_binding(module, cb_fid) {
-                            ParamBinding::Precise { formal_base, .. } => tainted_params
-                                .iter()
-                                .filter_map(|&p| {
-                                    fd.params.get(formal_base + usize::from(p)).copied()
-                                })
-                                .collect(),
-                            ParamBinding::OverApproxAll => fd.params.clone(),
-                        };
-                        if !formals.is_empty() {
-                            if let Some((_, existing)) =
-                                param_seeds.iter_mut().find(|(f, _)| *f == cb_fid)
-                            {
-                                for v in formals {
-                                    if !existing.contains(&v) {
-                                        existing.push(v);
-                                    }
-                                }
-                            } else {
-                                let mut deduped = Vec::with_capacity(formals.len());
-                                for v in formals {
-                                    if !deduped.contains(&v) {
-                                        deduped.push(v);
-                                    }
-                                }
-                                param_seeds.push((cb_fid, deduped));
-                            }
-                        }
-                    }
-                }
-                for reg in registrars {
-                    if cands.iter().any(|c| c == reg.canonical_callee)
-                        && let Some(&proxy_obj) = args.get(reg.proxy_obj_arg)
-                    {
-                        let prop_idx = proxy_bridge_props
-                            .get_or_insert_with(|| build_proxy_bridge_prop_index(module));
-                        collect_proxy_bridge_seeds(
-                            module,
-                            &oracle,
-                            prop_idx,
-                            proxy_obj,
-                            reg.method_list_arg.and_then(|mi| args.get(mi).copied()),
-                            call,
-                            &mut param_seeds,
-                        );
-                    }
-                }
-            }
-        }
-
-        let mut require_module_edges: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
-        for fd in &module.functions {
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &iid in &bb.insts {
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    let Op::RequireModule { specifier } = &inst.op else {
-                        continue;
-                    };
-                    let info = resolve_require_module_info(
-                        module,
-                        &links,
-                        Some(callgraph),
-                        iid,
-                        *specifier,
-                        name_rules,
-                    );
-                    let mut cals: Vec<FuncId> = info
-                        .entry_funcs
-                        .iter()
-                        .copied()
-                        .filter(|&f| {
-                            module
-                                .func(f)
-                                .is_some_and(|efd| !efd.is_external && !efd.blocks.is_empty())
-                        })
-                        .collect();
-                    cals.sort_unstable();
-                    cals.dedup();
-                    if !cals.is_empty() {
-                        require_module_edges.insert(iid, cals);
-                    }
-                    if !call_source_names.is_empty() {
-                        let matched_src = call_source_names.contains("require")
-                            || info.spec_str.as_deref().is_some_and(|s| {
-                                call_source_names.contains(s)
-                                    || call_source_names.contains(
-                                        normalize_specifier_with_rules(s, name_rules).as_ref(),
-                                    )
-                            })
-                            || info.entry_funcs.iter().any(|&ef| {
-                                module
-                                    .func(ef)
-                                    .and_then(|efd| module.sym.resolve(efd.name))
-                                    .is_some_and(|n| call_source_names.contains(n))
-                            });
-                        if matched_src {
-                            call_return_sources.insert(iid);
-                        }
-                    }
-                }
-            }
-        }
-
-        let coroutine_idx = CoroutineIndex::build(module);
-        let liveness = LocalLiveness::new(module.functions.len());
-        let value_keep_flag = RefCell::new(vec![0u8; module.values.len()]);
-        let mut alias_loads_init = Vec::with_capacity(module.functions.len());
-        alias_loads_init.resize_with(module.functions.len(), || None);
-        let func_alias_loads = RefCell::new(alias_loads_init);
-        let value_alias_loads = RefCell::new(DetHashMap::default());
-        let mut sparse_index_init = Vec::with_capacity(module.functions.len());
-        sparse_index_init.resize_with(module.functions.len(), || None);
-        let func_sparse_index = RefCell::new(sparse_index_init);
-
-        let mut problem = TaintProblem {
+        let core = build_problem_core_tables(
             module,
+            &links,
+            &prop_stores,
             callgraph,
-            links,
-            prop_stores,
-            global_stores,
-            has_dyn_global_store,
-            func_handler_exc,
-            protected_handler_edges,
-            catch_entry_insts,
-            protected_blocks,
-            catch_all_blocks,
-            singletons,
-            static_lex_env,
-            explicit_lex_env,
-            private_fields,
-            reactive_model: Some(reactive_model),
-            reactive,
-            func_has_return,
-            func_is_main_0,
-            func_has_super_forward_args,
-            liveness,
-            value_keep_flag,
-            func_alias_loads,
-            value_alias_loads,
-            oracle: RefCell::new(oracle),
-            throw_replay_sites: HashMap::new(),
+            &oracle,
             registry,
             config,
-            sink_leaves,
-            sink_call_sites: FuncBitSet::default(),
-            variadic_ops,
-            param_seeds,
-            global_sources,
-            call_return_sources,
-            source_cb_edges: source_cb_edges.clone(),
-            module_import_sources,
-            namespace_import_sources,
-            require_module_sources,
-            require_module_edges,
-            coroutine_idx,
-            site_class: RefCell::new(DetHashMap::default()),
-            peek_site_class: std::cell::RefCell::new(DetHashMap::default()),
-            counted: RefCell::new(HashSet::new()),
-            applied: RefCell::new(Vec::new()),
-            applied_seen: RefCell::new(HashSet::new()),
-            proto_memo: RefCell::new(HashMap::new()),
-            gap_edges: BTreeMap::new(),
-            gap_call_sites: DetHashSet::default(),
-            fresh_memo: RefCell::new(DetHashMap::default()),
-            gap_resolved: 0,
-            gap_unresolved: 0,
-            direct_zero_sources: FuncBitSet::default(),
-            active_funcs: FuncBitSet::default(),
-            zero_needed: FuncBitSet::default(),
-            pending_user_call_insts: RefCell::new(DetHashSet::default()),
-            harness: build_harness_guard(module, harness_func),
-            rev_gap_callers: HashMap::new(),
-            rev_gap_call_insts: HashMap::new(),
-            module_slot_users: RefCell::new(None),
-            module_var_readers: RefCell::new(DetHashMap::default()),
-            global_reader_index: RefCell::new(None),
-            global_readers: RefCell::new(DetHashMap::default()),
-            heap_site_index: RefCell::new(None),
-            heap_site_cone: RefCell::new(DetHashMap::default()),
-            sink_or_sum_site_cone: RefCell::new(DetHashMap::default()),
-            outside_site_cone: RefCell::new(DetHashMap::default()),
-            lex_env_reader_index: RefCell::new(None),
-            lex_descendants_memo: RefCell::new(HashMap::new()),
-            owner_local_env_scope_memo: RefCell::new(HashMap::new()),
-            outside_env_slot_cone: RefCell::new(HashMap::new()),
-            harness_heap_escape: RefCell::new(None),
-            lex_var_readers: RefCell::new(None),
-            prop_touch_index: RefCell::new(None),
-            prop_touch_cone: RefCell::new(DetHashMap::default()),
-            prop_read_cone: RefCell::new(DetHashMap::default()),
-            prop_unknown_cone: RefCell::new(DetHashMap::default()),
-            prop_write_cone: RefCell::new(DetHashMap::default()),
-            param_ret_or_esc: RefCell::new(None),
-            to_json_hazard: RefCell::new(None),
-            caller_ancestors: RefCell::new(HashMap::new()),
-            caller_obs_memo: RefCell::new(DetHashMap::default()),
-            state_leave_owner_memo: RefCell::new(DetHashMap::default()),
-            site_local_escape_memo: RefCell::new(vec![0u8; module.insts.len()]),
-            site_exit_harness_memo: RefCell::new(Vec::new()),
-            site_upward_escape_memo: RefCell::new(HashMap::new()),
-            param_owner: RefCell::new(None),
-            closed_param_memo: RefCell::new(DetHashMap::default()),
-            channel_write_sites_memo: RefCell::new(DetHashMap::default()),
-            dyn_key_memo: RefCell::new(DetHashMap::default()),
-            dyn_key_writes: RefCell::new(None),
-            closed_dispatch: RefCell::new(None),
-            store_widen_index: RefCell::new(None),
-            corridor_state: CorridorState::default(),
-            uncaught_state: UncaughtState::default(),
-            iter_value_sym: module.sym.get("value"),
-            non_heap_val_memo: RefCell::new((
-                vec![0u64; module.values.len().div_ceil(64)],
-                vec![0u64; module.values.len().div_ceil(64)],
-            )),
-            excl_summary_memo: RefCell::new(vec![0u64; module.insts.len().div_ceil(32)]),
-            func_sparse_index,
-            strong_kill_index: RefCell::new(None),
-            channel_observer_index: RefCell::new(None),
-            disable_sparse_for_test: false,
-            in_path_replay: false,
-        };
+            harness_func,
+            reactive_model,
+            static_lex_env,
+        );
+        let seeds =
+            build_problem_source_seeds(module, &links, &prop_stores, callgraph, &oracle, config);
+        let mut problem = alloc_raw_boxed_problem(
+            module,
+            links,
+            prop_stores,
+            callgraph,
+            oracle,
+            registry,
+            config,
+            core,
+            seeds,
+        );
+        problem.finalize_boxed_problem();
+        problem
+    }
+
+    #[inline(never)]
+    fn finalize_boxed_problem(&mut self) {
+        let module = self.module;
+        let callgraph = self.callgraph;
+        let config = self.config;
         // Eager gap scan (gap.rs): static edges, counter-free.
-        let (mut edges, resolved, unresolved) = problem.scan_gap_edges();
-        for (call, cb_funcs) in source_cb_edges {
-            let entry = edges.entry(call).or_default();
-            for f in cb_funcs {
+        let (mut edges, resolved, unresolved) = self.scan_gap_edges();
+        for (call, cb_funcs) in &self.source_cb_edges {
+            let entry = edges.entry(*call).or_default();
+            for &f in cb_funcs {
                 if !entry.contains(&f) {
                     entry.push(f);
                 }
@@ -970,44 +1199,43 @@ impl<'m> TaintProblem<'m> {
             (callers, insts)
         };
         {
-            let mut reactive = std::mem::take(&mut problem.reactive);
-            reactive.prune_body_resolved_calls(problem.reactive_model.as_deref(), |iid| {
-                problem.call_has_body_callee(iid)
+            let mut reactive = std::mem::replace(&mut self.reactive, empty_boxed_reactive());
+            reactive.prune_body_resolved_calls(self.reactive_model.as_deref(), |iid| {
+                self.call_has_body_callee(iid)
             });
             reactive.rebuild_derived_channel_tables();
             reactive.rebuild_call_bits(module.insts.len());
-            problem.reactive = reactive;
+            self.reactive = reactive;
         }
         if let Some(model) = config.platform_model.as_deref() {
-            let (pre_callers, pre_insts) = build_rev_gap(&edges, &problem.links);
-            problem.gap_call_sites = edges.keys().copied().collect();
-            problem.rev_gap_callers = pre_callers;
-            problem.rev_gap_call_insts = pre_insts;
-            let mut next_reactive = problem.reactive.clone();
-            let view_ctx = ReactiveTaintViewCtx::new(&problem);
+            let (pre_callers, pre_insts) = build_rev_gap(&edges, &self.links);
+            self.gap_call_sites = edges.keys().copied().collect();
+            self.rev_gap_callers = pre_callers;
+            self.rev_gap_call_insts = pre_insts;
+            let mut next_reactive = clone_boxed_reactive(&self.reactive);
+            let view_ctx = ReactiveTaintViewCtx::new(self);
             model.populate_reactive_view_edges(&view_ctx, &mut next_reactive, &mut edges);
-            problem.reactive = next_reactive;
+            self.reactive = next_reactive;
         }
-        let (rev_gap_callers, rev_gap_call_insts) = build_rev_gap(&edges, &problem.links);
-        problem
-            .harness
-            .finalize_call_routing(module, &problem.links, callgraph, &edges);
-        problem.gap_call_sites = edges.keys().copied().collect();
-        problem.gap_edges = edges;
-        problem.rev_gap_callers = rev_gap_callers;
-        problem.rev_gap_call_insts = rev_gap_call_insts;
-        problem.gap_resolved = resolved;
-        problem.gap_unresolved = unresolved;
-        problem.direct_zero_sources = problem.compute_direct_zero_sources();
-        problem.specialize_thin_channel_wrappers();
-        problem.finalize_reactive_tables();
+        let (rev_gap_callers, rev_gap_call_insts) = build_rev_gap(&edges, &self.links);
+        self.harness
+            .finalize_call_routing(module, &self.links, callgraph, &edges);
+        self.gap_call_sites = edges.keys().copied().collect();
+        self.gap_edges = edges;
+        self.rev_gap_callers = rev_gap_callers;
+        self.rev_gap_call_insts = rev_gap_call_insts;
+        self.gap_resolved = resolved;
+        self.gap_unresolved = unresolved;
+        self.direct_zero_sources = self.compute_direct_zero_sources();
+        self.specialize_thin_channel_wrappers();
+        self.finalize_reactive_tables();
         {
-            let mut nh_memo = problem.non_heap_val_memo.borrow_mut();
+            let mut nh_memo = self.non_heap_val_memo.borrow_mut();
             nh_memo.0.fill(0);
             nh_memo.1.fill(0);
-            let mut excl_memo = problem.excl_summary_memo.borrow_mut();
+            let mut excl_memo = self.excl_summary_memo.borrow_mut();
             excl_memo.fill(0);
-            for &cs in &problem.reactive.specialized_thin_channel_calls {
+            for &cs in &self.reactive.specialized_thin_channel_calls {
                 let idx = cs.index();
                 if let Some(w) = excl_memo.get_mut(idx >> 5) {
                     let shift = (idx & 31) * 2;
@@ -1015,12 +1243,11 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        problem.active_funcs = problem.compute_active_funcs();
-        problem.zero_needed = problem.compute_zero_needed();
-        problem.sink_call_sites = problem.build_sink_call_sites();
-        problem.init_uncaught_state();
-        problem.init_corridor_and_root_seeds();
-        problem
+        self.active_funcs = self.compute_active_funcs();
+        self.zero_needed = self.compute_zero_needed();
+        self.sink_call_sites = self.build_sink_call_sites();
+        self.init_uncaught_state();
+        self.init_corridor_and_root_seeds();
     }
 
     #[inline]
@@ -1179,7 +1406,7 @@ impl<'m> TaintProblem<'m> {
             self.harness.fid,
         ));
         self.singletons = None;
-        self.prop_stores = ClassPropStores::default();
+        *self.prop_stores = ClassPropStores::default();
         self.global_stores = HashMap::new();
         self.static_lex_env = Arc::new(StaticLexEnvIndex::empty());
         self.private_fields = PrivateFieldIndex::empty();

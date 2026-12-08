@@ -49,6 +49,25 @@ fn is_global_this_val(module: &Module, val: ValueId) -> bool {
     )
 }
 
+/// Per-view map of registered `Read::Named(prop)` loads `(handler_id, result_ptr)` on a mega canary.
+type MegaNamedLoadMap = BTreeMap<Sym, BTreeSet<(u32, Ptr)>>;
+
+#[inline(never)]
+fn boxed_slice_with<T>(len: usize, f: impl FnMut() -> T) -> Box<[T]> {
+    std::iter::repeat_with(f).take(len).collect()
+}
+
+#[inline(never)]
+fn default_reactive_model(
+    module: &Module,
+    links: &ModuleLinkTable,
+    static_lex_env: &StaticLexEnvIndex,
+) -> Arc<ReactiveModelIndex> {
+    Arc::new(
+        ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, static_lex_env),
+    )
+}
+
 /// The engine state.
 pub(super) struct Pta<'m> {
     pub(super) module: &'m Module,
@@ -139,50 +158,47 @@ pub(super) struct Pta<'m> {
     pub(super) storage_link_wrappers:
         DetHashMap<ObjLoc, BTreeSet<(ChannelDomain, Option<Sym>, bool)>>,
     /// Per-channel flag indicating whether `ObjLoc::WildcardChannel(ch, _)` uses the thresholded canary model.
-    pub(super) mega_dyn_storage_channel: [bool; ChannelDomain::COUNT],
+    pub(super) mega_dyn_storage_channel: Box<[bool]>,
     /// Per-channel `[false, true]` flags indicating whether `ObjLoc::WildcardChannel(ch, _)` canary has been seeded.
-    pub(super) mega_dyn_canary_seeded: [[bool; 2]; ChannelDomain::COUNT],
+    pub(super) mega_dyn_canary_seeded: Box<[[bool; 2]]>,
     /// Per-channel flag indicating whether `ObjLoc::ChannelCatchAll(ch, _)` is active.
-    pub(super) dyn_storage_read_active: [bool; ChannelDomain::COUNT],
+    pub(super) dyn_storage_read_active: Box<[bool]>,
     /// Buffered non-mega `(val_ptr, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
-    pub(super) pending_storage_all_edges: [Vec<(Ptr, bool)>; ChannelDomain::COUNT],
-    pub(super) pending_storage_all_edges_seen: [DetHashSet<(Ptr, bool)>; ChannelDomain::COUNT],
+    pub(super) pending_storage_all_edges: Box<[Vec<(Ptr, bool)>]>,
+    pub(super) pending_storage_all_edges_seen: Box<[DetHashSet<(Ptr, bool)>]>,
     /// Buffered non-mega direct `(obj, is_recorded)` writes before `dyn_storage_read_active[ch]` flips.
-    pub(super) pending_storage_all_objs: [Vec<(Obj, bool)>; ChannelDomain::COUNT],
-    pub(super) pending_storage_all_objs_seen: [DetHashSet<(Obj, bool)>; ChannelDomain::COUNT],
+    pub(super) pending_storage_all_objs: Box<[Vec<(Obj, bool)>]>,
+    pub(super) pending_storage_all_objs_seen: Box<[DetHashSet<(Obj, bool)>]>,
     /// Mega-canary (`All(0..16)`, `Dyn(0..16)`) write pointers (`0..32`).
-    pub(super) mega_storage_write_ptrs: [Vec<Ptr>; StorageCanaryGroup::COUNT],
-    pub(super) mega_storage_write_ptrs_seen: [DetHashSet<Ptr>; StorageCanaryGroup::COUNT],
-    pub(super) mega_storage_write_handlers_seen:
-        [DetHashSet<(Ptr, bool)>; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_write_ptrs: Box<[Vec<Ptr>]>,
+    pub(super) mega_storage_write_ptrs_seen: Box<[DetHashSet<Ptr>]>,
+    pub(super) mega_storage_write_handlers_seen: Box<[DetHashSet<(Ptr, bool)>]>,
     /// Mega-canary direct `Obj` writes per canary group (`0..32`).
-    pub(super) mega_storage_direct_objs: [Vec<Obj>; StorageCanaryGroup::COUNT],
-    pub(super) mega_storage_direct_objs_seen: [DetHashSet<Obj>; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_direct_objs: Box<[Vec<Obj>]>,
+    pub(super) mega_storage_direct_objs_seen: Box<[DetHashSet<Obj>]>,
     /// Concrete `ObjLoc -> Obj` entries per `(StorageCanaryGroup, is_recorded)` view (`0..64`).
-    pub(super) mega_storage_locs: [BTreeMap<ObjLoc, Obj>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_locs: Box<[BTreeMap<ObjLoc, Obj>]>,
     /// Per-view inverted postings: `prop -> BTreeSet<ObjLoc>` for named slots, getters, and bridges.
-    pub(super) mega_view_by_named_prop:
-        [DetHashMap<Sym, BTreeSet<ObjLoc>>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_view_by_named_prop: Box<[DetHashMap<Sym, BTreeSet<ObjLoc>>]>,
     /// Per-view `ObjLoc`s owning `Slot::Dynamic` in `buckets`.
-    pub(super) mega_view_dynamic_locs: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_view_dynamic_locs: Box<[BTreeSet<ObjLoc>]>,
     /// Per-view `ObjLoc`s owning `Slot::Index` in `buckets`.
-    pub(super) mega_view_index_locs: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_view_index_locs: Box<[BTreeSet<ObjLoc>]>,
     /// Reverse 64-bit membership mask (`1u64 << view_idx`) for `O(1)` bucket/accessor re-arming.
     pub(super) mega_loc_membership: DetHashMap<ObjLoc, u64>,
     /// Mega-canary `ObjLoc`s directly associated with a `DefineClass` site (`inst_classes` or `class_sites`).
     pub(super) mega_class_dep_locs: DetHashMap<InstId, BTreeSet<ObjLoc>>,
-    pub(super) mega_storage_has_global_this: [bool; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_downstream_views: [u64; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_upstream_groups: [u32; StorageCanaryGroup::COUNT],
-    pub(super) mega_storage_wrappers: [BTreeSet<ObjLoc>; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_wrapper_gets: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_named_loads:
-        [BTreeMap<Sym, BTreeSet<(u32, Ptr)>>; StorageCanaryGroup::VIEW_COUNT],
+    pub(super) mega_storage_has_global_this: Box<[bool]>,
+    pub(super) mega_storage_downstream_views: Box<[u64]>,
+    pub(super) mega_storage_upstream_groups: Box<[u32]>,
+    pub(super) mega_storage_wrappers: Box<[BTreeSet<ObjLoc>]>,
+    pub(super) mega_storage_wrapper_gets: Box<[BTreeSet<Ptr>]>,
+    pub(super) mega_storage_named_loads: Box<[MegaNamedLoadMap]>,
     /// Numeric `Sym` keys currently present in `mega_storage_named_loads[vi]` (`N20`-sorted).
-    pub(super) mega_storage_numeric_load_props: [BTreeSet<Sym>; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_index_loads: [BTreeSet<Ptr>; StorageCanaryGroup::VIEW_COUNT],
-    pub(super) mega_storage_tainted: [bool; StorageCanaryGroup::COUNT],
-    pub(super) mega_storage_activated: [bool; StorageCanaryGroup::COUNT],
+    pub(super) mega_storage_numeric_load_props: Box<[BTreeSet<Sym>]>,
+    pub(super) mega_storage_index_loads: Box<[BTreeSet<Ptr>]>,
+    pub(super) mega_storage_tainted: Box<[bool]>,
+    pub(super) mega_storage_activated: Box<[bool]>,
     /// Incremental `JSON.stringify` hook summary over scanned functions (for `O(1)` mega-canary handling).
     pub(super) stringify_scanned_funcs: DetHashSet<FuncId>,
     pub(super) stringify_hook_funcs: BTreeSet<FuncId>,
@@ -190,7 +206,7 @@ pub(super) struct Pta<'m> {
     pub(super) stringify_has_static_open_hazard: bool,
     pub(super) stringify_sliced_all_checked: bool,
     pub(super) dyn_slot_callables: BTreeSet<FuncId>,
-    pub(super) mega_stringify_active: [Option<(InstId, u32)>; StorageCanaryGroup::COUNT],
+    pub(super) mega_stringify_active: Box<[Option<(InstId, u32)>]>,
     pub(super) stringify_to_json_wired: DetHashSet<(u32, ObjLoc)>,
     pub(super) stringify_dyn_to_json_wired: DetHashSet<(u32, ObjLoc)>,
     /// Active `(class_site, class_ctx)` pairs per constructor `FuncId`.
@@ -285,7 +301,8 @@ pub(super) struct Pta<'m> {
 }
 
 impl<'m> Pta<'m> {
-    pub(super) fn new(
+    #[inline(never)]
+    pub(super) fn new_boxed(
         module: &'m Module,
         links: &'m ModuleLinkTable,
         base: &'m CallGraph,
@@ -293,7 +310,30 @@ impl<'m> Pta<'m> {
         env_stack_at: Vec<Arc<EnvState>>,
         slice_init: Option<SliceInit>,
         const_method_refs: ConstMethodRefMemo,
-    ) -> Self {
+    ) -> Box<Self> {
+        let mut pta = Self::alloc_shell(
+            module,
+            links,
+            base,
+            config,
+            env_stack_at,
+            slice_init,
+            const_method_refs,
+        );
+        pta.init_static_tables();
+        pta
+    }
+
+    #[inline(never)]
+    fn alloc_shell(
+        module: &'m Module,
+        links: &'m ModuleLinkTable,
+        base: &'m CallGraph,
+        config: PtaConfig,
+        env_stack_at: Vec<Arc<EnvState>>,
+        slice_init: Option<SliceInit>,
+        const_method_refs: ConstMethodRefMemo,
+    ) -> Box<Self> {
         let (root_keep, slice_allow, func_hop, max_dyn_hop) = match slice_init {
             Some(s) => (
                 Some(s.root_keep),
@@ -308,37 +348,202 @@ impl<'m> Pta<'m> {
                 MAX_SLICED_DYN_HOP,
             ),
         };
-        let mut proto_syms = Vec::new();
-        let mut value_syms = Vec::new();
-        let mut to_json_syms = Vec::new();
+        let coroutines = CoroutineIndex::build(module);
+        let static_lex_env = StaticLexEnvIndex::build(module, links);
+        let reactive = config
+            .reactive_model
+            .clone()
+            .unwrap_or_else(|| default_reactive_model(module, links, &static_lex_env));
+        let n_funcs = module.functions.len();
+
+        Box::new(Pta {
+            module,
+            links,
+            base,
+            config,
+            env_stack_at,
+            coroutines,
+            static_lex_env,
+            reactive,
+            global_dyn_written: false,
+            demand_base_ctx: false,
+            seal_internal_esm_exports: false,
+            activation_escaped_locs: DetHashSet::default(),
+            escaped_class_sites: DetHashSet::default(),
+            loc_accessor_funcs: DetHashMap::default(),
+            root_keep,
+            slice_allow,
+            func_hop,
+            max_dyn_hop,
+            graph: PtaGraph::new(),
+            activated: BTreeSet::new(),
+            pending_activations: BTreeSet::new(),
+            scanned: BTreeSet::new(),
+            handlers: Vec::new(),
+            fire_stack: Vec::new(),
+            dyn_loads_by_obj: DetHashMap::default(),
+            buckets: BTreeMap::new(),
+            tainted_locs: DetHashSet::default(),
+            copied_locs: DetHashSet::default(),
+            copy_excluded: vec![BTreeSet::new()],
+            own_class_members: DetHashSet::default(),
+            own_written_slots: DetHashMap::default(),
+            filter_this_wild_waiters: DetHashMap::default(),
+            filter_this_named_waiters: DetHashMap::default(),
+            filter_this_index_waiters: DetHashMap::default(),
+            class_sites: DetHashSet::default(),
+            object_assign_shadowed: false,
+            pure_builtins: PureBuiltinGuard::default(),
+            external_super_class_sites: DetHashSet::default(),
+            external_super_ctors: DetHashSet::default(),
+            sdk_view_super_ctors: DetHashSet::default(),
+            sdk_lifecycle_super_ctors: DetHashSet::default(),
+            has_named_main_or_harness: false,
+            this_filter: ThisFilterIndex::default(),
+            channel_handle_locs: DetHashMap::default(),
+            storage_link_wrappers: DetHashMap::default(),
+            mega_dyn_storage_channel: boxed_slice_with(ChannelDomain::COUNT, || false),
+            mega_dyn_canary_seeded: boxed_slice_with(ChannelDomain::COUNT, || [false; 2]),
+            dyn_storage_read_active: boxed_slice_with(ChannelDomain::COUNT, || false),
+            pending_storage_all_edges: boxed_slice_with(ChannelDomain::COUNT, Vec::new),
+            pending_storage_all_edges_seen: boxed_slice_with(
+                ChannelDomain::COUNT,
+                DetHashSet::default,
+            ),
+            pending_storage_all_objs: boxed_slice_with(ChannelDomain::COUNT, Vec::new),
+            pending_storage_all_objs_seen: boxed_slice_with(
+                ChannelDomain::COUNT,
+                DetHashSet::default,
+            ),
+            mega_storage_write_ptrs: boxed_slice_with(StorageCanaryGroup::COUNT, Vec::new),
+            mega_storage_write_ptrs_seen: boxed_slice_with(
+                StorageCanaryGroup::COUNT,
+                DetHashSet::default,
+            ),
+            mega_storage_write_handlers_seen: boxed_slice_with(
+                StorageCanaryGroup::COUNT,
+                DetHashSet::default,
+            ),
+            mega_storage_direct_objs: boxed_slice_with(StorageCanaryGroup::COUNT, Vec::new),
+            mega_storage_direct_objs_seen: boxed_slice_with(
+                StorageCanaryGroup::COUNT,
+                DetHashSet::default,
+            ),
+            mega_storage_locs: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, BTreeMap::new),
+            mega_view_by_named_prop: boxed_slice_with(
+                StorageCanaryGroup::VIEW_COUNT,
+                DetHashMap::default,
+            ),
+            mega_view_dynamic_locs: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, BTreeSet::new),
+            mega_view_index_locs: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, BTreeSet::new),
+            mega_loc_membership: DetHashMap::default(),
+            mega_class_dep_locs: DetHashMap::default(),
+            mega_storage_has_global_this: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, || {
+                false
+            }),
+            mega_storage_downstream_views: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, || {
+                0u64
+            }),
+            mega_storage_upstream_groups: boxed_slice_with(StorageCanaryGroup::COUNT, || 0u32),
+            mega_storage_wrappers: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, BTreeSet::new),
+            mega_storage_wrapper_gets: boxed_slice_with(
+                StorageCanaryGroup::VIEW_COUNT,
+                BTreeSet::new,
+            ),
+            mega_storage_named_loads: boxed_slice_with(
+                StorageCanaryGroup::VIEW_COUNT,
+                BTreeMap::new,
+            ),
+            mega_storage_numeric_load_props: boxed_slice_with(
+                StorageCanaryGroup::VIEW_COUNT,
+                BTreeSet::new,
+            ),
+            mega_storage_index_loads: boxed_slice_with(
+                StorageCanaryGroup::VIEW_COUNT,
+                BTreeSet::new,
+            ),
+            mega_storage_tainted: boxed_slice_with(StorageCanaryGroup::COUNT, || false),
+            mega_storage_activated: boxed_slice_with(StorageCanaryGroup::COUNT, || false),
+            stringify_scanned_funcs: DetHashSet::default(),
+            stringify_hook_funcs: BTreeSet::new(),
+            stringify_to_json_getter_funcs: DetHashSet::default(),
+            stringify_has_static_open_hazard: false,
+            stringify_sliced_all_checked: false,
+            dyn_slot_callables: BTreeSet::new(),
+            mega_stringify_active: boxed_slice_with(StorageCanaryGroup::COUNT, || None),
+            stringify_to_json_wired: DetHashSet::default(),
+            stringify_dyn_to_json_wired: DetHashSet::default(),
+            ctor_class_activations: DetHashMap::default(),
+            ctor_class_sites: DetHashMap::default(),
+            class_super_sites: DetHashMap::default(),
+            class_sub_sites: DetHashMap::default(),
+            inst_classes: DetHashMap::default(),
+            loc_accessors: DetHashMap::default(),
+            loc_accessor_props: DetHashMap::default(),
+            accessor_props: DetHashSet::default(),
+            numeric_accessor_props: Box::new([]),
+            named_loads_by_loc: DetHashMap::default(),
+            named_stores_by_loc: DetHashMap::default(),
+            wrapper_locs: DetHashSet::default(),
+            consume_wrapper_aliases: DetHashMap::default(),
+            populated_module_ns: DetHashSet::default(),
+            module_ns_min_hop: DetHashMap::default(),
+            proto_syms: Vec::new(),
+            value_syms: Vec::new(),
+            to_json_syms: Vec::new(),
+            length_syms: Box::new([]),
+            variadic_sinks: DetHashMap::default(),
+            lex_writers: BTreeMap::new(),
+            lex_captured_mutated: DetHashSet::default(),
+            ssa_escaped_env_sites_by_kind: DetHashMap::default(),
+            unknown_target_mutated_active: DetHashSet::default(),
+            ctor_inst_methods: DetHashMap::default(),
+            const_method_refs,
+            collapsed_0cfa: vec![false; n_funcs],
+            counted_collapsed: vec![false; n_funcs],
+            distinct_call_sites_by_callee: DetHashMap::default(),
+            recorded_calls_by_callee: DetHashMap::default(),
+            wired: DetHashSet::default(),
+            wired_news_by_ctor: DetHashMap::default(),
+            call_targets: BTreeMap::new(),
+            call_unknown: BTreeSet::new(),
+            hop_cut_calls: BTreeSet::new(),
+            hop_cut_activations: BTreeSet::new(),
+            hop_cut_fires: BTreeSet::new(),
+            scanned_calls: Vec::new(),
+            untainted_calls: Vec::new(),
+            tainted_calls: BTreeSet::new(),
+            load_results: Vec::new(),
+            returns_of: DetHashMap::default(),
+            stats: PtaStats::default(),
+        })
+    }
+
+    #[inline(never)]
+    fn init_static_tables(&mut self) {
+        let module = self.module;
+        let links = self.links;
+        let base = self.base;
         let mut length_syms = Vec::new();
         for si in 0..module.sym.len() {
             let sym = Sym::new(si as u32);
             match module.sym.resolve(sym) {
-                Some("prototype") => proto_syms.push(sym),
-                Some("value") => value_syms.push(sym),
-                Some("toJSON") => to_json_syms.push(sym),
+                Some("prototype") => self.proto_syms.push(sym),
+                Some("value") => self.value_syms.push(sym),
+                Some("toJSON") => self.to_json_syms.push(sym),
                 Some("length") => length_syms.push(sym),
                 _ => {}
             }
         }
-        let length_syms = length_syms.into_boxed_slice();
-        let mut ctor_inst_methods: DetHashMap<FuncId, Vec<(Sym, FuncId)>> = DetHashMap::default();
-        let mut class_sites: DetHashSet<InstId> = DetHashSet::default();
-        let mut variadic_sinks: DetHashMap<FuncId, Vec<(InstId, usize)>> = DetHashMap::default();
-        let mut lex_writers: BTreeMap<(InstId, u16), BTreeSet<FuncId>> = BTreeMap::new();
-        let mut lex_captured_mutated: DetHashSet<(InstId, u16)> = DetHashSet::default();
+        self.length_syms = length_syms.into_boxed_slice();
+
         let mut env_sites_by_kind: Vec<(InstId, LexKindKey)> = Vec::new();
         let mut env_site_kind_map: DetHashMap<InstId, LexKindKey> = DetHashMap::default();
         let mut val_env_sites: DetHashMap<ValueId, BTreeSet<InstId>> = DetHashMap::default();
         let mut env_copy_outs: DetHashMap<ValueId, Vec<ValueId>> = DetHashMap::default();
         let mut unknown_mutated_lex_slots: DetHashSet<(LexKindKey, u16)> = DetHashSet::default();
         let mut depth_overflow_env_sites: BTreeSet<(InstId, LexKindKey)> = BTreeSet::new();
-
         let mut written_globals: BTreeSet<Sym> = BTreeSet::new();
-        let mut accessor_props: DetHashSet<Sym> = DetHashSet::default();
-        let mut global_dyn_written = false;
-        let mut object_assign_shadowed = false;
         let mut raw_class_defs: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
@@ -355,9 +560,9 @@ impl<'m> Pta<'m> {
                     };
                     match &inst.op {
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                            class_sites.insert(iid);
+                            self.class_sites.insert(iid);
                             raw_class_defs.push((iid, fid, cls.ctor, cls.heritage));
-                            let entry = ctor_inst_methods.entry(cls.ctor).or_default();
+                            let entry = self.ctor_inst_methods.entry(cls.ctor).or_default();
                             for (sym, mfid, is_static, is_accessor) in
                                 class_named_methods(module, cls)
                             {
@@ -371,7 +576,7 @@ impl<'m> Pta<'m> {
                         | Op::TryStoreGlobal { name, .. } => {
                             written_globals.insert(*name);
                             if module.sym.resolve(*name) == Some("Object") {
-                                object_assign_shadowed = true;
+                                self.object_assign_shadowed = true;
                             }
                         }
                         Op::StoreProp { object, name, .. }
@@ -380,12 +585,12 @@ impl<'m> Pta<'m> {
                             if is_global_this_val(module, *object) {
                                 written_globals.insert(*name);
                                 if module.sym.resolve(*name) == Some("Object") {
-                                    object_assign_shadowed = true;
+                                    self.object_assign_shadowed = true;
                                 }
                             } else if module.sym.resolve(*name) == Some("assign")
                                 && may_be_global_object_ctor(module, *object)
                             {
-                                object_assign_shadowed = true;
+                                self.object_assign_shadowed = true;
                             }
                         }
                         Op::StorePropDyn { object, .. }
@@ -394,10 +599,10 @@ impl<'m> Pta<'m> {
                         | Op::StoreOwnPropIdx { object, .. }
                         | Op::CopyDataProps { dst: object, .. } => {
                             if is_global_this_val(module, *object) {
-                                global_dyn_written = true;
-                                object_assign_shadowed = true;
+                                self.global_dyn_written = true;
+                                self.object_assign_shadowed = true;
                             } else if may_be_global_object_ctor(module, *object) {
-                                object_assign_shadowed = true;
+                                self.object_assign_shadowed = true;
                             }
                         }
                         Op::DefineGetterSetterByValue {
@@ -406,20 +611,20 @@ impl<'m> Pta<'m> {
                             if let Some(prop_sym) =
                                 crate::dataflow::callable::const_string_sym(module, *key)
                             {
-                                accessor_props.insert(prop_sym);
+                                self.accessor_props.insert(prop_sym);
                             }
                             if is_global_this_val(module, *object) {
-                                global_dyn_written = true;
-                                object_assign_shadowed = true;
+                                self.global_dyn_written = true;
+                                self.object_assign_shadowed = true;
                             } else if may_be_global_object_ctor(module, *object) {
-                                object_assign_shadowed = true;
+                                self.object_assign_shadowed = true;
                             }
                         }
                         Op::GetUnmappedArgs => {
-                            variadic_sinks.entry(fid).or_default().push((iid, 0));
+                            self.variadic_sinks.entry(fid).or_default().push((iid, 0));
                         }
                         Op::CopyRestArgs { start_index } => {
-                            variadic_sinks
+                            self.variadic_sinks
                                 .entry(fid)
                                 .or_default()
                                 .push((iid, *start_index as usize));
@@ -444,7 +649,8 @@ impl<'m> Pta<'m> {
                         }
                         Op::GetEnv { level, .. } => {
                             if let Some(r) = inst.result
-                                && let Some(entry) = env_stack_at
+                                && let Some(entry) = self
+                                    .env_stack_at
                                     .get(iid.index())
                                     .and_then(|es| es.chain(LexEnvKind::Plain))
                                     .and_then(|ch| ch.at_level(*level))
@@ -470,19 +676,20 @@ impl<'m> Pta<'m> {
                         Op::PutLexVar {
                             level, slot, kind, ..
                         } => {
-                            let is_unknown_target = match env_stack_at
+                            let is_unknown_target = match self
+                                .env_stack_at
                                 .get(iid.index())
                                 .and_then(|es| es.chain(*kind))
                                 .and_then(|ch| ch.at_level(*level))
                             {
                                 Some(entry) => {
                                     for &env_site in &entry.sites {
-                                        lex_writers
+                                        self.lex_writers
                                             .entry((env_site, *slot))
                                             .or_default()
                                             .insert(fid);
                                         if links.inst_func(module, env_site) != Some(fid) {
-                                            lex_captured_mutated.insert((env_site, *slot));
+                                            self.lex_captured_mutated.insert((env_site, *slot));
                                         }
                                     }
                                     entry.unknown || entry.sites.is_empty()
@@ -497,18 +704,16 @@ impl<'m> Pta<'m> {
                     }
                 }
             }
-            if func_env_sites.len() > config.max_env_depth {
+            if func_env_sites.len() > self.config.max_env_depth {
                 depth_overflow_env_sites.extend(func_env_sites);
             }
         }
 
-        let mut ssa_escaped_env_sites_by_kind: DetHashMap<LexKindKey, Box<[InstId]>> =
-            DetHashMap::default();
         if !unknown_mutated_lex_slots.is_empty() && !env_sites_by_kind.is_empty() {
             for &(env_site, lkey) in &env_sites_by_kind {
                 for &(mut_lkey, mut_slot) in &unknown_mutated_lex_slots {
                     if mut_lkey == lkey {
-                        lex_captured_mutated.insert((env_site, mut_slot));
+                        self.lex_captured_mutated.insert((env_site, mut_slot));
                     }
                 }
             }
@@ -588,7 +793,7 @@ impl<'m> Pta<'m> {
                 }
             }
             for (lkey, set) in escaped_by_kind {
-                ssa_escaped_env_sites_by_kind
+                self.ssa_escaped_env_sites_by_kind
                     .insert(lkey, set.into_iter().collect::<Vec<_>>().into_boxed_slice());
             }
         }
@@ -599,66 +804,52 @@ impl<'m> Pta<'m> {
             env_copy_outs,
         ));
 
-        let pure_builtins = PureBuiltinGuard::build(module, &written_globals, global_dyn_written);
-        let coroutines = CoroutineIndex::build(module);
-        let static_lex_env = StaticLexEnvIndex::build(module, links);
-        let reactive = match config.reactive_model.clone() {
-            Some(m) => m,
-            None => Arc::new(
-                ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
-                    module,
-                    links,
-                    &static_lex_env,
-                ),
-            ),
-        };
-        for acc in reactive.class_accessors() {
-            accessor_props.insert(acc.prop);
+        self.pure_builtins =
+            PureBuiltinGuard::build(module, &written_globals, self.global_dyn_written);
+        self.stringify_has_static_open_hazard = self.pure_builtins.has_proxy_mention;
+        for acc in self.reactive.class_accessors() {
+            self.accessor_props.insert(acc.prop);
         }
-        let mut numeric_accessor_syms: Vec<Sym> = accessor_props
+        let mut numeric_accessor_syms: Vec<Sym> = self
+            .accessor_props
             .iter()
             .copied()
             .filter(|&p| is_numeric_prop_sym(module, p))
             .collect();
         numeric_accessor_syms.sort_unstable();
-        let numeric_accessor_props = numeric_accessor_syms.into_boxed_slice();
+        self.numeric_accessor_props = numeric_accessor_syms.into_boxed_slice();
 
-        let mut external_super_class_sites: DetHashSet<InstId> = DetHashSet::default();
-        let mut external_super_ctors: DetHashSet<FuncId> = DetHashSet::default();
         let mut non_external_ctors: DetHashSet<FuncId> = DetHashSet::default();
-        let mut sdk_view_super_ctors: DetHashSet<FuncId> = DetHashSet::default();
         let mut non_sdk_view_ctors: DetHashSet<FuncId> = DetHashSet::default();
-        let mut sdk_lifecycle_super_ctors: DetHashSet<FuncId> = DetHashSet::default();
         let mut non_sdk_lifecycle_ctors: DetHashSet<FuncId> = DetHashSet::default();
-        let mut ctor_class_sites: DetHashMap<FuncId, Vec<InstId>> = DetHashMap::default();
         for &(cls_iid, in_func, ctor, heritage) in &raw_class_defs {
-            let sites_entry = ctor_class_sites.entry(ctor).or_default();
+            let sites_entry = self.ctor_class_sites.entry(ctor).or_default();
             if !sites_entry.contains(&cls_iid) {
                 sites_entry.push(cls_iid);
             }
-            if reactive.is_direct_sdk_view_class(cls_iid) {
-                external_super_class_sites.insert(cls_iid);
+            if self.reactive.is_direct_sdk_view_class(cls_iid) {
+                self.external_super_class_sites.insert(cls_iid);
                 non_external_ctors.insert(ctor);
-                external_super_ctors.remove(&ctor);
+                self.external_super_ctors.remove(&ctor);
                 non_sdk_lifecycle_ctors.insert(ctor);
-                sdk_lifecycle_super_ctors.remove(&ctor);
+                self.sdk_lifecycle_super_ctors.remove(&ctor);
                 if !non_sdk_view_ctors.contains(&ctor) {
-                    sdk_view_super_ctors.insert(ctor);
+                    self.sdk_view_super_ctors.insert(ctor);
                 }
-            } else if reactive.is_direct_sdk_lifecycle_class(cls_iid) {
-                external_super_class_sites.insert(cls_iid);
+            } else if self.reactive.is_direct_sdk_lifecycle_class(cls_iid) {
+                self.external_super_class_sites.insert(cls_iid);
                 non_external_ctors.insert(ctor);
-                external_super_ctors.remove(&ctor);
+                self.external_super_ctors.remove(&ctor);
                 non_sdk_view_ctors.insert(ctor);
-                sdk_view_super_ctors.remove(&ctor);
+                self.sdk_view_super_ctors.remove(&ctor);
                 if !non_sdk_lifecycle_ctors.contains(&ctor) {
-                    sdk_lifecycle_super_ctors.insert(ctor);
+                    self.sdk_lifecycle_super_ctors.insert(ctor);
                 }
             } else {
                 non_sdk_view_ctors.insert(ctor);
-                sdk_view_super_ctors.remove(&ctor);
+                self.sdk_view_super_ctors.remove(&ctor);
                 non_sdk_lifecycle_ctors.insert(ctor);
-                sdk_lifecycle_super_ctors.remove(&ctor);
+                self.sdk_lifecycle_super_ctors.remove(&ctor);
                 let clean_ext = heritage.is_some_and(|h| {
                     is_clean_external_heritage(
                         module,
@@ -666,41 +857,39 @@ impl<'m> Pta<'m> {
                         in_func,
                         h,
                         &written_globals,
-                        global_dyn_written,
+                        self.global_dyn_written,
                     )
                 });
                 if clean_ext {
-                    external_super_class_sites.insert(cls_iid);
+                    self.external_super_class_sites.insert(cls_iid);
                     if !non_external_ctors.contains(&ctor) {
-                        external_super_ctors.insert(ctor);
+                        self.external_super_ctors.insert(ctor);
                     }
                 } else {
                     non_external_ctors.insert(ctor);
-                    external_super_ctors.remove(&ctor);
+                    self.external_super_ctors.remove(&ctor);
                 }
             }
         }
 
-        let has_named_main_or_harness = config.harness_func.is_some()
+        self.has_named_main_or_harness = self.config.harness_func.is_some()
             || module.functions.iter().any(|fd| {
                 fd.role == erek_ir::FuncRole::SyntheticHarness
                     || crate::module_link::is_singleton_init_func(module, fd)
             });
-        let this_filter = ThisFilterIndex::build(
+        self.this_filter = ThisFilterIndex::build(
             module,
             links,
             base,
-            &reactive,
-            &env_stack_at,
-            &lex_captured_mutated,
-            &ctor_class_sites,
+            &self.reactive,
+            &self.env_stack_at,
+            &self.lex_captured_mutated,
+            &self.ctor_class_sites,
             &raw_class_defs,
         );
 
-        let n_funcs = module.functions.len();
-        let mut collapsed_0cfa = vec![false; n_funcs];
-        if let Some(k) = config.context_collapse_threshold {
-            for (fi, slot) in collapsed_0cfa.iter_mut().enumerate() {
+        if let Some(k) = self.config.context_collapse_threshold {
+            for (fi, slot) in self.collapsed_0cfa.iter_mut().enumerate() {
                 let fid = FuncId::new(fi as u32);
                 if k == 0 || base.callers_of(fid).len() > k {
                     *slot = true;
@@ -708,141 +897,13 @@ impl<'m> Pta<'m> {
             }
         }
 
-        let mega_dyn_storage_channel = ChannelDomain::ALL.map(|ch| {
-            reactive.channel_write_site_count(ch) > config.canary_policy.max_exact_catchall_writes
-                || reactive.dyn_channel_write_pressure(ch, base)
-                    > config.canary_policy.max_exact_wildcard_writes
-        });
-        let dyn_storage_read_active =
-            ChannelDomain::ALL.map(|ch| reactive.has_any_dyn_channel_read(ch));
-        let stringify_has_static_open_hazard = pure_builtins.has_proxy_mention;
-
-        Pta {
-            module,
-            links,
-            base,
-            config,
-            env_stack_at,
-            coroutines,
-            static_lex_env,
-            reactive,
-            global_dyn_written,
-            demand_base_ctx: false,
-            seal_internal_esm_exports: false,
-            activation_escaped_locs: DetHashSet::default(),
-            escaped_class_sites: DetHashSet::default(),
-            loc_accessor_funcs: DetHashMap::default(),
-            root_keep,
-            slice_allow,
-            func_hop,
-            max_dyn_hop,
-            graph: PtaGraph::new(),
-            activated: BTreeSet::new(),
-            pending_activations: BTreeSet::new(),
-            scanned: BTreeSet::new(),
-            handlers: Vec::new(),
-            fire_stack: Vec::new(),
-            dyn_loads_by_obj: DetHashMap::default(),
-            buckets: BTreeMap::new(),
-            tainted_locs: DetHashSet::default(),
-            copied_locs: DetHashSet::default(),
-            copy_excluded: vec![BTreeSet::new()],
-            own_class_members: DetHashSet::default(),
-            own_written_slots: DetHashMap::default(),
-            filter_this_wild_waiters: DetHashMap::default(),
-            filter_this_named_waiters: DetHashMap::default(),
-            filter_this_index_waiters: DetHashMap::default(),
-            class_sites,
-            object_assign_shadowed,
-            pure_builtins,
-            external_super_class_sites,
-            external_super_ctors,
-            sdk_view_super_ctors,
-            sdk_lifecycle_super_ctors,
-            has_named_main_or_harness,
-            this_filter,
-            channel_handle_locs: DetHashMap::default(),
-            storage_link_wrappers: DetHashMap::default(),
-            mega_dyn_storage_channel,
-            mega_dyn_canary_seeded: [[false; 2]; ChannelDomain::COUNT],
-            dyn_storage_read_active,
-            pending_storage_all_edges: std::array::from_fn(|_| Vec::new()),
-            pending_storage_all_edges_seen: std::array::from_fn(|_| DetHashSet::default()),
-            pending_storage_all_objs: std::array::from_fn(|_| Vec::new()),
-            pending_storage_all_objs_seen: std::array::from_fn(|_| DetHashSet::default()),
-            mega_storage_write_ptrs: std::array::from_fn(|_| Vec::new()),
-            mega_storage_write_ptrs_seen: std::array::from_fn(|_| DetHashSet::default()),
-            mega_storage_write_handlers_seen: std::array::from_fn(|_| DetHashSet::default()),
-            mega_storage_direct_objs: std::array::from_fn(|_| Vec::new()),
-            mega_storage_direct_objs_seen: std::array::from_fn(|_| DetHashSet::default()),
-            mega_storage_locs: std::array::from_fn(|_| BTreeMap::new()),
-            mega_view_by_named_prop: std::array::from_fn(|_| DetHashMap::default()),
-            mega_view_dynamic_locs: std::array::from_fn(|_| BTreeSet::new()),
-            mega_view_index_locs: std::array::from_fn(|_| BTreeSet::new()),
-            mega_loc_membership: DetHashMap::default(),
-            mega_class_dep_locs: DetHashMap::default(),
-            mega_storage_has_global_this: [false; StorageCanaryGroup::VIEW_COUNT],
-            mega_storage_downstream_views: [0; StorageCanaryGroup::VIEW_COUNT],
-            mega_storage_upstream_groups: [0; StorageCanaryGroup::COUNT],
-            mega_storage_wrappers: std::array::from_fn(|_| BTreeSet::new()),
-            mega_storage_wrapper_gets: std::array::from_fn(|_| BTreeSet::new()),
-            mega_storage_named_loads: std::array::from_fn(|_| BTreeMap::new()),
-            mega_storage_numeric_load_props: std::array::from_fn(|_| BTreeSet::new()),
-            mega_storage_index_loads: std::array::from_fn(|_| BTreeSet::new()),
-            mega_storage_tainted: [false; StorageCanaryGroup::COUNT],
-            mega_storage_activated: [false; StorageCanaryGroup::COUNT],
-            stringify_scanned_funcs: DetHashSet::default(),
-            stringify_hook_funcs: BTreeSet::new(),
-            stringify_to_json_getter_funcs: DetHashSet::default(),
-            stringify_has_static_open_hazard,
-            stringify_sliced_all_checked: false,
-            dyn_slot_callables: BTreeSet::new(),
-            mega_stringify_active: [None; StorageCanaryGroup::COUNT],
-            stringify_to_json_wired: DetHashSet::default(),
-            stringify_dyn_to_json_wired: DetHashSet::default(),
-            ctor_class_activations: DetHashMap::default(),
-            ctor_class_sites,
-            class_super_sites: DetHashMap::default(),
-            class_sub_sites: DetHashMap::default(),
-            inst_classes: DetHashMap::default(),
-            loc_accessors: DetHashMap::default(),
-            loc_accessor_props: DetHashMap::default(),
-            accessor_props,
-            numeric_accessor_props,
-            named_loads_by_loc: DetHashMap::default(),
-            named_stores_by_loc: DetHashMap::default(),
-            wrapper_locs: DetHashSet::default(),
-            consume_wrapper_aliases: DetHashMap::default(),
-            populated_module_ns: DetHashSet::default(),
-            module_ns_min_hop: DetHashMap::default(),
-            proto_syms,
-            value_syms,
-            to_json_syms,
-            length_syms,
-            variadic_sinks,
-            lex_writers,
-            lex_captured_mutated,
-            ssa_escaped_env_sites_by_kind,
-            unknown_target_mutated_active: DetHashSet::default(),
-            ctor_inst_methods,
-            const_method_refs,
-            collapsed_0cfa,
-            counted_collapsed: vec![false; n_funcs],
-            distinct_call_sites_by_callee: DetHashMap::default(),
-            recorded_calls_by_callee: DetHashMap::default(),
-            wired: DetHashSet::default(),
-            wired_news_by_ctor: DetHashMap::default(),
-            call_targets: BTreeMap::new(),
-            call_unknown: BTreeSet::new(),
-            hop_cut_calls: BTreeSet::new(),
-            hop_cut_activations: BTreeSet::new(),
-            hop_cut_fires: BTreeSet::new(),
-            scanned_calls: Vec::new(),
-            untainted_calls: Vec::new(),
-            tainted_calls: BTreeSet::new(),
-            load_results: Vec::new(),
-            returns_of: DetHashMap::default(),
-            stats: PtaStats::default(),
+        for ch in ChannelDomain::ALL {
+            let ci = ch.idx();
+            self.mega_dyn_storage_channel[ci] = self.reactive.channel_write_site_count(ch)
+                > self.config.canary_policy.max_exact_catchall_writes
+                || self.reactive.dyn_channel_write_pressure(ch, base)
+                    > self.config.canary_policy.max_exact_wildcard_writes;
+            self.dyn_storage_read_active[ci] = self.reactive.has_any_dyn_channel_read(ch);
         }
     }
 

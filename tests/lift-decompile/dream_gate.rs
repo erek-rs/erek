@@ -227,9 +227,9 @@ fn generate() -> usize {
 /// - Legacy baseline (`1,149 / 1,149`): 100% pass (including the 18
 ///   `local/generator` fixtures folded via `generator_machine_fold`, R4).
 /// - Upstream official suites (`moduletest`, `compiler/interpreter`,
-///   `compiler/sendable`, `+387` runtime-passed rows): `1,475 / 1,536`
-///   pass overall (`+326` newly passing upstream official suites); the
-///   remaining `61` rows (`expected-fallback` async/generator state
+///   `compiler/sendable`, `+387` runtime-passed rows): `1,478 / 1,536`
+///   pass overall (`+329` newly passing upstream official suites); the
+///   remaining `58` rows (`expected-fallback` async/generator state
 ///   machinery, `es2abc-cant` `@Sendable` / multi-module round-trip
 ///   constraints, and `decompile-bug` residuals) are exact-gated by the
 ///   self-cleaning ledger `scripts/dream-gate-divergences.json`
@@ -271,8 +271,8 @@ fn dream_gate_oracle() {
         report.fixture_unsupported
     );
     assert!(
-        report.pass >= 1475,
-        "dream gate regression: pass {} < 1475 (corpus-abc-v2 acceptance floor)",
+        report.pass >= 1478,
+        "dream gate regression: pass {} < 1478 (corpus-abc-v2 acceptance floor)",
         report.pass
     );
 }

@@ -27,7 +27,7 @@ pub struct PtaSession<'m> {
     links: &'m ModuleLinkTable,
     base: &'m CallGraph,
     config: PtaConfig,
-    engine: Option<Pta<'m>>,
+    engine: Option<Box<Pta<'m>>>,
     env_sites: Vec<bool>,
     env_rounds: usize,
     env_capped: bool,
@@ -63,7 +63,7 @@ impl<'m> PtaSession<'m> {
 
         let engine_cfg = cfg.clone();
         let engine = (!env_capped).then(|| {
-            Pta::new(
+            Pta::new_boxed(
                 module,
                 links,
                 base,
