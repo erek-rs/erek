@@ -21,6 +21,7 @@ use erek_ir::module::FunctionKind;
 use crate::ohmurl::OhmUrl;
 
 mod fields;
+mod static_arkui;
 mod struct_emit;
 mod ui_emit;
 mod ui_node;
@@ -110,6 +111,13 @@ impl DecompileExtension for ArkUiDecompileExtension {
     }
 
     fn try_emit_module_init(&self, em: &mut Emitter<'_>, func: FuncId, out: &mut String) -> bool {
+        if em
+            .module()
+            .func(func)
+            .is_none_or(|fd| em.module().func_dialect(fd) != erek_ir::Dialect::DynamicEcma)
+        {
+            return false;
+        }
         try_emit_arkui_main(em, func, out)
     }
 
@@ -119,7 +127,27 @@ impl DecompileExtension for ArkUiDecompileExtension {
         func: FuncId,
         out: &mut String,
     ) -> Option<(String, String)> {
+        if em
+            .module()
+            .func(func)
+            .is_some_and(|fd| em.module().func_dialect(fd) != erek_ir::Dialect::DynamicEcma)
+        {
+            return None;
+        }
         try_emit_arkui_top_level_func(em, func, None, true, out)
+    }
+
+    fn suppress_static_class(&self, module: &erek_ir::Module, class_id: erek_ir::ClassId) -> bool {
+        static_arkui::suppress_static_arkui_class(module, class_id)
+    }
+
+    fn try_emit_static_class(
+        &self,
+        em: &mut Emitter<'_>,
+        class_id: erek_ir::ClassId,
+        out: &mut String,
+    ) -> bool {
+        static_arkui::try_emit_static_arkui_class(em, class_id, out)
     }
 }
 

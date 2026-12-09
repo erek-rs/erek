@@ -43,7 +43,7 @@ use erek_ir::{ConstId, Sym, UseDefChains};
 
 use crate::consts::{lit_of, lit_of_sym, render_regexp_flags, sym_regexp_pattern, sym_str};
 use crate::expr::{Expr, IterOp, Lit, NodeStatus, ObjEntry};
-use crate::fitness::{Fitness, elision_reason, fallback_note, fitness_of, is_static_op, op_name};
+use crate::fitness::{Fitness, elision_reason, fallback_note, fitness_of, op_name};
 use crate::legalize::{Legalizer, is_legal_ident, sanitize};
 use crate::names::{
     DecompileIndex, NameScopes, local_name_in, module_slot_fallback, module_slot_names,
@@ -443,6 +443,13 @@ pub fn effective_kind(module: &Module, func: FuncId) -> FunctionKind {
         FunctionKind::Arrow => FunctionKind::AsyncArrow,
         _ => return f.kind,
     };
+    if module.func_dialect(f) == erek_ir::Dialect::StaticArkTS {
+        return if crate::static_folds::is_static_async_func(module, func) {
+            upgraded
+        } else {
+            f.kind
+        };
+    }
     let has_enter = f.blocks.iter().any(|b| {
         module.block(*b).is_some_and(|bl| {
             bl.insts.iter().any(|iid| {
@@ -462,7 +469,7 @@ pub fn effective_kind(module: &Module, func: FuncId) -> FunctionKind {
 /// same-block consumer when no side-effecting call/property/store barrier
 /// intervenes; unused occurrences still stay live statements via
 /// [`erek_ir::Effects::is_removable_if_unused`] (`ADR-16` / `R2-D2`).
-pub(super) fn inline_barrier(op: &Op) -> bool {
+pub(crate) fn inline_barrier(op: &Op) -> bool {
     match op {
         Op::BinaryOp { .. }
         | Op::UnaryOp { .. }
@@ -472,7 +479,22 @@ pub(super) fn inline_barrier(op: &Op) -> bool {
         | Op::AsyncGeneratorResolve { .. }
         | Op::SetGeneratorState { .. }
         | Op::NotifyConcurrentResult { .. }
-        | Op::GetModuleNamespace { .. } => false,
+        | Op::GetModuleNamespace { .. }
+        | Op::StaticUnary { .. }
+        | Op::StaticBinary { .. }
+        | Op::StaticCompare { .. }
+        | Op::StaticCast { .. }
+        | Op::CheckCast { .. }
+        | Op::StaticInstanceOf { .. }
+        | Op::LoadType { .. }
+        | Op::ArrayLen { .. }
+        | Op::LoadField { .. }
+        | Op::LoadElem { .. }
+        | Op::EtsEquals { .. }
+        | Op::EtsTypeOf { .. }
+        | Op::EtsIsTrue { .. }
+        | Op::EtsNullValue
+        | Op::EtsIsNullValue { .. } => false,
         Op::LoadModuleVar { kind, .. } if !kind.is_lazy() => false,
         _ => !op.effects().is_removable_if_unused(),
     }
@@ -481,7 +503,7 @@ pub(super) fn inline_barrier(op: &Op) -> bool {
 /// Whether `op` is statically elided to [`Stmt::Elided`] (producing zero
 /// executable JS statements), excluding `AsyncFunctionEnter` when its result
 /// value has live users (checked by [`Recover::is_statically_elided`]).
-pub(super) fn is_statically_elided_inst(module: &Module, func: FuncId, op: &Op) -> bool {
+pub(crate) fn is_statically_elided_inst(module: &Module, func: FuncId, op: &Op) -> bool {
     elision_reason(op).is_some()
         && !matches!(
             op,
@@ -669,7 +691,7 @@ pub(super) fn provably_hole_in_func(module: &Module, func: FuncId, v: ValueId) -
 /// adjustment): hard-7 → Fallback; the desugaring-plumbing set →
 /// Plumbing; everything else → Expressed.
 pub(super) fn base_outcome(op: &Op) -> Outcome {
-    if matches!(fitness_of(op), Fitness::Hard) || is_static_op(op) {
+    if matches!(fitness_of(op), Fitness::Hard) {
         return Outcome::Fallback;
     }
     match op {
@@ -685,14 +707,22 @@ pub(super) fn base_outcome(op: &Op) -> Outcome {
         | Op::CreateAsyncGenerator { .. }
         | Op::ArraySpread { .. }
         | Op::CreateObjectWithExcludedKeys { .. }
-        | Op::CopyRestArgs { .. } => Outcome::Plumbing,
+        | Op::CopyRestArgs { .. }
+        | Op::EtsAsyncOp {
+            kind:
+                erek_ir::EtsAsyncKind::Await
+                | erek_ir::EtsAsyncKind::Unpack
+                | erek_ir::EtsAsyncKind::Resolve
+                | erek_ir::EtsAsyncKind::Reject,
+            ..
+        } => Outcome::Plumbing,
         _ => Outcome::Expressed,
     }
 }
 
 /// Whether an op is handled at statement level (never inlined, never
 /// temp-bound).
-pub(super) fn is_statement_op(op: &Op) -> bool {
+pub(crate) fn is_statement_op(op: &Op) -> bool {
     matches!(
         op,
         Op::NewLexEnv { .. }
@@ -724,11 +754,6 @@ pub(super) fn is_statement_op(op: &Op) -> bool {
             | Op::StoreStaticField { .. }
             | Op::StoreElem { .. }
             | Op::EtsStoreByName { .. }
-            | Op::EtsNullCheck { .. }
-            | Op::EtsAsyncOp {
-                kind: erek_ir::EtsAsyncKind::Dispatch,
-                ..
-            }
             | Op::Branch { .. }
             | Op::CondBranch { .. }
             | Op::Switch(_)
@@ -900,6 +925,12 @@ pub(super) fn ordered_eval_operands(op: &Op) -> Vec<ValueId> {
             value,
             done,
         } => vec![*value, *genobj, *done],
+        Op::CallVirt { receiver, args, .. } | Op::EtsCallByName { receiver, args, .. } => {
+            let mut out = Vec::with_capacity(1 + args.len());
+            out.push(*receiver);
+            out.extend_from_slice(args);
+            out
+        }
         _ => op.operands(),
     }
 }
@@ -970,6 +1001,14 @@ pub(super) struct Recover<'m> {
     pub(super) owned_slot_names: BTreeMap<u32, String>,
     /// Fallback descendant bare-global set when no [`DecompileIndex`] was supplied.
     pub(super) owned_descendant_globals: BTreeSet<String>,
+    /// Fallback static closure-class registry when no [`DecompileIndex`] was supplied.
+    pub(super) owned_static_lambdas: Option<crate::static_folds::StaticLambdaRegistry>,
+    /// Same-block `NewObject` instruction → paired `<ctor>` `CallStatic` instruction (`#68`).
+    pub(super) paired_new_objects: HashMap<InstId, InstId>,
+    /// Same-block `<ctor>` `CallStatic` instruction → `(new_obj_iid, obj_vid, class_id)` (`#68`).
+    pub(super) paired_ctor_calls: HashMap<InstId, (InstId, ValueId, erek_ir::ClassId)>,
+    /// Lazily-cached mutated local/lexical/global/module identifier names in `func` (`#68`).
+    pub(super) mutated_ident_names: Option<HashSet<String>>,
     pub(super) histogram: BTreeMap<&'static str, OpStat>,
 }
 
@@ -1018,10 +1057,19 @@ impl<'m> Recover<'m> {
             class_fold: None,
             owned_slot_names: BTreeMap::new(),
             owned_descendant_globals: BTreeSet::new(),
+            owned_static_lambdas: (index.is_none()
+                && module
+                    .func(func)
+                    .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS))
+            .then(|| crate::static_folds::StaticLambdaRegistry::build(module)),
+            paired_new_objects: HashMap::new(),
+            paired_ctor_calls: HashMap::new(),
+            mutated_ident_names: None,
             histogram: BTreeMap::new(),
         };
         r.precompute_positions();
         r.precompute_env_only_values();
+        r.precompute_static_new_object_pairs();
         r
     }
 
@@ -1073,7 +1121,14 @@ impl<'m> Recover<'m> {
                     .module
                     .inst(iid)
                     .map(|i| {
-                        if self.is_statically_elided(i) {
+                        let is_pure_lambda_alloc = matches!(
+                            &i.op,
+                            Op::NewObject { class }
+                                if self
+                                    .static_lambdas()
+                                    .is_some_and(|reg| reg.is_suppressed_class(*class))
+                        );
+                        if self.is_statically_elided(i) || is_pure_lambda_alloc {
                             0
                         } else {
                             inline_barrier(&i.op) as u32
@@ -1437,6 +1492,56 @@ impl<'m> Recover<'m> {
                     Op::RequireModule { .. } => {
                         self.referenced_bare_names.insert("require".to_string());
                     }
+                    Op::EtsIsTrue { .. } => {
+                        self.referenced_bare_names.insert("Boolean".to_string());
+                    }
+                    Op::LoadType { class }
+                    | Op::NewObject { class }
+                    | Op::CheckCast { target: class, .. }
+                    | Op::StaticInstanceOf { target: class, .. } => {
+                        let ty_name =
+                            crate::static_folds::format_static_class_ty(self.module, *class);
+                        if is_legal_ident(&ty_name) {
+                            self.referenced_bare_names.insert(ty_name);
+                        }
+                    }
+                    Op::LoadStaticField { class, field }
+                    | Op::StoreStaticField { class, field, .. } => {
+                        if crate::static_folds::is_static_global_class(self.module, *class) {
+                            let raw = crate::static_folds::static_field_raw_name(
+                                self.module,
+                                *class,
+                                *field,
+                            );
+                            self.referenced_bare_names
+                                .insert(crate::static_folds::sanitize_static_field_name(&raw));
+                        } else {
+                            let cname =
+                                crate::static_folds::format_static_class_ty(self.module, *class);
+                            if is_legal_ident(&cname) {
+                                self.referenced_bare_names.insert(cname);
+                            }
+                        }
+                    }
+                    Op::CallStatic { callee, .. } => {
+                        if let Some(cfd) = self.module.func(*callee) {
+                            if crate::static_folds::is_static_global_class(
+                                self.module,
+                                cfd.class_id,
+                            ) {
+                                let mname = sym_str(self.module, cfd.name);
+                                self.referenced_bare_names.insert(sanitize(&mname));
+                            } else if cfd.modifiers.contains(erek_ir::Modifiers::STATIC) {
+                                let cname = crate::static_folds::format_static_class_ty(
+                                    self.module,
+                                    cfd.class_id,
+                                );
+                                if is_legal_ident(&cname) {
+                                    self.referenced_bare_names.insert(cname);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1501,6 +1606,56 @@ impl<'m> Recover<'m> {
                     }
                     Op::RequireModule { .. } => {
                         self.legal.reserve("require");
+                    }
+                    Op::EtsIsTrue { .. } => {
+                        self.legal.reserve("Boolean");
+                    }
+                    Op::LoadType { class }
+                    | Op::NewObject { class }
+                    | Op::CheckCast { target: class, .. }
+                    | Op::StaticInstanceOf { target: class, .. } => {
+                        let ty_name =
+                            crate::static_folds::format_static_class_ty(self.module, *class);
+                        if is_legal_ident(&ty_name) {
+                            self.legal.reserve(&ty_name);
+                        }
+                    }
+                    Op::LoadStaticField { class, field }
+                    | Op::StoreStaticField { class, field, .. } => {
+                        if crate::static_folds::is_static_global_class(self.module, *class) {
+                            let raw = crate::static_folds::static_field_raw_name(
+                                self.module,
+                                *class,
+                                *field,
+                            );
+                            self.legal
+                                .reserve(&crate::static_folds::sanitize_static_field_name(&raw));
+                        } else {
+                            let cname =
+                                crate::static_folds::format_static_class_ty(self.module, *class);
+                            if is_legal_ident(&cname) {
+                                self.legal.reserve(&cname);
+                            }
+                        }
+                    }
+                    Op::CallStatic { callee, .. } => {
+                        if let Some(cfd) = self.module.func(*callee) {
+                            if crate::static_folds::is_static_global_class(
+                                self.module,
+                                cfd.class_id,
+                            ) {
+                                let mname = sym_str(self.module, cfd.name);
+                                self.legal.reserve(&sanitize(&mname));
+                            } else if cfd.modifiers.contains(erek_ir::Modifiers::STATIC) {
+                                let cname = crate::static_folds::format_static_class_ty(
+                                    self.module,
+                                    cfd.class_id,
+                                );
+                                if is_legal_ident(&cname) {
+                                    self.legal.reserve(&cname);
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1591,11 +1746,55 @@ impl<'m> Recover<'m> {
                     let use_op = self.module.inst(use_iid).map(|u| &u.op);
                     let guard_use = matches!(use_op, Some(Op::ThrowIfNotObject { .. }))
                         && !inst.op.effects_in(self.module).is_pure();
-                    let unprinted_fallback_use = use_op.is_some_and(is_static_op);
+                    // Standalone 3-way `StaticBinary(Cmp|UCmp|FCmpg|FCmpl)` renders as a
+                    // ternary `(a < b ? -1 : a > b ? 1 : 0)` referencing both operands twice,
+                    // so keep non-const `Inst` operands temp-bound unless that 3-way `StaticBinary`
+                    // itself pairs with `StaticCompare(..., 0)` (handled below).
+                    let standalone_three_way_use = matches!(
+                        use_op,
+                        Some(Op::StaticBinary {
+                            op: erek_ir::StaticBinOp::Cmp
+                                | erek_ir::StaticBinOp::UCmp
+                                | erek_ir::StaticBinOp::FCmpg
+                                | erek_ir::StaticBinOp::FCmpl,
+                            ..
+                        })
+                    ) && !self
+                        .is_paired_three_way_static_binary(use_iid);
+                    let unpaired_three_way_def = matches!(
+                        inst.op,
+                        Op::StaticBinary {
+                            op: erek_ir::StaticBinOp::Cmp
+                                | erek_ir::StaticBinOp::UCmp
+                                | erek_ir::StaticBinOp::FCmpg
+                                | erek_ir::StaticBinOp::FCmpl,
+                            ..
+                        }
+                    ) && !self.is_paired_three_way_static_binary(iid);
+                    let is_enclosing_lambda_this_field = match &inst.op {
+                        Op::LoadField { obj, class, .. } => {
+                            self.module
+                                .func(self.func)
+                                .is_some_and(|fd| fd.class_id == *class)
+                                && self.is_this_value(*obj)
+                                && self
+                                    .static_lambdas()
+                                    .is_some_and(|r| r.plan_of(*class).is_some())
+                        }
+                        _ => false,
+                    };
+                    let foldable_lambda_ctor_arg = !is_enclosing_lambda_this_field
+                        && !matches!(inst.op, Op::EtsNullValue | Op::LoadConst(_))
+                        && self
+                            .static_lambdas()
+                            .is_some_and(|r| r.is_foldable_ctor_call(use_iid));
                     match self.inst_pos.get(&use_iid) {
                         Some(&(use_block, use_pos)) => {
                             !guard_use
-                                && !unprinted_fallback_use
+                                && !standalone_three_way_use
+                                && !unpaired_three_way_def
+                                && !foldable_lambda_ctor_arg
+                                && !self.paired_new_objects.contains_key(&iid)
                                 && use_block == def_block
                                 && use_pos > def_pos
                                 && self.barrier_count(def_block, def_pos, use_pos) == 0
@@ -1708,7 +1907,15 @@ impl<'m> Recover<'m> {
                 };
                 eff_of.push(inst.op.effects_in(self.module));
 
-                if self.is_statically_elided(inst) {
+                let is_paired_pure_lambda_alloc = self.paired_new_objects.contains_key(&iid)
+                    && matches!(
+                        &inst.op,
+                        Op::NewObject { class }
+                            if self
+                                .static_lambdas()
+                                .is_some_and(|reg| reg.is_suppressed_class(*class))
+                    );
+                if self.is_statically_elided(inst) || is_paired_pure_lambda_alloc {
                     static_skip[pos] = true;
                     continue;
                 }

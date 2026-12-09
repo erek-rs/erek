@@ -1255,7 +1255,7 @@ impl<'m> Ctx<'m> {
                     active,
                     follow,
                 });
-                schedule_dedup_handlers(&handlers, false, false, &mut ts.tasks);
+                schedule_dedup_handlers(region, &handlers, false, false, &mut ts.tasks);
             }
             StructTask::CutTryAfterCatches {
                 region,
@@ -1269,15 +1269,7 @@ impl<'m> Ctx<'m> {
                     self.hoist_rejoins.pop();
                 }
                 let catches = ts.catch_lists.pop().unwrap_or_default();
-                let note = if catches.len() > 1 {
-                    self.stats.multi_catch += 1;
-                    Some(format!(
-                        "try region {region}: {} catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order",
-                        catches.len()
-                    ))
-                } else {
-                    None
-                };
+                let note = self.multi_catch_note(region, catches.len());
                 if let Some(sink) = ts.sinks.last_mut() {
                     sink.push(SNode::Try {
                         body,
@@ -1344,6 +1336,7 @@ impl<'m> Ctx<'m> {
                     self.suppress_wraps.push(prot);
                 }
                 let handlers0 = st.handlers0.clone();
+                let region0 = st.region0;
                 ts.catch_lists.push(Vec::new());
                 ts.tasks.push(StructTask::LoopCutAfterCatches0 {
                     st,
@@ -1351,7 +1344,7 @@ impl<'m> Ctx<'m> {
                     pending_mark,
                     suppress_mark,
                 });
-                schedule_dedup_handlers(&handlers0, false, true, &mut ts.tasks);
+                schedule_dedup_handlers(region0, &handlers0, false, true, &mut ts.tasks);
             }
             StructTask::LoopCutAfterCatches0 {
                 st,
@@ -1362,15 +1355,7 @@ impl<'m> Ctx<'m> {
                 self.suppress_wraps.truncate(suppress_mark);
                 let catches0 = ts.catch_lists.pop().unwrap_or_default();
                 let region0 = st.region0;
-                let note0 = if catches0.len() > 1 {
-                    self.stats.multi_catch += 1;
-                    Some(format!(
-                        "try region {region0}: {} catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order",
-                        catches0.len()
-                    ))
-                } else {
-                    None
-                };
+                let note0 = self.multi_catch_note(region0, catches0.len());
                 let node0 = SNode::Try {
                     body: skel,
                     catches: catches0,
@@ -1492,7 +1477,7 @@ impl<'m> Ctx<'m> {
                     p1_body,
                     pending_mark,
                 });
-                schedule_dedup_handlers(&handlers1, false, false, &mut ts.tasks);
+                schedule_dedup_handlers(region1, &handlers1, false, false, &mut ts.tasks);
             }
             StructTask::LoopCutAfterCatches1 {
                 st,
@@ -1504,15 +1489,7 @@ impl<'m> Ctx<'m> {
                     self.hoist_rejoins.pop();
                 }
                 let catches1 = ts.catch_lists.pop().unwrap_or_default();
-                let note1 = if catches1.len() > 1 {
-                    self.stats.multi_catch += 1;
-                    Some(format!(
-                        "try region {region1}: {} catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order",
-                        catches1.len()
-                    ))
-                } else {
-                    None
-                };
+                let note1 = self.multi_catch_note(region1, catches1.len());
                 if let Some(loop_body) = ts.sinks.last_mut() {
                     loop_body.push(SNode::Try {
                         body: p1_body,

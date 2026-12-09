@@ -49,6 +49,7 @@ pub mod names;
 pub mod recover;
 pub mod split;
 pub(crate) mod split_records;
+pub(crate) mod static_folds;
 pub mod structure;
 pub mod sugar;
 pub(crate) mod ts_enum;

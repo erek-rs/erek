@@ -26,4 +26,8 @@ pub use crate::split::{
     RecordPathMap, SplitPathPolicy, normalize_record_path, normalize_record_path_with_policy,
     strip_known_ext,
 };
+pub use crate::static_folds::{
+    format_static_class_ty, format_static_descriptor, format_static_scalar_ty, format_static_ty,
+    is_static_async_func, is_static_global_class, sanitize_static_field_name,
+};
 pub use crate::structure::{CatchClause, Leaf, SNode, SwitchCase};

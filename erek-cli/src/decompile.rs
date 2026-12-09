@@ -238,7 +238,8 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, CliError> {
 }
 
 /// Write one decompiled module per input module into `out_dir` as
-/// `<module-name>.js`, returning the written paths.
+/// `<module-name>.js` (or `<module-name>.ets` for static ArkTS 1.2 `.abc`
+/// modules), returning the written paths.
 pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,

@@ -89,6 +89,8 @@ pub(super) fn emitter<'m>(module: &'m Module, opts: &'m EmitOptions) -> Emitter<
         fn_names: Legalizer::new(),
         current_fn_has_fallback: false,
         current_kind: FunctionKind::Function,
+        current_dialect: module.dialect,
+        current_stmt_indent: 0,
         class_depth: 0,
         hoisted: BTreeSet::new(),
         module_predecls: BTreeSet::new(),

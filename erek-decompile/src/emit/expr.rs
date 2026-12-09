@@ -194,7 +194,10 @@ impl<'m> Emitter<'m> {
                 }
             }
             Expr::Closure {
-                body, name, kind, ..
+                body,
+                name,
+                kind,
+                captures,
             } => {
                 self.stats.closures += 1;
                 let body = *body;
@@ -217,14 +220,27 @@ impl<'m> Emitter<'m> {
                         out.push_str(&format!("{keyword} ("));
                     }
                 }
+                let (inline_indent, closing) =
+                    if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                        (
+                            self.current_stmt_indent + 1,
+                            format!("{}}}", "  ".repeat(self.current_stmt_indent)),
+                        )
+                    } else {
+                        (1, "}".to_string())
+                    };
+                let closure_key = (!captures.is_empty()
+                    && self.current_dialect == erek_ir::Dialect::StaticArkTS)
+                    .then(|| std::ptr::from_ref(e) as usize);
                 tasks.push(PrintTask::EnterInlineFunc {
                     func: body,
-                    indent: 1,
+                    indent: inline_indent,
+                    closure_key,
                     style: InlineHeaderStyle {
                         open_paren: false,
                         drop_ret_ty: false,
                         arrow,
-                        closing: "}".to_string(),
+                        closing,
                     },
                 });
             }
@@ -636,6 +652,58 @@ impl<'m> Emitter<'m> {
                     prec: 19,
                 });
             }
+            Expr::TypeAs { expr, ty } => {
+                tasks.push(PrintTask::RawOwned(format!(" as {ty}")));
+                tasks.push(PrintTask::Expr { expr, prec: 16 });
+            }
+            Expr::NonNull { expr } => {
+                tasks.push(PrintTask::Raw("!"));
+                tasks.push(PrintTask::Expr { expr, prec: 19 });
+            }
+            Expr::StaticNewArray {
+                elem_ty,
+                extra_dims,
+                len,
+            } => {
+                if elem_ty.contains(" | ") {
+                    out.push_str(&format!("new ({elem_ty})["));
+                } else {
+                    out.push_str(&format!("new {elem_ty}["));
+                }
+                tasks.push(PrintTask::RawOwned(format!(
+                    "]{}",
+                    "[]".repeat(*extra_dims)
+                )));
+                tasks.push(PrintTask::Expr { expr: len, prec: 0 });
+            }
+            Expr::EtsAsync { kind, arg, .. } => match kind {
+                erek_ir::EtsAsyncKind::Await => {
+                    out.push_str("await ");
+                    tasks.push(PrintTask::Expr {
+                        expr: arg,
+                        prec: 17,
+                    });
+                }
+                erek_ir::EtsAsyncKind::Unpack => {
+                    tasks.push(PrintTask::Expr {
+                        expr: arg,
+                        prec: 19,
+                    });
+                }
+                erek_ir::EtsAsyncKind::Resolve => {
+                    out.push_str("Promise.resolve(");
+                    tasks.push(PrintTask::Raw(")"));
+                    tasks.push(PrintTask::Expr { expr: arg, prec: 0 });
+                }
+                erek_ir::EtsAsyncKind::Reject => {
+                    out.push_str("Promise.reject(");
+                    tasks.push(PrintTask::Raw(")"));
+                    tasks.push(PrintTask::Expr { expr: arg, prec: 0 });
+                }
+                erek_ir::EtsAsyncKind::Dispatch => {
+                    out.push_str("undefined");
+                }
+            },
         }
     }
 
@@ -699,6 +767,7 @@ impl<'m> Emitter<'m> {
                     tasks.push(PrintTask::EnterInlineFunc {
                         func: *body,
                         indent: 1,
+                        closure_key: None,
                         style: InlineHeaderStyle {
                             open_paren: true,
                             drop_ret_ty: false,
@@ -745,6 +814,7 @@ impl<'m> Emitter<'m> {
         let inline_task = PrintTask::EnterInlineFunc {
             func: body,
             indent: 1,
+            closure_key: None,
             style: InlineHeaderStyle {
                 open_paren: true,
                 drop_ret_ty: false,
@@ -1132,7 +1202,13 @@ pub(in crate::emit) fn is_emitted_unary_lhs(e: &Expr) -> bool {
             op: UnOp::ToNumeric,
             operand,
         } if matches!(operand.as_ref(), Expr::Lit(Lit::BigInt(s)) if !s.starts_with('-')) => false,
-        Expr::Unary { .. } | Expr::Delete { .. } | Expr::Await { .. } => true,
+        Expr::Unary { .. }
+        | Expr::Delete { .. }
+        | Expr::Await { .. }
+        | Expr::EtsAsync {
+            kind: erek_ir::EtsAsyncKind::Await,
+            ..
+        } => true,
         _ => e.is_negative_numeric_lit(),
     }
 }
@@ -1154,6 +1230,7 @@ pub(in crate::emit) fn expr_needs_stmt_parens(mut cur: &Expr) -> bool {
             | Expr::PropIndex { object: left, .. }
             | Expr::PropDyn { object: left, .. }
             | Expr::PrivateLoad { object: left, .. }
+            | Expr::NonNull { expr: left }
             | Expr::TaggedTemplate { tag: left, .. }
             | Expr::ArraySpread { dst: left, .. }
             | Expr::Iter {
@@ -1211,6 +1288,12 @@ pub(in crate::emit) fn expr_needs_stmt_parens(mut cur: &Expr) -> bool {
                     return false;
                 }
                 cur = cond;
+            }
+            Expr::TypeAs { expr: left, .. } => {
+                if left.precedence() < 16 {
+                    return false;
+                }
+                cur = left;
             }
             Expr::OptionalChain { base, .. } => {
                 if base.precedence() < 19 {

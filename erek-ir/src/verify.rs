@@ -295,8 +295,8 @@ pub enum VerifyErrorKind {
         /// Value count.
         values: usize,
     },
-    /// An external function carries body blocks (`T6`).
-    #[error("external function must not have body blocks")]
+    /// A bodyless declaration (`EXTERNAL`, `ABSTRACT`, or `NATIVE`) carries body blocks (`T6`).
+    #[error("external/abstract/native function must not have body blocks")]
     ExternalFunctionHasBody,
     /// A field reference outside the owning class's field table.
     #[error("field {field} is outside class {class}'s field table")]
@@ -642,7 +642,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         kind,
     };
 
-    if func.is_external() && !func.blocks.is_empty() {
+    if func.is_bodyless() && !func.blocks.is_empty() {
         report
             .errors
             .push(err(None, None, VerifyErrorKind::ExternalFunctionHasBody));
@@ -720,9 +720,9 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         }
     }
 
-    // External functions carry no body (T6).
+    // Bodyless declarations (`EXTERNAL`, `ABSTRACT`, `NATIVE`) carry no body (T6).
     if func.blocks.is_empty() {
-        if !func.is_external() {
+        if !func.is_bodyless() {
             report
                 .errors
                 .push(err(None, None, VerifyErrorKind::MissingBody));

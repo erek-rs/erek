@@ -8,7 +8,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional ArkComp
 
 - **Workspace dependencies**: strictly `erek-abc` and `erek-ir` (`hashbrown`, `rayon`, and `thiserror` external; zero `erek-hbc*` cross-pillar dependencies, zero upward analysis/pass dependencies).
 - **Root re-exports ([`src/lib.rs`](src/lib.rs))**:
-  - **Lifter (`pub mod lift`)**: `lift_file`, `lift_file_with_options`, `LiftOptions`, `LiftError`, `SuperKeyForm`, `super_key`.
+  - **Lifter (`pub mod lift`)**: `lift_file`, `lift_file_with_options`, `lift_static_file`, `lift_static_file_with_options`, `LiftOptions`, `LiftError`, `SuperKeyForm`, `super_key`.
   - **Lowerer (`pub mod lower`)**: `rewrite_file`, `rewrite_file_owned`, `lower_module`, `lower_module_with_options`, `lower_module_bodies`, `lower_function`, `lower_function_with_options`, `to_method_body`, `rebuild_method_debug`, `EntityResolver`, `LayoutResult`, `LoweredTryBlock`, `LoweredCatchBlock`, `RegAlloc`, `LowerOptions`, `LowerError`.
 
 ## Architecture
@@ -17,12 +17,13 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional ArkComp
 
 | Module | Responsibility |
 | :--- | :--- |
-| [`src/lift/mod.rs`](src/lift/mod.rs) | Public lifting entrypoints (`lift_file`, `lift_file_with_options`, `LiftOptions`, `LiftError`), two-pass `ClassData` / `ModuleRecord` / `MethodIdx` → `FuncId` reservation, and `erek_ir::ssa_build` Braun SSA, exceptional-edge pruning (`#100`), and dead-island sweeping (`N18`) |
+| [`src/lift/mod.rs`](src/lift/mod.rs) | Public lifting entrypoints (`lift_file`, `lift_file_with_options`, `lift_static_file`, `lift_static_file_with_options`, `LiftOptions`, `LiftError`), automatic `Dialect::Static` routing (`#66`), two-pass `ClassData` / `ModuleRecord` / `MethodIdx` → `FuncId` reservation, and `erek_ir::ssa_build` Braun SSA, exceptional-edge pruning (`#100`), and dead-island sweeping (`N18`) |
 | [`src/lift/parallel.rs`](src/lift/parallel.rs) | Deterministic (`N20`) Rayon parallel method lifting over transient `MethodSpan` decoding with sequential symbol/class/constant/literal-array event replay (`#84`) |
 | [`src/lift/resolve.rs`](src/lift/resolve.rs) | Compact `MethodEntities` (`MethodIdx` → `FuncId`, `#49`/`#50`), lossless MUTF-8 symbol interning (`ADR-09`), and iterative literal-array / `TypedArrayLiteral` / `MemberAttrs` pooling (`#57`) |
 | [`src/lift/metadata.rs`](src/lift/metadata.rs) | `ClassRole`, `FuncRole`, `Modifiers::{NATIVE, CONCURRENT, SENDABLE}`, and `FrameAbi` (`#107`) classification, 4-bucket annotation merging, array-ranked `.record` field defaults (`#120`), standalone & `--merge-abc` `ModuleRecord` / `ModuleRequestPhase` / `scopeNames` recovery, `O(1)` legacy `0.0.0.2` module-var slot indexing (`#103`), and LNP debug mapping |
 | [`src/lift/cfg.rs`](src/lift/cfg.rs) | `.abc` `CfgInsn` / `RawTryBlock` adapter over `erek_ir::ssa_build::build_raw_cfg`, `cannot_throw_ir` 1-for-1 `Op::effects().may_throw` synchronization, and `R2-C1`/`R2-C2` try/handler block splitting |
-| [`src/lift/translate.rs`](src/lift/translate.rs) | Modern (`9.0.0.0`–`24.0.0.0`, static `0.1.0.7`) and legacy (`0.0.0.2` `deprecated.*`) bytecode translation into the 97-op IR taxonomy, normalizing Panda `vreg OP acc` to canonical `lhs OP rhs` (`#107`) and preserving `JumpEqz`/`JumpNez` branch predicates (`#61`) |
+| [`src/lift/translate.rs`](src/lift/translate.rs) | Dynamic modern (`9.0.0.0`–`24.0.0.0`) and legacy (`0.0.0.2` `deprecated.*`) bytecode translation into the SSA IR taxonomy, normalizing Panda `vreg OP acc` to canonical `lhs OP rhs` (`#107`) and preserving `JumpEqz`/`JumpNez` branch predicates (`#61`) |
+| [`src/lift/static_lift/`](src/lift/static_lift/mod.rs) | ArkTS 1.2 (`static_core`, `Dialect::Static`, `0.0.0.6`–`0.1.0.7`) two-pass deterministic (`N20`) OOP class/field/method/external-stub reservation, iterative 3-color acyclic hierarchy validation, `FrameAbi::for_static_arkts` (`H = 0/1`) Braun SSA lifting, `initobj*` decomposition, `id_shift` call slicing, and exhaustive `308`-mnemonic `StaticBytecode` → `erek_ir::Op` translation (`#66`) |
 
 ### `erek_ir::Module` → `.abc` Lowerer & Rewriter (`src/lower/`)
 

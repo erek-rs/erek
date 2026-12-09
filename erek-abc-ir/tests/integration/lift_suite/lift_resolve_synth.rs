@@ -955,28 +955,32 @@ fn static_abc_builder_file_returns_typed_lift_error_without_panicking() {
             decode_lazy(bytes.into()).expect("lazy decode static .abc"),
         ] {
             assert_eq!(decoded.dialect(), Some(AbcDialect::Static));
-            let err_par = lift_file(&decoded).expect_err("static .abc must return typed Err");
+            let ir_auto = lift_file(&decoded).expect("lift_file auto-routes Dialect::Static (#66)");
+            assert_eq!(ir_auto.dialect, erek_ir::Dialect::StaticArkTS);
             assert!(
-                matches!(err_par, LiftError::StaticFileRequiresStaticLifter),
-                "expected StaticFileRequiresStaticLifter for {version}, got {err_par:?}"
+                erek_ir::verify::verify_module(&ir_auto).is_ok(),
+                "verify_module failed for {version}"
             );
-            let err_seq = lift_file_with_options(
+            let ir_seq = lift_file_with_options(
                 &decoded,
                 &LiftOptions {
                     retain_tail_capacity: false,
                     parallel: false,
                 },
             )
-            .expect_err("sequential lift_file on static .abc must return typed Err");
-            assert!(
-                matches!(err_seq, LiftError::StaticFileRequiresStaticLifter),
-                "expected StaticFileRequiresStaticLifter for {version}, got {err_seq:?}"
+            .expect("sequential lift_file on static .abc");
+            let ir_direct =
+                erek_abc_ir::lift_static_file(&decoded).expect("lift_static_file direct call");
+            assert_eq!(erek_ir::modules_structurally_eq(&ir_auto, &ir_seq), Ok(()));
+            assert_eq!(
+                erek_ir::modules_structurally_eq(&ir_auto, &ir_direct),
+                Ok(())
             );
         }
     }
 
     // 2. Empty `0.1.0.7` `Dialect::Static` container with zero methods (class/external-only)
-    //    is ALSO rejected unconditionally at the top of `lift_file_impl` (`P2-1`).
+    //    lifts cleanly into a verified `Dialect::StaticArkTS` `Module` (`#66`).
     let mut empty_b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
     let _empty_cls = empty_b.add_class("Lcom/example/EmptyHeaderOnly;", AccessFlags::PUBLIC);
     let empty_bytes = empty_b
@@ -988,12 +992,10 @@ fn static_abc_builder_file_returns_typed_lift_error_without_panicking() {
     ] {
         assert_eq!(decoded_empty.dialect(), Some(AbcDialect::Static));
         assert_eq!(decoded_empty.all_methods().count(), 0);
-        let err = lift_file(&decoded_empty).expect_err(
-            "zero-method Dialect::Static .abc must still return StaticFileRequiresStaticLifter",
-        );
-        assert!(
-            matches!(err, LiftError::StaticFileRequiresStaticLifter),
-            "expected StaticFileRequiresStaticLifter on zero-method static .abc, got {err:?}"
-        );
+        let ir = lift_file(&decoded_empty).expect("zero-method Dialect::Static .abc lifts cleanly");
+        assert_eq!(ir.dialect, erek_ir::Dialect::StaticArkTS);
+        assert_eq!(ir.classes.len(), 1);
+        assert!(ir.functions.is_empty());
+        assert!(erek_ir::verify::verify_module(&ir).is_ok());
     }
 }

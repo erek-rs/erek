@@ -1556,7 +1556,8 @@ fn stage0_roles_modifiers_frame_abi_module_records_and_lhs_rhs_parallel_parity()
         .iter()
         .find(|f| seq.sym.resolve(f.name) == Some("nativeHook"))
         .unwrap();
-    assert!(native_fn.modifiers.contains(erek_ir::Modifiers::NATIVE));
+    assert!(native_fn.is_external);
+    assert!(!native_fn.modifiers.contains(erek_ir::Modifiers::NATIVE));
     assert_eq!(native_fn.frame_abi, erek_ir::FrameAbi::DYNAMIC_DEFAULT);
 
     let diff_fn = &seq.functions[entry_cls.methods[1].index()];
@@ -1651,5 +1652,425 @@ fn function_kind_concurrent_and_sendable_set_modifiers_without_annotations_seq_a
         let plain_fd = find_fn("plainFn");
         assert!(!plain_fd.modifiers.contains(erek_ir::Modifiers::CONCURRENT));
         assert!(!plain_fd.modifiers.contains(erek_ir::Modifiers::SENDABLE));
+    }
+}
+
+#[test]
+fn static_forced_parallel_on_256k_rayon_stacks_matches_sequential_bit_for_bit() {
+    use erek_abc::isa::StaticBytecode as S;
+    use erek_abc::static_builder::{
+        StaticAbcBuilder, StaticLiteralElem, StaticMethodDebugDef, StaticType,
+    };
+
+    let mut b = StaticAbcBuilder::new();
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let glob = b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let src_file = b.intern_string("app.ets");
+    let src_code = b.intern_string("function f(x: int): int { return x + 1; }");
+    let p_name = b.intern_string("x");
+    let proto = b.add_proto(StaticType::I32, &[StaticType::I32]);
+    let proto_str = b.add_proto(StaticType::Reference(str_cls), &[]);
+
+    for idx in 0..10 {
+        let lit = b.add_literal_array(vec![
+            StaticLiteralElem::I32(idx),
+            StaticLiteralElem::BigInt(i64::from(idx) * 1_000_000_000),
+        ]);
+        let m = b.add_method(
+            glob,
+            &format!("compute_{idx}"),
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        b.method_set_body(
+            m,
+            2,
+            1,
+            &[
+                S::LdaConst(Reg(0), lit.entity_id()),
+                S::Lda(Reg(2)),
+                S::Addi(Imm(i64::from(idx + 1))),
+                S::Sta(Reg(1)),
+                S::Lda(Reg(1)),
+                S::Return,
+            ],
+        )
+        .unwrap();
+        b.method_set_debug_info(
+            m,
+            StaticMethodDebugDef {
+                line_start: 10 + idx as u32,
+                source_file: Some(src_file),
+                source_code: Some(src_code),
+                param_names: vec![p_name],
+                lines: vec![(2, 11 + idx as u32)],
+                columns: vec![(0, 4)],
+                locals: Vec::new(),
+            },
+        );
+    }
+
+    let s_hello = b.intern_string("hello-static");
+    let m_str = b.add_method(
+        glob,
+        "greet",
+        proto_str,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_str, 0, 0, &[S::LdaStr(s_hello.entity_id()), S::ReturnObj])
+        .unwrap();
+
+    let bytes = b.finalize().unwrap();
+    let eager = decode(&bytes).unwrap();
+    let lazy = decode_lazy(Arc::from(bytes)).unwrap();
+
+    let seq = super::lift_static_file_with_options(
+        &eager,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .unwrap();
+    assert!(erek_ir::verify_module(&seq).is_ok());
+
+    for n_threads in [1usize, 2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .stack_size(256 * 1024)
+            .build()
+            .unwrap();
+        let (par_eager, par_lazy) = pool.install(|| {
+            (
+                super::static_lift::lift_static_file_forced_parallel(&eager, false).unwrap(),
+                super::lift_file_forced_parallel(&lazy, true).unwrap(),
+            )
+        });
+        assert_eq!(modules_structurally_eq(&seq, &par_eager), Ok(()));
+        assert_eq!(modules_structurally_eq(&seq, &par_lazy), Ok(()));
+        assert_eq!(seq.classes, par_eager.classes);
+        assert_eq!(seq.functions, par_eager.functions);
+        assert_eq!(seq.blocks, par_eager.blocks);
+        assert_eq!(seq.insts, par_eager.insts);
+        assert_eq!(seq.values, par_eager.values);
+        assert_eq!(seq.functions, par_lazy.functions);
+        assert_eq!(seq.insts, par_lazy.insts);
+    }
+}
+
+#[test]
+fn forensic_dynamic_function_kind_none_strips_0xff00_native_and_abstract_bits() {
+    let mut s = StringPool::new();
+    let global_desc = s.get_or_intern("L_GLOBAL;");
+    let fn_0100 = s.get_or_intern("forensicKind0100");
+    let fn_0400 = s.get_or_intern("forensicKind0400");
+    let fn_ff00 = s.get_or_intern("forensicKindFf00");
+
+    let mk_method = |name, raw_bits: u32| Method {
+        name,
+        offset: 0,
+        access_flags: AccessFlags::PUBLIC
+            | AccessFlags::STATIC
+            | AccessFlags::from_bits_retain(raw_bits),
+        function_kind: FileFunctionKind::None,
+        source_lang: FileSourceLang::EcmaScript,
+        is_external: false,
+        return_type: None,
+        arg_types: Vec::new(),
+        body: Some(MethodBody {
+            num_vregs: 0,
+            num_args: 3,
+            code: MethodCode::Decoded(vec![Bytecode::Returnundefined]),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        }),
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    };
+
+    let global_cls = erek_abc::Class {
+        descriptor: global_desc,
+        name: global_desc,
+        access_flags: AccessFlags::PUBLIC,
+        source_lang: FileSourceLang::EcmaScript,
+        source_file: None,
+        is_external: false,
+        super_class: None,
+        interfaces: Vec::new(),
+        methods: vec![
+            mk_method(fn_0100, 0x0100),
+            mk_method(fn_0400, 0x0400),
+            mk_method(fn_ff00, 0xFF00),
+        ],
+        fields: Vec::new(),
+        annotations: Default::default(),
+    };
+
+    let file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings: s,
+        classes: [(global_desc, global_cls)].into_iter().collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    let seq = lift_file_with_options(
+        &file,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .expect("sequential dynamic lift succeeds");
+    assert!(erek_ir::verify_module(&seq).errors.is_empty());
+
+    let par = lift_file_forced_parallel(&file, false).expect("parallel dynamic lift succeeds");
+    assert!(erek_ir::verify_module(&par).errors.is_empty());
+    assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+
+    for fd in &seq.functions {
+        assert!(!fd.is_bodyless());
+        assert!(fd.modifiers.contains(erek_ir::Modifiers::PUBLIC));
+        assert!(fd.modifiers.contains(erek_ir::Modifiers::STATIC));
+        assert!(!fd.modifiers.contains(erek_ir::Modifiers::NATIVE));
+        assert!(!fd.modifiers.contains(erek_ir::Modifiers::ABSTRACT));
+    }
+}
+
+#[test]
+fn static_malformed_literal_arrays_match_sequential_and_forced_parallel_errors() {
+    use erek_abc::isa::{EntityId, StaticBytecode as S, StaticEntityKind};
+    use erek_abc::{
+        LiteralArray, LiteralArrayIdx, LiteralValue, MethodIdx, StaticCodeStorage, StaticEntityRef,
+        StaticMethodCode, StaticMethodEntities, StringId,
+    };
+
+    let build_case = |lit_arrays: Vec<LiteralArray>, with_forensic_stub: bool| -> File {
+        let mut s = StringPool::new();
+        let cls_desc = s.get_or_intern("LETSGLOBAL;");
+        let m_name = s.get_or_intern("entry");
+        let ext_cls = s.get_or_intern("Lcom/forensic/Ext;");
+        let ext_fn = s.get_or_intern("hook");
+
+        let mut ents = StaticMethodEntities::new();
+        ents.insert(
+            (StaticEntityKind::LiteralarrayId, 0),
+            StaticEntityRef::LiteralArray(LiteralArrayIdx(0)),
+        );
+        let mut insns = vec![S::LdaConst(Reg(0), EntityId(0))];
+        if with_forensic_stub {
+            ents.insert(
+                (StaticEntityKind::MethodId, 1),
+                StaticEntityRef::ExternalMethod {
+                    class: ext_cls,
+                    name: ext_fn,
+                    source_offset: 0x5000,
+                },
+            );
+            insns.push(S::CallShort(EntityId(1), Reg(0), Reg(0)));
+        }
+        insns.push(S::ReturnVoid);
+
+        let cls = erek_abc::Class {
+            descriptor: cls_desc,
+            name: cls_desc,
+            access_flags: AccessFlags::PUBLIC,
+            source_lang: FileSourceLang::ArkTs,
+            source_file: None,
+            is_external: false,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: vec![Method {
+                name: m_name,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+                function_kind: FileFunctionKind::None,
+                source_lang: FileSourceLang::ArkTs,
+                is_external: false,
+                return_type: Some(Type::Void),
+                arg_types: Vec::new(),
+                body: Some(MethodBody {
+                    num_vregs: 1,
+                    num_args: 0,
+                    code: MethodCode::Static(StaticMethodCode {
+                        storage: StaticCodeStorage::Decoded(insns),
+                        entities: ents,
+                    }),
+                    entities: MethodEntities::new(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            }],
+            fields: Vec::new(),
+            annotations: Default::default(),
+        };
+
+        File {
+            version: Version::new(0, 0, 0, 7),
+            checksum: 0,
+            size: 0,
+            file_type: FileType::Static,
+            strings: s,
+            classes: [(cls_desc, cls)].into_iter().collect(),
+            literal_arrays: lit_arrays,
+            literal_array_header_offsets: Vec::new(),
+        }
+    };
+
+    let cases: Vec<(File, &str)> = vec![
+        (build_case(Vec::new(), false), "root out-of-range"),
+        (
+            build_case(
+                vec![LiteralArray {
+                    source_offset: None,
+                    values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(7))],
+                }],
+                false,
+            ),
+            "nested out-of-range",
+        ),
+        (
+            build_case(
+                vec![LiteralArray {
+                    source_offset: None,
+                    values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(0))],
+                }],
+                false,
+            ),
+            "direct self-cycle",
+        ),
+        (
+            build_case(
+                vec![
+                    LiteralArray {
+                        source_offset: None,
+                        values: vec![LiteralValue::LiteralBufferIndex(LiteralArrayIdx(1))],
+                    },
+                    LiteralArray {
+                        source_offset: None,
+                        values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(0))],
+                    },
+                ],
+                false,
+            ),
+            "nested 2-node cycle",
+        ),
+        (
+            build_case(
+                vec![LiteralArray {
+                    source_offset: None,
+                    values: vec![LiteralValue::String(StringId::new(999))],
+                }],
+                false,
+            ),
+            "dangling string id",
+        ),
+        (
+            build_case(
+                vec![LiteralArray {
+                    source_offset: None,
+                    values: vec![LiteralValue::ArrayString(vec![
+                        StringId::new(0),
+                        StringId::new(888),
+                    ])],
+                }],
+                false,
+            ),
+            "dangling array-string id",
+        ),
+        (
+            build_case(
+                vec![LiteralArray {
+                    source_offset: None,
+                    values: vec![LiteralValue::Method(MethodIdx(1))],
+                }],
+                true,
+            ),
+            "out-of-bounds method idx must not alias forensic stub",
+        ),
+    ];
+
+    for (file, label) in &cases {
+        let seq_err = super::lift_static_file_with_options(
+            file,
+            &LiftOptions {
+                retain_tail_capacity: false,
+                parallel: false,
+            },
+        )
+        .expect_err(label);
+        let par_err =
+            super::static_lift::lift_static_file_forced_parallel(file, false).expect_err(label);
+        assert_eq!(
+            std::mem::discriminant(&seq_err),
+            std::mem::discriminant(&par_err),
+            "mismatch on {label}: seq={seq_err:?}, par={par_err:?}"
+        );
+        assert_eq!(
+            seq_err.to_string(),
+            par_err.to_string(),
+            "error payload mismatch on {label}"
+        );
+    }
+}
+
+#[test]
+fn translate_method_modifiers_maps_fast_and_critical_native_only_on_static_dialect() {
+    let mut s = StringPool::new();
+    let fn_fast = s.get_or_intern("aniQuickFn");
+    let fn_crit = s.get_or_intern("aniDirectFn");
+
+    let mk_method = |name, flags: AccessFlags| Method {
+        name,
+        offset: 0,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC | flags,
+        function_kind: FileFunctionKind::None,
+        source_lang: FileSourceLang::ArkTs,
+        is_external: false,
+        return_type: Some(Type::Void),
+        arg_types: Vec::new(),
+        body: None,
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    };
+
+    let m_fast = mk_method(fn_fast, AccessFlags::FAST_NATIVE);
+    let m_crit = mk_method(fn_crit, AccessFlags::CRITICAL_NATIVE);
+
+    let static_file = File {
+        version: Version::new(0, 0, 0, 7),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Static,
+        strings: s.clone(),
+        classes: Default::default(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+    let dynamic_file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings: s,
+        classes: Default::default(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    for m in [&m_fast, &m_crit] {
+        let static_mods = super::metadata::translate_method_modifiers(&static_file, m);
+        assert!(static_mods.contains(erek_ir::Modifiers::NATIVE));
+        let dyn_mods = super::metadata::translate_method_modifiers(&dynamic_file, m);
+        assert!(!dyn_mods.contains(erek_ir::Modifiers::NATIVE));
     }
 }

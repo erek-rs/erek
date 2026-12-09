@@ -1,0 +1,2865 @@
+//! Hermetic L1 integration tests for the ArkTS 1.2 (`static_core`,
+//! `Dialect::Static`, `0.0.0.6`–`0.1.0.7`) Braun SSA lifter (`#66`).
+//!
+//! Exercises:
+//! 1. OOP class hierarchy, interfaces, `abstract` & `native` bodyless methods
+//!    (`!is_external()`, `is_bodyless()`), `ETSGLOBAL` (`ClassRole::Global`,
+//!    `FuncRole::ModuleInit`) vs. normal `<cctor>` (`FuncRole::ClassStaticInit`)
+//!    & `<ctor>` (`FunctionKind::Constructor`), `%%get-*` / `%%set-*` accessors,
+//!    `Larkruntime/annotation/Async;`, fields with typed initializers, 4-bucket
+//!    annotations, external `etsstdlib` calls/fields, array & primitive
+//!    `lda.type` pseudo-classes, and forensic `ExternalMethod` / `ExternalField`
+//!    stubs.
+//! 2. `FrameAbi` `H = 0` (`static`) vs. `H = 1` (`params[0] = this`),
+//!    `initobj.{short,long,range}` → `NewObject` + `<ctor>` `CallStatic`,
+//!    `call*` / `call.acc*` / `call.virt*` / `call.virt.acc*` `id_shift`
+//!    trimming (including `0`-vreg/`0`-arg `v0` padding), and non-commutative
+//!    `isa.yaml` operand orders (`acc - v`, `acc / v`, `acc < v`, `stobj.v`,
+//!    `ldarr*`/`starr*`, `any.*`).
+//! 3. Exhaustive end-to-end coverage of **all `308` `StaticBytecode` mnemonics**
+//!    through `StaticAbcBuilder` → `decode` / `decode_lazy` → `lift_static_file`
+//!    → `verify_module`.
+//! 4. Typed `TryRegion`s (`Catch { type_class: Some(_) }` + `.catchall`),
+//!    handler-live register pre-write block splitting (`R2-C1`), static `Op::Phi`
+//!    type propagation, and `DebugData` (`source_file`, `source_code`,
+//!    `line_table`, `column_table`, `local_names`, `param_names`).
+//! 5. Parallel vs. sequential `N20` bit-exact structural identity, untrusted
+//!    malformed `LiftError` guards (`CyclicClassHierarchy`, `NoBody`,
+//!    `BodylessMethodHasBody`, `StaticArgCountMismatch`, `FieldStaticMismatch`,
+//!    `InvalidStaticCallTarget`, `InvalidRegister`, bounds errors), and a
+//!    `256 KiB`-stack `2,200`-block chained-branch deep-CFG test.
+
+use std::sync::Arc;
+
+use erek_abc::isa::{EntityId, Imm, Label, Reg, StaticBytecode as S, StaticEntityKind, Version};
+use erek_abc::static_builder::{
+    StaticAbcBuilder, StaticAnnotationElem, StaticAnnotationValue, StaticCatchDef,
+    StaticDebugLocalDef, StaticFieldInit, StaticLiteralElem, StaticMethodDebugDef, StaticTryDef,
+    StaticType, StaticTypedArray,
+};
+use erek_abc::{
+    AccessFlags, CatchBlock, Class, Field, File, FileType, LiteralArray, LiteralArrayIdx,
+    LiteralValue, Method, MethodBody, MethodCode, SourceLang as AbcSourceLang, StaticCodeStorage,
+    StaticEntityRef, StaticMethodCode, StaticMethodEntities, StringPool, TryBlock, Type, decode,
+    decode_lazy,
+};
+use erek_abc_ir::{
+    LiftError, LiftOptions, lift_file, lift_file_with_options, lift_static_file,
+    lift_static_file_with_options,
+};
+use erek_ir::op::{
+    CallKind, CmpOp, EtsAsyncKind, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
+    StaticScalarTy,
+};
+use erek_ir::verify::verify_module;
+use erek_ir::{
+    ClassRole, Const, Dialect, FrameAbi, FuncId, FuncRole, FunctionKind, Modifiers, Op, StaticTy,
+    Ty, modules_structurally_eq,
+};
+
+fn find_class_id(ir: &erek_ir::Module, desc: &str) -> erek_ir::ClassId {
+    ir.classes
+        .iter()
+        .enumerate()
+        .find(|(_, c)| ir.sym.resolve(c.descriptor) == Some(desc))
+        .map(|(i, _)| erek_ir::ClassId::new(i as u32))
+        .unwrap_or_else(|| panic!("missing class {desc}"))
+}
+
+fn find_func<'a>(
+    ir: &'a erek_ir::Module,
+    class_desc: &str,
+    name: &str,
+) -> (FuncId, &'a erek_ir::FunctionData) {
+    let cid = find_class_id(ir, class_desc);
+    ir.functions
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.class_id == cid && ir.sym.resolve(f.name) == Some(name))
+        .map(|(i, f)| (FuncId::new(i as u32), f))
+        .unwrap_or_else(|| panic!("missing function {class_desc}::{name}"))
+}
+
+#[test]
+fn static_oop_hierarchy_modifiers_fields_annotations_and_frame_abi() {
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let console_cls = b.add_external_class("Lstd/core/Console;");
+    let async_ann_cls = b.add_external_class("Larkruntime/annotation/Async;");
+    let custom_ann_cls = b.add_class(
+        "Lcom/example/Component;",
+        AccessFlags::PUBLIC | AccessFlags::ANNOTATION,
+    );
+
+    let iface_cls = b.add_class(
+        "Lcom/example/ISerializable;",
+        AccessFlags::PUBLIC | AccessFlags::INTERFACE | AccessFlags::ABSTRACT,
+    );
+    let base_cls = b.add_class(
+        "Lcom/example/BaseModel;",
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    b.class_set_super(base_cls, obj_cls);
+    b.class_add_interface(base_cls, iface_cls);
+
+    let user_cls = b.add_class(
+        "Lcom/example/UserModel;",
+        AccessFlags::PUBLIC | AccessFlags::FINAL,
+    );
+    b.class_set_super(user_cls, base_cls);
+    let sf = b.intern_string("UserModel.ets");
+    b.class_set_source_file(user_cls, sf);
+
+    let glob_cls = b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+    b.add_exported_class(glob_cls);
+    b.set_export_metadata(vec![0x11, 0x22, 0x33]);
+
+    let arr_i32_cls = b.add_region_only_external_class("[I");
+
+    // Annotations across all 4 retention buckets
+    let k_tag = b.intern_string("tag");
+    let v_tag = b.intern_string("user-card");
+    let ann_ct = b.add_annotation(
+        custom_ann_cls,
+        vec![StaticAnnotationElem {
+            name: k_tag,
+            value: StaticAnnotationValue::String(v_tag),
+        }],
+    );
+    let ann_async = b.add_annotation(async_ann_cls, Vec::new());
+    b.class_add_annotation(user_cls, ann_ct);
+    b.class_add_runtime_annotation(user_cls, ann_ct);
+    b.class_add_type_annotation(user_cls, ann_ct);
+    b.class_add_runtime_type_annotation(user_cls, ann_ct);
+
+    // Fields with all static initializer varieties + modifiers
+    let lit_arr = b.add_typed_literal_array(StaticTypedArray::I32(vec![10, 20, 30]));
+    let s_default = b.intern_string("anon");
+    let _f_bool = b.add_field(
+        glob_cls,
+        "ENABLED",
+        StaticType::Bool,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::FINAL,
+        Some(StaticFieldInit::I32(1)),
+    );
+    let _f_i32 = b.add_field(
+        glob_cls,
+        "MAX_RETRIES",
+        StaticType::I32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::FINAL,
+        Some(StaticFieldInit::I32(-7)),
+    );
+    let _f_i64 = b.add_field(
+        glob_cls,
+        "EPOCH_MS",
+        StaticType::I64,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::I64(1_700_000_000_000)),
+    );
+    let _f_u64 = b.add_field(
+        glob_cls,
+        "MASK64",
+        StaticType::U64,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::VOLATILE,
+        Some(StaticFieldInit::U64(0xDEAD_BEEF_CAFE_BABEu64)),
+    );
+    let _f_f32 = b.add_field(
+        glob_cls,
+        "RATIO32",
+        StaticType::F32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::F32(1.5)),
+    );
+    let _f_f64 = b.add_field(
+        glob_cls,
+        "PI",
+        StaticType::F64,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::F64(3.125)),
+    );
+    let _f_str = b.add_field(
+        glob_cls,
+        "DEFAULT_NAME",
+        StaticType::Reference(str_cls),
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::FINAL,
+        Some(StaticFieldInit::String(s_default)),
+    );
+    let _f_arr = b.add_field(
+        glob_cls,
+        "SEEDS",
+        StaticType::Reference(arr_i32_cls),
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::LiteralArray(lit_arr)),
+    );
+    let f_ext_out = b.add_external_field(
+        console_cls,
+        "out",
+        StaticType::Reference(console_cls),
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+
+    let f_age = b.add_field(user_cls, "age", StaticType::I32, AccessFlags::PRIVATE, None);
+    b.field_add_annotation(f_age, ann_ct);
+
+    // Prototypes
+    let p_void = b.add_proto(StaticType::Void, &[]);
+    let p_str = b.add_proto(StaticType::Reference(str_cls), &[]);
+    let p_i32 = b.add_proto(StaticType::I32, &[]);
+    let p_set_i32 = b.add_proto(StaticType::Void, &[StaticType::I32]);
+    let p_ctor_base = b.add_proto(StaticType::Void, &[]);
+    let p_ctor_user = b.add_proto(StaticType::Void, &[StaticType::I32]);
+    let p_ext_log = b.add_proto(StaticType::Void, &[StaticType::I32]);
+
+    // External method on `Lstd/core/Console;`
+    let m_console_log = b.add_external_method(console_cls, "log", p_ext_log, AccessFlags::PUBLIC);
+
+    // Interface abstract method (`!is_external()`, `is_bodyless()`)
+    let _m_iface_ser = b.add_method(
+        iface_cls,
+        "serialize",
+        p_str,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+
+    // Base class: `<ctor>`, `abstract` method, and `native` ANI method
+    let m_base_ctor = b.add_method(
+        base_cls,
+        "<ctor>",
+        p_ctor_base,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_base_ctor, 0, 1, &[S::ReturnVoid])
+        .unwrap();
+    let _m_base_abs = b.add_method(
+        base_cls,
+        "kindCode",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    let _m_base_native = b.add_method(
+        base_cls,
+        "nativeHash",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::NATIVE,
+    );
+
+    // UserModel: `<cctor>`, `<ctor>` calling `super.<ctor>`, `%%get-age`, `%%set-age`,
+    // `kindCode` override, and `@Async` method
+    let m_user_cctor = b.add_method(
+        user_cls,
+        "<cctor>",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_user_cctor, 0, 0, &[S::ReturnVoid])
+        .unwrap();
+
+    let m_user_ctor = b.add_method(
+        user_cls,
+        "<ctor>",
+        p_ctor_user,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    // num_vregs = 0, num_args = 2 (`v0 = this`, `v1 = age`)
+    b.method_set_body(
+        m_user_ctor,
+        0,
+        2,
+        &[
+            S::CallShort(m_base_ctor.entity_id(), Reg(0), Reg(0)),
+            S::StobjV(Reg(1), Reg(0), f_age.entity_id()),
+            S::ReturnVoid,
+        ],
+    )
+    .unwrap();
+
+    let m_get_age = b.add_method(user_cls, "%%get-age", p_i32, AccessFlags::PUBLIC);
+    b.method_set_body(
+        m_get_age,
+        0,
+        1,
+        &[S::Ldobj(Reg(0), f_age.entity_id()), S::Return],
+    )
+    .unwrap();
+
+    let m_set_age = b.add_method(user_cls, "%%set-age", p_set_i32, AccessFlags::PUBLIC);
+    b.method_set_body(
+        m_set_age,
+        0,
+        2,
+        &[
+            S::Lda(Reg(1)),
+            S::Stobj(Reg(0), f_age.entity_id()),
+            S::ReturnVoid,
+        ],
+    )
+    .unwrap();
+
+    let m_async_ann = b.add_method(
+        user_cls,
+        "fetchProfile",
+        p_str,
+        AccessFlags::PUBLIC | AccessFlags::SYNTHETIC,
+    );
+    b.method_add_runtime_annotation(m_async_ann, ann_async);
+    b.method_set_body(
+        m_async_ann,
+        0,
+        1,
+        &[S::LdaStr(s_default.entity_id()), S::ReturnObj],
+    )
+    .unwrap();
+
+    // ETSGLOBAL: `<cctor>` (`FuncRole::ModuleInit`) and `entry` using `initobj.short` + `call.virt`
+    let m_glob_cctor = b.add_method(
+        glob_cls,
+        "<cctor>",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_glob_cctor, 0, 0, &[S::ReturnVoid])
+        .unwrap();
+
+    let m_entry = b.add_method(
+        glob_cls,
+        "entry",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_entry,
+        3,
+        0,
+        &[
+            S::Movi(Reg(0), Imm(42)),
+            S::InitobjShort(m_user_ctor.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(1)),
+            S::CallVirtShort(m_get_age.entity_id(), Reg(1), Reg(0)),
+            S::Sta(Reg(2)),
+            S::LdstaticObj(f_ext_out.entity_id()),
+            S::StaObj(Reg(0)),
+            S::CallVirtShort(m_console_log.entity_id(), Reg(0), Reg(2)),
+            S::Lda(Reg(2)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    let bytes = b.finalize().unwrap();
+    for decoded in [
+        decode(&bytes).unwrap(),
+        decode_lazy(Arc::from(bytes)).unwrap(),
+    ] {
+        let ir = lift_file(&decoded).expect("lift_file auto-routes Dialect::Static");
+        let report = verify_module(&ir);
+        assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+        assert_eq!(ir.dialect, Dialect::StaticArkTS);
+
+        // Class roles & hierarchy
+        let glob_cid = find_class_id(&ir, "Lcom/example/ETSGLOBAL;");
+        let user_cid = find_class_id(&ir, "Lcom/example/UserModel;");
+        let base_cid = find_class_id(&ir, "Lcom/example/BaseModel;");
+        let iface_cid = find_class_id(&ir, "Lcom/example/ISerializable;");
+        let obj_cid = find_class_id(&ir, "Lstd/core/Object;");
+        let arr_cid = find_class_id(&ir, "[I");
+
+        assert_eq!(ir.classes[glob_cid.index()].role, ClassRole::Global);
+        assert_eq!(ir.classes[user_cid.index()].role, ClassRole::Normal);
+        assert_eq!(ir.classes[user_cid.index()].super_class, Some(base_cid));
+        assert_eq!(ir.classes[base_cid.index()].super_class, Some(obj_cid));
+        assert_eq!(ir.classes[base_cid.index()].interfaces, vec![iface_cid]);
+        assert!(
+            ir.classes[obj_cid.index()]
+                .modifiers
+                .contains(Modifiers::EXTERNAL)
+        );
+        assert!(
+            ir.classes[arr_cid.index()]
+                .modifiers
+                .contains(Modifiers::EXTERNAL)
+        );
+        assert_eq!(ir.classes[user_cid.index()].annotations.len(), 4);
+
+        // Field modifiers & typed initializers
+        let glob_fields = &ir.classes[glob_cid.index()].fields;
+        assert_eq!(glob_fields.len(), 8);
+        assert!(
+            glob_fields[0]
+                .modifiers
+                .contains(Modifiers::STATIC | Modifiers::FINAL | Modifiers::READONLY)
+        );
+        assert_eq!(
+            ir.consts.get(glob_fields[0].initial_value.unwrap()),
+            Some(&Const::Bool(true))
+        );
+        assert_eq!(
+            ir.consts.get(glob_fields[1].initial_value.unwrap()),
+            Some(&Const::Int32((-7i32) as u32))
+        );
+        assert_eq!(
+            ir.consts.get(glob_fields[2].initial_value.unwrap()),
+            Some(&Const::Int64(1_700_000_000_000))
+        );
+        assert!(glob_fields[3].modifiers.contains(Modifiers::VOLATILE));
+        assert_eq!(
+            ir.consts.get(glob_fields[3].initial_value.unwrap()),
+            Some(&Const::UInt64(0xDEAD_BEEF_CAFE_BABEu64))
+        );
+
+        // Method roles, kinds, bodyless flags, and FrameAbi (`H = 0` vs `H = 1`)
+        let (_, glob_cctor) = find_func(&ir, "Lcom/example/ETSGLOBAL;", "<cctor>");
+        assert_eq!(glob_cctor.role, FuncRole::ModuleInit);
+        assert_eq!(glob_cctor.kind, FunctionKind::Function);
+        assert_eq!(glob_cctor.frame_abi, FrameAbi::for_static_arkts(true));
+        assert!(glob_cctor.params.is_empty());
+
+        let (_, user_cctor) = find_func(&ir, "Lcom/example/UserModel;", "<cctor>");
+        assert_eq!(user_cctor.role, FuncRole::ClassStaticInit);
+        assert_eq!(user_cctor.kind, FunctionKind::Function);
+
+        let (user_ctor_fid, user_ctor) = find_func(&ir, "Lcom/example/UserModel;", "<ctor>");
+        assert_eq!(user_ctor.kind, FunctionKind::Constructor);
+        assert_eq!(user_ctor.frame_abi, FrameAbi::for_static_arkts(false));
+        assert_eq!(user_ctor.params.len(), 2);
+        assert_eq!(
+            ir.values[user_ctor.params[0].index()].ty,
+            Ty::Static(StaticTy::Reference(user_cid))
+        );
+        assert_eq!(
+            ir.values[user_ctor.params[1].index()].ty,
+            Ty::Static(StaticTy::I32)
+        );
+
+        let (_, ser_fn) = find_func(&ir, "Lcom/example/ISerializable;", "serialize");
+        assert!(ser_fn.modifiers.contains(Modifiers::ABSTRACT));
+        assert!(!ser_fn.is_external());
+        assert!(ser_fn.is_bodyless());
+        assert!(ser_fn.blocks.is_empty());
+        assert_eq!(ser_fn.params.len(), 1); // `this` receiver on abstract instance method
+
+        let (_, nat_fn) = find_func(&ir, "Lcom/example/BaseModel;", "nativeHash");
+        assert!(nat_fn.modifiers.contains(Modifiers::NATIVE));
+        assert!(!nat_fn.is_external());
+        assert!(nat_fn.is_bodyless());
+        assert!(nat_fn.blocks.is_empty());
+
+        let (_, ext_log) = find_func(&ir, "Lstd/core/Console;", "log");
+        assert!(ext_log.is_external());
+        assert!(ext_log.is_bodyless());
+        assert_eq!(ext_log.params.len(), 2); // `this` + `i32`
+
+        let (_, getter_fn) = find_func(&ir, "Lcom/example/UserModel;", "%%get-age");
+        assert_eq!(getter_fn.kind, FunctionKind::Getter);
+        let (_, setter_fn) = find_func(&ir, "Lcom/example/UserModel;", "%%set-age");
+        assert_eq!(setter_fn.kind, FunctionKind::Setter);
+        let (_, async_fn) = find_func(&ir, "Lcom/example/UserModel;", "fetchProfile");
+        assert_eq!(async_fn.kind, FunctionKind::Async);
+        assert!(async_fn.modifiers.contains(Modifiers::SYNTHETIC));
+
+        // Verify `initobj.short` decomposed into `NewObject` + `CallStatic(<ctor>, [obj, arg0])`
+        let (_, entry_fn) = find_func(&ir, "Lcom/example/ETSGLOBAL;", "entry");
+        let entry_ops: Vec<&Op> = entry_fn
+            .blocks
+            .iter()
+            .flat_map(|&bb| &ir.blocks[bb.index()].insts)
+            .map(|&iid| &ir.insts[iid.index()].op)
+            .collect();
+        assert!(
+            entry_ops
+                .iter()
+                .any(|op| matches!(op, Op::NewObject { class } if *class == user_cid))
+        );
+        assert!(entry_ops.iter().any(
+            |op| matches!(op, Op::CallStatic { callee, args } if *callee == user_ctor_fid && args.len() == 2)
+        ));
+    }
+}
+
+#[test]
+fn non_commutative_operand_orders_and_call_acc_id_shift_match_isa_yaml() {
+    let mut b = StaticAbcBuilder::new();
+    let box_cls = b.add_class("Lcom/example/Box;", AccessFlags::PUBLIC);
+    let glob = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+    let arr_i32 = b.add_region_only_external_class("[I");
+    let f_val = b.add_field(box_cls, "val", StaticType::I32, AccessFlags::PUBLIC, None);
+
+    let p_ctor0 = b.add_proto(StaticType::Void, &[]);
+    let p_two_i32 = b.add_proto(StaticType::I32, &[StaticType::I32, StaticType::I32]);
+    let p_three_i32 = b.add_proto(
+        StaticType::I32,
+        &[StaticType::I32, StaticType::I32, StaticType::I32],
+    );
+    let p_virt2 = b.add_proto(StaticType::I32, &[StaticType::I32, StaticType::I32]);
+    let p_arr_op = b.add_proto(
+        StaticType::I32,
+        &[
+            StaticType::Reference(arr_i32),
+            StaticType::I32,
+            StaticType::I32,
+        ],
+    );
+
+    // 0-vreg, 1-arg (`this`) `<ctor>` + 0-vreg, 0-arg static method exercising `id_shift` `v0` padding!
+    let m_ctor0 = b.add_method(
+        box_cls,
+        "<ctor>",
+        p_ctor0,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_ctor0, 0, 1, &[S::ReturnVoid]).unwrap();
+
+    let p_zero = b.add_proto(StaticType::Reference(box_cls), &[]);
+    let m_zero_frame = b.add_method(
+        glob,
+        "zeroFrameInit",
+        p_zero,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    // `num_vregs = 0, num_args = 0` (`frame_limit = 0`), yet `InitobjShort` pads `Reg(0), Reg(0)`!
+    b.method_set_body(
+        m_zero_frame,
+        0,
+        0,
+        &[
+            S::InitobjShort(m_ctor0.entity_id(), Reg(0), Reg(0)),
+            S::ReturnObj,
+        ],
+    )
+    .unwrap();
+
+    // `subOrder(a: i32, b: i32): i32` => `lda a; sub2 b` MUST lift as `lhs = a, rhs = b` (`acc - v`)
+    let m_sub = b.add_method(
+        glob,
+        "subOrder",
+        p_two_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_sub, 0, 2, &[S::Lda(Reg(0)), S::Sub2(Reg(1)), S::Return])
+        .unwrap();
+
+    // `cmpAndJumpOrder(a: i32, b: i32): i32` => `lda a; jlt b, taken` MUST compare `lhs = a < rhs = b`
+    let m_jmp = b.add_method(
+        glob,
+        "cmpAndJumpOrder",
+        p_two_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_jmp,
+        0,
+        2,
+        &[
+            S::Lda(Reg(0)),
+            S::Jlt(Reg(1), Label(4)),
+            S::Ldai(Imm(0)),
+            S::Return,
+            S::Ldai(Imm(1)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    // `virtCompute(this, x: i32, y: i32): i32`
+    let m_virt = b.add_method(box_cls, "virtCompute", p_virt2, AccessFlags::PUBLIC);
+    b.method_set_body(
+        m_virt,
+        0,
+        3,
+        &[
+            S::StobjV(Reg(1), Reg(0), f_val.entity_id()), // v0.val = v1 (`v1 = val, v2 = obj`)
+            S::Ldobj(Reg(0), f_val.entity_id()),
+            S::Sub2(Reg(2)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    // `callAccSplice(a: i32, b: i32, c: i32): i32`
+    let m_helper3 = b.add_method(
+        glob,
+        "helper3",
+        p_three_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_helper3, 0, 3, &[S::Lda(Reg(1)), S::Return])
+        .unwrap();
+
+    let m_splice = b.add_method(
+        glob,
+        "callAccSplice",
+        p_three_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    // `num_vregs = 1, num_args = 3` (`v1 = a, v2 = b, v3 = c`)
+    b.method_set_body(
+        m_splice,
+        1,
+        3,
+        &[
+            // `acc = b (v2)`, `CallAcc(helper3, v1, v3, v0_unused, imm=1)` -> `[a, b, c]`
+            S::Lda(Reg(2)),
+            S::CallAcc(m_helper3.entity_id(), Reg(1), Reg(3), Reg(0), Imm(1)),
+            S::Sta(Reg(0)),
+            // `InitobjRange(Box.<ctor>, v0)` (`0` explicit args), then `CallVirtAcc(virtCompute, box, c, unused, pos=1)` with `acc = a` -> `receiver = box, args = [a, c]`
+            S::InitobjRange(m_ctor0.entity_id(), Reg(0)),
+            S::StaObj(Reg(0)),
+            S::Lda(Reg(1)),
+            S::CallVirtAcc(m_virt.entity_id(), Reg(0), Reg(3), Reg(0), Imm(1)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    // `arrOrder(arr: i32[], idx: i32, val: i32): i32`
+    let m_arr = b.add_method(
+        glob,
+        "arrOrder",
+        p_arr_op,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_arr,
+        0,
+        3,
+        &[
+            S::Lda(Reg(2)),           // acc = val
+            S::Starr(Reg(0), Reg(1)), // arr[idx] = acc
+            S::Lda(Reg(1)),           // acc = idx
+            S::Ldarr(Reg(0)),         // acc = arr[acc]
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    let bytes = b.finalize().unwrap();
+    let decoded = decode(&bytes).unwrap();
+    let ir = lift_static_file(&decoded).unwrap();
+    assert!(verify_module(&ir).is_ok());
+
+    // 1. Check `subOrder`: `lhs == params[0]`, `rhs == params[1]`
+    let (_, sub_fn) = find_func(&ir, "LETSGLOBAL;", "subOrder");
+    let sub_bb = sub_fn.blocks[0];
+    let sub_inst = &ir.insts[ir.blocks[sub_bb.index()].insts[0].index()];
+    assert_eq!(
+        sub_inst.op,
+        Op::StaticBinary {
+            op: StaticBinOp::Sub,
+            ty: StaticScalarTy::I32,
+            lhs: sub_fn.params[0],
+            rhs: sub_fn.params[1],
+        }
+    );
+
+    // 2. Check `cmpAndJumpOrder`: `StaticCompare(Lt, I32, lhs: params[0], rhs: params[1])`
+    let (_, jmp_fn) = find_func(&ir, "LETSGLOBAL;", "cmpAndJumpOrder");
+    let jmp_bb = jmp_fn.blocks[0];
+    let cmp_inst = &ir.insts[ir.blocks[jmp_bb.index()].insts[0].index()];
+    assert_eq!(
+        cmp_inst.op,
+        Op::StaticCompare {
+            op: StaticCmpOp::Lt,
+            ty: StaticCmpTy::I32,
+            lhs: jmp_fn.params[0],
+            rhs: jmp_fn.params[1],
+        }
+    );
+
+    // 3. Check `virtCompute`: `StobjV(v1, v0)` -> `StoreField { obj: params[0], val: params[1], .. }`
+    let (_, virt_fn) = find_func(&ir, "Lcom/example/Box;", "virtCompute");
+    let virt_bb = virt_fn.blocks[0];
+    match &ir.insts[ir.blocks[virt_bb.index()].insts[0].index()].op {
+        Op::StoreField { obj, val, .. } => {
+            assert_eq!(*obj, virt_fn.params[0]);
+            assert_eq!(*val, virt_fn.params[1]);
+        }
+        other => panic!("expected StoreField, got {other:?}"),
+    }
+
+    // 4. Check `callAccSplice`: `CallStatic` args == `[p0, p1, p2]`, `CallVirt` args == `[p0, p2]`
+    let (helper_fid, _) = find_func(&ir, "LETSGLOBAL;", "helper3");
+    let (_, splice_fn) = find_func(&ir, "LETSGLOBAL;", "callAccSplice");
+    let splice_ops: Vec<&Op> = splice_fn
+        .blocks
+        .iter()
+        .flat_map(|&bb| &ir.blocks[bb.index()].insts)
+        .map(|&iid| &ir.insts[iid.index()].op)
+        .collect();
+    assert!(splice_ops.iter().any(|op| matches!(
+        op,
+        Op::CallStatic { callee, args }
+            if *callee == helper_fid
+                && args.as_ref() == [splice_fn.params[0], splice_fn.params[1], splice_fn.params[2]]
+    )));
+    assert!(splice_ops.iter().any(|op| matches!(
+        op,
+        Op::CallVirt { args, .. }
+            if args.as_ref() == [splice_fn.params[0], splice_fn.params[2]]
+    )));
+
+    // 5. Check `arrOrder`: `StoreElem { arr: p0, idx: p1, val: p2 }`, `LoadElem { arr: p0, idx: p1 }`
+    let (_, arr_fn) = find_func(&ir, "LETSGLOBAL;", "arrOrder");
+    let arr_bb = arr_fn.blocks[0];
+    assert_eq!(
+        ir.insts[ir.blocks[arr_bb.index()].insts[0].index()].op,
+        Op::StoreElem {
+            arr: arr_fn.params[0],
+            idx: arr_fn.params[1],
+            val: arr_fn.params[2],
+            elem_ty: StaticElemTy::I32,
+        }
+    );
+    assert_eq!(
+        ir.insts[ir.blocks[arr_bb.index()].insts[1].index()].op,
+        Op::LoadElem {
+            arr: arr_fn.params[0],
+            idx: arr_fn.params[1],
+            elem_ty: StaticElemTy::I32,
+        }
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end ISA matrix exercising all 308 StaticBytecode mnemonics into verified SSA IR"
+)]
+fn exhaustive_all_308_static_bytecodes_lift_and_verify() {
+    let mut b = StaticAbcBuilder::new();
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let cls_cls = b.add_external_class("Lstd/core/Class;");
+    let prom_cls = b.add_external_class("Lstd/core/Promise;");
+    let err_cls = b.add_external_class("Lstd/core/Error;");
+
+    let arr_u1 = b.add_region_only_external_class("[Z");
+    let arr_i8 = b.add_region_only_external_class("[B");
+    let arr_u8 = b.add_region_only_external_class("[H");
+    let arr_i16 = b.add_region_only_external_class("[S");
+    let arr_u16 = b.add_region_only_external_class("[C");
+    let arr_i32 = b.add_region_only_external_class("[I");
+    let arr_u32 = b.add_region_only_external_class("[U");
+    let arr_i64 = b.add_region_only_external_class("[J");
+    let arr_u64 = b.add_region_only_external_class("[Q");
+    let arr_f32 = b.add_region_only_external_class("[F");
+    let arr_f64 = b.add_region_only_external_class("[D");
+    let arr_str = b.add_region_only_external_class("[Lstd/core/String;");
+    let arr_2d = b.add_region_only_external_class("[[D");
+    let _ = cls_cls;
+
+    let item_cls = b.add_class("Lcom/example/Item;", AccessFlags::PUBLIC);
+    b.class_set_super(item_cls, obj_cls);
+    let glob = b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+
+    let f_i32 = b.add_field(item_cls, "f32v", StaticType::I32, AccessFlags::PUBLIC, None);
+    let f_i64 = b.add_field(item_cls, "f64v", StaticType::I64, AccessFlags::PUBLIC, None);
+    let f_obj = b.add_field(
+        item_cls,
+        "fobj",
+        StaticType::Reference(str_cls),
+        AccessFlags::PUBLIC,
+        None,
+    );
+    let sf_i32 = b.add_field(
+        glob,
+        "sf32",
+        StaticType::I32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        None,
+    );
+    let sf_i64 = b.add_field(
+        glob,
+        "sf64",
+        StaticType::I64,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        None,
+    );
+    let sf_obj = b.add_field(
+        glob,
+        "sfobj",
+        StaticType::Reference(str_cls),
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        None,
+    );
+
+    let s_lit = b.intern_string("arkts-1.2");
+    let s_prop = b.intern_string("dynProp");
+    let s_meth = b.intern_string("dynMethod");
+    let la = b.add_literal_array(vec![StaticLiteralElem::I32(1), StaticLiteralElem::I32(2)]);
+
+    let _p_void = b.add_proto(StaticType::Void, &[]);
+    let p_i32 = b.add_proto(StaticType::I32, &[]);
+    let p_i64 = b.add_proto(StaticType::I64, &[]);
+    let p_obj = b.add_proto(StaticType::Reference(obj_cls), &[]);
+    let p_prom = b.add_proto(StaticType::Reference(prom_cls), &[StaticType::Tagged]);
+    let p_any = b.add_proto(
+        StaticType::Tagged,
+        &[StaticType::Tagged, StaticType::Tagged],
+    );
+
+    let p_ctor1 = b.add_proto(StaticType::Void, &[StaticType::I32]);
+    let p_ctor3 = b.add_proto(
+        StaticType::Void,
+        &[StaticType::I32, StaticType::I32, StaticType::I32],
+    );
+    let p_ctor5 = b.add_proto(
+        StaticType::Void,
+        &[
+            StaticType::I32,
+            StaticType::I32,
+            StaticType::I32,
+            StaticType::I32,
+            StaticType::I32,
+        ],
+    );
+
+    let m_ctor1 = b.add_method(
+        item_cls,
+        "<ctor>",
+        p_ctor1,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_ctor1, 0, 2, &[S::ReturnVoid]).unwrap();
+
+    let m_ctor3 = b.add_method(
+        item_cls,
+        "<ctor>",
+        p_ctor3,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_ctor3, 0, 4, &[S::ReturnVoid]).unwrap();
+
+    let m_ctor5 = b.add_method(
+        item_cls,
+        "<ctor>",
+        p_ctor5,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_ctor5, 0, 6, &[S::ReturnVoid]).unwrap();
+
+    let m_s1 = b.add_method(
+        glob,
+        "s1",
+        p_ctor1,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_s1, 0, 1, &[S::ReturnVoid]).unwrap();
+    let m_s3 = b.add_method(
+        glob,
+        "s3",
+        p_ctor3,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_s3, 0, 3, &[S::ReturnVoid]).unwrap();
+    let m_s5 = b.add_method(
+        glob,
+        "s5",
+        p_ctor5,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_s5, 0, 5, &[S::ReturnVoid]).unwrap();
+
+    let m_v1 = b.add_method(item_cls, "v1", p_ctor1, AccessFlags::PUBLIC);
+    b.method_set_body(m_v1, 0, 2, &[S::ReturnVoid]).unwrap();
+    let m_v3 = b.add_method(item_cls, "v3", p_ctor3, AccessFlags::PUBLIC);
+    b.method_set_body(m_v3, 0, 4, &[S::ReturnVoid]).unwrap();
+    let m_v5 = b.add_method(item_cls, "v5", p_ctor5, AccessFlags::PUBLIC);
+    b.method_set_body(m_v5, 0, 6, &[S::ReturnVoid]).unwrap();
+
+    // Group A: Moves, constants, primitive `lda.type`, and all 35 casts/conversions
+    let m_moves_casts = b.add_method(
+        glob,
+        "allMovesConstsAnd35Casts",
+        p_i64,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_moves_casts,
+        8,
+        0,
+        &[
+            S::Nop,
+            S::Movi(Reg(0), Imm(12)),
+            S::Mov(Reg(1), Reg(0)),
+            S::MoviWide(Reg(2), Imm(99)),
+            S::MovWide(Reg(3), Reg(2)),
+            S::Fmovi(Reg(4), Imm(1.25f32.to_bits() as i64)),
+            S::FmoviWide(Reg(5), Imm(2.5f64.to_bits() as i64)),
+            S::MovNull(Reg(6)),
+            S::MovObj(Reg(7), Reg(6)),
+            S::Lda(Reg(1)),
+            S::Sta(Reg(0)),
+            S::LdaWide(Reg(3)),
+            S::StaWide(Reg(2)),
+            S::LdaObj(Reg(7)),
+            S::StaObj(Reg(6)),
+            S::Ldai(Imm(7)),
+            S::LdaiWide(Imm(15)),
+            S::Fldai(Imm(0.5f32.to_bits() as i64)),
+            S::FldaiWide(Imm(4.5f64.to_bits() as i64)),
+            S::LdaStr(s_lit.entity_id()),
+            S::LdaConst(Reg(6), la.entity_id()),
+            S::LdaType(StaticType::I32.entity_id().unwrap()),
+            S::LdaType(StaticType::Reference(item_cls).entity_id().unwrap()),
+            S::LdaNull,
+            S::LdaiDyn(Imm(3)),
+            S::StaDyn(Reg(7)),
+            S::MovDyn(Reg(6), Reg(7)),
+            S::LdaDyn(Reg(6)),
+            S::FldaiDyn(Imm(1.0f64.to_bits() as i64)),
+            // All 35 conversions (`0xec` + `0xed`)
+            S::Ldai(Imm(42)),
+            S::I32tof32,
+            S::F32toi32,
+            S::U32tof32,
+            S::F32tou32,
+            S::I32toi64,
+            S::I64tof32,
+            S::F32toi64,
+            S::U64tof32,
+            S::F32tou64,
+            S::U64toi32,
+            S::I32tof32,
+            S::F32tof64,
+            S::F64tof32,
+            S::F32tof64,
+            S::F64toi32,
+            S::I32tof64,
+            S::F64tou32,
+            S::U32tof64,
+            S::F64toi64,
+            S::I64tof64,
+            S::F64tou64,
+            S::U64tof64,
+            S::F64toi32,
+            S::I32tou1,
+            S::I32toi64,
+            S::I64tou1,
+            S::U32tou1,
+            S::I32toi64,
+            S::U64tou1,
+            S::I32toi16,
+            S::I32tou16,
+            S::I32toi8,
+            S::I32tou8,
+            S::U32toi64,
+            S::I64toi32,
+            S::U32toi16,
+            S::U32tou16,
+            S::U32toi8,
+            S::U32tou8,
+            S::U32toi64,
+            S::U64tou32,
+            S::I32toi64,
+            S::ReturnWide,
+        ],
+    )
+    .unwrap();
+
+    // Group B: All unary, accumulator binary, `*2v`, `*i`, `*iv`, `3-reg`, `*v`, `inci`, and 3-way cmps
+    let m_arith = b.add_method(
+        glob,
+        "allArithmeticBitwiseAndComparisons",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_arith,
+        8,
+        0,
+        &[
+            S::Movi(Reg(0), Imm(20)),
+            S::Movi(Reg(1), Imm(3)),
+            S::MoviWide(Reg(2), Imm(100)),
+            S::MoviWide(Reg(3), Imm(7)),
+            S::Fmovi(Reg(4), Imm(9.0f32.to_bits() as i64)),
+            S::FmoviWide(Reg(5), Imm(9.0f64.to_bits() as i64)),
+            // Unary (6)
+            S::Lda(Reg(0)),
+            S::Neg,
+            S::Not,
+            S::LdaWide(Reg(2)),
+            S::NegWide,
+            S::NotWide,
+            S::Lda(Reg(4)),
+            S::Fneg,
+            S::LdaWide(Reg(5)),
+            S::FnegWide,
+            // 3-way cmps (7)
+            S::LdaWide(Reg(2)),
+            S::CmpWide(Reg(3)),
+            S::Ucmp(Reg(1)),
+            S::LdaWide(Reg(2)),
+            S::UcmpWide(Reg(3)),
+            S::Lda(Reg(4)),
+            S::Fcmpl(Reg(4)),
+            S::Lda(Reg(4)),
+            S::Fcmpg(Reg(4)),
+            S::LdaWide(Reg(5)),
+            S::FcmplWide(Reg(5)),
+            S::LdaWide(Reg(5)),
+            S::FcmpgWide(Reg(5)),
+            // `*2` & `*2.64` (34)
+            S::Lda(Reg(0)),
+            S::Add2(Reg(1)),
+            S::Sub2(Reg(1)),
+            S::Mul2(Reg(1)),
+            S::Div2(Reg(1)),
+            S::Mod2(Reg(1)),
+            S::Divu2(Reg(1)),
+            S::Modu2(Reg(1)),
+            S::And2(Reg(1)),
+            S::Or2(Reg(1)),
+            S::Xor2(Reg(1)),
+            S::Shl2(Reg(1)),
+            S::Shr2(Reg(1)),
+            S::Ashr2(Reg(1)),
+            S::LdaWide(Reg(2)),
+            S::Add2Wide(Reg(3)),
+            S::Sub2Wide(Reg(3)),
+            S::Mul2Wide(Reg(3)),
+            S::Div2Wide(Reg(3)),
+            S::Mod2Wide(Reg(3)),
+            S::Divu2Wide(Reg(3)),
+            S::Modu2Wide(Reg(3)),
+            S::And2Wide(Reg(3)),
+            S::Or2Wide(Reg(3)),
+            S::Xor2Wide(Reg(3)),
+            S::Shl2Wide(Reg(3)),
+            S::Shr2Wide(Reg(3)),
+            S::Ashr2Wide(Reg(3)),
+            S::Lda(Reg(4)),
+            S::Fadd2(Reg(4)),
+            S::Fsub2(Reg(4)),
+            S::Fmul2(Reg(4)),
+            S::Fdiv2(Reg(4)),
+            S::Fmod2(Reg(4)),
+            S::LdaWide(Reg(5)),
+            S::Fadd2Wide(Reg(5)),
+            S::Fsub2Wide(Reg(5)),
+            S::Fmul2Wide(Reg(5)),
+            S::Fdiv2Wide(Reg(5)),
+            S::Fmod2Wide(Reg(5)),
+            // `*2v` & `*2v.64` (34)
+            S::Lda(Reg(0)),
+            S::Add2v(Reg(6), Reg(1)),
+            S::Sub2v(Reg(6), Reg(1)),
+            S::Mul2v(Reg(6), Reg(1)),
+            S::Div2v(Reg(6), Reg(1)),
+            S::Mod2v(Reg(6), Reg(1)),
+            S::Divu2v(Reg(6), Reg(1)),
+            S::Modu2v(Reg(6), Reg(1)),
+            S::And2v(Reg(6), Reg(1)),
+            S::Or2v(Reg(6), Reg(1)),
+            S::Xor2v(Reg(6), Reg(1)),
+            S::Shl2v(Reg(6), Reg(1)),
+            S::Shr2v(Reg(6), Reg(1)),
+            S::Ashr2v(Reg(6), Reg(1)),
+            S::LdaWide(Reg(2)),
+            S::Add2vWide(Reg(7), Reg(3)),
+            S::Sub2vWide(Reg(7), Reg(3)),
+            S::Mul2vWide(Reg(7), Reg(3)),
+            S::Div2vWide(Reg(7), Reg(3)),
+            S::Mod2vWide(Reg(7), Reg(3)),
+            S::Divu2vWide(Reg(7), Reg(3)),
+            S::Modu2vWide(Reg(7), Reg(3)),
+            S::And2vWide(Reg(7), Reg(3)),
+            S::Or2vWide(Reg(7), Reg(3)),
+            S::Xor2vWide(Reg(7), Reg(3)),
+            S::Shl2vWide(Reg(7), Reg(3)),
+            S::Shr2vWide(Reg(7), Reg(3)),
+            S::Ashr2vWide(Reg(7), Reg(3)),
+            S::Lda(Reg(4)),
+            S::Fadd2v(Reg(6), Reg(4)),
+            S::Fsub2v(Reg(6), Reg(4)),
+            S::Fmul2v(Reg(6), Reg(4)),
+            S::Fdiv2v(Reg(6), Reg(4)),
+            S::Fmod2v(Reg(6), Reg(4)),
+            S::LdaWide(Reg(5)),
+            S::Fadd2vWide(Reg(7), Reg(5)),
+            S::Fsub2vWide(Reg(7), Reg(5)),
+            S::Fmul2vWide(Reg(7), Reg(5)),
+            S::Fdiv2vWide(Reg(7), Reg(5)),
+            S::Fmod2vWide(Reg(7), Reg(5)),
+            // `*i`, `*iv`, `inci` (23)
+            S::Lda(Reg(0)),
+            S::Addi(Imm(2)),
+            S::Subi(Imm(1)),
+            S::Muli(Imm(3)),
+            S::Divi(Imm(2)),
+            S::Modi(Imm(5)),
+            S::Andi(Imm(0xff)),
+            S::Ori(Imm(1)),
+            S::Xori(Imm(3)),
+            S::Shli(Imm(1)),
+            S::Shri(Imm(1)),
+            S::Ashri(Imm(1)),
+            S::Addiv(Reg(6), Reg(0), Imm(2)),
+            S::Subiv(Reg(6), Reg(0), Imm(2)),
+            S::Muliv(Reg(6), Reg(0), Imm(2)),
+            S::Diviv(Reg(6), Reg(0), Imm(2)),
+            S::Modiv(Reg(6), Reg(0), Imm(2)),
+            S::Andiv(Reg(6), Reg(0), Imm(7)),
+            S::Oriv(Reg(6), Reg(0), Imm(1)),
+            S::Xoriv(Reg(6), Reg(0), Imm(3)),
+            S::Shliv(Reg(6), Reg(0), Imm(1)),
+            S::Shriv(Reg(6), Reg(0), Imm(1)),
+            S::Ashriv(Reg(6), Reg(0), Imm(1)),
+            S::Inci(Reg(6), Imm(4)),
+            // 3-reg & `*v` in-place (22)
+            S::Add(Reg(0), Reg(1)),
+            S::Sub(Reg(0), Reg(1)),
+            S::Mul(Reg(0), Reg(1)),
+            S::Div(Reg(0), Reg(1)),
+            S::Mod(Reg(0), Reg(1)),
+            S::And(Reg(0), Reg(1)),
+            S::Or(Reg(0), Reg(1)),
+            S::Xor(Reg(0), Reg(1)),
+            S::Shl(Reg(0), Reg(1)),
+            S::Shr(Reg(0), Reg(1)),
+            S::Ashr(Reg(0), Reg(1)),
+            S::Addv(Reg(6), Reg(1)),
+            S::Subv(Reg(6), Reg(1)),
+            S::Mulv(Reg(6), Reg(1)),
+            S::Divv(Reg(6), Reg(1)),
+            S::Modv(Reg(6), Reg(1)),
+            S::Andv(Reg(6), Reg(1)),
+            S::Orv(Reg(6), Reg(1)),
+            S::Xorv(Reg(6), Reg(1)),
+            S::Shlv(Reg(6), Reg(1)),
+            S::Shrv(Reg(6), Reg(1)),
+            S::Ashrv(Reg(6), Reg(1)),
+            S::Lda(Reg(6)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    // Group C: All 17 Jumps (`jmp`, `jeqz*`, `jnez*`, `jltz..jgez`, `jeq..jge`, `jeq.obj`, `jne.obj`)
+    let m_jumps = b.add_method(
+        glob,
+        "all17Jumps",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_jumps,
+        2,
+        0,
+        &[
+            S::Movi(Reg(0), Imm(1)),
+            S::MovNull(Reg(1)),
+            S::Lda(Reg(0)),
+            S::Jeqz(Label(22)),
+            S::Jnez(Label(6)),
+            S::Jmp(Label(6)),
+            S::Jltz(Label(22)),
+            S::Jgtz(Label(9)),
+            S::Jmp(Label(9)),
+            S::Jlez(Label(22)),
+            S::Jgez(Label(12)),
+            S::Jmp(Label(12)),
+            S::Jeq(Reg(0), Label(14)),
+            S::Jne(Reg(0), Label(22)),
+            S::Jlt(Reg(0), Label(22)),
+            S::Jgt(Reg(0), Label(22)),
+            S::Jle(Reg(0), Label(18)),
+            S::Jge(Reg(0), Label(18)),
+            S::LdaObj(Reg(1)),
+            S::JeqzObj(Label(21)),
+            S::JnezObj(Label(22)),
+            S::JeqObj(Reg(1), Label(23)),
+            S::JneObj(Reg(1), Label(23)),
+            S::Ldai(Imm(1)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    // Group D: All Array, OOP, Field, Call, Throw, `ets.*`, `ets.async.*`, and `any.*` opcodes
+    let m_arrays_oop_calls = b.add_method(
+        glob,
+        "allArraysOopFieldsCallsAndThrow",
+        p_obj,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_arrays_oop_calls,
+        8,
+        0,
+        &[
+            S::Movi(Reg(0), Imm(4)),
+            S::Movi(Reg(1), Imm(0)),
+            // Arrays (`newarr`, `lenarr`, `starr*`, `fstarr*`, `ldarr*`, `fldarr*`)
+            S::Newarr(Reg(2), Reg(0), arr_u1.entity_id()),
+            S::Ldai(Imm(1)),
+            S::Starr8(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarru8(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_i8.entity_id()),
+            S::Starr8(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarr8(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_u8.entity_id()),
+            S::Starr8(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarru8(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_i16.entity_id()),
+            S::Starr16(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarr16(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_u16.entity_id()),
+            S::Starr16(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarru16(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_i32.entity_id()),
+            S::Starr(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarr(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_u32.entity_id()),
+            S::Starr(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Ldarr(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_i64.entity_id()),
+            S::LdaiWide(Imm(7)),
+            S::StarrWide(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::LdarrWide(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_u64.entity_id()),
+            S::StarrWide(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::LdarrWide(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_f32.entity_id()),
+            S::Fldai(Imm(1.0f32.to_bits() as i64)),
+            S::Fstarr32(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::Fldarr32(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_f64.entity_id()),
+            S::FldaiWide(Imm(2.0f64.to_bits() as i64)),
+            S::FstarrWide(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::FldarrWide(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_str.entity_id()),
+            S::LdaStr(s_lit.entity_id()),
+            S::StarrObj(Reg(2), Reg(1)),
+            S::Lda(Reg(1)),
+            S::LdarrObj(Reg(2)),
+            S::Newarr(Reg(2), Reg(0), arr_2d.entity_id()),
+            S::Lenarr(Reg(2)),
+            // `newobj`, `initobj.{short,long,range}`, `checkcast*`, `isinstance`
+            S::Newobj(Reg(3), item_cls.entity_id()),
+            S::Movi(Reg(4), Imm(1)),
+            S::Movi(Reg(5), Imm(2)),
+            S::Movi(Reg(6), Imm(3)),
+            S::Movi(Reg(7), Imm(4)),
+            S::InitobjShort(m_ctor1.entity_id(), Reg(4), Reg(0)),
+            S::Initobj(m_ctor3.entity_id(), Reg(4), Reg(5), Reg(6), Reg(0)),
+            S::InitobjRange(m_ctor5.entity_id(), Reg(1)),
+            S::Checkcast(item_cls.entity_id()),
+            S::CheckcastNonnull(item_cls.entity_id()),
+            S::StaObj(Reg(3)),
+            S::Isinstance(item_cls.entity_id()),
+            // All 18 field ops (`ldobj*`, `stobj*`, `ldobj.v*`, `stobj.v*`, `ldstatic*`, `ststatic*`)
+            S::Ldai(Imm(10)),
+            S::Stobj(Reg(3), f_i32.entity_id()),
+            S::Ldobj(Reg(3), f_i32.entity_id()),
+            S::StobjV(Reg(4), Reg(3), f_i32.entity_id()),
+            S::LdobjV(Reg(4), Reg(3), f_i32.entity_id()),
+            S::Ststatic(sf_i32.entity_id()),
+            S::Ldstatic(sf_i32.entity_id()),
+            S::LdaiWide(Imm(20)),
+            S::StobjWide(Reg(3), f_i64.entity_id()),
+            S::LdobjWide(Reg(3), f_i64.entity_id()),
+            S::MoviWide(Reg(5), Imm(30)),
+            S::StobjVWide(Reg(5), Reg(3), f_i64.entity_id()),
+            S::LdobjVWide(Reg(5), Reg(3), f_i64.entity_id()),
+            S::StstaticWide(sf_i64.entity_id()),
+            S::LdstaticWide(sf_i64.entity_id()),
+            S::LdaStr(s_lit.entity_id()),
+            S::StobjObj(Reg(3), f_obj.entity_id()),
+            S::LdobjObj(Reg(3), f_obj.entity_id()),
+            S::StaObj(Reg(6)),
+            S::StobjVObj(Reg(6), Reg(3), f_obj.entity_id()),
+            S::LdobjVObj(Reg(6), Reg(3), f_obj.entity_id()),
+            S::LdaObj(Reg(6)),
+            S::StstaticObj(sf_obj.entity_id()),
+            S::LdstaticObj(sf_obj.entity_id()),
+            // All 10 static & virtual call variants
+            S::Movi(Reg(4), Imm(5)),
+            S::Movi(Reg(5), Imm(6)),
+            S::Movi(Reg(6), Imm(7)),
+            S::CallShort(m_s1.entity_id(), Reg(4), Reg(0)),
+            S::Call(m_s3.entity_id(), Reg(4), Reg(5), Reg(6), Reg(0)),
+            S::CallRange(m_s5.entity_id(), Reg(0)),
+            S::Ldai(Imm(9)),
+            S::CallAccShort(m_s1.entity_id(), Reg(0), Imm(0)),
+            S::Ldai(Imm(9)),
+            S::CallAcc(m_s3.entity_id(), Reg(4), Reg(5), Reg(0), Imm(2)),
+            S::MovObj(Reg(0), Reg(3)),
+            S::Movi(Reg(1), Imm(1)),
+            S::Movi(Reg(2), Imm(2)),
+            S::Movi(Reg(3), Imm(3)),
+            S::Movi(Reg(4), Imm(4)),
+            S::Movi(Reg(5), Imm(5)),
+            S::CallVirtShort(m_v1.entity_id(), Reg(0), Reg(1)),
+            S::CallVirt(m_v3.entity_id(), Reg(0), Reg(1), Reg(2), Reg(3)),
+            S::CallVirtRange(m_v5.entity_id(), Reg(0)),
+            S::Ldai(Imm(8)),
+            S::CallVirtAccShort(m_v1.entity_id(), Reg(0), Imm(1)),
+            S::Ldai(Imm(8)),
+            S::CallVirtAcc(m_v3.entity_id(), Reg(0), Reg(1), Reg(2), Imm(3)),
+            S::Jeqz(Label(113)),
+            S::LdaObj(Reg(0)),
+            S::ReturnObj,
+            S::Newobj(Reg(7), err_cls.entity_id()),
+            S::Throw(Reg(7)),
+        ],
+    )
+    .unwrap();
+
+    // Group E: All 22 `0xff` `ets.*` & `ets.async.*` opcodes
+    let m_ets = b.add_method(
+        glob,
+        "all22EtsAndAsyncOps",
+        p_prom,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_ets,
+        8,
+        1,
+        &[
+            S::EtsAsyncDispatch,
+            S::Newobj(Reg(0), item_cls.entity_id()),
+            S::Movi(Reg(1), Imm(1)),
+            S::Movi(Reg(2), Imm(2)),
+            S::Movi(Reg(3), Imm(3)),
+            S::Movi(Reg(4), Imm(4)),
+            S::Movi(Reg(5), Imm(5)),
+            S::Ldai(Imm(11)),
+            S::EtsStobjName(Reg(0), f_i32.entity_id()),
+            S::EtsLdobjName(Reg(0), f_i32.entity_id()),
+            S::LdaiWide(Imm(22)),
+            S::EtsStobjNameWide(Reg(0), f_i64.entity_id()),
+            S::EtsLdobjNameWide(Reg(0), f_i64.entity_id()),
+            S::LdaStr(s_lit.entity_id()),
+            S::EtsStobjNameObj(Reg(0), f_obj.entity_id()),
+            S::EtsLdobjNameObj(Reg(0), f_obj.entity_id()),
+            S::EtsCallNameShort(m_v1.entity_id(), Reg(0), Reg(1)),
+            S::EtsCallName(m_v3.entity_id(), Reg(0), Reg(1), Reg(2), Reg(3)),
+            S::EtsCallNameRange(m_v5.entity_id(), Reg(0)),
+            S::EtsLdnullvalue,
+            S::EtsIsnullvalue,
+            S::EtsMovnullvalue(Reg(6)),
+            S::EtsEquals(Reg(0), Reg(6)),
+            S::EtsStrictequals(Reg(0), Reg(6)),
+            S::EtsTypeof(Reg(0)),
+            S::StaObj(Reg(7)),
+            S::EtsIstrue(Reg(7)),
+            S::LdaObj(Reg(0)),
+            S::EtsNullcheck,
+            S::EtsAsyncAwait(Reg(8)),
+            S::StaObj(Reg(7)),
+            S::EtsAsyncUnpack(Reg(7)),
+            S::StaObj(Reg(7)),
+            S::EtsAsyncReject(Reg(7)),
+            S::EtsAsyncResolve(Reg(7)),
+            S::ReturnObj,
+        ],
+    )
+    .unwrap();
+
+    // Group F: All 18 `0xeb` `any.*` opcodes
+    let m_any = b.add_method(
+        glob,
+        "all18AnyInteropOps",
+        p_any,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_any,
+        4,
+        2,
+        &[
+            // `v4 = a0`, `v5 = a1`
+            S::LdaDyn(Reg(5)),
+            S::AnyStbyname(Reg(4), s_prop.entity_id(), Imm(0)),
+            S::AnyLdbyname(Reg(4), s_prop.entity_id(), Imm(1)),
+            S::AnyLdbynameV(Reg(0), Reg(4), s_prop.entity_id(), Imm(2)),
+            S::AnyStbynameV(Reg(0), Reg(4), s_prop.entity_id(), Imm(3)),
+            S::Movi(Reg(1), Imm(0)),
+            S::LdaDyn(Reg(5)),
+            S::AnyStbyidx(Reg(4), Reg(1), Imm(4)),
+            S::Lda(Reg(1)),
+            S::AnyLdbyidx(Reg(4), Imm(5)),
+            S::LdaDyn(Reg(5)),
+            S::AnyStbyval(Reg(4), Reg(5), Imm(6)),
+            S::AnyLdbyval(Reg(4), Reg(5), Imm(7)),
+            S::MovDyn(Reg(2), Reg(4)),
+            S::MovDyn(Reg(3), Reg(5)),
+            S::AnyCall0(Reg(4), Imm(8)),
+            S::AnyCallShort(Reg(4), Reg(5), Imm(9)),
+            S::AnyCallRange(Reg(4), Reg(2), Imm(2), Imm(10)),
+            S::AnyCallThis0(s_meth.entity_id(), Reg(4), Imm(11)),
+            S::AnyCallThisShort(s_meth.entity_id(), Reg(4), Reg(5), Imm(12)),
+            S::AnyCallThisRange(s_meth.entity_id(), Reg(4), Reg(2), Imm(2), Imm(13)),
+            S::AnyCallNew0(Reg(4), Imm(14)),
+            S::AnyCallNewShort(Reg(4), Reg(5), Imm(15)),
+            S::AnyCallNewRange(Reg(4), Reg(2), Imm(2), Imm(16)),
+            S::AnyIsinstance(Reg(5), Imm(17)),
+            S::LdaDyn(Reg(0)),
+            S::ReturnObj,
+        ],
+    )
+    .unwrap();
+
+    let bytes = b.finalize().unwrap();
+    for decoded in [
+        decode(&bytes).unwrap(),
+        decode_lazy(Arc::from(bytes)).unwrap(),
+    ] {
+        let ir = lift_static_file(&decoded).unwrap();
+        let report = verify_module(&ir);
+        assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+        // Spot-check `ets.*` & `any.*` translations
+        let (_, ets_fn) = find_func(&ir, "Lcom/example/ETSGLOBAL;", "all22EtsAndAsyncOps");
+        assert_eq!(ets_fn.kind, FunctionKind::Async);
+        let ets_ops: Vec<&Op> = ets_fn
+            .blocks
+            .iter()
+            .flat_map(|&bb| &ir.blocks[bb.index()].insts)
+            .map(|&iid| &ir.insts[iid.index()].op)
+            .collect();
+        assert!(ets_ops.iter().any(|op| matches!(
+            op,
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Dispatch,
+                arg: None
+            }
+        )));
+        assert!(ets_ops.iter().any(|op| matches!(
+            op,
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Await,
+                arg: Some(_)
+            }
+        )));
+        assert!(
+            ets_ops
+                .iter()
+                .any(|op| matches!(op, Op::EtsNullCheck { .. }))
+        );
+
+        let (_, any_fn) = find_func(&ir, "Lcom/example/ETSGLOBAL;", "all18AnyInteropOps");
+        let any_ops: Vec<&Op> = any_fn
+            .blocks
+            .iter()
+            .flat_map(|&bb| &ir.blocks[bb.index()].insts)
+            .map(|&iid| &ir.insts[iid.index()].op)
+            .collect();
+        assert!(any_ops.iter().any(|op| matches!(
+            op,
+            Op::Compare {
+                op: CmpOp::InstanceOf,
+                ..
+            }
+        )));
+        assert!(any_ops.iter().any(|op| matches!(
+            op,
+            Op::Call {
+                kind: CallKind::New,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn typed_try_catch_handler_live_split_phi_types_debug_and_forensic_stubs() {
+    let mut b = StaticAbcBuilder::new();
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let io_err_cls = b.add_external_class("Lcom/example/IoError;");
+    b.class_set_super(io_err_cls, obj_cls);
+    let base_cls = b.add_class("Lcom/example/Animal;", AccessFlags::PUBLIC);
+    b.class_set_super(base_cls, obj_cls);
+    let sub_a = b.add_class("Lcom/example/Cat;", AccessFlags::PUBLIC);
+    b.class_set_super(sub_a, base_cls);
+    let sub_b = b.add_class("Lcom/example/Dog;", AccessFlags::PUBLIC);
+    b.class_set_super(sub_b, base_cls);
+    let glob = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+
+    let p_i32_2 = b.add_proto(StaticType::I32, &[StaticType::I32, StaticType::I32]);
+    let p_animal = b.add_proto(StaticType::Reference(base_cls), &[StaticType::I32]);
+
+    // 1. `safeDivWithLiveSplit`: `v0` initialized to `100`, throwing `Div2` inside `[1..4)`,
+    //    followed by `Movi(v0, 999)` inside the same `try` block, while both typed
+    //    `IoError` handler and `.catchall` handler read `v0` and `acc` (`ExceptionParam`)!
+    let m_try = b.add_method(
+        glob,
+        "safeDivWithLiveSplit",
+        p_i32_2,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_try,
+        2,
+        2,
+        &[
+            S::Movi(Reg(0), Imm(100)), // pc 0
+            S::Lda(Reg(2)),            // pc 1 (try start)
+            S::Div2(Reg(3)),           // pc 2 (throws!)
+            S::Sta(Reg(0)),            // pc 3 (writes handler-live `v0` -> R2-C1 pre-write split!)
+            S::Lda(Reg(0)),            // pc 4 (try end)
+            S::Return,                 // pc 5
+            // Typed catch (`IoError`) at pc 6: `acc` holds typed `ExceptionParam`
+            S::StaObj(Reg(1)), // pc 6
+            S::Lda(Reg(0)),    // pc 7
+            S::Return,         // pc 8
+            // Catch-all at pc 9
+            S::StaObj(Reg(1)), // pc 9
+            S::Lda(Reg(0)),    // pc 10
+            S::Addi(Imm(1)),   // pc 11
+            S::Return,         // pc 12
+        ],
+    )
+    .unwrap();
+    b.method_add_try_block(
+        m_try,
+        StaticTryDef {
+            start_insn: 1,
+            end_insn: 4,
+            catches: vec![
+                StaticCatchDef {
+                    type_class: Some(io_err_cls),
+                    handler_insn: 6,
+                    end_insn: 9,
+                },
+                StaticCatchDef {
+                    type_class: None,
+                    handler_insn: 9,
+                    end_insn: 13,
+                },
+            ],
+        },
+    );
+
+    let sf = b.intern_string("math.ets");
+    let sc = b.intern_string("function safeDiv(a: int, b: int): int { ... }");
+    let pa = b.intern_string("a");
+    let pb = b.intern_string("b");
+    let lv_name = b.intern_string("saved");
+    let lv_ty = b.intern_string("I");
+    b.method_set_debug_info(
+        m_try,
+        StaticMethodDebugDef {
+            line_start: 20,
+            source_file: Some(sf),
+            source_code: Some(sc),
+            param_names: vec![pa, pb],
+            lines: vec![(2, 21), (6, 25), (9, 28)],
+            columns: vec![(0, 2), (2, 8)],
+            locals: vec![StaticDebugLocalDef {
+                reg: 0,
+                name: lv_name,
+                type_name: lv_ty,
+                type_signature: Some(lv_ty),
+                start_insn: 0,
+                end_insn: 5,
+            }],
+        },
+    );
+
+    // 2. Diamond reference join (`Cat` vs `Dog` -> `Op::Phi` typed `Reference(Animal)`)
+    let m_phi = b.add_method(
+        glob,
+        "pickAnimal",
+        p_animal,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_phi,
+        1,
+        1,
+        &[
+            S::Lda(Reg(1)),
+            S::Jeqz(Label(4)),
+            S::Newobj(Reg(0), sub_a.entity_id()),
+            S::Jmp(Label(5)),
+            S::Newobj(Reg(0), sub_b.entity_id()),
+            S::LdaObj(Reg(0)),
+            S::ReturnObj,
+        ],
+    )
+    .unwrap();
+
+    let bytes = b.finalize().unwrap();
+    let mut decoded = decode(&bytes).unwrap();
+
+    // Inject forensic `StaticEntityRef::{ExternalField, ExternalMethod}` into an extra
+    // synthetic method on `LETSGLOBAL;` to verify forensic stub attachment & bijection!
+    let glob_sid = decoded.strings.get_or_intern("LETSGLOBAL;");
+    let ext_cls_sid = decoded.strings.get_or_intern("Lcom/forensic/UnownedSdk;");
+    let ext_f_sid = decoded.strings.get_or_intern("SDK_VER");
+    let ext_m_sid = decoded.strings.get_or_intern("ping");
+    let forensic_fn_sid = decoded.strings.get_or_intern("forensicCaller");
+    let mut ents = StaticMethodEntities::new();
+    ents.insert(
+        (StaticEntityKind::FieldId, 77),
+        StaticEntityRef::ExternalField {
+            class: ext_cls_sid,
+            name: ext_f_sid,
+            field_type: Type::I32,
+            is_static: true,
+            source_offset: 0x9000,
+        },
+    );
+    ents.insert(
+        (StaticEntityKind::MethodId, 88),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_m_sid,
+            source_offset: 0x9100,
+        },
+    );
+    decoded
+        .classes
+        .get_mut(&glob_sid)
+        .unwrap()
+        .methods
+        .push(Method {
+            name: forensic_fn_sid,
+            offset: 0,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: erek_abc::FunctionKind::None,
+            source_lang: AbcSourceLang::ArkTs,
+            is_external: false,
+            return_type: Some(Type::I32),
+            arg_types: Vec::new(),
+            body: Some(MethodBody {
+                num_vregs: 1,
+                num_args: 0,
+                code: MethodCode::Static(StaticMethodCode {
+                    storage: StaticCodeStorage::Decoded(vec![
+                        S::Ldstatic(EntityId(77)),
+                        S::Sta(Reg(0)),
+                        S::CallShort(EntityId(88), Reg(0), Reg(0)),
+                        S::Lda(Reg(0)),
+                        S::Return,
+                    ]),
+                    entities: ents,
+                }),
+                entities: Default::default(),
+                try_blocks: Vec::new(),
+                ic_size: None,
+            }),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+
+    let ir = lift_static_file(&decoded).unwrap();
+    let report = verify_module(&ir);
+    assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+    // Check typed `Catch` & `.catchall` + `DebugData`
+    let io_err_cid = find_class_id(&ir, "Lcom/example/IoError;");
+    let (_, try_fn) = find_func(&ir, "LETSGLOBAL;", "safeDivWithLiveSplit");
+    assert_eq!(try_fn.try_regions.len(), 1);
+    assert!(
+        try_fn.try_regions[0].protected.len() >= 2,
+        "R2-C1 handler-live write to v0 after Div2 must split protected range"
+    );
+    let c0 = &try_fn.try_regions[0].catches[0];
+    let c1 = &try_fn.try_regions[0].catches[1];
+    assert_eq!(c0.type_class, Some(io_err_cid));
+    assert_eq!(
+        ir.values[c0.exception.index()].ty,
+        Ty::Static(StaticTy::Reference(io_err_cid))
+    );
+    assert_eq!(c1.type_class, None);
+    assert_eq!(ir.values[c1.exception.index()].ty, Ty::Any);
+
+    let dbg = try_fn.debug.as_ref().expect("debug info attached");
+    assert_eq!(
+        dbg.source_file.and_then(|s| ir.sym.resolve(s)),
+        Some("math.ets")
+    );
+    assert!(
+        dbg.source_code
+            .as_deref()
+            .is_some_and(|s| s.contains("safeDiv"))
+    );
+    assert_eq!(dbg.param_names.len(), 2);
+    assert_eq!(dbg.local_names.len(), 1);
+    assert_eq!(dbg.local_names[0].ty, Some(Ty::Static(StaticTy::I32)));
+    assert!(dbg.local_names[0].scope.is_some());
+    assert!(!dbg.line_table.is_empty());
+    assert!(!dbg.column_table.is_empty());
+
+    // Check LCA `Op::Phi` type propagation (`Cat` ⊔ `Dog` == `Animal`)
+    let animal_cid = find_class_id(&ir, "Lcom/example/Animal;");
+    let (_, phi_fn) = find_func(&ir, "LETSGLOBAL;", "pickAnimal");
+    let join_bb = *phi_fn.blocks.last().unwrap();
+    let phi_iid = ir.blocks[join_bb.index()].insts[0];
+    let phi_res = ir.insts[phi_iid.index()].result.unwrap();
+    assert!(ir.insts[phi_iid.index()].op.is_phi());
+    assert_eq!(
+        ir.values[phi_res.index()].ty,
+        Ty::Static(StaticTy::Reference(animal_cid))
+    );
+
+    // Check forensic `UnownedSdk` class carries both forensic field & forensic method
+    let sdk_cid = find_class_id(&ir, "Lcom/forensic/UnownedSdk;");
+    assert!(
+        ir.classes[sdk_cid.index()]
+            .modifiers
+            .contains(Modifiers::EXTERNAL)
+    );
+    assert_eq!(ir.classes[sdk_cid.index()].fields.len(), 1);
+    assert_eq!(ir.classes[sdk_cid.index()].methods.len(), 1);
+}
+
+#[test]
+fn large_multi_class_parallel_vs_sequential_n20_structural_identity() {
+    let mut b = StaticAbcBuilder::new();
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let cls_a = b.add_class("Lcom/example/ServiceA;", AccessFlags::PUBLIC);
+    let cls_b = b.add_class("Lcom/example/ServiceB;", AccessFlags::PUBLIC);
+    let glob = b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let proto = b.add_proto(
+        StaticType::I32,
+        &[StaticType::I32, StaticType::Reference(str_cls)],
+    );
+
+    // 42 methods × ~32 instructions > PARALLEL_MIN_METHODS (32) & PARALLEL_MIN_BYTECODES (1024)
+    for mi in 0..42u32 {
+        let owner = match mi % 3 {
+            0 => cls_a,
+            1 => cls_b,
+            _ => glob,
+        };
+        let s = b.intern_string(&format!("tag_{mi}"));
+        let lit = b.add_literal_array(vec![
+            StaticLiteralElem::I32(mi as i32),
+            StaticLiteralElem::String(s),
+        ]);
+        let m = b.add_method(
+            owner,
+            &format!("work_{mi}"),
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        let mut insns = Vec::with_capacity(34);
+        insns.push(S::LdaConst(Reg(0), lit.entity_id()));
+        insns.push(S::LdaStr(s.entity_id()));
+        insns.push(S::StaObj(Reg(1)));
+        insns.push(S::Lda(Reg(2)));
+        for step in 0..12 {
+            insns.push(S::Addi(Imm(i64::from(step + 1))));
+            insns.push(S::Xori(Imm(i64::from(mi as i32 + step))));
+        }
+        insns.push(S::Jnez(Label((insns.len() + 3) as u32)));
+        insns.push(S::Ldai(Imm(0)));
+        insns.push(S::Return);
+        insns.push(S::Return);
+        b.method_set_body(m, 2, 2, &insns).unwrap();
+    }
+
+    let bytes = b.finalize().unwrap();
+    let eager = decode(&bytes).unwrap();
+    let lazy = decode_lazy(Arc::from(bytes)).unwrap();
+
+    let ir_seq = lift_static_file_with_options(
+        &eager,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .unwrap();
+    let ir_par = lift_static_file_with_options(
+        &eager,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: true,
+        },
+    )
+    .unwrap();
+    let ir_lazy_par = lift_file_with_options(
+        &lazy,
+        &LiftOptions {
+            retain_tail_capacity: true,
+            parallel: true,
+        },
+    )
+    .unwrap();
+
+    assert!(verify_module(&ir_seq).is_ok());
+    assert!(verify_module(&ir_par).is_ok());
+    assert!(verify_module(&ir_lazy_par).is_ok());
+    assert_eq!(modules_structurally_eq(&ir_seq, &ir_par), Ok(()));
+    assert_eq!(modules_structurally_eq(&ir_seq, &ir_lazy_par), Ok(()));
+    assert_eq!(ir_seq.classes, ir_par.classes);
+    assert_eq!(ir_seq.functions, ir_par.functions);
+    assert_eq!(ir_seq.blocks, ir_par.blocks);
+    assert_eq!(ir_seq.insts, ir_par.insts);
+    assert_eq!(ir_seq.values, ir_par.values);
+    assert_eq!(ir_seq.functions, ir_lazy_par.functions);
+    assert_eq!(ir_seq.insts, ir_lazy_par.insts);
+}
+
+fn static_body(
+    num_vregs: u32,
+    num_args: u32,
+    insns: Vec<S>,
+    entities: StaticMethodEntities,
+    try_blocks: Vec<TryBlock>,
+) -> MethodBody {
+    MethodBody {
+        num_vregs,
+        num_args,
+        code: MethodCode::Static(StaticMethodCode {
+            storage: StaticCodeStorage::Decoded(insns),
+            entities,
+        }),
+        entities: Default::default(),
+        try_blocks,
+        ic_size: None,
+    }
+}
+
+#[test]
+fn untrusted_malformed_static_inputs_return_typed_lift_errors() {
+    let make_single_method_file = |cls_flags: AccessFlags,
+                                   method_flags: AccessFlags,
+                                   is_ext: bool,
+                                   arg_types: Vec<Type>,
+                                   body: Option<MethodBody>,
+                                   fields: Vec<Field>,
+                                   lits: Vec<LiteralArray>|
+     -> File {
+        let mut strings = StringPool::default();
+        let c_desc = strings.get_or_intern("Lcom/test/C;");
+        let m_name = strings.get_or_intern("m");
+        let cls = Class {
+            descriptor: c_desc,
+            name: c_desc,
+            access_flags: cls_flags,
+            source_lang: AbcSourceLang::ArkTs,
+            source_file: None,
+            is_external: false,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: vec![Method {
+                name: m_name,
+                offset: 0,
+                access_flags: method_flags,
+                function_kind: erek_abc::FunctionKind::None,
+                source_lang: AbcSourceLang::ArkTs,
+                is_external: is_ext,
+                return_type: Some(Type::Void),
+                arg_types,
+                body,
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            }],
+            fields,
+            annotations: Default::default(),
+        };
+        File {
+            version: Version::new(0, 1, 0, 7),
+            checksum: 0,
+            size: 0,
+            file_type: FileType::Static,
+            strings,
+            classes: [(c_desc, cls)].into_iter().collect(),
+            literal_arrays: lits,
+            literal_array_header_offsets: Vec::new(),
+        }
+    };
+
+    // 1. Cyclic class hierarchy (`A extends B`, `B extends A`)
+    {
+        let mut strings = StringPool::default();
+        let a = strings.get_or_intern("LA;");
+        let b = strings.get_or_intern("LB;");
+        let mk_cls = |d, sup| Class {
+            descriptor: d,
+            name: d,
+            access_flags: AccessFlags::PUBLIC,
+            source_lang: AbcSourceLang::ArkTs,
+            source_file: None,
+            is_external: false,
+            super_class: Some(sup),
+            interfaces: Vec::new(),
+            methods: Vec::new(),
+            fields: Vec::new(),
+            annotations: Default::default(),
+        };
+        let f = File {
+            version: Version::new(0, 1, 0, 7),
+            checksum: 0,
+            size: 0,
+            file_type: FileType::Static,
+            strings,
+            classes: [(a, mk_cls(a, b)), (b, mk_cls(b, a))].into_iter().collect(),
+            literal_arrays: Vec::new(),
+            literal_array_header_offsets: Vec::new(),
+        };
+        assert!(matches!(
+            lift_static_file(&f),
+            Err(LiftError::CyclicClassHierarchy)
+        ));
+    }
+
+    // 2. Non-bodyless method without body -> `NoBody`; `ABSTRACT` with body -> `BodylessMethodHasBody`
+    let f_no_body = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_no_body),
+        Err(LiftError::NoBody)
+    ));
+
+    let f_abs_body = make_single_method_file(
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+        false,
+        Vec::new(),
+        Some(static_body(
+            0,
+            1,
+            vec![S::ReturnVoid],
+            StaticMethodEntities::new(),
+            Vec::new(),
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_abs_body),
+        Err(LiftError::BodylessMethodHasBody)
+    ));
+
+    // 3. `EmptyBytecode` & `StaticArgCountMismatch`
+    let f_empty_bc = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            0,
+            0,
+            Vec::new(),
+            StaticMethodEntities::new(),
+            Vec::new(),
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_empty_bc),
+        Err(LiftError::EmptyBytecode)
+    ));
+
+    let f_arg_mismatch = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC, // instance method -> H = 1, 1 explicit arg -> expected 2
+        false,
+        vec![Type::I32],
+        Some(static_body(
+            0,
+            1, // actual 1 != expected 2
+            vec![S::ReturnVoid],
+            StaticMethodEntities::new(),
+            Vec::new(),
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_arg_mismatch),
+        Err(LiftError::StaticArgCountMismatch {
+            expected: 2,
+            actual: 1
+        })
+    ));
+
+    // 4. `FieldStaticMismatch` (`ldstatic` on instance field)
+    {
+        let mut ents = StaticMethodEntities::new();
+        ents.insert(
+            (StaticEntityKind::FieldId, 0),
+            StaticEntityRef::Field(erek_abc::FieldIdx(0)),
+        );
+        let mut f = make_single_method_file(
+            AccessFlags::PUBLIC,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+            false,
+            Vec::new(),
+            Some(static_body(
+                0,
+                0,
+                vec![S::Ldstatic(EntityId(0)), S::ReturnVoid],
+                ents,
+                Vec::new(),
+            )),
+            Vec::new(),
+            Vec::new(),
+        );
+        let fname = f.strings.get_or_intern("instField");
+        f.classes.values_mut().next().unwrap().fields.push(Field {
+            name: fname,
+            offset: 0,
+            field_type: Type::I32,
+            access_flags: AccessFlags::PUBLIC, // non-static!
+            is_external: false,
+            initial_value: None,
+            annotations: Default::default(),
+        });
+        assert!(matches!(
+            lift_static_file(&f),
+            Err(LiftError::FieldStaticMismatch {
+                expected_static: true
+            })
+        ));
+    }
+
+    // 5. `InvalidStaticCallTarget` (`call.virt` targeting a `STATIC` method)
+    {
+        let mut ents = StaticMethodEntities::new();
+        ents.insert(
+            (StaticEntityKind::MethodId, 0),
+            StaticEntityRef::Method(erek_abc::MethodIdx(0)),
+        );
+        let f = make_single_method_file(
+            AccessFlags::PUBLIC,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+            false,
+            Vec::new(),
+            Some(static_body(
+                1,
+                0,
+                vec![S::CallVirtShort(EntityId(0), Reg(0), Reg(0)), S::ReturnVoid],
+                ents,
+                Vec::new(),
+            )),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(matches!(
+            lift_static_file(&f),
+            Err(LiftError::InvalidStaticCallTarget { .. })
+        ));
+    }
+
+    // 6. `InvalidRegister`, `JumpTargetOutOfBounds`, `FallthroughOutOfBounds`,
+    //    `TryRangeOutOfBounds`, `CatchRangeOutOfBounds`, `LiteralArrayCycle`
+    let f_bad_reg = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            1,
+            0,
+            vec![S::Lda(Reg(5)), S::ReturnVoid],
+            StaticMethodEntities::new(),
+            Vec::new(),
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_bad_reg),
+        Err(LiftError::InvalidRegister {
+            reg: 5,
+            frame_limit: 1
+        })
+    ));
+
+    let f_bad_jmp = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            0,
+            0,
+            vec![S::Jmp(Label(99)), S::ReturnVoid],
+            StaticMethodEntities::new(),
+            Vec::new(),
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_bad_jmp),
+        Err(LiftError::JumpTargetOutOfBounds { .. })
+    ));
+
+    let f_bad_fall = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            0,
+            0,
+            vec![S::Nop],
+            StaticMethodEntities::new(),
+            Vec::new(),
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_bad_fall),
+        Err(LiftError::FallthroughOutOfBounds { .. })
+    ));
+
+    let f_bad_try = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            0,
+            0,
+            vec![S::ReturnVoid],
+            StaticMethodEntities::new(),
+            vec![TryBlock {
+                start: 0,
+                len: 5,
+                catches: Vec::new(),
+            }],
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_bad_try),
+        Err(LiftError::TryRangeOutOfBounds { .. })
+    ));
+
+    let f_bad_catch = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            0,
+            0,
+            vec![S::Nop, S::ReturnVoid],
+            StaticMethodEntities::new(),
+            vec![TryBlock {
+                start: 0,
+                len: 1,
+                catches: vec![CatchBlock {
+                    type_class: None,
+                    handler: 1,
+                    len: 5,
+                }],
+            }],
+        )),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(matches!(
+        lift_static_file(&f_bad_catch),
+        Err(LiftError::CatchRangeOutOfBounds { .. })
+    ));
+
+    let mut cyc_ents = StaticMethodEntities::new();
+    cyc_ents.insert(
+        (StaticEntityKind::LiteralarrayId, 0),
+        StaticEntityRef::LiteralArray(LiteralArrayIdx(0)),
+    );
+    let f_lit_cyc = make_single_method_file(
+        AccessFlags::PUBLIC,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        false,
+        Vec::new(),
+        Some(static_body(
+            1,
+            0,
+            vec![S::LdaConst(Reg(0), EntityId(0)), S::ReturnVoid],
+            cyc_ents,
+            Vec::new(),
+        )),
+        Vec::new(),
+        vec![LiteralArray {
+            source_offset: None,
+            values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(0))],
+        }],
+    );
+    assert!(matches!(
+        lift_static_file(&f_lit_cyc),
+        Err(LiftError::LiteralArrayCycle(0))
+    ));
+}
+
+#[test]
+fn deep_2200_chained_branch_blocks_lift_and_verify_on_256_kib_stack() {
+    const CHAIN_BLOCKS: u32 = 2_200;
+
+    let mut b = StaticAbcBuilder::new();
+    let glob = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+    let proto = b.add_proto(StaticType::I32, &[StaticType::I32]);
+    let m = b.add_method(
+        glob,
+        "deepChain",
+        proto,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+
+    // Build `2,200+` chained diamond/linear conditional-branch blocks (`6,602` insns):
+    // Each step reads & updates `v0`, compares `acc`, and conditionally branches forward.
+    let mut insns = Vec::with_capacity((CHAIN_BLOCKS as usize) * 3 + 4);
+    insns.push(S::Mov(Reg(0), Reg(1))); // pc 0: v0 = param a0
+    for step in 0..CHAIN_BLOCKS {
+        let base_pc = 1 + step * 3;
+        let next_step_pc = base_pc + 3;
+        insns.push(S::Inci(Reg(0), Imm(1)));
+        insns.push(S::Lda(Reg(0)));
+        insns.push(S::Jnez(Label(next_step_pc)));
+    }
+    insns.push(S::Lda(Reg(0)));
+    insns.push(S::Return);
+
+    b.method_set_body(m, 1, 1, &insns).unwrap();
+    let bytes = b.finalize().unwrap();
+    let decoded = decode(&bytes).unwrap();
+
+    let handle = std::thread::Builder::new()
+        .name("static-lift-256k-deep-cfg".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let ir = lift_static_file_with_options(
+                &decoded,
+                &LiftOptions {
+                    retain_tail_capacity: false,
+                    parallel: false,
+                },
+            )
+            .expect("2,200-block static CFG must lift on 256 KiB stack");
+            let report = verify_module(&ir);
+            assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+            assert!(ir.functions[0].blocks.len() > CHAIN_BLOCKS as usize);
+        })
+        .unwrap();
+    handle
+        .join()
+        .expect("256 KiB thread must not overflow stack");
+}
+
+#[test]
+fn heterogeneous_signature_param_tys_align_1_to_1_with_params_across_static_and_instance_methods() {
+    let mut b = StaticAbcBuilder::new();
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let ext_sink = b.add_external_class("Lcom/example/ExtSink;");
+    let fmt_cls = b.add_class(
+        "Lcom/example/Formatter;",
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+
+    let p_ctor = b.add_proto(
+        StaticType::Void,
+        &[
+            StaticType::I32,
+            StaticType::Reference(str_cls),
+            StaticType::Bool,
+        ],
+    );
+    let p_inst_str = b.add_proto(
+        StaticType::Reference(str_cls),
+        &[
+            StaticType::I32,
+            StaticType::Reference(str_cls),
+            StaticType::Bool,
+        ],
+    );
+    let p_inst_i32 = b.add_proto(
+        StaticType::I32,
+        &[
+            StaticType::I32,
+            StaticType::Reference(str_cls),
+            StaticType::Bool,
+        ],
+    );
+    let p_inst_u1 = b.add_proto(
+        StaticType::Bool,
+        &[
+            StaticType::I32,
+            StaticType::Reference(str_cls),
+            StaticType::Bool,
+        ],
+    );
+
+    let m_ctor = b.add_method(
+        fmt_cls,
+        "<ctor>",
+        p_ctor,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    // 1 vreg + 4 args (`v1 = this`, `v2 = i32`, `v3 = String`, `v4 = u1`)
+    b.method_set_body(
+        m_ctor,
+        1,
+        4,
+        &[S::MovObj(Reg(0), Reg(1)), S::Lda(Reg(2)), S::ReturnVoid],
+    )
+    .unwrap();
+
+    let m_format = b.add_method(fmt_cls, "format", p_inst_str, AccessFlags::PUBLIC);
+    b.method_set_body(m_format, 0, 4, &[S::LdaObj(Reg(2)), S::ReturnObj])
+        .unwrap();
+
+    let _m_abs = b.add_method(
+        fmt_cls,
+        "abstractFormat",
+        p_inst_i32,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    let _m_nat = b.add_method(
+        fmt_cls,
+        "nativeFormat",
+        p_inst_u1,
+        AccessFlags::PUBLIC | AccessFlags::NATIVE,
+    );
+    let _m_ext = b.add_external_method(ext_sink, "accept", p_ctor, AccessFlags::PUBLIC);
+
+    let m_static = b.add_method(
+        fmt_cls,
+        "staticHelper",
+        p_inst_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    // Static (`H = 0`): 3 args (`v0 = i32`, `v1 = String`, `v2 = u1`)
+    b.method_set_body(
+        m_static,
+        0,
+        3,
+        &[S::Lda(Reg(0)), S::Add2(Reg(2)), S::Return],
+    )
+    .unwrap();
+
+    let bytes = b.finalize().unwrap();
+    let decoded = decode(&bytes).unwrap();
+
+    let seq = lift_static_file_with_options(
+        &decoded,
+        &LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+        },
+    )
+    .unwrap();
+    let report = verify_module(&seq);
+    assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+    let fmt_cid = find_class_id(&seq, "Lcom/example/Formatter;");
+    let str_cid = find_class_id(&seq, "Lstd/core/String;");
+    let ext_cid = find_class_id(&seq, "Lcom/example/ExtSink;");
+
+    let expected_fmt_inst = vec![
+        Ty::Static(StaticTy::Reference(fmt_cid)),
+        Ty::Static(StaticTy::I32),
+        Ty::Static(StaticTy::Reference(str_cid)),
+        Ty::Static(StaticTy::U1),
+    ];
+    for name in ["<ctor>", "format", "abstractFormat", "nativeFormat"] {
+        let (_, fd) = find_func(&seq, "Lcom/example/Formatter;", name);
+        let sig = fd.sig.as_ref().expect("static method carries Signature");
+        assert_eq!(
+            sig.param_tys, expected_fmt_inst,
+            "Signature::param_tys mismatch on {name}"
+        );
+        let param_val_tys: Vec<Ty> = fd
+            .params
+            .iter()
+            .map(|&v| seq.values[v.index()].ty.clone())
+            .collect();
+        assert_eq!(
+            param_val_tys, sig.param_tys,
+            "1-to-1 fd.params vs sig.param_tys mismatch on {name}"
+        );
+    }
+
+    let (_, ext_fd) = find_func(&seq, "Lcom/example/ExtSink;", "accept");
+    let ext_sig = ext_fd
+        .sig
+        .as_ref()
+        .expect("external method carries Signature");
+    assert_eq!(
+        ext_sig.param_tys,
+        vec![
+            Ty::Static(StaticTy::Reference(ext_cid)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(str_cid)),
+            Ty::Static(StaticTy::U1),
+        ]
+    );
+    let ext_val_tys: Vec<Ty> = ext_fd
+        .params
+        .iter()
+        .map(|&v| seq.values[v.index()].ty.clone())
+        .collect();
+    assert_eq!(ext_val_tys, ext_sig.param_tys);
+
+    let (_, static_fd) = find_func(&seq, "Lcom/example/Formatter;", "staticHelper");
+    let static_sig = static_fd
+        .sig
+        .as_ref()
+        .expect("static method carries Signature");
+    assert_eq!(
+        static_sig.param_tys,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(str_cid)),
+            Ty::Static(StaticTy::U1),
+        ]
+    );
+    let static_val_tys: Vec<Ty> = static_fd
+        .params
+        .iter()
+        .map(|&v| seq.values[v.index()].ty.clone())
+        .collect();
+    assert_eq!(static_val_tys, static_sig.param_tys);
+}
+
+#[test]
+fn forensic_external_methods_without_proto_preserve_range_and_bounded_slot_args() {
+    let mut b = StaticAbcBuilder::new();
+    let glob = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+    let p_void = b.add_proto(StaticType::Void, &[]);
+    let m_seed = b.add_method(
+        glob,
+        "seed",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_seed, 0, 0, &[S::ReturnVoid]).unwrap();
+
+    let mut decoded = decode(&b.finalize().unwrap()).unwrap();
+    let glob_sid = decoded.strings.get_or_intern("LETSGLOBAL;");
+    let ext_cls_sid = decoded.strings.get_or_intern("Lcom/forensic/NoProtoSdk;");
+    let ext_static_sid = decoded.strings.get_or_intern("staticRangeFn");
+    let ext_virt_sid = decoded.strings.get_or_intern("virtRangeFn");
+    let ext_ctor_sid = decoded.strings.get_or_intern("<ctor>");
+    let ext_ets_sid = decoded.strings.get_or_intern("etsNameRangeFn");
+    let ext_zero_sid = decoded.strings.get_or_intern("zeroFrameFn");
+    let caller_range_sid = decoded.strings.get_or_intern("callerRange");
+    let caller_zero_sid = decoded.strings.get_or_intern("callerZeroFrame");
+
+    let mut ents_range = StaticMethodEntities::new();
+    ents_range.insert(
+        (StaticEntityKind::MethodId, 10),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_static_sid,
+            source_offset: 0xA000,
+        },
+    );
+    ents_range.insert(
+        (StaticEntityKind::MethodId, 11),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_virt_sid,
+            source_offset: 0xA010,
+        },
+    );
+    ents_range.insert(
+        (StaticEntityKind::MethodId, 12),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_ctor_sid,
+            source_offset: 0xA020,
+        },
+    );
+    ents_range.insert(
+        (StaticEntityKind::MethodId, 13),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_ets_sid,
+            source_offset: 0xA030,
+        },
+    );
+
+    // Frame has `num_vregs = 4, num_args = 0` (`v0..v3`, `frame_limit = 4`):
+    // - `InitobjRange(12, Reg(2))` -> `NewObject` (`this`) + `[v2, v3]` (`3` total args)
+    // - `CallRange(10, Reg(1))` -> `[v1, v2, v3]` (`3` range args)
+    // - `CallVirtRange(11, Reg(0))` -> `receiver = v0`, `args = [v1, v2, v3]` (`3` explicit args)
+    // - `EtsCallNameRange(13, Reg(1))` -> `receiver = v1`, `args = [v2, v3]` (`2` explicit args)
+    // - `CallAccShort(10, Reg(1), Imm(1))` -> `[v1, acc]` (`2` args)
+    decoded
+        .classes
+        .get_mut(&glob_sid)
+        .unwrap()
+        .methods
+        .push(Method {
+            name: caller_range_sid,
+            offset: 0,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: erek_abc::FunctionKind::None,
+            source_lang: AbcSourceLang::ArkTs,
+            is_external: false,
+            return_type: Some(Type::Void),
+            arg_types: Vec::new(),
+            body: Some(static_body(
+                4,
+                0,
+                vec![
+                    S::Movi(Reg(1), Imm(11)),
+                    S::Movi(Reg(2), Imm(22)),
+                    S::Movi(Reg(3), Imm(33)),
+                    S::InitobjRange(EntityId(12), Reg(2)),
+                    S::StaObj(Reg(0)),
+                    S::CallRange(EntityId(10), Reg(1)),
+                    S::CallVirtRange(EntityId(11), Reg(0)),
+                    S::EtsCallNameRange(EntityId(13), Reg(0)),
+                    S::Ldai(Imm(99)),
+                    S::CallAccShort(EntityId(10), Reg(1), Imm(1)),
+                    S::ReturnVoid,
+                ],
+                ents_range,
+                Vec::new(),
+            )),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+
+    // Also test a `0`-register frame (`num_vregs = 0, num_args = 0`) calling forensic
+    // stubs with zero-filled `Reg(0)` padding (`CallShort` & `InitobjShort` & `InitobjRange`).
+    let mut ents_zero = StaticMethodEntities::new();
+    ents_zero.insert(
+        (StaticEntityKind::MethodId, 20),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_zero_sid,
+            source_offset: 0xA040,
+        },
+    );
+    ents_zero.insert(
+        (StaticEntityKind::MethodId, 21),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_ctor_sid,
+            source_offset: 0xA020,
+        },
+    );
+    decoded
+        .classes
+        .get_mut(&glob_sid)
+        .unwrap()
+        .methods
+        .push(Method {
+            name: caller_zero_sid,
+            offset: 0,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: erek_abc::FunctionKind::None,
+            source_lang: AbcSourceLang::ArkTs,
+            is_external: false,
+            return_type: Some(Type::Void),
+            arg_types: Vec::new(),
+            body: Some(static_body(
+                0,
+                0,
+                vec![
+                    S::CallShort(EntityId(20), Reg(0), Reg(0)),
+                    S::InitobjShort(EntityId(21), Reg(0), Reg(0)),
+                    S::InitobjRange(EntityId(21), Reg(0)),
+                    S::ReturnVoid,
+                ],
+                ents_zero,
+                Vec::new(),
+            )),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+
+    let ir = lift_static_file(&decoded).unwrap();
+    let report = verify_module(&ir);
+    assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+    let (_, range_fd) = find_func(&ir, "LETSGLOBAL;", "callerRange");
+    let ops: Vec<&Op> = range_fd
+        .blocks
+        .iter()
+        .flat_map(|&bb| &ir.blocks[bb.index()].insts)
+        .map(|&iid| &ir.insts[iid.index()].op)
+        .collect();
+
+    // 1. `InitobjRange(12, Reg(2))` -> `CallStatic` on `<ctor>` has `[obj, v2, v3]` (`len == 3`).
+    let ctor_fid = find_func(&ir, "Lcom/forensic/NoProtoSdk;", "<ctor>").0;
+    let static_fid = find_func(&ir, "Lcom/forensic/NoProtoSdk;", "staticRangeFn").0;
+    let virt_fid = find_func(&ir, "Lcom/forensic/NoProtoSdk;", "virtRangeFn").0;
+
+    let ctor_call = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::CallStatic { callee, args } if *callee == ctor_fid => Some(args),
+            _ => None,
+        })
+        .expect("forensic InitobjRange CallStatic");
+    assert_eq!(ctor_call.len(), 3, "InitobjRange must pass [this, v2, v3]");
+
+    // 2. `CallRange(10, Reg(1))` -> `CallStatic` on `staticRangeFn` has `[v1, v2, v3]` (`len == 3`),
+    //    and `CallAccShort(10, Reg(1), Imm(1))` has `[v1, acc]` (`len == 2`).
+    let static_calls: Vec<&[erek_ir::ValueId]> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::CallStatic { callee, args } if *callee == static_fid => Some(args.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(static_calls.len(), 2);
+    assert_eq!(
+        static_calls[0].len(),
+        3,
+        "CallRange must pass [v1, v2, v3] instead of slicing to 0"
+    );
+    assert_eq!(static_calls[1].len(), 2);
+
+    // 3. `CallVirtRange(11, Reg(0))` -> `CallVirt` has `receiver = v0` and `args = [v1, v2, v3]` (`len == 3`).
+    let virt_args = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::CallVirt { callee, args, .. } if *callee == virt_fid => Some(args),
+            _ => None,
+        })
+        .expect("forensic CallVirtRange");
+    assert_eq!(
+        virt_args.len(),
+        3,
+        "CallVirtRange must pass [v1, v2, v3] after receiver v0"
+    );
+
+    // 4. `EtsCallNameRange(13, Reg(0))` -> `EtsCallByName` has `args = [v1, v2, v3]` (`len == 3`).
+    let ets_args = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::EtsCallByName { args, .. } => Some(args),
+            _ => None,
+        })
+        .expect("forensic EtsCallNameRange");
+    assert_eq!(ets_args.len(), 3);
+
+    // 5. Malformed out-of-range non-zero register on forensic `CallShort` returns `InvalidRegister`.
+    let mut bad_decoded = decoded.clone();
+    let mut bad_ents = StaticMethodEntities::new();
+    bad_ents.insert(
+        (StaticEntityKind::MethodId, 30),
+        StaticEntityRef::ExternalMethod {
+            class: ext_cls_sid,
+            name: ext_static_sid,
+            source_offset: 0xA000,
+        },
+    );
+    let bad_fn_sid = bad_decoded.strings.get_or_intern("badForensicSlot");
+    bad_decoded
+        .classes
+        .get_mut(&glob_sid)
+        .unwrap()
+        .methods
+        .push(Method {
+            name: bad_fn_sid,
+            offset: 0,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: erek_abc::FunctionKind::None,
+            source_lang: AbcSourceLang::ArkTs,
+            is_external: false,
+            return_type: Some(Type::Void),
+            arg_types: Vec::new(),
+            body: Some(static_body(
+                2,
+                0,
+                vec![
+                    S::Movi(Reg(0), Imm(1)),
+                    S::CallShort(EntityId(30), Reg(0), Reg(9)),
+                    S::ReturnVoid,
+                ],
+                bad_ents,
+                Vec::new(),
+            )),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+    assert!(matches!(
+        lift_static_file(&bad_decoded),
+        Err(LiftError::InvalidRegister {
+            reg: 9,
+            frame_limit: 2
+        })
+    ));
+}
+
+#[test]
+fn malformed_literal_arrays_return_identical_lift_errors_under_sequential_and_parallel() {
+    // Build a static container exceeding `PARALLEL_MIN_METHODS` (`>= 32`) and
+    // `PARALLEL_MIN_BYTECODES` (`>= 1,024`) so `LiftOptions { parallel: true, .. }`
+    // exercises Rayon parallel lifting directly alongside `parallel: false`.
+    let build_parallel_scale_file = |bad_lit_arrays: Vec<LiteralArray>| -> File {
+        let mut b = StaticAbcBuilder::new();
+        let glob = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+        let p_i32 = b.add_proto(StaticType::I32, &[StaticType::I32]);
+
+        for mi in 0..36u32 {
+            let m = b.add_method(
+                glob,
+                &format!("worker_{mi}"),
+                p_i32,
+                AccessFlags::PUBLIC | AccessFlags::STATIC,
+            );
+            let mut body_insns = Vec::with_capacity(34);
+            body_insns.push(S::Mov(Reg(0), Reg(1)));
+            for _ in 0..15 {
+                body_insns.push(S::Inci(Reg(0), Imm(1)));
+                body_insns.push(S::Lda(Reg(0)));
+            }
+            body_insns.push(S::Lda(Reg(0)));
+            body_insns.push(S::Return);
+            b.method_set_body(m, 1, 1, &body_insns).unwrap();
+        }
+
+        let mut file = decode(&b.finalize().unwrap()).unwrap();
+        file.literal_arrays = bad_lit_arrays;
+
+        // Inject `LdaConst(Reg(0), EntityId(0))` into method #19 so a worker in the
+        // middle of the parallel schedule hits the malformed literal array.
+        let glob_sid = file.strings.get_or_intern("LETSGLOBAL;");
+        let mut ents = StaticMethodEntities::new();
+        ents.insert(
+            (StaticEntityKind::LiteralarrayId, 0),
+            StaticEntityRef::LiteralArray(LiteralArrayIdx(0)),
+        );
+        let mut bad_insns = vec![S::LdaConst(Reg(0), EntityId(0))];
+        for _ in 0..30 {
+            bad_insns.push(S::Nop);
+        }
+        bad_insns.push(S::Lda(Reg(1)));
+        bad_insns.push(S::Return);
+        file.classes.get_mut(&glob_sid).unwrap().methods[19].body =
+            Some(static_body(1, 1, bad_insns, ents, Vec::new()));
+        file
+    };
+
+    let cases: Vec<Vec<LiteralArray>> = vec![
+        Vec::new(),
+        vec![LiteralArray {
+            source_offset: None,
+            values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(42))],
+        }],
+        vec![LiteralArray {
+            source_offset: None,
+            values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(0))],
+        }],
+        vec![
+            LiteralArray {
+                source_offset: None,
+                values: vec![LiteralValue::LiteralArray(LiteralArrayIdx(1))],
+            },
+            LiteralArray {
+                source_offset: None,
+                values: vec![LiteralValue::LiteralBufferIndex(LiteralArrayIdx(0))],
+            },
+        ],
+        vec![LiteralArray {
+            source_offset: None,
+            values: vec![LiteralValue::String(erek_abc::StringId::new(99_999))],
+        }],
+        vec![LiteralArray {
+            source_offset: None,
+            values: vec![LiteralValue::Method(erek_abc::MethodIdx(999))],
+        }],
+    ];
+
+    for bad_lits in cases {
+        let file = build_parallel_scale_file(bad_lits);
+        let seq_err = lift_static_file_with_options(
+            &file,
+            &LiftOptions {
+                retain_tail_capacity: false,
+                parallel: false,
+            },
+        )
+        .expect_err("sequential lift must reject malformed literal array");
+        let par_err = lift_static_file_with_options(
+            &file,
+            &LiftOptions {
+                retain_tail_capacity: false,
+                parallel: true,
+            },
+        )
+        .expect_err("parallel lift must reject malformed literal array");
+        assert_eq!(
+            std::mem::discriminant(&seq_err),
+            std::mem::discriminant(&par_err),
+            "seq={seq_err:?} vs par={par_err:?}"
+        );
+        assert_eq!(seq_err.to_string(), par_err.to_string());
+    }
+}
+
+#[test]
+fn fast_and_critical_native_without_acc_native_lift_as_bodyless_native_and_reject_bodies() {
+    let mut b = StaticAbcBuilder::new();
+    let glob = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
+    let p_i32 = b.add_proto(StaticType::I32, &[StaticType::I32]);
+
+    // Bodyless `@ani.unsafe.Quick` (`FAST_NATIVE`) & `@ani.unsafe.Direct` (`CRITICAL_NATIVE`)
+    // declarations without `AccessFlags::NATIVE` (`0x0100`).
+    let _m_fast = b.add_method(
+        glob,
+        "quickAdd",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::FAST_NATIVE,
+    );
+    let _m_crit = b.add_method(
+        glob,
+        "directAdd",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::CRITICAL_NATIVE,
+    );
+
+    let decoded = decode(&b.finalize().unwrap()).unwrap();
+    let ir = lift_static_file(&decoded).expect("bodyless FAST_NATIVE / CRITICAL_NATIVE lift");
+    let report = verify_module(&ir);
+    assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+    for name in ["quickAdd", "directAdd"] {
+        let (_, fd) = find_func(&ir, "LETSGLOBAL;", name);
+        assert!(fd.modifiers.contains(Modifiers::NATIVE));
+        assert!(fd.is_bodyless());
+        assert!(fd.blocks.is_empty());
+        assert_eq!(fd.params.len(), 1);
+    }
+
+    // Attaching a bytecode body to a `FAST_NATIVE` (no `AccessFlags::NATIVE`) method
+    // must be rejected with `LiftError::BodylessMethodHasBody`.
+    let mut bad_fast = decoded.clone();
+    let glob_sid = bad_fast.strings.get_or_intern("LETSGLOBAL;");
+    bad_fast.classes.get_mut(&glob_sid).unwrap().methods[0].body = Some(static_body(
+        0,
+        1,
+        vec![S::Lda(Reg(0)), S::Return],
+        StaticMethodEntities::new(),
+        Vec::new(),
+    ));
+    assert!(matches!(
+        lift_static_file(&bad_fast),
+        Err(LiftError::BodylessMethodHasBody)
+    ));
+}

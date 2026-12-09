@@ -183,3 +183,5 @@ mod arkui_struct_and_ui;
 mod arkui_v2_and_advanced;
 #[path = "decompile_suite/split_and_ohmurl.rs"]
 mod split_and_ohmurl;
+#[path = "decompile_suite/static_arkui.rs"]
+mod static_arkui;

@@ -127,6 +127,7 @@ impl<'m> Emitter<'m> {
         indent: usize,
         style: InlineHeaderStyle,
         inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
+        subst_body: Option<&'b [SNode]>,
         inline_dec_plan: Option<&'b crate::decorators::ClassDecoratorPlan>,
         dec_scope: &mut stmt::TsDecoratorScope<'b>,
         tasks: &mut Vec<PrintTask<'b>>,
@@ -184,40 +185,54 @@ impl<'m> Emitter<'m> {
             out.push_str(&format!("{body_pad}\"use strict\";\n"));
         }
 
+        let active_body: &'b [SNode] = subst_body.unwrap_or(&p.body);
         let mut suppressed_fn_lets = inline_dec_plan
             .map(|d| d.dead_helpers.clone())
             .unwrap_or_default();
         if self.opts.ts || self.opts.extension.is_some() {
             suppressed_fn_lets.extend(crate::ts_enum::collect_emitted_enum_names(
-                &p.body,
+                active_body,
                 &self.ts_enums,
             ));
         }
-        let next_dec_scope =
-            stmt::TsDecoratorScope::new(inline_dec_plan.map(|d| &d.classes), &p.body, &p.rf.params);
+        let next_dec_scope = stmt::TsDecoratorScope::new(
+            inline_dec_plan.map(|d| &d.classes),
+            active_body,
+            &p.rf.params,
+        );
         let prev_kind = std::mem::replace(&mut self.current_kind, p.rf.kind);
-        let prev_hoisted = std::mem::replace(&mut self.hoisted, escaped_temps(&p.body));
+        let prev_hoisted = std::mem::replace(&mut self.hoisted, escaped_temps(active_body));
         let prev_dec_scope = std::mem::replace(dec_scope, next_dec_scope);
-        let ldecls = lex_decls(&p.body, &p.rf.params);
+        let ldecls = lex_decls(active_body, &p.rf.params);
         for d in &ldecls {
             if !suppressed_fn_lets.contains(d) {
                 out.push_str(&format!("{body_pad}let {d};\n"));
             }
         }
         let extra_lex =
-            self.own_child_only_lex_decls(func, &p.rf.params, &p.body, &ldecls, inline_pool);
+            self.own_child_only_lex_decls(func, &p.rf.params, active_body, &ldecls, inline_pool);
         for d in extra_lex {
             if !suppressed_fn_lets.contains(&d) {
                 out.push_str(&format!("{body_pad}let {d};\n"));
             }
         }
         for h in &self.hoisted {
-            if self.is_hoisted_sugar_component(&p.body, h) {
+            if self.is_hoisted_sugar_component(active_body, h) {
                 continue;
             }
-            out.push_str(&format!(
-                "{body_pad}var {h}; /* hoisted temp: used outside its def's block */\n"
-            ));
+            if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                if let Some(ty_s) =
+                    super::static_arkts::infer_declared_temp_static_ty(self.module, active_body, h)
+                {
+                    out.push_str(&format!("{body_pad}let {h}: {ty_s};\n"));
+                } else {
+                    out.push_str(&format!("{body_pad}let {h};\n"));
+                }
+            } else {
+                out.push_str(&format!(
+                    "{body_pad}var {h}; /* hoisted temp: used outside its def's block */\n"
+                ));
+            }
         }
         tasks.push(PrintTask::ExitInlineFunc {
             func,
@@ -227,7 +242,7 @@ impl<'m> Emitter<'m> {
             closing: style.closing,
         });
         tasks.push(PrintTask::Nodes {
-            slice: &p.body,
+            slice: active_body,
             indent,
         });
     }
@@ -500,6 +515,7 @@ impl<'m> Emitter<'m> {
         tasks.push(PrintTask::EnterInlineFunc {
             func: ctor,
             indent: indent + 2,
+            closure_key: None,
             style: InlineHeaderStyle {
                 open_paren: false,
                 drop_ret_ty: true,
@@ -605,6 +621,7 @@ impl<'m> Emitter<'m> {
         tasks.push(PrintTask::EnterInlineFunc {
             func: f,
             indent: indent + 2,
+            closure_key: None,
             style: InlineHeaderStyle {
                 open_paren: false,
                 drop_ret_ty: false,
@@ -909,6 +926,14 @@ impl<'m> Emitter<'m> {
     /// Format the visible parameter list and optional TypeScript `: RetTy`
     /// suffix for `rf` under [`Emitter::opts`].
     pub fn params_ret(&self, rf: &RecoveredFunc) -> (String, String) {
+        if self.current_dialect == erek_ir::Dialect::StaticArkTS
+            || self
+                .module
+                .func(rf.func)
+                .is_some_and(|f| self.module.func_dialect(f) == erek_ir::Dialect::StaticArkTS)
+        {
+            return self.format_static_params_ret(rf);
+        }
         let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
         if !self.opts.ts {
             return (visible.join(", "), String::new());

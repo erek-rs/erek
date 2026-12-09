@@ -13,5 +13,6 @@ mod info;
 mod input_container;
 mod rewrite;
 mod run_dispatch;
+mod static_arkts_e2e;
 mod taint;
 mod taint_budgets;

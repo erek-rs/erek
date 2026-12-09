@@ -807,6 +807,10 @@ pub fn expr_children(e: &Expr) -> Vec<&Expr> {
                 }
             }
         }
+        Expr::TypeAs { expr: inner, .. }
+        | Expr::NonNull { expr: inner }
+        | Expr::StaticNewArray { len: inner, .. }
+        | Expr::EtsAsync { arg: inner, .. } => out.push(inner),
         _ => {}
     }
     out
@@ -969,6 +973,10 @@ pub fn expr_children_mut(e: &mut Expr) -> Vec<&mut Expr> {
                 }
             }
         }
+        Expr::TypeAs { expr: inner, .. }
+        | Expr::NonNull { expr: inner }
+        | Expr::StaticNewArray { len: inner, .. }
+        | Expr::EtsAsync { arg: inner, .. } => out.push(inner),
         _ => {}
     }
     out

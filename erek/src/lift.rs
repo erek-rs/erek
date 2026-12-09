@@ -190,9 +190,29 @@ pub fn lift_abc_arc(
 ) -> Result<erek_ir::Module> {
     let mut file = decode_abc_arc(abc, name, provenance, exec, observer)?;
     if exec.forensic {
+        let is_static_dialect = file.dialect() == Some(erek_abc::Dialect::Static);
         for cls in file.classes.values_mut() {
             for method in &mut cls.methods {
-                if !method.is_external && method.body.as_ref().is_none_or(|b| b.insn_count() == 0) {
+                let is_static_bodyless_decl = is_static_dialect
+                    && method.access_flags.intersects(
+                        erek_abc::AccessFlags::ABSTRACT
+                            | erek_abc::AccessFlags::NATIVE
+                            | erek_abc::AccessFlags::FAST_NATIVE
+                            | erek_abc::AccessFlags::CRITICAL_NATIVE,
+                    );
+                if (method.is_external || is_static_bodyless_decl) && method.body.is_some() {
+                    observer.on_forensic_warning(ForensicWarning {
+                        module: name.to_string(),
+                        provenance: provenance.to_string(),
+                        kind: "method_body".to_string(),
+                        offset: Some(method.offset as usize),
+                        message: "unexpected bytecode body on external/abstract/native declaration stripped".to_string(),
+                    });
+                    method.body = None;
+                } else if !method.is_external
+                    && !is_static_bodyless_decl
+                    && method.body.as_ref().is_none_or(|b| b.insn_count() == 0)
+                {
                     if method.body.is_some() {
                         observer.on_forensic_warning(ForensicWarning {
                             module: name.to_string(),
@@ -444,5 +464,73 @@ mod tests {
             "raw .abc Arc<[u8]> must reach strong_count == 0 immediately upon lift_abc_arc return"
         );
         assert_eq!(ir.functions.len(), 1);
+    }
+
+    #[test]
+    fn forensic_lift_abc_arc_strips_anomalous_body_on_static_abstract_and_native_decls() {
+        use crate::observer::CollectedDiagnostics;
+        use erek_abc::isa::StaticBytecode;
+        use erek_abc::static_builder::StaticType;
+        use erek_abc::{AccessFlags, StaticAbcBuilder};
+
+        let mut sb = StaticAbcBuilder::new();
+        let cls = sb.add_class(
+            "Lpkg/Anomalous;",
+            AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+        );
+        let proto = sb.add_proto(StaticType::Void, &[]);
+        let m_abs = sb.add_method(
+            cls,
+            "absWithBody",
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+        );
+        sb.method_set_body(m_abs, 0, 1, &[StaticBytecode::ReturnVoid])
+            .expect("attach anomalous body to abstract method");
+        let m_fast_native = sb.add_method(
+            cls,
+            "fastNativeWithBody",
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::FAST_NATIVE,
+        );
+        sb.method_set_body(m_fast_native, 0, 0, &[StaticBytecode::ReturnVoid])
+            .expect("attach anomalous body to fast_native method");
+        let raw_abc: Arc<[u8]> = Arc::from(sb.finalize().expect("finalize static abc"));
+
+        let strict_err = lift_abc_arc(
+            Arc::clone(&raw_abc),
+            "anomalous_static",
+            "anomalous_static.abc",
+            &erek_abc_ir::lift::LiftOptions::default(),
+            ExecOptions::default(),
+            &mut NoopObserver,
+        )
+        .expect_err("strict lift_abc_arc must reject body on abstract/fast_native declaration");
+        assert!(
+            strict_err.to_string().contains("bodyless")
+                && strict_err.to_string().contains("must not carry a body"),
+            "unexpected strict error: {strict_err}"
+        );
+
+        let mut obs = CollectedDiagnostics::new();
+        let ir = lift_abc_arc(
+            raw_abc,
+            "anomalous_static",
+            "anomalous_static.abc",
+            &erek_abc_ir::lift::LiftOptions::default(),
+            ExecOptions { forensic: true },
+            &mut obs,
+        )
+        .expect("forensic lift_abc_arc must strip anomalous bodies and lift cleanly");
+        assert!(
+            erek_ir::verify_module(&ir).is_ok(),
+            "forensic lifted module must pass verify_module"
+        );
+        let body_warnings = obs
+            .warnings
+            .iter()
+            .filter(|w| w.kind == "method_body")
+            .count();
+        assert_eq!(body_warnings, 2);
     }
 }

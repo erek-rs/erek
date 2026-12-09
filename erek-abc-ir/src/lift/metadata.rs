@@ -303,15 +303,36 @@ pub(crate) fn func_role(file: &erek_abc::File, method: &Method) -> FuncRole {
     }
 }
 
-/// Translate method-level [`Modifiers`], combining `access_flags` (`ACC_NATIVE`
-/// -> [`Modifiers::NATIVE`]), `method.function_kind`
+/// Translate method-level [`Modifiers`], combining `access_flags`
+/// (`ACC_NATIVE | ACC_FAST_NATIVE | ACC_CRITICAL_NATIVE` ->
+/// [`Modifiers::NATIVE`] on `Dialect::Static` containers where bits `8..15` are
+/// not overloaded as a dynamic `FunctionKind` per `design/static-core.md`
+/// §2.2 #3), `method.function_kind`
 /// ([`erek_abc::FunctionKind::ConcurrentFunction`] -> [`Modifiers::CONCURRENT`],
 /// [`erek_abc::FunctionKind::SendableFunction`] -> [`Modifiers::SENDABLE`]),
 /// and `O(1)` `file.strings` annotation checks (`L_ESConcurrentModuleRequestsAnnotation;`
 /// / `L_ESSendableAnnotation;`, `#107`).
 pub(crate) fn translate_method_modifiers(file: &erek_abc::File, method: &Method) -> Modifiers {
-    let mut m = modifiers(method.access_flags);
-    if method.access_flags.contains(AccessFlags::NATIVE) {
+    // Dynamic `libpandafile` unconditionally reserves `MethodItem::access_flags[8..15]`
+    // (`0xFF00`) for the 8-bit `FunctionKind` (`Function = 1 -> 0x0100 == ACC_NATIVE`,
+    // `AsyncFunction = 4 -> 0x0400 == ACC_ABSTRACT`, `SendableFunction = 9 -> 0x0900`),
+    // even when forensic decoding of an unknown kind byte falls back to
+    // `FunctionKind::None`. Always strip `0xFF00` on non-static containers so
+    // dynamic JS/TS functions are never misclassified as bodyless `NATIVE`/`ABSTRACT`.
+    let is_static_container = file.dialect() == Some(erek_abc::Dialect::Static);
+    let clean_flags = if !is_static_container {
+        method
+            .access_flags
+            .difference(AccessFlags::from_bits_retain(0xFF00))
+    } else {
+        method.access_flags
+    };
+    let mut m = modifiers(clean_flags);
+    if is_static_container
+        && clean_flags.intersects(
+            AccessFlags::NATIVE | AccessFlags::FAST_NATIVE | AccessFlags::CRITICAL_NATIVE,
+        )
+    {
         m |= Modifiers::NATIVE;
     }
     match method.function_kind {

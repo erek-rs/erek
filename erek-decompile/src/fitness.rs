@@ -210,14 +210,7 @@ pub fn fitness_of(op: &Op) -> Fitness {
         | AsyncResolve { .. }
         | AsyncReject { .. }
         | AsyncGeneratorResolve { .. }
-        | AsyncGeneratorReject { .. }
-        | EtsAsyncOp {
-            kind:
-                erek_ir::EtsAsyncKind::Dispatch
-                | erek_ir::EtsAsyncKind::Resolve
-                | erek_ir::EtsAsyncKind::Reject,
-            ..
-        } => Fitness::Hard,
+        | AsyncGeneratorReject { .. } => Fitness::Hard,
         // ── N (everything else) ──
         _ => Fitness::NeedsWork,
     }
@@ -292,6 +285,13 @@ pub fn elision_reason(op: &Op) -> Option<&'static str> {
         }
         NotifyConcurrentResult { .. } => {
             "ArkTS @Concurrent result notification; the function's `return` carries the source value"
+        }
+        EtsNullCheck { .. } => "ArkTS 1.2 non-null guard; implicit in typed reference access (#68)",
+        EtsAsyncOp {
+            kind: erek_ir::EtsAsyncKind::Dispatch,
+            ..
+        } => {
+            "ArkTS 1.2 stackless coroutine entry/resume dispatch; implicit in `async` control flow (#68)"
         }
         _ => return None,
     })
@@ -814,15 +814,21 @@ mod tests {
                 "unexpected op_name for {:?}",
                 inst.op
             );
-            assert_eq!(elision_reason(&inst.op), None);
-            let expected_fitness = match &inst.op {
-                Op::EtsAsyncOp {
-                    kind: EtsAsyncKind::Dispatch | EtsAsyncKind::Resolve | EtsAsyncKind::Reject,
-                    ..
-                } => Fitness::Hard,
-                _ => Fitness::NeedsWork,
-            };
-            assert_eq!(fitness_of(&inst.op), expected_fitness, "{:?}", inst.op);
+            let expect_elided = matches!(
+                inst.op,
+                Op::EtsNullCheck { .. }
+                    | Op::EtsAsyncOp {
+                        kind: EtsAsyncKind::Dispatch,
+                        ..
+                    }
+            );
+            assert_eq!(
+                elision_reason(&inst.op).is_some(),
+                expect_elided,
+                "{:?}",
+                inst.op
+            );
+            assert_eq!(fitness_of(&inst.op), Fitness::NeedsWork, "{:?}", inst.op);
         }
 
         // Verify symbol hints on the 7 named/field/call static ops.
@@ -914,46 +920,58 @@ mod tests {
                 .histogram
                 .get(name)
                 .unwrap_or_else(|| panic!("missing {name} in Stage-A histogram"));
-            assert!(
-                stat.get(Outcome::Fallback) >= 1,
-                "{name} must record Outcome::Fallback: {stat:?}"
+            assert_eq!(
+                stat.get(Outcome::Fallback),
+                0,
+                "{name} must not fall back at Stage A: {stat:?}"
             );
-            assert_eq!(stat.get(Outcome::Expressed), 0, "{name}: {stat:?}");
-            assert_eq!(stat.get(Outcome::Elided), 0, "{name}: {stat:?}");
+            match name {
+                "EtsNullCheck" => {
+                    assert_eq!(stat.get(Outcome::Elided), 1, "{name}: {stat:?}");
+                }
+                "EtsAsyncOp" => {
+                    assert_eq!(stat.get(Outcome::Elided), 1, "{name}: {stat:?}");
+                    assert_eq!(stat.get(Outcome::Plumbing), 4, "{name}: {stat:?}");
+                }
+                _ => {
+                    assert!(
+                        stat.get(Outcome::Expressed) >= 1,
+                        "{name} must record Outcome::Expressed: {stat:?}"
+                    );
+                }
+            }
         }
 
         let d1 = decompile_module(&m, &EmitOptions::default());
         let d2 = decompile_module(&m, &EmitOptions::default());
         assert_eq!(d1.text, d2.text);
         assert_eq!(d1.stats, d2.stats);
-        for name in expected_static_names {
-            assert!(
-                d1.stats.fallback_comments.get(name).copied().unwrap_or(0) >= 1,
-                "missing fallback comment for {name} in:\n{}",
-                d1.text
-            );
-        }
-        assert!(d1.text.contains("/* fallback StoreField:"));
-        assert!(d1.text.contains("/* fallback StoreStaticField:"));
-        assert!(d1.text.contains("/* fallback StoreElem:"));
-        assert!(d1.text.contains("/* fallback EtsStoreByName:"));
-        assert!(d1.text.contains("/* fallback EtsNullCheck:"));
-        assert!(d1.text.contains("/* fallback EtsAsyncOp:"));
         assert!(
+            d1.stats.fallback_comments.is_empty(),
+            "unexpected fallback comments: {:?}\n{}",
+            d1.stats.fallback_comments,
             d1.text
-                .contains("const count = undefined /*fallback LoadField:")
         );
-        assert!(
-            d1.text
-                .contains("const sharedCount = undefined /*fallback LoadStaticField:")
-        );
-        assert!(
-            d1.text
-                .contains("const namedProp = undefined /*fallback EtsLoadByName:")
-        );
-        assert!(
-            d1.text
-                .contains("const namedMethod = undefined /*fallback EtsCallByName:")
-        );
+        let code_lines: String = d1
+            .text
+            .lines()
+            .filter(|l| !l.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!code_lines.contains("/* fallback"), "{}", d1.text);
+        assert!(!code_lines.contains("/*fallback"), "{}", d1.text);
+        assert!(d1.text.contains("class Sample"), "{}", d1.text);
+        assert!(d1.text.contains("async runStatic("), "{}", d1.text);
+        assert!(d1.text.contains("new Sample()"), "{}", d1.text);
+        assert!(d1.text.contains("new int["), "{}", d1.text);
+        assert!(d1.text.contains("instanceof Sample"), "{}", d1.text);
+        assert!(d1.text.contains("Sample.sharedCount"), "{}", d1.text);
+        assert!(d1.text.contains("Sample.staticHelper("), "{}", d1.text);
+        assert!(d1.text.contains(".virtHelper("), "{}", d1.text);
+        assert!(d1.text.contains(".namedProp"), "{}", d1.text);
+        assert!(d1.text.contains(".namedMethod("), "{}", d1.text);
+        assert!(d1.text.contains("typeof "), "{}", d1.text);
+        assert!(d1.text.contains("await "), "{}", d1.text);
+        assert!(d1.text.contains("throw "), "{}", d1.text);
     }
 }

@@ -63,6 +63,11 @@ pub(in crate::emit) enum PrintTask<'b> {
         primary_binding: String,
         indent: usize,
     },
+    StaticCatches {
+        catches: &'b [crate::structure::CatchClause],
+        idx: usize,
+        indent: usize,
+    },
     Expr {
         expr: &'b Expr,
         prec: u8,
@@ -93,6 +98,7 @@ pub(in crate::emit) enum PrintTask<'b> {
     EnterInlineFunc {
         func: FuncId,
         indent: usize,
+        closure_key: Option<usize>,
         style: InlineHeaderStyle,
     },
     ExitInlineFunc {
@@ -486,6 +492,115 @@ pub(in crate::emit) fn scan_nodes_inline_funcs(
     }
 }
 
+type StaticClosureItem = (usize, FuncId, Vec<(String, Expr)>, usize);
+
+fn collect_static_closures_in_expr(root: &Expr, depth: usize, out: &mut Vec<StaticClosureItem>) {
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Closure { body, captures, .. } = cur
+            && !captures.is_empty()
+        {
+            out.push((
+                std::ptr::from_ref(cur) as usize,
+                *body,
+                captures.clone(),
+                depth,
+            ));
+        }
+        stack.extend(crate::folds::expr_children(cur));
+    }
+}
+
+fn collect_static_closures_in_stmt(stmt: &Stmt, depth: usize, out: &mut Vec<StaticClosureItem>) {
+    for e in stmt_exprs(stmt) {
+        collect_static_closures_in_expr(e, depth, out);
+    }
+}
+
+fn collect_static_closures_in_leaf(leaf: &Leaf, depth: usize, out: &mut Vec<StaticClosureItem>) {
+    match leaf {
+        Leaf::Raw(s) => collect_static_closures_in_stmt(s, depth, out),
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+            collect_static_closures_in_expr(obj, depth, out);
+        }
+        Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {
+            collect_static_closures_in_expr(v, depth, out);
+        }
+        Leaf::Decl { value: None, .. } => {}
+    }
+}
+
+fn collect_static_closures_in_nodes(
+    nodes: &[SNode],
+    depth: usize,
+    out: &mut Vec<StaticClosureItem>,
+) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        collect_static_closures_in_leaf(l, depth, out);
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    collect_static_closures_in_expr(cond, depth, out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        collect_static_closures_in_expr(c, depth, out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    collect_static_closures_in_expr(cond, depth, out);
+                    stack.push(body);
+                }
+                SNode::Block(body) | SNode::Labeled { body, .. } => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::ForOf { iter, body, .. } => {
+                    collect_static_closures_in_expr(iter, depth, out);
+                    stack.push(body);
+                }
+                SNode::ForIn { obj, body, .. } => {
+                    collect_static_closures_in_expr(obj, depth, out);
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    collect_static_closures_in_expr(disc, depth, out);
+                    for c in cases.iter().rev() {
+                        for t in &c.tests {
+                            collect_static_closures_in_expr(t, depth, out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
 fn collect_negated_ifs_in_nodes(
     nodes: &[SNode],
     out: &mut std::collections::HashMap<*const SNode, Expr>,
@@ -630,6 +745,53 @@ impl<'m> Emitter<'m> {
         }
         for pre in inline_pool.values() {
             collect_negated_ifs_in_nodes(&pre.body, &mut negated_ifs);
+        }
+
+        // Pre-substitute captured expressions (`this.<field>` / `param$<i>`) for
+        // `Dialect::StaticArkTS` inline closure-class arrows into pinned `Box<[SNode]>`
+        // slices before building `tasks` so `EnterInlineFunc` borrows `&[SNode]`
+        // with zero recursion.
+        let mut subst_arena: Vec<Box<[SNode]>> = Vec::new();
+        let mut subst_map: HashMap<usize, usize> = HashMap::new();
+        if self.current_dialect == erek_ir::Dialect::StaticArkTS && !inline_pool.is_empty() {
+            let mut closure_queue: Vec<StaticClosureItem> = Vec::new();
+            match &root {
+                PrintRoot::Nodes(s, _) => {
+                    collect_static_closures_in_nodes(s, 0, &mut closure_queue)
+                }
+                PrintRoot::Node(n, _) => collect_static_closures_in_nodes(
+                    std::slice::from_ref(*n),
+                    0,
+                    &mut closure_queue,
+                ),
+                PrintRoot::Leaf(l, _) => collect_static_closures_in_leaf(l, 0, &mut closure_queue),
+                PrintRoot::Stmt(s, _) => collect_static_closures_in_stmt(s, 0, &mut closure_queue),
+                PrintRoot::Expr(e, _) => collect_static_closures_in_expr(e, 0, &mut closure_queue),
+                PrintRoot::ClassMethod { .. } => {}
+            }
+            for pre in inline_pool.values() {
+                collect_static_closures_in_nodes(&pre.body, 0, &mut closure_queue);
+            }
+            while let Some((addr, bfid, caps, depth)) = closure_queue.pop() {
+                if subst_map.contains_key(&addr) || depth > 32 {
+                    continue;
+                }
+                let Some(pre) = inline_pool.get(&bfid) else {
+                    continue;
+                };
+                let substituted = crate::static_folds::substitute_static_arrow_captures(
+                    &pre.body,
+                    &pre.rf.params,
+                    pre.rf.hidden_params,
+                    &caps,
+                );
+                let boxed: Box<[SNode]> = substituted.into_boxed_slice();
+                collect_negated_ifs_in_nodes(&boxed, &mut negated_ifs);
+                collect_static_closures_in_nodes(&boxed, depth + 1, &mut closure_queue);
+                let slot = subst_arena.len();
+                subst_arena.push(boxed);
+                subst_map.insert(addr, slot);
+            }
         }
 
         let mut tasks: Vec<PrintTask<'_>> = Vec::new();
@@ -792,6 +954,72 @@ impl<'m> Emitter<'m> {
                         });
                     }
                 }
+                PrintTask::StaticCatches {
+                    catches,
+                    idx,
+                    indent,
+                } => {
+                    if let Some(clause) = catches.get(idx) {
+                        if idx + 1 < catches.len() {
+                            tasks.push(PrintTask::StaticCatches {
+                                catches,
+                                idx: idx + 1,
+                                indent,
+                            });
+                        }
+                        let pad = "  ".repeat(indent);
+                        let binding = clause.binding.clone().unwrap_or_else(|| "e".to_string());
+                        let catch_param = if self.hoisted.contains(&binding) {
+                            format!("{binding}$catch")
+                        } else {
+                            binding.clone()
+                        };
+                        let ty_annot = if clause.type_classes.is_empty() {
+                            None
+                        } else {
+                            let has_object_catch_all = clause.type_classes.iter().any(|&cid| {
+                                self.module.class(cid).is_some_and(|c| {
+                                    sym_str(self.module, c.descriptor) == "Lstd/core/Object;"
+                                })
+                            });
+                            let is_trailing_error_catch_all = clause.type_classes.len() == 1
+                                && idx + 1 == catches.len()
+                                && self.module.class(clause.type_classes[0]).is_some_and(|c| {
+                                    sym_str(self.module, c.descriptor) == "Lstd/core/Error;"
+                                });
+                            if has_object_catch_all || is_trailing_error_catch_all {
+                                None
+                            } else {
+                                let mut parts = Vec::with_capacity(clause.type_classes.len());
+                                for &cid in &clause.type_classes {
+                                    let formatted = crate::static_folds::format_static_class_ty(
+                                        self.module,
+                                        cid,
+                                    );
+                                    if !parts.contains(&formatted) {
+                                        parts.push(formatted);
+                                    }
+                                }
+                                (!parts.is_empty()).then(|| parts.join(" | "))
+                            }
+                        };
+                        let header_param = match ty_annot {
+                            Some(ty_s) => format!("{catch_param}: {ty_s}"),
+                            None => catch_param.clone(),
+                        };
+                        if self.hoisted.contains(&binding) {
+                            out.push_str(&format!(
+                                "{pad}}} catch ({header_param}) {{\n{pad}  {binding} = {catch_param};\n"
+                            ));
+                        } else {
+                            out.push_str(&format!("{pad}}} catch ({header_param}) {{\n"));
+                        }
+                        tasks.push(PrintTask::Nodes {
+                            slice: &clause.body,
+                            indent: indent + 1,
+                        });
+                    }
+                }
                 PrintTask::Expr { expr, prec } => {
                     if expr.precedence() < prec {
                         out.push('(');
@@ -908,13 +1136,18 @@ impl<'m> Emitter<'m> {
                 PrintTask::EnterInlineFunc {
                     func,
                     indent,
+                    closure_key,
                     style,
                 } => {
+                    let subst_body = closure_key
+                        .and_then(|k| subst_map.get(&k))
+                        .map(|&slot| &*subst_arena[slot]);
                     self.step_enter_inline_func(
                         func,
                         indent,
                         style,
                         &inline_pool,
+                        subst_body,
                         inline_decorators.get(&func),
                         &mut dec_scope,
                         &mut tasks,
@@ -1168,40 +1401,48 @@ impl<'m> Emitter<'m> {
                     });
                     tasks.push(PrintTask::RawOwned(format!("{pad}}} finally {{\n")));
                 }
-                match catches.split_first() {
-                    Some((first, rest)) => {
-                        let binding = first.binding.clone().unwrap_or_else(|| "e".to_string());
-                        let catch_param = if self.hoisted.contains(&binding) {
-                            format!("{binding}$catch")
-                        } else {
-                            binding.clone()
-                        };
-                        if !rest.is_empty() {
-                            tasks.push(PrintTask::ExtraCatches {
-                                catches: rest,
-                                primary_binding: catch_param.clone(),
-                                indent,
+                if self.current_dialect == erek_ir::Dialect::StaticArkTS && !catches.is_empty() {
+                    tasks.push(PrintTask::StaticCatches {
+                        catches,
+                        idx: 0,
+                        indent,
+                    });
+                } else {
+                    match catches.split_first() {
+                        Some((first, rest)) => {
+                            let binding = first.binding.clone().unwrap_or_else(|| "e".to_string());
+                            let catch_param = if self.hoisted.contains(&binding) {
+                                format!("{binding}$catch")
+                            } else {
+                                binding.clone()
+                            };
+                            if !rest.is_empty() {
+                                tasks.push(PrintTask::ExtraCatches {
+                                    catches: rest,
+                                    primary_binding: catch_param.clone(),
+                                    indent,
+                                });
+                            }
+                            tasks.push(PrintTask::Nodes {
+                                slice: &first.body,
+                                indent: indent + 1,
                             });
+                            if self.hoisted.contains(&binding) {
+                                tasks.push(PrintTask::RawOwned(format!(
+                                    "{pad}}} catch ({catch_param}) {{\n{pad}  {binding} = {catch_param};\n"
+                                )));
+                            } else {
+                                tasks.push(PrintTask::RawOwned(format!(
+                                    "{pad}}} catch ({binding}) {{\n"
+                                )));
+                            }
                         }
-                        tasks.push(PrintTask::Nodes {
-                            slice: &first.body,
-                            indent: indent + 1,
-                        });
-                        if self.hoisted.contains(&binding) {
-                            tasks.push(PrintTask::RawOwned(format!(
-                                "{pad}}} catch ({catch_param}) {{\n{pad}  {binding} = {catch_param};\n"
-                            )));
-                        } else {
-                            tasks.push(PrintTask::RawOwned(format!(
-                                "{pad}}} catch ({binding}) {{\n"
-                            )));
-                        }
-                    }
-                    None => {
-                        if finally.is_none() {
-                            tasks.push(PrintTask::RawOwned(format!(
-                                "{pad}}} catch (e) {{\n{pad}  /* handler body unavailable */\n"
-                            )));
+                        None => {
+                            if finally.is_none() {
+                                tasks.push(PrintTask::RawOwned(format!(
+                                    "{pad}}} catch (e) {{\n{pad}  /* handler body unavailable */\n"
+                                )));
+                            }
                         }
                     }
                 }
@@ -1456,6 +1697,7 @@ impl<'m> Emitter<'m> {
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
+        self.current_stmt_indent = indent;
         let pad = "  ".repeat(indent);
         match s {
             Stmt::Declare {
@@ -1528,8 +1770,21 @@ impl<'m> Emitter<'m> {
                     prec: 0,
                 });
             }
-            Stmt::PhiDecl { name, .. } => {
-                out.push_str(&format!("{pad}var {name}; /* phi */\n"));
+            Stmt::PhiDecl { name, value_id } => {
+                if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                    let ty_annot = self
+                        .module
+                        .value(*value_id)
+                        .map(|v| crate::static_folds::format_static_ty(self.module, &v.ty))
+                        .filter(|s| s != "void");
+                    if let Some(ty_s) = ty_annot {
+                        out.push_str(&format!("{pad}let {name}: {ty_s}; /* phi */\n"));
+                    } else {
+                        out.push_str(&format!("{pad}let {name}; /* phi */\n"));
+                    }
+                } else {
+                    out.push_str(&format!("{pad}var {name}; /* phi */\n"));
+                }
             }
             Stmt::PhiAssign { target, value, .. } => {
                 out.push_str(&format!("{pad}{target} = "));

@@ -1521,7 +1521,129 @@ impl<'m> Ctx<'m> {
                 let p_region = self.f().plans[p].region;
                 if let Some(&h0) = handlers.first() {
                     self.stats.try_catches += 1;
-                    if set.contains(&h0) {
+                    if self.is_static_arkts {
+                        let mut seen_h = HashSet::new();
+                        let mut dedup_handlers = Vec::new();
+                        for &h in &handlers {
+                            if seen_h.insert(h) {
+                                dedup_handlers.push(h);
+                            }
+                        }
+                        if dedup_handlers.iter().all(|h| set.contains(h)) {
+                            let mut catches = Vec::with_capacity(dedup_handlers.len());
+                            for h in dedup_handlers {
+                                let mut c_leaves = Vec::new();
+                                if let Some(cname) = handler_catch_names.get(&h) {
+                                    c_leaves.push(Leaf::Assign {
+                                        target: cname.clone(),
+                                        value: Expr::Ident(catch_tmp.clone()),
+                                    });
+                                }
+                                c_leaves.push(Leaf::Assign {
+                                    target: state.clone(),
+                                    value: num_lit(h.index() as f64),
+                                });
+                                let cbody = vec![
+                                    SNode::Stmts(c_leaves),
+                                    SNode::Continue {
+                                        label: Some(dispatch_label.clone()),
+                                    },
+                                ];
+                                catches.push(CatchClause {
+                                    binding: Some(catch_tmp.clone()),
+                                    type_classes: self.handler_type_classes(p_region, h),
+                                    body: cbody,
+                                });
+                            }
+                            body = vec![SNode::Try {
+                                body,
+                                catches,
+                                note: None,
+                                finally: None,
+                            }];
+                        } else if dedup_handlers.iter().all(|h| !set.contains(h)) {
+                            let tok = self.deferred_try_counter;
+                            self.deferred_try_counter += 1;
+                            self.deferred_try_catches.push(DeferredTryCatch {
+                                tok,
+                                p_region,
+                                entries: DeferredCatchEntries::Handlers(dedup_handlers),
+                                wraps: 0,
+                            });
+                            body = vec![SNode::Try {
+                                body,
+                                catches: Vec::new(),
+                                note: Some(deferred_try_marker(tok)),
+                                finally: None,
+                            }];
+                        } else {
+                            let mut mixed = Vec::with_capacity(dedup_handlers.len());
+                            for h in dedup_handlers {
+                                if set.contains(&h) {
+                                    let mut c_leaves = Vec::new();
+                                    if let Some(cname) = handler_catch_names.get(&h) {
+                                        c_leaves.push(Leaf::Assign {
+                                            target: cname.clone(),
+                                            value: Expr::Ident(catch_tmp.clone()),
+                                        });
+                                    }
+                                    c_leaves.push(Leaf::Assign {
+                                        target: state.clone(),
+                                        value: num_lit(h.index() as f64),
+                                    });
+                                    let cbody = vec![
+                                        SNode::Stmts(c_leaves),
+                                        SNode::Continue {
+                                            label: Some(dispatch_label.clone()),
+                                        },
+                                    ];
+                                    mixed.push(MixedDeferredCatch::Prebuilt(CatchClause {
+                                        binding: Some(catch_tmp.clone()),
+                                        type_classes: self.handler_type_classes(p_region, h),
+                                        body: cbody,
+                                    }));
+                                } else if self.shim_trees.contains_key(&h) {
+                                    mixed.push(MixedDeferredCatch::ShimHandler(h));
+                                } else {
+                                    let mut cbody = Vec::new();
+                                    if let Some(cname) = self
+                                        .bmap
+                                        .get(&h)
+                                        .and_then(|&bi| self.rf.blocks[bi].stmts.first())
+                                        .and_then(|s| match s {
+                                            Stmt::CatchBind { name } => Some(name.clone()),
+                                            _ => None,
+                                        })
+                                    {
+                                        cbody.push(SNode::Stmts(vec![Leaf::Assign {
+                                            target: cname,
+                                            value: Expr::Ident(catch_tmp.clone()),
+                                        }]));
+                                    }
+                                    out_exits(self, &mut cbody, b, h, &dispatch_label, reset_ref);
+                                    mixed.push(MixedDeferredCatch::Prebuilt(CatchClause {
+                                        binding: Some(catch_tmp.clone()),
+                                        type_classes: self.handler_type_classes(p_region, h),
+                                        body: cbody,
+                                    }));
+                                }
+                            }
+                            let tok = self.deferred_try_counter;
+                            self.deferred_try_counter += 1;
+                            self.deferred_try_catches.push(DeferredTryCatch {
+                                tok,
+                                p_region,
+                                entries: DeferredCatchEntries::Mixed(mixed),
+                                wraps: 0,
+                            });
+                            body = vec![SNode::Try {
+                                body,
+                                catches: Vec::new(),
+                                note: Some(deferred_try_marker(tok)),
+                                finally: None,
+                            }];
+                        }
+                    } else if set.contains(&h0) {
                         let mut c_leaves = Vec::new();
                         if let Some(cname) = handler_catch_names.get(&h0) {
                             c_leaves.push(Leaf::Assign {
@@ -1551,6 +1673,7 @@ impl<'m> Ctx<'m> {
                             body,
                             catches: vec![CatchClause {
                                 binding: Some(catch_tmp.clone()),
+                                type_classes: self.handler_type_classes(p_region, h0),
                                 body: cbody,
                             }],
                             note: None,
@@ -1559,7 +1682,12 @@ impl<'m> Ctx<'m> {
                     } else {
                         let tok = self.deferred_try_counter;
                         self.deferred_try_counter += 1;
-                        self.deferred_try_catches.push((tok, p_region, handlers, 0));
+                        self.deferred_try_catches.push(DeferredTryCatch {
+                            tok,
+                            p_region,
+                            entries: DeferredCatchEntries::Handlers(handlers),
+                            wraps: 0,
+                        });
                         body = vec![SNode::Try {
                             body,
                             catches: Vec::new(),

@@ -13,6 +13,7 @@ mod lift_opcode_and_bounds_fidelity;
 mod lift_parallel_options;
 mod lift_rare_arms;
 mod lift_resolve_synth;
+mod lift_static_arkts;
 mod lift_store_own_prop;
 mod lift_super_call_kinds;
 mod lift_this_by_unsupported;

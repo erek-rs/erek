@@ -4247,6 +4247,7 @@ fn folds_tagged_template_mutation_rest_escaped_temp_and_loop_const_head_collisio
                 ])],
                 catches: vec![crate::structure::CatchClause {
                     binding: Some("err".to_string()),
+                    type_classes: Vec::new(),
                     body: vec![],
                 }],
                 finally: None,
