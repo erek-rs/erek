@@ -183,6 +183,13 @@ impl<'a> Recover<'a> {
             return;
         }
 
+        // 3b. `Dialect::StaticArkTS` paired `NewObject + <ctor>`, constructor
+        //     `super(...)` / `this(...)` delegation, and statement-level `%%set-*`
+        //     accessor stores (`#68`).
+        if self.try_step_static_inst(iid, op, out) {
+            return;
+        }
+
         // 4. Result-producing ops: inline / temporary /
         //    expression-statement / dead-pure.
         let Some(result) = self.inst_result(iid) else {
@@ -497,16 +504,76 @@ impl<'a> Recover<'a> {
                 self.record(op, Outcome::Expressed);
                 out.push(Stmt::Throw(self.expr_of(*value)));
             }
-            Op::ThrowDeleteSuperProperty
-            | Op::StoreField { .. }
-            | Op::StoreStaticField { .. }
-            | Op::StoreElem { .. }
-            | Op::EtsStoreByName { .. }
-            | Op::EtsNullCheck { .. }
-            | Op::EtsAsyncOp {
-                kind: erek_ir::EtsAsyncKind::Dispatch,
-                ..
+            Op::StoreField {
+                obj,
+                class,
+                field,
+                val,
             } => {
+                self.record(op, Outcome::Expressed);
+                let raw = crate::static_folds::static_field_raw_name(self.module, *class, *field);
+                let fname = crate::static_folds::sanitize_static_field_name(&raw);
+                let object = self.expr_of(*obj);
+                let value = self.expr_of(*val);
+                out.push(Stmt::StoreProp {
+                    object,
+                    dot_legal: is_legal_ident(&fname),
+                    name: fname,
+                    value,
+                    own: false,
+                });
+            }
+            Op::StoreStaticField { class, field, val } => {
+                self.record(op, Outcome::Expressed);
+                let raw = crate::static_folds::static_field_raw_name(self.module, *class, *field);
+                let fname = crate::static_folds::sanitize_static_field_name(&raw);
+                let value = self.expr_of(*val);
+                if crate::static_folds::is_static_global_class(self.module, *class) {
+                    out.push(Stmt::GlobalStore {
+                        name: fname,
+                        value,
+                        tolerant: false,
+                        lexical_record: false,
+                    });
+                } else {
+                    let owner = crate::static_folds::format_static_class_ty(self.module, *class);
+                    out.push(Stmt::StoreProp {
+                        object: Expr::Ident(owner),
+                        dot_legal: is_legal_ident(&fname),
+                        name: fname,
+                        value,
+                        own: false,
+                    });
+                }
+            }
+            Op::StoreElem { arr, idx, val, .. } => {
+                self.record(op, Outcome::Expressed);
+                let object = self.expr_of(*arr);
+                let index = self.expr_of(*idx);
+                let value = self.expr_of(*val);
+                out.push(Stmt::StoreIndex {
+                    object,
+                    index,
+                    value,
+                    own: false,
+                });
+            }
+            Op::EtsStoreByName { obj, field, val } => {
+                self.record(op, Outcome::Expressed);
+                let sym_s = sym_str(self.module, *field);
+                let peeled = sym_s.strip_prefix("%%property-").unwrap_or(&sym_s);
+                let fname = crate::static_folds::sanitize_static_field_name(peeled);
+                let object = self.expr_of(*obj);
+                let value = self.expr_of(*val);
+                out.push(Stmt::StoreProp {
+                    object,
+                    dot_legal: is_legal_ident(&fname),
+                    name: fname,
+                    value,
+                    own: false,
+                });
+            }
+            Op::ThrowDeleteSuperProperty => {
                 self.record(op, Outcome::Fallback);
                 out.push(Stmt::Fallback {
                     op: op_name(op),
@@ -1237,6 +1304,270 @@ impl<'a> Recover<'a> {
                         }
                         steps.push(RecStep::Val(*obj));
                     }
+                    Op::StaticUnary { op: uop, src, .. } => {
+                        let mapped = match uop {
+                            erek_ir::StaticUnOp::Neg | erek_ir::StaticUnOp::FNeg => {
+                                erek_ir::op::UnOp::Minus
+                            }
+                            erek_ir::StaticUnOp::BitNot => erek_ir::op::UnOp::BitNot,
+                        };
+                        steps.push(RecStep::BuildUnary(mapped));
+                        steps.push(RecStep::Val(*src));
+                    }
+                    Op::StaticBinary {
+                        op: bop, lhs, rhs, ..
+                    } => {
+                        if let Some(mapped) = map_static_bin_op(*bop) {
+                            steps.push(RecStep::BuildBinary(mapped));
+                            steps.push(RecStep::Val(*rhs));
+                            steps.push(RecStep::Val(*lhs));
+                        } else if *bop == erek_ir::StaticBinOp::UCmp {
+                            let bw = match &op {
+                                Op::StaticBinary { ty, .. } => ty.bit_width(),
+                                _ => 32,
+                            };
+                            steps.push(RecStep::BuildStaticThreeWayCmp(*bop));
+                            self.push_unsigned_cmp_val_steps(*rhs, *lhs, bw, &mut steps);
+                            self.push_unsigned_cmp_val_steps(*lhs, *rhs, bw, &mut steps);
+                        } else {
+                            // Standalone 3-way `Cmp` / `FCmpg` / `FCmpl`.
+                            steps.push(RecStep::BuildStaticThreeWayCmp(*bop));
+                            steps.push(RecStep::Val(*rhs));
+                            steps.push(RecStep::Val(*lhs));
+                        }
+                    }
+                    Op::StaticCompare {
+                        op: cop,
+                        ty,
+                        lhs,
+                        rhs,
+                    } => {
+                        if let Some(paired) = self.match_paired_three_way_cmp(*cop, *lhs, *rhs) {
+                            if paired.negate_outer {
+                                steps.push(RecStep::BuildUnary(erek_ir::op::UnOp::LogicalNot));
+                            }
+                            steps.push(RecStep::BuildCompare(paired.cmp_op));
+                            if let Some(bw) = paired.unsigned_bit_width {
+                                self.push_unsigned_cmp_val_steps(
+                                    paired.rhs, paired.lhs, bw, &mut steps,
+                                );
+                                self.push_unsigned_cmp_val_steps(
+                                    paired.lhs, paired.rhs, bw, &mut steps,
+                                );
+                            } else {
+                                steps.push(RecStep::Val(paired.rhs));
+                                steps.push(RecStep::Val(paired.lhs));
+                            }
+                        } else if let Some((bool_v, negate)) =
+                            self.match_u1_bool_zero_cmp(*cop, *ty, *lhs, *rhs)
+                        {
+                            if negate {
+                                steps.push(RecStep::BuildUnary(erek_ir::op::UnOp::LogicalNot));
+                            }
+                            steps.push(RecStep::Val(bool_v));
+                        } else {
+                            let unsigned_bw = match (cop, ty) {
+                                (
+                                    erek_ir::StaticCmpOp::Lt
+                                    | erek_ir::StaticCmpOp::Le
+                                    | erek_ir::StaticCmpOp::Gt
+                                    | erek_ir::StaticCmpOp::Ge,
+                                    erek_ir::StaticCmpTy::U32,
+                                ) => Some(32u8),
+                                (
+                                    erek_ir::StaticCmpOp::Lt
+                                    | erek_ir::StaticCmpOp::Le
+                                    | erek_ir::StaticCmpOp::Gt
+                                    | erek_ir::StaticCmpOp::Ge,
+                                    erek_ir::StaticCmpTy::U64,
+                                ) => Some(64u8),
+                                _ => None,
+                            };
+                            steps.push(RecStep::BuildCompare(map_static_cmp_op(*cop)));
+                            if let Some(bw) = unsigned_bw {
+                                self.push_unsigned_cmp_val_steps(*rhs, *lhs, bw, &mut steps);
+                                self.push_unsigned_cmp_val_steps(*lhs, *rhs, bw, &mut steps);
+                            } else {
+                                steps.push(RecStep::Val(*rhs));
+                                steps.push(RecStep::Val(*lhs));
+                            }
+                        }
+                    }
+                    Op::StaticCast { from, to, src } => {
+                        if from == to {
+                            steps.push(RecStep::Val(*src));
+                        } else {
+                            let ty_s =
+                                crate::static_folds::format_static_scalar_ty(*to).to_string();
+                            steps.push(RecStep::BuildTypeAs(ty_s));
+                            steps.push(RecStep::Val(*src));
+                        }
+                    }
+                    Op::CheckCast {
+                        val,
+                        target,
+                        non_null,
+                    } => {
+                        self.push_check_cast_steps(*val, *target, *non_null, &mut steps);
+                    }
+                    Op::StaticInstanceOf { val, target } => {
+                        let ty_s =
+                            crate::static_folds::format_static_class_ty(self.module, *target);
+                        steps.push(RecStep::BuildStaticInstanceOf(ty_s));
+                        steps.push(RecStep::Val(*val));
+                    }
+                    Op::LoadType { class } => {
+                        let ty_s = crate::static_folds::format_static_class_ty(self.module, *class);
+                        if is_legal_ident(&ty_s) {
+                            vals.push(Expr::Ident(ty_s));
+                        } else {
+                            vals.push(Expr::Ident(format!("Type.from<{ty_s}>()")));
+                        }
+                    }
+                    Op::NewObject { class } => {
+                        if let Some(plan) = self.static_lambdas().and_then(|r| r.plan_of(*class))
+                            && self
+                                .static_lambdas()
+                                .is_some_and(|r| r.suppressed_classes.contains(class))
+                            && plan.ctor_func.is_none()
+                            && plan.capture_arity == 0
+                        {
+                            vals.push(Expr::Closure {
+                                body: plan.body_func,
+                                name: String::new(),
+                                kind: plan.arrow_kind,
+                                captures: Vec::new(),
+                            });
+                        } else {
+                            let cname =
+                                crate::static_folds::format_static_class_ty(self.module, *class);
+                            vals.push(Expr::Call {
+                                callee: Box::new(Expr::Ident(cname)),
+                                this: None,
+                                args: Vec::new(),
+                                kind: CallKind::New,
+                            });
+                        }
+                    }
+                    Op::NewArray { array_class, len } => {
+                        let (elem_ty, extra_dims) =
+                            crate::static_folds::parse_static_array_ty(self.module, *array_class);
+                        steps.push(RecStep::BuildStaticNewArray {
+                            elem_ty,
+                            extra_dims,
+                        });
+                        steps.push(RecStep::Val(*len));
+                    }
+                    Op::ArrayLen { arr } => {
+                        steps.push(RecStep::BuildPropName {
+                            name: "length".to_string(),
+                            dot_legal: true,
+                        });
+                        steps.push(RecStep::Val(*arr));
+                    }
+                    Op::LoadField { obj, class, field } => {
+                        let raw =
+                            crate::static_folds::static_field_raw_name(self.module, *class, *field);
+                        let fname = crate::static_folds::sanitize_static_field_name(&raw);
+                        steps.push(RecStep::BuildPropName {
+                            dot_legal: is_legal_ident(&fname),
+                            name: fname,
+                        });
+                        steps.push(RecStep::Val(*obj));
+                    }
+                    Op::LoadStaticField { class, field } => {
+                        let raw =
+                            crate::static_folds::static_field_raw_name(self.module, *class, *field);
+                        let fname = crate::static_folds::sanitize_static_field_name(&raw);
+                        if crate::static_folds::is_static_global_class(self.module, *class) {
+                            vals.push(Expr::Ident(fname));
+                        } else {
+                            let owner =
+                                crate::static_folds::format_static_class_ty(self.module, *class);
+                            vals.push(Expr::PropName {
+                                object: Box::new(Expr::Ident(owner)),
+                                dot_legal: is_legal_ident(&fname),
+                                name: fname,
+                            });
+                        }
+                    }
+                    Op::LoadElem { arr, idx, .. } => {
+                        steps.push(RecStep::BuildPropIndex);
+                        steps.push(RecStep::Val(*idx));
+                        steps.push(RecStep::Val(*arr));
+                    }
+                    Op::CallStatic { callee, args } => {
+                        self.push_call_static_steps(*callee, args, &mut steps, &mut vals);
+                    }
+                    Op::CallVirt {
+                        callee,
+                        receiver,
+                        args,
+                    } => {
+                        self.push_call_virt_steps(*callee, *receiver, args, &mut steps);
+                    }
+                    Op::EtsLoadByName { obj, field } => {
+                        let sym_s = sym_str(self.module, *field);
+                        let peeled = sym_s.strip_prefix("%%property-").unwrap_or(&sym_s);
+                        let fname = crate::static_folds::sanitize_static_field_name(peeled);
+                        steps.push(RecStep::BuildPropName {
+                            dot_legal: is_legal_ident(&fname),
+                            name: fname,
+                        });
+                        steps.push(RecStep::Val(*obj));
+                    }
+                    Op::EtsCallByName {
+                        receiver,
+                        method,
+                        args,
+                    } => {
+                        let mname = sym_str(self.module, *method);
+                        self.push_member_or_invoke_call_steps(
+                            &mname, false, *receiver, args, &mut steps,
+                        );
+                    }
+                    Op::EtsEquals { strict, lhs, rhs } => {
+                        let cmp = if *strict { CmpOp::StrictEq } else { CmpOp::Eq };
+                        steps.push(RecStep::BuildCompare(cmp));
+                        steps.push(RecStep::Val(*rhs));
+                        steps.push(RecStep::Val(*lhs));
+                    }
+                    Op::EtsTypeOf { val } => {
+                        steps.push(RecStep::BuildUnary(erek_ir::op::UnOp::TypeOf));
+                        steps.push(RecStep::Val(*val));
+                    }
+                    Op::EtsIsTrue { val } => {
+                        steps.push(RecStep::BuildEtsIsTrue);
+                        steps.push(RecStep::Val(*val));
+                    }
+                    Op::EtsNullValue => {
+                        vals.push(Expr::Lit(Lit::Null));
+                    }
+                    Op::EtsIsNullValue { val } => {
+                        steps.push(RecStep::BuildEtsIsNullValue);
+                        steps.push(RecStep::Val(*val));
+                    }
+                    Op::EtsAsyncOp { kind, arg } => match arg {
+                        Some(v) => {
+                            let is_null_sentinel =
+                                crate::static_folds::is_null_or_undef_sentinel_value(
+                                    self.module,
+                                    *v,
+                                );
+                            steps.push(RecStep::BuildEtsAsync {
+                                kind: *kind,
+                                is_null_sentinel,
+                            });
+                            steps.push(RecStep::Val(*v));
+                        }
+                        None => {
+                            vals.push(Expr::EtsAsync {
+                                kind: *kind,
+                                arg: Box::new(Expr::Lit(Lit::Undefined)),
+                                is_null_sentinel: true,
+                            });
+                        }
+                    },
                     other => {
                         let op_s = op_name(other);
                         let note_s = fallback_note(other);
@@ -1440,6 +1771,169 @@ impl<'a> Recover<'a> {
                     let excluded = vals.split_off(start);
                     let obj = Box::new(pop_expr(&mut vals));
                     vals.push(Expr::RestObject { obj, excluded });
+                }
+                RecStep::BuildStaticThreeWayCmp(bop) => {
+                    let right = pop_expr(&mut vals);
+                    let left = pop_expr(&mut vals);
+                    let neg_one = || Expr::Unary {
+                        op: erek_ir::op::UnOp::Minus,
+                        operand: Box::new(Expr::Lit(Lit::Int64(1))),
+                    };
+                    let expr = match bop {
+                        erek_ir::StaticBinOp::FCmpg => {
+                            // IEEE-754 `fcmpg`: `<` -> `-1`, `==` -> `0`, `>` or `NaN` -> `+1`.
+                            Expr::Conditional {
+                                cond: Box::new(Expr::Compare {
+                                    op: CmpOp::Less,
+                                    left: Box::new(left.clone()),
+                                    right: Box::new(right.clone()),
+                                }),
+                                then_expr: Box::new(neg_one()),
+                                else_expr: Box::new(Expr::Conditional {
+                                    cond: Box::new(Expr::Compare {
+                                        op: CmpOp::Eq,
+                                        left: Box::new(left),
+                                        right: Box::new(right),
+                                    }),
+                                    then_expr: Box::new(Expr::Lit(Lit::Int64(0))),
+                                    else_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+                                }),
+                            }
+                        }
+                        erek_ir::StaticBinOp::FCmpl => {
+                            // IEEE-754 `fcmpl`: `>` -> `+1`, `==` -> `0`, `<` or `NaN` -> `-1`.
+                            Expr::Conditional {
+                                cond: Box::new(Expr::Compare {
+                                    op: CmpOp::Greater,
+                                    left: Box::new(left.clone()),
+                                    right: Box::new(right.clone()),
+                                }),
+                                then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+                                else_expr: Box::new(Expr::Conditional {
+                                    cond: Box::new(Expr::Compare {
+                                        op: CmpOp::Eq,
+                                        left: Box::new(left),
+                                        right: Box::new(right),
+                                    }),
+                                    then_expr: Box::new(Expr::Lit(Lit::Int64(0))),
+                                    else_expr: Box::new(neg_one()),
+                                }),
+                            }
+                        }
+                        _ => Expr::Conditional {
+                            cond: Box::new(Expr::Compare {
+                                op: CmpOp::Less,
+                                left: Box::new(left.clone()),
+                                right: Box::new(right.clone()),
+                            }),
+                            then_expr: Box::new(neg_one()),
+                            else_expr: Box::new(Expr::Conditional {
+                                cond: Box::new(Expr::Compare {
+                                    op: CmpOp::Greater,
+                                    left: Box::new(left),
+                                    right: Box::new(right),
+                                }),
+                                then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+                                else_expr: Box::new(Expr::Lit(Lit::Int64(0))),
+                            }),
+                        },
+                    };
+                    vals.push(expr);
+                }
+                RecStep::BuildTypeAs(ty) => {
+                    let expr = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::TypeAs { expr, ty });
+                }
+                RecStep::BuildNonNull => {
+                    let expr = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::NonNull { expr });
+                }
+                RecStep::BuildStaticInstanceOf(ty) => {
+                    let left = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::Compare {
+                        op: CmpOp::InstanceOf,
+                        left,
+                        right: Box::new(Expr::Ident(ty)),
+                    });
+                }
+                RecStep::BuildStaticNewArray {
+                    elem_ty,
+                    extra_dims,
+                } => {
+                    let len = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::StaticNewArray {
+                        elem_ty,
+                        extra_dims,
+                        len,
+                    });
+                }
+                RecStep::BuildStaticMemberCall {
+                    name,
+                    dot_legal,
+                    arg_count,
+                } => {
+                    let start = vals.len().saturating_sub(arg_count);
+                    let args = vals.split_off(start);
+                    let receiver = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::Call {
+                        callee: Box::new(Expr::PropName {
+                            object: receiver,
+                            name,
+                            dot_legal,
+                        }),
+                        this: None,
+                        args,
+                        kind: CallKind::Direct,
+                    });
+                }
+                RecStep::BuildStaticNamedCall { callee, arg_count } => {
+                    let start = vals.len().saturating_sub(arg_count);
+                    let args = vals.split_off(start);
+                    vals.push(Expr::Call {
+                        callee,
+                        this: None,
+                        args,
+                        kind: CallKind::Direct,
+                    });
+                }
+                RecStep::BuildStaticInvokeReceiverCall { arg_count } => {
+                    let start = vals.len().saturating_sub(arg_count);
+                    let args = vals.split_off(start);
+                    let receiver = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::Call {
+                        callee: receiver,
+                        this: None,
+                        args,
+                        kind: CallKind::Direct,
+                    });
+                }
+                RecStep::BuildEtsIsTrue => {
+                    let v = pop_expr(&mut vals);
+                    vals.push(Expr::Call {
+                        callee: Box::new(Expr::Ident("Boolean".to_string())),
+                        this: None,
+                        args: vec![v],
+                        kind: CallKind::Direct,
+                    });
+                }
+                RecStep::BuildEtsIsNullValue => {
+                    let left = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::Compare {
+                        op: CmpOp::StrictEq,
+                        left,
+                        right: Box::new(Expr::Lit(Lit::Null)),
+                    });
+                }
+                RecStep::BuildEtsAsync {
+                    kind,
+                    is_null_sentinel,
+                } => {
+                    let arg = Box::new(pop_expr(&mut vals));
+                    vals.push(Expr::EtsAsync {
+                        kind,
+                        arg,
+                        is_null_sentinel,
+                    });
                 }
                 RecStep::BuildFallback { op, note, count } => {
                     let start = vals.len().saturating_sub(count);
@@ -1890,6 +2384,1028 @@ impl<'a> Recover<'a> {
         let cid = const_id_of(self.module, chase_mov(self.module, v))?;
         lit_of(self.module, cid)
     }
+
+    // ── `Dialect::StaticArkTS` Stage-A Helpers (`#68`) ───────────────────────
+
+    #[inline]
+    pub(super) fn static_lambdas(&self) -> Option<&crate::static_folds::StaticLambdaRegistry> {
+        self.index
+            .map(|i| &i.static_lambdas)
+            .or(self.owned_static_lambdas.as_ref())
+    }
+
+    /// Precompute same-block `obj = NewObject { class }; ... CallStatic { callee: <ctor>, args: [obj, ...] }`
+    /// pairs so `NewObject` and `<ctor>` fold cleanly into `new ClassName(...)`
+    /// (or into an inline `Expr::Closure` arrow when `class` is a folded closure
+    /// carrier).
+    pub(super) fn precompute_static_new_object_pairs(&mut self) {
+        let Some(f) = self.module.func(self.func) else {
+            return;
+        };
+        if self.module.func_dialect(f) != erek_ir::Dialect::StaticArkTS {
+            return;
+        }
+        for &b in &f.blocks {
+            let Some(block) = self.module.block(b) else {
+                continue;
+            };
+            // Pending unpaired `obj_vid -> (new_iid, new_pos, class_id)` within `b`.
+            let mut pending: HashMap<ValueId, (InstId, usize, erek_ir::ClassId)> = HashMap::new();
+            for (pos, &iid) in block.insts.iter().enumerate() {
+                let Some(inst) = self.module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::NewObject { class } => {
+                        if let Some(res) = inst.result {
+                            // Ctor-less 0-capture lambda carriers fold at `NewObject` directly.
+                            let ctorless_lambda = self
+                                .static_lambdas()
+                                .and_then(|r| r.plan_of(*class))
+                                .is_some_and(|p| p.ctor_func.is_none() && p.capture_arity == 0);
+                            if !ctorless_lambda {
+                                pending.insert(res, (iid, pos, *class));
+                            }
+                        }
+                    }
+                    Op::CallStatic { callee, args } if !args.is_empty() => {
+                        let recv = chase_mov(self.module, args[0]);
+                        let Some(&(new_iid, new_pos, class_id)) = pending.get(&recv) else {
+                            continue;
+                        };
+                        let is_matching_ctor = self.module.func(*callee).is_some_and(|cfd| {
+                            cfd.class_id == class_id
+                                && (cfd.kind == FunctionKind::Constructor
+                                    || sym_str(self.module, cfd.name) == "<ctor>")
+                        });
+                        let self_ref_in_rest =
+                            args[1..].iter().any(|&a| chase_mov(self.module, a) == recv);
+                        let ctor_res_unused = inst.result.is_none_or(|r| !self.has_live_users(r));
+                        let used_before_ctor = self.chains.users_of(recv).iter().any(|&uid| {
+                            if uid == iid {
+                                return false;
+                            }
+                            let Some(uinst) = self.module.inst(uid) else {
+                                return false;
+                            };
+                            if self.is_statically_elided(uinst) {
+                                return false;
+                            }
+                            if let Op::Mov { .. } = uinst.op
+                                && let Some(mres) = uinst.result
+                                && self.chains.phi_users(mres).is_empty()
+                                && self.live_plain_users_of(mres) == [iid]
+                            {
+                                return false;
+                            }
+                            self.inst_pos
+                                .get(&uid)
+                                .is_some_and(|&(ub, upos)| ub == b && upos > new_pos && upos < pos)
+                        });
+                        if is_matching_ctor
+                            && !self_ref_in_rest
+                            && ctor_res_unused
+                            && !used_before_ctor
+                        {
+                            pending.remove(&recv);
+                            self.paired_new_objects.insert(new_iid, iid);
+                            self.paired_ctor_calls
+                                .insert(iid, (new_iid, recv, class_id));
+                        } else {
+                            pending.remove(&recv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn has_live_users_outside_ctor(&self, obj_vid: ValueId, ctor_iid: InstId) -> bool {
+        if !self.chains.phi_users(obj_vid).is_empty() {
+            return true;
+        }
+        for &uid in self.chains.users_of(obj_vid) {
+            if uid == ctor_iid {
+                continue;
+            }
+            let Some(uinst) = self.module.inst(uid) else {
+                continue;
+            };
+            if self.is_statically_elided(uinst) {
+                continue;
+            }
+            if let Op::Mov { .. } = uinst.op
+                && let Some(mres) = uinst.result
+                && self.chains.phi_users(mres).is_empty()
+                && self.live_plain_users_of(mres) == [ctor_iid]
+            {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Whether `iid` is a 3-way `StaticBinary(Cmp|UCmp|FCmpg|FCmpl)` whose sole
+    /// live user is a same-block `StaticCompare` comparing it against `0`.
+    pub(super) fn is_paired_three_way_static_binary(&self, iid: InstId) -> bool {
+        let Some(inst) = self.module.inst(iid) else {
+            return false;
+        };
+        if !matches!(
+            inst.op,
+            Op::StaticBinary {
+                op: erek_ir::StaticBinOp::Cmp
+                    | erek_ir::StaticBinOp::UCmp
+                    | erek_ir::StaticBinOp::FCmpg
+                    | erek_ir::StaticBinOp::FCmpl,
+                ..
+            }
+        ) {
+            return false;
+        }
+        let Some(res) = inst.result else {
+            return false;
+        };
+        if !self.chains.phi_users(res).is_empty() {
+            return false;
+        }
+        let plain = self.live_plain_users_of(res);
+        if plain.len() != 1 {
+            return false;
+        }
+        let use_iid = plain[0];
+        let Some(&(db, dpos)) = self.inst_pos.get(&iid) else {
+            return false;
+        };
+        let Some(&(ub, upos)) = self.inst_pos.get(&use_iid) else {
+            return false;
+        };
+        if db != ub || upos <= dpos || self.barrier_count(db, dpos, upos) != 0 {
+            return false;
+        }
+        let Some(uinst) = self.module.inst(use_iid) else {
+            return false;
+        };
+        match &uinst.op {
+            Op::StaticCompare { lhs, rhs, .. } => {
+                (*lhs == res && self.const_int64_of(*rhs) == Some(0))
+                    || (*rhs == res && self.const_int64_of(*lhs) == Some(0))
+            }
+            _ => false,
+        }
+    }
+
+    fn match_paired_three_way_cmp(
+        &self,
+        cop: erek_ir::StaticCmpOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<PairedThreeWayCmp> {
+        let extract_three_way = |v: ValueId| -> Option<(
+            erek_ir::StaticBinOp,
+            erek_ir::StaticScalarTy,
+            ValueId,
+            ValueId,
+        )> {
+            if !self.inline.contains(&v) {
+                return None;
+            }
+            let ValueDef::Inst(iid) = self.module.value(v)?.def else {
+                return None;
+            };
+            match &self.module.inst(iid)?.op {
+                Op::StaticBinary {
+                    op:
+                        bop @ (erek_ir::StaticBinOp::Cmp
+                        | erek_ir::StaticBinOp::UCmp
+                        | erek_ir::StaticBinOp::FCmpg
+                        | erek_ir::StaticBinOp::FCmpl),
+                    ty,
+                    lhs: a,
+                    rhs: b,
+                } => Some((*bop, *ty, *a, *b)),
+                _ => None,
+            }
+        };
+        let (eff_cop, bop, bty, a, b) = if self.const_int64_of(rhs) == Some(0)
+            && let Some((bop, bty, a, b)) = extract_three_way(lhs)
+        {
+            (cop, bop, bty, a, b)
+        } else if self.const_int64_of(lhs) == Some(0)
+            && let Some((bop, bty, a, b)) = extract_three_way(rhs)
+        {
+            (swap_static_cmp_op(cop), bop, bty, a, b)
+        } else {
+            return None;
+        };
+
+        use erek_ir::StaticCmpOp::*;
+        let (cmp_op, negate_outer, unsigned_bit_width) = match bop {
+            erek_ir::StaticBinOp::Cmp => (map_static_cmp_op(eff_cop), false, None),
+            erek_ir::StaticBinOp::UCmp => {
+                let bw = match eff_cop {
+                    Eq | Ne => None,
+                    Lt | Le | Gt | Ge => Some(bty.bit_width()),
+                };
+                (map_static_cmp_op(eff_cop), false, bw)
+            }
+            erek_ir::StaticBinOp::FCmpg => {
+                // `fcmpg(a, b)` yields `+1` on `NaN`:
+                // - `Eq`, `Lt`, `Le` are `false` on `NaN` -> direct `==`, `<`, `<=`.
+                // - `Ne` is `true` on `NaN` -> `a != b` is `true` on `NaN`.
+                // - `Gt` (`> 0`) is `true` on `a > b` OR `NaN` -> `!(a <= b)`.
+                // - `Ge` (`>= 0`) is `true` on `a >= b` OR `NaN` -> `!(a < b)`.
+                match eff_cop {
+                    Eq => (CmpOp::Eq, false, None),
+                    Ne => (CmpOp::NotEq, false, None),
+                    Lt => (CmpOp::Less, false, None),
+                    Le => (CmpOp::LessEq, false, None),
+                    Gt => (CmpOp::LessEq, true, None),
+                    Ge => (CmpOp::Less, true, None),
+                }
+            }
+            erek_ir::StaticBinOp::FCmpl => {
+                // `fcmpl(a, b)` yields `-1` on `NaN`:
+                // - `Eq`, `Gt`, `Ge` are `false` on `NaN` -> direct `==`, `>`, `>=`.
+                // - `Ne` is `true` on `NaN` -> `a != b` is `true` on `NaN`.
+                // - `Lt` (`< 0`) is `true` on `a < b` OR `NaN` -> `!(a >= b)`.
+                // - `Le` (`<= 0`) is `true` on `a <= b` OR `NaN` -> `!(a > b)`.
+                match eff_cop {
+                    Eq => (CmpOp::Eq, false, None),
+                    Ne => (CmpOp::NotEq, false, None),
+                    Gt => (CmpOp::Greater, false, None),
+                    Ge => (CmpOp::GreaterEq, false, None),
+                    Lt => (CmpOp::GreaterEq, true, None),
+                    Le => (CmpOp::Greater, true, None),
+                }
+            }
+            _ => return None,
+        };
+        Some(PairedThreeWayCmp {
+            cmp_op,
+            negate_outer,
+            unsigned_bit_width,
+            lhs: a,
+            rhs: b,
+        })
+    }
+
+    fn push_unsigned_cmp_val_steps(
+        &self,
+        v: ValueId,
+        other: ValueId,
+        bit_width: u8,
+        steps: &mut Vec<RecStep>,
+    ) {
+        if self.value_is_unsigned_for_width(v, bit_width)
+            || self.is_nonneg_const_for_unsigned_cmp(v, other, bit_width)
+        {
+            steps.push(RecStep::Val(v));
+        } else {
+            let unsigned_ty = match bit_width {
+                0..=8 => "ubyte",
+                9..=16 => "char",
+                17..=32 => "uint",
+                _ => "ulong",
+            };
+            steps.push(RecStep::BuildTypeAs(unsigned_ty.to_string()));
+            steps.push(RecStep::Val(v));
+        }
+    }
+
+    fn value_is_unsigned_for_width(&self, v: ValueId, bit_width: u8) -> bool {
+        let vc = chase_mov(self.module, v);
+        let Some(erek_ir::Ty::Static(st)) = self.module.value(vc).map(|val| &val.ty) else {
+            return false;
+        };
+        match bit_width {
+            0..=8 => matches!(st, erek_ir::StaticTy::U1 | erek_ir::StaticTy::U8),
+            9..=16 => matches!(
+                st,
+                erek_ir::StaticTy::U1 | erek_ir::StaticTy::U8 | erek_ir::StaticTy::U16
+            ),
+            17..=32 => matches!(
+                st,
+                erek_ir::StaticTy::U1
+                    | erek_ir::StaticTy::U8
+                    | erek_ir::StaticTy::U16
+                    | erek_ir::StaticTy::U32
+            ),
+            _ => matches!(
+                st,
+                erek_ir::StaticTy::U1
+                    | erek_ir::StaticTy::U8
+                    | erek_ir::StaticTy::U16
+                    | erek_ir::StaticTy::U32
+                    | erek_ir::StaticTy::U64
+            ),
+        }
+    }
+
+    fn is_nonneg_const_for_unsigned_cmp(&self, v: ValueId, _other: ValueId, bit_width: u8) -> bool {
+        let signed_max: i64 = match bit_width {
+            0..=8 => i8::MAX as i64,
+            9..=16 => i16::MAX as i64,
+            17..=32 => i32::MAX as i64,
+            _ => i64::MAX,
+        };
+        self.const_int64_of(v)
+            .is_some_and(|c| (0..=signed_max).contains(&c))
+    }
+
+    fn match_u1_bool_zero_cmp(
+        &self,
+        cop: erek_ir::StaticCmpOp,
+        ty: erek_ir::StaticCmpTy,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<(ValueId, bool)> {
+        if !matches!(
+            ty,
+            erek_ir::StaticCmpTy::I32
+                | erek_ir::StaticCmpTy::U32
+                | erek_ir::StaticCmpTy::I64
+                | erek_ir::StaticCmpTy::U64
+        ) {
+            return None;
+        }
+        let negate = match cop {
+            erek_ir::StaticCmpOp::Ne => false,
+            erek_ir::StaticCmpOp::Eq => true,
+            _ => return None,
+        };
+        if self.const_int64_of(rhs) == Some(0) && self.is_u1_bool_value(lhs) {
+            return Some((lhs, negate));
+        }
+        if self.const_int64_of(lhs) == Some(0) && self.is_u1_bool_value(rhs) {
+            return Some((rhs, negate));
+        }
+        None
+    }
+
+    fn is_u1_bool_value(&self, v: ValueId) -> bool {
+        let v = chase_mov(self.module, v);
+        let Some(val) = self.module.value(v) else {
+            return false;
+        };
+        if matches!(
+            val.ty,
+            erek_ir::Ty::Static(erek_ir::StaticTy::U1)
+                | erek_ir::Ty::DynPrim(erek_ir::DynPrim::Bool)
+        ) {
+            return true;
+        }
+        if let ValueDef::Inst(iid) = val.def
+            && let Some(inst) = self.module.inst(iid)
+        {
+            return matches!(
+                inst.op,
+                Op::StaticCompare { .. }
+                    | Op::StaticInstanceOf { .. }
+                    | Op::EtsEquals { .. }
+                    | Op::EtsIsTrue { .. }
+                    | Op::EtsIsNullValue { .. }
+            );
+        }
+        false
+    }
+
+    fn const_int64_of(&self, v: ValueId) -> Option<i64> {
+        match self.lit_value_of(v)? {
+            Lit::Int64(x) => Some(x),
+            Lit::UInt64(x) => i64::try_from(x).ok(),
+            Lit::Number(bits) => {
+                let x = f64::from_bits(bits);
+                if x.is_finite()
+                    && x.fract() == 0.0
+                    && x >= (i64::MIN as f64)
+                    && x <= (i64::MAX as f64)
+                {
+                    Some(x as i64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn ensure_mutated_ident_names(&mut self) {
+        if self.mutated_ident_names.is_none() {
+            self.mutated_ident_names = Some(self.collect_mutated_ident_names_in_func());
+        }
+    }
+
+    fn collect_mutated_ident_names_in_func(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let Some(fd) = self.module.func(self.func) else {
+            return out;
+        };
+        for &bid in &fd.blocks {
+            let Some(bl) = self.module.block(bid) else {
+                continue;
+            };
+            for &iid in &bl.insts {
+                let Some(inst) = self.module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Phi { .. } => {
+                        if let Some(dbg) = &fd.debug
+                            && let Some(lname) = local_name_in(self.module, dbg, iid)
+                        {
+                            out.insert(sanitize(&lname));
+                        }
+                        if let Some(res) = inst.result {
+                            if let Some(n) = self.temp_names.get(&res) {
+                                out.insert(n.clone());
+                            }
+                            out.insert(format!("v{}", res.index()));
+                        }
+                    }
+                    Op::PutLexVar { .. } => {
+                        if let Some(n) = self.scopes.name_of(iid) {
+                            out.insert(n.to_string());
+                        }
+                    }
+                    Op::StoreGlobal { name, .. }
+                    | Op::StoreGlobalRecord { name, .. }
+                    | Op::TryStoreGlobal { name, .. } => {
+                        out.insert(sanitize(&sym_str(self.module, *name)));
+                    }
+                    Op::StoreModuleVar { index, .. } => {
+                        out.insert(
+                            self.load_module_var_name(*index, erek_ir::ModuleVarKind::Local),
+                        );
+                    }
+                    Op::StoreStaticField { class, field, .. }
+                        if crate::static_folds::is_static_global_class(self.module, *class) =>
+                    {
+                        let raw =
+                            crate::static_folds::static_field_raw_name(self.module, *class, *field);
+                        out.insert(crate::static_folds::sanitize_static_field_name(&raw));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn is_this_value(&self, v: ValueId) -> bool {
+        let v = chase_mov(self.module, v);
+        match self.module.value(v) {
+            Some(Value {
+                def: ValueDef::Param(idx),
+                ..
+            }) => self
+                .param_names
+                .get(*idx as usize)
+                .is_some_and(|n| n == "this"),
+            _ => false,
+        }
+    }
+
+    fn current_class_has_explicit_super(&self) -> bool {
+        let Some(fd) = self.module.func(self.func) else {
+            return false;
+        };
+        let Some(cls) = self.module.class(fd.class_id) else {
+            return false;
+        };
+        let Some(super_cid) = cls.super_class else {
+            return false;
+        };
+        self.module
+            .class(super_cid)
+            .is_none_or(|scls| sym_str(self.module, scls.descriptor) != "Lstd/core/Object;")
+    }
+
+    fn is_ancestor_class_of_current(&self, target_cid: erek_ir::ClassId) -> bool {
+        let Some(fd) = self.module.func(self.func) else {
+            return false;
+        };
+        let my_cid = fd.class_id;
+        if target_cid == my_cid {
+            return false;
+        }
+        let mut cur = self.module.class(my_cid).and_then(|c| c.super_class);
+        let mut visited = HashSet::new();
+        while let Some(scid) = cur {
+            if scid == target_cid {
+                return true;
+            }
+            if !visited.insert(scid) {
+                break;
+            }
+            cur = self.module.class(scid).and_then(|c| c.super_class);
+        }
+        false
+    }
+
+    /// Handle paired `NewObject` + `<ctor>`, constructor `super(...)` / `this(...)`
+    /// delegation, and statement-level `%%set-*` accessor calls (`#68`).
+    fn try_step_static_inst(&mut self, iid: InstId, op: &Op, out: &mut Vec<Stmt>) -> bool {
+        if self.paired_new_objects.contains_key(&iid) {
+            self.record(op, Outcome::Expressed);
+            return true;
+        }
+        if let Some(&(_, obj_vid, class_id)) = self.paired_ctor_calls.get(&iid)
+            && let Op::CallStatic { args, .. } = op
+        {
+            self.record(op, Outcome::Expressed);
+            let arg_exprs: Vec<Expr> = args.iter().skip(1).map(|&a| self.expr_of(a)).collect();
+            let in_enclosing_lambda_cls = self
+                .module
+                .func(self.func)
+                .and_then(|fd| self.static_lambdas().and_then(|r| r.plan_of(fd.class_id)))
+                .is_some();
+            let is_foldable_site = self
+                .static_lambdas()
+                .is_some_and(|r| r.is_foldable_ctor_call(iid));
+            if is_foldable_site {
+                self.ensure_mutated_ident_names();
+            }
+            let constructed = if is_foldable_site
+                && let Some(mnames) = self.mutated_ident_names.as_ref()
+                && let Some((body_func, arrow_kind, captures)) =
+                    self.static_lambdas().and_then(|r| {
+                        r.build_closure_captures_checked(
+                            iid,
+                            class_id,
+                            arg_exprs.clone(),
+                            self.module,
+                            mnames,
+                            in_enclosing_lambda_cls,
+                        )
+                    }) {
+                Expr::Closure {
+                    body: body_func,
+                    name: String::new(),
+                    kind: arrow_kind,
+                    captures,
+                }
+            } else {
+                let cname = crate::static_folds::format_static_class_ty(self.module, class_id);
+                Expr::Call {
+                    callee: Box::new(Expr::Ident(cname)),
+                    this: None,
+                    args: arg_exprs,
+                    kind: CallKind::New,
+                }
+            };
+            if self.has_live_users_outside_ctor(obj_vid, iid) {
+                let name = self.mint_temp(obj_vid);
+                out.push(Stmt::Declare {
+                    name,
+                    mutable: false,
+                    value: constructed,
+                    value_id: obj_vid,
+                });
+            } else {
+                out.push(Stmt::Expr(constructed));
+            }
+            return true;
+        }
+
+        // Constructor `super(...)` / `this(...)` delegation when `self.func` is `<ctor>`.
+        if let Op::CallStatic { callee, args } = op
+            && !args.is_empty()
+            && self
+                .inst_result(iid)
+                .is_none_or(|r| !self.has_live_users(r))
+            && self.is_this_value(args[0])
+            && let Some(my_fd) = self.module.func(self.func)
+            && (my_fd.kind == FunctionKind::Constructor
+                || sym_str(self.module, my_fd.name) == "<ctor>")
+            && let Some(cfd) = self.module.func(*callee)
+            && (cfd.kind == FunctionKind::Constructor || sym_str(self.module, cfd.name) == "<ctor>")
+        {
+            let my_cid = my_fd.class_id;
+            let callee_cid = cfd.class_id;
+            self.record(op, Outcome::Expressed);
+            if callee_cid == my_cid {
+                let forwarded: Vec<Expr> = args[1..].iter().map(|&a| self.expr_of(a)).collect();
+                out.push(Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("this".to_string())),
+                    this: None,
+                    args: forwarded,
+                    kind: CallKind::Direct,
+                }));
+            } else if !self.current_class_has_explicit_super() && args.len() == 1 {
+                // Elide synthetic `std.core.Object.<ctor>(this)` on non-derived root classes.
+            } else {
+                let forwarded: Vec<Expr> = args[1..].iter().map(|&a| self.expr_of(a)).collect();
+                out.push(Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::SuperMarker),
+                    this: None,
+                    args: forwarded,
+                    kind: CallKind::Super,
+                }));
+            }
+            return true;
+        }
+
+        // Statement-level `%%set-prop(val)` setter invocations -> `receiver.prop = val;`.
+        if self
+            .inst_result(iid)
+            .is_none_or(|r| !self.has_live_users(r))
+        {
+            match op {
+                Op::CallVirt {
+                    callee,
+                    receiver,
+                    args,
+                } if args.len() == 1 => {
+                    let mname = self
+                        .module
+                        .func(*callee)
+                        .map(|f| sym_str(self.module, f.name))
+                        .unwrap_or_default();
+                    if let Some(prop) = mname.strip_prefix("%%set-")
+                        && !prop.is_empty()
+                    {
+                        self.record(op, Outcome::Expressed);
+                        let prop_s = prop.to_string();
+                        let object = self.expr_of(*receiver);
+                        let value = self.expr_of(args[0]);
+                        out.push(Stmt::StoreProp {
+                            object,
+                            dot_legal: is_legal_ident(&prop_s),
+                            name: prop_s,
+                            value,
+                            own: false,
+                        });
+                        return true;
+                    }
+                }
+                Op::EtsCallByName {
+                    receiver,
+                    method,
+                    args,
+                } if args.len() == 1 => {
+                    let mname = sym_str(self.module, *method);
+                    if let Some(prop) = mname.strip_prefix("%%set-")
+                        && !prop.is_empty()
+                    {
+                        self.record(op, Outcome::Expressed);
+                        let prop_s = prop.to_string();
+                        let object = self.expr_of(*receiver);
+                        let value = self.expr_of(args[0]);
+                        out.push(Stmt::StoreProp {
+                            object,
+                            dot_legal: is_legal_ident(&prop_s),
+                            name: prop_s,
+                            value,
+                            own: false,
+                        });
+                        return true;
+                    }
+                }
+                Op::CallStatic { callee, args } => {
+                    if let Some(cfd) = self.module.func(*callee) {
+                        let mname = sym_str(self.module, cfd.name);
+                        if let Some(prop) = mname.strip_prefix("%%set-")
+                            && !prop.is_empty()
+                        {
+                            let prop_s = prop.to_string();
+                            let is_static = cfd.modifiers.contains(erek_ir::Modifiers::STATIC);
+                            let owner_cid = cfd.class_id;
+                            if is_static && args.len() == 1 {
+                                self.record(op, Outcome::Expressed);
+                                let value = self.expr_of(args[0]);
+                                if crate::static_folds::is_static_global_class(
+                                    self.module,
+                                    owner_cid,
+                                ) {
+                                    out.push(Stmt::GlobalStore {
+                                        name: sanitize(&prop_s),
+                                        value,
+                                        tolerant: false,
+                                        lexical_record: false,
+                                    });
+                                } else {
+                                    let owner = crate::static_folds::format_static_class_ty(
+                                        self.module,
+                                        owner_cid,
+                                    );
+                                    out.push(Stmt::StoreProp {
+                                        object: Expr::Ident(owner),
+                                        dot_legal: is_legal_ident(&prop_s),
+                                        name: prop_s,
+                                        value,
+                                        own: false,
+                                    });
+                                }
+                                return true;
+                            } else if !is_static && args.len() == 2 {
+                                self.record(op, Outcome::Expressed);
+                                if self.is_this_value(args[0])
+                                    && self.is_ancestor_class_of_current(owner_cid)
+                                {
+                                    let value = self.expr_of(args[1]);
+                                    out.push(Stmt::StoreSuper {
+                                        name: Some(prop_s),
+                                        key: None,
+                                        value,
+                                    });
+                                } else {
+                                    let object = self.expr_of(args[0]);
+                                    let value = self.expr_of(args[1]);
+                                    out.push(Stmt::StoreProp {
+                                        object,
+                                        dot_legal: is_legal_ident(&prop_s),
+                                        name: prop_s,
+                                        value,
+                                        own: false,
+                                    });
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    fn push_check_cast_steps(
+        &self,
+        val: ValueId,
+        target: erek_ir::ClassId,
+        non_null: bool,
+        steps: &mut Vec<RecStep>,
+    ) {
+        // Elide casts targeting a folded closure-carrier class.
+        if self
+            .static_lambdas()
+            .is_some_and(|r| r.suppressed_classes.contains(&target))
+        {
+            steps.push(RecStep::Val(val));
+            return;
+        }
+        let target_desc = self
+            .module
+            .class(target)
+            .map(|c| sym_str(self.module, c.descriptor))
+            .unwrap_or_default();
+        let val_ty = self.module.value(val).map(|v| &v.ty);
+        let same_ref_class = matches!(val_ty, Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid))) if *cid == target);
+        let proven_fresh_alloc = matches!(
+            self.module.value(chase_mov(self.module, val)).map(|v| v.def),
+            Some(ValueDef::Inst(diid))
+                if self.module.inst(diid).is_some_and(|i| matches!(i.op, Op::NewObject { .. } | Op::NewArray { .. }))
+        );
+
+        if same_ref_class {
+            if non_null && !proven_fresh_alloc {
+                steps.push(RecStep::BuildNonNull);
+            }
+            steps.push(RecStep::Val(val));
+            return;
+        }
+
+        if let Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(src_cid))) = val_ty
+            && is_static_subtype_of(self.module, *src_cid, target)
+        {
+            if non_null && !proven_fresh_alloc {
+                steps.push(RecStep::BuildNonNull);
+            }
+            steps.push(RecStep::Val(val));
+            return;
+        }
+
+        if target_desc == "Lstd/core/Object;" {
+            if non_null {
+                if !proven_fresh_alloc {
+                    steps.push(RecStep::BuildNonNull);
+                }
+                steps.push(RecStep::Val(val));
+                return;
+            }
+            if matches!(
+                val_ty,
+                Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(_)))
+            ) {
+                steps.push(RecStep::Val(val));
+                return;
+            }
+        }
+
+        let ty_s = crate::static_folds::format_static_class_ty(self.module, target);
+        steps.push(RecStep::BuildTypeAs(ty_s));
+        steps.push(RecStep::Val(val));
+    }
+
+    fn push_call_static_steps(
+        &self,
+        callee: FuncId,
+        args: &[ValueId],
+        steps: &mut Vec<RecStep>,
+        vals: &mut Vec<Expr>,
+    ) {
+        let Some(cfd) = self.module.func(callee) else {
+            steps.push(RecStep::BuildStaticNamedCall {
+                callee: Box::new(Expr::Ident(format!("fn_{}", callee.index()))),
+                arg_count: args.len(),
+            });
+            for &a in args.iter().rev() {
+                steps.push(RecStep::Val(a));
+            }
+            return;
+        };
+        let mname = sym_str(self.module, cfd.name);
+        let owner_cid = cfd.class_id;
+        let is_static = cfd.modifiers.contains(erek_ir::Modifiers::STATIC);
+        let is_global_owner = crate::static_folds::is_static_global_class(self.module, owner_cid);
+
+        // Constructor calls reaching expression position (`super(...)` / `this(...)`).
+        if (cfd.kind == FunctionKind::Constructor || mname == "<ctor>")
+            && !args.is_empty()
+            && self.is_this_value(args[0])
+            && let Some(my_fd) = self.module.func(self.func)
+        {
+            if owner_cid == my_fd.class_id {
+                steps.push(RecStep::BuildStaticNamedCall {
+                    callee: Box::new(Expr::Ident("this".to_string())),
+                    arg_count: args.len() - 1,
+                });
+            } else {
+                steps.push(RecStep::BuildCall {
+                    has_this: false,
+                    arg_count: args.len() - 1,
+                    kind: CallKind::Super,
+                    super_callee: true,
+                });
+            }
+            for &a in args[1..].iter().rev() {
+                steps.push(RecStep::Val(a));
+            }
+            return;
+        }
+
+        // Static / global / instance getter (`%%get-prop`).
+        if let Some(prop) = mname.strip_prefix("%%get-")
+            && !prop.is_empty()
+        {
+            let prop_s = prop.to_string();
+            if is_global_owner && args.is_empty() {
+                vals.push(Expr::Ident(sanitize(&prop_s)));
+                return;
+            }
+            if is_static && args.is_empty() {
+                let owner = crate::static_folds::format_static_class_ty(self.module, owner_cid);
+                vals.push(Expr::PropName {
+                    object: Box::new(Expr::Ident(owner)),
+                    dot_legal: is_legal_ident(&prop_s),
+                    name: prop_s,
+                });
+                return;
+            }
+            if !is_static && args.len() == 1 {
+                if self.is_this_value(args[0]) && self.is_ancestor_class_of_current(owner_cid) {
+                    vals.push(Expr::SuperProp {
+                        name: Some(prop_s),
+                        key: None,
+                    });
+                } else {
+                    steps.push(RecStep::BuildPropName {
+                        dot_legal: is_legal_ident(&prop_s),
+                        name: prop_s,
+                    });
+                    steps.push(RecStep::Val(args[0]));
+                }
+                return;
+            }
+        }
+
+        // Top-level `*ETSGLOBAL;` function call -> `funcName(args...)`.
+        if is_global_owner {
+            steps.push(RecStep::BuildStaticNamedCall {
+                callee: Box::new(Expr::Ident(sanitize(&mname))),
+                arg_count: args.len(),
+            });
+            for &a in args.iter().rev() {
+                steps.push(RecStep::Val(a));
+            }
+            return;
+        }
+
+        // `Modifiers::STATIC` method on a `ClassRole::Normal` class -> `ClassName.method(args...)`.
+        if is_static || args.is_empty() {
+            let owner = crate::static_folds::format_static_class_ty(self.module, owner_cid);
+            steps.push(RecStep::BuildStaticNamedCall {
+                callee: Box::new(Expr::PropName {
+                    object: Box::new(Expr::Ident(owner)),
+                    dot_legal: is_legal_ident(&mname),
+                    name: mname,
+                }),
+                arg_count: args.len(),
+            });
+            for &a in args.iter().rev() {
+                steps.push(RecStep::Val(a));
+            }
+            return;
+        }
+
+        // Direct non-static call (`args[0]` = receiver).
+        let recv = args[0];
+        let rest = &args[1..];
+        if self.is_this_value(recv) && self.is_ancestor_class_of_current(owner_cid) {
+            steps.push(RecStep::BuildStaticNamedCall {
+                callee: Box::new(Expr::SuperProp {
+                    name: Some(mname),
+                    key: None,
+                }),
+                arg_count: rest.len(),
+            });
+            for &a in rest.iter().rev() {
+                steps.push(RecStep::Val(a));
+            }
+            return;
+        }
+        let owner_is_synthetic = self
+            .module
+            .class(owner_cid)
+            .is_some_and(|c| c.is_synthetic())
+            || self
+                .static_lambdas()
+                .is_some_and(|r| r.suppressed_classes.contains(&owner_cid));
+        self.push_member_or_invoke_call_steps(&mname, owner_is_synthetic, recv, rest, steps);
+    }
+
+    fn push_call_virt_steps(
+        &self,
+        callee: FuncId,
+        receiver: ValueId,
+        args: &[ValueId],
+        steps: &mut Vec<RecStep>,
+    ) {
+        let (mname, owner_is_synthetic) = match self.module.func(callee) {
+            Some(cfd) => {
+                let n = sym_str(self.module, cfd.name);
+                let syn = self
+                    .module
+                    .class(cfd.class_id)
+                    .is_some_and(|c| c.is_synthetic())
+                    || self
+                        .static_lambdas()
+                        .is_some_and(|r| r.suppressed_classes.contains(&cfd.class_id));
+                (n, syn)
+            }
+            None => (format!("fn_{}", callee.index()), false),
+        };
+        self.push_member_or_invoke_call_steps(&mname, owner_is_synthetic, receiver, args, steps);
+    }
+
+    fn push_member_or_invoke_call_steps(
+        &self,
+        mname: &str,
+        owner_is_synthetic: bool,
+        receiver: ValueId,
+        args: &[ValueId],
+        steps: &mut Vec<RecStep>,
+    ) {
+        if let Some(prop) = mname.strip_prefix("%%get-")
+            && !prop.is_empty()
+            && args.is_empty()
+        {
+            let prop_s = prop.to_string();
+            steps.push(RecStep::BuildPropName {
+                dot_legal: is_legal_ident(&prop_s),
+                name: prop_s,
+            });
+            steps.push(RecStep::Val(receiver));
+            return;
+        }
+        if crate::static_folds::is_ets_function_invoke_name(mname)
+            || (owner_is_synthetic && mname == "invoke")
+        {
+            steps.push(RecStep::BuildStaticInvokeReceiverCall {
+                arg_count: args.len(),
+            });
+            for &a in args.iter().rev() {
+                steps.push(RecStep::Val(a));
+            }
+            steps.push(RecStep::Val(receiver));
+            return;
+        }
+        let m_s = mname.to_string();
+        steps.push(RecStep::BuildStaticMemberCall {
+            dot_legal: is_legal_ident(&m_s),
+            name: m_s,
+            arg_count: args.len(),
+        });
+        for &a in args.iter().rev() {
+            steps.push(RecStep::Val(a));
+        }
+        steps.push(RecStep::Val(receiver));
+    }
 }
 
 enum RecStep {
@@ -1948,11 +3464,125 @@ enum RecStep {
     BuildSuperDyn,
     BuildArraySpread,
     BuildRestObject(usize),
+    BuildStaticThreeWayCmp(erek_ir::StaticBinOp),
+    BuildTypeAs(String),
+    BuildNonNull,
+    BuildStaticInstanceOf(String),
+    BuildStaticNewArray {
+        elem_ty: String,
+        extra_dims: usize,
+    },
+    BuildStaticMemberCall {
+        name: String,
+        dot_legal: bool,
+        arg_count: usize,
+    },
+    BuildStaticNamedCall {
+        callee: Box<Expr>,
+        arg_count: usize,
+    },
+    BuildStaticInvokeReceiverCall {
+        arg_count: usize,
+    },
+    BuildEtsIsTrue,
+    BuildEtsIsNullValue,
+    BuildEtsAsync {
+        kind: erek_ir::EtsAsyncKind,
+        is_null_sentinel: bool,
+    },
     BuildFallback {
         op: &'static str,
         note: &'static str,
         count: usize,
     },
+}
+
+struct PairedThreeWayCmp {
+    cmp_op: CmpOp,
+    negate_outer: bool,
+    unsigned_bit_width: Option<u8>,
+    lhs: ValueId,
+    rhs: ValueId,
+}
+
+const fn map_static_bin_op(op: erek_ir::StaticBinOp) -> Option<erek_ir::op::BinOp> {
+    use erek_ir::StaticBinOp::*;
+    use erek_ir::op::BinOp;
+    Some(match op {
+        Add => BinOp::Add,
+        Sub => BinOp::Sub,
+        Mul => BinOp::Mul,
+        Div | UDiv => BinOp::Div,
+        Rem | URem => BinOp::Mod,
+        Shl => BinOp::Shl,
+        Ashr => BinOp::Ashr,
+        Shr => BinOp::Shr,
+        BitAnd => BinOp::BitAnd,
+        BitOr => BinOp::BitOr,
+        BitXor => BinOp::BitXor,
+        Cmp | UCmp | FCmpg | FCmpl => return None,
+    })
+}
+
+const fn map_static_cmp_op(op: erek_ir::StaticCmpOp) -> CmpOp {
+    use erek_ir::StaticCmpOp::*;
+    match op {
+        Eq => CmpOp::Eq,
+        Ne => CmpOp::NotEq,
+        Lt => CmpOp::Less,
+        Le => CmpOp::LessEq,
+        Gt => CmpOp::Greater,
+        Ge => CmpOp::GreaterEq,
+    }
+}
+
+const fn swap_static_cmp_op(op: erek_ir::StaticCmpOp) -> erek_ir::StaticCmpOp {
+    use erek_ir::StaticCmpOp::*;
+    match op {
+        Eq => Eq,
+        Ne => Ne,
+        Lt => Gt,
+        Le => Ge,
+        Gt => Lt,
+        Ge => Le,
+    }
+}
+
+/// Iterative subtype check over `super_class` and `interfaces` in `module.classes`
+/// (`src_cid <: target_cid`), guarded against malformed cyclic class hierarchies.
+fn is_static_subtype_of(
+    module: &Module,
+    src_cid: erek_ir::ClassId,
+    target_cid: erek_ir::ClassId,
+) -> bool {
+    if src_cid == target_cid {
+        return true;
+    }
+    let mut visited: HashSet<erek_ir::ClassId> = HashSet::new();
+    visited.insert(src_cid);
+    let mut stack = vec![src_cid];
+    while let Some(cur) = stack.pop() {
+        let Some(cls) = module.class(cur) else {
+            continue;
+        };
+        if let Some(scid) = cls.super_class {
+            if scid == target_cid {
+                return true;
+            }
+            if visited.insert(scid) {
+                stack.push(scid);
+            }
+        }
+        for &icid in &cls.interfaces {
+            if icid == target_cid {
+                return true;
+            }
+            if visited.insert(icid) {
+                stack.push(icid);
+            }
+        }
+    }
+    false
 }
 
 /// Chase `Mov` passthroughs to the underlying definition (bounded).

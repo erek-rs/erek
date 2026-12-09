@@ -733,8 +733,10 @@ fn valid_static_arkts_oop_hierarchy_and_all_28_builders_verify_cleanly() {
         speak_sym,
         FunctionKind::Function,
         Dialect::StaticArkTS,
-        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL | Modifiers::VARARGS,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::VARARGS,
     );
+    assert!(!speak_fn.is_external());
+    assert!(speak_fn.is_bodyless());
     speak_fn.sig = Some(Signature {
         return_ty: Some(Ty::Static(StaticTy::I32)),
         param_tys: vec![Ty::Static(StaticTy::Reference(iface_cid))],

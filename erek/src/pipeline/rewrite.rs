@@ -118,6 +118,13 @@ fn rewrite_core(
     let t_dec = timings.then(Instant::now);
     let file = erek_abc::decode_lazy(abc_in)
         .map_err(|e| ErekError::processing(format!("{}: decode failed: {e}", ctx())))?;
+    if file.dialect() == Some(erek_abc::Dialect::Static) {
+        return Err(ErekError::processing(format!(
+            "{}: ArkTS 1.2 static_core (.abc {}) is read-only (info/dis/decompile/analyze/taint) in Phase A; bytecode rewriting is not enabled for Dialect::Static",
+            ctx(),
+            file.version
+        )));
+    }
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
             label: name.clone(),
@@ -450,12 +457,7 @@ fn output_ext(kind: erek_pkg::BytecodeKind) -> &'static str {
     if kind.is_hbc() { "hbc" } else { "abc" }
 }
 
-/// Rewrite every module in `modules` and write `<name>.abc` or `<name>.hbc` into `out_dir`.
-pub fn write_all(
-    modules: &[InputModule],
-    out_dir: &Path,
-    opts: RewriteOptions,
-) -> Result<Vec<(String, PathBuf, usize)>> {
+fn preflight_check_rewrite_batch(modules: &[InputModule]) -> Result<()> {
     for m in modules {
         if m.kind == erek_pkg::BytecodeKind::HbcDelta
             || erek_pkg::detect_bytecode_kind(&m.abc) == Some(erek_pkg::BytecodeKind::HbcDelta)
@@ -465,7 +467,28 @@ pub fn write_all(
                 m.name, m.provenance
             )));
         }
+        if m.kind == erek_pkg::BytecodeKind::Abc
+            && let Some(v) = erek_pkg::peek_abc_version(&m.abc)
+        {
+            let ver = erek_abc::Version::new(v[0], v[1], v[2], v[3]);
+            if erek_abc::Dialect::is_static_version(ver) {
+                return Err(ErekError::processing(format!(
+                    "rewrite {} ({}): ArkTS 1.2 static_core (.abc {ver}) is read-only (info/dis/decompile/analyze/taint) in Phase A; bytecode rewriting is not enabled for Dialect::Static",
+                    m.name, m.provenance
+                )));
+            }
+        }
     }
+    Ok(())
+}
+
+/// Rewrite every module in `modules` and write `<name>.abc` or `<name>.hbc` into `out_dir`.
+pub fn write_all(
+    modules: &[InputModule],
+    out_dir: &Path,
+    opts: RewriteOptions,
+) -> Result<Vec<(String, PathBuf, usize)>> {
+    preflight_check_rewrite_batch(modules)?;
     std::fs::create_dir_all(out_dir).map_err(|e| {
         ErekError::processing(format!(
             "cannot create output directory {}: {e}",
@@ -491,16 +514,7 @@ pub fn write_all_owned(
     opts: RewriteOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<Vec<(String, PathBuf, usize)>> {
-    for m in &modules {
-        if m.kind == erek_pkg::BytecodeKind::HbcDelta
-            || erek_pkg::detect_bytecode_kind(&m.abc) == Some(erek_pkg::BytecodeKind::HbcDelta)
-        {
-            return Err(ErekError::processing(format!(
-                "rewrite {} ({}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
-                m.name, m.provenance
-            )));
-        }
-    }
+    preflight_check_rewrite_batch(&modules)?;
     std::fs::create_dir_all(out_dir).map_err(|e| {
         ErekError::processing(format!(
             "cannot create output directory {}: {e}",
@@ -748,5 +762,94 @@ mod tests {
             check_or_count_emitted_hbc(&hctx, &hbc_v99, true, 2, &[true, true]).unwrap_err();
         assert_eq!(err_vanished.kind(), ErrorKind::Processing);
         assert!(err_vanished.to_string().contains("body vanished"));
+    }
+
+    #[test]
+    fn write_all_rejects_hybrid_dynamic_and_static_batch_atomically_before_creating_out_dir() {
+        use crate::observer::NoopObserver;
+        use erek_abc::isa::{Bytecode, StaticBytecode};
+        use erek_abc::static_builder::StaticType;
+        use erek_abc::{AccessFlags, Builder, StaticAbcBuilder, Type};
+
+        let mut dyn_b = Builder::new();
+        dyn_b.set_api(12, "");
+        let dyn_cls = dyn_b.add_global_class();
+        let dyn_proto = dyn_b.create_proto(Type::Void, &[]);
+        let (dyn_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        dyn_b.class_add_method(
+            dyn_cls,
+            "func_main_0",
+            dyn_proto,
+            AccessFlags::STATIC,
+            &dyn_code,
+            1,
+            3,
+        );
+        dyn_b.deduplicate();
+        let dyn_abc = dyn_b.finalize().unwrap();
+
+        let mut st_b = StaticAbcBuilder::new();
+        let st_cls = st_b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+        let st_proto = st_b.add_proto(StaticType::Void, &[]);
+        let st_m = st_b.add_method(
+            st_cls,
+            "main",
+            st_proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        st_b.method_set_body(st_m, 0, 0, &[StaticBytecode::ReturnVoid])
+            .unwrap();
+        let st_abc = st_b.finalize().unwrap();
+
+        let modules = vec![
+            InputModule {
+                name: "ets/modules".to_string(),
+                kind: erek_pkg::BytecodeKind::Abc,
+                abc: Arc::from(dyn_abc),
+                module_json: None,
+                provenance: "hybrid.hap:ets/modules.abc".to_string(),
+            },
+            InputModule {
+                name: "ets/modules_static".to_string(),
+                kind: erek_pkg::BytecodeKind::Abc,
+                abc: Arc::from(st_abc),
+                module_json: None,
+                provenance: "hybrid.hap:ets/modules_static.abc".to_string(),
+            },
+        ];
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "erek_rewrite_hybrid_preflight_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let err = write_all(&modules, &out_dir, RewriteOptions::default())
+            .expect_err("write_all must preflight-reject hybrid static module");
+        assert!(err.to_string().contains("Phase A") && err.to_string().contains("Dialect::Static"));
+        assert!(
+            !out_dir.exists(),
+            "write_all must not create out_dir or write partial files when preflight rejects batch"
+        );
+
+        let err_owned = write_all_owned(
+            modules,
+            &out_dir,
+            RewriteOptions::default(),
+            &mut NoopObserver,
+        )
+        .expect_err("write_all_owned must preflight-reject hybrid static module");
+        assert!(
+            err_owned.to_string().contains("Phase A")
+                && err_owned.to_string().contains("Dialect::Static")
+        );
+        assert!(
+            !out_dir.exists(),
+            "write_all_owned must not create out_dir or write partial files when preflight rejects batch"
+        );
     }
 }

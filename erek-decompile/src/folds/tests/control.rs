@@ -1447,6 +1447,7 @@ fn dissolve_rethrow_trys_variants() {
         vec![run(vec![expr_stmt(ident("protected"))])],
         vec![CatchClause {
             binding: None,
+            type_classes: Vec::new(),
             body: vec![run(vec![Leaf::Raw(Stmt::Throw(ident("e")))])],
         }],
     )];

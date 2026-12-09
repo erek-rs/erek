@@ -67,6 +67,7 @@ mod cfg;
 mod metadata;
 mod parallel;
 mod resolve;
+mod static_lift;
 mod translate;
 
 use std::collections::{BTreeSet, HashMap};
@@ -84,6 +85,7 @@ use erek_ir::{
 
 use self::cfg::{RawCfg, build_cfg};
 
+pub use self::static_lift::{lift_static_file, lift_static_file_with_options};
 pub use self::translate::{SuperKeyForm, super_key};
 
 const PARALLEL_MIN_METHODS: usize = 32;
@@ -244,10 +246,49 @@ pub enum LiftError {
         /// Total instruction count.
         bytecode_len: usize,
     },
-    /// A `static_core` / ArkTS 1.2 static `.abc` container (`Dialect::Static`)
-    /// or `MethodCode::Static` method body requires the dedicated static lifter (`#66`).
+    /// A non-static `.abc` container carries a `static_core` (`MethodCode::Static`)
+    /// method body that requires a `Dialect::Static` container (`#66`).
     #[error("static .abc container (`Dialect::Static`) requires the static lifter (#66)")]
     StaticFileRequiresStaticLifter,
+    /// [`lift_static_file`] or [`lift_static_file_with_options`] was called on a
+    /// non-`Dialect::Static` `.abc` container (`#66`).
+    #[error("`lift_static_file` requires a `Dialect::Static` (`0.0.0.6`–`0.1.0.7`) .abc container")]
+    ExpectedStaticFile,
+    /// A `Dialect::Static` method body carries dynamic `MethodCode` rather than
+    /// `MethodCode::Static` (`#66`).
+    #[error("`Dialect::Static` method body must carry `MethodCode::Static` instructions")]
+    ExpectedStaticMethodCode,
+    /// The class/interface hierarchy contains a cycle across `super_class` or
+    /// `interfaces` (`#66`).
+    #[error("cyclic class or interface inheritance hierarchy in .abc container")]
+    CyclicClassHierarchy,
+    /// A bodyless declaration (`EXTERNAL`, `ABSTRACT`, or `NATIVE`) unexpectedly
+    /// carries a bytecode body (`#66`).
+    #[error("bodyless (`EXTERNAL`, `ABSTRACT`, or `NATIVE`) method must not carry a body")]
+    BodylessMethodHasBody,
+    /// A static method's code header declares `num_args` inconsistent with its
+    /// calling convention (`H + method.arg_types.len()`, `#66`).
+    #[error("static method declares num_args {actual}, expected {expected} from signature")]
+    StaticArgCountMismatch {
+        /// Expected total parameter count (`H + explicit_args`).
+        expected: u32,
+        /// Actual `body.num_args` declared in the code header.
+        actual: u32,
+    },
+    /// A static vs. instance field opcode (`ldstatic*`/`ststatic*` vs.
+    /// `ldobj*`/`stobj*`) targets a field with the opposite `STATIC` modifier (`#66`).
+    #[error("field access opcode expects is_static={expected_static}, but target field differs")]
+    FieldStaticMismatch {
+        /// Whether the opcode requires a `STATIC` field.
+        expected_static: bool,
+    },
+    /// A static call, virtual call, or `initobj*` instruction violates the
+    /// target method's modifier, arity, or accumulator-position contract (`#66`).
+    #[error("invalid static call target or operand layout: {detail}")]
+    InvalidStaticCallTarget {
+        /// Human-readable description of the call-shape violation.
+        detail: &'static str,
+    },
 }
 
 /// Shared interface over sequential [`Lifter`] and worker-local
@@ -403,7 +444,10 @@ impl<'f> Lifter<'f> {
         let descriptor = self.sym_of_file_sid(sid)?;
         let cid = ClassId::new(self.module.classes.len() as u32);
         let mut cls = erek_ir::ClassData::new(descriptor, descriptor);
-        if let Some(desc_str) = self.file.strings.as_str(sid) {
+        if self.module.dialect == erek_ir::Dialect::StaticArkTS {
+            cls.modifiers = erek_ir::Modifiers::EXTERNAL;
+            cls.source_lang = erek_ir::SourceLang::ArkTS;
+        } else if let Some(desc_str) = self.file.strings.as_str(sid) {
             cls.role = metadata::classify_class_role(desc_str, erek_ir::Modifiers::NONE, false);
         }
         self.module.classes.push(cls);
@@ -595,14 +639,15 @@ fn lift_file_impl(
     options: &LiftOptions,
     force_parallel: bool,
 ) -> Result<Module, LiftError> {
-    if file.dialect() == Some(erek_abc::Dialect::Static)
-        || file.all_methods().any(|(_, m)| {
-            matches!(
-                m.body.as_ref().map(|b| &b.code),
-                Some(erek_abc::MethodCode::Static(_))
-            )
-        })
-    {
+    if file.dialect() == Some(erek_abc::Dialect::Static) {
+        return static_lift::lift_static_file_impl(file, options, force_parallel);
+    }
+    if file.all_methods().any(|(_, m)| {
+        matches!(
+            m.body.as_ref().map(|b| &b.code),
+            Some(erek_abc::MethodCode::Static(_))
+        )
+    }) {
         return Err(LiftError::StaticFileRequiresStaticLifter);
     }
 

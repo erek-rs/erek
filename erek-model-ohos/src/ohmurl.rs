@@ -19,9 +19,10 @@
 //!   `@bundle:<bundle>/<module>/<path>`, `@package:<pkg_modules_path>`,
 //!   `@app:<bundle>/<module>/<target>`.
 //! - **System / SDK / native specifiers**:
-//!   `@ohos:<name>`, `@ohos.<name>`, `@hms:<name>`, `@hms.<name>`,
-//!   `@kit.<name>`, `@kit:<name>`, `@arkts.<name>`, `@arkts:<name>`,
-//!   `@system:<name>`, `@system.<name>`, and `@native:<name>`.
+//!   `@ohos:<name>`, `@ohos.<name>`, `@ohos/<sdk_path>`, `@hms:<name>`,
+//!   `@hms.<name>`, `@hms/<path>`, `@kit.<name>`, `@kit:<name>`, `@kit/<path>`,
+//!   `@arkts.<name>`, `@arkts:<name>`, `@arkts/<path>`, `@system:<name>`,
+//!   `@system.<name>`, `@system/<path>`, and `@native:<name>`.
 
 /// Classification of an OpenHarmony OHM URL scheme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,15 +38,15 @@ pub enum OhmUrlKind {
     Package,
     /// `@app:<bundle>/<module>/<target>`.
     App,
-    /// `@ohos:<name>` or `@ohos.<name>`.
+    /// `@ohos:<name>`, `@ohos.<name>`, or slash-form static SDK `@ohos/<sdk_path>`.
     OhosSdk,
-    /// `@hms:<name>` or `@hms.<name>`.
+    /// `@hms:<name>`, `@hms.<name>`, or `@hms/<path>`.
     HmsSdk,
-    /// `@kit.<name>` or `@kit:<name>`.
+    /// `@kit.<name>`, `@kit:<name>`, or `@kit/<path>`.
     KitSdk,
-    /// `@arkts.<name>` or `@arkts:<name>`.
+    /// `@arkts.<name>`, `@arkts:<name>`, or `@arkts/<path>`.
     ArktsSdk,
-    /// `@system:<name>` or `@system.<name>`.
+    /// `@system:<name>`, `@system.<name>`, or `@system/<path>`.
     SystemSdk,
     /// `@native:<name>`.
     Native,
@@ -156,6 +157,15 @@ impl<'a> OhmUrl<'a> {
                 });
             }
         }
+        if let Some((kind, rest)) = parse_validated_slash_sdk(raw) {
+            return Some(Self {
+                kind,
+                module_name: "",
+                bundle_name: "",
+                import_path: rest,
+                version: None,
+            });
+        }
         None
     }
 
@@ -233,6 +243,161 @@ impl<'a> OhmUrl<'a> {
 
 fn non_empty_opt(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
+}
+
+/// Sorted `@hms.*` SDK module prefixes present in `sdk_tables::KIT_ALIASES` /
+/// `semantics.toml` (for slash-form `L@hms/...;` static descriptor validation).
+const KNOWN_HMS_SDK_MODULES: &[&str] = &[
+    "@hms.core.account",
+    "@hms.core.push",
+    "@hms.core.scan",
+    "@hms.multimedia.MediaControlExtensionAbility",
+    "@hms.security.ifaa",
+];
+
+/// Sorted `@system.<mod>` legacy FA SDK module names present in
+/// `sdk_tables::KIT_ALIASES` (for slash-form `L@system/...;` descriptor validation).
+const KNOWN_SYSTEM_SDK_SUBMODULES: &[&str] = &[
+    "app",
+    "battery",
+    "bluetooth",
+    "brightness",
+    "cipher",
+    "configuration",
+    "device",
+    "geolocation",
+    "mediaquery",
+    "notification",
+    "package",
+    "prompt",
+    "request",
+    "router",
+    "sensor",
+    "vibrator",
+];
+
+/// Validate slash-form `@ohos/...`, `@arkts/...`, `@kit/...`, `@hms/...`, and
+/// `@system/...` specifiers against [`crate::generated::sdk_tables`], rejecting
+/// third-party scoped OHPM packages (`@ohos/axios`, `@ohos/hypium`,
+/// `@hms/custom-pkg`, `@kit/my-ui`, `@arkts/custom`, `@system/custom`).
+fn parse_validated_slash_sdk(raw: &str) -> Option<(OhmUrlKind, &str)> {
+    if let Some(rest) = raw.strip_prefix("@ohos/") {
+        if !rest.is_empty()
+            && (matches_sorted_module_table(
+                crate::generated::sdk_tables::SDK_KNOWN_MODULES,
+                "@ohos.",
+                rest,
+            ) || is_known_static_ohos_arkui_or_interop_path(rest))
+        {
+            return Some((OhmUrlKind::OhosSdk, rest));
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("@arkts/") {
+        if !rest.is_empty()
+            && matches_sorted_module_table(
+                crate::generated::sdk_tables::SDK_KNOWN_MODULES,
+                "@arkts.",
+                rest,
+            )
+        {
+            return Some((OhmUrlKind::ArktsSdk, rest));
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("@kit/") {
+        let first_seg = rest.split('/').next().unwrap_or("");
+        if !first_seg.is_empty() && is_known_kit_name(first_seg) {
+            return Some((OhmUrlKind::KitSdk, rest));
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("@hms/") {
+        if !rest.is_empty()
+            && (matches_sorted_module_table(
+                crate::generated::sdk_tables::SDK_KNOWN_MODULES,
+                "@hms.",
+                rest,
+            ) || matches_sorted_module_table(KNOWN_HMS_SDK_MODULES, "@hms.", rest))
+        {
+            return Some((OhmUrlKind::HmsSdk, rest));
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("@system/") {
+        let first_seg = rest.split('/').next().unwrap_or("");
+        if !first_seg.is_empty()
+            && (KNOWN_SYSTEM_SDK_SUBMODULES
+                .binary_search(&first_seg)
+                .is_ok()
+                || matches_sorted_module_table(
+                    crate::generated::sdk_tables::SDK_KNOWN_MODULES,
+                    "@system.",
+                    rest,
+                ))
+        {
+            return Some((OhmUrlKind::SystemSdk, rest));
+        }
+        return None;
+    }
+    None
+}
+
+/// Test whether 1..=4 leading `/`-separated segments of `rest`, joined with `.`
+/// after `scheme_dot` (e.g. `@ohos.net.http`), match an exact entry in sorted `table`.
+fn matches_sorted_module_table(table: &[&str], scheme_dot: &str, rest: &str) -> bool {
+    let mut cand = String::with_capacity(scheme_dot.len() + rest.len().min(96));
+    cand.push_str(scheme_dot);
+    for (depth, seg) in rest.split('/').take(4).enumerate() {
+        if seg.is_empty() {
+            return false;
+        }
+        if depth > 0 {
+            cand.push('.');
+        }
+        cand.push_str(seg);
+        if table.binary_search(&cand.as_str()).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_known_static_ohos_arkui_or_interop_path(rest: &str) -> bool {
+    if let Some(after_interop) = rest.strip_prefix("interop/") {
+        return !after_interop.is_empty() && !after_interop.starts_with('/');
+    }
+    if let Some(after_arkui) = rest.strip_prefix("arkui/") {
+        let sub = after_arkui.split('/').next().unwrap_or("");
+        return matches!(
+            sub,
+            "stateManagement"
+                | "component"
+                | "components"
+                | "annotations"
+                | "modifier"
+                | "node"
+                | "observer"
+                | "theme"
+                | "shape"
+                | "graphics"
+                | "interop"
+        );
+    }
+    false
+}
+
+fn is_known_kit_name(kit_seg: &str) -> bool {
+    let mut cand = String::with_capacity("@kit.".len() + kit_seg.len());
+    cand.push_str("@kit.");
+    cand.push_str(kit_seg);
+    let key = cand.as_str();
+    crate::generated::sdk_tables::KIT_ALIASES
+        .binary_search_by_key(&key, |&(k, _, _)| k)
+        .is_ok()
+        || crate::generated::sdk_tables::STATIC_ONLY_KIT_ALIASES
+            .binary_search_by_key(&key, |&(k, _, _)| k)
+            .is_ok()
 }
 
 fn parse_normalized_body(rest: &str) -> Option<OhmUrl<'_>> {
@@ -442,11 +607,41 @@ mod tests {
         for (spec, expected_kind, expected_target) in [
             ("@ohos:net.http", OhmUrlKind::OhosSdk, "net.http"),
             ("@ohos.security.huks", OhmUrlKind::OhosSdk, "security.huks"),
+            (
+                "@ohos/net/http/HttpRequest",
+                OhmUrlKind::OhosSdk,
+                "net/http/HttpRequest",
+            ),
+            (
+                "@ohos/hilog/ETSGLOBAL",
+                OhmUrlKind::OhosSdk,
+                "hilog/ETSGLOBAL",
+            ),
             ("@hms:core.account", OhmUrlKind::HmsSdk, "core.account"),
             ("@hms.core.push", OhmUrlKind::HmsSdk, "core.push"),
+            (
+                "@hms/core/push/PushService",
+                OhmUrlKind::HmsSdk,
+                "core/push/PushService",
+            ),
             ("@kit.NetworkKit", OhmUrlKind::KitSdk, "NetworkKit"),
+            (
+                "@kit/ArkUI/Component",
+                OhmUrlKind::KitSdk,
+                "ArkUI/Component",
+            ),
             ("@arkts.collections", OhmUrlKind::ArktsSdk, "collections"),
+            (
+                "@arkts/collections/Array",
+                OhmUrlKind::ArktsSdk,
+                "collections/Array",
+            ),
             ("@system.app", OhmUrlKind::SystemSdk, "app"),
+            (
+                "@system/router/Router",
+                OhmUrlKind::SystemSdk,
+                "router/Router",
+            ),
             (
                 "@native:system.HashMap",
                 OhmUrlKind::Native,
@@ -467,6 +662,20 @@ mod tests {
         assert!(!OhmUrl::is_sdk_specifier("library.so"));
         assert!(!OhmUrl::is_sdk_specifier("libentry.so"));
         assert!(!OhmUrl::is_sdk_specifier("./libentry.so"));
+        let static_http =
+            OhmUrl::parse_descriptor("L@ohos/net/http/HttpRequest;").expect("slash @ohos SDK");
+        assert_eq!(static_http.kind, OhmUrlKind::OhosSdk);
+        assert_eq!(static_http.import_path, "net/http/HttpRequest");
+        assert!(static_http.is_external_sdk());
+        assert!(OhmUrl::is_sdk_specifier("@ohos/net/http/HttpRequest"));
+        assert!(!OhmUrl::is_sdk_specifier("@ohos/hypium"));
+        assert!(!OhmUrl::is_sdk_specifier("@ohos/axios"));
+        assert!(!OhmUrl::is_sdk_specifier("@ohos/net/custom-ohpm/index"));
+        assert!(!OhmUrl::is_sdk_specifier("@hms/custom-pkg"));
+        assert!(!OhmUrl::is_sdk_specifier("@kit/my-ui"));
+        assert!(!OhmUrl::is_sdk_specifier("@arkts/custom-pkg"));
+        assert!(!OhmUrl::is_sdk_specifier("@system/custom-pkg"));
+        assert!(!OhmUrl::is_sdk_specifier("@hms-core/media"));
         assert!(!OhmUrl::is_sdk_specifier("@arkoala/arkui"));
         assert!(OhmUrl::parse("./local/Helper").is_none());
         assert_eq!(OhmUrl::peel_import_path("./local/Helper"), "./local/Helper");

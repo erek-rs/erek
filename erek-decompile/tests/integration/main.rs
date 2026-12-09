@@ -17,5 +17,6 @@ mod hermes_v1_emission;
 mod regions_crafted;
 mod split_module_records;
 mod stack_and_scale_safety;
+mod static_arkts_decompile;
 mod structure_cuts;
 mod surface_and_surrogates;

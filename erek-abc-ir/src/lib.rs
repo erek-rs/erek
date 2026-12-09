@@ -5,8 +5,10 @@
 //! format boundary on top of [`erek_abc`] and [`erek_ir`]:
 //!
 //! - [`lift`] — Format-aware `.abc` → [`erek_ir::Module`] lifter
-//!   ([`lift_file`], [`lift_file_with_options`]): decodes modern (`9.0.0.0`–`24.0.0.0`,
-//!   static ArkTS `0.1.0.7`) and legacy (`0.0.0.2`, `deprecated.*`) containers
+//!   ([`lift_file`], [`lift_file_with_options`], [`lift_static_file`],
+//!   [`lift_static_file_with_options`]): decodes modern (`9.0.0.0`–`24.0.0.0`),
+//!   static ArkTS 1.2 (`0.0.0.6`–`0.1.0.7`), and legacy (`0.0.0.2`,
+//!   `deprecated.*`) containers
 //!   into verified SSA IR via [`erek_ir::ssa_build`], preserving lossless MUTF-8
 //!   symbols, compact `MethodIdx` → `FuncId` identity, ES module records,
 //!   annotations, LNP debug metadata, and deterministic (`N20`) Rayon parallelism.
@@ -27,7 +29,8 @@ pub mod lift;
 pub mod lower;
 
 pub use lift::{
-    LiftError, LiftOptions, SuperKeyForm, lift_file, lift_file_with_options, super_key,
+    LiftError, LiftOptions, SuperKeyForm, lift_file, lift_file_with_options, lift_static_file,
+    lift_static_file_with_options, super_key,
 };
 pub use lower::{
     EntityResolver, LayoutResult, LowerError, LowerOptions, LoweredCatchBlock, LoweredTryBlock,

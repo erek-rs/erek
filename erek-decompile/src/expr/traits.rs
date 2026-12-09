@@ -323,6 +323,12 @@ fn drain_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
                 drain_optional_step_children(&mut st, stack);
             }
         }
+        Expr::TypeAs { expr: inner, .. }
+        | Expr::NonNull { expr: inner }
+        | Expr::StaticNewArray { len: inner, .. }
+        | Expr::EtsAsync { arg: inner, .. } => {
+            stack.push(take_box(inner));
+        }
         _ => {}
     }
 }
@@ -610,6 +616,12 @@ impl Clone for Expr {
                                 }
                             }
                             steps.push(Step::Eval(base));
+                        }
+                        Expr::TypeAs { expr: inner, .. }
+                        | Expr::NonNull { expr: inner }
+                        | Expr::StaticNewArray { len: inner, .. }
+                        | Expr::EtsAsync { arg: inner, .. } => {
+                            steps.push(Step::Eval(inner));
                         }
                         _ => {}
                     }
@@ -961,6 +973,31 @@ impl Clone for Expr {
                                 steps: out_steps,
                             }
                         }
+                        Expr::TypeAs { ty, .. } => Expr::TypeAs {
+                            expr: Box::new(pop_expr(&mut vals)),
+                            ty: ty.clone(),
+                        },
+                        Expr::NonNull { .. } => Expr::NonNull {
+                            expr: Box::new(pop_expr(&mut vals)),
+                        },
+                        Expr::StaticNewArray {
+                            elem_ty,
+                            extra_dims,
+                            ..
+                        } => Expr::StaticNewArray {
+                            elem_ty: elem_ty.clone(),
+                            extra_dims: *extra_dims,
+                            len: Box::new(pop_expr(&mut vals)),
+                        },
+                        Expr::EtsAsync {
+                            kind,
+                            is_null_sentinel,
+                            ..
+                        } => Expr::EtsAsync {
+                            kind: *kind,
+                            arg: Box::new(pop_expr(&mut vals)),
+                            is_null_sentinel: *is_null_sentinel,
+                        },
                         _ => clone_flat_expr(e).unwrap_or(Expr::SuperMarker),
                     };
                     vals.push(built);
@@ -1615,6 +1652,53 @@ impl PartialEq for Expr {
                         }
                     }
                     stack.push((bx, by));
+                    true
+                }
+                (Expr::TypeAs { expr: ex, ty: tx }, Expr::TypeAs { expr: ey, ty }) => {
+                    if tx != ty {
+                        return false;
+                    }
+                    stack.push((ex, ey));
+                    true
+                }
+                (Expr::NonNull { expr: ex }, Expr::NonNull { expr: ey }) => {
+                    stack.push((ex, ey));
+                    true
+                }
+                (
+                    Expr::StaticNewArray {
+                        elem_ty: tx,
+                        extra_dims: dx,
+                        len: lx,
+                    },
+                    Expr::StaticNewArray {
+                        elem_ty: ty,
+                        extra_dims: dy,
+                        len: ly,
+                    },
+                ) => {
+                    if tx != ty || dx != dy {
+                        return false;
+                    }
+                    stack.push((lx, ly));
+                    true
+                }
+                (
+                    Expr::EtsAsync {
+                        kind: kx,
+                        arg: ax,
+                        is_null_sentinel: nx,
+                    },
+                    Expr::EtsAsync {
+                        kind: ky,
+                        arg: ay,
+                        is_null_sentinel: ny,
+                    },
+                ) => {
+                    if kx != ky || nx != ny {
+                        return false;
+                    }
+                    stack.push((ax, ay));
                     true
                 }
                 _ => false,
@@ -2359,6 +2443,39 @@ fn run_expr_debug_tasks(
                     }
                     stack.push(ExprDebugTask::Raw(", steps: ["));
                     stack.push(ExprDebugTask::Expr(base));
+                }
+                Expr::TypeAs { expr: inner, ty } => {
+                    f.write_str("TypeAs { expr: ")?;
+                    stack.push(ExprDebugTask::Owned(format!(", ty: {ty:?} }}")));
+                    stack.push(ExprDebugTask::Expr(inner));
+                }
+                Expr::NonNull { expr: inner } => {
+                    f.write_str("NonNull { expr: ")?;
+                    stack.push(ExprDebugTask::Raw(" }"));
+                    stack.push(ExprDebugTask::Expr(inner));
+                }
+                Expr::StaticNewArray {
+                    elem_ty,
+                    extra_dims,
+                    len,
+                } => {
+                    write!(
+                        f,
+                        "StaticNewArray {{ elem_ty: {elem_ty:?}, extra_dims: {extra_dims:?}, len: "
+                    )?;
+                    stack.push(ExprDebugTask::Raw(" }"));
+                    stack.push(ExprDebugTask::Expr(len));
+                }
+                Expr::EtsAsync {
+                    kind,
+                    arg,
+                    is_null_sentinel,
+                } => {
+                    write!(f, "EtsAsync {{ kind: {kind:?}, arg: ")?;
+                    stack.push(ExprDebugTask::Owned(format!(
+                        ", is_null_sentinel: {is_null_sentinel:?} }}"
+                    )));
+                    stack.push(ExprDebugTask::Expr(arg));
                 }
             },
         }

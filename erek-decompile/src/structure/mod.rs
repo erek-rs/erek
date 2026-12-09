@@ -230,15 +230,18 @@ pub(in crate::structure) struct Ctx<'m> {
     pub(in crate::structure) chains: Option<UseDefChains>,
     /// Monotonic token counter for deferred cross-arm/irreducible catch resolution.
     pub(in crate::structure) deferred_try_counter: usize,
-    /// Pending `(tok, region, handlers, wraps)` jobs scheduled onto `run_emit_tasks`
+    /// Pending deferred try-catch jobs scheduled onto `run_emit_tasks`
     /// without synchronous `emit_handler` recursion.
-    pub(in crate::structure) deferred_try_catches: Vec<(usize, usize, Vec<BlockId>, usize)>,
+    pub(in crate::structure) deferred_try_catches: Vec<DeferredTryCatch>,
     /// Active `(handler_entry, try_entry, loop_label)` scopes for handler shims
     /// whose out-of-shim Normal edge loops back to `try_entry`.
     pub(in crate::structure) catch_retry_scopes: Vec<(BlockId, BlockId, String)>,
     /// Labels in `catch_retry_scopes` actually referenced by a `continue T$k;`
     /// inside an emitted handler shim.
     pub(in crate::structure) used_catch_retry_labels: HashSet<String>,
+    /// True when structuring a `Dialect::StaticArkTS` function (`#68`), where
+    /// multiple typed `catch (e: ErrorType)` clauses have direct surface syntax.
+    pub(in crate::structure) is_static_arkts: bool,
 }
 
 impl<'m> Ctx<'m> {
@@ -261,6 +264,9 @@ impl<'m> Ctx<'m> {
                 }
             }
         }
+        let is_static_arkts = module
+            .func(rf.func)
+            .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS);
         Ctx {
             module,
             rf,
@@ -294,6 +300,7 @@ impl<'m> Ctx<'m> {
             deferred_try_catches: Vec::new(),
             catch_retry_scopes: Vec::new(),
             used_catch_retry_labels: HashSet::new(),
+            is_static_arkts,
         }
     }
 
@@ -1059,14 +1066,17 @@ pub(in crate::structure) enum StructTask {
         label: Option<String>,
     },
     EmitHandler {
+        region: usize,
         h: BlockId,
         uniq: bool,
         extra_continue: bool,
     },
     FinishHandler {
         binding: Option<String>,
+        type_classes: Vec<erek_ir::ClassId>,
         extra_continue: bool,
     },
+    PushPrebuiltCatch(CatchClause),
     EmitJoinLevel {
         head: BlockId,
         set: BTreeSet<BlockId>,
@@ -1179,14 +1189,41 @@ impl<'m> Ctx<'m> {
             tasks: vec![initial],
         };
         loop {
-            if let Some((tok, p_region, handlers, wraps)) = self.deferred_try_catches.pop() {
+            if let Some(job) = self.deferred_try_catches.pop() {
                 ts.catch_lists.push(Vec::new());
                 ts.tasks.push(StructTask::ResolveDeferredCrossArmTry {
-                    tok,
-                    p_region,
-                    wraps,
+                    tok: job.tok,
+                    p_region: job.p_region,
+                    wraps: job.wraps,
                 });
-                try_project::schedule_dedup_handlers(&handlers, false, false, &mut ts.tasks);
+                match job.entries {
+                    DeferredCatchEntries::Handlers(handlers) => {
+                        try_project::schedule_dedup_handlers(
+                            job.p_region,
+                            &handlers,
+                            false,
+                            false,
+                            &mut ts.tasks,
+                        );
+                    }
+                    DeferredCatchEntries::Mixed(entries) => {
+                        for entry in entries.into_iter().rev() {
+                            match entry {
+                                MixedDeferredCatch::Prebuilt(clause) => {
+                                    ts.tasks.push(StructTask::PushPrebuiltCatch(clause));
+                                }
+                                MixedDeferredCatch::ShimHandler(h) => {
+                                    ts.tasks.push(StructTask::EmitHandler {
+                                        region: job.p_region,
+                                        h,
+                                        uniq: false,
+                                        extra_continue: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let Some(task) = ts.tasks.pop() else {
@@ -1200,7 +1237,7 @@ impl<'m> Ctx<'m> {
                     wraps,
                 } => {
                     let catches = ts.catch_lists.pop().unwrap_or_default();
-                    if catches.len() > 1 {
+                    if catches.len() > 1 && !self.is_static_arkts {
                         self.stats.multi_catch += 1;
                     }
                     let note = if wraps == 0 {
@@ -1854,10 +1891,12 @@ impl<'m> Ctx<'m> {
                     }
                 }
                 StructTask::EmitHandler {
+                    region,
                     h,
                     uniq,
                     extra_continue,
                 } => {
+                    let type_classes = self.handler_type_classes(region, h);
                     let binding = self
                         .bmap
                         .get(&h)
@@ -1888,7 +1927,11 @@ impl<'m> Ctx<'m> {
                             body.push(SNode::Continue { label: None });
                         }
                         if let Some(cl) = ts.catch_lists.last_mut() {
-                            cl.push(CatchClause { binding, body });
+                            cl.push(CatchClause {
+                                binding,
+                                type_classes,
+                                body,
+                            });
                         }
                         continue;
                     };
@@ -1905,6 +1948,7 @@ impl<'m> Ctx<'m> {
                     ts.sinks.push(init_decls);
                     ts.tasks.push(StructTask::FinishHandler {
                         binding,
+                        type_classes,
                         extra_continue,
                     });
                     if let Some(root) = self.f().tree.root {
@@ -1917,6 +1961,7 @@ impl<'m> Ctx<'m> {
                 }
                 StructTask::FinishHandler {
                     binding,
+                    type_classes,
                     extra_continue,
                 } => {
                     self.frames.pop();
@@ -1925,7 +1970,16 @@ impl<'m> Ctx<'m> {
                         body.push(SNode::Continue { label: None });
                     }
                     if let Some(cl) = ts.catch_lists.last_mut() {
-                        cl.push(CatchClause { binding, body });
+                        cl.push(CatchClause {
+                            binding,
+                            type_classes,
+                            body,
+                        });
+                    }
+                }
+                StructTask::PushPrebuiltCatch(clause) => {
+                    if let Some(cl) = ts.catch_lists.last_mut() {
+                        cl.push(clause);
                     }
                 }
                 StructTask::EmitJoinLevel { head, set } => {
@@ -2501,6 +2555,23 @@ pub(in crate::structure) fn tree_top_blocks(tree: &RegionTree) -> BTreeSet<Block
         }
     }
     out
+}
+
+pub(in crate::structure) struct DeferredTryCatch {
+    pub(in crate::structure) tok: usize,
+    pub(in crate::structure) p_region: usize,
+    pub(in crate::structure) entries: DeferredCatchEntries,
+    pub(in crate::structure) wraps: usize,
+}
+
+pub(in crate::structure) enum DeferredCatchEntries {
+    Handlers(Vec<BlockId>),
+    Mixed(Vec<MixedDeferredCatch>),
+}
+
+pub(in crate::structure) enum MixedDeferredCatch {
+    Prebuilt(CatchClause),
+    ShimHandler(BlockId),
 }
 
 pub(in crate::structure) fn deferred_try_marker(tok: usize) -> String {

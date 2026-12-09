@@ -816,11 +816,11 @@ fn issue87_frame_slots_abi_and_bare_name_reservation() {
 
         let text = body_only(&m);
         assert!(
-            text.contains("function staticFn(p0) {\n  return p0;\n}"),
+            text.contains("static staticFn(p0: Any): Any {\n    return p0;\n  }"),
             "StaticArkTS static method must have H=0:\n{text}"
         );
         assert!(
-            text.contains("function instFn(p1) {\n  return this + p1;\n}"),
+            text.contains("instFn(p1: Any): Any {\n    return this + p1;\n  }"),
             "StaticArkTS instance method must have H=1 (this + p1):\n{text}"
         );
     }

@@ -64,6 +64,7 @@ use crate::structure::{Leaf, SNode, StructStats, structure_func};
 mod decl;
 mod expr;
 mod orphans;
+pub(crate) mod static_arkts;
 
 mod stmt;
 #[cfg(test)]
@@ -152,6 +153,32 @@ pub trait DecompileExtension: std::fmt::Debug + Send + Sync {
         _out: &mut String,
     ) -> Option<(String, String)> {
         None
+    }
+
+    /// Whether `Dialect::StaticArkTS` emission should suppress the standalone
+    /// declaration of `class_id` (for example, helper/synthetic classes folded
+    /// into another construct by a platform model extension, `#68` §3.3).
+    fn suppress_static_class(
+        &self,
+        _module: &erek_ir::Module,
+        _class_id: erek_ir::ClassId,
+    ) -> bool {
+        false
+    }
+
+    /// Attempt to emit a `Dialect::StaticArkTS` `ClassRole::Normal` class
+    /// `class_id` using extension-specific syntax sugar (such as static
+    /// component `struct` blocks, `#68` §3.3).
+    ///
+    /// Returns `true` when handled and written to `out`, or `false` to fall
+    /// back to standard typed ArkTS 1.2 class/interface emission.
+    fn try_emit_static_class(
+        &self,
+        _em: &mut Emitter<'_>,
+        _class_id: erek_ir::ClassId,
+        _out: &mut String,
+    ) -> bool {
+        false
     }
 }
 
@@ -314,6 +341,11 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     limits: BatchLimits,
     out: &mut W,
 ) -> std::io::Result<DecompileStats> {
+    if module.dialect == erek_ir::Dialect::StaticArkTS {
+        return static_arkts::decompile_static_module_to_writer_with_limits(
+            module, opts, limits, out,
+        );
+    }
     // Consumed functions: closure bodies, class ctors, and every
     // MethodRef in the const pool (emitted inline, never top-level).
     let index = DecompileIndex::build(module);
@@ -328,6 +360,8 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         fn_names: Legalizer::new(),
         current_fn_has_fallback: false,
         current_kind: FunctionKind::Function,
+        current_dialect: module.dialect,
+        current_stmt_indent: 0,
         class_depth: 0,
         hoisted: BTreeSet::new(),
         module_predecls: BTreeSet::new(),
@@ -1372,6 +1406,11 @@ pub struct Emitter<'m> {
     /// only printable inside generator kinds; in plain async functions
     /// the `SuspendGenerator` op is async machinery — R4).
     pub(crate) current_kind: FunctionKind,
+    /// Execution dialect of the function currently being emitted (`#68`).
+    pub(crate) current_dialect: erek_ir::Dialect,
+    /// Indentation level of the statement currently being printed, used to
+    /// align multi-line inline arrows under `Dialect::StaticArkTS`.
+    pub(crate) current_stmt_indent: usize,
     /// Nesting depth of class-body emission (private names are only
     /// printable `#x` inside a class body; es2abc's out-of-class
     /// instance initializers print the loud string-key fallback).
@@ -1644,6 +1683,27 @@ fn finish_prepare(
     mut rf: RecoveredFunc,
     top_level: bool,
 ) -> PreparedFunc {
+    let func_dialect = module
+        .func(rf.func)
+        .map_or(module.dialect, |fd| module.func_dialect(fd));
+    if func_dialect == erek_ir::Dialect::StaticArkTS {
+        let mut structured = structure_func(module, &rf);
+        let mut fstats = FoldStats::default();
+        crate::static_folds::fold_static_func(
+            module,
+            rf.func,
+            &rf.params,
+            &mut structured.body,
+            &mut fstats,
+        );
+        return PreparedFunc {
+            top_level,
+            rf,
+            body: structured.body,
+            struct_stats: structured.stats,
+            fold_stats: fstats,
+        };
+    }
     let mut structured = structure_func(module, &rf);
     let mut fstats = FoldStats::default();
     folds::generator_machine_fold(&mut structured.body, rf.kind, &mut fstats);

@@ -100,6 +100,8 @@ pub struct DecompileIndex {
     descendant_bare_globals: Vec<BTreeSet<String>>,
     /// True when any live instruction in `module` is `Op::LoadGlobalObject`.
     has_load_global_object: bool,
+    /// Pre-analyzed `Dialect::StaticArkTS` synthesized closure-carrier classes (`#68`).
+    pub(crate) static_lambdas: crate::static_folds::StaticLambdaRegistry,
 }
 
 /// Visit every instruction belonging to a live function block (`fd.blocks`
@@ -240,6 +242,7 @@ impl DecompileIndex {
             const_method_refs,
             descendant_bare_globals,
             has_load_global_object,
+            static_lambdas: crate::static_folds::StaticLambdaRegistry::build(module),
         }
     }
 
@@ -1108,17 +1111,51 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
         | Op::TryGetGlobal { name, .. }
         | Op::StoreGlobal { name, .. }
         | Op::StoreGlobalRecord { name, .. }
-        | Op::TryStoreGlobal { name, .. }
-        | Op::EtsLoadByName { field: name, .. }
-        | Op::EtsStoreByName { field: name, .. }
-        | Op::EtsCallByName { method: name, .. } => Some(sym_str(module, *name)),
+        | Op::TryStoreGlobal { name, .. } => Some(sym_str(module, *name)),
+        Op::EtsLoadByName { field: name, .. } | Op::EtsStoreByName { field: name, .. } => {
+            let s = sym_str(module, *name);
+            Some(s.strip_prefix("%%property-").unwrap_or(&s).to_string())
+        }
+        Op::EtsCallByName { method: name, .. } => {
+            let s = sym_str(module, *name);
+            if matches!(s.as_str(), "<ctor>" | "<cctor>")
+                || crate::static_folds::is_ets_function_invoke_name(&s)
+            {
+                None
+            } else {
+                Some(
+                    s.strip_prefix("%%get-")
+                        .or_else(|| s.strip_prefix("%%set-"))
+                        .unwrap_or(&s)
+                        .to_string(),
+                )
+            }
+        }
         Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => module
             .class(*class)
             .and_then(|c| c.fields.get(field.index()))
-            .map(|fd| sym_str(module, fd.name)),
-        Op::DefineFunc { body, .. }
-        | Op::CallStatic { callee: body, .. }
-        | Op::CallVirt { callee: body, .. } => module.func(*body).map(|f| sym_str(module, f.name)),
+            .map(|fd| {
+                let s = sym_str(module, fd.name);
+                s.strip_prefix("%%property-").unwrap_or(&s).to_string()
+            }),
+        Op::DefineFunc { body, .. } => module.func(*body).map(|f| sym_str(module, f.name)),
+        Op::CallStatic { callee: body, .. } | Op::CallVirt { callee: body, .. } => {
+            module.func(*body).and_then(|f| {
+                let s = sym_str(module, f.name);
+                if matches!(s.as_str(), "<ctor>" | "<cctor>")
+                    || crate::static_folds::is_ets_function_invoke_name(&s)
+                {
+                    None
+                } else {
+                    Some(
+                        s.strip_prefix("%%get-")
+                            .or_else(|| s.strip_prefix("%%set-"))
+                            .unwrap_or(&s)
+                            .to_string(),
+                    )
+                }
+            })
+        }
         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
             module.func(cls.ctor).map(|f| sym_str(module, f.name))
         }

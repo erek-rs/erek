@@ -248,8 +248,12 @@ impl<'m> Ctx<'m> {
                 self.stats.try_catches += 1;
                 let tok = self.deferred_try_counter;
                 self.deferred_try_counter += 1;
-                self.deferred_try_catches
-                    .push((tok, p_region, handlers, wraps));
+                self.deferred_try_catches.push(DeferredTryCatch {
+                    tok,
+                    p_region,
+                    entries: DeferredCatchEntries::Handlers(handlers),
+                    wraps,
+                });
                 out.push(SNode::Try {
                     body: nodes,
                     catches: Vec::new(),

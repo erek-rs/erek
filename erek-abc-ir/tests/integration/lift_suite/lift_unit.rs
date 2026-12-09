@@ -2495,12 +2495,31 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
         literal_arrays: Vec::new(),
         literal_array_header_offsets: Vec::new(),
     };
-    let static_err = lift_file(&static_file)
-        .expect_err("Dialect::Static file must return StaticFileRequiresStaticLifter (#66)");
+    let static_err = lift_file(&static_file).expect_err(
+        "Dialect::Static file carrying dynamic MethodCode must return ExpectedStaticMethodCode (#66)",
+    );
     assert!(
-        matches!(static_err, LiftError::StaticFileRequiresStaticLifter),
+        matches!(static_err, LiftError::ExpectedStaticMethodCode),
         "got {static_err:?}"
     );
+    let mut dyn_with_static_code = static_file.clone();
+    dyn_with_static_code.version = erek_abc::Version::new(12, 0, 6, 0);
+    dyn_with_static_code.file_type = erek_abc::FileType::Dynamic;
+    assert!(matches!(
+        erek_abc_ir::lift_static_file(&dyn_with_static_code),
+        Err(LiftError::ExpectedStaticFile)
+    ));
+    for cls in dyn_with_static_code.classes.values_mut() {
+        for m in &mut cls.methods {
+            if let Some(body) = &mut m.body {
+                body.code = erek_abc::MethodCode::Static(erek_abc::StaticMethodCode::default());
+            }
+        }
+    }
+    assert!(matches!(
+        lift_file(&dyn_with_static_code),
+        Err(LiftError::StaticFileRequiresStaticLifter)
+    ));
     assert_eq!(
         erek_ir::FrameAbi::for_dialect(
             erek_ir::Dialect::StaticArkTS,

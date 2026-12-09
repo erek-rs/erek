@@ -359,6 +359,25 @@ impl FunctionData {
         self.is_external || self.modifiers.contains(Modifiers::EXTERNAL)
     }
 
+    /// Whether this function is a bodyless declaration (`self.is_external` or
+    /// carrying any of [`Modifiers::EXTERNAL`], [`Modifiers::ABSTRACT`], or
+    /// [`Modifiers::NATIVE`]).
+    ///
+    /// Local `ABSTRACT` (interface / abstract-class) and `NATIVE` (ANI) methods
+    /// carry no IR body blocks (`is_bodyless() == true`) while keeping
+    /// `!self.is_external()` so downstream passes distinguish local declarations
+    /// from foreign imported stubs.
+    #[must_use]
+    #[inline]
+    pub const fn is_bodyless(&self) -> bool {
+        self.is_external
+            || self.modifiers.intersects(
+                Modifiers::EXTERNAL
+                    .union(Modifiers::ABSTRACT)
+                    .union(Modifiers::NATIVE),
+            )
+    }
+
     /// Whether this function carries [`Modifiers::SYNTHETIC`] (`ACC_SYNTHETIC`
     /// compiler-synthesized lambda, partial, or accessor callable).
     #[must_use]
@@ -463,7 +482,32 @@ mod tests {
         ext_fn.set_external(true);
         assert!(ext_fn.is_external);
         assert!(ext_fn.is_external());
+        assert!(ext_fn.is_bodyless());
         assert!(ext_fn.modifiers.contains(Modifiers::EXTERNAL));
         assert!(ext_fn.modifiers.contains(Modifiers::PUBLIC));
+
+        // Local ABSTRACT and NATIVE declarations are bodyless without being external.
+        let abs_fn = FunctionData::with_dialect_and_modifiers(
+            cid,
+            fname,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        );
+        assert!(!abs_fn.is_external);
+        assert!(!abs_fn.is_external());
+        assert!(abs_fn.is_bodyless());
+
+        let nat_fn = FunctionData::with_dialect_and_modifiers(
+            cid,
+            fname,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        );
+        assert!(!nat_fn.is_external);
+        assert!(!nat_fn.is_external());
+        assert!(nat_fn.is_bodyless());
+        assert!(!s_fn.is_bodyless());
     }
 }

@@ -752,3 +752,89 @@ fn module_record_entry_class_mismatch_and_frame_abi_invariants_are_verified() {
     m_abi.functions[3].set_modifiers(Modifiers::PUBLIC | Modifiers::EXTERNAL);
     assert!(verify_func(&m_abi, FuncId::new(3)).is_ok());
 }
+
+#[test]
+fn local_abstract_and_native_methods_require_empty_blocks_without_external_flag() {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let cls_sym = m.sym.intern("Lpkg/LocalAbstract;");
+    let abs_sym = m.sym.intern("onCompute");
+    let nat_sym = m.sym.intern("nativeHash");
+    let plain_sym = m.sym.intern("missingImpl");
+
+    let mut cls = ClassData::new(cls_sym, cls_sym);
+    cls.modifiers = crate::module::Modifiers::PUBLIC | crate::module::Modifiers::ABSTRACT;
+    m.classes.push(cls);
+
+    // 1. Local non-external ABSTRACT and NATIVE functions with empty blocks verify cleanly.
+    let abs_fd = FunctionData::with_dialect_and_modifiers(
+        ClassId::new(0),
+        abs_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        crate::module::Modifiers::PUBLIC | crate::module::Modifiers::ABSTRACT,
+    );
+    assert!(!abs_fd.is_external());
+    assert!(abs_fd.is_bodyless());
+
+    let nat_fd = FunctionData::with_dialect_and_modifiers(
+        ClassId::new(0),
+        nat_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        crate::module::Modifiers::PUBLIC
+            | crate::module::Modifiers::STATIC
+            | crate::module::Modifiers::NATIVE,
+    );
+    assert!(!nat_fd.is_external());
+    assert!(nat_fd.is_bodyless());
+
+    let abs_fid = FuncId::new(0);
+    let nat_fid = FuncId::new(1);
+    m.functions.push(abs_fd);
+    m.functions.push(nat_fd);
+    m.classes[0].methods.extend([abs_fid, nat_fid]);
+
+    let r_ok = verify_module(&m);
+    assert!(
+        r_ok.is_ok(),
+        "bodyless local ABSTRACT and NATIVE declarations must pass: {:?}",
+        r_ok.errors
+    );
+
+    // 2. Attaching body blocks to ABSTRACT or NATIVE functions fails with `ExternalFunctionHasBody`.
+    for target_fid in [abs_fid, nat_fid] {
+        let bb = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        emit_void(&mut m, bb, Op::Return { value: None });
+        m.func_mut(target_fid).unwrap().blocks.push(bb);
+
+        let r_has_body = verify_func(&m, target_fid);
+        expect_error(
+            &r_has_body,
+            |k| matches!(k, VerifyErrorKind::ExternalFunctionHasBody),
+            "ExternalFunctionHasBody(abstract/native with blocks)",
+        );
+        m.func_mut(target_fid).unwrap().blocks.clear();
+    }
+
+    // 3. A non-external plain function (neither ABSTRACT nor NATIVE) with empty blocks still fails with `MissingBody`.
+    let plain_fd = FunctionData::with_dialect_and_modifiers(
+        ClassId::new(0),
+        plain_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        crate::module::Modifiers::PUBLIC | crate::module::Modifiers::STATIC,
+    );
+    assert!(!plain_fd.is_external());
+    assert!(!plain_fd.is_bodyless());
+    let plain_fid = FuncId::new(m.functions.len() as u32);
+    m.functions.push(plain_fd);
+    m.classes[0].methods.push(plain_fid);
+
+    let r_missing = verify_module(&m);
+    expect_error(
+        &r_missing,
+        |k| matches!(k, VerifyErrorKind::MissingBody),
+        "MissingBody(non-external plain function)",
+    );
+}

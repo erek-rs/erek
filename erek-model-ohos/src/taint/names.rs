@@ -27,47 +27,60 @@ const OHOS_JSBRIDGE_REGISTRARS: &[JsBridgeRegistrationSpec] = &[JsBridgeRegistra
     method_list_arg: Some(2),
 }];
 
-/// Normalize OpenHarmony SDK / OHM URL specifiers (`@ohos:foo` -> `@ohos.foo`,
-/// `@hms:foo` -> `@hms.foo`, `@kit:foo` -> `@kit.foo`, `@arkts:foo` -> `@arkts.foo`,
-/// `@system:foo` -> `@system.foo`, `@normalized:...` -> logical `import_path`)
-/// via [`OhmUrl`].
+fn format_dotted_sdk(prefix: &str, import_path: &str) -> String {
+    if import_path.contains('/') {
+        let mut out = String::with_capacity(prefix.len() + import_path.len());
+        out.push_str(prefix);
+        for b in import_path.chars() {
+            out.push(if b == '/' { '.' } else { b });
+        }
+        out
+    } else {
+        format!("{prefix}{import_path}")
+    }
+}
+
+/// Normalize OpenHarmony SDK / OHM URL specifiers (`@ohos:foo` / `@ohos/foo` -> `@ohos.foo`,
+/// `@hms:foo` / `@hms/foo` -> `@hms.foo`, `@kit:foo` / `@kit/foo` -> `@kit.foo`,
+/// `@arkts:foo` / `@arkts/foo` -> `@arkts.foo`, `@system:foo` / `@system/foo` -> `@system.foo`,
+/// `@normalized:...` -> logical `import_path`) via [`OhmUrl`].
 #[must_use]
 pub fn normalize_sdk_specifier(raw: &str) -> Cow<'_, str> {
     if let Some(ohm) = OhmUrl::parse(raw) {
         return match ohm.kind {
             OhmUrlKind::OhosSdk => {
-                if raw.starts_with("@ohos.") {
+                if raw.starts_with("@ohos.") && !ohm.import_path.contains('/') {
                     Cow::Borrowed(raw)
                 } else {
-                    Cow::Owned(format!("@ohos.{}", ohm.import_path))
+                    Cow::Owned(format_dotted_sdk("@ohos.", ohm.import_path))
                 }
             }
             OhmUrlKind::HmsSdk => {
-                if raw.starts_with("@hms.") {
+                if raw.starts_with("@hms.") && !ohm.import_path.contains('/') {
                     Cow::Borrowed(raw)
                 } else {
-                    Cow::Owned(format!("@hms.{}", ohm.import_path))
+                    Cow::Owned(format_dotted_sdk("@hms.", ohm.import_path))
                 }
             }
             OhmUrlKind::KitSdk => {
-                if raw.starts_with("@kit.") {
+                if raw.starts_with("@kit.") && !ohm.import_path.contains('/') {
                     Cow::Borrowed(raw)
                 } else {
-                    Cow::Owned(format!("@kit.{}", ohm.import_path))
+                    Cow::Owned(format_dotted_sdk("@kit.", ohm.import_path))
                 }
             }
             OhmUrlKind::ArktsSdk => {
-                if raw.starts_with("@arkts.") {
+                if raw.starts_with("@arkts.") && !ohm.import_path.contains('/') {
                     Cow::Borrowed(raw)
                 } else {
-                    Cow::Owned(format!("@arkts.{}", ohm.import_path))
+                    Cow::Owned(format_dotted_sdk("@arkts.", ohm.import_path))
                 }
             }
             OhmUrlKind::SystemSdk => {
-                if raw.starts_with("@system.") {
+                if raw.starts_with("@system.") && !ohm.import_path.contains('/') {
                     Cow::Borrowed(raw)
                 } else {
-                    Cow::Owned(format!("@system.{}", ohm.import_path))
+                    Cow::Owned(format_dotted_sdk("@system.", ohm.import_path))
                 }
             }
             OhmUrlKind::Native => Cow::Borrowed(raw),

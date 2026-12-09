@@ -293,8 +293,9 @@ pub struct DecompileArgs {
     /// multi-file directory tree (`.js`/`.ts`/`.ets` and `.json`) under `-o <DIR>`.
     #[arg(long = "split-modules")]
     pub split_modules: bool,
-    /// Reconstruct OpenHarmony ArkUI declarative `@Entry` / `@Component struct`
-    /// and `build()` syntax from `ViewPU` / `View` classes.
+    /// Reconstruct OpenHarmony ArkUI declarative `@Entry` / `@Component` /
+    /// `@ComponentV2 struct` and `build()` syntax from `ViewPU` / `View` /
+    /// `CustomComponentV2` classes.
     #[arg(long)]
     pub arkui: bool,
     /// Optional OpenHarmony `arkguard` `nameCache.json` for symbol and

@@ -277,6 +277,14 @@ pub fn normalize_record_path_with_policy(
     Some(sanitize_logical_path_to_rel(logical, is_json, ext))
 }
 
+pub(crate) fn sanitize_static_split_rel_path(logical: &str, ext: &str) -> String {
+    sanitize_logical_path_to_rel(logical, false, ext)
+}
+
+pub(crate) fn disambiguate_split_rel_path(base: String, used: &mut BTreeSet<String>) -> String {
+    disambiguate_path(base, used)
+}
+
 fn sanitize_logical_path_to_rel(logical: &str, is_json: bool, ext: &str) -> String {
     let mut segments = Vec::new();
     for part in logical.split(['/', '\\']) {
@@ -460,6 +468,11 @@ pub(crate) fn decompile_module_split_each_with_limits<F, E>(
 where
     F: FnMut(SplitFile) -> Result<(), E>,
 {
+    if module.dialect == erek_ir::Dialect::StaticArkTS {
+        return crate::emit::static_arkts::decompile_static_module_split_each_with_limits(
+            module, opts, limits, on_file,
+        );
+    }
     let policy = opts
         .split_policy
         .as_ref()
@@ -906,6 +919,8 @@ where
                 fn_names: Legalizer::new(),
                 current_fn_has_fallback: false,
                 current_kind: FunctionKind::Function,
+                current_dialect: module.dialect,
+                current_stmt_indent: 0,
                 class_depth: 0,
                 hoisted: BTreeSet::new(),
                 module_predecls: BTreeSet::new(),

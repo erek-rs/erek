@@ -52,6 +52,7 @@ pub(in crate::structure) struct LoopCutState {
 }
 
 pub(in crate::structure) fn schedule_dedup_handlers(
+    region: usize,
     handlers: &[BlockId],
     uniq: bool,
     extra_continue: bool,
@@ -66,6 +67,7 @@ pub(in crate::structure) fn schedule_dedup_handlers(
     }
     for h in deduped.into_iter().rev() {
         tasks.push(StructTask::EmitHandler {
+            region,
             h,
             uniq,
             extra_continue,
@@ -74,6 +76,59 @@ pub(in crate::structure) fn schedule_dedup_handlers(
 }
 
 impl<'m> Ctx<'m> {
+    pub(in crate::structure) fn handler_type_classes(
+        &self,
+        region: usize,
+        h: BlockId,
+    ) -> Vec<erek_ir::ClassId> {
+        let Some(fd) = self.module.func(self.rf.func) else {
+            return Vec::new();
+        };
+        let extract = |tr: &erek_ir::TryRegion| -> Option<Vec<erek_ir::ClassId>> {
+            let mut saw_any = false;
+            let mut classes = Vec::new();
+            for c in &tr.catches {
+                if c.handler != h {
+                    continue;
+                }
+                saw_any = true;
+                let Some(cid) = c.type_class else {
+                    return Some(Vec::new());
+                };
+                if !classes.contains(&cid) {
+                    classes.push(cid);
+                }
+            }
+            saw_any.then_some(classes)
+        };
+        if (self.is_static_arkts || self.frames.last().is_none_or(|fr| fr.shim_of.is_none()))
+            && let Some(tr) = fd.try_regions.get(region)
+            && let Some(res) = extract(tr)
+        {
+            return res;
+        }
+        for tr in &fd.try_regions {
+            if let Some(res) = extract(tr) {
+                return res;
+            }
+        }
+        Vec::new()
+    }
+
+    pub(in crate::structure) fn multi_catch_note(
+        &mut self,
+        region: usize,
+        count: usize,
+    ) -> Option<String> {
+        if count > 1 && !self.is_static_arkts {
+            self.stats.multi_catch += 1;
+            Some(format!(
+                "try region {region}: {count} catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order"
+            ))
+        } else {
+            None
+        }
+    }
     // ── Handler shims ────────────────────────────────────────────────
 
     /// Build shim region trees for every catch handler of the function
@@ -253,7 +308,11 @@ impl<'m> Ctx<'m> {
                 .try_plans
                 .iter()
                 .map(|p| Plan {
-                    region: p.region,
+                    region: if self.is_static_arkts {
+                        chosen.get(p.region).copied().unwrap_or(p.region)
+                    } else {
+                        p.region
+                    },
                     protected: p.protected.iter().copied().collect(),
                     handlers: p.handlers.clone(),
                     cuts: p.cuts_structured_region,
@@ -408,7 +467,11 @@ impl<'m> Ctx<'m> {
                 .try_plans
                 .iter()
                 .map(|p| Plan {
-                    region: p.region,
+                    region: if self.is_static_arkts {
+                        chosen.get(p.region).copied().unwrap_or(p.region)
+                    } else {
+                        p.region
+                    },
                     protected: p.protected.iter().copied().collect(),
                     handlers: p.handlers.clone(),
                     cuts: p.cuts_structured_region,
@@ -579,7 +642,7 @@ impl<'m> Ctx<'m> {
                 wraps,
                 qsuppress_mark,
             });
-            schedule_dedup_handlers(&qhandlers, false, false, &mut ts.tasks);
+            schedule_dedup_handlers(qregion, &qhandlers, false, false, &mut ts.tasks);
         } else {
             self.pending_wraps.truncate(st.pending_mark);
             for _ in 0..st.verified_chain_len {
@@ -909,7 +972,11 @@ impl<'m> Ctx<'m> {
             .try_plans
             .iter()
             .map(|p| Plan {
-                region: p.region,
+                region: if self.is_static_arkts {
+                    chosen.get(p.region).copied().unwrap_or(p.region)
+                } else {
+                    p.region
+                },
                 protected: p.protected.iter().copied().collect(),
                 handlers: p.handlers.clone(),
                 cuts: p.cuts_structured_region,
@@ -1655,7 +1722,7 @@ impl<'m> Ctx<'m> {
                     suppress_mark,
                     vf_pop,
                 });
-                schedule_dedup_handlers(&handlers, true, false, &mut ts.tasks);
+                schedule_dedup_handlers(region, &handlers, true, false, &mut ts.tasks);
             }
             StructTask::DeabsorbStep {
                 st,
@@ -1670,15 +1737,7 @@ impl<'m> Ctx<'m> {
                 }
                 self.suppress_wraps.truncate(suppress_mark);
                 let catches = ts.catch_lists.pop().unwrap_or_default();
-                let note = if catches.len() > 1 {
-                    self.stats.multi_catch += 1;
-                    Some(format!(
-                        "try region {prev_region}: {} catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order",
-                        catches.len()
-                    ))
-                } else {
-                    None
-                };
+                let note = self.multi_catch_note(prev_region, catches.len());
                 let node = SNode::Try {
                     body: prev_body,
                     catches,
@@ -1785,7 +1844,7 @@ impl<'m> Ctx<'m> {
                     suppress_mark,
                     vf_pop,
                 });
-                schedule_dedup_handlers(&qhandlers, true, false, &mut ts.tasks);
+                schedule_dedup_handlers(qregion, &qhandlers, true, false, &mut ts.tasks);
             }
             StructTask::DeabsorbFinish {
                 joins_mark,
@@ -1818,6 +1877,7 @@ impl<'m> Ctx<'m> {
                     }
                 }
                 let handlers = st.handlers.clone();
+                let region = st.region;
                 ts.catch_lists.push(Vec::new());
                 ts.tasks.push(StructTask::LegacyWrapAfterPCatches {
                     st,
@@ -1825,7 +1885,7 @@ impl<'m> Ctx<'m> {
                     suppress_mark,
                     retry_mark,
                 });
-                schedule_dedup_handlers(&handlers, false, false, &mut ts.tasks);
+                schedule_dedup_handlers(region, &handlers, false, false, &mut ts.tasks);
             }
             StructTask::LegacyWrapAfterPCatches {
                 st,
@@ -1837,15 +1897,7 @@ impl<'m> Ctx<'m> {
                 self.suppress_wraps.truncate(suppress_mark);
                 let mut catches = ts.catch_lists.pop().unwrap_or_default();
                 let region = st.region;
-                let note = if catches.len() > 1 {
-                    self.stats.multi_catch += 1;
-                    Some(format!(
-                        "try region {region}: {} catch handlers (typed catches have no JS surface syntax) — bodies merged in dispatch order",
-                        catches.len()
-                    ))
-                } else {
-                    None
-                };
+                let note = self.multi_catch_note(region, catches.len());
                 let used_retry = st
                     .retry_target
                     .as_ref()

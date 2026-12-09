@@ -113,6 +113,7 @@ fn stack_256k_5000_depth_expr_snode_lit_and_try_plan() {
                     body: vec![snode],
                     catches: vec![CatchClause {
                         binding: Some("e".to_string()),
+                        type_classes: Vec::new(),
                         body: Vec::new(),
                     }],
                     note: None,
@@ -538,7 +539,9 @@ fn dialect_static_arkts_vs_dynamic_ecma_abi_without_es_annotations() {
 
     let static_out = decompile_module(&static_m, &EmitOptions::default()).text;
     assert!(
-        static_out.contains("function sum(p0, p1) {\n  return p0 + p1;\n}"),
+        static_out.contains(
+            "class Util {\n  static sum(p0: Any, p1: Any): Any {\n    return p0 + p1;\n  }\n}"
+        ),
         "StaticArkTS static method must expose both p0 and p1:\n{static_out}"
     );
 

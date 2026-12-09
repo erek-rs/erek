@@ -162,6 +162,9 @@ pub enum SNode {
 pub struct CatchClause {
     /// The `catch (e)` binding (`None` = unavailable — honesty path).
     pub binding: Option<String>,
+    /// Typed exception class(es) (`catch (e: ErrorType)` or `catch (e: A | B)`
+    /// under `Dialect::StaticArkTS`, `#68`; empty for untyped catch-all).
+    pub type_classes: Vec<erek_ir::ClassId>,
     /// The handler body.
     pub body: Vec<SNode>,
 }
@@ -238,6 +241,7 @@ impl Clone for CatchClause {
     fn clone(&self) -> Self {
         Self {
             binding: self.binding.clone(),
+            type_classes: self.type_classes.clone(),
             body: self.body.clone(),
         }
     }
@@ -245,7 +249,9 @@ impl Clone for CatchClause {
 
 impl PartialEq for CatchClause {
     fn eq(&self, other: &Self) -> bool {
-        self.binding == other.binding && self.body == other.body
+        self.binding == other.binding
+            && self.type_classes == other.type_classes
+            && self.body == other.body
     }
 }
 
@@ -255,6 +261,7 @@ impl std::fmt::Debug for CatchClause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CatchClause")
             .field("binding", &self.binding)
+            .field("type_classes", &self.type_classes)
             .field("body", &self.body)
             .finish()
     }
@@ -322,7 +329,7 @@ impl Clone for SNode {
             FinishTry {
                 note: Option<String>,
                 body_len: usize,
-                catch_meta: Vec<(Option<String>, usize)>,
+                catch_meta: Vec<(Option<String>, Vec<erek_ir::ClassId>, usize)>,
                 finally_len: Option<usize>,
             },
             FinishForOf {
@@ -429,7 +436,7 @@ impl Clone for SNode {
                     } => {
                         let catch_meta = catches
                             .iter()
-                            .map(|c| (c.binding.clone(), c.body.len()))
+                            .map(|c| (c.binding.clone(), c.type_classes.clone(), c.body.len()))
                             .collect();
                         steps.push(Step::FinishTry {
                             note: note.clone(),
@@ -538,10 +545,11 @@ impl Clone for SNode {
                 } => {
                     let finally = finally_len.map(|flen| vals.split_off(vals.len() - flen));
                     let mut catches = Vec::with_capacity(catch_meta.len());
-                    for (binding, clen) in catch_meta.into_iter().rev() {
+                    for (binding, type_classes, clen) in catch_meta.into_iter().rev() {
                         let cbody = vals.split_off(vals.len() - clen);
                         catches.push(CatchClause {
                             binding,
+                            type_classes,
                             body: cbody,
                         });
                     }
@@ -707,7 +715,10 @@ impl PartialEq for SNode {
                         return false;
                     }
                     for (cc1, cc2) in c1.iter().zip(c2.iter()) {
-                        if cc1.binding != cc2.binding || cc1.body.len() != cc2.body.len() {
+                        if cc1.binding != cc2.binding
+                            || cc1.type_classes != cc2.type_classes
+                            || cc1.body.len() != cc2.body.len()
+                        {
                             return false;
                         }
                         stack.extend(cc1.body.iter().zip(cc2.body.iter()));
@@ -871,8 +882,8 @@ impl std::fmt::Debug for SNode {
                             push_node_list(&mut tasks, &c.body);
                             let prefix = if ci > 0 { ", " } else { "" };
                             tasks.push(Task::Owned(format!(
-                                "{prefix}CatchClause {{ binding: {:?}, body: ",
-                                c.binding
+                                "{prefix}CatchClause {{ binding: {:?}, type_classes: {:?}, body: ",
+                                c.binding, c.type_classes
                             )));
                         }
                         tasks.push(Task::Raw(", catches: ["));

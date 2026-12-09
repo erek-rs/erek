@@ -482,6 +482,40 @@ pub enum Expr {
         /// Non-empty chain steps within a single optional short-circuit scope.
         steps: Vec<OptionalStep>,
     },
+    /// ArkTS 1.2 / TypeScript type assertion (`expr as ty`, `#68`).
+    TypeAs {
+        /// Narrowed or converted value expression.
+        expr: Box<Expr>,
+        /// Target ArkTS 1.2 type spelling (`int`, `long`, `Foo`, …).
+        ty: String,
+    },
+    /// ArkTS 1.2 / TypeScript postfix non-null assertion (`expr!`, `#68`).
+    NonNull {
+        /// Checked reference expression.
+        expr: Box<Expr>,
+    },
+    /// ArkTS 1.2 typed array allocation (`new elem_ty[len]` or
+    /// `new elem_ty[len][]...`, `#68`).
+    StaticNewArray {
+        /// Base element type spelling (`int`, `string`, `Foo`, …).
+        elem_ty: String,
+        /// Additional trailing empty `[]` dimension suffixes (`0` for 1-D `[I`,
+        /// `1` for 2-D `[[I`).
+        extra_dims: usize,
+        /// Array length expression (`i32`).
+        len: Box<Expr>,
+    },
+    /// ArkTS 1.2 stackless coroutine plumbing (`ets.async.{await,unpack,resolve,reject}`, `#68`).
+    ///
+    /// Folded at Stage B into `await p`, `return v;` / `return;`, and `throw err;`.
+    EtsAsync {
+        /// Coroutine primitive flavor (`Await`, `Unpack`, `Resolve`, or `Reject`).
+        kind: erek_ir::EtsAsyncKind,
+        /// Promise, resolution value, or rejection error operand.
+        arg: Box<Expr>,
+        /// Whether `arg` originated from [`erek_ir::Op::EtsNullValue`] (`ets.ldnullvalue`).
+        is_null_sentinel: bool,
+    },
 }
 
 /// Short-circuit logical or nullish-coalescing operator behind [`Expr::Logical`].
@@ -631,9 +665,15 @@ impl Expr {
                 LogicalOp::Or => 6,
                 LogicalOp::And => 7,
             },
-            Expr::Conditional { .. } => 4,
+            Expr::Conditional { .. } | Expr::TypeAs { .. } => 4,
             Expr::OptionalChain { .. } => 18,
-            Expr::Unary { .. } | Expr::Delete { .. } | Expr::Await { .. } => 17,
+            Expr::Unary { .. }
+            | Expr::Delete { .. }
+            | Expr::Await { .. }
+            | Expr::EtsAsync {
+                kind: erek_ir::EtsAsyncKind::Await | erek_ir::EtsAsyncKind::Unpack,
+                ..
+            } => 17,
             e if e.is_negative_numeric_lit() => 17,
             // `yield`/`yield*` parse as AssignmentExpressions: as the
             // operand of any real operator they MUST be parenthesized
@@ -652,7 +692,10 @@ impl Expr {
             | Expr::PropName { .. }
             | Expr::PropIndex { .. }
             | Expr::PropDyn { .. }
-            | Expr::PrivateLoad { .. } => 19,
+            | Expr::PrivateLoad { .. }
+            | Expr::NonNull { .. }
+            | Expr::StaticNewArray { .. }
+            | Expr::EtsAsync { .. } => 19,
             _ => 20,
         }
     }

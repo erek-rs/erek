@@ -148,6 +148,7 @@ pub(super) fn call1(callee: Expr, arg: Expr) -> Expr {
 pub(super) fn catch(binding: &str, body: Vec<SNode>) -> CatchClause {
     CatchClause {
         binding: Some(binding.to_string()),
+        type_classes: Vec::new(),
         body,
     }
 }

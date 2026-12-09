@@ -734,7 +734,20 @@ fn write_split_arc(
     Ok((total_files, total_bytes))
 }
 
-/// Write one decompiled module per input module into `out_dir` as `<module-name>.js`.
+fn write_all_ext(m: &InputModule) -> &'static str {
+    if !m.kind.is_hbc()
+        && erek_pkg::peek_abc_version(&m.abc).is_some_and(|v| {
+            erek_abc::Dialect::is_static_version(erek_abc::Version::new(v[0], v[1], v[2], v[3]))
+        })
+    {
+        "ets"
+    } else {
+        "js"
+    }
+}
+
+/// Write one decompiled module per input module into `out_dir` as `<module-name>.js`
+/// (or `<module-name>.ets` for static ArkTS 1.2 `.abc` modules).
 pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,
@@ -771,7 +784,8 @@ pub fn write_all_with_name_cache(
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
-        let path = out_dir.join(format!("{}.js", m.name));
+        let ext = write_all_ext(m);
+        let path = out_dir.join(format!("{}.{ext}", m.name));
         let m_nc = (!m.kind.is_hbc()).then_some(name_cache).flatten();
         let size = decompile_to_path_with_name_cache(m, opts, m_nc, &path)?;
         written.push((m.name.clone(), path, size));
@@ -819,8 +833,9 @@ pub fn write_all_owned_with_name_cache(
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
+        let ext = write_all_ext(&m);
         let mod_name = m.name.clone();
-        let path = out_dir.join(format!("{mod_name}.js"));
+        let path = out_dir.join(format!("{mod_name}.{ext}"));
         let m_nc = (!m.kind.is_hbc()).then_some(name_cache).flatten();
         let size = decompile_owned_to_path_with_name_cache(m, opts, m_nc, &path, exec, observer)?;
         written.push((mod_name, path, size));

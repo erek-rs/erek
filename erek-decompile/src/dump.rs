@@ -825,6 +825,30 @@ fn dump_expr_into(root: &Expr, out: &mut String) {
                     }
                     tasks.push(DumpTask::Expr(base));
                 }
+                Expr::TypeAs { expr, ty } => {
+                    out.push('(');
+                    tasks.push(DumpTask::Owned(format!(" as {ty})")));
+                    tasks.push(DumpTask::Expr(expr));
+                }
+                Expr::NonNull { expr } => {
+                    out.push('(');
+                    tasks.push(DumpTask::Str("!)"));
+                    tasks.push(DumpTask::Expr(expr));
+                }
+                Expr::StaticNewArray {
+                    elem_ty,
+                    extra_dims,
+                    len,
+                } => {
+                    let _ = write!(out, "(new {elem_ty}[");
+                    tasks.push(DumpTask::Owned(format!("]{})", "[]".repeat(*extra_dims))));
+                    tasks.push(DumpTask::Expr(len));
+                }
+                Expr::EtsAsync { kind, arg, .. } => {
+                    let _ = write!(out, "ets-async-{kind}(");
+                    tasks.push(DumpTask::Str(") /*plumbing*/"));
+                    tasks.push(DumpTask::Expr(arg));
+                }
             },
         }
     }
