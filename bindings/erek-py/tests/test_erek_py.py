@@ -157,7 +157,7 @@ def test_abc_and_hbc_isa_decoders() -> None:
     assert len(legacy_ops) == 1
     assert legacy_ops[0]["mnemonic"] == "nop"
 
-    static_ops = erek.decode_abc_bytecode(bytes([0x00, 0x87]), static_isa=True)
+    static_ops = erek.decode_abc_bytecode(bytes([0x00, 0x92]), static_isa=True)
     assert [op["mnemonic"] for op in static_ops] == ["nop", "return.void"]
     with pytest.raises(ValueError):
         erek.decode_abc_bytecode(bytes([0x00]), legacy=True, static_isa=True)
