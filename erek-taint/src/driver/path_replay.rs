@@ -11,9 +11,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_analysis::dataflow::ifds::{CallGraphOracle, IfdsProblem, IfdsResult};
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::op::EtsAsyncKind;
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
 
 use crate::fact::{Fact, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
+use crate::names::is_call_op;
 use crate::problem::{FuncBitSet, TaintProblem};
 
 use super::{PathStep, SinkHit};
@@ -218,10 +220,18 @@ impl<'m> PathIndex<'m> {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    if matches!(inst.op, Op::Return { .. } | Op::Throw { .. }) {
+                    if matches!(
+                        inst.op,
+                        Op::Return { .. }
+                            | Op::Throw { .. }
+                            | Op::EtsAsyncOp {
+                                kind: EtsAsyncKind::Reject,
+                                arg: Some(_),
+                            }
+                    ) {
                         exits.push(iid);
                     }
-                    if matches!(inst.op, Op::Call { .. } | Op::RequireModule { .. }) {
+                    if is_call_op(&inst.op) || matches!(inst.op, Op::RequireModule { .. }) {
                         if !block_has_catch_all.contains(&inst.block) {
                             uncaught_calls.push(iid);
                         }
@@ -412,7 +422,8 @@ pub(super) fn reconstruct_path(
                 let Some(call_inst) = module.inst(*call) else {
                     continue;
                 };
-                let call_base = crate::names::call_base_value(module, call_inst);
+                let call_base = crate::names::CallSiteView::from_inst(module, call_inst)
+                    .and_then(|v| v.base_value(module, call_inst));
                 let skip_unrelated_locals = !matches!(
                     call_inst.op,
                     Op::Call {
@@ -465,10 +476,10 @@ pub(super) fn reconstruct_path(
             // nested uncaught `Op::Call` sites so multi-frame exception paths reconstruct
             // every callee frame back to the originating `Throw`.
             let mut via_uncaught_call = false;
-            if matches!(
-                module.inst(n).map(|i| &i.op),
-                Some(Op::Call { .. } | Op::RequireModule { .. })
-            ) && Some(dst_id) != zero_id
+            if module
+                .inst(n)
+                .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }))
+                && Some(dst_id) != zero_id
             {
                 let is_uncaught_sentinel = dst_local == Some(UNCAUGHT_EXCEPTION_VALUE);
                 let is_uncaught_state = !is_uncaught_sentinel
@@ -646,7 +657,14 @@ fn can_inst_mint_fact(
                 return true;
             }
             if index.handler_entry_exc.get(&succ_inst) == Some(v)
-                && matches!(p_inst.op, Op::Throw { .. })
+                && matches!(
+                    p_inst.op,
+                    Op::Throw { .. }
+                        | Op::EtsAsyncOp {
+                            kind: EtsAsyncKind::Reject,
+                            arg: Some(_),
+                        }
+                )
             {
                 return true;
             }
@@ -670,19 +688,27 @@ fn can_inst_mint_fact(
                 }
             }
             if *v == UNCAUGHT_EXCEPTION_VALUE {
-                return matches!(
-                    p_inst.op,
-                    Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
-                );
+                return is_call_op(&p_inst.op)
+                    || matches!(
+                        p_inst.op,
+                        Op::Throw { .. }
+                            | Op::EtsAsyncOp {
+                                kind: EtsAsyncKind::Reject,
+                                arg: Some(_),
+                            }
+                            | Op::RequireModule { .. }
+                    );
             }
             match &p_inst.op {
                 Op::ArraySpread { dst, .. } | Op::CopyDataProps { dst, .. } => *dst == *v,
                 Op::SetObjectWithProto { obj, .. } | Op::DefineMethod { object: obj, .. } => {
                     *obj == *v
                 }
-                Op::Call { .. } | Op::RequireModule { .. } => {
+                op if is_call_op(op) || matches!(op, Op::RequireModule { .. }) => {
                     p_inst.op.has_operand(*v)
-                        || crate::names::call_base_value(module, p_inst) == Some(*v)
+                        || crate::names::CallSiteView::from_inst(module, p_inst)
+                            .and_then(|vw| vw.base_value(module, p_inst))
+                            == Some(*v)
                 }
                 Op::StoreProp { .. }
                 | Op::StoreOwnPropName { .. }
@@ -692,7 +718,10 @@ fn can_inst_mint_fact(
                 | Op::StoreOwnPropDyn { .. }
                 | Op::StorePrivate { .. }
                 | Op::DefinePrivate { .. }
-                | Op::StoreSuper { .. } => !tf.fields.is_empty(),
+                | Op::StoreSuper { .. }
+                | Op::StoreField { .. }
+                | Op::EtsStoreByName { .. }
+                | Op::StoreElem { .. } => !tf.fields.is_empty(),
                 _ => false,
             }
         }
@@ -706,46 +735,54 @@ fn can_inst_mint_fact(
             | Op::StoreOwnPropIdx { .. }
             | Op::StorePropDyn { .. }
             | Op::StoreOwnPropDyn { .. }
-            | Op::Call { .. }
             | Op::RequireModule { .. } => true,
+            op if is_call_op(op) => true,
             _ => false,
         },
-        crate::fact::TaintBase::ModuleVar(_, _) => matches!(
-            p_inst.op,
-            Op::StoreModuleVar { .. }
-                | Op::StoreProp { .. }
-                | Op::StoreOwnPropName { .. }
-                | Op::StorePropIdx { .. }
-                | Op::StoreOwnPropIdx { .. }
-                | Op::StorePropDyn { .. }
-                | Op::StoreOwnPropDyn { .. }
-                | Op::Call { .. }
-                | Op::RequireModule { .. }
-        ),
+        crate::fact::TaintBase::ModuleVar(_, _) => {
+            is_call_op(&p_inst.op)
+                || matches!(
+                    p_inst.op,
+                    Op::StoreModuleVar { .. }
+                        | Op::StoreStaticField { .. }
+                        | Op::StoreProp { .. }
+                        | Op::StoreOwnPropName { .. }
+                        | Op::StorePropIdx { .. }
+                        | Op::StoreOwnPropIdx { .. }
+                        | Op::StorePropDyn { .. }
+                        | Op::StoreOwnPropDyn { .. }
+                        | Op::RequireModule { .. }
+                )
+        }
         crate::fact::TaintBase::LexVar(_, slot) => {
             matches!(p_inst.op, Op::PutLexVar { slot: s, .. } if s == *slot)
         }
-        crate::fact::TaintBase::Heap(_) => matches!(
-            p_inst.op,
-            Op::StoreProp { .. }
-                | Op::StoreOwnPropName { .. }
-                | Op::StorePropIdx { .. }
-                | Op::StoreOwnPropIdx { .. }
-                | Op::StorePropDyn { .. }
-                | Op::StoreOwnPropDyn { .. }
-                | Op::StorePrivate { .. }
-                | Op::DefinePrivate { .. }
-                | Op::StoreSuper { .. }
-                | Op::PutLexVar { .. }
-                | Op::ArraySpread { .. }
-                | Op::CopyDataProps { .. }
-                | Op::CreateObjectWithExcludedKeys { .. }
-                | Op::GetUnmappedArgs
-                | Op::CopyRestArgs { .. }
-                | Op::DefineMethod { .. }
-                | Op::Call { .. }
-                | Op::RequireModule { .. }
-        ),
+        crate::fact::TaintBase::Heap(_) => {
+            is_call_op(&p_inst.op)
+                || matches!(
+                    p_inst.op,
+                    Op::StoreProp { .. }
+                        | Op::StoreOwnPropName { .. }
+                        | Op::StorePropIdx { .. }
+                        | Op::StoreOwnPropIdx { .. }
+                        | Op::StorePropDyn { .. }
+                        | Op::StoreOwnPropDyn { .. }
+                        | Op::StorePrivate { .. }
+                        | Op::DefinePrivate { .. }
+                        | Op::StoreSuper { .. }
+                        | Op::StoreField { .. }
+                        | Op::EtsStoreByName { .. }
+                        | Op::StoreElem { .. }
+                        | Op::PutLexVar { .. }
+                        | Op::ArraySpread { .. }
+                        | Op::CopyDataProps { .. }
+                        | Op::CreateObjectWithExcludedKeys { .. }
+                        | Op::GetUnmappedArgs
+                        | Op::CopyRestArgs { .. }
+                        | Op::DefineMethod { .. }
+                        | Op::RequireModule { .. }
+                )
+        }
     }
 }
 
@@ -780,10 +817,10 @@ fn has_sparse_intraproc_arrival(
             {
                 return true;
             }
-            if !matches!(
-                module.inst(p).map(|i| &i.op),
-                Some(Op::Call { .. } | Op::RequireModule { .. })
-            ) && visited.insert(p)
+            if !module
+                .inst(p)
+                .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }))
+                && visited.insert(p)
             {
                 queue.push_back(p);
             }
@@ -909,7 +946,7 @@ fn collect_sparse_intraproc_or_return_preds(
         }
         replay_buf.clear();
         match module.inst(p).map(|i| &i.op) {
-            Some(Op::Call { .. }) => {
+            Some(op) if is_call_op(op) => {
                 problem.call_to_return_flow(module, p, succ, &Fact::Zero, replay_buf);
             }
             Some(Op::RequireModule { .. }) => {
@@ -978,10 +1015,10 @@ fn collect_sparse_intraproc_or_return_preds(
     let mut visited_insts: HashSet<InstId> = HashSet::from([n]);
     let mut bfs_q: VecDeque<InstId> = VecDeque::new();
     for p in inst_preds(module, index, n) {
-        if !matches!(
-            module.inst(p).map(|i| &i.op),
-            Some(Op::Call { .. } | Op::RequireModule { .. })
-        ) && visited_insts.insert(p)
+        if !module
+            .inst(p)
+            .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }))
+            && visited_insts.insert(p)
         {
             bfs_q.push_back(p);
         }
@@ -1038,10 +1075,10 @@ fn collect_sparse_intraproc_or_return_preds(
             local_fields_empty && module.inst(iid).and_then(|i| i.result) == dst_local
         };
         for p in step_preds {
-            if !matches!(
-                module.inst(p).map(|i| &i.op),
-                Some(Op::Call { .. } | Op::RequireModule { .. })
-            ) && !stops_local_def(p)
+            if !module
+                .inst(p)
+                .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }))
+                && !stops_local_def(p)
                 && visited_insts.insert(p)
             {
                 bfs_q.push_back(p);

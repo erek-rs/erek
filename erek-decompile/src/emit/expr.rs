@@ -36,10 +36,16 @@ impl<'m> Emitter<'m> {
                     format!("[{}]", render_pool_string(self.module, name))
                 };
                 tasks.push(PrintTask::RawOwned(suffix));
-                tasks.push(PrintTask::Expr {
-                    expr: object,
-                    prec: 19,
-                });
+                if *dot_legal && needs_dot_receiver_parens(object) {
+                    tasks.push(PrintTask::Raw(")"));
+                    tasks.push(PrintTask::ExprInner(object));
+                    tasks.push(PrintTask::Raw("("));
+                } else {
+                    tasks.push(PrintTask::Expr {
+                        expr: object,
+                        prec: 19,
+                    });
+                }
             }
             Expr::PropIndex { object, index } | Expr::PropDyn { object, key: index } => {
                 tasks.push(PrintTask::Raw("]"));
@@ -530,13 +536,18 @@ impl<'m> Emitter<'m> {
                 tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
             }
             Expr::ArraySpread { dst, src, .. } => {
-                tasks.push(PrintTask::Raw(") /*ArraySpread: result=new-index*/"));
-                tasks.push(PrintTask::Expr { expr: src, prec: 0 });
-                tasks.push(PrintTask::Raw(".push(..."));
-                tasks.push(PrintTask::Expr {
-                    expr: dst,
-                    prec: 19,
-                });
+                if matches!(dst.as_ref(), Expr::SuperMarker) {
+                    out.push_str("...");
+                    tasks.push(PrintTask::Expr { expr: src, prec: 2 });
+                } else {
+                    tasks.push(PrintTask::Raw(") /*ArraySpread: result=new-index*/"));
+                    tasks.push(PrintTask::Expr { expr: src, prec: 0 });
+                    tasks.push(PrintTask::Raw(".push(..."));
+                    tasks.push(PrintTask::Expr {
+                        expr: dst,
+                        prec: 19,
+                    });
+                }
             }
             Expr::RestObject { obj, .. } => {
                 out.push_str("/*CreateObjectWithExcludedKeys plumbing*/ ");
@@ -665,15 +676,12 @@ impl<'m> Emitter<'m> {
                 extra_dims,
                 len,
             } => {
-                if elem_ty.contains(" | ") {
-                    out.push_str(&format!("new ({elem_ty})["));
-                } else {
-                    out.push_str(&format!("new {elem_ty}["));
+                let mut target_ty = elem_ty.clone();
+                for _ in 0..*extra_dims {
+                    target_ty = format!("FixedArray<{target_ty}>");
                 }
-                tasks.push(PrintTask::RawOwned(format!(
-                    "]{}",
-                    "[]".repeat(*extra_dims)
-                )));
+                out.push_str(&format!("new FixedArray<{target_ty}>("));
+                tasks.push(PrintTask::Raw(")"));
                 tasks.push(PrintTask::Expr { expr: len, prec: 0 });
             }
             Expr::EtsAsync { kind, arg, .. } => match kind {
@@ -865,7 +873,13 @@ impl<'m> Emitter<'m> {
                                 leading_comma: false,
                             });
                             tasks.push(PrintTask::RawOwned(format!(".{name}(")));
-                            tasks.push(PrintTask::Expr { expr: t, prec: 19 });
+                            if needs_dot_receiver_parens(t) {
+                                tasks.push(PrintTask::Raw(")"));
+                                tasks.push(PrintTask::ExprInner(t));
+                                tasks.push(PrintTask::Raw("("));
+                            } else {
+                                tasks.push(PrintTask::Expr { expr: t, prec: 19 });
+                            }
                         }
                         Expr::PropName {
                             object,
@@ -1166,11 +1180,22 @@ impl<'m> Emitter<'m> {
         }
     }
 
-    /// Render a [`Lit`] value with JS-valid `MethodRef` placeholders.
+    /// Render a [`Lit`] value with JS-valid `MethodRef` placeholders
+    /// (or typed ArkTS 1.2 literals under `Dialect::StaticArkTS`).
     #[must_use]
     pub fn render_lit_js(&self, lit: &Lit) -> String {
-        crate::consts::render_lit_ex(lit, true)
+        if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+            crate::consts::render_lit_static(lit)
+        } else {
+            crate::consts::render_lit_ex(lit, true)
+        }
     }
+}
+
+fn needs_dot_receiver_parens(e: &Expr) -> bool {
+    matches!(e, Expr::Lit(Lit::Int64(n)) if *n >= 0)
+        || matches!(e, Expr::Lit(Lit::UInt64(_)))
+        || matches!(e, Expr::Ident(s) if s.as_bytes().first().is_some_and(u8::is_ascii_digit))
 }
 
 pub(in crate::emit) fn format_private_ident(raw: &str) -> String {

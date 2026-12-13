@@ -17,7 +17,7 @@ use erek_ir::op::SuperKey;
 use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
-use crate::names::call_base_value;
+use crate::names::{CallSiteView, is_call_op, resolve_static_field_sym};
 use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_scoped_param_sym};
 use crate::summary::Endpoint;
 
@@ -28,7 +28,7 @@ use super::channel_subsumption::{
 use super::escape::LocalSiteEscape;
 use super::lex_env::{LEX_ENV_WILDCARD_ID, extract_lex_slot, is_synthetic_slot_sym};
 use super::sparse::{
-    CALL_GAP, CALL_REACTIVE, CALL_SPREAD, CALL_VARIADIC, REACTIVE_DECLARE_WATCH,
+    CALL_GAP, CALL_REACTIVE, CALL_SOURCE_CB, CALL_SPREAD, CALL_VARIADIC, REACTIVE_DECLARE_WATCH,
     REACTIVE_FOREACH_UPDATE, REACTIVE_LAZY_CREATE,
 };
 use super::{DetHashMap, DetHashSet, FuncBitSet, SiteClass, TaintProblem};
@@ -186,7 +186,7 @@ impl FuncInstCfg {
                 continue;
             };
             for (pos, &iid) in bb.insts.iter().enumerate() {
-                if !calls_only || matches!(module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                if !calls_only || module.inst(iid).is_some_and(|i| is_call_op(&i.op)) {
                     let idx = inst_block_pos.len() as u32;
                     inst_to_idx.insert(iid, idx);
                     inst_block_pos.push((bi as u32, pos as u32));
@@ -577,10 +577,17 @@ impl<'m> TaintProblem<'m> {
                             }
                             continue;
                         }
-                        Op::Call { args, .. } => {
-                            if let SiteClass::Summary { name, .. } = self.compute_class(iid, true).0
-                                && let Some(sum) = self.registry.peek(&name, args.len())
+                        op if is_call_op(op) => {
+                            if let Some(ctor_site) = self.ctor_call_alloc_site(iid) {
+                                indirect_sites.insert(ctor_site);
+                            }
+                            if let Some(view) = CallSiteView::from_inst(self.module, inst)
+                                && let SiteClass::Summary { name, .. } =
+                                    self.compute_class(iid, true).0
+                                && let Some(sum) =
+                                    self.registry.peek(&name, view.explicit_args.len())
                             {
+                                let args = view.explicit_args;
                                 let mut mark_val = |v: ValueId| {
                                     let known = self.oracle.borrow().known_sites_at(v, iid);
                                     for s in known.iter() {
@@ -590,8 +597,11 @@ impl<'m> TaintProblem<'m> {
                                 for fl in &sum.flows {
                                     match &fl.to {
                                         Endpoint::Field(_) | Endpoint::Base => {
-                                            if let Some(base) = call_base_value(self.module, inst) {
+                                            if let Some(base) = view.base_value(self.module, inst) {
                                                 mark_val(base);
+                                            }
+                                            if let Some(t) = view.this_arg {
+                                                mark_val(t);
                                             }
                                         }
                                         Endpoint::Param(idx) => {
@@ -641,6 +651,10 @@ impl<'m> TaintProblem<'m> {
                             this_value,
                             ..
                         } => (*this_value, Some(*s)),
+                        Op::StoreField {
+                            obj, class, field, ..
+                        } => (*obj, resolve_static_field_sym(self.module, *class, *field)),
+                        Op::EtsStoreByName { obj, field, .. } => (*obj, Some(*field)),
                         _ => continue,
                     };
                     let Some(prop) = prop_opt else {
@@ -2157,7 +2171,7 @@ impl<'m> TaintProblem<'m> {
             return true;
         };
         fidx.call_info.get(&call_site).is_some_and(|ci| {
-            (ci.flags & (CALL_SPREAD | CALL_VARIADIC | CALL_GAP)) != 0
+            (ci.flags & (CALL_SPREAD | CALL_VARIADIC | CALL_GAP | CALL_SOURCE_CB)) != 0
                 || ((ci.flags & CALL_REACTIVE) != 0
                     && (ci.reactive_mask
                         & (REACTIVE_DECLARE_WATCH

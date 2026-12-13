@@ -396,9 +396,78 @@ pub(super) fn is_pure_primitive_op(module: &Module, op: &Op) -> bool {
         | Op::TestProp { .. }
         | Op::TestPrivate { .. }
         | Op::NextPropName { .. }
-        | Op::GetResumeMode { .. } => true,
+        | Op::GetResumeMode { .. }
+        | Op::StaticUnary { .. }
+        | Op::StaticBinary { .. }
+        | Op::StaticCompare { .. }
+        | Op::StaticCast { .. }
+        | Op::StaticInstanceOf { .. }
+        | Op::ArrayLen { .. }
+        | Op::EtsEquals { .. }
+        | Op::EtsTypeOf { .. }
+        | Op::EtsIsTrue { .. }
+        | Op::EtsNullValue
+        | Op::EtsIsNullValue { .. }
+        | Op::EtsNullCheck { .. } => true,
         _ => false,
     }
+}
+
+/// Whether `val` carries a static fixed-width scalar or `void` type (never a heap
+/// reference or boxed `any`).
+pub(super) fn is_static_scalar_val(module: &Module, val: ValueId) -> bool {
+    matches!(
+        module.value(val).map(|v| &v.ty),
+        Some(erek_ir::Ty::Static(
+            erek_ir::ty::StaticTy::Void
+                | erek_ir::ty::StaticTy::U1
+                | erek_ir::ty::StaticTy::I8
+                | erek_ir::ty::StaticTy::U8
+                | erek_ir::ty::StaticTy::I16
+                | erek_ir::ty::StaticTy::U16
+                | erek_ir::ty::StaticTy::I32
+                | erek_ir::ty::StaticTy::U32
+                | erek_ir::ty::StaticTy::I64
+                | erek_ir::ty::StaticTy::U64
+                | erek_ir::ty::StaticTy::F32
+                | erek_ir::ty::StaticTy::F64
+        ))
+    )
+}
+
+/// Collect `<cctor>` / static-init functions along `class_id` and its `super_class`
+/// chain so root-sliced PTA includes static field initializers when a static field
+/// is read.
+pub(super) fn collect_static_class_cctors(
+    module: &Module,
+    start_class: erek_ir::ClassId,
+) -> Vec<FuncId> {
+    let mut out = Vec::new();
+    let mut cur = Some(crate::callgraph::canonicalize_static_class_id(
+        module,
+        start_class,
+    ));
+    let mut visited = HashSet::new();
+    while let Some(cid) = cur {
+        if !visited.insert(cid) {
+            break;
+        }
+        let Some(cls) = module.class(cid) else {
+            break;
+        };
+        for &mfid in &cls.methods {
+            if let Some(mfd) = module.func(mfid)
+                && crate::module_link::is_singleton_init_func(module, mfd)
+                && !out.contains(&mfid)
+            {
+                out.push(mfid);
+            }
+        }
+        cur = cls
+            .super_class
+            .map(|sup| crate::callgraph::canonicalize_static_class_id(module, sup));
+    }
+    out
 }
 
 /// Whether `sym` can match a numeric/indexed property key in ECMAScript
@@ -658,7 +727,7 @@ pub(super) fn compute_sliced_bfs(
         let Some(fd) = module.func(f) else {
             return;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             return;
         }
         if let Some(slot) = func_hop.get_mut(f.index())
@@ -674,7 +743,7 @@ pub(super) fn compute_sliced_bfs(
         let Some(fd) = module.func(func) else {
             continue;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             continue;
         }
         if is_harness_func(module, func, explicit_harness) {
@@ -703,22 +772,37 @@ pub(super) fn compute_sliced_bfs(
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                if let Op::Call {
-                    this, args, kind, ..
-                } = &inst.op
-                {
-                    let has_non_const_arg =
-                        *kind != CallKind::New && args.iter().any(|&a| !is_load_const(module, a));
-                    let has_active_this = this.is_some_and(|t| active_receivers.contains(&t))
-                        || inst.result.is_some_and(|r| active_receivers.contains(&r));
-                    for &target_callee in base.callees_of_call_at(iid) {
-                        if has_non_const_arg
-                            || has_active_this
-                            || root_keep.contains(&target_callee)
-                        {
-                            enqueue_seed(target_callee, 1, &mut func_hop, &mut queue);
+                match &inst.op {
+                    Op::Call {
+                        this, args, kind, ..
+                    } => {
+                        let has_non_const_arg = *kind != CallKind::New
+                            && args.iter().any(|&a| !is_load_const(module, a));
+                        let has_active_this = this.is_some_and(|t| active_receivers.contains(&t))
+                            || inst.result.is_some_and(|r| active_receivers.contains(&r));
+                        for &target_callee in base.callees_of_call_at(iid) {
+                            if has_non_const_arg
+                                || has_active_this
+                                || root_keep.contains(&target_callee)
+                            {
+                                enqueue_seed(target_callee, 1, &mut func_hop, &mut queue);
+                            }
                         }
                     }
+                    Op::CallStatic { args, .. }
+                    | Op::CallVirt { args, .. }
+                    | Op::EtsCallByName { args, .. } => {
+                        let has_non_const_arg = args.iter().any(|&a| !is_load_const(module, a));
+                        for &target_callee in base.callees_of_call_at(iid) {
+                            let is_init = module.func(target_callee).is_some_and(|tfd| {
+                                crate::module_link::is_singleton_init_func(module, tfd)
+                            });
+                            if is_init || has_non_const_arg || root_keep.contains(&target_callee) {
+                                enqueue_seed(target_callee, 1, &mut func_hop, &mut queue);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -736,7 +820,7 @@ pub(super) fn compute_sliced_bfs(
         let Some(fd) = module.func(f) else {
             return;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             return;
         }
         if let Some(slot) = func_hop.get_mut(f.index())
@@ -833,10 +917,24 @@ pub(super) fn compute_sliced_bfs(
                             }
                         }
                     }
-                    Op::RequireModule { .. } => {
+                    Op::RequireModule { .. }
+                    | Op::CallStatic { .. }
+                    | Op::CallVirt { .. }
+                    | Op::EtsCallByName { .. } => {
                         for &callee in base.callees_of_call_at(iid) {
                             enqueue_extra(
                                 callee,
+                                next_hop,
+                                &mut func_hop,
+                                &mut queue,
+                                &mut extra_enqueued,
+                            );
+                        }
+                    }
+                    Op::LoadStaticField { class, .. } => {
+                        for cctor_fid in collect_static_class_cctors(module, *class) {
+                            enqueue_extra(
+                                cctor_fid,
                                 next_hop,
                                 &mut func_hop,
                                 &mut queue,
@@ -1460,10 +1558,244 @@ impl<'m> Pta<'m> {
                             self.add_fact(local(r), Obj::GlobalThis);
                         }
                     }
-                    Op::Mov { src } => {
+                    Op::Mov { src } | Op::EtsNullCheck { val: src } => {
                         if let Some(r) = inst.result {
                             self.add_edge(local(*src), local(r));
                         }
+                    }
+                    Op::CheckCast { val, target, .. } => {
+                        if let Some(r) = inst.result {
+                            self.register(
+                                local(*val),
+                                Handler::CheckCastFilter {
+                                    dst: local(r),
+                                    target: *target,
+                                },
+                            );
+                        }
+                    }
+                    Op::EtsAsyncOp {
+                        kind:
+                            erek_ir::op::EtsAsyncKind::Await
+                            | erek_ir::op::EtsAsyncKind::Unpack
+                            | erek_ir::op::EtsAsyncKind::Resolve,
+                        arg: Some(val),
+                    } => {
+                        if let Some(r) = inst.result {
+                            self.add_edge(local(*val), local(r));
+                        }
+                    }
+                    Op::EtsAsyncOp { .. } => {}
+                    Op::StoreField {
+                        obj,
+                        class,
+                        field,
+                        val,
+                    } => {
+                        if !is_static_scalar_val(self.module, *val) {
+                            let slot =
+                                crate::callgraph::resolve_field_sym(self.module, *class, *field)
+                                    .map_or(Slot::Dynamic, Slot::Named);
+                            self.register(
+                                local(*obj),
+                                Handler::Store {
+                                    value: local(*val),
+                                    slot,
+                                    is_own_define: true,
+                                },
+                            );
+                        }
+                    }
+                    Op::LoadField { obj, class, field } => {
+                        if let Some(r) = inst.result
+                            && !is_static_scalar_val(self.module, r)
+                        {
+                            let result = local(r);
+                            let read =
+                                crate::callgraph::resolve_field_sym(self.module, *class, *field)
+                                    .map_or(Read::All, Read::Named);
+                            self.load_results.push(result);
+                            self.register(local(*obj), Handler::Load { result, read });
+                        }
+                    }
+                    Op::EtsStoreByName { obj, field, val } => {
+                        if !is_static_scalar_val(self.module, *val) {
+                            self.register(
+                                local(*obj),
+                                Handler::Store {
+                                    value: local(*val),
+                                    slot: Slot::Named(*field),
+                                    is_own_define: false,
+                                },
+                            );
+                        }
+                    }
+                    Op::EtsLoadByName { obj, field } => {
+                        if let Some(r) = inst.result
+                            && !is_static_scalar_val(self.module, r)
+                        {
+                            let result = local(r);
+                            self.load_results.push(result);
+                            self.register(
+                                local(*obj),
+                                Handler::Load {
+                                    result,
+                                    read: Read::Named(*field),
+                                },
+                            );
+                        }
+                    }
+                    Op::StoreStaticField { class, field, val } => {
+                        if !is_static_scalar_val(self.module, *val)
+                            && let Some((desc_sym, fname_sym)) =
+                                crate::callgraph::canonical_static_field_key(
+                                    self.module,
+                                    *class,
+                                    *field,
+                                )
+                        {
+                            self.add_edge(local(*val), Ptr::StaticField(desc_sym, fname_sym));
+                        }
+                    }
+                    Op::LoadStaticField { class, field } => {
+                        if let Some(r) = inst.result
+                            && !is_static_scalar_val(self.module, r)
+                        {
+                            if let Some((decl_cid, (desc_sym, fname_sym))) =
+                                crate::callgraph::canonical_static_field_decl_and_key(
+                                    self.module,
+                                    *class,
+                                    *field,
+                                )
+                            {
+                                if sliced {
+                                    for cctor_fid in
+                                        collect_static_class_cctors(self.module, *class)
+                                    {
+                                        self.activate_sliced(
+                                            func,
+                                            cctor_fid,
+                                            PackedCtx::NONE,
+                                            next_dyn_hop,
+                                        );
+                                    }
+                                }
+                                self.add_edge(Ptr::StaticField(desc_sym, fname_sym), local(r));
+                                if self.module.class(decl_cid).is_none_or(|c| c.is_external()) {
+                                    self.add_fact(local(r), Obj::Unknown);
+                                }
+                            } else {
+                                self.add_fact(local(r), Obj::Unknown);
+                            }
+                        }
+                    }
+                    Op::StoreElem { arr, val, .. } => {
+                        if !is_static_scalar_val(self.module, *val) {
+                            self.register(
+                                local(*arr),
+                                Handler::Store {
+                                    value: local(*val),
+                                    slot: Slot::Index,
+                                    is_own_define: true,
+                                },
+                            );
+                        }
+                    }
+                    Op::LoadElem { arr, .. } => {
+                        if let Some(r) = inst.result
+                            && !is_static_scalar_val(self.module, r)
+                        {
+                            let result = local(r);
+                            self.load_results.push(result);
+                            self.register(
+                                local(*arr),
+                                Handler::Load {
+                                    result,
+                                    read: Read::Index,
+                                },
+                            );
+                        }
+                    }
+                    Op::CallStatic { callee, args } => {
+                        let target_callee = *callee;
+                        let args_vec: Vec<ValueId> = args.to_vec();
+                        self.scanned_calls.push((iid, ctx));
+                        self.untainted_calls.push((iid, ctx));
+                        if self
+                            .call_targets
+                            .entry((iid, ctx))
+                            .or_default()
+                            .insert(target_callee)
+                        {
+                            self.stats.call_edges_resolved += 1;
+                        }
+                        let is_internal = self
+                            .module
+                            .func(target_callee)
+                            .is_some_and(|cfd| !cfd.is_bodyless() && !cfd.blocks.is_empty());
+                        if is_internal {
+                            if !sliced
+                                || is_harness
+                                || self.is_base_slice_allowed(target_callee)
+                                || self.try_record_dyn_hop(target_callee, next_dyn_hop)
+                            {
+                                self.wire_call(iid, ctx, target_callee);
+                            } else {
+                                self.hop_cut_calls.insert(iid);
+                            }
+                        } else if crate::callgraph::is_clean_external_static_super_ctor_call(
+                            self.module,
+                            func,
+                            target_callee,
+                            args_vec.len(),
+                        ) {
+                            for &a in args_vec.iter().skip(1) {
+                                if !is_static_scalar_val(self.module, a) {
+                                    self.register_deferred(local(a), Handler::TaintEscape);
+                                }
+                            }
+                        } else {
+                            if self.call_unknown.insert((iid, ctx)) {
+                                self.stats.call_sites_partial += 1;
+                            }
+                            if let Some(r) = inst.result
+                                && !is_static_scalar_val(self.module, r)
+                            {
+                                self.add_fact(local(r), Obj::Unknown);
+                            }
+                        }
+                        self.drain_fires();
+                    }
+                    Op::CallVirt {
+                        callee, receiver, ..
+                    } => {
+                        self.scanned_calls.push((iid, ctx));
+                        self.untainted_calls.push((iid, ctx));
+                        self.register(
+                            local(*receiver),
+                            Handler::CallVirt {
+                                call: iid,
+                                caller_ctx: ctx,
+                                callee: *callee,
+                            },
+                        );
+                    }
+                    Op::EtsCallByName {
+                        receiver,
+                        method,
+                        args,
+                    } => {
+                        self.scanned_calls.push((iid, ctx));
+                        self.untainted_calls.push((iid, ctx));
+                        self.register(
+                            local(*receiver),
+                            Handler::EtsCallByName {
+                                call: iid,
+                                caller_ctx: ctx,
+                                method: *method,
+                                explicit_arity: args.len(),
+                            },
+                        );
                     }
                     Op::Phi { entries } => {
                         if let Some(r) = inst.result {

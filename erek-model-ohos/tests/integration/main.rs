@@ -17,6 +17,8 @@ mod pta_ohos_and_arkui;
 #[cfg(feature = "taint")]
 mod sdk_catalog;
 #[cfg(feature = "taint")]
+mod static_arkts_ohos;
+#[cfg(feature = "taint")]
 mod taint_ohos_e2e;
 #[cfg(feature = "taint")]
 mod taint_preset_and_names;

@@ -1,0 +1,53 @@
+name: Static Core Oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  EREK_REQUIRE_FIXTURES: "1"
+
+jobs:
+  static-core-oracle:
+    name: static-core-oracle (ArkTS 1.2 disasm parity + lift/verify + ets2panda/ark Dream Gate + hybrid taint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: static-core-oracle-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Hydrate ArkTS 1.2 static corpus + static_core 0.1.0.7 CLI over HTTPS (zero Docker)
+        run: ./scripts/fetch-corpus.sh static-all
+      - name: Run L1 ledger red-test guards & L2 static_core oracle gates
+        run: |
+          cargo nextest run --release --locked \
+            -E 'package(erek-workspace) & binary(static-pipeline)'
+          cargo nextest run --release --locked \
+            --run-ignored only --no-fail-fast \
+            -E 'package(erek-workspace) & binary(static-pipeline)'
+      - name: Upload Static Dream Gate report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-dream-gate-report
+          path: target/static-dream-gate/report.json
+          retention-days: 30
+          if-no-files-found: ignore

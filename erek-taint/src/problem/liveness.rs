@@ -10,7 +10,7 @@ use erek_ir::{
 };
 
 use crate::gap;
-use crate::names::{call_base_value, peel_movs_fast};
+use crate::names::{CallSiteView, is_call_op, peel_movs_fast};
 use crate::oracle::Oracle;
 use crate::reactive::{ReactiveTaintIndex, is_context_sym, is_scoped_param_sym};
 
@@ -41,7 +41,20 @@ pub(super) fn for_each_local_taint_operand(
         | Op::ThrowUndefinedIfHole { .. }
         | Op::ThrowUndefinedIfHoleWithName { .. }
         | Op::ThrowIfNotObject { .. }
-        | Op::ThrowConstAssignment { .. } => {}
+        | Op::ThrowConstAssignment { .. }
+        | Op::EtsNullValue
+        | Op::LoadType { .. }
+        | Op::NewObject { .. }
+        | Op::NewArray { .. }
+        | Op::StaticCompare { .. }
+        | Op::StaticInstanceOf { .. }
+        | Op::ArrayLen { .. }
+        | Op::EtsEquals { .. }
+        | Op::EtsTypeOf { .. }
+        | Op::EtsIsTrue { .. }
+        | Op::EtsIsNullValue { .. }
+        | Op::EtsNullCheck { .. } => {}
+        Op::StaticBinary { op, .. } if op.is_three_way_cmp() => {}
         Op::PutLexVar { value, .. } => f(*value),
         Op::DefineFunc { captures, .. } => {
             for &(_, cv) in captures {
@@ -56,18 +69,26 @@ pub(super) fn for_each_local_taint_operand(
         | Op::StoreOwnPropDyn { value, .. }
         | Op::StorePrivate { value, .. }
         | Op::DefinePrivate { value, .. }
-        | Op::StoreSuper { value, .. } => f(*value),
+        | Op::StoreSuper { value, .. }
+        | Op::StoreField { val: value, .. }
+        | Op::EtsStoreByName { val: value, .. }
+        | Op::StoreElem { val: value, .. }
+        | Op::StoreStaticField { val: value, .. } => f(*value),
         Op::SetObjectWithProto { proto, .. } => f(*proto),
         Op::DefineMethod { func, .. } => f(*func),
         Op::CopyDataProps { src, .. } | Op::ArraySpread { src, .. } => f(*src),
-        Op::Call { args, .. } if skip_call_callee_this(iid) => {
-            for &a in args {
-                f(a);
+        op if is_call_op(op) && skip_call_callee_this(iid) => {
+            if let Some(view) = CallSiteView::from_inst(module, inst) {
+                for &a in view.explicit_args {
+                    f(a);
+                }
             }
         }
-        Op::Call { .. } => {
+        op if is_call_op(op) => {
             inst.op.for_each_operand(&mut f);
-            if let Some(base_v) = call_base_value(module, inst) {
+            if let Some(base_v) =
+                CallSiteView::from_inst(module, inst).and_then(|vw| vw.base_value(module, inst))
+            {
                 f(base_v);
             }
         }
@@ -104,14 +125,16 @@ fn compute_dead_load_props(
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
-            if let Op::LoadProp { object, .. } = &inst.op
+            if let Op::LoadProp { object, .. }
+            | Op::LoadField { obj: object, .. }
+            | Op::EtsLoadByName { obj: object, .. } = &inst.op
                 && let Some(res) = inst.result
             {
                 load_prop_defs.insert(res, (iid, *object));
             }
             for_each_local_taint_operand(module, iid, inst, skip_call_callee_this, &mut bump);
             if let Some(reactive) = reactive_opt
-                && matches!(inst.op, Op::Call { .. })
+                && is_call_op(&inst.op)
             {
                 if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                     bump(ot);
@@ -318,8 +341,9 @@ impl FuncLiveness {
                     intern_val(res);
                 }
                 inst.op.for_each_operand(&mut intern_val);
-                if matches!(inst.op, Op::Call { .. })
-                    && let Some(base_v) = call_base_value(module, inst)
+                if is_call_op(&inst.op)
+                    && let Some(base_v) = CallSiteView::from_inst(module, inst)
+                        .and_then(|vw| vw.base_value(module, inst))
                 {
                     intern_val(base_v);
                 }
@@ -336,7 +360,7 @@ impl FuncLiveness {
                     }
                 }
                 if let Some(reactive) = reactive_opt
-                    && matches!(inst.op, Op::Call { .. })
+                    && is_call_op(&inst.op)
                 {
                     if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                         intern_val(ot);
@@ -473,7 +497,7 @@ impl FuncLiveness {
                     record_use(u, pos_u32, gen_slice, kill_slice);
                 });
                 if let Some(reactive) = reactive_opt
-                    && matches!(inst.op, Op::Call { .. })
+                    && is_call_op(&inst.op)
                 {
                     if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                         record_use(ot, pos_u32, gen_slice, kill_slice);
@@ -844,15 +868,17 @@ impl FuncAliasLoads {
                     | Op::ArraySpread { dst: v, .. } => {
                         local_mutated_roots.insert(peel_movs_fast(module, *v));
                     }
-                    Op::Call { this, args, .. } if !skip_call_callee_this(iid) => {
-                        if let Some(t) = *this {
-                            local_mutated_roots.insert(peel_movs_fast(module, t));
-                        }
-                        if let Some(bv) = call_base_value(module, inst) {
-                            local_mutated_roots.insert(peel_movs_fast(module, bv));
-                        }
-                        for &a in args {
-                            local_mutated_roots.insert(peel_movs_fast(module, a));
+                    op if is_call_op(op) && !skip_call_callee_this(iid) => {
+                        if let Some(view) = CallSiteView::from_inst(module, inst) {
+                            if let Some(t) = view.this_arg {
+                                local_mutated_roots.insert(peel_movs_fast(module, t));
+                            }
+                            if let Some(bv) = view.base_value(module, inst) {
+                                local_mutated_roots.insert(peel_movs_fast(module, bv));
+                            }
+                            for &a in view.explicit_args {
+                                local_mutated_roots.insert(peel_movs_fast(module, a));
+                            }
                         }
                         if let Some((recv_w, _)) = reactive.wrapper_set_call(iid) {
                             local_mutated_roots.insert(peel_movs_fast(module, recv_w));
@@ -967,6 +993,31 @@ impl FuncAliasLoads {
                         syms.push(*name);
                         syms.extend_from_slice(reactive.bridged_peers_of(*name));
                     }
+                    Op::EtsLoadByName {
+                        obj: object,
+                        field: name,
+                    } => {
+                        let syms = load_prop_syms.entry(*object).or_default();
+                        syms.push(*name);
+                        syms.extend_from_slice(reactive.bridged_peers_of(*name));
+                    }
+                    Op::LoadField {
+                        obj: object,
+                        class,
+                        field,
+                    } => {
+                        if let Some(name) = module
+                            .class(*class)
+                            .and_then(|c| c.fields.get(field.index()))
+                            .map(|fd| fd.name)
+                        {
+                            let syms = load_prop_syms.entry(*object).or_default();
+                            syms.push(name);
+                            syms.extend_from_slice(reactive.bridged_peers_of(name));
+                        } else {
+                            disqualified.insert(*object);
+                        }
+                    }
                     _ => {
                         for_each_local_taint_operand(
                             module,
@@ -1000,6 +1051,9 @@ impl FuncAliasLoads {
                     | Op::LoadPropIdx { object: obj, .. }
                     | Op::LoadPropDyn { object: obj, .. }
                     | Op::LoadPrivate { obj, .. }
+                    | Op::LoadField { obj, .. }
+                    | Op::EtsLoadByName { obj, .. }
+                    | Op::LoadElem { arr: obj, .. }
                     | Op::LoadSuper {
                         this_value: obj, ..
                     }
@@ -1008,7 +1062,7 @@ impl FuncAliasLoads {
                     | Op::CreateObjectWithExcludedKeys { obj, .. } => {
                         record_obj_use(b_local, pos, iid, *obj);
                     }
-                    Op::Call { .. } => {
+                    op if is_call_op(op) => {
                         if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                             disqualified.insert(ot);
                         }

@@ -173,14 +173,37 @@ fn extract_abc_modules<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py,
 }
 
 /// Decode an ArkCompiler (`.abc`) method bytecode stream into a list of
-/// `{"offset": int, "mnemonic": str, "text": str}` dictionaries.
+/// `{"offset": int, "mnemonic": str, "text": str}` dictionaries (`legacy=True`
+/// selects legacy `0.0.0.2` dynamic ISA; `static_isa=True` selects ArkTS 1.2
+/// `static_core` `0.0.0.6`–`0.1.0.7` ISA).
 #[pyfunction]
-#[pyo3(signature = (code, legacy = false))]
+#[pyo3(signature = (code, legacy = false, static_isa = false))]
 fn decode_abc_bytecode<'py>(
     py: Python<'py>,
     code: &[u8],
     legacy: bool,
+    static_isa: bool,
 ) -> PyResult<Bound<'py, PyList>> {
+    if legacy && static_isa {
+        return Err(PyValueError::new_err(
+            "legacy and static_isa cannot both be True",
+        ));
+    }
+    let list = PyList::empty(py);
+    if static_isa {
+        let decoded =
+            abc_isa::decode_static(code).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        for (op, offset) in &decoded {
+            let text = op.to_string();
+            let mnemonic = op.mnemonic();
+            let row = PyDict::new(py);
+            row.set_item("offset", *offset)?;
+            row.set_item("mnemonic", mnemonic)?;
+            row.set_item("text", &text)?;
+            list.append(row)?;
+        }
+        return Ok(list);
+    }
     let decoded = if legacy {
         abc_isa::decode_legacy(code)
     } else {
@@ -188,7 +211,6 @@ fn decode_abc_bytecode<'py>(
     }
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-    let list = PyList::empty(py);
     for (op, offset) in &decoded {
         let text = op.to_string();
         let mnemonic = text.split_whitespace().next().unwrap_or("");

@@ -16,6 +16,7 @@ use crate::error::Error;
 use crate::file::{AbcReader, RawClass, RawField, RawMethod, StringItemCache};
 use crate::literal::{decode_literal_array_values, walk_raw_literal_array};
 use crate::model::*;
+use crate::string_pool::{StaticAnnBucket, StaticAnnEntry, StaticAnnOffsets, StaticAnnOwner};
 use crate::types::{AccessFlags, Dialect, FileType, FunctionKind, SourceLang, Type, TypeId};
 use crate::vendor_enums as sys;
 use crate::{StringId, StringPool};
@@ -604,6 +605,8 @@ fn decode_core(
     let mut ann_budget = initial_annotation_budget(size);
     let mut lnp_budget = crate::debug::initial_lnp_budget(size);
     let mut lit_probe_cache: HashMap<u32, bool> = HashMap::new();
+    let mut static_ann_entries: Vec<StaticAnnEntry> = Vec::new();
+    let is_static_dialect = dialect == Dialect::Static;
 
     for staged in staged_classes {
         if classes.contains_key(&staged.descriptor) {
@@ -642,6 +645,7 @@ fn decode_core(
                     &mut ann_visiting,
                     &mut ann_budget,
                     &mut lnp_budget,
+                    is_static_dialect.then_some(&mut static_ann_entries),
                 ) {
                     Ok((m, m_ops)) => {
                         methods.push(m);
@@ -678,6 +682,7 @@ fn decode_core(
                     &mut module_data_offsets,
                     &mut scope_names_offsets,
                     &mut phase_blob_offsets,
+                    is_static_dialect.then_some(&mut static_ann_entries),
                 ) {
                     Ok(fl) => fields.push(fl),
                     Err(err) => {
@@ -770,6 +775,7 @@ fn decode_core(
                 &mut ann_visiting,
                 &mut ann_budget,
                 &mut lnp_budget,
+                is_static_dialect.then_some(&mut static_ann_entries),
             ) {
                 Ok((m, m_ops)) => {
                     methods.push(m);
@@ -807,6 +813,7 @@ fn decode_core(
                 &mut module_data_offsets,
                 &mut scope_names_offsets,
                 &mut phase_blob_offsets,
+                is_static_dialect.then_some(&mut static_ann_entries),
             ) {
                 Ok(fl) => fields.push(fl),
                 Err(err) => {
@@ -823,6 +830,7 @@ fn decode_core(
             }
         }
 
+        let class_owner = StaticAnnOwner::Class(staged.descriptor);
         let annotations = Annotations {
             compile_time: decode_annotation_list(
                 &reader,
@@ -834,6 +842,11 @@ fn decode_core(
                 &mut str_cache,
                 &mut ann_visiting,
                 &mut ann_budget,
+                is_static_dialect.then_some((
+                    class_owner,
+                    StaticAnnBucket::CompileTime,
+                    &mut static_ann_entries,
+                )),
             )?,
             runtime: decode_annotation_list(
                 &reader,
@@ -845,6 +858,11 @@ fn decode_core(
                 &mut str_cache,
                 &mut ann_visiting,
                 &mut ann_budget,
+                is_static_dialect.then_some((
+                    class_owner,
+                    StaticAnnBucket::Runtime,
+                    &mut static_ann_entries,
+                )),
             )?,
             compile_time_type: decode_annotation_list(
                 &reader,
@@ -856,6 +874,11 @@ fn decode_core(
                 &mut str_cache,
                 &mut ann_visiting,
                 &mut ann_budget,
+                is_static_dialect.then_some((
+                    class_owner,
+                    StaticAnnBucket::CompileTimeType,
+                    &mut static_ann_entries,
+                )),
             )?,
             runtime_type: decode_annotation_list(
                 &reader,
@@ -867,6 +890,11 @@ fn decode_core(
                 &mut str_cache,
                 &mut ann_visiting,
                 &mut ann_budget,
+                is_static_dialect.then_some((
+                    class_owner,
+                    StaticAnnBucket::RuntimeType,
+                    &mut static_ann_entries,
+                )),
             )?,
         };
 
@@ -1539,6 +1567,10 @@ fn decode_core(
         &method_offset_to_idx,
         &field_offset_to_idx,
     );
+
+    if is_static_dialect && !static_ann_entries.is_empty() {
+        strings.set_static_ann_offsets(StaticAnnOffsets::from_entries(static_ann_entries));
+    }
 
     Ok((
         File {

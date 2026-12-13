@@ -13,5 +13,6 @@ mod pta_and_summary_scaling;
 mod rung_matrix;
 mod scopes_and_dispatch;
 mod shallow_copy_and_telemetry;
+mod static_dialect;
 mod summary_and_corridor_evolution;
 mod taint_engine_conformance;

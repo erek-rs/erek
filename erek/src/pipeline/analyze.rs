@@ -402,8 +402,9 @@ fn report_arc(
 }
 
 /// Discover the module's default entry-point function (`FuncId`), preferring
-/// [`erek_ir::FuncRole::ModuleInit`] (`fd.role.is_module_init()`) and falling
-/// back to the `"func_main_0"` naming convention.
+/// [`erek_ir::FuncRole::ModuleInit`] (`fd.role.is_module_init()`), falling back
+/// to the dynamic `"func_main_0"` convention, and finally to a static
+/// [`erek_ir::Dialect::StaticArkTS`] global `"main"` entry point.
 #[must_use]
 pub fn discover_entry_func(ir: &Module) -> Option<FuncId> {
     ir.functions
@@ -414,6 +415,16 @@ pub fn discover_entry_func(ir: &Module) -> Option<FuncId> {
                 .iter()
                 .position(|fd| ir.sym.resolve(fd.name) == Some(ENTRY_NAME))
         })
+        .or_else(|| {
+            ir.functions.iter().position(|fd| {
+                fd.dialect == erek_ir::Dialect::StaticArkTS
+                    && !fd.is_bodyless()
+                    && ir
+                        .class(fd.class_id)
+                        .is_some_and(|c| c.role == erek_ir::ClassRole::Global)
+                    && ir.sym.resolve(fd.name) == Some("main")
+            })
+        })
         .map(|idx| FuncId::new(idx as u32))
 }
 
@@ -423,11 +434,50 @@ pub fn discover_entry_name(ir: &Module) -> Option<String> {
     discover_entry_func(ir).map(|fid| func_name(ir, fid))
 }
 
+pub(crate) fn format_ir_func_name(ir: &Module, f: FuncId) -> String {
+    let Some(fd) = ir.func(f) else {
+        return "<unnamed>".to_string();
+    };
+    let raw = ir.sym.resolve(fd.name).unwrap_or("<unnamed>");
+    if fd.dialect != erek_ir::Dialect::StaticArkTS {
+        return raw.to_string();
+    }
+    let Some(cls) = ir.class(fd.class_id) else {
+        return raw.to_string();
+    };
+    let Some(desc) = ir.sym.resolve(cls.descriptor) else {
+        return raw.to_string();
+    };
+    let internal = desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(desc);
+    if cls.role == erek_ir::ClassRole::Global
+        || internal == "ETSGLOBAL"
+        || internal.ends_with("/ETSGLOBAL")
+    {
+        let static_globals = ir
+            .classes
+            .iter()
+            .filter(|c| c.role == erek_ir::ClassRole::Global)
+            .count();
+        if static_globals > 1
+            && let Some(pkg) = internal.strip_suffix("/ETSGLOBAL")
+            && !pkg.is_empty()
+        {
+            return format!("{}::{raw}", pkg.replace('/', "."));
+        }
+        return raw.to_string();
+    }
+    if internal.is_empty() {
+        raw.to_string()
+    } else {
+        format!("{}::{raw}", internal.replace('/', "."))
+    }
+}
+
 fn func_name(ir: &Module, f: FuncId) -> String {
-    ir.func(f)
-        .and_then(|fd| ir.sym.resolve(fd.name))
-        .unwrap_or("<unnamed>")
-        .to_string()
+    format_ir_func_name(ir, f)
 }
 
 fn func_name_sym(ir: &Module, f: FuncId, sym_funcs: Option<&[Option<String>]>) -> String {
@@ -562,5 +612,41 @@ mod tests {
         push_func(&mut none_mod, "__harness__", FuncRole::SyntheticHarness);
         push_func(&mut none_mod, "ordinary", FuncRole::Normal);
         assert_eq!(discover_entry_name(&none_mod), None);
+
+        // Static ArkTS module without `<cctor>` falls back to `ETSGLOBAL::main`,
+        // while non-global static class methods format with `<Class>::<method>`.
+        let mut static_mod = Module::new();
+        let g_desc = static_mod.sym.intern("Lcom/demo/ETSGLOBAL;");
+        let mut g_cls = ClassData::new(g_desc, g_desc);
+        g_cls.role = erek_ir::ClassRole::Global;
+        static_mod.classes.push(g_cls);
+        let c_desc = static_mod.sym.intern("Lcom/demo/Worker;");
+        static_mod.classes.push(ClassData::new(c_desc, c_desc));
+
+        let run_sym = static_mod.sym.intern("run");
+        let mut worker_fn = FunctionData::with_dialect(
+            ClassId::new(1),
+            run_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::StaticArkTS,
+        );
+        worker_fn.blocks.push(erek_ir::BlockId::new(0));
+        static_mod.functions.push(worker_fn);
+
+        let main_sym = static_mod.sym.intern("main");
+        let mut static_main = FunctionData::with_dialect(
+            ClassId::new(0),
+            main_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::StaticArkTS,
+        );
+        static_main.blocks.push(erek_ir::BlockId::new(0));
+        static_mod.functions.push(static_main);
+
+        assert_eq!(discover_entry_name(&static_mod).as_deref(), Some("main"));
+        assert_eq!(
+            super::format_ir_func_name(&static_mod, erek_ir::FuncId::new(0)),
+            "com.demo.Worker::run"
+        );
     }
 }

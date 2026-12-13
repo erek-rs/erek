@@ -9,7 +9,7 @@ use erek_ir::op::SuperKey;
 use erek_ir::query::const_string_sym;
 use erek_ir::{CallKind, FuncId, InstId, Op, Sym, ValueId};
 
-use crate::names::call_base_value;
+use crate::names::{CallSiteView, is_call_op, resolve_static_field_sym};
 use crate::oracle::Oracle;
 
 use super::indexes::is_any_index_compatible_prop_str;
@@ -112,7 +112,16 @@ impl<'m> TaintProblem<'m> {
                         match &inst.op {
                             Op::Mov { src }
                             | Op::Await { value: src }
-                            | Op::AwaitUncaught { value: src, .. } => {
+                            | Op::AwaitUncaught { value: src, .. }
+                            | Op::CheckCast { val: src, .. }
+                            | Op::EtsNullCheck { val: src }
+                            | Op::EtsAsyncOp {
+                                kind:
+                                    erek_ir::op::EtsAsyncKind::Await
+                                    | erek_ir::op::EtsAsyncKind::Unpack
+                                    | erek_ir::op::EtsAsyncKind::Resolve,
+                                arg: Some(src),
+                            } => {
                                 add_m |= val_mask.get(src).copied().unwrap_or(0);
                             }
                             Op::Phi { entries } => {
@@ -131,9 +140,13 @@ impl<'m> TaintProblem<'m> {
                                     }
                                 }
                             }
-                            Op::Call {
-                                this, args, kind, ..
-                            } => {
+                            op if is_call_op(op) => {
+                                let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                                    continue;
+                                };
+                                let this = view.this_arg;
+                                let args = view.explicit_args;
+                                let kind = view.kind;
                                 if let Some(own_this) = self.reactive.sdk_super_ctor_this(iid) {
                                     add_m |= val_mask.get(&own_this).copied().unwrap_or(0);
                                     if this_slot.is_some() {
@@ -144,7 +157,8 @@ impl<'m> TaintProblem<'m> {
                                         add_m |= val_mask.get(&init_v).copied().unwrap_or(0);
                                     }
                                 } else {
-                                    let base_m = call_base_value(self.module, inst)
+                                    let base_m = view
+                                        .base_value(self.module, inst)
                                         .and_then(|bv| val_mask.get(&bv).copied())
                                         .unwrap_or(0);
                                     let mut all_ops_m = base_m;
@@ -207,7 +221,7 @@ impl<'m> TaintProblem<'m> {
                                                         .unwrap_or(0)
                                                         | base_m;
                                                     add_m |= tm;
-                                                    if *kind == CallKind::SuperForwardAllArgs {
+                                                    if kind == CallKind::SuperForwardAllArgs {
                                                         if this_slot.is_some() {
                                                             add_m |= 1u16;
                                                         }
@@ -223,7 +237,7 @@ impl<'m> TaintProblem<'m> {
                                                     if (sr & (1u16 << (1 + i))) == 0 {
                                                         continue;
                                                     }
-                                                    if *kind == CallKind::SuperForwardAllArgs {
+                                                    if kind == CallKind::SuperForwardAllArgs {
                                                         add_m |= 1u16 << (1 + i);
                                                     } else if let Some(&av) = args.get(i) {
                                                         add_m |=
@@ -264,7 +278,11 @@ impl<'m> TaintProblem<'m> {
                     match &inst.op {
                         Op::Return { value: Some(rv) }
                         | Op::AsyncResolve { value: rv, .. }
-                        | Op::AsyncGeneratorResolve { value: rv, .. } => {
+                        | Op::AsyncGeneratorResolve { value: rv, .. }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Resolve,
+                            arg: Some(rv),
+                        } => {
                             ret_m |= mask_of(*rv);
                         }
                         Op::Return { value: None }
@@ -286,6 +304,7 @@ impl<'m> TaintProblem<'m> {
                         | Op::GetEnv { .. }
                         | Op::GetLexVar { .. }
                         | Op::LoadModuleVar { .. }
+                        | Op::LoadStaticField { .. }
                         | Op::GetModuleNamespace { .. }
                         | Op::TryGetGlobal { .. }
                         | Op::LoadGlobalObject
@@ -294,6 +313,32 @@ impl<'m> TaintProblem<'m> {
                         | Op::LoadProp { .. }
                         | Op::LoadPropIdx { .. }
                         | Op::LoadPrivate { .. }
+                        | Op::LoadField { .. }
+                        | Op::EtsLoadByName { .. }
+                        | Op::LoadElem { .. }
+                        | Op::NewObject { .. }
+                        | Op::NewArray { .. }
+                        | Op::CheckCast { .. }
+                        | Op::EtsNullCheck { .. }
+                        | Op::EtsAsyncOp {
+                            kind:
+                                erek_ir::op::EtsAsyncKind::Await
+                                | erek_ir::op::EtsAsyncKind::Unpack
+                                | erek_ir::op::EtsAsyncKind::Dispatch,
+                            ..
+                        }
+                        | Op::StaticUnary { .. }
+                        | Op::StaticBinary { .. }
+                        | Op::StaticCompare { .. }
+                        | Op::StaticCast { .. }
+                        | Op::StaticInstanceOf { .. }
+                        | Op::ArrayLen { .. }
+                        | Op::LoadType { .. }
+                        | Op::EtsEquals { .. }
+                        | Op::EtsTypeOf { .. }
+                        | Op::EtsIsTrue { .. }
+                        | Op::EtsNullValue
+                        | Op::EtsIsNullValue { .. }
                         | Op::LoadSuper {
                             key: SuperKey::Name(_),
                             ..
@@ -308,12 +353,13 @@ impl<'m> TaintProblem<'m> {
                         } => {
                             esc_m |= mask_of(*key);
                         }
-                        Op::Call {
-                            callee,
-                            this,
-                            args,
-                            kind,
-                        } => {
+                        op if is_call_op(op) => {
+                            let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                                continue;
+                            };
+                            let this = view.this_arg;
+                            let args = view.explicit_args;
+                            let kind = view.kind;
                             if let Some(reactive_esc) = self.reactive_call_this_esc_mask(
                                 iid,
                                 inst,
@@ -337,13 +383,15 @@ impl<'m> TaintProblem<'m> {
                                     CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread
                                 );
                             if opaque {
-                                if let Some(bv) = call_base_value(self.module, inst) {
+                                if let Some(bv) = view.base_value(self.module, inst) {
                                     esc_m |= mask_of(bv);
                                 }
                                 inst.op.for_each_operand(|ov| esc_m |= mask_of(ov));
                             } else {
-                                esc_m |= mask_of(*callee);
-                                let base_m = call_base_value(self.module, inst).map_or(0, mask_of);
+                                if let Some(callee) = view.callee_val {
+                                    esc_m |= mask_of(callee);
+                                }
+                                let base_m = view.base_value(self.module, inst).map_or(0, mask_of);
                                 for &sub_fid in self.callgraph.callees_of_call_at(iid) {
                                     let se = func_esc_mask
                                         .get(sub_fid.index())
@@ -359,7 +407,7 @@ impl<'m> TaintProblem<'m> {
                                             }
                                         }
                                     }
-                                    if *kind == CallKind::SuperForwardAllArgs {
+                                    if kind == CallKind::SuperForwardAllArgs {
                                         if (se & 1) != 0 {
                                             if this_slot.is_some() {
                                                 esc_m |= 1u16;
@@ -524,6 +572,10 @@ impl<'m> TaintProblem<'m> {
                         Op::LoadSuper {
                             key: SuperKey::Name(name),
                             this_value: recv,
+                        }
+                        | Op::EtsLoadByName {
+                            obj: recv,
+                            field: name,
                         } => {
                             push_prop_fn(&mut by_prop, *name, fid);
                             push_prop_fn(&mut readers_by_prop, *name, fid);
@@ -531,14 +583,46 @@ impl<'m> TaintProblem<'m> {
                                 push_prop_fn(&mut unk_readers_by_prop, *name, fid);
                             }
                         }
+                        Op::LoadField {
+                            obj: recv,
+                            class,
+                            field,
+                        } => {
+                            if let Some(name) =
+                                resolve_static_field_sym(self.module, *class, *field)
+                            {
+                                push_prop_fn(&mut by_prop, name, fid);
+                                push_prop_fn(&mut readers_by_prop, name, fid);
+                                if recv_has_unknown(*recv, iid) {
+                                    push_prop_fn(&mut unk_readers_by_prop, name, fid);
+                                }
+                            } else {
+                                has_dyn = true;
+                                has_dyn_read = true;
+                                if !has_unk_named_wild && recv_has_unknown(*recv, iid) {
+                                    has_unk_named_wild = true;
+                                }
+                            }
+                        }
                         Op::StoreProp { name, .. }
                         | Op::StoreOwnPropName { name, .. }
+                        | Op::EtsStoreByName { field: name, .. }
                         | Op::StoreSuper {
                             key: SuperKey::Name(name),
                             ..
                         } => {
                             push_prop_fn(&mut by_prop, *name, fid);
                             push_prop_fn(&mut writers_by_prop, *name, fid);
+                        }
+                        Op::StoreField { class, field, .. } => {
+                            if let Some(name) =
+                                resolve_static_field_sym(self.module, *class, *field)
+                            {
+                                push_prop_fn(&mut by_prop, name, fid);
+                                push_prop_fn(&mut writers_by_prop, name, fid);
+                            } else {
+                                has_dyn = true;
+                            }
                         }
                         Op::LoadPrivate { obj, .. } => {
                             let unk = recv_has_unknown(*obj, iid);
@@ -591,7 +675,9 @@ impl<'m> TaintProblem<'m> {
                                 FieldKey::AnyDynamic => has_dyn = true,
                             }
                         }
-                        Op::StorePropIdx { .. } | Op::StoreOwnPropIdx { .. } => {
+                        Op::StorePropIdx { .. }
+                        | Op::StoreOwnPropIdx { .. }
+                        | Op::StoreElem { .. } => {
                             has_idx = true;
                         }
                         Op::LoadSuper {
@@ -643,6 +729,7 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::LoadPropIdx { object: recv, .. }
+                        | Op::LoadElem { arr: recv, .. }
                         | Op::GetIterator { obj: recv }
                         | Op::ArraySpread { src: recv, .. } => {
                             has_idx = true;
@@ -651,7 +738,11 @@ impl<'m> TaintProblem<'m> {
                                 has_unk_idx = true;
                             }
                         }
-                        Op::Call { args, .. } => {
+                        op if is_call_op(op) => {
+                            let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                                continue;
+                            };
+                            let args = view.explicit_args;
                             if let Some(fe) = self.reactive.foreach_update_at(iid) {
                                 has_idx = true;
                                 has_idx_read = true;
@@ -1139,12 +1230,34 @@ impl<'m> TaintProblem<'m> {
                     };
                     match &uinst.op {
                         Op::LoadProp { object, name }
+                        | Op::EtsLoadByName {
+                            obj: object,
+                            field: name,
+                        }
                         | Op::LoadSuper {
                             key: SuperKey::Name(name),
                             this_value: object,
                         } => {
                             for s in touches_target(*object) {
                                 site_named_reads.entry(s).or_default().insert(*name);
+                            }
+                        }
+                        Op::LoadField {
+                            obj: object,
+                            class,
+                            field,
+                        } => {
+                            let hit = touches_target(*object);
+                            if !hit.is_empty() {
+                                if let Some(name) =
+                                    resolve_static_field_sym(self.module, *class, *field)
+                                {
+                                    for s in hit {
+                                        site_named_reads.entry(s).or_default().insert(name);
+                                    }
+                                } else {
+                                    site_wild.extend(hit);
+                                }
                             }
                         }
                         Op::LoadPrivate { obj, .. } => {
@@ -1183,6 +1296,7 @@ impl<'m> TaintProblem<'m> {
                             site_wild.extend(touches_target(*object));
                         }
                         Op::LoadPropIdx { object, .. }
+                        | Op::LoadElem { arr: object, .. }
                         | Op::GetIterator { obj: object }
                         | Op::GetAsyncIterator { obj: object }
                         | Op::ArraySpread { src: object, .. } => {
@@ -1212,18 +1326,21 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::Throw { value }
+                        | Op::EtsAsyncOp {
+                            kind:
+                                erek_ir::op::EtsAsyncKind::Resolve | erek_ir::op::EtsAsyncKind::Reject,
+                            arg: Some(value),
+                        }
                         | Op::SuspendGenerator { value, .. }
                         | Op::AsyncResolve { value, .. }
                         | Op::AsyncGeneratorResolve { value, .. }
                         | Op::AsyncGeneratorReject { value, .. } => {
                             site_wild.extend(touches_target(*value));
                         }
-                        Op::Call {
-                            callee,
-                            this,
-                            args,
-                            kind,
-                        } => {
+                        op if is_call_op(op) => {
+                            let Some(view) = CallSiteView::from_inst(self.module, uinst) else {
+                                continue;
+                            };
                             let cals = self.callgraph.callees_of_call_at(uiid);
                             let call_is_opaque = !self.call_has_body_callee(uiid)
                                 || self.call_resolution_incomplete(uiid)
@@ -1236,7 +1353,7 @@ impl<'m> TaintProblem<'m> {
                                     SiteClass::Summary { .. }
                                 )
                                 || matches!(
-                                    kind,
+                                    view.kind,
                                     CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread
                                 )
                                 || cals.iter().any(|&c| {
@@ -1248,14 +1365,16 @@ impl<'m> TaintProblem<'m> {
                                         )
                                 });
                             if call_is_opaque {
-                                site_wild.extend(touches_target(*callee));
-                                if let Some(t) = this {
-                                    site_wild.extend(touches_target(*t));
+                                if let Some(callee) = view.callee_val {
+                                    site_wild.extend(touches_target(callee));
                                 }
-                                if let Some(bv) = call_base_value(self.module, uinst) {
+                                if let Some(t) = view.this_arg {
+                                    site_wild.extend(touches_target(t));
+                                }
+                                if let Some(bv) = view.base_value(self.module, uinst) {
                                     site_wild.extend(touches_target(bv));
                                 }
-                                for &a in args {
+                                for &a in view.explicit_args {
                                     site_wild.extend(touches_target(a));
                                 }
                             }

@@ -12,6 +12,9 @@
 #   ./scripts/fetch-corpus.sh hbc         # compiled HBC (v84..v99) + RN APK/IPA fixtures -> exports/hbc-corpus/
 #   ./scripts/fetch-corpus.sh hermes-cli  # Linux x64 Hermes v84/v89/v96/v98/v99 CLI binaries -> exports/hermes-cli/
 #   ./scripts/fetch-corpus.sh hbc-all     # hbc + hermes-cli
+#   ./scripts/fetch-corpus.sh static      # ArkTS 1.2 static .abc/.pa + etsstdlib + hybrid .hap -> exports/static-corpus/
+#   ./scripts/fetch-corpus.sh static-cli  # Linux x64 static_core 0.1.0.7 CLI (ets2panda, ark, ark_disasm) -> exports/static-cli/
+#   ./scripts/fetch-corpus.sh static-all  # static + static-cli
 #   ./scripts/fetch-corpus.sh private     # private modules.abc from erek-rs/erek-private-bench (requires gh auth)
 set -euo pipefail
 
@@ -39,10 +42,28 @@ if [ "${MODE}" = "private" ]; then
 fi
 
 eval "$(python3 - <<'PY'
-import tomllib
+import re
 from pathlib import Path
 
-doc = tomllib.loads(Path("oracles.lock.toml").read_text(encoding="utf-8"))
+raw = Path("oracles.lock.toml").read_text(encoding="utf-8")
+try:
+    import tomllib
+    doc = tomllib.loads(raw)
+except ModuleNotFoundError:
+    doc = {}
+    cur = None
+    for line in raw.splitlines():
+        s = line.split("#", 1)[0].strip()
+        if not s:
+            continue
+        m_sec = re.match(r"^\[([A-Za-z0-9_.-]+)\]$", s)
+        if m_sec:
+            cur = doc.setdefault(m_sec.group(1), {})
+            continue
+        m_kv = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"$', s)
+        if m_kv and cur is not None:
+            cur[m_kv.group(1)] = m_kv.group(2)
+
 abc = doc["abc"]
 abc_base = f"https://github.com/{abc['repo']}/releases/download/{abc['corpus_release']}"
 print(f"CORPUS_URL='{abc_base}/{abc['corpus_archive']}'")
@@ -56,6 +77,19 @@ print(f"HBC_CORPUS_URL='https://github.com/{hbc_repo}/releases/download/{hbc['co
 print(f"HBC_CORPUS_SHA='{hbc['corpus_sha256']}'")
 print(f"HERMES_CLI_URL='https://github.com/{hbc_repo}/releases/download/{hbc['toolchain_release']}/{hbc['toolchain_archive']}'")
 print(f"HERMES_CLI_SHA='{hbc['toolchain_sha256']}'")
+
+st = doc.get("static")
+if st is not None:
+    st_repo = st["repo"]
+    print(f"STATIC_CORPUS_URL='https://github.com/{st_repo}/releases/download/{st['corpus_release']}/{st['corpus_archive']}'")
+    print(f"STATIC_CORPUS_SHA='{st['corpus_sha256']}'")
+    print(f"STATIC_CLI_URL='https://github.com/{st_repo}/releases/download/{st['toolchain_release']}/{st['toolchain_archive']}'")
+    print(f"STATIC_CLI_SHA='{st['toolchain_sha256']}'")
+else:
+    print("STATIC_CORPUS_URL=''")
+    print("STATIC_CORPUS_SHA=''")
+    print("STATIC_CLI_URL=''")
+    print("STATIC_CLI_SHA=''")
 PY
 )"
 
@@ -87,10 +121,10 @@ cleanup() {
 trap cleanup EXIT
 
 case "${MODE}" in
-  corpus|wild|both|hbc|hermes-cli|hbc-all)
+  corpus|wild|both|hbc|hermes-cli|hbc-all|static|static-cli|static-all)
     ;;
   *)
-    echo "unknown mode '${MODE}' (expected: corpus | wild | both | hbc | hermes-cli | hbc-all | private)" >&2
+    echo "unknown mode '${MODE}' (expected: corpus | wild | both | hbc | hermes-cli | hbc-all | static | static-cli | static-all | private)" >&2
     exit 1
     ;;
 esac
@@ -167,5 +201,43 @@ if [ "${MODE}" = "hermes-cli" ] || [ "${MODE}" = "hbc-all" ]; then
     rm -f "${TMP}/hermes-cli.tar.zst"
   else
     echo "==> exports/hermes-cli/manifest.json (${HERMES_CLI_SHA}) already present; skipping hermes-cli download."
+  fi
+fi
+
+if [ "${MODE}" = "static" ] || [ "${MODE}" = "static-all" ]; then
+  if [ -z "${STATIC_CORPUS_SHA}" ]; then
+    echo "FATAL: [static] section missing in oracles.lock.toml" >&2
+    exit 1
+  fi
+  if ! is_hydrated_with_sha "exports/static-corpus/.sha256" "exports/static-corpus/index.jsonl" "${STATIC_CORPUS_SHA}"; then
+    echo "==> Downloading ${STATIC_CORPUS_URL}..."
+    curl -fsSL --retry 3 -o "${TMP}/static-corpus.tar.zst" "${STATIC_CORPUS_URL}"
+    verify_sha256 "${TMP}/static-corpus.tar.zst" "${STATIC_CORPUS_SHA}"
+    rm -rf exports/static-corpus
+    mkdir -p exports/static-corpus
+    tar --zstd -xf "${TMP}/static-corpus.tar.zst" -C exports/static-corpus
+    printf '%s\n' "${STATIC_CORPUS_SHA}" > exports/static-corpus/.sha256
+    rm -f "${TMP}/static-corpus.tar.zst"
+  else
+    echo "==> exports/static-corpus/index.jsonl (${STATIC_CORPUS_SHA}) already present; skipping static-corpus download."
+  fi
+fi
+
+if [ "${MODE}" = "static-cli" ] || [ "${MODE}" = "static-all" ]; then
+  if [ -z "${STATIC_CLI_SHA}" ]; then
+    echo "FATAL: [static] section missing in oracles.lock.toml" >&2
+    exit 1
+  fi
+  if ! is_hydrated_with_sha "exports/static-cli/.sha256" "exports/static-cli/manifest.json" "${STATIC_CLI_SHA}"; then
+    echo "==> Downloading ${STATIC_CLI_URL}..."
+    curl -fsSL --retry 3 -o "${TMP}/static-cli.tar.zst" "${STATIC_CLI_URL}"
+    verify_sha256 "${TMP}/static-cli.tar.zst" "${STATIC_CLI_SHA}"
+    rm -rf exports/static-cli
+    mkdir -p exports/static-cli
+    tar --zstd -xf "${TMP}/static-cli.tar.zst" -C exports/static-cli
+    printf '%s\n' "${STATIC_CLI_SHA}" > exports/static-cli/.sha256
+    rm -f "${TMP}/static-cli.tar.zst"
+  else
+    echo "==> exports/static-cli/manifest.json (${STATIC_CLI_SHA}) already present; skipping static-cli download."
   fi
 fi

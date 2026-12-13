@@ -93,7 +93,9 @@ impl<'m> TaintProblem<'m> {
                             }
                             let target_sites = if self.new_ctor_this_param(object, iid).is_some() {
                                 let callers = self.callgraph.callers_of(fid);
-                                let ctor_sites = AllocSiteSet::from_iter(callers.iter().copied());
+                                let ctor_sites = AllocSiteSet::from_iter(
+                                    callers.iter().filter_map(|&c| self.ctor_call_alloc_site(c)),
+                                );
                                 if !ctor_sites.is_empty()
                                     && scanned_obj
                                         .as_ref()
@@ -146,7 +148,22 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::StorePropIdx { object, value, .. }
-                        | Op::StoreOwnPropIdx { object, value, .. } => {
+                        | Op::StoreOwnPropIdx { object, value, .. }
+                        | Op::StoreField {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::EtsStoreByName {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::StoreElem {
+                            arr: object,
+                            val: value,
+                            ..
+                        } => {
                             push_obj_val_store(&mut stores, *object, *value);
                         }
                         Op::PutLexVar {
@@ -199,7 +216,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
-                        Op::Call { .. } => {
+                        op if crate::names::is_call_op(op) => {
                             if let Some(init_v) = self
                                 .reactive
                                 .wrapper_init_arg(iid)

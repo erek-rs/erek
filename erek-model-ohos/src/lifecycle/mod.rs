@@ -13,9 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::Inst;
+use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers};
 use erek_ir::{
     CallKind, ClassId, Const, ConstId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
+
+use crate::ohmurl::OhmUrl;
 
 /// Synthetic global marker loaded to represent framework-supplied `Want`
 /// objects passed into Ability / ExtensionAbility lifecycle callbacks.
@@ -304,7 +307,241 @@ pub(crate) fn discover_components_with_v2_views(
         }
     }
 
+    discover_static_components(module, links, &manifest_entries, &mut seen_ctors, &mut out);
+
     out
+}
+
+fn short_static_member_name(raw: &str) -> &str {
+    raw.rsplit(['#', '.']).next().unwrap_or(raw)
+}
+
+fn static_descriptor_leaf(raw: &str) -> &str {
+    let stripped = OhmUrl::strip_descriptor(raw);
+    let peeled = OhmUrl::peel_ohmurl_path(stripped);
+    let after_slash = peeled.rsplit('/').next().unwrap_or(peeled);
+    let after_dollar = match after_slash.rsplit_once('$') {
+        Some((_, tail)) if !tail.is_empty() => tail,
+        _ => after_slash,
+    };
+    let leaf = after_dollar.rsplit('.').next().unwrap_or(after_dollar);
+    leaf.split('<').next().unwrap_or(leaf)
+}
+
+fn is_static_synthetic_carrier_name(s: &str) -> bool {
+    s.contains("%%lambda-")
+        || s.contains("LambdaObject")
+        || s.contains("$lambda$")
+        || s.contains("%%partial-")
+}
+
+fn discover_static_components(
+    module: &Module,
+    links: &ModuleLinkTable,
+    manifest_entries: &BTreeSet<String>,
+    seen_ctors: &mut BTreeSet<FuncId>,
+    out: &mut Vec<DiscoveredComponent>,
+) {
+    for (ci, cls) in module.classes.iter().enumerate() {
+        if cls.role != ClassRole::Normal
+            || cls.is_external()
+            || cls.modifiers.intersects(
+                Modifiers::INTERFACE
+                    .union(Modifiers::ANNOTATION)
+                    .union(Modifiers::ENUM)
+                    .union(Modifiers::ABSTRACT),
+            )
+        {
+            continue;
+        }
+        let desc = sym_str(module, cls.descriptor);
+        let cname = sym_str(module, cls.name);
+        if desc == "LETSGLOBAL;"
+            || desc.ends_with("/ETSGLOBAL;")
+            || is_static_synthetic_carrier_name(desc)
+            || is_static_synthetic_carrier_name(cname)
+        {
+            continue;
+        }
+        let leaf = static_descriptor_leaf(if desc.is_empty() { cname } else { desc });
+        if leaf.starts_with("__Options_") || leaf.starts_with("$$Options_") {
+            continue;
+        }
+        let has_static_dialect_method = cls.methods.iter().any(|&mfid| {
+            module
+                .func(mfid)
+                .is_some_and(|fd| fd.dialect == Dialect::StaticArkTS)
+        });
+        if !has_static_dialect_method {
+            continue;
+        }
+
+        let mut ctor_opt: Option<FuncId> = None;
+        for &mfid in &cls.methods {
+            let Some(mfd) = module.func(mfid) else {
+                continue;
+            };
+            if mfd.dialect != Dialect::StaticArkTS
+                || mfd.modifiers.contains(Modifiers::STATIC)
+                || mfd.is_bodyless()
+                || mfd.blocks.is_empty()
+            {
+                continue;
+            }
+            let short = short_static_member_name(sym_str(module, mfd.name));
+            if mfd.kind == FunctionKind::Constructor
+                || matches!(short, "<ctor>" | "_ctor_" | "constructor")
+            {
+                ctor_opt = Some(mfid);
+                break;
+            }
+        }
+        let Some(ctor) = ctor_opt else {
+            continue;
+        };
+        if !seen_ctors.insert(ctor) {
+            continue;
+        }
+
+        let mut methods: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
+        for &mfid in &cls.methods {
+            if mfid == ctor {
+                continue;
+            }
+            let Some(mfd) = module.func(mfid) else {
+                continue;
+            };
+            if mfd.dialect != Dialect::StaticArkTS
+                || mfd.modifiers.contains(Modifiers::STATIC)
+                || mfd.is_bodyless()
+                || mfd.blocks.is_empty()
+            {
+                continue;
+            }
+            let short = short_static_member_name(sym_str(module, mfd.name));
+            if short.is_empty()
+                || short.starts_with("%%")
+                || matches!(
+                    short,
+                    "<ctor>" | "_ctor_" | "constructor" | "__updateStruct" | "__toRecord"
+                )
+            {
+                continue;
+            }
+            let list = methods.entry(short.to_owned()).or_default();
+            if !list.contains(&mfid) {
+                list.push(mfid);
+            }
+        }
+
+        let cid = ClassId::new(ci as u32);
+        let inferred_kind = classify_static_super_chain(module, links, cid)
+            .or_else(|| classify_static_view_annotations(module, cls))
+            .or_else(|| {
+                let peeled =
+                    OhmUrl::peel_ohmurl_path(OhmUrl::strip_descriptor(desc)).replace('.', "/");
+                let in_manifest = manifest_entries.iter().any(|e| {
+                    desc.contains(e.as_str())
+                        || peeled.contains(e.as_str())
+                        || (!leaf.is_empty() && e.rsplit('/').next().is_some_and(|el| el == leaf))
+                });
+                infer_kind_from_methods(module, &methods, in_manifest, false)
+            });
+
+        if let Some(kind) = inferred_kind {
+            out.push(DiscoveredComponent {
+                class_id: cid,
+                ctor,
+                kind,
+                methods,
+            });
+        }
+    }
+}
+
+fn classify_static_super_chain(
+    module: &Module,
+    links: &ModuleLinkTable,
+    start_cid: ClassId,
+) -> Option<OhosComponentKind> {
+    let mut work: Vec<ClassId> = Vec::new();
+    let mut visited: BTreeSet<ClassId> = BTreeSet::new();
+    visited.insert(start_cid);
+    if let Some(cls) = module.class(start_cid) {
+        for &icid in cls.interfaces.iter().rev() {
+            work.push(icid);
+        }
+        if let Some(scid) = cls.super_class {
+            work.push(scid);
+        }
+    }
+
+    while let Some(cur_cid) = work.pop() {
+        if !visited.insert(cur_cid) || visited.len() > 64 {
+            continue;
+        }
+        let Some(scls) = module.class(cur_cid) else {
+            continue;
+        };
+        let sdesc = sym_str(module, scls.descriptor);
+        let sname = sym_str(module, scls.name);
+        for cand in [static_descriptor_leaf(sdesc), static_descriptor_leaf(sname)] {
+            if !cand.is_empty()
+                && let Some(kind) = classify_base_class_name(cand)
+            {
+                return Some(kind);
+            }
+        }
+        for &icid in scls.interfaces.iter().rev() {
+            if !visited.contains(&icid) {
+                work.push(icid);
+            }
+        }
+        if let Some(next_sup) = scls.super_class {
+            if !visited.contains(&next_sup) {
+                work.push(next_sup);
+            }
+        } else if scls.is_external()
+            && !sdesc.is_empty()
+            && let Some(def_cid) = links.static_class_by_descriptor(sdesc)
+            && !visited.contains(&def_cid)
+        {
+            work.push(def_cid);
+        }
+    }
+    None
+}
+
+fn classify_static_view_annotations(module: &Module, cls: &ClassData) -> Option<OhosComponentKind> {
+    for ann in &cls.annotations {
+        let Some(acls) = module.class(ann.class) else {
+            continue;
+        };
+        let adesc = sym_str(module, acls.descriptor);
+        let aname = sym_str(module, acls.name);
+        let raw_leaf = {
+            let l = static_descriptor_leaf(adesc);
+            if l.is_empty() {
+                static_descriptor_leaf(aname)
+            } else {
+                l
+            }
+        };
+        let clean = raw_leaf.strip_suffix("Annotation").unwrap_or(raw_leaf);
+        if matches!(
+            clean,
+            "Entry"
+                | "Component"
+                | "ComponentV2"
+                | "CustomDialog"
+                | "Reusable"
+                | "ReusableV2"
+                | "__ReusableV2_Inner_Decorator__"
+        ) {
+            return Some(OhosComponentKind::ArkUiView);
+        }
+    }
+    None
 }
 
 fn collect_member_methods(module: &Module, members: ConstId) -> BTreeMap<String, Vec<FuncId>> {
@@ -347,11 +584,17 @@ fn classify_heritage(
 fn classify_base_class_name(name: &str) -> Option<OhosComponentKind> {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     if crate::generated::arkui_tables::classify_arkui_view_base(leaf).is_some()
-        || leaf == "CustomComponent"
+        || matches!(
+            leaf,
+            "CustomComponent" | "CustomComponentV2" | "BaseCustomDialog"
+        )
     {
         return Some(OhosComponentKind::ArkUiView);
     }
-    if matches!(leaf, "UIAbility" | "Ability" | "AbilityStage") {
+    if matches!(
+        leaf,
+        "UIAbility" | "Ability" | "AbilityStage" | "EmbeddableUIAbility"
+    ) {
         return Some(OhosComponentKind::Ability);
     }
     if leaf.ends_with("ExtensionAbility") || leaf == "DataShareExtAbility" {
@@ -520,6 +763,11 @@ fn infer_kind_from_methods(
                 .values()
                 .flatten()
                 .any(|&mfid| func_calls_observe(module, mfid)))
+    {
+        return Some(OhosComponentKind::ArkUiView);
+    }
+    if methods.contains_key("__initializeStruct")
+        && (methods.contains_key("_build") || methods.contains_key("build"))
     {
         return Some(OhosComponentKind::ArkUiView);
     }

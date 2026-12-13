@@ -180,6 +180,125 @@ pub trait DecompileExtension: std::fmt::Debug + Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Whether forensic emission mode is active (`Dialect::StaticArkTS` retains
+    /// compiler-synthesized `__partial_*` classes and internal runtime
+    /// annotations instead of suppressing them for recompilation).
+    fn forensic_mode(&self) -> bool {
+        false
+    }
+
+    /// Whether this extension provides framework/component syntax sugar (as
+    /// opposed to an internal options wrapper such as [`EmitOptions::with_forensic`]).
+    fn is_sugar_extension(&self) -> bool {
+        true
+    }
+
+    /// Unwrap an internal forensic wrapper back to its underlying extension,
+    /// returning `None` for non-wrapper extensions.
+    #[doc(hidden)]
+    fn unwrap_forensic_inner(&self) -> Option<Option<std::sync::Arc<dyn DecompileExtension>>> {
+        None
+    }
+}
+
+struct ForensicExtensionWrapper {
+    inner: Option<std::sync::Arc<dyn DecompileExtension>>,
+}
+
+impl std::fmt::Debug for ForensicExtensionWrapper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForensicExtensionWrapper")
+            .field("has_inner", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl DecompileExtension for ForensicExtensionWrapper {
+    fn default_split_ext(&self) -> Option<&'static str> {
+        self.inner
+            .as_deref()
+            .and_then(DecompileExtension::default_split_ext)
+    }
+
+    fn suppress_split_preamble(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(DecompileExtension::suppress_split_preamble)
+    }
+
+    fn suppress_elided_comments(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(DecompileExtension::suppress_elided_comments)
+    }
+
+    fn retain_inline_prepared(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(DecompileExtension::retain_inline_prepared)
+    }
+
+    fn main_suppressed_let_names(&self, pre: &PreparedFunc) -> BTreeSet<String> {
+        self.inner
+            .as_deref()
+            .map(|e| e.main_suppressed_let_names(pre))
+            .unwrap_or_default()
+    }
+
+    fn precompute_components(&self, em: &mut Emitter<'_>, func: FuncId) {
+        if let Some(e) = self.inner.as_deref() {
+            e.precompute_components(em, func);
+        }
+    }
+
+    fn try_emit_module_init(&self, em: &mut Emitter<'_>, func: FuncId, out: &mut String) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|e| e.try_emit_module_init(em, func, out))
+    }
+
+    fn try_emit_top_level_func(
+        &self,
+        em: &mut Emitter<'_>,
+        func: FuncId,
+        out: &mut String,
+    ) -> Option<(String, String)> {
+        self.inner
+            .as_deref()
+            .and_then(|e| e.try_emit_top_level_func(em, func, out))
+    }
+
+    fn suppress_static_class(&self, module: &erek_ir::Module, class_id: erek_ir::ClassId) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|e| e.suppress_static_class(module, class_id))
+    }
+
+    fn try_emit_static_class(
+        &self,
+        em: &mut Emitter<'_>,
+        class_id: erek_ir::ClassId,
+        out: &mut String,
+    ) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|e| e.try_emit_static_class(em, class_id, out))
+    }
+
+    fn forensic_mode(&self) -> bool {
+        true
+    }
+
+    fn is_sugar_extension(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(DecompileExtension::is_sugar_extension)
+    }
+
+    fn unwrap_forensic_inner(&self) -> Option<Option<std::sync::Arc<dyn DecompileExtension>>> {
+        Some(self.inner.clone())
+    }
 }
 
 /// Emitter options.
@@ -218,6 +337,45 @@ pub struct EmitOptions {
     /// Optional logical record-path restoration map for `--split-modules`
     /// (`None` keeps normalized container paths unchanged).
     pub record_path_map: Option<std::sync::Arc<crate::split::RecordPathMap>>,
+}
+
+impl EmitOptions {
+    /// Configure forensic emission mode (`true` retains compiler-synthesized
+    /// `Dialect::StaticArkTS` `__partial_*` classes and internal annotations;
+    /// `false` suppresses them for clean ArkTS 1.2 recompilation).
+    #[must_use]
+    pub fn with_forensic(mut self, forensic: bool) -> Self {
+        if forensic {
+            if !self.is_forensic() {
+                self.extension = Some(std::sync::Arc::new(ForensicExtensionWrapper {
+                    inner: self.extension.take(),
+                }));
+            }
+        } else {
+            while let Some(inner) = self
+                .extension
+                .as_deref()
+                .and_then(DecompileExtension::unwrap_forensic_inner)
+            {
+                self.extension = inner;
+            }
+        }
+        self
+    }
+
+    /// Whether forensic emission mode is active on these options.
+    #[must_use]
+    pub fn is_forensic(&self) -> bool {
+        self.extension
+            .as_deref()
+            .is_some_and(DecompileExtension::forensic_mode)
+    }
+
+    pub(crate) fn has_sugar_extension(&self) -> bool {
+        self.extension
+            .as_deref()
+            .is_some_and(DecompileExtension::is_sugar_extension)
+    }
 }
 
 /// Emission counters (the corpus gate prints them verbatim).
@@ -530,8 +688,8 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     let mut suppressed_lets = BTreeSet::new();
     let mut unwrapped_inits = BTreeSet::new();
     let mut pre_prepared_inits: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
-    let enum_enabled = opts.ts || opts.extension.is_some();
-    let ext_unwraps_init = !opts.call_entry && opts.extension.is_some();
+    let enum_enabled = opts.ts || opts.has_sugar_extension();
+    let ext_unwraps_init = !opts.call_entry && opts.has_sugar_extension();
     if ext_unwraps_init || (enum_enabled && !local_slots.is_empty()) {
         let init_funcs: Vec<FuncId> = top_funcs
             .iter()
@@ -696,7 +854,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             &index.const_method_refs,
             &mut reused_batch,
         );
-        if opts.ts || opts.extension.is_some() {
+        if opts.ts || opts.has_sugar_extension() {
             em.ts_enums
                 .extend(crate::ts_enum::desugar_ts_enums_in_batch(
                     module,
@@ -708,7 +866,9 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
 
         for &f in chunk {
             fn_buf.clear();
-            if let Some(ext) = opts.extension.as_deref() {
+            if opts.has_sugar_extension()
+                && let Some(ext) = opts.extension.as_deref()
+            {
                 ext.precompute_components(&mut em, f);
             }
             let is_module_init = module.func(f).is_some_and(|fd| {
@@ -716,6 +876,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             });
             if !opts.call_entry
                 && is_module_init
+                && opts.has_sugar_extension()
                 && opts
                     .extension
                     .as_deref()
@@ -732,7 +893,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
             if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                 entry_call = Some(emitted.0);
             }
-            if opts.extension.is_some() {
+            if opts.has_sugar_extension() {
                 em.sugar_components.clear();
             }
             out.write_all(fn_buf.as_bytes())?;
@@ -1440,10 +1601,10 @@ pub struct Emitter<'m> {
     /// renderings without mutual call-graph cycles.
     pub(crate) sugar_components: HashMap<(FuncId, String), (String, DecompileStats, bool)>,
     /// Recovered TypeScript `enum` declarations keyed by their consumed IIFE
-    /// helper [`FuncId`] (populated only when `opts.ts || opts.extension.is_some()`).
+    /// helper [`FuncId`] (populated only when `opts.ts || opts.has_sugar_extension()`).
     pub(crate) ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl>,
     /// Active function-scope TypeScript `@Decorator` attachments keyed by class
-    /// name (populated only when `opts.ts && opts.extension.is_none()`).
+    /// name (populated only when `opts.ts && !opts.has_sugar_extension()`).
     pub(crate) active_ts_decorators: BTreeMap<String, crate::decorators::ClassDecorators>,
     /// Optional per-record `require(...)` specifier rewrite context active
     /// during `--split-modules` emission (`None` in single-file mode).

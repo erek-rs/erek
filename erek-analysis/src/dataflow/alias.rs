@@ -252,6 +252,13 @@ enum QueryTask {
         pending: VecDeque<(FuncId, ValueId)>,
         acc: QueryAnswer,
     },
+    /// Static `Op::CheckCast` narrowing: filter any static `Op::NewObject` /
+    /// `Op::NewArray` allocation sites in the child answer to subtypes of
+    /// `target`, retaining dynamic sites conservatively (`#67`).
+    CheckCast {
+        key: QueryKey,
+        target: erek_ir::ClassId,
+    },
     /// Balanced-parameter resume: the bind child ran with `call` popped
     /// off `ctx`; restore it and fold the answer.
     ParamBal { key: QueryKey, call: InstId },
@@ -393,7 +400,11 @@ impl<'m> Rung1AliasOracle<'m> {
                         *slot = Some(func);
                     }
                     match &inst.op {
-                        Op::Return { value: Some(v) } => returns.push(*v),
+                        Op::Return { value: Some(v) }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Resolve,
+                            arg: Some(v),
+                        } => returns.push(*v),
                         Op::Return { value: None } => {
                             has_void_return.insert(func);
                         }
@@ -609,6 +620,24 @@ impl<'m> Rung1AliasOracle<'m> {
                         }
                     }
                 }
+                QueryTask::CheckCast { key, target } => {
+                    let mut ans = results.pop().unwrap_or_else(QueryAnswer::unknown);
+                    let filtered: Vec<InstId> = ans
+                        .sites
+                        .iter()
+                        .filter(|&site| match self.module.inst(site).map(|i| &i.op) {
+                            Some(
+                                Op::NewObject { class: scid }
+                                | Op::NewArray {
+                                    array_class: scid, ..
+                                },
+                            ) => crate::callgraph::is_static_subtype_of(self.module, *scid, target),
+                            _ => true,
+                        })
+                        .collect();
+                    ans.sites = AllocSiteSet::from_sorted_unique(&filtered);
+                    self.finish_query(key, ans, &mut results);
+                }
                 QueryTask::ParamBal { key, call } => {
                     ctx.push(call);
                     let ans = results.pop().unwrap_or_else(QueryAnswer::unknown);
@@ -677,10 +706,35 @@ impl<'m> Rung1AliasOracle<'m> {
                 )
             }
             ValueDef::Inst(iid) => match self.module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src }) => {
+                Some(Op::Mov { src } | Op::EtsNullCheck { val: src }) => {
                     stack.push(QueryTask::Leave { key });
                     stack.push(QueryTask::Enter { value: *src, func });
                 }
+                Some(Op::EtsAsyncOp {
+                    kind:
+                        erek_ir::op::EtsAsyncKind::Await
+                        | erek_ir::op::EtsAsyncKind::Unpack
+                        | erek_ir::op::EtsAsyncKind::Resolve,
+                    arg: Some(src),
+                }) => {
+                    stack.push(QueryTask::Leave { key });
+                    stack.push(QueryTask::Enter { value: *src, func });
+                }
+                Some(Op::CheckCast { val, target, .. }) => {
+                    stack.push(QueryTask::CheckCast {
+                        key,
+                        target: *target,
+                    });
+                    stack.push(QueryTask::Enter { value: *val, func });
+                }
+                Some(Op::EtsNullValue) => self.finish_query(
+                    key,
+                    QueryAnswer {
+                        may_be_non_object: true,
+                        ..QueryAnswer::default()
+                    },
+                    results,
+                ),
                 Some(Op::Phi { entries }) => {
                     let acc = QueryAnswer {
                         has_phi: true,
@@ -717,7 +771,12 @@ impl<'m> Rung1AliasOracle<'m> {
                         },
                         results,
                     ),
-                Some(Op::Call { .. }) => self.enter_call_result(key, iid, ctx, stack, results),
+                Some(
+                    Op::Call { .. }
+                    | Op::CallStatic { .. }
+                    | Op::CallVirt { .. }
+                    | Op::EtsCallByName { .. },
+                ) => self.enter_call_result(key, iid, ctx, stack, results),
                 Some(Op::LoadModuleVar { index, kind }) => {
                     let Some(cid) = self.links.func_class(func) else {
                         return self.finish_query(key, QueryAnswer::unknown(), results);
@@ -838,7 +897,7 @@ impl<'m> Rung1AliasOracle<'m> {
                 acc.union_with(&QueryAnswer::unknown());
                 continue;
             };
-            if fd.is_external || fd.blocks.is_empty() {
+            if fd.is_bodyless() || fd.blocks.is_empty() {
                 // Native/bodyless callees: the result's provenance is
                 // opaque (a native may allocate anything).
                 acc.union_with(&QueryAnswer::unknown());
@@ -986,12 +1045,6 @@ impl<'m> Rung1AliasOracle<'m> {
     /// context the caller passes — the machine's `ctx` discipline carries
     /// it).
     fn bind_at_call_plan(&self, func: FuncId, param: ValueId, call: InstId) -> Bind {
-        let Some(slots) = frame_slots_of(self.module, func) else {
-            // No reliable slot model: the conservative answer (taint's
-            // ParamBinding::OverApproxAll analogue) is "could be
-            // anything" for a points-to query.
-            return Bind::Leaf(QueryAnswer::unknown());
-        };
         let Some(fd) = self.module.func(func) else {
             return Bind::Leaf(QueryAnswer::unknown());
         };
@@ -1001,6 +1054,121 @@ impl<'m> Rung1AliasOracle<'m> {
         let Some(call_inst) = self.module.inst(call) else {
             return Bind::Leaf(QueryAnswer::unknown());
         };
+        let Some(caller) = self.func_of_inst(call) else {
+            return Bind::Leaf(QueryAnswer::unknown());
+        };
+        match &call_inst.op {
+            Op::CallStatic { args, .. } => {
+                return match fd.dialect {
+                    erek_ir::Dialect::StaticArkTS => {
+                        // `args` includes `this` at `args[0]` when callee has `FrameSlots::STATIC_INSTANCE`
+                        // (`<ctor>` / `super`), and has no `this` when callee is `Modifiers::STATIC`
+                        // (`FrameSlots::NONE`), so `fd.params[pos]` maps 1-to-1 to `args.get(pos)`.
+                        match args.get(pos) {
+                            Some(&a) => Bind::Resolve {
+                                value: a,
+                                func: caller,
+                            },
+                            None => Bind::Leaf(QueryAnswer {
+                                may_be_non_object: true,
+                                ..QueryAnswer::default()
+                            }),
+                        }
+                    }
+                    erek_ir::Dialect::DynamicEcma => {
+                        match crate::dataflow::param_binding(self.module, func) {
+                            crate::dataflow::ParamBinding::Precise { formal_base, .. } => {
+                                if pos < formal_base {
+                                    Bind::Leaf(QueryAnswer {
+                                        may_be_non_object: true,
+                                        ..QueryAnswer::default()
+                                    })
+                                } else {
+                                    match args.get(pos - formal_base) {
+                                        Some(&a) => Bind::Resolve {
+                                            value: a,
+                                            func: caller,
+                                        },
+                                        None => Bind::Leaf(QueryAnswer {
+                                            may_be_non_object: true,
+                                            ..QueryAnswer::default()
+                                        }),
+                                    }
+                                }
+                            }
+                            crate::dataflow::ParamBinding::OverApproxAll => {
+                                Bind::Leaf(QueryAnswer::unknown())
+                            }
+                        }
+                    }
+                };
+            }
+            Op::CallVirt { receiver, args, .. } | Op::EtsCallByName { receiver, args, .. } => {
+                return match fd.dialect {
+                    erek_ir::Dialect::StaticArkTS => {
+                        if pos == 0 {
+                            Bind::Resolve {
+                                value: *receiver,
+                                func: caller,
+                            }
+                        } else {
+                            match args.get(pos - 1) {
+                                Some(&a) => Bind::Resolve {
+                                    value: a,
+                                    func: caller,
+                                },
+                                None => Bind::Leaf(QueryAnswer {
+                                    may_be_non_object: true,
+                                    ..QueryAnswer::default()
+                                }),
+                            }
+                        }
+                    }
+                    erek_ir::Dialect::DynamicEcma => {
+                        match crate::dataflow::param_binding(self.module, func) {
+                            crate::dataflow::ParamBinding::Precise {
+                                this_slot,
+                                formal_base,
+                            } => {
+                                if Some(pos) == this_slot {
+                                    Bind::Resolve {
+                                        value: *receiver,
+                                        func: caller,
+                                    }
+                                } else if pos < formal_base {
+                                    Bind::Leaf(QueryAnswer {
+                                        may_be_non_object: true,
+                                        ..QueryAnswer::default()
+                                    })
+                                } else {
+                                    match args.get(pos - formal_base) {
+                                        Some(&a) => Bind::Resolve {
+                                            value: a,
+                                            func: caller,
+                                        },
+                                        None => Bind::Leaf(QueryAnswer {
+                                            may_be_non_object: true,
+                                            ..QueryAnswer::default()
+                                        }),
+                                    }
+                                }
+                            }
+                            crate::dataflow::ParamBinding::OverApproxAll => {
+                                Bind::Leaf(QueryAnswer::unknown())
+                            }
+                        }
+                    }
+                };
+            }
+            Op::Call { .. } => {}
+            _ => return Bind::Leaf(QueryAnswer::unknown()),
+        }
+        let Some(slots) = frame_slots_of(self.module, func) else {
+            // No reliable slot model: the conservative answer (taint's
+            // ParamBinding::OverApproxAll analogue) is "could be
+            // anything" for a points-to query.
+            return Bind::Leaf(QueryAnswer::unknown());
+        };
         let Op::Call {
             callee,
             this,
@@ -1008,9 +1176,6 @@ impl<'m> Rung1AliasOracle<'m> {
             kind,
         } = &call_inst.op
         else {
-            return Bind::Leaf(QueryAnswer::unknown());
-        };
-        let Some(caller) = self.func_of_inst(call) else {
             return Bind::Leaf(QueryAnswer::unknown());
         };
         let implicit = slots.implicit_count();

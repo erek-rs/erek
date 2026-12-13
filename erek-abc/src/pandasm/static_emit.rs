@@ -15,15 +15,13 @@ use crate::isa::{
     StaticBytecodeFlags, StaticEntityKind, StaticOperand,
 };
 use crate::model::{
-    Class, Field, FieldIdx, FieldValue, File, LiteralArrayIdx, LiteralValue, Method, MethodBody,
-    MethodIdx, StaticEntityRef,
+    Annotation, AnnotationValue, Annotations, Class, Field, FieldIdx, FieldValue, File,
+    LiteralArrayIdx, LiteralValue, Method, MethodBody, MethodIdx, StaticEntityRef,
 };
-use crate::types::{AccessFlags, HasAccessFlags, SourceLang, Type};
+use crate::string_pool::{StaticAnnBucket, StaticAnnKey, StaticAnnOwner};
+use crate::types::{AccessFlags, AnnotationValueType, HasAccessFlags, SourceLang, Type};
 
-use super::{
-    alloc_label, file_name_by_path, format_g6, format_scientific6, record_pandasm_name,
-    string_bytes, type_pandasm_name, write_exact_f32, write_exact_f64,
-};
+use super::{alloc_label, file_name_by_path, format_g6, string_bytes};
 
 const MAX_STATIC_LITERAL_STEPS: usize = 65_536;
 
@@ -32,6 +30,204 @@ const MAX_STATIC_LITERAL_STEPS: usize = 65_536;
 #[inline]
 fn is_static_system_type(record_name: &[u8]) -> bool {
     record_name.ends_with(b"]") || record_name.starts_with(b"{") || record_name == b"_GLOBAL"
+}
+
+fn static_prim_descriptor_name(b: u8) -> Option<&'static [u8]> {
+    match b {
+        b'Z' => Some(b"u1"),
+        b'B' => Some(b"i8"),
+        b'H' => Some(b"u8"),
+        b'S' => Some(b"i16"),
+        b'C' => Some(b"u16"),
+        b'I' => Some(b"i32"),
+        b'U' => Some(b"u32"),
+        b'F' => Some(b"f32"),
+        b'D' => Some(b"f64"),
+        b'J' => Some(b"i64"),
+        b'Q' => Some(b"u64"),
+        b'V' => Some(b"void"),
+        b'A' => Some(b"any"),
+        _ => None,
+    }
+}
+
+/// Iteratively demangle a `static_core` class/type descriptor (including
+/// arbitrarily nested ArkTS 1.2 canonical union descriptors `{U...}` /
+/// `L{U...};` and array ranks `[...`) into `pandasm` type syntax without
+/// recursion.
+fn static_record_pandasm_name(descriptor: &[u8]) -> Vec<u8> {
+    struct UnionFrame {
+        rank: usize,
+        has_trailing_semi: bool,
+        need_comma: bool,
+    }
+
+    if descriptor.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(descriptor.len());
+    let mut union_stack: Vec<UnionFrame> = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < descriptor.len() {
+        if !union_stack.is_empty() && descriptor[pos] == b'}' {
+            let Some(frame) = union_stack.pop() else {
+                break;
+            };
+            pos += 1;
+            if frame.has_trailing_semi && descriptor.get(pos) == Some(&b';') {
+                pos += 1;
+            }
+            out.push(b'}');
+            for _ in 0..frame.rank {
+                out.extend_from_slice(b"[]");
+            }
+            if union_stack.is_empty() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(top) = union_stack.last_mut() {
+            if top.need_comma {
+                out.push(b',');
+            } else {
+                top.need_comma = true;
+            }
+        }
+
+        let mut rank = 0usize;
+        while descriptor.get(pos) == Some(&b'[') {
+            rank += 1;
+            pos += 1;
+        }
+
+        if descriptor.get(pos..pos.saturating_add(3)) == Some(b"L{U") {
+            pos += 3;
+            out.extend_from_slice(b"{U");
+            union_stack.push(UnionFrame {
+                rank,
+                has_trailing_semi: true,
+                need_comma: false,
+            });
+            continue;
+        }
+        if descriptor.get(pos..pos.saturating_add(2)) == Some(b"{U") {
+            pos += 2;
+            out.extend_from_slice(b"{U");
+            union_stack.push(UnionFrame {
+                rank,
+                has_trailing_semi: false,
+                need_comma: false,
+            });
+            continue;
+        }
+
+        if descriptor.get(pos) == Some(&b'L') {
+            pos += 1;
+            if union_stack.is_empty() {
+                // Top-level `L...;` descriptor (drop trailing `;` if present).
+                let rem = &descriptor[pos..];
+                let end = rem
+                    .strip_suffix(b";")
+                    .map_or(rem.len(), |stripped| stripped.len());
+                for &ch in &rem[..end] {
+                    out.push(if ch == b'/' { b'.' } else { ch });
+                }
+                pos = descriptor.len();
+            } else {
+                while pos < descriptor.len() && descriptor[pos] != b';' && descriptor[pos] != b'}' {
+                    let ch = descriptor[pos];
+                    out.push(if ch == b'/' { b'.' } else { ch });
+                    pos += 1;
+                }
+                if descriptor.get(pos) == Some(&b';') {
+                    pos += 1;
+                }
+            }
+            for _ in 0..rank {
+                out.extend_from_slice(b"[]");
+            }
+        } else if let Some(&b) = descriptor.get(pos)
+            && let Some(prim) = static_prim_descriptor_name(b)
+            && (!union_stack.is_empty() || rank > 0 || pos + 1 == descriptor.len())
+        {
+            pos += 1;
+            out.extend_from_slice(prim);
+            for _ in 0..rank {
+                out.extend_from_slice(b"[]");
+            }
+        } else {
+            // Bare non-descriptor fallback (e.g. `_GLOBAL`):
+            while pos < descriptor.len() && (union_stack.is_empty() || descriptor[pos] != b'}') {
+                let ch = descriptor[pos];
+                out.push(if ch == b'/' { b'.' } else { ch });
+                pos += 1;
+            }
+            for _ in 0..rank {
+                out.extend_from_slice(b"[]");
+            }
+        }
+
+        if union_stack.is_empty() {
+            break;
+        }
+    }
+
+    while let Some(frame) = union_stack.pop() {
+        out.push(b'}');
+        for _ in 0..frame.rank {
+            out.extend_from_slice(b"[]");
+        }
+    }
+
+    out
+}
+
+/// Escape C single-character sequences matching `static_core`'s
+/// `pandasm` string literal printer (`\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r`,
+/// `\'`, `\?`, `\\`; double quotes `"` and non-ASCII MUTF-8 bytes pass raw).
+fn write_static_escaped_str(bytes: &[u8], out: &mut Vec<u8>) {
+    for &b in bytes {
+        match b {
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\'' => out.extend_from_slice(b"\\'"),
+            b'?' => out.extend_from_slice(b"\\?"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn static_ann_array_component_type(tag: u8) -> Option<&'static str> {
+    use AnnotationValueType as AVT;
+    match AVT::try_from(tag).ok()? {
+        AVT::Array => None,
+        AVT::ArrayU1 => Some("u1"),
+        AVT::ArrayI8 => Some("i8"),
+        AVT::ArrayU8 => Some("u8"),
+        AVT::ArrayI16 => Some("i16"),
+        AVT::ArrayU16 => Some("u16"),
+        AVT::ArrayI32 => Some("i32"),
+        AVT::ArrayU32 => Some("u32"),
+        AVT::ArrayI64 => Some("i64"),
+        AVT::ArrayU64 => Some("u64"),
+        AVT::ArrayF32 => Some("f32"),
+        AVT::ArrayF64 => Some("f64"),
+        AVT::ArrayString => Some("string"),
+        AVT::ArrayRecord => Some("record"),
+        AVT::ArrayMethod => Some("method"),
+        AVT::ArrayEnum => Some("enum"),
+        AVT::ArrayAnnotation => Some("annotation"),
+        _ => None,
+    }
 }
 
 fn static_language_directive(file: &File) -> &'static str {
@@ -109,6 +305,7 @@ struct StaticEmitter<'f> {
     methods: Vec<(StringId, &'f Class, &'f Method)>,
     fields: Vec<(StringId, &'f Class, &'f Field)>,
     string_type_name: String,
+    is_ets_lang: bool,
 }
 
 impl<'f> StaticEmitter<'f> {
@@ -120,7 +317,8 @@ impl<'f> StaticEmitter<'f> {
             .flat_map(|(&desc, cls)| cls.fields.iter().map(move |fl| (desc, cls, fl)))
             .collect();
         let lang = static_language_directive(file);
-        let string_type_name = if lang == STATIC_ETS_DIRECTIVE_NAME {
+        let is_ets_lang = lang == STATIC_ETS_DIRECTIVE_NAME;
+        let string_type_name = if is_ets_lang {
             "std.core.String".to_owned()
         } else {
             "panda.String".to_owned()
@@ -130,6 +328,7 @@ impl<'f> StaticEmitter<'f> {
             methods,
             fields,
             string_type_name,
+            is_ets_lang,
         }
     }
 
@@ -140,7 +339,26 @@ impl<'f> StaticEmitter<'f> {
 
     #[inline]
     fn class_name(&self, desc: StringId) -> Vec<u8> {
-        record_pandasm_name(&self.str_bytes(desc))
+        static_record_pandasm_name(&self.str_bytes(desc))
+    }
+
+    fn type_name_bytes(&self, ty: &Type) -> Vec<u8> {
+        match ty {
+            Type::Void => b"void".to_vec(),
+            Type::Bool => b"u1".to_vec(),
+            Type::I8 => b"i8".to_vec(),
+            Type::U8 => b"u8".to_vec(),
+            Type::I16 => b"i16".to_vec(),
+            Type::U16 => b"u16".to_vec(),
+            Type::I32 => b"i32".to_vec(),
+            Type::U32 => b"u32".to_vec(),
+            Type::F32 => b"f32".to_vec(),
+            Type::F64 => b"f64".to_vec(),
+            Type::I64 => b"i64".to_vec(),
+            Type::U64 => b"u64".to_vec(),
+            Type::Tagged => b"any".to_vec(),
+            Type::Reference(sid) => self.class_name(*sid),
+        }
     }
 
     fn full_member_name(&self, owner_desc: StringId, member_raw: &[u8]) -> Vec<u8> {
@@ -171,9 +389,12 @@ impl<'f> StaticEmitter<'f> {
             params.push(self.class_name(class.descriptor));
         }
         for arg_ty in &method.arg_types {
-            params.push(type_pandasm_name(self.file, arg_ty).into_bytes());
+            params.push(self.type_name_bytes(arg_ty));
         }
-        let return_type = type_pandasm_name(self.file, &method.return_type.unwrap_or(Type::Void));
+        let return_type = String::from_utf8_lossy(
+            &self.type_name_bytes(&method.return_type.unwrap_or(Type::Void)),
+        )
+        .into_owned();
 
         StaticFnHeader {
             full_name,
@@ -209,20 +430,25 @@ impl<'f> StaticEmitter<'f> {
         write!(out, "# source binary: {source_name}\n\n")?;
         writeln!(out, ".language {}\n", static_language_directive(self.file))?;
 
-        // 1. LITERALS (`.array array_<idx> ...`)
-        out.write_all(b"# ====================\n# LITERALS\n\n")?;
-        let mut scratch = Vec::new();
+        // 1. LITERALS (`.array array_<idx> ...`, sorted lexicographically by key
+        //    matching `std::map<std::string, pandasm::LiteralArray>`)
+        let mut literal_entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for (idx, la) in self.file.literal_arrays.iter().enumerate() {
-            scratch.clear();
-            self.emit_literal_array(idx, &la.values, &mut scratch);
-            if !scratch.is_empty() {
-                out.write_all(&scratch)?;
+            let mut buf = Vec::new();
+            self.emit_literal_array(idx, &la.values, &mut buf);
+            if !buf.is_empty() {
+                literal_entries.insert(idx.to_string(), buf);
             }
         }
-        out.write_all(b"\n")?;
+        for rendered in literal_entries.values() {
+            out.write_all(rendered)?;
+        }
+        if !literal_entries.is_empty() {
+            out.write_all(b"\n")?;
+        }
+        let mut scratch = Vec::new();
 
         // 2. RECORDS (`.record ...`, sorted deterministically by demangled record name)
-        out.write_all(b"# ====================\n# RECORDS\n\n")?;
         let mut records: BTreeMap<Vec<u8>, (StringId, &'f Class)> = BTreeMap::new();
         let mut static_fns: BTreeMap<Vec<u8>, (StringId, &'f Class, &'f Method)> = BTreeMap::new();
         let mut instance_fns: BTreeMap<Vec<u8>, (StringId, &'f Class, &'f Method)> =
@@ -236,7 +462,7 @@ impl<'f> StaticEmitter<'f> {
             .collect();
         sorted_classes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for (_, desc, cls) in sorted_classes {
+        for &(_, desc, cls) in &sorted_classes {
             let rec_name = self.class_name(desc);
             if !is_static_system_type(&rec_name) {
                 records.entry(rec_name).or_insert((desc, cls));
@@ -252,16 +478,52 @@ impl<'f> StaticEmitter<'f> {
             }
         }
 
-        for (rec_name, &(_desc, cls)) in &records {
+        // Collect first-seen instruction walk order for external `FieldIdx`s so
+        // foreign `.record <external> { ... }` field lists match `ark_disasm`'s
+        // on-demand `GetFieldId` insertion order.
+        let mut ext_field_first_seen: HashSet<usize> = HashSet::new();
+        let mut ext_fields_by_owner: BTreeMap<StringId, Vec<&'f Field>> = BTreeMap::new();
+        for &(_, _, cls) in &sorted_classes {
+            if cls.is_external {
+                continue;
+            }
+            for method in &cls.methods {
+                let Some(body) = &method.body else {
+                    continue;
+                };
+                let Some(ents) = body.static_entities() else {
+                    continue;
+                };
+                for bc in body.static_bytecodes().iter() {
+                    let (ops, len) = bc.entity_operands_inline();
+                    for &(kind, id) in &ops[..len] {
+                        if kind == StaticEntityKind::FieldId
+                            && let Some(&StaticEntityRef::Field(fidx)) = ents.get(&(kind, id.0))
+                            && let Some(&(f_owner, f_cls, fl)) = self.fields.get(fidx.index())
+                            && f_cls.is_external
+                            && ext_field_first_seen.insert(fidx.index())
+                        {
+                            ext_fields_by_owner.entry(f_owner).or_default().push(fl);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (rec_name, &(desc, cls)) in &records {
             scratch.clear();
-            self.emit_record(rec_name, cls, &mut scratch);
+            self.emit_record(
+                rec_name,
+                cls,
+                ext_fields_by_owner.get(&desc).map(Vec::as_slice),
+                &mut scratch,
+            );
             if !scratch.is_empty() {
                 out.write_all(&scratch)?;
             }
         }
 
         // 3. METHODS (`.function ...`, static functions then instance functions)
-        out.write_all(b"# ====================\n# METHODS\n\n")?;
         let mut insn_buf = Vec::new();
         let mut insn_ranges = Vec::new();
         for &(desc, cls, method) in static_fns.values().chain(instance_fns.values()) {
@@ -363,7 +625,7 @@ impl<'f> StaticEmitter<'f> {
                     let _ = write!(out, ".array array_{idx} f32 {} {{", elems.len());
                     for &x in elems {
                         out.push(b' ');
-                        write_exact_f32(x, out);
+                        out.extend_from_slice(format_g6(f64::from(x)).as_bytes());
                     }
                     out.extend_from_slice(b" }\n");
                     return;
@@ -372,7 +634,7 @@ impl<'f> StaticEmitter<'f> {
                     let _ = write!(out, ".array array_{idx} f64 {} {{", elems.len());
                     for &x in elems {
                         out.push(b' ');
-                        write_exact_f64(x, out);
+                        out.extend_from_slice(format_g6(x).as_bytes());
                     }
                     out.extend_from_slice(b" }\n");
                     return;
@@ -386,7 +648,7 @@ impl<'f> StaticEmitter<'f> {
                     );
                     for &sid in elems {
                         out.extend_from_slice(b" \"");
-                        out.extend_from_slice(&self.str_bytes(sid));
+                        write_static_escaped_str(&self.str_bytes(sid), out);
                         out.push(b'"');
                     }
                     out.extend_from_slice(b" }\n");
@@ -426,7 +688,7 @@ impl<'f> StaticEmitter<'f> {
                 }
                 LiteralValue::String(sid) | LiteralValue::EtsImplements(sid) => {
                     let _ = write!(out, "{} \"", self.string_type_name);
-                    out.extend_from_slice(&self.str_bytes(*sid));
+                    write_static_escaped_str(&self.str_bytes(*sid), out);
                     out.extend_from_slice(b"\"\n");
                 }
                 LiteralValue::Method(midx) => {
@@ -483,7 +745,13 @@ impl<'f> StaticEmitter<'f> {
         out.extend_from_slice(b"}\n");
     }
 
-    fn emit_record(&self, rec_name: &[u8], cls: &Class, out: &mut Vec<u8>) {
+    fn emit_record(
+        &self,
+        rec_name: &[u8],
+        cls: &Class,
+        seen_ext_fields: Option<&[&'f Field]>,
+        out: &mut Vec<u8>,
+    ) {
         out.extend_from_slice(b".record ");
         out.extend_from_slice(rec_name);
 
@@ -492,17 +760,17 @@ impl<'f> StaticEmitter<'f> {
             attrs.push(b"external".to_vec());
         } else {
             let flags = cls.access_flags;
-            if flags.contains(AccessFlags::INTERFACE) {
-                attrs.push(b"ets.interface".to_vec());
-            }
-            if flags.contains(AccessFlags::ABSTRACT) {
-                attrs.push(b"ets.abstract".to_vec());
-            }
             if flags.contains(AccessFlags::ANNOTATION) {
                 attrs.push(b"ets.annotation".to_vec());
             }
             if flags.contains(AccessFlags::ENUM) {
                 attrs.push(b"ets.enum".to_vec());
+            }
+            if flags.contains(AccessFlags::ABSTRACT) {
+                attrs.push(b"ets.abstract".to_vec());
+            }
+            if flags.contains(AccessFlags::INTERFACE) {
+                attrs.push(b"ets.interface".to_vec());
             }
             if flags.contains(AccessFlags::SYNTHETIC) {
                 attrs.push(b"ets.synthetic".to_vec());
@@ -510,14 +778,14 @@ impl<'f> StaticEmitter<'f> {
             if flags.contains(AccessFlags::FINAL) {
                 attrs.push(b"final".to_vec());
             }
-            if let Some(sup) = cls.super_class {
-                let mut a = b"ets.extends=".to_vec();
-                a.extend_from_slice(&self.class_name(sup));
-                attrs.push(a);
-            }
             for &iface in &cls.interfaces {
                 let mut a = b"ets.implements=".to_vec();
                 a.extend_from_slice(&self.class_name(iface));
+                attrs.push(a);
+            }
+            if let Some(sup) = cls.super_class {
+                let mut a = b"ets.extends=".to_vec();
+                a.extend_from_slice(&self.class_name(sup));
                 attrs.push(a);
             }
             if flags.contains(AccessFlags::PUBLIC) {
@@ -526,6 +794,13 @@ impl<'f> StaticEmitter<'f> {
                 attrs.push(b"access.record=protected".to_vec());
             } else if flags.contains(AccessFlags::PRIVATE) {
                 attrs.push(b"access.record=private".to_vec());
+            }
+            if self.is_ets_lang {
+                self.append_annotations_attrs(
+                    StaticAnnOwner::Class(cls.descriptor),
+                    &cls.annotations,
+                    &mut attrs,
+                );
             }
         }
 
@@ -546,9 +821,32 @@ impl<'f> StaticEmitter<'f> {
         }
 
         out.extend_from_slice(b" {\n");
-        for field in &cls.fields {
+        let ordered_ext_fields: Vec<&Field>;
+        let fields_iter: &[&Field] = if cls.is_external && cls.fields.len() > 1 {
+            let mut list: Vec<&Field> = Vec::with_capacity(cls.fields.len());
+            let mut included_ptrs: HashSet<usize> = HashSet::with_capacity(cls.fields.len());
+            if let Some(seen) = seen_ext_fields {
+                for &fl in seen {
+                    if included_ptrs.insert(std::ptr::from_ref(fl) as usize) {
+                        list.push(fl);
+                    }
+                }
+            }
+            for fl in &cls.fields {
+                if included_ptrs.insert(std::ptr::from_ref(fl) as usize) {
+                    list.push(fl);
+                }
+            }
+            ordered_ext_fields = list;
+            &ordered_ext_fields
+        } else {
+            ordered_ext_fields = cls.fields.iter().collect();
+            &ordered_ext_fields
+        };
+
+        for &field in fields_iter {
             out.push(b'\t');
-            out.extend_from_slice(type_pandasm_name(self.file, &field.field_type).as_bytes());
+            out.extend_from_slice(&self.type_name_bytes(&field.field_type));
             out.push(b' ');
             let fname = self.str_bytes(field.name);
             out.extend_from_slice(file_name_by_path(&fname));
@@ -562,38 +860,54 @@ impl<'f> StaticEmitter<'f> {
     }
 
     fn emit_field_attrs(&self, field: &Field, out: &mut Vec<u8>) {
-        let mut attrs: Vec<&str> = Vec::new();
+        let mut attrs: Vec<Vec<u8>> = Vec::new();
         let flags = field.access_flags;
-        if field.is_external {
-            attrs.push("external");
+        if flags.contains(AccessFlags::FINAL) {
+            attrs.push(b"final".to_vec());
         }
         if flags.contains(AccessFlags::STATIC) {
-            attrs.push("static");
+            attrs.push(b"static".to_vec());
         }
-        if flags.contains(AccessFlags::FINAL) {
-            attrs.push("final");
+        if field.is_external {
+            attrs.push(b"external".to_vec());
         }
         if flags.contains(AccessFlags::VOLATILE) {
-            attrs.push("volatile");
+            attrs.push(b"volatile".to_vec());
         }
         if flags.contains(AccessFlags::SYNTHETIC) {
-            attrs.push("ets.synthetic");
+            attrs.push(b"ets.synthetic".to_vec());
         }
         if flags.contains(AccessFlags::PUBLIC) {
-            attrs.push("access.field=public");
+            attrs.push(b"access.field=public".to_vec());
         } else if flags.contains(AccessFlags::PROTECTED) {
-            attrs.push("access.field=protected");
+            attrs.push(b"access.field=protected".to_vec());
         } else if flags.contains(AccessFlags::PRIVATE) {
-            attrs.push("access.field=private");
+            attrs.push(b"access.field=private".to_vec());
+        }
+        if !field.is_external && self.is_ets_lang {
+            self.append_annotations_attrs(
+                StaticAnnOwner::Field(field.offset),
+                &field.annotations,
+                &mut attrs,
+            );
         }
         if !attrs.is_empty() {
             out.extend_from_slice(b" <");
-            out.extend_from_slice(attrs.join(", ").as_bytes());
+            for (i, a) in attrs.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b", ");
+                }
+                out.extend_from_slice(a);
+            }
             out.push(b'>');
         }
     }
 
     fn emit_field_value(&self, field: &Field, out: &mut Vec<u8>) {
+        // Match `static_core/disassembler/disassembler.cpp` (`FillFieldValue`):
+        // only `u1`, `i8`, `u8`, `i32`, `u32`, `f64`, `String`, and array
+        // literal references render `= <val>`; `i16`, `u16`, `i64`, `u64`, and
+        // `f32` initial values are intentionally omitted by upstream `ark_disasm`.
         match (&field.field_type, &field.initial_value) {
             (Type::Bool, Some(FieldValue::I32(v))) => {
                 let _ = write!(out, " = {}", u8::from(*v != 0));
@@ -602,13 +916,7 @@ impl<'f> StaticEmitter<'f> {
                 let _ = write!(out, " = 0x{:x}", u32::from(*v as u8));
             }
             (Type::I8, Some(FieldValue::I32(v))) => {
-                let _ = write!(out, " = {}", i32::from(*v as i8));
-            }
-            (Type::U16, Some(FieldValue::I32(v))) => {
-                let _ = write!(out, " = 0x{:x}", u32::from(*v as u16));
-            }
-            (Type::I16, Some(FieldValue::I32(v))) => {
-                let _ = write!(out, " = {}", i32::from(*v as i16));
+                let _ = write!(out, " = 0x{:x}", (i32::from(*v as i8)) as u32);
             }
             (Type::U32, Some(FieldValue::I32(v))) => {
                 let _ = write!(out, " = 0x{:x}", *v as u32);
@@ -616,21 +924,12 @@ impl<'f> StaticEmitter<'f> {
             (Type::I32 | Type::Tagged, Some(FieldValue::I32(v))) => {
                 let _ = write!(out, " = {v}");
             }
-            (Type::I64, Some(FieldValue::I64(v))) => {
-                let _ = write!(out, " = {v}");
-            }
-            (Type::U64, Some(FieldValue::I64(v))) => {
-                let _ = write!(out, " = 0x{:x}", *v as u64);
-            }
-            (Type::F32, Some(FieldValue::F32(v))) => {
-                let _ = write!(out, " = {}", format_g6(f64::from(*v)));
-            }
             (Type::F64, Some(FieldValue::F64(v))) => {
                 let _ = write!(out, " = {}", format_g6(*v));
             }
             (Type::Reference(_), Some(FieldValue::String(sid))) => {
                 out.extend_from_slice(b" = \"");
-                out.extend_from_slice(&self.str_bytes(*sid));
+                write_static_escaped_str(&self.str_bytes(*sid), out);
                 out.push(b'"');
             }
             (Type::Reference(_), Some(FieldValue::LiteralArrayRef { index, .. })) => {
@@ -707,8 +1006,48 @@ impl<'f> StaticEmitter<'f> {
                         }
                         LiteralValue::String(sid) | LiteralValue::EtsImplements(sid) => {
                             out.push(b'"');
-                            out.extend_from_slice(&self.str_bytes(*sid));
+                            write_static_escaped_str(&self.str_bytes(*sid), out);
                             out.push(b'"');
+                        }
+                        LiteralValue::ArrayU1(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                out.push(if x { b'1' } else { b'0' });
+                            }
+                        }
+                        LiteralValue::ArrayI8(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                let _ = write!(out, "{x}");
+                            }
+                        }
+                        LiteralValue::ArrayU8(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                let _ = write!(out, "{x}");
+                            }
+                        }
+                        LiteralValue::ArrayI16(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                let _ = write!(out, "{x}");
+                            }
+                        }
+                        LiteralValue::ArrayU16(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                let _ = write!(out, "{x}");
+                            }
                         }
                         LiteralValue::ArrayI32(v) => {
                             for (i, &x) in v.iter().enumerate() {
@@ -726,12 +1065,36 @@ impl<'f> StaticEmitter<'f> {
                                 let _ = write!(out, "{x}");
                             }
                         }
+                        LiteralValue::ArrayI64(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                let _ = write!(out, "{x}");
+                            }
+                        }
+                        LiteralValue::ArrayU64(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                let _ = write!(out, "{x}");
+                            }
+                        }
+                        LiteralValue::ArrayF32(v) => {
+                            for (i, &x) in v.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(b", ");
+                                }
+                                out.extend_from_slice(format_g6(f64::from(x)).as_bytes());
+                            }
+                        }
                         LiteralValue::ArrayF64(v) => {
                             for (i, &x) in v.iter().enumerate() {
                                 if i > 0 {
                                     out.extend_from_slice(b", ");
                                 }
-                                write_exact_f64(x, out);
+                                out.extend_from_slice(format_g6(x).as_bytes());
                             }
                         }
                         LiteralValue::ArrayString(v) => {
@@ -740,7 +1103,7 @@ impl<'f> StaticEmitter<'f> {
                                     out.extend_from_slice(b", ");
                                 }
                                 out.push(b'"');
-                                out.extend_from_slice(&self.str_bytes(sid));
+                                write_static_escaped_str(&self.str_bytes(sid), out);
                                 out.push(b'"');
                             }
                         }
@@ -770,6 +1133,240 @@ impl<'f> StaticEmitter<'f> {
         }
     }
 
+    fn append_annotations_attrs(
+        &self,
+        owner: StaticAnnOwner,
+        anns: &Annotations,
+        attrs: &mut Vec<Vec<u8>>,
+    ) {
+        let off_table = self.file.strings.static_ann_offsets();
+        let buckets: [(StaticAnnBucket, &str, &[Annotation]); 4] = [
+            (StaticAnnBucket::Runtime, "runtime", &anns.runtime),
+            (StaticAnnBucket::CompileTime, "class", &anns.compile_time),
+            (
+                StaticAnnBucket::RuntimeType,
+                "runtime_type",
+                &anns.runtime_type,
+            ),
+            (
+                StaticAnnBucket::CompileTimeType,
+                "type",
+                &anns.compile_time_type,
+            ),
+        ];
+
+        for (bucket, ann_type_str, list) in buckets {
+            for (idx, root_ann) in list.iter().enumerate() {
+                let preorder = off_table.and_then(|t| {
+                    t.lookup(StaticAnnKey {
+                        owner,
+                        bucket,
+                        index: idx as u32,
+                    })
+                });
+                self.append_single_annotation_tree(root_ann, ann_type_str, preorder, attrs);
+            }
+        }
+    }
+
+    fn append_single_annotation_tree(
+        &self,
+        root_ann: &Annotation,
+        ann_type_str: &str,
+        preorder: Option<&[u32]>,
+        attrs: &mut Vec<Vec<u8>>,
+    ) {
+        // Assign wire `id_<offset>` in iterative left-to-right pre-order (zero recursion).
+        let mut ordered_nodes: Vec<(&Annotation, u32)> = Vec::new();
+        let mut node_ids: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut pre_stack: Vec<&Annotation> = vec![root_ann];
+        while let Some(node) = pre_stack.pop() {
+            let ord = ordered_nodes.len();
+            let off = preorder
+                .and_then(|s| s.get(ord).copied())
+                .unwrap_or(ord as u32);
+            ordered_nodes.push((node, off));
+            node_ids.insert(std::ptr::from_ref(node) as usize, off);
+
+            for elem in node.elements.iter().rev() {
+                match &elem.value {
+                    AnnotationValue::Annotation(child) => pre_stack.push(child),
+                    AnnotationValue::Array { values, .. } => {
+                        for item in values.iter().rev() {
+                            if let AnnotationValue::Annotation(child) = item {
+                                pre_stack.push(child);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Emit nested children before parents (matching `CreatePandasmAnn` where
+        // nested annotations register their `id_<off>` definition first) when
+        // multiple nodes exist; for single-node annotations `rev()` is identical.
+        for (ann, ann_off) in ordered_nodes.into_iter().rev() {
+            attrs.push(format!("ets.annotation.type={ann_type_str}").into_bytes());
+            let mut cls_attr = b"ets.annotation.class=".to_vec();
+            cls_attr.extend_from_slice(&self.class_name(ann.class_descriptor));
+            attrs.push(cls_attr);
+            attrs.push(format!("ets.annotation.id=id_{ann_off}").into_bytes());
+
+            for elem in &ann.elements {
+                let mut name_attr = b"ets.annotation.element.name=".to_vec();
+                name_attr.extend_from_slice(&self.str_bytes(elem.name));
+                attrs.push(name_attr);
+
+                match &elem.value {
+                    AnnotationValue::Array { tag, values } => {
+                        attrs.push(b"ets.annotation.element.type=array".to_vec());
+                        if let Some(comp) = static_ann_array_component_type(*tag) {
+                            attrs.push(
+                                format!("ets.annotation.element.array.component.type={comp}")
+                                    .into_bytes(),
+                            );
+                        }
+                        if values.is_empty() {
+                            attrs.push(b"ets.annotation.element.value=".to_vec());
+                        } else {
+                            for item in values {
+                                let mut val_attr = b"ets.annotation.element.value=".to_vec();
+                                self.write_annotation_scalar_value(item, &node_ids, &mut val_attr);
+                                attrs.push(val_attr);
+                            }
+                        }
+                    }
+                    scalar => {
+                        let ty_str = Self::annotation_scalar_type_name(scalar);
+                        attrs.push(format!("ets.annotation.element.type={ty_str}").into_bytes());
+                        let mut val_attr = b"ets.annotation.element.value=".to_vec();
+                        self.write_annotation_scalar_value(scalar, &node_ids, &mut val_attr);
+                        attrs.push(val_attr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn annotation_scalar_type_name(val: &AnnotationValue) -> &'static str {
+        match val {
+            AnnotationValue::Bool(_) => "u1",
+            AnnotationValue::I8(_) => "i8",
+            AnnotationValue::U8(_) => "u8",
+            AnnotationValue::I16(_) => "i16",
+            AnnotationValue::U16(_) => "u16",
+            AnnotationValue::I32(_) => "i32",
+            AnnotationValue::U32(_) => "u32",
+            AnnotationValue::I64(_) => "i64",
+            AnnotationValue::U64(_) => "u64",
+            AnnotationValue::F32(_) => "f32",
+            AnnotationValue::F64(_) => "f64",
+            AnnotationValue::String(_) | AnnotationValue::StringNullptr => "string",
+            AnnotationValue::Record(_) => "record",
+            AnnotationValue::Method { .. } | AnnotationValue::MethodHandle(_) => "method",
+            AnnotationValue::Enum { .. } => "enum",
+            AnnotationValue::Annotation(_) => "annotation",
+            AnnotationValue::LiteralArray(_) => "lit_offset",
+            AnnotationValue::Void => "void",
+            AnnotationValue::Array { .. } => "array",
+        }
+    }
+
+    fn write_annotation_scalar_value(
+        &self,
+        val: &AnnotationValue,
+        node_ids: &BTreeMap<usize, u32>,
+        out: &mut Vec<u8>,
+    ) {
+        match val {
+            AnnotationValue::Bool(v) => {
+                let _ = write!(out, "{}", u8::from(*v));
+            }
+            AnnotationValue::I8(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::U8(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::I16(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::U16(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::I32(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::U32(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::I64(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::U64(v) => {
+                let _ = write!(out, "{v}");
+            }
+            AnnotationValue::F32(v) => {
+                out.extend_from_slice(format_g6(f64::from(*v)).as_bytes());
+            }
+            AnnotationValue::F64(v) => {
+                out.extend_from_slice(format_g6(*v).as_bytes());
+            }
+            AnnotationValue::String(sid) => {
+                out.push(b'"');
+                write_static_escaped_str(&self.str_bytes(*sid), out);
+                out.push(b'"');
+            }
+            AnnotationValue::StringNullptr | AnnotationValue::Void => {}
+            AnnotationValue::Record(sid) => {
+                out.extend_from_slice(&self.class_name(*sid));
+            }
+            AnnotationValue::Method {
+                name,
+                method,
+                offset: _,
+            } => {
+                if let Some(midx) = method {
+                    out.extend_from_slice(&self.method_signature_by_idx(*midx));
+                } else {
+                    out.extend_from_slice(&self.str_bytes(*name));
+                }
+            }
+            AnnotationValue::Enum {
+                name,
+                field,
+                offset: _,
+            } => {
+                if let Some(fidx) = field {
+                    out.extend_from_slice(&self.field_name_by_idx(*fidx, false));
+                } else {
+                    out.extend_from_slice(&self.str_bytes(*name));
+                }
+            }
+            AnnotationValue::Annotation(child) => {
+                let id = node_ids
+                    .get(&(std::ptr::from_ref(child.as_ref()) as usize))
+                    .copied()
+                    .unwrap_or(0);
+                let _ = write!(out, "id_{id}");
+            }
+            AnnotationValue::MethodHandle(mh) => {
+                if let Some(midx) = mh.target_method {
+                    out.extend_from_slice(&self.method_signature_by_idx(midx));
+                } else if let Some(fidx) = mh.target_field {
+                    out.extend_from_slice(&self.field_name_by_idx(fidx, false));
+                } else {
+                    out.extend_from_slice(&self.str_bytes(mh.entity));
+                }
+            }
+            AnnotationValue::LiteralArray(vals) => {
+                let _ = write!(out, "lit_{}", vals.len());
+            }
+            AnnotationValue::Array { .. } => {}
+        }
+    }
+
     fn emit_method(
         &self,
         owner_desc: StringId,
@@ -793,48 +1390,61 @@ impl<'f> StaticEmitter<'f> {
         out.push(b')');
 
         let flags = method.access_flags;
-        let mut attrs: Vec<&str> = Vec::new();
-        if hdr.is_static {
-            attrs.push("static");
-        }
-        if hdr.is_external {
-            attrs.push("external");
-        }
-        if flags.contains(AccessFlags::NATIVE) {
-            attrs.push("native");
-        }
-        if flags.contains(AccessFlags::ABSTRACT) {
-            attrs.push("noimpl");
-            if method.source_lang == SourceLang::ArkTs {
-                attrs.push("ets.abstract");
-            }
-        }
-        if flags.contains(AccessFlags::VARARGS) {
-            attrs.push("varargs");
-        }
-        if flags.contains(AccessFlags::FINAL) {
-            attrs.push("final");
-        }
-        if flags.contains(AccessFlags::SYNTHETIC) && method.source_lang == SourceLang::ArkTs {
-            attrs.push("ets.synthetic");
+        let is_ets = self.is_ets_lang || method.source_lang == SourceLang::ArkTs;
+        let mut attrs: Vec<Vec<u8>> = Vec::new();
+        if hdr.is_cctor {
+            attrs.push(b"cctor".to_vec());
         }
         if hdr.is_ctor {
-            attrs.push("ctor");
+            attrs.push(b"ctor".to_vec());
         }
-        if hdr.is_cctor {
-            attrs.push("cctor");
+        if flags.contains(AccessFlags::ABSTRACT) && is_ets {
+            attrs.push(b"ets.abstract".to_vec());
+        }
+        if flags.contains(AccessFlags::FINAL) {
+            attrs.push(b"final".to_vec());
+        }
+        if flags.contains(AccessFlags::NATIVE) {
+            attrs.push(b"native".to_vec());
+        }
+        if flags.contains(AccessFlags::VARARGS) {
+            attrs.push(b"varargs".to_vec());
+        }
+        if flags.contains(AccessFlags::ABSTRACT) {
+            attrs.push(b"noimpl".to_vec());
+        }
+        if hdr.is_external {
+            attrs.push(b"external".to_vec());
+        }
+        if hdr.is_static {
+            attrs.push(b"static".to_vec());
+        }
+        if flags.contains(AccessFlags::SYNTHETIC) && is_ets {
+            attrs.push(b"ets.synthetic".to_vec());
         }
         if flags.contains(AccessFlags::PUBLIC) {
-            attrs.push("access.function=public");
+            attrs.push(b"access.function=public".to_vec());
         } else if flags.contains(AccessFlags::PROTECTED) {
-            attrs.push("access.function=protected");
+            attrs.push(b"access.function=protected".to_vec());
         } else if flags.contains(AccessFlags::PRIVATE) {
-            attrs.push("access.function=private");
+            attrs.push(b"access.function=private".to_vec());
+        }
+        if !hdr.is_external && !hdr.is_static && self.is_ets_lang {
+            self.append_annotations_attrs(
+                StaticAnnOwner::Method(method.offset),
+                &method.annotations,
+                &mut attrs,
+            );
         }
 
         if !attrs.is_empty() {
             out.extend_from_slice(b" <");
-            out.extend_from_slice(attrs.join(", ").as_bytes());
+            for (i, a) in attrs.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b", ");
+                }
+                out.extend_from_slice(a);
+            }
             out.push(b'>');
         }
 
@@ -957,17 +1567,57 @@ impl<'f> StaticEmitter<'f> {
         (labels, catches)
     }
 
-    /// Compute active register slice count for non-range `id_shift` static call
-    /// instructions (`bc_ins_to_pandasm_ins.cpp.erb:85-106`), trimming unused
-    /// trailing `v0` padding slots using the target method's `arg_types.len()`.
+    /// Whether `bc` is a non-virtual direct `call*` instruction targeting a
+    /// static method, which `static_core` `ark_disasm` renders as `call* <static> ...`.
+    fn is_direct_static_call(
+        &self,
+        bc: &StaticBytecode,
+        operands: &[StaticOperand],
+        body: &MethodBody,
+    ) -> bool {
+        if !bc.is_call()
+            || bc.is_call_virt()
+            || bc.is_initobj()
+            || bc.has_flag(StaticBytecodeFlags::ANY_CALL)
+        {
+            return false;
+        }
+        let Some(&StaticOperand::Entity(StaticEntityKind::MethodId, raw_id)) = operands.first()
+        else {
+            return false;
+        };
+        let eref = body
+            .static_entities()
+            .and_then(|ents| ents.get(&(StaticEntityKind::MethodId, raw_id)).copied());
+        match eref {
+            Some(StaticEntityRef::Method(midx)) => self
+                .methods
+                .get(midx.index())
+                .is_some_and(|&(_, _, m)| m.is_static()),
+            _ => false,
+        }
+    }
+
+    /// Compute active register slice count for non-range, non-acc `id_shift`
+    /// static call instructions (`bc_ins_to_pandasm_ins.cpp.erb:85-106`),
+    /// trimming unused trailing `v0` padding slots using the target method's
+    /// `arg_types.len()`.
     fn trimmed_call_operands(
         &self,
         bc: &StaticBytecode,
         operands: &[StaticOperand],
         body: &MethodBody,
     ) -> Vec<StaticOperand> {
+        let is_acc_call = matches!(
+            bc,
+            StaticBytecode::CallAccShort(..)
+                | StaticBytecode::CallAcc(..)
+                | StaticBytecode::CallVirtAccShort(..)
+                | StaticBytecode::CallVirtAcc(..)
+        );
         let is_non_range_call = (bc.is_call() || bc.is_call_virt() || bc.is_initobj())
             && !bc.is_range()
+            && !is_acc_call
             && !bc.has_flag(StaticBytecodeFlags::ANY_CALL);
         if !is_non_range_call {
             return operands.to_vec();
@@ -990,26 +1640,6 @@ impl<'f> StaticEmitter<'f> {
         let is_virt_or_instance = bc.is_call_virt() || (!is_initobj && !target_m.is_static());
         let total_logical_args = target_m.arg_types.len() + usize::from(is_virt_or_instance);
 
-        let is_acc_call = matches!(
-            bc,
-            StaticBytecode::CallAccShort(..)
-                | StaticBytecode::CallAcc(..)
-                | StaticBytecode::CallVirtAccShort(..)
-                | StaticBytecode::CallVirtAcc(..)
-        );
-        if is_acc_call {
-            if operands.len() < 2 {
-                return operands.to_vec();
-            }
-            let max_regs = operands.len() - 2;
-            let active_regs = total_logical_args.saturating_sub(1).min(max_regs);
-            let mut out = Vec::with_capacity(2 + active_regs);
-            out.push(operands[0]);
-            out.extend_from_slice(&operands[1..1 + active_regs]);
-            out.push(operands[operands.len() - 1]);
-            return out;
-        }
-
         let max_regs = operands.len() - 1;
         let active_regs = total_logical_args.min(max_regs);
         operands[..1 + active_regs].to_vec()
@@ -1023,8 +1653,12 @@ impl<'f> StaticEmitter<'f> {
         out: &mut Vec<u8>,
     ) {
         let (ops_arr, ops_len) = bc.operands_inline();
-        let ops = self.trimmed_call_operands(bc, &ops_arr[..ops_len], body);
+        let raw_ops = &ops_arr[..ops_len];
+        let ops = self.trimmed_call_operands(bc, raw_ops, body);
         out.extend_from_slice(bc.mnemonic().as_bytes());
+        if self.is_direct_static_call(bc, raw_ops, body) {
+            out.extend_from_slice(b" <static>");
+        }
         for (i, op) in ops.iter().enumerate() {
             out.extend_from_slice(if i == 0 { b" " } else { b", " });
             self.render_static_operand(bc, op, body, labels, out);
@@ -1041,18 +1675,16 @@ impl<'f> StaticEmitter<'f> {
     ) {
         match *op {
             StaticOperand::Reg(r) => {
-                if u32::from(r) >= body.num_vregs {
-                    let _ = write!(out, "a{}", u32::from(r) - body.num_vregs);
+                let ru = u32::from(r);
+                if ru >= body.num_vregs && ru < body.num_vregs.saturating_add(body.num_args) {
+                    let _ = write!(out, "a{}", ru - body.num_vregs);
                 } else {
                     let _ = write!(out, "v{r}");
                 }
             }
             StaticOperand::Imm(i) => {
                 if matches!(bc, StaticBytecode::Fldai(_) | StaticBytecode::Fmovi(..)) {
-                    let f = f64::from(f32::from_bits(i as u32));
-                    out.extend_from_slice(format_scientific6(f).as_bytes());
-                } else if bc.has_flag(StaticBytecodeFlags::FLOAT) {
-                    out.extend_from_slice(format_scientific6(f64::from_bits(i as u64)).as_bytes());
+                    let _ = write!(out, "0x{:x}", i as u32);
                 } else {
                     let _ = write!(out, "0x{:x}", i as u64);
                 }
@@ -1090,11 +1722,11 @@ impl<'f> StaticEmitter<'f> {
         match (kind, eref) {
             (StaticEntityKind::StringId, Some(StaticEntityRef::String { id, .. })) => {
                 out.push(b'"');
-                out.extend_from_slice(&self.str_bytes(id));
+                write_static_escaped_str(&self.str_bytes(id), out);
                 out.push(b'"');
             }
             (StaticEntityKind::TypeId, Some(StaticEntityRef::Type { ty, .. })) => {
-                out.extend_from_slice(type_pandasm_name(self.file, &ty).as_bytes());
+                out.extend_from_slice(&self.type_name_bytes(&ty));
             }
             (StaticEntityKind::MethodId, Some(StaticEntityRef::Method(midx))) => {
                 out.extend_from_slice(&self.method_signature_by_idx(midx));

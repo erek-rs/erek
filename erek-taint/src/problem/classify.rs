@@ -13,8 +13,9 @@ use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::gap;
 use crate::names::{
-    ClassPropStores, call_base_value, call_method_leaf, callee_name_candidates_indexed_with_rules,
-    normalize_specifier_with_rules, quick_callee_leaf_sym_with_rules,
+    CallSiteView, ClassPropStores, call_inst_name_candidates_with_rules, call_method_leaf,
+    emit_static_class_method_candidates, is_call_op, normalize_specifier_with_rules,
+    quick_callee_leaf_sym_with_rules, resolve_static_field_sym, static_call_method_leaf_sym,
 };
 use crate::oracle::Oracle;
 use crate::prototype::PrototypeResolver;
@@ -82,17 +83,25 @@ impl<'m> TaintProblem<'m> {
             let Some(inst) = self.module.inst(call) else {
                 continue;
             };
-            let Op::Call { callee, args, .. } = &inst.op else {
+            let Some(view) = CallSiteView::from_inst(self.module, inst) else {
                 continue;
             };
-            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
-                self.module,
-                &self.links,
-                &self.prop_stores,
-                self.name_rules(),
-                edge.caller,
-                *callee,
-            ) {
+            let args = view.explicit_args;
+            let leaf_opt = if let Some(callee) = view.callee_val {
+                quick_callee_leaf_sym_with_rules(
+                    self.module,
+                    &self.links,
+                    &self.prop_stores,
+                    self.name_rules(),
+                    edge.caller,
+                    callee,
+                )
+            } else if self.name_rules().is_none() {
+                static_call_method_leaf_sym(self.module, &inst.op)
+            } else {
+                None
+            };
+            if let Some(leaf_sym) = leaf_opt {
                 let direct_match = self
                     .module
                     .sym
@@ -192,12 +201,15 @@ impl<'m> TaintProblem<'m> {
                 seen.push(v);
                 if let Some(ValueDef::Inst(diid)) = self.module.value(v).map(|val| val.def) {
                     match self.module.inst(diid).map(|i| &i.op) {
-                        Some(Op::AllocObject { .. })
+                        Some(Op::AllocObject { .. } | Op::NewObject { .. })
                             if self.links.inst_func(self.module, diid) == Some(caller) =>
                         {
                             if !alloc_sites.contains(&diid) {
                                 alloc_sites.push(diid);
                             }
+                        }
+                        Some(Op::CheckCast { val, .. } | Op::EtsNullCheck { val }) => {
+                            stack.push(*val);
                         }
                         Some(Op::Phi { entries }) => {
                             for (_, inc) in entries {
@@ -212,7 +224,7 @@ impl<'m> TaintProblem<'m> {
                 if self.links.inst_func(self.module, s) == Some(caller)
                     && matches!(
                         self.module.inst(s).map(|i| &i.op),
-                        Some(Op::AllocObject { .. })
+                        Some(Op::AllocObject { .. } | Op::NewObject { .. })
                     )
                     && !alloc_sites.contains(&s)
                 {
@@ -309,6 +321,17 @@ impl<'m> TaintProblem<'m> {
                         | Op::StoreOwnPropDyn {
                             object, key, value, ..
                         } => (*object, const_string_sym(self.module, *key), *value),
+                        Op::StoreField {
+                            obj,
+                            class,
+                            field,
+                            val,
+                        } => (
+                            *obj,
+                            resolve_static_field_sym(self.module, *class, *field),
+                            *val,
+                        ),
+                        Op::EtsStoreByName { obj, field, val } => (*obj, Some(*field), *val),
                         _ => continue,
                     };
                     let Some(sname) = sname_opt else {
@@ -350,10 +373,11 @@ impl<'m> TaintProblem<'m> {
         let SiteClass::Summary { name, .. } = self.classify(call) else {
             return None;
         };
-        let argc = match self.module.inst(call).map(|i| &i.op) {
-            Some(Op::Call { args, .. }) => args.len(),
-            _ => return None,
-        };
+        let argc = self
+            .module
+            .inst(call)
+            .and_then(|i| CallSiteView::from_inst(self.module, i))
+            .map(|v| v.explicit_args.len())?;
         self.registry
             .peek(&name, argc)
             .and_then(|s| s.callback.clone())
@@ -399,7 +423,7 @@ impl<'m> TaintProblem<'m> {
         let is_call = self
             .module
             .inst(call)
-            .is_some_and(|i| matches!(i.op, Op::Call { .. } | Op::RequireModule { .. }));
+            .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }));
         if !is_call {
             return SiteClass::UnknownKeep;
         }
@@ -445,20 +469,24 @@ impl<'m> TaintProblem<'m> {
             .inst_func(self.module, call)
             .unwrap_or(FuncId::new(0));
         let name_rules = self.name_rules();
-        let (argc, mut names, is_require) = match &inst.op {
-            Op::Call { callee, args, .. } => (
-                args.len(),
-                callee_name_candidates_indexed_with_rules(
-                    self.module,
-                    &self.links,
-                    Some(&self.prop_stores),
-                    name_rules,
-                    caller,
-                    *callee,
-                ),
-                false,
-            ),
-            Op::RequireModule { specifier } => {
+        let callees = self.callgraph.callees_of_call_at(call);
+        let (argc, mut names, is_require, is_dynamic_call) =
+            if let Some(view) = CallSiteView::from_inst(self.module, inst) {
+                (
+                    view.explicit_args.len(),
+                    call_inst_name_candidates_with_rules(
+                        self.module,
+                        &self.links,
+                        Some(&self.prop_stores),
+                        name_rules,
+                        caller,
+                        inst,
+                        callees,
+                    ),
+                    false,
+                    !view.is_static_op,
+                )
+            } else if let Op::RequireModule { specifier } = &inst.op {
                 let mut cands = Vec::new();
                 if let Some(info) = self.require_module_info_at(call)
                     && let Some(spec_s) = info.spec_str
@@ -478,11 +506,10 @@ impl<'m> TaintProblem<'m> {
                     cands.push(s.to_owned());
                 }
                 cands.push("require".to_owned());
-                (1usize, cands, true)
-            }
-            _ => return (SiteClass::UnknownKeep, Vec::new()),
-        };
-        let callees = self.callgraph.callees_of_call_at(call);
+                (1usize, cands, true, false)
+            } else {
+                return (SiteClass::UnknownKeep, Vec::new());
+            };
         let req_callees = if is_require {
             self.require_module_edges
                 .get(&call)
@@ -501,9 +528,27 @@ impl<'m> TaintProblem<'m> {
         for f in callees.iter().chain(req_callees.iter()) {
             if let Some(fd) = self.module.func(*f)
                 && let Some(n) = self.module.sym.resolve(fd.name)
-                && !names.iter().any(|x| x == n)
             {
-                names.push(n.to_owned());
+                if fd.dialect == erek_ir::Dialect::StaticArkTS {
+                    let mut static_cands = Vec::new();
+                    emit_static_class_method_candidates(
+                        self.module,
+                        fd.class_id,
+                        n,
+                        fd.modifiers.contains(erek_ir::Modifiers::STATIC),
+                        fd.modifiers.contains(erek_ir::Modifiers::NATIVE),
+                        name_rules,
+                        &mut static_cands,
+                    );
+                    for cand in static_cands {
+                        if !names.iter().any(|x| x == &cand) {
+                            names.push(cand);
+                        }
+                    }
+                }
+                if !names.iter().any(|x| x == n) {
+                    names.push(n.to_owned());
+                }
             }
         }
         // Candidate names that missed — the backlog log counts them
@@ -528,14 +573,14 @@ impl<'m> TaintProblem<'m> {
             if let Some(s) = hit {
                 let (returns_primitive, json_stringify_like) = summary_flags(n, s);
                 found = Some((
-                    n.clone(),
+                    n.to_owned(),
                     s.exclusive,
                     returns_primitive,
                     json_stringify_like,
                 ));
                 break;
             }
-            tried.push(n.clone());
+            tried.push(n.to_owned());
         }
         let class = match found {
             Some((name, exclusive, returns_primitive, json_stringify_like)) => {
@@ -544,11 +589,7 @@ impl<'m> TaintProblem<'m> {
                         && !self.call_resolution_incomplete(call)
                         && callees.iter().chain(req_callees.iter()).all(|&f| {
                             (callees.len() + req_callees.len()) == 1
-                                || self
-                                    .module
-                                    .func(f)
-                                    .and_then(|fd| self.module.sym.resolve(fd.name))
-                                    == Some(name.as_str())
+                                || self.func_matches_summary_name(f, &name)
                         })
                 } else {
                     exclusive
@@ -564,6 +605,7 @@ impl<'m> TaintProblem<'m> {
                 if has_body {
                     SiteClass::BodyStep
                 } else if !is_require
+                    && is_dynamic_call
                     && let Some((name, returns_primitive, json_stringify_like)) =
                         self.prototype_summary(inst, call, argc, &mut tried, peek)
                 {
@@ -622,9 +664,11 @@ impl<'m> TaintProblem<'m> {
                 if exclusive {
                     2
                 } else {
-                    let argc = match self.module.inst(call).map(|i| &i.op) {
-                        Some(Op::Call { args, .. }) => Some(args.len()),
-                        Some(Op::RequireModule { .. }) => Some(1),
+                    let argc = match self.module.inst(call) {
+                        Some(i) if is_call_op(&i.op) => {
+                            CallSiteView::from_inst(self.module, i).map(|v| v.explicit_args.len())
+                        }
+                        Some(i) if matches!(i.op, Op::RequireModule { .. }) => Some(1),
                         _ => None,
                     };
                     if let Some(argc) = argc
@@ -676,19 +720,17 @@ impl<'m> TaintProblem<'m> {
                 if exclusive {
                     true
                 } else {
-                    let argc = match self.module.inst(call).map(|i| &i.op) {
-                        Some(Op::Call { args, .. }) => Some(args.len()),
-                        Some(Op::RequireModule { .. }) => Some(1),
+                    let argc = match self.module.inst(call) {
+                        Some(i) if is_call_op(&i.op) => {
+                            CallSiteView::from_inst(self.module, i).map(|v| v.explicit_args.len())
+                        }
+                        Some(i) if matches!(i.op, Op::RequireModule { .. }) => Some(1),
                         _ => None,
                     };
                     argc.is_some_and(|n| {
                         !self.registry.is_builtin_hit(&name, n)
                             && self.registry.peek(&name, n).is_some_and(|s| s.exclusive)
-                            && self
-                                .module
-                                .func(callee)
-                                .and_then(|fd| self.module.sym.resolve(fd.name))
-                                == Some(name.as_ref())
+                            && self.func_matches_summary_name(callee, name.as_ref())
                     })
                 }
             }
@@ -706,10 +748,33 @@ impl<'m> TaintProblem<'m> {
         let SiteClass::Summary { name, .. } = cls else {
             return false;
         };
-        self.module
-            .func(callee)
-            .and_then(|fd| self.module.sym.resolve(fd.name))
-            == Some(name.as_ref())
+        self.func_matches_summary_name(callee, name.as_ref())
+    }
+
+    fn func_matches_summary_name(&self, callee: FuncId, summary_name: &str) -> bool {
+        let Some(fd) = self.module.func(callee) else {
+            return false;
+        };
+        let Some(fn_name) = self.module.sym.resolve(fd.name) else {
+            return false;
+        };
+        if fn_name == summary_name {
+            return true;
+        }
+        if fd.dialect == erek_ir::Dialect::StaticArkTS {
+            let mut cands = Vec::new();
+            emit_static_class_method_candidates(
+                self.module,
+                fd.class_id,
+                fn_name,
+                fd.modifiers.contains(erek_ir::Modifiers::STATIC),
+                fd.modifiers.contains(erek_ir::Modifiers::NATIVE),
+                self.name_rules(),
+                &mut cands,
+            );
+            return cands.iter().any(|c| c == summary_name);
+        }
+        false
     }
 
     /// Prototype-resolution path: `recv.m(...)` → the
@@ -730,7 +795,8 @@ impl<'m> TaintProblem<'m> {
     ) -> Option<(String, bool, bool)> {
         let leaf = call_method_leaf(self.module, call_inst)?;
         let leaf = self.module.sym.resolve(leaf)?.to_owned();
-        let base = call_base_value(self.module, call_inst)?;
+        let base =
+            CallSiteView::from_inst(self.module, call_inst)?.base_value(self.module, call_inst)?;
         let oracle = self.oracle.borrow();
         let resolver = PrototypeResolver::with_indexes(
             self.module,

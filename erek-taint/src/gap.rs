@@ -69,7 +69,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use erek_analysis::callgraph::CallGraph;
 pub use erek_analysis::dataflow::definitely_not_callable;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-use erek_ir::{Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
+use erek_ir::{ClassId, Const, FuncId, InstId, Modifiers, Module, Op, ValueDef, ValueId};
 
 use crate::oracle::Oracle;
 
@@ -121,6 +121,9 @@ pub fn resolve_callback_funcs(
                     funcs.insert(*f);
                 }
             }
+            Some(Op::NewObject { class }) => {
+                collect_static_lambda_methods(module, *class, &mut funcs);
+            }
             _ => {}
         }
     }
@@ -132,6 +135,56 @@ pub fn resolve_callback_funcs(
                 .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
         })
         .collect()
+}
+
+/// Whether `name` is a static-dialect lambda closure entry method (`invoke`,
+/// `invoke0`..`invoke9`+, or `$_invoke`).
+#[inline]
+pub(crate) fn is_static_lambda_invoke_name(name: &str) -> bool {
+    name == "invoke"
+        || name == "$_invoke"
+        || name
+            .strip_prefix("invoke")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Collect non-static, non-bodyless lambda `invoke` methods declared on `class_id`
+/// (walking `super_class` iteratively with a cycle guard if `class_id` inherits its
+/// invoke implementation).
+pub(crate) fn collect_static_lambda_methods(
+    module: &Module,
+    class_id: ClassId,
+    funcs: &mut BTreeSet<FuncId>,
+) {
+    let mut cur = Some(class_id);
+    let mut visited: Vec<ClassId> = Vec::new();
+    let mut seen_names: Vec<&str> = Vec::new();
+    while let Some(cid) = cur {
+        if visited.contains(&cid) {
+            break;
+        }
+        visited.push(cid);
+        let Some(cls) = module.class(cid) else {
+            break;
+        };
+        for &mfid in &cls.methods {
+            let Some(mfd) = module.func(mfid) else {
+                continue;
+            };
+            if mfd.modifiers.contains(Modifiers::STATIC) || mfd.is_external || mfd.blocks.is_empty()
+            {
+                continue;
+            }
+            let Some(mname) = module.sym.resolve(mfd.name) else {
+                continue;
+            };
+            if is_static_lambda_invoke_name(mname) && !seen_names.contains(&mname) {
+                seen_names.push(mname);
+                funcs.insert(mfid);
+            }
+        }
+        cur = cls.super_class;
+    }
 }
 
 /// The iterative def-chain worker (cycle-guarded, zero call-stack recursion).
@@ -157,7 +210,13 @@ fn trace_value(
             }
             ValueDef::Param(_) | ValueDef::ExceptionParam(_) => {}
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src }) => stack.push(*src),
+                Some(
+                    Op::Mov { src }
+                    | Op::CheckCast { val: src, .. }
+                    | Op::EtsNullCheck { val: src },
+                ) => {
+                    stack.push(*src);
+                }
                 Some(Op::Phi { entries }) => {
                     for (_, incoming) in entries.iter().rev() {
                         stack.push(*incoming);
@@ -178,6 +237,9 @@ fn trace_value(
                     if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(*c) {
                         funcs.insert(*f);
                     }
+                }
+                Some(Op::NewObject { class }) => {
+                    collect_static_lambda_methods(module, *class, funcs);
                 }
                 _ => {}
             },

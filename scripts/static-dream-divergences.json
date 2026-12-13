@@ -1,0 +1,6 @@
+{
+  "schema": "erek-static-dream-divergences-v1",
+  "note": "Self-cleaning ledger for tests/static-pipeline (#69): any unlisted failing fixture OR stale entry whose fixture starts passing fails the gate immediately.",
+  "disasm_entries": [],
+  "dream_entries": []
+}

@@ -13,7 +13,7 @@ use erek_taint::platform::{CallbackPayloadSlot, JsBridgeRegistrationSpec, Platfo
 
 use crate::generated::sdk_tables::{
     ARKUI_POP_VOID_CALLEES, KIT_ALIASES, SDK_FACTORY_RETURNS, SDK_KNOWN_MODULES,
-    SDK_PROMISE_CALLEES, SDK_PROPERTY_RETURNS,
+    SDK_PROMISE_CALLEES, SDK_PROPERTY_RETURNS, STATIC_ONLY_KIT_ALIASES,
 };
 use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, OHOS_WANT_GLOBAL};
 use crate::ohmurl::{OhmUrl, OhmUrlKind};
@@ -125,6 +125,187 @@ pub fn canonicalize_kit_callee(cand: &str) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(cand)
+}
+
+fn kit_static_or_dynamic_alias(spec: &str, binding: &str) -> Option<&'static str> {
+    kit_canonical_alias(spec, binding).or_else(|| {
+        STATIC_ONLY_KIT_ALIASES
+            .binary_search_by_key(&(spec, binding), |&(s, b, _)| (s, b))
+            .ok()
+            .map(|idx| STATIC_ONLY_KIT_ALIASES[idx].2)
+    })
+}
+
+fn canonicalize_static_kit_callee(cand: &str) -> Cow<'_, str> {
+    if let Some(after_kit) = cand.strip_prefix("@kit.")
+        && let Some(dot1) = after_kit.find('.')
+    {
+        let spec_end = "@kit.".len() + dot1;
+        let kit_spec = &cand[..spec_end];
+        let after_spec = &after_kit[dot1 + 1..];
+        let (binding, rest) = match after_spec.find('.') {
+            Some(dot2) => (&after_spec[..dot2], Some(&after_spec[dot2 + 1..])),
+            None => (after_spec, None),
+        };
+        if let Some(target) = kit_static_or_dynamic_alias(kit_spec, binding) {
+            return match rest {
+                Some(r) => Cow::Owned(format!("{target}.{r}")),
+                None => Cow::Borrowed(target),
+            };
+        }
+    }
+    Cow::Borrowed(cand)
+}
+
+#[inline]
+fn push_unique_static_cand(out: &mut Vec<String>, cand: String) {
+    if !out.contains(&cand) {
+        out.push(cand);
+    }
+}
+
+fn parse_static_sdk_scheme(stripped: &str) -> Option<(&'static str, &str)> {
+    for (prefix, scheme_dot) in [
+        ("@ohos/", "@ohos."),
+        ("@ohos.", "@ohos."),
+        ("@ohos:", "@ohos."),
+        ("ohos/", "@ohos."),
+        ("ohos.", "@ohos."),
+        ("ohos:", "@ohos."),
+        ("@kit/", "@kit."),
+        ("@kit.", "@kit."),
+        ("@kit:", "@kit."),
+        ("kit/", "@kit."),
+        ("kit.", "@kit."),
+        ("kit:", "@kit."),
+        ("@arkts/", "@arkts."),
+        ("@arkts.", "@arkts."),
+        ("@arkts:", "@arkts."),
+        ("arkts/", "@arkts."),
+        ("arkts.", "@arkts."),
+        ("arkts:", "@arkts."),
+        ("@hms/", "@hms."),
+        ("@hms.", "@hms."),
+        ("@hms:", "@hms."),
+        ("hms/", "@hms."),
+        ("hms.", "@hms."),
+        ("hms:", "@hms."),
+        ("@system/", "@system."),
+        ("@system.", "@system."),
+        ("@system:", "@system."),
+        ("system/", "@system."),
+        ("system.", "@system."),
+        ("system:", "@system."),
+    ] {
+        if let Some(rest) = stripped.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return Some((scheme_dot, rest));
+        }
+    }
+    None
+}
+
+fn push_ohos_static_cand_with_aliases(
+    cand: String,
+    method_name: &str,
+    allow_class_collapse: bool,
+    out: &mut Vec<String>,
+) {
+    let canon_kit = canonicalize_static_kit_callee(&cand).into_owned();
+    push_unique_static_cand(out, cand.clone());
+    if canon_kit != cand {
+        push_unique_static_cand(out, canon_kit.clone());
+    }
+    for base in [&cand, &canon_kit] {
+        if let Some(tail) = base
+            .strip_prefix("@ohos.app.ability.common.UIAbilityContext.")
+            .or_else(|| base.strip_prefix("@ohos.app.ability.UIAbilityContext."))
+        {
+            push_unique_static_cand(out, format!("UIAbilityContext.{tail}"));
+        }
+    }
+    if allow_class_collapse {
+        let method_suffix_len = method_name.len() + 1;
+        for base in [&cand, &canon_kit] {
+            if base.starts_with("@kit.") || base.len() <= method_suffix_len {
+                continue;
+            }
+            if !base.ends_with(method_name)
+                || base.as_bytes().get(base.len() - method_suffix_len) != Some(&b'.')
+            {
+                continue;
+            }
+            let without_method = &base[..base.len() - method_suffix_len];
+            if SDK_KNOWN_MODULES.binary_search(&without_method).is_ok() {
+                continue;
+            }
+            let Some(first_dot) = without_method.find('.') else {
+                continue;
+            };
+            let scheme_dot = &without_method[..=first_dot];
+            let after_scheme = &without_method[first_dot + 1..];
+            if let Some((mod_prefix, _cls_seg)) = after_scheme.rsplit_once('.')
+                && !mod_prefix.is_empty()
+            {
+                push_unique_static_cand(out, format!("{scheme_dot}{mod_prefix}.{method_name}"));
+            }
+        }
+    }
+}
+
+fn emit_ohos_static_callee_candidates(
+    class_descriptor: &str,
+    method_name: &str,
+    out: &mut Vec<String>,
+) {
+    if method_name.is_empty() {
+        return;
+    }
+    let stripped = OhmUrl::strip_descriptor(class_descriptor.trim());
+    let Some((scheme_dot, rest)) = parse_static_sdk_scheme(stripped) else {
+        return;
+    };
+    let mut segs: Vec<&str> = rest
+        .split(['/', '.', ':', '$'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let was_etsglobal = if segs.last() == Some(&"ETSGLOBAL") {
+        segs.pop();
+        true
+    } else {
+        false
+    };
+    if segs.is_empty() {
+        return;
+    }
+
+    let full_cand = format!("{scheme_dot}{}.{method_name}", segs.join("."));
+    push_ohos_static_cand_with_aliases(full_cand, method_name, !was_etsglobal, out);
+
+    // Handle `ets2panda` namespace-nested SDK classes (e.g. `L@ohos/net/http/http$HttpRequest;`
+    // or `L@ohos/net/http/http;::createHttp`) where the module leaf is duplicated as a namespace class.
+    if !was_etsglobal && segs.len() >= 2 && segs[segs.len() - 2] == segs[segs.len() - 1] {
+        let ns_collapsed = format!(
+            "{scheme_dot}{}.{method_name}",
+            segs[..segs.len() - 1].join(".")
+        );
+        push_ohos_static_cand_with_aliases(ns_collapsed, method_name, false, out);
+    } else if !was_etsglobal && segs.len() >= 3 && segs[segs.len() - 3] == segs[segs.len() - 2] {
+        let mut dedup = Vec::with_capacity(segs.len() - 1);
+        dedup.extend_from_slice(&segs[..segs.len() - 2]);
+        dedup.push(segs[segs.len() - 1]);
+        let dedup_cand = format!("{scheme_dot}{}.{method_name}", dedup.join("."));
+        push_ohos_static_cand_with_aliases(dedup_cand, method_name, true, out);
+    }
+
+    if !was_etsglobal && scheme_dot == "@kit." && segs.len() >= 3 {
+        let kit_mod_collapsed = format!(
+            "{scheme_dot}{}.{method_name}",
+            segs[..segs.len() - 1].join(".")
+        );
+        push_ohos_static_cand_with_aliases(kit_mod_collapsed, method_name, false, out);
+    }
 }
 
 fn normalize_sdk_member(cand: &str) -> Cow<'_, str> {
@@ -421,6 +602,17 @@ impl PlatformNameRules for OhosNameRules {
     fn is_channel_has_method_name(&self, method_name: &str) -> bool {
         matches!(method_name, "has" | "Has" | "hasProp" | "HasProp")
     }
+
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        _is_static: bool,
+        _is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        emit_ohos_static_callee_candidates(class_descriptor, method_name, out);
+    }
 }
 
 /// Cold-path OpenHarmony + RNOH `TurboModule` host [`PlatformNameRules`]
@@ -541,5 +733,29 @@ impl PlatformNameRules for OhosBridgeHostNameRules {
 
     fn is_channel_has_method_name(&self, method_name: &str) -> bool {
         OhosNameRules.is_channel_has_method_name(method_name)
+    }
+
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        is_static: bool,
+        is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        let stripped = OhmUrl::strip_descriptor(class_descriptor.trim());
+        let leaf = stripped.rsplit(['/', '.', '$']).next().unwrap_or(stripped);
+        if leaf == "RNOHTurboModuleContext"
+            && let Some(alias) = self.canonical_import_alias("RNOHTurboModuleContext", method_name)
+        {
+            push_unique_static_cand(out, alias.to_owned());
+        }
+        OhosNameRules.static_callee_candidates(
+            class_descriptor,
+            method_name,
+            is_static,
+            is_native,
+            out,
+        );
     }
 }

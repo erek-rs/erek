@@ -66,6 +66,7 @@ pub(in crate::emit) enum PrintTask<'b> {
     StaticCatches {
         catches: &'b [crate::structure::CatchClause],
         idx: usize,
+        catch_param: String,
         indent: usize,
     },
     Expr {
@@ -372,6 +373,159 @@ fn collect_used_names_in_nodes(nodes: &[SNode], out: &mut HashSet<String>) {
                 SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
             }
         }
+    }
+}
+
+fn nodes_mention_ident_name(nodes: &[SNode], target: &str) -> bool {
+    let mut names = HashSet::new();
+    collect_used_names_in_nodes(nodes, &mut names);
+    names.contains(target)
+}
+
+fn static_catch_type_names(
+    module: &Module,
+    clause: &crate::structure::CatchClause,
+    is_trailing: bool,
+) -> Option<Vec<String>> {
+    if clause.type_classes.is_empty() {
+        return None;
+    }
+    let has_object_catch_all = clause.type_classes.iter().any(|&cid| {
+        module
+            .class(cid)
+            .is_some_and(|c| sym_str(module, c.descriptor) == "Lstd/core/Object;")
+    });
+    let is_trailing_error_catch_all = is_trailing
+        && clause.type_classes.len() == 1
+        && module.class(clause.type_classes[0]).is_some_and(|c| {
+            matches!(
+                sym_str(module, c.descriptor).as_str(),
+                "Lstd/core/Error;" | "Lescompat/Error;"
+            )
+        });
+    if has_object_catch_all || is_trailing_error_catch_all {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(clause.type_classes.len());
+    for &cid in &clause.type_classes {
+        let formatted = crate::static_folds::format_static_class_ty(module, cid);
+        if !parts.contains(&formatted) {
+            parts.push(formatted);
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn is_ignorable_catch_preamble_leaf(l: &Leaf) -> bool {
+    matches!(l, Leaf::Raw(Stmt::Elided { .. } | Stmt::CatchBind { .. }))
+}
+
+fn is_positive_binding_instanceof_cond(
+    cond: &Expr,
+    binding: &str,
+    type_names: &[String],
+) -> (bool, bool) {
+    let mut stack = vec![cond];
+    let mut matched_clause_type = false;
+    while let Some(raw) = stack.pop() {
+        let cur = expr::peel_truthiness(raw);
+        match cur {
+            Expr::Logical {
+                op: crate::expr::LogicalOp::Or,
+                left,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            Expr::Compare {
+                op: CmpOp::InstanceOf,
+                left,
+                right,
+            } if matches!(left.as_ref(), Expr::Ident(id) | Expr::Temp { name: id, .. } if id == binding) =>
+            {
+                let Expr::Ident(ty) = right.as_ref() else {
+                    return (false, false);
+                };
+                if type_names.contains(ty) {
+                    matched_clause_type = true;
+                }
+            }
+            _ => return (false, false),
+        }
+    }
+    (true, matched_clause_type)
+}
+
+fn catch_else_rethrows_binding(else_nodes: &[SNode], binding: &str) -> bool {
+    for n in else_nodes {
+        match n {
+            SNode::Stmts(leaves) => {
+                for l in leaves {
+                    if is_ignorable_catch_preamble_leaf(l) {
+                        continue;
+                    }
+                    return matches!(
+                        l,
+                        Leaf::Raw(Stmt::Throw(Expr::Ident(id) | Expr::Temp { name: id, .. }))
+                            if id == binding
+                    );
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn static_catch_body_has_instanceof_guard(
+    body: &[SNode],
+    binding: &str,
+    type_names: &[String],
+) -> bool {
+    let mut non_empty = body.iter().filter(|n| match n {
+        SNode::Stmts(leaves) => leaves.iter().any(|l| !is_ignorable_catch_preamble_leaf(l)),
+        _ => true,
+    });
+    let Some(SNode::If {
+        cond, otherwise, ..
+    }) = non_empty.next()
+    else {
+        return false;
+    };
+    if non_empty.next().is_some() {
+        return false;
+    }
+
+    let mut cur_cond = cond;
+    let mut cur_else = otherwise.as_slice();
+    let mut saw_matching_type = false;
+    loop {
+        let (ok, matched) = is_positive_binding_instanceof_cond(cur_cond, binding, type_names);
+        if !ok {
+            return false;
+        }
+        saw_matching_type |= matched;
+
+        let mut else_non_empty = cur_else.iter().filter(|n| match n {
+            SNode::Stmts(leaves) => leaves.iter().any(|l| !is_ignorable_catch_preamble_leaf(l)),
+            _ => true,
+        });
+        let Some(first_else) = else_non_empty.next() else {
+            return false;
+        };
+        if let SNode::If {
+            cond: next_cond,
+            otherwise: next_else,
+            ..
+        } = first_else
+            && else_non_empty.next().is_none()
+        {
+            cur_cond = next_cond;
+            cur_else = next_else;
+            continue;
+        }
+        return saw_matching_type && catch_else_rethrows_binding(cur_else, binding);
     }
 }
 
@@ -705,7 +859,7 @@ impl<'m> Emitter<'m> {
         while let Some(fid) = queue.pop() {
             if self.emitting_funcs.contains(&fid)
                 || inline_pool.contains_key(&fid)
-                || ((self.opts.ts || self.opts.extension.is_some())
+                || ((self.opts.ts || self.opts.has_sugar_extension())
                     && self.ts_enums.contains_key(&fid))
             {
                 continue;
@@ -717,7 +871,7 @@ impl<'m> Emitter<'m> {
 
         let mut inline_decorators: BTreeMap<FuncId, crate::decorators::ClassDecoratorPlan> =
             BTreeMap::new();
-        if self.opts.ts && self.opts.extension.is_none() {
+        if self.opts.ts && !self.opts.has_sugar_extension() {
             for (&fid, pre) in &mut inline_pool {
                 let mut plan = crate::decorators::extract_ts_decorators(&pre.body, &[]);
                 plan.retain_claimed_in_module_with_index(self.module, self.index, &pre.body);
@@ -751,8 +905,10 @@ impl<'m> Emitter<'m> {
         // `Dialect::StaticArkTS` inline closure-class arrows into pinned `Box<[SNode]>`
         // slices before building `tasks` so `EnterInlineFunc` borrows `&[SNode]`
         // with zero recursion.
-        let mut subst_arena: Vec<Box<[SNode]>> = Vec::new();
+        type SubstClosureEntry = (Box<[SNode]>, Option<Vec<String>>);
+        let mut subst_arena: Vec<SubstClosureEntry> = Vec::new();
         let mut subst_map: HashMap<usize, usize> = HashMap::new();
+        let mut void_arrow_bodies: HashMap<FuncId, Box<[SNode]>> = HashMap::new();
         if self.current_dialect == erek_ir::Dialect::StaticArkTS && !inline_pool.is_empty() {
             let mut closure_queue: Vec<StaticClosureItem> = Vec::new();
             match &root {
@@ -769,8 +925,22 @@ impl<'m> Emitter<'m> {
                 PrintRoot::Expr(e, _) => collect_static_closures_in_expr(e, 0, &mut closure_queue),
                 PrintRoot::ClassMethod { .. } => {}
             }
-            for pre in inline_pool.values() {
+            for (&bfid, pre) in &inline_pool {
                 collect_static_closures_in_nodes(&pre.body, 0, &mut closure_queue);
+                if matches!(pre.rf.kind, FunctionKind::Arrow)
+                    && !crate::static_folds::is_static_async_func(self.module, bfid)
+                    && super::static_arkts::is_static_arrow_declared_ret_erased_object(
+                        self.module,
+                        bfid,
+                    )
+                    && super::static_arkts::is_static_arrow_body_pure_void(&pre.body)
+                {
+                    let mut cleaned = pre.body.clone();
+                    super::static_arkts::rewrite_void_arrow_returns(&mut cleaned);
+                    let boxed = cleaned.into_boxed_slice();
+                    collect_negated_ifs_in_nodes(&boxed, &mut negated_ifs);
+                    void_arrow_bodies.insert(bfid, boxed);
+                }
             }
             while let Some((addr, bfid, caps, depth)) = closure_queue.pop() {
                 if subst_map.contains_key(&addr) || depth > 32 {
@@ -779,17 +949,28 @@ impl<'m> Emitter<'m> {
                 let Some(pre) = inline_pool.get(&bfid) else {
                     continue;
                 };
-                let substituted = crate::static_folds::substitute_static_arrow_captures(
-                    &pre.body,
-                    &pre.rf.params,
-                    pre.rf.hidden_params,
-                    &caps,
-                );
+                let (mut substituted, param_override) =
+                    crate::static_folds::substitute_static_arrow_captures(
+                        &pre.body,
+                        &pre.rf.params,
+                        pre.rf.hidden_params,
+                        &caps,
+                    );
+                if matches!(pre.rf.kind, FunctionKind::Arrow)
+                    && !crate::static_folds::is_static_async_func(self.module, bfid)
+                    && super::static_arkts::is_static_arrow_declared_ret_erased_object(
+                        self.module,
+                        bfid,
+                    )
+                    && super::static_arkts::is_static_arrow_body_pure_void(&substituted)
+                {
+                    super::static_arkts::rewrite_void_arrow_returns(&mut substituted);
+                }
                 let boxed: Box<[SNode]> = substituted.into_boxed_slice();
                 collect_negated_ifs_in_nodes(&boxed, &mut negated_ifs);
                 collect_static_closures_in_nodes(&boxed, depth + 1, &mut closure_queue);
                 let slot = subst_arena.len();
-                subst_arena.push(boxed);
+                subst_arena.push((boxed, param_override));
                 subst_map.insert(addr, slot);
             }
         }
@@ -957,68 +1138,17 @@ impl<'m> Emitter<'m> {
                 PrintTask::StaticCatches {
                     catches,
                     idx,
+                    catch_param,
                     indent,
                 } => {
-                    if let Some(clause) = catches.get(idx) {
-                        if idx + 1 < catches.len() {
-                            tasks.push(PrintTask::StaticCatches {
-                                catches,
-                                idx: idx + 1,
-                                indent,
-                            });
-                        }
-                        let pad = "  ".repeat(indent);
-                        let binding = clause.binding.clone().unwrap_or_else(|| "e".to_string());
-                        let catch_param = if self.hoisted.contains(&binding) {
-                            format!("{binding}$catch")
-                        } else {
-                            binding.clone()
-                        };
-                        let ty_annot = if clause.type_classes.is_empty() {
-                            None
-                        } else {
-                            let has_object_catch_all = clause.type_classes.iter().any(|&cid| {
-                                self.module.class(cid).is_some_and(|c| {
-                                    sym_str(self.module, c.descriptor) == "Lstd/core/Object;"
-                                })
-                            });
-                            let is_trailing_error_catch_all = clause.type_classes.len() == 1
-                                && idx + 1 == catches.len()
-                                && self.module.class(clause.type_classes[0]).is_some_and(|c| {
-                                    sym_str(self.module, c.descriptor) == "Lstd/core/Error;"
-                                });
-                            if has_object_catch_all || is_trailing_error_catch_all {
-                                None
-                            } else {
-                                let mut parts = Vec::with_capacity(clause.type_classes.len());
-                                for &cid in &clause.type_classes {
-                                    let formatted = crate::static_folds::format_static_class_ty(
-                                        self.module,
-                                        cid,
-                                    );
-                                    if !parts.contains(&formatted) {
-                                        parts.push(formatted);
-                                    }
-                                }
-                                (!parts.is_empty()).then(|| parts.join(" | "))
-                            }
-                        };
-                        let header_param = match ty_annot {
-                            Some(ty_s) => format!("{catch_param}: {ty_s}"),
-                            None => catch_param.clone(),
-                        };
-                        if self.hoisted.contains(&binding) {
-                            out.push_str(&format!(
-                                "{pad}}} catch ({header_param}) {{\n{pad}  {binding} = {catch_param};\n"
-                            ));
-                        } else {
-                            out.push_str(&format!("{pad}}} catch ({header_param}) {{\n"));
-                        }
-                        tasks.push(PrintTask::Nodes {
-                            slice: &clause.body,
-                            indent: indent + 1,
-                        });
-                    }
+                    self.step_print_static_catches(
+                        catches,
+                        idx,
+                        &catch_param,
+                        indent,
+                        &mut tasks,
+                        out,
+                    );
                 }
                 PrintTask::Expr { expr, prec } => {
                     if expr.precedence() < prec {
@@ -1088,7 +1218,14 @@ impl<'m> Emitter<'m> {
                                 leading_comma,
                             });
                         }
-                        tasks.push(PrintTask::Expr { expr: arg, prec: 0 });
+                        if let Expr::ArraySpread { dst, src, .. } = arg
+                            && matches!(dst.as_ref(), Expr::SuperMarker)
+                        {
+                            out.push_str("...");
+                            tasks.push(PrintTask::Expr { expr: src, prec: 2 });
+                        } else {
+                            tasks.push(PrintTask::Expr { expr: arg, prec: 0 });
+                        }
                     }
                 }
                 PrintTask::OptionalSteps { steps, idx } => {
@@ -1139,15 +1276,20 @@ impl<'m> Emitter<'m> {
                     closure_key,
                     style,
                 } => {
-                    let subst_body = closure_key
+                    let subst_entry = closure_key
                         .and_then(|k| subst_map.get(&k))
-                        .map(|&slot| &*subst_arena[slot]);
+                        .map(|&slot| &subst_arena[slot]);
+                    let subst_body = subst_entry
+                        .map(|(b, _)| &**b)
+                        .or_else(|| void_arrow_bodies.get(&func).map(|b| &**b));
+                    let subst_params = subst_entry.and_then(|(_, po)| po.as_deref());
                     self.step_enter_inline_func(
                         func,
                         indent,
                         style,
                         &inline_pool,
                         subst_body,
+                        subst_params,
                         inline_decorators.get(&func),
                         &mut dec_scope,
                         &mut tasks,
@@ -1376,12 +1518,21 @@ impl<'m> Emitter<'m> {
                 out.push_str(&format!("{pad}continue{l};\n"));
             }
             SNode::Labeled { label, body } => {
-                out.push_str(&format!("{pad}{label}: {{\n"));
-                tasks.push(PrintTask::RawOwned(format!("{pad}}}\n")));
-                tasks.push(PrintTask::Nodes {
-                    slice: body,
-                    indent: indent + 1,
-                });
+                if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                    out.push_str(&format!("{pad}{label}: do {{\n"));
+                    tasks.push(PrintTask::RawOwned(format!("{pad}}} while (false);\n")));
+                    tasks.push(PrintTask::Nodes {
+                        slice: body,
+                        indent: indent + 1,
+                    });
+                } else {
+                    out.push_str(&format!("{pad}{label}: {{\n"));
+                    tasks.push(PrintTask::RawOwned(format!("{pad}}}\n")));
+                    tasks.push(PrintTask::Nodes {
+                        slice: body,
+                        indent: indent + 1,
+                    });
+                }
             }
             SNode::Try {
                 body,
@@ -1402,9 +1553,19 @@ impl<'m> Emitter<'m> {
                     tasks.push(PrintTask::RawOwned(format!("{pad}}} finally {{\n")));
                 }
                 if self.current_dialect == erek_ir::Dialect::StaticArkTS && !catches.is_empty() {
+                    let b0 = catches[0]
+                        .binding
+                        .clone()
+                        .unwrap_or_else(|| "e".to_string());
+                    let catch_param = if self.hoisted.contains(&b0) {
+                        format!("{b0}$catch")
+                    } else {
+                        b0
+                    };
                     tasks.push(PrintTask::StaticCatches {
                         catches,
                         idx: 0,
+                        catch_param,
                         indent,
                     });
                 } else {
@@ -1498,6 +1659,118 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    fn step_print_static_catches<'b>(
+        &self,
+        catches: &'b [crate::structure::CatchClause],
+        idx: usize,
+        catch_param: &str,
+        indent: usize,
+        tasks: &mut Vec<PrintTask<'b>>,
+        out: &mut String,
+    ) {
+        let Some(clause) = catches.get(idx) else {
+            return;
+        };
+        let pad = "  ".repeat(indent);
+        if idx == 0 {
+            out.push_str(&format!("{pad}}} catch ({catch_param}) {{\n"));
+        }
+
+        let binding = clause.binding.clone().unwrap_or_else(|| "e".to_string());
+        let is_last = idx + 1 == catches.len();
+        let type_names = static_catch_type_names(self.module, clause, is_last);
+
+        let emit_binding_alias = |body_indent: usize, out: &mut String| {
+            let bpad = "  ".repeat(body_indent);
+            if self.hoisted.contains(&binding) {
+                out.push_str(&format!("{bpad}{binding} = {catch_param};\n"));
+            } else if binding != catch_param && nodes_mention_ident_name(&clause.body, &binding) {
+                out.push_str(&format!("{bpad}const {binding} = {catch_param};\n"));
+            }
+        };
+
+        if catches.len() == 1 {
+            match type_names {
+                Some(tnames)
+                    if !static_catch_body_has_instanceof_guard(&clause.body, &binding, &tnames) =>
+                {
+                    let cond = tnames
+                        .iter()
+                        .map(|t| format!("{catch_param} instanceof {t}"))
+                        .collect::<Vec<_>>()
+                        .join(" || ");
+                    out.push_str(&format!("{pad}  if ({cond}) {{\n"));
+                    emit_binding_alias(indent + 2, out);
+                    tasks.push(PrintTask::RawOwned(format!(
+                        "{pad}  }} else {{\n{pad}    throw {catch_param};\n{pad}  }}\n"
+                    )));
+                    tasks.push(PrintTask::Nodes {
+                        slice: &clause.body,
+                        indent: indent + 2,
+                    });
+                }
+                _ => {
+                    emit_binding_alias(indent + 1, out);
+                    tasks.push(PrintTask::Nodes {
+                        slice: &clause.body,
+                        indent: indent + 1,
+                    });
+                }
+            }
+            return;
+        }
+
+        match type_names {
+            Some(tnames) => {
+                let cond = tnames
+                    .iter()
+                    .map(|t| format!("{catch_param} instanceof {t}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                if idx == 0 {
+                    out.push_str(&format!("{pad}  if ({cond}) {{\n"));
+                } else {
+                    out.push_str(&format!(" else if ({cond}) {{\n"));
+                }
+                emit_binding_alias(indent + 2, out);
+                if !is_last {
+                    tasks.push(PrintTask::StaticCatches {
+                        catches,
+                        idx: idx + 1,
+                        catch_param: catch_param.to_string(),
+                        indent,
+                    });
+                    tasks.push(PrintTask::RawOwned(format!("{pad}  }}")));
+                } else {
+                    tasks.push(PrintTask::RawOwned(format!(
+                        "{pad}  }} else {{\n{pad}    throw {catch_param};\n{pad}  }}\n"
+                    )));
+                }
+                tasks.push(PrintTask::Nodes {
+                    slice: &clause.body,
+                    indent: indent + 2,
+                });
+            }
+            None => {
+                if idx == 0 {
+                    emit_binding_alias(indent + 1, out);
+                    tasks.push(PrintTask::Nodes {
+                        slice: &clause.body,
+                        indent: indent + 1,
+                    });
+                } else {
+                    out.push_str(" else {\n");
+                    emit_binding_alias(indent + 2, out);
+                    tasks.push(PrintTask::RawOwned(format!("{pad}  }}\n")));
+                    tasks.push(PrintTask::Nodes {
+                        slice: &clause.body,
+                        indent: indent + 2,
+                    });
+                }
+            }
+        }
+    }
+
     fn step_print_leaf<'b>(
         &mut self,
         l: &'b Leaf,
@@ -1553,7 +1826,7 @@ impl<'m> Emitter<'m> {
             } => {
                 let pad = "  ".repeat(indent);
                 if self.opts.ts
-                    && self.opts.extension.is_none()
+                    && !self.opts.has_sugar_extension()
                     && let Some(Expr::Class {
                         ctor,
                         heritage,
@@ -1609,7 +1882,7 @@ impl<'m> Emitter<'m> {
             Leaf::Assign { target, value } => {
                 let pad = "  ".repeat(indent);
                 if self.opts.ts
-                    && self.opts.extension.is_none()
+                    && !self.opts.has_sugar_extension()
                     && let Expr::Class {
                         ctor,
                         heritage,
@@ -1722,7 +1995,7 @@ impl<'m> Emitter<'m> {
                     ..
                 } = value
                 {
-                    let cls_decs = if self.opts.ts && self.opts.extension.is_none() {
+                    let cls_decs = if self.opts.ts && !self.opts.has_sugar_extension() {
                         dec_scope.take(name)
                     } else {
                         None
@@ -1772,6 +2045,9 @@ impl<'m> Emitter<'m> {
             }
             Stmt::PhiDecl { name, value_id } => {
                 if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                    if self.hoisted.contains(name) {
+                        return;
+                    }
                     let ty_annot = self
                         .module
                         .value(*value_id)
@@ -1795,7 +2071,7 @@ impl<'m> Emitter<'m> {
                 });
             }
             Stmt::Expr(expr) => {
-                if (self.opts.ts || self.opts.extension.is_some())
+                if (self.opts.ts || self.opts.has_sugar_extension())
                     && let Some(fid) = crate::ts_enum::match_enum_marker_stmt(s)
                     && let Some(decl) = self.ts_enums.get(&fid)
                     && emit_ts_enum_decl(self.module, decl, &pad, out)
@@ -1967,7 +2243,7 @@ impl<'m> Emitter<'m> {
             Stmt::LexStore { name, value, .. } => {
                 let clean = sanitize(name);
                 if self.opts.ts
-                    && self.opts.extension.is_none()
+                    && !self.opts.has_sugar_extension()
                     && is_legal_ident(&clean)
                     && let Expr::Class {
                         ctor,
@@ -2004,7 +2280,7 @@ impl<'m> Emitter<'m> {
             }
             Stmt::GlobalStore { name, value, .. } => {
                 if self.opts.ts
-                    && self.opts.extension.is_none()
+                    && !self.opts.has_sugar_extension()
                     && is_legal_ident(name)
                     && let Expr::Class {
                         ctor,
@@ -2046,7 +2322,7 @@ impl<'m> Emitter<'m> {
             }
             Stmt::ModuleStore { name, value, .. } => {
                 if self.opts.ts
-                    && self.opts.extension.is_none()
+                    && !self.opts.has_sugar_extension()
                     && is_legal_ident(name)
                     && let Expr::Class {
                         ctor,
@@ -2729,4 +3005,91 @@ fn try_format_ts_enum_val(module: &Module, root: &Expr) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod static_catch_guard_tests {
+    use super::*;
+
+    #[test]
+    fn single_typed_catch_guard_rejects_negated_or_non_rethrowing_ifs() {
+        let tnames = vec!["DomainError".to_string()];
+        let e_id = || Expr::Ident("e".to_string());
+        let inst_of = |ty: &str| Expr::Compare {
+            op: CmpOp::InstanceOf,
+            left: Box::new(e_id()),
+            right: Box::new(Expr::Ident(ty.to_string())),
+        };
+        let ret_zero = || {
+            SNode::Stmts(vec![Leaf::Raw(Stmt::Return(Some(Expr::Lit(Lit::Int64(
+                0,
+            )))))])
+        };
+        let rethrow_e = || SNode::Stmts(vec![Leaf::Raw(Stmt::Throw(e_id()))]);
+
+        // 1. Negated `if (!(e instanceof DomainError))` must NOT suppress outer guard:
+        let negated = vec![SNode::If {
+            cond: Expr::Unary {
+                op: UnOp::LogicalNot,
+                operand: Box::new(inst_of("DomainError")),
+            },
+            then: vec![ret_zero()],
+            otherwise: vec![rethrow_e()],
+        }];
+        assert!(!static_catch_body_has_instanceof_guard(
+            &negated, "e", &tnames
+        ));
+
+        // 2. Positive `if (e instanceof DomainError)` without `else { throw e; }` must NOT suppress:
+        let missing_else = vec![SNode::If {
+            cond: inst_of("DomainError"),
+            then: vec![ret_zero()],
+            otherwise: Vec::new(),
+        }];
+        assert!(!static_catch_body_has_instanceof_guard(
+            &missing_else,
+            "e",
+            &tnames
+        ));
+
+        // 3. Positive `if (e instanceof DomainError)` whose `else` returns instead of rethrowing:
+        let non_rethrow_else = vec![SNode::If {
+            cond: inst_of("DomainError"),
+            then: vec![ret_zero()],
+            otherwise: vec![ret_zero()],
+        }];
+        assert!(!static_catch_body_has_instanceof_guard(
+            &non_rethrow_else,
+            "e",
+            &tnames
+        ));
+
+        // 4. Positive `if (e instanceof DomainError) { ... } else { throw e; }` DOES suppress:
+        let complete_guard = vec![SNode::If {
+            cond: inst_of("DomainError"),
+            then: vec![ret_zero()],
+            otherwise: vec![rethrow_e()],
+        }];
+        assert!(static_catch_body_has_instanceof_guard(
+            &complete_guard,
+            "e",
+            &tnames
+        ));
+
+        // 5. Multi-arm `if (e instanceof SubError) { ... } else if (e instanceof DomainError) { ... } else { throw e; }`:
+        let multi_chain = vec![SNode::If {
+            cond: inst_of("SubError"),
+            then: vec![ret_zero()],
+            otherwise: vec![SNode::If {
+                cond: inst_of("DomainError"),
+                then: vec![ret_zero()],
+                otherwise: vec![rethrow_e()],
+            }],
+        }];
+        assert!(static_catch_body_has_instanceof_guard(
+            &multi_chain,
+            "e",
+            &tnames
+        ));
+    }
 }

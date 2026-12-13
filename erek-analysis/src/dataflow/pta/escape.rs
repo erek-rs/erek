@@ -129,6 +129,8 @@ fn is_fresh_user_alloc(module: &Module, val: ValueId) -> bool {
             Op::AllocObject { .. }
                 | Op::AllocArray { .. }
                 | Op::AllocClosure { .. }
+                | Op::NewObject { .. }
+                | Op::NewArray { .. }
                 | Op::CreateObjectWithExcludedKeys { .. }
                 | Op::DefineClass(_)
                 | Op::DefineSendableClass(_)
@@ -252,7 +254,7 @@ impl PureBuiltinGuard {
             };
         }
         for fd in &module.functions {
-            if fd.is_external {
+            if fd.is_bodyless() {
                 continue;
             }
             for &b in &fd.blocks {
@@ -922,10 +924,18 @@ impl<'m> Pta<'m> {
             | Op::AsyncResolve { value, .. }
             | Op::AsyncReject { value, .. }
             | Op::AsyncGeneratorResolve { value, .. }
-            | Op::AsyncGeneratorReject { value, .. } => {
+            | Op::AsyncGeneratorReject { value, .. }
+            | Op::EtsAsyncOp {
+                kind: erek_ir::op::EtsAsyncKind::Reject,
+                arg: Some(value),
+            } => {
                 self.register(local(*value), Handler::ActivateEscaped);
             }
-            Op::Return { value: Some(rv) } if ctx.is_none() && !is_harness => {
+            Op::Return { value: Some(rv) }
+            | Op::EtsAsyncOp {
+                kind: erek_ir::op::EtsAsyncKind::Resolve,
+                arg: Some(rv),
+            } if ctx.is_none() && !is_harness => {
                 self.register(local(*rv), Handler::ActivateEscaped);
             }
             _ => {}
@@ -1068,6 +1078,8 @@ impl<'m> Pta<'m> {
                 Op::AllocObject { .. }
                     | Op::AllocArray { .. }
                     | Op::AllocClosure { .. }
+                    | Op::NewObject { .. }
+                    | Op::NewArray { .. }
                     | Op::DefineFunc { .. }
                     | Op::DefineClass(_)
                     | Op::DefineSendableClass(_)
@@ -1089,7 +1101,7 @@ impl<'m> Pta<'m> {
         let Some(fd) = module.func(fid) else {
             return false;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             return false;
         }
         let mut this_seeds: HashSet<ValueId> = HashSet::new();
@@ -1177,7 +1189,15 @@ impl<'m> Pta<'m> {
                     | Op::TryStoreGlobal { .. }
                     | Op::StoreModuleVar { .. }
                     | Op::PutLexVar { .. }
+                    | Op::StoreField { .. }
+                    | Op::StoreStaticField { .. }
+                    | Op::StoreElem { .. }
+                    | Op::EtsStoreByName { .. }
                     | Op::Call { .. }
+                    | Op::CallStatic { .. }
+                    | Op::CallVirt { .. }
+                    | Op::EtsCallByName { .. }
+                    | Op::EtsAsyncOp { .. }
                     | Op::RequireModule { .. }
                     | Op::Throw { .. }
                     | Op::Await { .. }

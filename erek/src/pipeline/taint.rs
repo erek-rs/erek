@@ -431,7 +431,8 @@ pub fn report_linked_owned_with_name_cache(
     let mut names = Vec::with_capacity(modules.len());
     let mut provs = Vec::with_capacity(modules.len());
     let mut first_err: Option<ErekError> = None;
-    let stream = modules.into_iter().map_while(|m| {
+    let retain_for_nc = name_cache.is_some_and(|nc| !nc.is_empty());
+    let stream = modules.into_iter().enumerate().map_while(|(idx, m)| {
         let InputModule {
             name,
             kind,
@@ -446,7 +447,7 @@ pub fn report_linked_owned_with_name_cache(
             manifests.push(txt.to_owned());
         }
         drop(module_json);
-        let retain_cap = kind.is_hbc() || config.lifecycle_harness;
+        let retain_cap = idx == 0 || retain_for_nc;
         match lift_module_parts(
             kind,
             abc,
@@ -587,10 +588,7 @@ fn class_scope_masks(ir: &Module, allowed_class: &[bool]) -> (Vec<bool>, Vec<boo
 }
 
 fn raw_func_name(ir: &Module, fid: erek_ir::FuncId) -> String {
-    ir.func(fid)
-        .and_then(|f| ir.sym.resolve(f.name))
-        .unwrap_or("<unnamed>")
-        .to_string()
+    super::analyze::format_ir_func_name(ir, fid)
 }
 
 fn build_report_scoped(

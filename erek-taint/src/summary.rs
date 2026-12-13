@@ -749,12 +749,13 @@ pub enum FallbackStep {
 /// `String.prototype.split`, `Array.prototype.join`, `parseInt`,
 /// `Number.parseInt`, and `Promise` async propagation).
 pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
-    let mut out = Vec::with_capacity(200);
+    let mut out = Vec::with_capacity(640);
     push_core_and_object_builtins(&mut out);
     push_collection_and_typed_array_builtins(&mut out);
     push_array_builtins(&mut out);
     push_string_and_regexp_builtins(&mut out);
     push_async_and_global_builtins(&mut out);
+    push_static_stdlib_builtins(&mut out);
     out
 }
 
@@ -834,13 +835,29 @@ fn push_core_and_object_builtins(out: &mut Vec<BuiltinSummarySpec>) {
         Summary::new("corpus-freq 18; ctor; source taint → typed array").flow(Param(0), Return),
     ));
     // ── Canonical namespace builtins (corpus-freq 0, preemptive) ──
-    // JSON.parse: string taint → the whole parsed object graph.
+    // JSON.parse:
+    // - 1-arg `JSON.parse(text)`: string taint → parsed object graph.
+    // - 2-arg dynamic `JSON.parse(text, reviver)`: string taint → parsed object
+    //   graph + `reviver(key, value)` callback gap; `reviver` return → parsed result.
     out.push((
         "JSON.parse",
         Some(1),
         Summary::new("canonical; string taint → parsed object graph")
             .flow(Param(0), Return)
             .exclusive(),
+    ));
+    out.push((
+        "JSON.parse",
+        Some(2),
+        Summary::new(
+            "canonical; string taint → parsed object graph + reviver(key, value); reviver return → parsed result",
+        )
+        .flow(Param(0), Return)
+        .callback(1)
+        .gap_enter(Param(0), 0)
+        .gap_enter(Param(0), 1)
+        .gap_return(FieldChain::new())
+        .exclusive(),
     ));
     // JSON.stringify: value taint → the JSON string.
     out.push((
@@ -1204,6 +1221,499 @@ fn push_async_and_global_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             .flow(Base, Return)
             .callback(0),
     ));
+}
+
+#[inline(never)]
+fn push_static_stdlib_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
+    // ── Static runtime stdlib types (`std.core.*` / `escompat.*`) ──
+    for prefix in ["std.core.StringBuilder", "StringBuilder"] {
+        let ctor_key: &'static str = match prefix {
+            "std.core.StringBuilder" => "std.core.StringBuilder.<ctor>",
+            _ => "StringBuilder.<ctor>",
+        };
+        let append_key: &'static str = match prefix {
+            "std.core.StringBuilder" => "std.core.StringBuilder.append",
+            _ => "StringBuilder.append",
+        };
+        let to_string_key: &'static str = match prefix {
+            "std.core.StringBuilder" => "std.core.StringBuilder.toString",
+            _ => "StringBuilder.toString",
+        };
+        out.push((
+            ctor_key,
+            None,
+            Summary::new("static StringBuilder.<ctor>; initial argument taint → receiver")
+                .flow(Param(0), Base),
+        ));
+        out.push((
+            append_key,
+            None,
+            Summary::new(
+                "static StringBuilder.append; argument + receiver taint → receiver & return",
+            )
+            .flow(Param(0), Base)
+            .flow(Param(0), Return)
+            .flow(Base, Return),
+        ));
+        out.push((
+            to_string_key,
+            None,
+            Summary::new("static StringBuilder.toString; receiver taint → string")
+                .flow(Base, Return)
+                .with_returns_primitive(),
+        ));
+    }
+
+    for name in ["std.core.String.concat", "String.concat"] {
+        out.push((
+            name,
+            None,
+            Summary::new("static String.concat; receiver + arguments taint → string")
+                .flow(Base, Return)
+                .flow(AnyParamFrom(0), Return)
+                .with_returns_primitive(),
+        ));
+    }
+    for name in [
+        "std.core.String.substring",
+        "String.substring",
+        "std.core.String.slice",
+        "String.slice",
+        "std.core.String.trim",
+        "String.trim",
+        "std.core.String.trimLeft",
+        "String.trimLeft",
+        "std.core.String.trimRight",
+        "String.trimRight",
+        "std.core.String.toLowerCase",
+        "String.toLowerCase",
+        "std.core.String.toUpperCase",
+        "String.toUpperCase",
+        "std.core.String.repeat",
+        "String.repeat",
+    ] {
+        out.push((
+            name,
+            None,
+            Summary::new("static String projection; receiver taint → string")
+                .flow(Base, Return)
+                .with_returns_primitive(),
+        ));
+    }
+    for name in [
+        "std.core.String.padStart",
+        "String.padStart",
+        "std.core.String.padEnd",
+        "String.padEnd",
+    ] {
+        out.push((
+            name,
+            None,
+            Summary::new("static String.pad*; receiver + fillString taint → string")
+                .flow(Base, Return)
+                .flow(Param(1), Return)
+                .with_returns_primitive(),
+        ));
+    }
+    for name in [
+        "std.core.String.replace",
+        "String.replace",
+        "std.core.String.replaceAll",
+        "String.replaceAll",
+    ] {
+        out.push((
+            name,
+            None,
+            Summary::new(
+                "static String.replace*; receiver + replacement taint → string; replacer callback gap",
+            )
+            .flow(Base, Return)
+            .flow(Param(1), Return)
+            .callback(1)
+            .gap_enter(Base, 0)
+            .gap_return(FieldChain::new())
+            .with_returns_primitive(),
+        ));
+    }
+    for name in ["std.core.String.split", "String.split"] {
+        out.push((
+            name,
+            None,
+            Summary::new("static String.split; receiver taint → string array").flow(Base, Return),
+        ));
+    }
+
+    for name in ["escompat.JSON.stringify", "std.core.JSON.stringify"] {
+        out.push((
+            name,
+            None,
+            Summary::new("static JSON.stringify; value taint → JSON string")
+                .flow(Param(0), Return)
+                .exclusive()
+                .with_returns_primitive()
+                .with_json_stringify_like(),
+        ));
+    }
+    for name in ["escompat.JSON.parse", "std.core.JSON.parse"] {
+        out.push((
+            name,
+            None,
+            Summary::new("static JSON.parse; string taint → parsed object graph")
+                .flow(Param(0), Return)
+                .exclusive(),
+        ));
+    }
+
+    for name in ["std.core.Promise.then", "Promise.then"] {
+        out.push((
+            name,
+            None,
+            Summary::new(
+                "gap: fulfilled static Promise taint → onFulfilled(val); cb return → chained Promise",
+            )
+            .callback(0)
+            .gap_enter(Base, 0)
+            .gap_return(FieldChain::new()),
+        ));
+    }
+
+    push_static_interop_builtins(out);
+}
+
+#[inline(never)]
+fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
+
+    macro_rules! push_esvalue {
+        ($([$($m:literal),+ $(,)?] => $build:expr),+ $(,)?) => {
+            $(
+                $(
+                    for key in [
+                        concat!("std.interop.ESValue.", $m),
+                        concat!("std.interop.js.ESValue.", $m),
+                        concat!("ESValue.", $m),
+                    ] {
+                        out.push((key, None, $build));
+                    }
+                )+
+            )+
+        };
+    }
+
+    push_esvalue!(
+        ["<ctor>"] => Summary::new("static ESValue.<ctor>; wrapped value taint → receiver")
+            .flow(Param(0), Base),
+        [
+            "wrap",
+            "wrapString",
+            "wrapNumber",
+            "wrapBoolean",
+            "wrapBigInt",
+            "wrapByte",
+            "wrapShort",
+            "wrapInt",
+            "wrapLong",
+            "wrapLongLossy",
+            "wrapFloat",
+            "wrapDouble",
+        ] => Summary::new("static ESValue.wrap*; argument taint → wrapped ESValue")
+            .flow(Param(0), Return),
+        [
+            "unwrap",
+            "toStaticObject",
+            "toPromise",
+            "values",
+            "entries",
+            "$_iterator",
+            "iterator",
+            "getProperty",
+            "getPropertySafe",
+        ] => Summary::new("static ESValue projection; receiver taint → return")
+            .flow(Base, Return),
+        ["toString", "toNumber", "toBigInt", "toBoolean"] => Summary::new(
+            "static ESValue primitive unwrap; receiver taint → primitive return",
+        )
+        .flow(Base, Return)
+        .with_returns_primitive(),
+        [
+            "toUndefined",
+            "toNull",
+            "isBoolean",
+            "isString",
+            "isNumber",
+            "isBigInt",
+            "isUndefined",
+            "isNull",
+            "isStaticObject",
+            "isECMAObject",
+            "isObject",
+            "isFunction",
+            "isPromise",
+            "typeOf",
+            "hasProperty",
+            "hasOwnProperty",
+            "instanceOf",
+            "isEqualTo",
+            "isStrictlyEqualTo",
+            "isEqualToSafe",
+            "areEqual",
+            "areStrictlyEqual",
+            "areEqualSafe",
+        ] => Summary::new("static ESValue type/equality predicate; pure primitive result")
+            .with_returns_primitive(),
+        ["setProperty"] => Summary::new("static ESValue.setProperty; value taint → receiver")
+            .flow(Param(1), Base),
+        ["invoke", "invokeWithRecv", "instantiate"] => Summary::new(
+            "static ESValue dynamic call fallback; receiver + varargs taint → return",
+        )
+        .flow(Base, Return)
+        .flow(AnyParamFrom(0), Return),
+        ["invokeMethod"] => Summary::new(
+            "static ESValue.invokeMethod fallback; receiver + varargs taint → return",
+        )
+        .flow(Base, Return)
+        .flow(AnyParamFrom(1), Return),
+        ["load"] => Summary::new("static ESValue.load; module specifier taint → module ESValue")
+            .flow(Param(0), Return),
+    );
+
+    for key in ["std.interop.js.JSValue.toString", "JSValue.toString"] {
+        out.push((
+            key,
+            None,
+            Summary::new("static JSValue.toString; receiver taint → string")
+                .flow(Base, Return)
+                .with_returns_primitive(),
+        ));
+    }
+
+    macro_rules! push_jsruntime {
+        ($([$($m:literal),+ $(,)?] => $build:expr),+ $(,)?) => {
+            $(
+                $(
+                    for key in [
+                        concat!("std.interop.js.JSRuntime.", $m),
+                        concat!("JSRuntime.", $m),
+                    ] {
+                        out.push((key, None, $build));
+                    }
+                )+
+            )+
+        };
+    }
+
+    push_jsruntime!(
+        [
+            "newJSValueBoolean",
+            "newJSValueByte",
+            "newJSValueChar",
+            "newJSValueShort",
+            "newJSValueInt",
+            "newJSValueLong",
+            "newJSValueFloat",
+            "newJSValueDouble",
+            "newJSValueString",
+            "newJSValueObject",
+            "newJSValueBigInt",
+            "getValueObject",
+            "getPropertyJSValue",
+            "getPropertyObject",
+            "getProperty",
+            "getElementJSValue",
+            "getElementObject",
+            "loadModule",
+            "loadModuleWithBundleName",
+            "CreateIterator",
+            "__createLambdaProxy",
+        ] => Summary::new("static JSRuntime wrap/read; first argument taint → return")
+            .flow(Param(0), Return),
+        [
+            "getValueBoolean",
+            "getValueDouble",
+            "getValueString",
+            "getPropertyBoolean",
+            "getPropertyByte",
+            "getPropertyChar",
+            "getPropertyShort",
+            "getPropertyInt",
+            "getPropertyLong",
+            "getPropertyFloat",
+            "getPropertyDouble",
+            "getPropertyString",
+            "getElementBoolean",
+            "getElementByte",
+            "getElementChar",
+            "getElementShort",
+            "getElementInt",
+            "getElementLong",
+            "getElementFloat",
+            "getElementDouble",
+        ] => Summary::new("static JSRuntime primitive read; object taint → primitive return")
+            .flow(Param(0), Return)
+            .with_returns_primitive(),
+        [
+            "setPropertyBoolean",
+            "setPropertyByte",
+            "setPropertyChar",
+            "setPropertyShort",
+            "setPropertyInt",
+            "setPropertyLong",
+            "setPropertyFloat",
+            "setPropertyDouble",
+            "setPropertyString",
+            "setPropertyJSValue",
+            "setPropertyObject",
+            "setProperty",
+            "setElementBoolean",
+            "setElementByte",
+            "setElementChar",
+            "setElementShort",
+            "setElementInt",
+            "setElementLong",
+            "setElementFloat",
+            "setElementDouble",
+            "setElementJSValue",
+            "setElementObject",
+        ] => Summary::new("static JSRuntime property/element write; value taint → target object")
+            .flow(Param(2), Param(0)),
+        ["invoke", "invokeDynamicFunction", "instantiate"] => Summary::new(
+            "static JSRuntime dynamic call fallback; arguments taint → return",
+        )
+        .flow(AnyParamFrom(0), Return),
+        ["iterate"] => Summary::new(
+            "gap: static JSRuntime.iterate; iterable taint → callback(elem)",
+        )
+        .callback(1)
+        .gap_enter(Param(0), 0),
+        [
+            "isJSValue",
+            "isStaticValue",
+            "isPromise",
+            "typeOf",
+            "hasProperty",
+            "hasPropertyObject",
+            "hasElement",
+            "hasOwnProperty",
+            "hasOwnPropertyJSValue",
+            "instanceOfStaticType",
+            "instanceOfDynamic",
+            "instanceOfStatic",
+            "strictEqual",
+            "getUndefined",
+            "getNull",
+        ] => Summary::new("static JSRuntime predicate/constant; pure primitive result")
+            .with_returns_primitive(),
+    );
+
+    macro_rules! push_dyn_fn {
+        ($($m:literal),+ $(,)?) => {
+            $(
+                for key in [
+                    concat!("std.interop.js.DynamicFunction.", $m),
+                    concat!("DynamicFunction.", $m),
+                ] {
+                    out.push((
+                        key,
+                        None,
+                        Summary::new(
+                            "static DynamicFunction invocation fallback; receiver + arguments taint → return",
+                        )
+                        .flow(Base, Return)
+                        .flow(AnyParamFrom(0), Return),
+                    ));
+                }
+            )+
+        };
+    }
+
+    push_dyn_fn!(
+        "invoke0",
+        "invoke1",
+        "invoke2",
+        "invoke3",
+        "invoke4",
+        "invoke5",
+        "invoke6",
+        "invoke7",
+        "invoke8",
+        "invoke9",
+        "invoke10",
+        "invoke11",
+        "invoke12",
+        "invoke13",
+        "invoke14",
+        "invoke15",
+        "invoke16",
+        "invokeR0",
+        "invokeR1",
+        "invokeR2",
+        "invokeR3",
+        "invokeR4",
+        "invokeR5",
+        "invokeR6",
+        "invokeR7",
+        "invokeR8",
+        "invokeR9",
+        "invokeR10",
+        "invokeR11",
+        "invokeR12",
+        "invokeR13",
+        "invokeR14",
+        "invokeR15",
+        "invokeR16",
+        "unsafeCall",
+        "invokeDynamic",
+    );
+
+    macro_rules! push_transfer_helper {
+        ($($m:literal),+ $(,)?) => {
+            $(
+                for key in [
+                    concat!("std.interop.js.InteropTransferHelper.", $m),
+                    concat!("InteropTransferHelper.", $m),
+                ] {
+                    out.push((
+                        key,
+                        None,
+                        Summary::new(
+                            "static InteropTransferHelper buffer transfer; input taint → transferred buffer",
+                        )
+                        .flow(Param(0), Return),
+                    ));
+                }
+            )+
+        };
+    }
+
+    push_transfer_helper!(
+        "transferArrayBufferToStatic",
+        "transferArrayBufferToDynamic",
+        "transferInt8ArrayToStatic",
+        "transferInt8ArrayToDynamic",
+        "transferUint8ArrayToStatic",
+        "transferUint8ArrayToDynamic",
+        "transferUint8ClampedArrayToStatic",
+        "transferUint8ClampedArrayToDynamic",
+        "transferInt16ArrayToStatic",
+        "transferInt16ArrayToDynamic",
+        "transferUint16ArrayToStatic",
+        "transferUint16ArrayToDynamic",
+        "transferInt32ArrayToStatic",
+        "transferInt32ArrayToDynamic",
+        "transferUint32ArrayToStatic",
+        "transferUint32ArrayToDynamic",
+        "transferFloat32ArrayToStatic",
+        "transferFloat32ArrayToDynamic",
+        "transferFloat64ArrayToStatic",
+        "transferFloat64ArrayToDynamic",
+        "transferBigInt64ArrayToStatic",
+        "transferBigInt64ArrayToDynamic",
+        "transferBigUint64ArrayToStatic",
+        "transferBigUint64ArrayToDynamic",
+        "transferDataViewToStatic",
+        "transferDataViewToDynamic",
+    );
 }
 
 #[cfg(test)]

@@ -41,7 +41,9 @@ use erek_ir::module::{FunctionKind, Module};
 use erek_ir::op::{CallKind, CmpOp, Op, PropKey, SuperKey};
 use erek_ir::{ConstId, Sym, UseDefChains};
 
-use crate::consts::{lit_of, lit_of_sym, render_regexp_flags, sym_regexp_pattern, sym_str};
+use crate::consts::{
+    lit_of, lit_of_static, lit_of_sym, render_regexp_flags, sym_regexp_pattern, sym_str,
+};
 use crate::expr::{Expr, IterOp, Lit, NodeStatus, ObjEntry};
 use crate::fitness::{Fitness, elision_reason, fallback_note, fitness_of, op_name};
 use crate::legalize::{Legalizer, is_legal_ident, sanitize};
@@ -978,6 +980,8 @@ pub(super) struct Recover<'m> {
     /// Explicit leading ABI frame layout when [`erek_ir::frame::FrameSlots`]
     /// governs `func` (`None` on legacy unannotated non-static DynamicEcma IR).
     pub(super) frame_slots: Option<erek_ir::frame::FrameSlots>,
+    /// True when `func` belongs to `Dialect::StaticArkTS`.
+    pub(super) is_static_dialect: bool,
     /// True when `func` is a derived class constructor (`ThrowIfSuperNotCalled`
     /// or direct `super(...)` call), where the entry `this` parameter slot holds
     /// `Hole` (`undefined`) until `super(...)` returns the constructed receiver.
@@ -1034,6 +1038,9 @@ impl<'m> Recover<'m> {
                 })
             })
         });
+        let is_static_dialect = module
+            .func(func)
+            .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS);
         let mut r = Recover {
             hidden_params: 0,
             module,
@@ -1048,6 +1055,7 @@ impl<'m> Recover<'m> {
             temp_names: HashMap::new(),
             param_names: Vec::new(),
             frame_slots: None,
+            is_static_dialect,
             is_derived_ctor,
             referenced_bare_names: HashSet::new(),
             catch_names: HashMap::new(),
@@ -1057,11 +1065,8 @@ impl<'m> Recover<'m> {
             class_fold: None,
             owned_slot_names: BTreeMap::new(),
             owned_descendant_globals: BTreeSet::new(),
-            owned_static_lambdas: (index.is_none()
-                && module
-                    .func(func)
-                    .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS))
-            .then(|| crate::static_folds::StaticLambdaRegistry::build(module)),
+            owned_static_lambdas: (index.is_none() && is_static_dialect)
+                .then(|| crate::static_folds::StaticLambdaRegistry::build(module)),
             paired_new_objects: HashMap::new(),
             paired_ctor_calls: HashMap::new(),
             mutated_ident_names: None,
@@ -1734,6 +1739,9 @@ impl<'m> Recover<'m> {
                 {
                     continue;
                 }
+                if self.is_static_dialect && self.static_const_expr_of_val(result).is_some() {
+                    continue;
+                }
                 let plain = self.live_plain_users_of(result);
                 let phi = self.chains.phi_users(result);
                 if plain.len() + phi.len() != 1 {
@@ -1771,6 +1779,11 @@ impl<'m> Recover<'m> {
                             ..
                         }
                     ) && !self.is_paired_three_way_static_binary(iid);
+                    let multi_ref_static_cast_use = matches!(
+                        use_op,
+                        Some(Op::StaticCast { from, to, .. })
+                            if ops::is_multi_ref_static_cast(*from, *to)
+                    );
                     let is_enclosing_lambda_this_field = match &inst.op {
                         Op::LoadField { obj, class, .. } => {
                             self.module
@@ -1793,6 +1806,7 @@ impl<'m> Recover<'m> {
                             !guard_use
                                 && !standalone_three_way_use
                                 && !unpaired_three_way_def
+                                && !multi_ref_static_cast_use
                                 && !foldable_lambda_ctor_arg
                                 && !self.paired_new_objects.contains_key(&iid)
                                 && use_block == def_block
@@ -1937,6 +1951,12 @@ impl<'m> Recover<'m> {
                 if let Some(cur_val) = inst.result
                     && matches!(inst.op, Op::GetEnv { .. } | Op::Mov { .. })
                     && self.is_env_only_value(cur_val)
+                {
+                    static_skip[pos] = true;
+                }
+                if self.is_static_dialect
+                    && let Some(cur_val) = inst.result
+                    && self.static_const_expr_of_val(cur_val).is_some()
                 {
                     static_skip[pos] = true;
                 }

@@ -963,7 +963,8 @@ mod tests {
         assert!(d1.text.contains("class Sample"), "{}", d1.text);
         assert!(d1.text.contains("async runStatic("), "{}", d1.text);
         assert!(d1.text.contains("new Sample()"), "{}", d1.text);
-        assert!(d1.text.contains("new int["), "{}", d1.text);
+        assert!(d1.text.contains("new FixedArray<int>("), "{}", d1.text);
+        assert!(d1.text.contains(".toLong()"), "{}", d1.text);
         assert!(d1.text.contains("instanceof Sample"), "{}", d1.text);
         assert!(d1.text.contains("Sample.sharedCount"), "{}", d1.text);
         assert!(d1.text.contains("Sample.staticHelper("), "{}", d1.text);

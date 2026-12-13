@@ -324,6 +324,8 @@ pub enum StaticAnnotationValue {
     Enum(StaticFieldId),
     Annotation(StaticAnnotationId),
     LiteralArray(StaticLiteralArrayId),
+    /// Untyped empty annotation array (`tag = b'H'` / `TypeId::VOID`, `count = 0`).
+    EmptyArray,
     I32Array(Vec<i32>),
     StringArray(Vec<StaticStringId>),
     RecordArray(Vec<StaticClassId>),
@@ -2698,6 +2700,11 @@ fn encode_annotation_elem_value(
             None,
             Some(PatchTarget::LiteralArray(*lid)),
         )),
+        StaticAnnotationValue::EmptyArray => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, 0);
+            Ok((AVT::Array as u8, Some(off), None))
+        }
         StaticAnnotationValue::I32Array(vals) => {
             let off = current_off(buf)?;
             write_uleb128(buf, vals.len() as u32);

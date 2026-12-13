@@ -196,6 +196,7 @@ enum StagedLnpOp {
 #[inline]
 fn component_type_from_tag(tag: u8) -> u8 {
     match tag {
+        b'H' => sys::Type_TypeId_VOID,
         b'K' => sys::Type_TypeId_U1,
         b'L' => sys::Type_TypeId_I8,
         b'M' => sys::Type_TypeId_U8,
@@ -1585,6 +1586,15 @@ impl Builder {
                     ValueRef::Scalar(self.container.create_scalar_value(kind))
                 }
                 AnnotationElemValue::Array(arr) => {
+                    if e.tag == b'H' && !arr.is_empty() && self.deferred_error.is_none() {
+                        self.deferred_error = Some(Error::Malformed {
+                            field: "annotation array element tag",
+                            context: format!(
+                                "untyped annotation array tag 0x48 ('H') requires count == 0, got {}",
+                                arr.len()
+                            ),
+                        });
+                    }
                     let items: Vec<ScalarValueKind> = arr
                         .iter()
                         .map(|&x| scalar_kind_from_array_elem(e.tag, u64::from(x)))
@@ -1593,6 +1603,15 @@ impl Builder {
                     ValueRef::Array(self.container.create_array_value(comp, items))
                 }
                 AnnotationElemValue::Array64(arr) => {
+                    if e.tag == b'H' && !arr.is_empty() && self.deferred_error.is_none() {
+                        self.deferred_error = Some(Error::Malformed {
+                            field: "annotation array element tag",
+                            context: format!(
+                                "untyped annotation array tag 0x48 ('H') requires count == 0, got {}",
+                                arr.len()
+                            ),
+                        });
+                    }
                     let items: Vec<ScalarValueKind> = arr
                         .iter()
                         .map(|&raw| scalar_kind_from_array_elem(e.tag, raw))
@@ -1608,6 +1627,15 @@ impl Builder {
                     ValueRef::Scalar(self.container.create_scalar_value(kind))
                 }
                 AnnotationElemValue::EntityArray(arr) => {
+                    if e.tag == b'H' && !arr.is_empty() && self.deferred_error.is_none() {
+                        self.deferred_error = Some(Error::Malformed {
+                            field: "annotation array element tag",
+                            context: format!(
+                                "untyped annotation array tag 0x48 ('H') requires count == 0, got {}",
+                                arr.len()
+                            ),
+                        });
+                    }
                     let items: Vec<ScalarValueKind> = arr
                         .iter()
                         .map(|&raw_h| match self.resolve_entity_by_tag(e.tag, raw_h) {

@@ -429,9 +429,12 @@ fn annotation_value_type_all_tags_match_sys_and_vendor() {
     with_untyped_array[types_base + 20] = Sys::Array as u8;
     let csum = erek_abc::adler32_abc(&with_untyped_array[12..]);
     with_untyped_array[8..12].copy_from_slice(&csum.to_le_bytes());
-    let err_arr = decode(&with_untyped_array).expect_err("untyped Sys::Array tag must fail decode");
+    let err_arr = decode(&with_untyped_array)
+        .expect_err("non-empty untyped Sys::Array tag (count == 1) must fail decode");
     assert!(
-        err_arr.to_string().contains("has no defined element size"),
+        err_arr
+            .to_string()
+            .contains("untyped array tag 0x48 ('H') requires count == 0"),
         "expected Sys::Array branch error, got: {err_arr}"
     );
 

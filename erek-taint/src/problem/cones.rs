@@ -7,10 +7,13 @@ use std::sync::Arc;
 use erek_analysis::callgraph::ClosedDispatchIndex;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey, is_keyed_alloc};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-use erek_ir::op::SuperKey;
+use erek_ir::op::{EtsAsyncKind, SuperKey};
 use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
-use crate::names::{call_base_value, resolve_namespace_classes_cached};
+use crate::names::{
+    CallSiteView, canonical_static_field_slot, resolve_namespace_classes_cached,
+    resolve_static_field_sym,
+};
 use crate::oracle::Oracle;
 use crate::reactive::{
     CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, is_context_sym, is_domain_sym,
@@ -136,6 +139,16 @@ impl<'m> TaintProblem<'m> {
                                     for sr in &t.slots {
                                         push_fn(sr.class_id, sr.slot, fid);
                                     }
+                                }
+                            }
+                            Op::LoadStaticField { class, field } => {
+                                if let Some((decl_cid, decl_slot)) = canonical_static_field_slot(
+                                    self.module,
+                                    &self.links,
+                                    *class,
+                                    *field,
+                                ) {
+                                    push_fn(decl_cid, decl_slot, fid);
                                 }
                             }
                             Op::LoadProp { object, name } => {
@@ -576,6 +589,21 @@ impl<'m> TaintProblem<'m> {
                                     }
                                 }
                             }
+                            Op::LoadStaticField { class, field } if !skip_unk => {
+                                let is_unk = inst.result.is_none_or(|rv| {
+                                    self.oracle.borrow().site_info_at(rv, iid).has_unknown
+                                });
+                                if is_unk
+                                    && let Some(slot) = canonical_static_field_slot(
+                                        self.module,
+                                        &self.links,
+                                        *class,
+                                        *field,
+                                    )
+                                {
+                                    unk_module_slots.insert(slot);
+                                }
+                            }
                             Op::GetModuleNamespace { index } if !skip_unk => {
                                 self.collect_unk_namespace_slots(
                                     f,
@@ -860,6 +888,41 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
+                        Op::LoadField {
+                            obj: object,
+                            class,
+                            field,
+                        } => {
+                            let is_num = resolve_static_field_sym(self.module, *class, *field)
+                                .and_then(|s| self.module.sym.resolve(s))
+                                .is_none_or(is_any_index_compatible_prop_str);
+                            let mut u = false;
+                            record_deref(*object, &mut by_site, is_num, &mut u);
+                            if u {
+                                has_unknown_deref = true;
+                                if is_num {
+                                    has_unknown_index_deref = true;
+                                }
+                            }
+                        }
+                        Op::EtsLoadByName {
+                            obj: object,
+                            field: name,
+                        } => {
+                            let is_num = self
+                                .module
+                                .sym
+                                .resolve(*name)
+                                .is_none_or(is_any_index_compatible_prop_str);
+                            let mut u = false;
+                            record_deref(*object, &mut by_site, is_num, &mut u);
+                            if u {
+                                has_unknown_deref = true;
+                                if is_num {
+                                    has_unknown_index_deref = true;
+                                }
+                            }
+                        }
                         Op::LoadPrivate { obj: object, .. } => {
                             record_deref(*object, &mut by_site, false, &mut has_unknown_deref);
                         }
@@ -896,7 +959,9 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
-                        Op::LoadPropIdx { object, .. } | Op::GetIterator { obj: object } => {
+                        Op::LoadPropIdx { object, .. }
+                        | Op::LoadElem { arr: object, .. }
+                        | Op::GetIterator { obj: object } => {
                             let mut u = false;
                             record_deref(*object, &mut by_site, true, &mut u);
                             if u {
@@ -1004,6 +1069,21 @@ impl<'m> TaintProblem<'m> {
                             value,
                             ..
                         }
+                        | Op::StoreField {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::EtsStoreByName {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::StoreElem {
+                            arr: object,
+                            val: value,
+                            ..
+                        }
                         | Op::SetObjectWithProto {
                             proto: value,
                             obj: object,
@@ -1074,7 +1154,11 @@ impl<'m> TaintProblem<'m> {
                         | Op::AsyncGeneratorResolve { value: rv, .. }
                         | Op::AsyncGeneratorReject { value: rv, .. }
                         | Op::SuspendGenerator { value: rv, .. }
-                        | Op::CreateIterResultObj { value: rv, .. } => {
+                        | Op::CreateIterResultObj { value: rv, .. }
+                        | Op::EtsAsyncOp {
+                            kind: EtsAsyncKind::Resolve,
+                            arg: Some(rv),
+                        } => {
                             if fn_ext_invocable {
                                 record_val_sites(*rv, &mut by_site);
                                 mark_val_escaped(*rv, iid, &mut escaped_sites, &mut esc_queue);
@@ -1093,16 +1177,37 @@ impl<'m> TaintProblem<'m> {
                                 mark_val_escaped(*value, iid, &mut escaped_sites, &mut esc_queue);
                             }
                         }
-                        Op::Throw { value } => {
+                        Op::StoreStaticField { class, field, val } => {
+                            record_val_sites(*val, &mut by_site);
+                            let slot_opt = canonical_static_field_slot(
+                                self.module,
+                                &self.links,
+                                *class,
+                                *field,
+                            );
+                            if !is_rung2_oracle
+                                || slot_opt.is_none_or(|slot| unk_module_slots.contains(&slot))
+                            {
+                                mark_val_escaped(*val, iid, &mut escaped_sites, &mut esc_queue);
+                            }
+                        }
+                        Op::Throw { value }
+                        | Op::EtsAsyncOp {
+                            kind: EtsAsyncKind::Reject,
+                            arg: Some(value),
+                        } => {
                             record_val_sites(*value, &mut by_site);
                             mark_val_escaped(*value, iid, &mut escaped_sites, &mut esc_queue);
                         }
-                        Op::Call {
-                            callee,
-                            this,
-                            args,
-                            kind,
-                        } => {
+                        op if crate::names::is_call_op(op) => {
+                            let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                                continue;
+                            };
+                            let callee_opt = view.callee_val;
+                            let this = view.this_arg;
+                            let args = view.explicit_args;
+                            let kind = view.kind;
+                            let base_opt = view.base_value(self.module, inst);
                             if is_rung2_oracle {
                                 self.record_reactive_call_store_edges(
                                     iid,
@@ -1385,10 +1490,10 @@ impl<'m> TaintProblem<'m> {
                                         }
                                     };
                                 if let Some(t) = this {
-                                    add_summary_edges(*t, args);
+                                    add_summary_edges(t, args);
                                 }
-                                if let Some(bv) = call_base_value(self.module, inst)
-                                    && Some(bv) != *this
+                                if let Some(bv) = base_opt
+                                    && Some(bv) != this
                                 {
                                     add_summary_edges(bv, args);
                                 }
@@ -1403,11 +1508,13 @@ impl<'m> TaintProblem<'m> {
                                 || self.gap_edges.contains_key(&iid)
                                 || self.reactive.is_modeled_reactive_call(iid)
                             {
-                                record_val_sites(*callee, &mut by_site);
-                                if let Some(t) = this {
-                                    record_val_sites(*t, &mut by_site);
+                                if let Some(cv) = callee_opt {
+                                    record_val_sites(cv, &mut by_site);
                                 }
-                                if let Some(bv) = call_base_value(self.module, inst) {
+                                if let Some(t) = this {
+                                    record_val_sites(t, &mut by_site);
+                                }
+                                if let Some(bv) = base_opt {
                                     record_val_sites(bv, &mut by_site);
                                 }
                                 for &a in args {
@@ -1420,11 +1527,13 @@ impl<'m> TaintProblem<'m> {
                                 || self.gap_edges.contains_key(&iid)
                                 || self.reactive.is_modeled_reactive_call(iid)
                             {
-                                record_val_sites(*callee, &mut sink_or_sum_by_site);
-                                if let Some(t) = this {
-                                    record_val_sites(*t, &mut sink_or_sum_by_site);
+                                if let Some(cv) = callee_opt {
+                                    record_val_sites(cv, &mut sink_or_sum_by_site);
                                 }
-                                if let Some(bv) = call_base_value(self.module, inst) {
+                                if let Some(t) = this {
+                                    record_val_sites(t, &mut sink_or_sum_by_site);
+                                }
+                                if let Some(bv) = base_opt {
                                     record_val_sites(bv, &mut sink_or_sum_by_site);
                                 }
                                 for &a in args {
@@ -1440,21 +1549,23 @@ impl<'m> TaintProblem<'m> {
                                         &mut esc_queue,
                                     );
                                 } else {
-                                    mark_val_escaped(
-                                        *callee,
-                                        iid,
-                                        &mut escaped_sites,
-                                        &mut esc_queue,
-                                    );
-                                    if let Some(t) = this {
+                                    if let Some(cv) = callee_opt {
                                         mark_val_escaped(
-                                            *t,
+                                            cv,
                                             iid,
                                             &mut escaped_sites,
                                             &mut esc_queue,
                                         );
                                     }
-                                    if let Some(bv) = call_base_value(self.module, inst) {
+                                    if let Some(t) = this {
+                                        mark_val_escaped(
+                                            t,
+                                            iid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
+                                    if let Some(bv) = base_opt {
                                         mark_val_escaped(
                                             bv,
                                             iid,
@@ -1739,32 +1850,45 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        let unwrap_callable_site_func = |site: InstId| -> Option<FuncId> {
-            let inst = self.module.inst(site)?;
+        let unwrap_callable_site_funcs = |site: InstId| -> Vec<FuncId> {
+            let Some(inst) = self.module.inst(site) else {
+                return Vec::new();
+            };
             match &inst.op {
-                Op::DefineFunc { body, .. } => Some(*body),
+                Op::DefineFunc { body, .. } => vec![*body],
+                Op::NewObject { class } => {
+                    let mut out = std::collections::BTreeSet::new();
+                    crate::gap::collect_static_lambda_methods(self.module, *class, &mut out);
+                    out.into_iter().collect()
+                }
                 Op::AllocClosure { func }
                 | Op::DefineMethod { func, .. }
                 | Op::CreateGenerator { func }
                 | Op::CreateAsyncGenerator { func } => {
                     let pf = crate::names::peel_movs_fast(self.module, *func);
-                    match self.module.value(pf)?.def {
+                    let Some(val) = self.module.value(pf) else {
+                        return Vec::new();
+                    };
+                    let f_opt = match val.def {
                         ValueDef::Const(cid) => match self.module.consts.get(cid) {
                             Some(Const::MethodRef { func: f, .. }) => Some(*f),
                             _ => None,
                         },
-                        ValueDef::Inst(fiid) => match &self.module.inst(fiid)?.op {
-                            Op::DefineFunc { body, .. } => Some(*body),
-                            Op::LoadConst(cid) => match self.module.consts.get(*cid) {
-                                Some(Const::MethodRef { func: f, .. }) => Some(*f),
+                        ValueDef::Inst(fiid) => {
+                            self.module.inst(fiid).and_then(|fi| match &fi.op {
+                                Op::DefineFunc { body, .. } => Some(*body),
+                                Op::LoadConst(cid) => match self.module.consts.get(*cid) {
+                                    Some(Const::MethodRef { func: f, .. }) => Some(*f),
+                                    _ => None,
+                                },
                                 _ => None,
-                            },
-                            _ => None,
-                        },
+                            })
+                        }
                         _ => None,
-                    }
+                    };
+                    f_opt.into_iter().collect()
                 }
-                _ => None,
+                _ => Vec::new(),
             }
         };
 
@@ -1778,14 +1902,16 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
             }
-            if is_rung2_oracle
-                && let Some(cb_fid) = unwrap_callable_site_func(cs)
-                && cb_fid.index() < n_funcs
-                && Some(cb_fid) != self.harness.fid
-                && !self.active_funcs.get(cb_fid.index())
-                && scanned_esc_funcs.set(cb_fid.index())
-            {
-                ext_fn_queue.push_back((cb_fid, true));
+            if is_rung2_oracle {
+                for cb_fid in unwrap_callable_site_funcs(cs) {
+                    if cb_fid.index() < n_funcs
+                        && Some(cb_fid) != self.harness.fid
+                        && !self.active_funcs.get(cb_fid.index())
+                        && scanned_esc_funcs.set(cb_fid.index())
+                    {
+                        ext_fn_queue.push_back((cb_fid, true));
+                    }
+                }
                 while let Some((efid, ext_ret)) = ext_fn_queue.pop_front() {
                     let Some(ef) = self.module.func(efid) else {
                         continue;
@@ -1805,7 +1931,11 @@ impl<'m> TaintProblem<'m> {
                                 | Op::AsyncGeneratorResolve { value: rv, .. }
                                 | Op::AsyncGeneratorReject { value: rv, .. }
                                 | Op::SuspendGenerator { value: rv, .. }
-                                | Op::CreateIterResultObj { value: rv, .. } => {
+                                | Op::CreateIterResultObj { value: rv, .. }
+                                | Op::EtsAsyncOp {
+                                    kind: EtsAsyncKind::Resolve,
+                                    arg: Some(rv),
+                                } => {
                                     if ext_ret {
                                         mark_val_escaped(
                                             *rv,
@@ -1818,7 +1948,11 @@ impl<'m> TaintProblem<'m> {
                                 Op::StoreGlobal { value, .. }
                                 | Op::StoreGlobalRecord { value, .. }
                                 | Op::TryStoreGlobal { value, .. }
-                                | Op::Throw { value } => {
+                                | Op::Throw { value }
+                                | Op::EtsAsyncOp {
+                                    kind: EtsAsyncKind::Reject,
+                                    arg: Some(value),
+                                } => {
                                     mark_val_escaped(
                                         *value,
                                         eiid,
@@ -1830,6 +1964,23 @@ impl<'m> TaintProblem<'m> {
                                     if unk_module_slots.contains(&(ef.class_id, *index)) {
                                         mark_val_escaped(
                                             *value,
+                                            eiid,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                        );
+                                    }
+                                }
+                                Op::StoreStaticField { class, field, val } => {
+                                    let slot_opt = canonical_static_field_slot(
+                                        self.module,
+                                        &self.links,
+                                        *class,
+                                        *field,
+                                    );
+                                    if slot_opt.is_none_or(|slot| unk_module_slots.contains(&slot))
+                                    {
+                                        mark_val_escaped(
+                                            *val,
                                             eiid,
                                             &mut escaped_sites,
                                             &mut esc_queue,
@@ -1851,6 +2002,21 @@ impl<'m> TaintProblem<'m> {
                                 | Op::StoreSuper {
                                     this_value: object,
                                     value,
+                                    ..
+                                }
+                                | Op::StoreField {
+                                    obj: object,
+                                    val: value,
+                                    ..
+                                }
+                                | Op::EtsStoreByName {
+                                    obj: object,
+                                    val: value,
+                                    ..
+                                }
+                                | Op::StoreElem {
+                                    arr: object,
+                                    val: value,
                                     ..
                                 }
                                 | Op::SetObjectWithProto {
@@ -1890,9 +2056,11 @@ impl<'m> TaintProblem<'m> {
                                         }
                                     }
                                 }
-                                Op::Call {
-                                    callee, this, args, ..
-                                } => {
+                                op if crate::names::is_call_op(op) => {
+                                    let Some(view) = CallSiteView::from_inst(self.module, einst)
+                                    else {
+                                        continue;
+                                    };
                                     for &cal in self.callgraph.callees_of_call_at(eiid) {
                                         if cal.index() < n_funcs
                                             && Some(cal) != self.harness.fid
@@ -1918,21 +2086,23 @@ impl<'m> TaintProblem<'m> {
                                         && !is_sum
                                         && !self.reactive.is_non_host_escaping_call(eiid);
                                     if unmod_ext {
-                                        mark_val_escaped(
-                                            *callee,
-                                            eiid,
-                                            &mut escaped_sites,
-                                            &mut esc_queue,
-                                        );
-                                        if let Some(t) = this {
+                                        if let Some(cv) = view.callee_val {
                                             mark_val_escaped(
-                                                *t,
+                                                cv,
                                                 eiid,
                                                 &mut escaped_sites,
                                                 &mut esc_queue,
                                             );
                                         }
-                                        if let Some(bv) = call_base_value(self.module, einst) {
+                                        if let Some(t) = view.this_arg {
+                                            mark_val_escaped(
+                                                t,
+                                                eiid,
+                                                &mut escaped_sites,
+                                                &mut esc_queue,
+                                            );
+                                        }
+                                        if let Some(bv) = view.base_value(self.module, einst) {
                                             mark_val_escaped(
                                                 bv,
                                                 eiid,
@@ -1940,7 +2110,7 @@ impl<'m> TaintProblem<'m> {
                                                 &mut esc_queue,
                                             );
                                         }
-                                        for &a in args {
+                                        for &a in view.explicit_args {
                                             mark_val_escaped(
                                                 a,
                                                 eiid,

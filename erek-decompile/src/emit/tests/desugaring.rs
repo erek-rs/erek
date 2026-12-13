@@ -845,6 +845,92 @@ fn ts_enum_iife_recovery_es2abc_and_tsc_respects_ts_and_extension_gating() {
         "split extension mode must suppress duplicate `let Color;`:\n{}",
         split_ext.files[0].text
     );
+
+    // 4. `--forensic` (`EmitOptions::with_forensic(true)`) on dynamic JS/TS must be
+    //    byte-for-byte identical to non-forensic output (never activating sugar/enum/unwrap
+    //    gates on plain JS, and never disabling `@Decorator` / `enum` recovery on `--ts`),
+    //    across single-file, split, and chunked/oversized split paths:
+    let forensic_js_opts = EmitOptions::default().with_forensic(true);
+    assert!(forensic_js_opts.is_forensic());
+    assert!(!forensic_js_opts.has_sugar_extension());
+    let forensic_js_out = decompile_module(&m, &forensic_js_opts);
+    assert_eq!(forensic_js_out.text, js_out.text);
+    assert_eq!(forensic_js_out.stats, js_out.stats);
+
+    let split_js = crate::split::decompile_module_split(&m, &EmitOptions::default());
+    let split_forensic_js = crate::split::decompile_module_split(&m, &forensic_js_opts);
+    assert_eq!(split_forensic_js.files, split_js.files);
+    assert_eq!(split_forensic_js.stats, split_js.stats);
+
+    let tiny_limits = BatchLimits {
+        max_insts: 1,
+        max_funcs: 1,
+    };
+    let mut split_js_chunked = Vec::new();
+    let stats_js_chunked = crate::split::decompile_module_split_each_with_limits(
+        &m,
+        &EmitOptions::default(),
+        tiny_limits,
+        |f| -> Result<(), std::convert::Infallible> {
+            split_js_chunked.push(f);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let mut split_forensic_chunked = Vec::new();
+    let stats_forensic_chunked = crate::split::decompile_module_split_each_with_limits(
+        &m,
+        &forensic_js_opts,
+        tiny_limits,
+        |f| -> Result<(), std::convert::Infallible> {
+            split_forensic_chunked.push(f);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(split_forensic_chunked, split_js_chunked);
+    assert_eq!(stats_forensic_chunked, stats_js_chunked);
+
+    let forensic_ts_opts = ts_opts.clone().with_forensic(true);
+    let forensic_ts_out = decompile_module(&m, &forensic_ts_opts);
+    assert_eq!(forensic_ts_out.text, ts_out.text);
+    assert_eq!(forensic_ts_out.stats, ts_out.stats);
+    let split_forensic_ts = crate::split::decompile_module_split(&m, &forensic_ts_opts);
+    assert_eq!(split_forensic_ts.files, split_ts.files);
+    assert_eq!(split_forensic_ts.stats, split_ts.stats);
+
+    // 5. `EmitOptions::with_forensic(false)` round-trip unwrapping:
+    let plain_roundtrip = EmitOptions::default()
+        .with_forensic(true)
+        .with_forensic(true)
+        .with_forensic(false);
+    assert!(!plain_roundtrip.is_forensic());
+    assert!(!plain_roundtrip.has_sugar_extension());
+    assert!(plain_roundtrip.extension.is_none());
+
+    let sugar_arc: std::sync::Arc<dyn DecompileExtension> = std::sync::Arc::new(UnwrapInitExt);
+    let wrapped_sugar = EmitOptions {
+        extension: Some(sugar_arc.clone()),
+        ..EmitOptions::default()
+    }
+    .with_forensic(true);
+    assert!(wrapped_sugar.is_forensic());
+    assert!(wrapped_sugar.has_sugar_extension());
+    assert!(
+        format!("{forensic_js_opts:?}").contains("ForensicExtensionWrapper { has_inner: false }"),
+        "{forensic_js_opts:?}"
+    );
+    assert!(
+        format!("{wrapped_sugar:?}").contains("ForensicExtensionWrapper { has_inner: true }"),
+        "{wrapped_sugar:?}"
+    );
+    let unwrapped_sugar = wrapped_sugar.with_forensic(false);
+    assert!(!unwrapped_sugar.is_forensic());
+    assert!(unwrapped_sugar.has_sugar_extension());
+    assert!(std::sync::Arc::ptr_eq(
+        unwrapped_sugar.extension.as_ref().unwrap(),
+        &sugar_arc
+    ));
 }
 
 #[test]

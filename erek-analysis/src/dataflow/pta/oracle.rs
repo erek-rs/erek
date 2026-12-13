@@ -27,7 +27,8 @@ use super::analyze;
 use super::channel_canary::StorageCanaryGroup;
 use super::env::{EnvAnswer, EnvState};
 use super::scan::{
-    ConstMethodRefMemo, callable_body, is_harness_func, is_object_assign_callee, is_super_call_kind,
+    ConstMethodRefMemo, callable_body, is_harness_func, is_object_assign_callee,
+    is_static_scalar_val, is_super_call_kind,
 };
 use super::solver::Pta;
 use super::{Obj, ObjLoc, PackedCtx, PtaStats, Ptr};
@@ -323,8 +324,19 @@ impl<'m> Pta<'m> {
         }
         let mut sites: BTreeMap<InstId, CallEdge> = BTreeMap::new();
         for (iid, base_edge) in base.sites() {
+            let is_static_virt = matches!(
+                module.inst(iid).map(|i| &i.op),
+                Some(Op::CallVirt { .. } | Op::EtsCallByName { .. })
+            );
+            let pta_complete_here = !stats_engine.capped
+                && !hop_cut_calls.contains(&iid)
+                && (roots.is_none() || scanned_funcs.contains(&base_edge.caller))
+                && !pta_partial.contains(&iid)
+                && pta_targets.get(&iid).is_some_and(|ts| !ts.is_empty());
             let mut targets: BTreeSet<FuncId> = BTreeSet::new();
-            if let CallTargets::Resolved(ts) = &base_edge.targets {
+            if !(is_static_virt && !base_edge.resolution_complete && pta_complete_here)
+                && let CallTargets::Resolved(ts) = &base_edge.targets
+            {
                 targets.extend(ts.iter().copied());
             }
             if let Some(ts) = pta_targets.get(&iid) {
@@ -339,15 +351,7 @@ impl<'m> Pta<'m> {
                     resolution_complete: false,
                 }
             } else {
-                let resolution_complete = if base_edge.resolution_complete {
-                    true
-                } else if stats_engine.capped || hop_cut_calls.contains(&iid) {
-                    false
-                } else if roots.is_none() || scanned_funcs.contains(&base_edge.caller) {
-                    !pta_partial.contains(&iid) && pta_targets.contains_key(&iid)
-                } else {
-                    false
-                };
+                let resolution_complete = base_edge.resolution_complete || pta_complete_here;
                 CallEdge {
                     caller: base_edge.caller,
                     kind: base_edge.kind,
@@ -431,14 +435,41 @@ impl<'m> Pta<'m> {
                     .get(base_edge.caller.index())
                     .copied()
                     .unwrap_or(true);
-                let mut targets: BTreeSet<FuncId> = BTreeSet::new();
-                if let CallTargets::Resolved(ts) = &base_edge.targets {
-                    targets.extend(ts.iter().copied());
-                }
+                let is_static_virt = matches!(
+                    module.inst(iid).map(|i| &i.op),
+                    Some(Op::CallVirt { .. } | Op::EtsCallByName { .. })
+                );
+                let mut pta_only_targets: BTreeSet<FuncId> = BTreeSet::new();
                 if retain_base && let Some(ts) = base_call_targets.get(&iid) {
-                    targets.extend(ts.iter().copied());
+                    pta_only_targets.extend(ts.iter().copied());
                 }
                 if let Some(ts) = rec_call_targets.get(&iid) {
+                    pta_only_targets.extend(ts.iter().copied());
+                }
+                let pta_complete_here = if hop_cut_calls.contains(&iid) {
+                    false
+                } else if !retain_base {
+                    !rec_partial.contains(&iid) && !pta_only_targets.is_empty()
+                } else if roots.is_none() || scanned_funcs.contains(&base_edge.caller) {
+                    let caller_base_ok = base_scanned
+                        .get(base_edge.caller.index())
+                        .copied()
+                        .unwrap_or(false)
+                        || !may_run_unrecorded
+                            .get(base_edge.caller.index())
+                            .copied()
+                            .unwrap_or(true);
+                    caller_base_ok
+                        && !base_partial.contains(&iid)
+                        && !rec_partial.contains(&iid)
+                        && !pta_only_targets.is_empty()
+                } else {
+                    false
+                };
+                let mut targets = pta_only_targets;
+                if !(is_static_virt && !base_edge.resolution_complete && pta_complete_here)
+                    && let CallTargets::Resolved(ts) = &base_edge.targets
+                {
                     targets.extend(ts.iter().copied());
                 }
                 let edge = if targets.is_empty() {
@@ -450,29 +481,7 @@ impl<'m> Pta<'m> {
                         resolution_complete: false,
                     }
                 } else {
-                    let resolution_complete = if base_edge.resolution_complete {
-                        true
-                    } else if hop_cut_calls.contains(&iid) {
-                        false
-                    } else if !retain_base {
-                        !rec_partial.contains(&iid) && rec_call_targets.contains_key(&iid)
-                    } else if roots.is_none() || scanned_funcs.contains(&base_edge.caller) {
-                        let caller_base_ok = base_scanned
-                            .get(base_edge.caller.index())
-                            .copied()
-                            .unwrap_or(false)
-                            || !may_run_unrecorded
-                                .get(base_edge.caller.index())
-                                .copied()
-                                .unwrap_or(true);
-                        caller_base_ok
-                            && !base_partial.contains(&iid)
-                            && !rec_partial.contains(&iid)
-                            && (base_call_targets.contains_key(&iid)
-                                || rec_call_targets.contains_key(&iid))
-                    } else {
-                        false
-                    };
+                    let resolution_complete = base_edge.resolution_complete || pta_complete_here;
                     CallEdge {
                         caller: base_edge.caller,
                         kind: base_edge.kind,
@@ -1082,7 +1091,7 @@ fn compute_externally_invocable(
                             Op::Call {
                                 kind: erek_ir::CallKind::New | erek_ir::CallKind::NewSpread,
                                 ..
-                            }
+                            } | Op::NewObject { .. }
                         )
                     {
                         has_harness_components = true;
@@ -1125,7 +1134,7 @@ fn compute_externally_invocable(
         if !has_named_main && roots.is_none() {
             for (fi, fd) in module.functions.iter().enumerate() {
                 let fid = FuncId::new(fi as u32);
-                if !fd.is_external
+                if !fd.is_bodyless()
                     && !fd.blocks.is_empty()
                     && graph.callers_of(fid).is_empty()
                     && !recorded_funcs.contains(&fid)
@@ -1238,6 +1247,13 @@ fn compute_externally_invocable(
                     }
                 });
             }
+            Ptr::StaticField(_, _) if roots.is_some() => {
+                pts.for_each_obj_id(pid, |o| {
+                    if escaped_objs.insert(o) {
+                        obj_queue.push_back(o);
+                    }
+                });
+            }
             Ptr::ModuleVar(cid, slot)
                 if !seal_internal_esm_exports
                     || links.is_module_slot_dynamically_imported(ModuleSlotRef {
@@ -1278,23 +1294,70 @@ fn compute_externally_invocable(
 
     // Arguments / `this` escaping into incomplete / external calls.
     for &(call, caller_ctx) in tainted_calls {
-        if let Some(Op::Call { this, args, .. }) = module.inst(call).map(|i| &i.op) {
-            if let Some(t) = this {
+        match module.inst(call).map(|i| &i.op) {
+            Some(Op::Call { this, args, .. }) => {
+                if let Some(t) = this {
+                    enqueue_ptr(
+                        Ptr::Local(*t, caller_ctx),
+                        pts,
+                        &mut escaped_objs,
+                        &mut obj_queue,
+                    );
+                }
+                for &a in args {
+                    enqueue_ptr(
+                        Ptr::Local(a, caller_ctx),
+                        pts,
+                        &mut escaped_objs,
+                        &mut obj_queue,
+                    );
+                }
+            }
+            Some(Op::CallStatic { callee, args }) => {
+                let skip_this = graph
+                    .edge_at(call)
+                    .map(|e| e.caller)
+                    .or_else(|| links.inst_func(module, call))
+                    .is_some_and(|cf| {
+                        crate::callgraph::is_clean_external_static_super_ctor_call(
+                            module,
+                            cf,
+                            *callee,
+                            args.len(),
+                        )
+                    });
+                for (i, &a) in args.iter().enumerate() {
+                    if !(skip_this && i == 0) && !is_static_scalar_val(module, a) {
+                        enqueue_ptr(
+                            Ptr::Local(a, caller_ctx),
+                            pts,
+                            &mut escaped_objs,
+                            &mut obj_queue,
+                        );
+                    }
+                }
+            }
+            Some(
+                Op::CallVirt { receiver, args, .. } | Op::EtsCallByName { receiver, args, .. },
+            ) => {
                 enqueue_ptr(
-                    Ptr::Local(*t, caller_ctx),
+                    Ptr::Local(*receiver, caller_ctx),
                     pts,
                     &mut escaped_objs,
                     &mut obj_queue,
                 );
+                for &a in args.iter() {
+                    if !is_static_scalar_val(module, a) {
+                        enqueue_ptr(
+                            Ptr::Local(a, caller_ctx),
+                            pts,
+                            &mut escaped_objs,
+                            &mut obj_queue,
+                        );
+                    }
+                }
             }
-            for &a in args {
-                enqueue_ptr(
-                    Ptr::Local(a, caller_ctx),
-                    pts,
-                    &mut escaped_objs,
-                    &mut obj_queue,
-                );
-            }
+            _ => {}
         }
     }
 
@@ -1359,8 +1422,34 @@ fn compute_externally_invocable(
                         | Op::CopyDataProps {
                             dst: object,
                             src: value,
+                        }
+                        | Op::StoreField {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::StoreElem {
+                            arr: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::EtsStoreByName {
+                            obj: object,
+                            val: value,
+                            ..
                         } => {
-                            if pts.contains_unknown_or_global(Ptr::Local(*object, ctx)) {
+                            if !is_static_scalar_val(module, *value)
+                                && pts.contains_unknown_or_global(Ptr::Local(*object, ctx))
+                            {
+                                enqueue_ptr(Ptr::Local(*value, ctx), pts, escaped_objs, obj_queue);
+                            }
+                        }
+                        Op::StoreStaticField {
+                            class, val: value, ..
+                        } => {
+                            if !is_static_scalar_val(module, *value)
+                                && module.class(*class).is_some_and(|c| c.is_external())
+                            {
                                 enqueue_ptr(Ptr::Local(*value, ctx), pts, escaped_objs, obj_queue);
                             }
                         }
@@ -1438,7 +1527,11 @@ fn compute_externally_invocable(
                         | Op::AsyncResolve { value, .. }
                         | Op::AsyncReject { value, .. }
                         | Op::AsyncGeneratorResolve { value, .. }
-                        | Op::AsyncGeneratorReject { value, .. } => {
+                        | Op::AsyncGeneratorReject { value, .. }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Reject,
+                            arg: Some(value),
+                        } => {
                             enqueue_ptr(Ptr::Local(*value, ctx), pts, escaped_objs, obj_queue);
                         }
                         _ => {}
@@ -1492,8 +1585,13 @@ fn compute_externally_invocable(
                 for &b in &fd.blocks {
                     let Some(bb) = module.block(b) else { continue };
                     for &iid in &bb.insts {
-                        if let Some(Op::Return { value: Some(rv) }) =
-                            module.inst(iid).map(|i| &i.op)
+                        if let Some(
+                            Op::Return { value: Some(rv) }
+                            | Op::EtsAsyncOp {
+                                kind: erek_ir::op::EtsAsyncKind::Resolve,
+                                arg: Some(rv),
+                            },
+                        ) = module.inst(iid).map(|i| &i.op)
                         {
                             if scanned.contains(&(fid, PackedCtx::NONE)) {
                                 enqueue_ptr(

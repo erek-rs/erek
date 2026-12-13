@@ -355,10 +355,19 @@ impl<'m> Ctx<'m> {
             for &b in &blocks {
                 frame.irr_of_block.insert(b, id);
             }
+            let init_val = if self.is_static_arkts {
+                Some(
+                    initial_entry
+                        .map(|e| self.state_lit(e))
+                        .unwrap_or_else(|| self.state_none_lit()),
+                )
+            } else {
+                initial_entry.map(|e| num_lit(e.index() as f64))
+            };
             decls.push(SNode::Stmts(vec![Leaf::Decl {
                 name: state_var.clone(),
                 mutable: true,
-                value: initial_entry.map(|e| num_lit(e.index() as f64)),
+                value: init_val,
             }]));
             frame.irr_plans.insert(
                 id,
@@ -843,7 +852,7 @@ impl<'m> Ctx<'m> {
     ) -> Vec<SNode> {
         let mut out = Vec::new();
         if let Some((_, sv)) = self.edge_enters_irreducible(from, to) {
-            out.push(irr_entry_assign(sv, to));
+            out.push(self.irr_entry_assign(sv, to));
         }
         if let Some(act) = self.edge_structural_action(from, to, follow) {
             out.push(act);
@@ -1302,7 +1311,7 @@ impl<'m> Ctx<'m> {
                     let mut other_body = Vec::new();
                     Self::push_stmts(&mut other_body, Self::stmts_leaves(&tgt_phi));
                     if let Some((_, sv)) = self.edge_enters_irreducible(head, tgt_entry) {
-                        other_body.push(irr_entry_assign(sv, tgt_entry));
+                        other_body.push(self.irr_entry_assign(sv, tgt_entry));
                     }
                     self.stats.ifs += 1;
                     let if_node = SNode::If {
@@ -1668,7 +1677,7 @@ impl<'m> Ctx<'m> {
                     if else_r.is_some()
                         && let Some((_, sv)) = self.edge_enters_irreducible(head, f)
                     {
-                        otherwise.push(irr_entry_assign(sv, f));
+                        otherwise.push(self.irr_entry_assign(sv, f));
                     }
                     let mut duped_f = false;
                     if no_act_f
@@ -1790,7 +1799,7 @@ impl<'m> Ctx<'m> {
                         if arm_r.is_some()
                             && let Some((_, sv)) = self.edge_enters_irreducible(head, target)
                         {
-                            init.push(irr_entry_assign(sv, target));
+                            init.push(self.irr_entry_assign(sv, target));
                         }
                         let tests = next.tests.clone();
                         let is_default = next.is_default;
@@ -2779,15 +2788,33 @@ fn strict_eq_key_of_lit(lit: &crate::expr::Lit) -> Option<SwitchStrictEqKey> {
     }
 }
 
-pub(in crate::structure) fn irr_entry_assign(state_var: String, to: BlockId) -> SNode {
-    SNode::Stmts(vec![Leaf::Assign {
-        target: state_var,
-        value: num_lit(to.index() as f64),
-    }])
+impl<'a> Ctx<'a> {
+    pub(in crate::structure) fn state_lit(&self, b: BlockId) -> Expr {
+        if self.is_static_arkts {
+            Expr::Lit(crate::expr::Lit::Int64(b.index() as i64))
+        } else {
+            num_lit(b.index() as f64)
+        }
+    }
+
+    pub(in crate::structure) fn state_none_lit(&self) -> Expr {
+        if self.is_static_arkts {
+            Expr::Lit(crate::expr::Lit::Int64(-1))
+        } else {
+            Expr::Lit(crate::expr::Lit::Undefined)
+        }
+    }
+
+    pub(in crate::structure) fn irr_entry_assign(&self, state_var: String, to: BlockId) -> SNode {
+        SNode::Stmts(vec![Leaf::Assign {
+            target: state_var,
+            value: self.state_lit(to),
+        }])
+    }
 }
 
 /// An out-of-set edge inside the irreducible fallback: reset any local
-/// hoisted state variable to `undefined`, emit incoming assignments/actions
+/// hoisted state variable to `undefined` (or `-1` in `StaticArkTS`), emit incoming assignments/actions
 /// for the destination, and append a labeled `break <dispatch_label>` when
 /// the edge action does not already jump out.
 pub(in crate::structure) fn out_exits(
@@ -2801,7 +2828,7 @@ pub(in crate::structure) fn out_exits(
     if let Some(sv) = reset_state {
         body.push(SNode::Stmts(vec![Leaf::Assign {
             target: sv.to_string(),
-            value: Expr::Lit(crate::expr::Lit::Undefined),
+            value: ctx.state_none_lit(),
         }]));
     }
     let act = ctx.edge_action(from, to);

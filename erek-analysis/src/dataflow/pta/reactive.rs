@@ -2059,6 +2059,77 @@ impl<'m> Pta<'m> {
                 return true;
             }
         }
+        match self.module.inst(load_iid).map(|i| &i.op) {
+            Some(Op::LoadField { obj, class, field }) => {
+                let opt_name = crate::callgraph::resolve_field_sym(self.module, *class, *field);
+                if self
+                    .graph
+                    .pts_nonempty_all(Ptr::Local(*obj, ctx), |o| match o {
+                        Obj::Site {
+                            site, ctx: obj_ctx, ..
+                        } => {
+                            let loc = ObjLoc::Site(site, obj_ctx);
+                            matches!(
+                                self.module.inst(site).map(|i| &i.op),
+                                Some(Op::NewObject { .. })
+                            ) && !self.tainted_locs.contains(&loc)
+                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
+                                    b.contains(&Slot::Dynamic)
+                                        || opt_name.is_none_or(|n| b.contains(&Slot::Named(n)))
+                                })
+                        }
+                        _ => false,
+                    })
+                {
+                    return true;
+                }
+            }
+            Some(Op::EtsLoadByName { obj, field }) => {
+                if self
+                    .graph
+                    .pts_nonempty_all(Ptr::Local(*obj, ctx), |o| match o {
+                        Obj::Site {
+                            site, ctx: obj_ctx, ..
+                        } => {
+                            let loc = ObjLoc::Site(site, obj_ctx);
+                            matches!(
+                                self.module.inst(site).map(|i| &i.op),
+                                Some(Op::NewObject { .. })
+                            ) && !self.tainted_locs.contains(&loc)
+                                && !self.loc_accessors.contains_key(&(loc, *field))
+                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
+                                    b.contains(&Slot::Named(*field)) || b.contains(&Slot::Dynamic)
+                                })
+                        }
+                        _ => false,
+                    })
+                {
+                    return true;
+                }
+            }
+            Some(Op::LoadElem { arr, .. })
+                if self
+                    .graph
+                    .pts_nonempty_all(Ptr::Local(*arr, ctx), |o| match o {
+                        Obj::Site {
+                            site, ctx: obj_ctx, ..
+                        } => {
+                            let loc = ObjLoc::Site(site, obj_ctx);
+                            matches!(
+                                self.module.inst(site).map(|i| &i.op),
+                                Some(Op::NewArray { .. })
+                            ) && !self.tainted_locs.contains(&loc)
+                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
+                                    b.contains(&Slot::Index) || b.contains(&Slot::Dynamic)
+                                })
+                        }
+                        _ => false,
+                    }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
         false
     }
 

@@ -251,6 +251,43 @@ impl<'m> Ctx<'m> {
                 while j < children.len() && self.f_mut().cov(children[j]) == Cov::Uniform(Some(p)) {
                     j += 1;
                 }
+                // Absorb any trailing try-path-only unprotected `PhiDecl`/`PhiAssign`
+                // trampoline prefix (`children[j .. j + rejoin]`) that every handler
+                // of `p` jumps over to `children[j + rejoin]` (`BigInt8` / `CastAny`):
+                // pure phi wiring cannot throw (zero over-protection), and leaving it
+                // after `try/catch` would overwrite the catch handler's phi assignments!
+                if !self.is_suppressed(p)
+                    && j < children.len()
+                    && self.f_mut().cov(children[j]) == Cov::Uniform(None)
+                    && let Some(rejoin) = self.handler_rejoin_index(p, &children[j..])
+                    && rejoin > 0
+                    && (j..j + rejoin).all(|k| self.f_mut().cov(children[k]) == Cov::Uniform(None))
+                    && self.defer_prefix_phi_only(&children[j..j + rejoin])
+                    && self.slice_falls_cleanly(&children[i..j], children[j])
+                    && (0..rejoin).all(|k| {
+                        self.slice_falls_cleanly(&children[j + k..=j + k], children[j + k + 1])
+                    })
+                {
+                    let mut try_and_prefix_blocks = BTreeSet::new();
+                    for &cid in &children[i..j + rejoin] {
+                        try_and_prefix_blocks.extend(self.f_mut().node_blocks(cid));
+                    }
+                    let mut prefix_blocks = BTreeSet::new();
+                    for &cid in &children[j..j + rejoin] {
+                        prefix_blocks.extend(self.f_mut().node_blocks(cid));
+                    }
+                    let preds_try_only = self.module.func(self.rf.func).is_some_and(|fd| {
+                        fd.blocks.iter().all(|&b| {
+                            try_and_prefix_blocks.contains(&b)
+                                || block_succs(self.module, b)
+                                    .into_iter()
+                                    .all(|s| !prefix_blocks.contains(&s))
+                        })
+                    });
+                    if preds_try_only {
+                        j += rejoin;
+                    }
+                }
                 let cross_try_alt = self.f().cut_defer.is_none()
                     && (j..children.len()).any(|alt_j| {
                         matches!(self.f().node(children[alt_j]), RegionNode::Alternates(_))
@@ -757,7 +794,7 @@ impl<'m> Ctx<'m> {
         if first_arm_r.is_some()
             && let Some((_, sv)) = self.edge_enters_irreducible(head, first_target)
         {
-            init.push(irr_entry_assign(sv, first_target));
+            init.push(self.irr_entry_assign(sv, first_target));
         }
         let first_tests = first.tests.clone();
         let first_is_default = first.is_default;
@@ -877,7 +914,7 @@ impl<'m> Ctx<'m> {
             if src_r.is_some()
                 && let Some((_, sv)) = self.edge_enters_irreducible(head, src_dest)
             {
-                src_init.push(irr_entry_assign(sv, src_dest));
+                src_init.push(self.irr_entry_assign(sv, src_dest));
             }
             ts.sinks.push(src_init);
             ts.tasks.push(StructTask::RamseyIfAfterSrc {
@@ -915,7 +952,7 @@ impl<'m> Ctx<'m> {
         if then_r.is_some()
             && let Some((_, sv)) = self.edge_enters_irreducible(head, t)
         {
-            then.push(irr_entry_assign(sv, t));
+            then.push(self.irr_entry_assign(sv, t));
         }
         let mut duped_t = false;
         if no_act_t
@@ -1381,7 +1418,7 @@ impl<'m> Ctx<'m> {
             loop_nodes.push(SNode::Stmts(vec![Leaf::Decl {
                 name: state.clone(),
                 mutable: true,
-                value: Some(num_lit(entry.index() as f64)),
+                value: Some(self.state_lit(entry)),
             }]));
         }
 
@@ -1398,7 +1435,7 @@ impl<'m> Ctx<'m> {
                     if set.contains(&dest) {
                         body.push(SNode::Stmts(vec![Leaf::Assign {
                             target: state.clone(),
-                            value: num_lit(dest.index() as f64),
+                            value: self.state_lit(dest),
                         }]));
                         body.push(SNode::Continue {
                             label: Some(dispatch_label.clone()),
@@ -1415,7 +1452,7 @@ impl<'m> Ctx<'m> {
                     if set.contains(&t) {
                         then.push(SNode::Stmts(vec![Leaf::Assign {
                             target: state.clone(),
-                            value: num_lit(t.index() as f64),
+                            value: self.state_lit(t),
                         }]));
                         then.push(SNode::Continue {
                             label: Some(dispatch_label.clone()),
@@ -1428,7 +1465,7 @@ impl<'m> Ctx<'m> {
                     if set.contains(&f) {
                         otherwise.push(SNode::Stmts(vec![Leaf::Assign {
                             target: state.clone(),
-                            value: num_lit(f.index() as f64),
+                            value: self.state_lit(f),
                         }]));
                         otherwise.push(SNode::Continue {
                             label: Some(dispatch_label.clone()),
@@ -1464,7 +1501,7 @@ impl<'m> Ctx<'m> {
                         if set.contains(&target) {
                             arm_body.push(SNode::Stmts(vec![Leaf::Assign {
                                 target: state.clone(),
-                                value: num_lit(target.index() as f64),
+                                value: self.state_lit(target),
                             }]));
                             arm_body.push(SNode::Continue {
                                 label: Some(dispatch_label.clone()),
@@ -1485,7 +1522,7 @@ impl<'m> Ctx<'m> {
                     if set.contains(&default_dest) {
                         def_body.push(SNode::Stmts(vec![Leaf::Assign {
                             target: state.clone(),
-                            value: num_lit(default_dest.index() as f64),
+                            value: self.state_lit(default_dest),
                         }]));
                         def_body.push(SNode::Continue {
                             label: Some(dispatch_label.clone()),
@@ -1541,7 +1578,7 @@ impl<'m> Ctx<'m> {
                                 }
                                 c_leaves.push(Leaf::Assign {
                                     target: state.clone(),
-                                    value: num_lit(h.index() as f64),
+                                    value: self.state_lit(h),
                                 });
                                 let cbody = vec![
                                     SNode::Stmts(c_leaves),
@@ -1589,7 +1626,7 @@ impl<'m> Ctx<'m> {
                                     }
                                     c_leaves.push(Leaf::Assign {
                                         target: state.clone(),
-                                        value: num_lit(h.index() as f64),
+                                        value: self.state_lit(h),
                                     });
                                     let cbody = vec![
                                         SNode::Stmts(c_leaves),
@@ -1653,7 +1690,7 @@ impl<'m> Ctx<'m> {
                         }
                         c_leaves.push(Leaf::Assign {
                             target: state.clone(),
-                            value: num_lit(h0.index() as f64),
+                            value: self.state_lit(h0),
                         });
                         let mut cbody = vec![SNode::Stmts(c_leaves)];
                         if handlers.len() > 1 {
@@ -1703,12 +1740,17 @@ impl<'m> Ctx<'m> {
         let mut chain: Vec<SNode> = vec![SNode::Honest(
             "dispatch fallthrough (unreachable)".to_string(),
         )];
+        if self.is_static_arkts {
+            chain.push(SNode::Break {
+                label: Some(dispatch_label.clone()),
+            });
+        }
         for (b, body) in arms.into_iter().rev() {
             chain = vec![SNode::If {
                 cond: Expr::Compare {
                     op: CmpOp::StrictEq,
                     left: Box::new(Expr::Ident(state.clone())),
-                    right: Box::new(num_lit(b.index() as f64)),
+                    right: Box::new(self.state_lit(b)),
                 },
                 then: body,
                 otherwise: chain,
@@ -1722,9 +1764,13 @@ impl<'m> Ctx<'m> {
         if guard_entry {
             out.push(SNode::If {
                 cond: Expr::Compare {
-                    op: CmpOp::StrictNotEq,
+                    op: if self.is_static_arkts {
+                        CmpOp::NotEq
+                    } else {
+                        CmpOp::StrictNotEq
+                    },
                     left: Box::new(Expr::Ident(state)),
-                    right: Box::new(Expr::Lit(crate::expr::Lit::Undefined)),
+                    right: Box::new(self.state_none_lit()),
                 },
                 then: loop_nodes,
                 otherwise: Vec::new(),

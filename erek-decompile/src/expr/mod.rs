@@ -629,7 +629,7 @@ impl Expr {
                 let v = f64::from_bits(*bits);
                 !v.is_nan() && v.is_sign_negative()
             }
-            Expr::Lit(Lit::Int64(v)) => *v < 0,
+            Expr::Lit(Lit::Int64(v)) => *v < 0 && *v != i64::MIN,
             Expr::Lit(Lit::BigInt(s)) => s.starts_with('-'),
             _ => false,
         }

@@ -742,7 +742,19 @@ fn validate_annotation_arrays(file: &File) -> Result<(), Error> {
         stack.push((owner, site, root));
         while let Some((cur_owner, cur_site, v)) = stack.pop() {
             match v {
-                AnnotationValue::Array { values, .. } => {
+                AnnotationValue::Array { tag, values } => {
+                    if *tag == AnnotationValueType::Array as u8 && !values.is_empty() {
+                        return Err(Error::Malformed {
+                            field: "annotation array element tag",
+                            context: format!(
+                                "annotation {} element '{}' on {}: untyped array tag 0x48 ('H') requires count == 0, got {}",
+                                resolve(pool, cur_site.annotation),
+                                resolve(pool, cur_site.element),
+                                owner_string(pool, cur_owner),
+                                values.len(),
+                            ),
+                        });
+                    }
                     for item in values.iter().rev() {
                         stack.push((cur_owner, cur_site, item));
                     }

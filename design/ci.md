@@ -10,12 +10,13 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 
 | Mode | Command | What Runs |
 | :--- | :--- | :--- |
-| **Hydrate** | `./scripts/fetch-corpus.sh {corpus\|wild\|both\|hbc\|hermes-cli\|hbc-all\|private}` | Downloads SHA-256-locked Release tarballs defined in [`oracles.lock.toml`](../oracles.lock.toml) directly over HTTPS with zero Docker |
+| **Hydrate** | `./scripts/fetch-corpus.sh {corpus\|wild\|both\|hbc\|hermes-cli\|hbc-all\|static\|static-cli\|static-all\|private}` | Downloads SHA-256-locked Release tarballs defined in [`oracles.lock.toml`](../oracles.lock.toml) directly over HTTPS with zero Docker |
 | **Capped Exec** | `./scripts/run-capped.sh <cmd...>` | Enforces shared `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`) on shared Linux/PVE dev hosts |
 | **Quick** | `./scripts/test-local.sh quick` | `cargo fmt --check`, `cargo clippy --workspace --all-targets`, and hermetic L1 workspace tests (`< 5s` incremental) |
 | **Full (L1)** | `./scripts/test-local.sh full` | `fmt`, `clippy --all-targets`, `--no-default-features`, `cargo doc -D warnings`, `vendor-gen.py verify` (incl. Hermes ISA codegen check, pure Python, zero Ruby), and all synthetic L1 workspace tests (`< 10s`) |
 | **Oracle (`.abc`)** | `./scripts/test-local.sh oracle` | Optional C++17 differential reader/writer/ISA oracle workspace (`oracles/abc-cpp`) + `7,435`-fixture corpus-wide C++ validation |
 | **Oracle (`.hbc`)** | `./scripts/test-local.sh hbc-oracle` | Unified `tests/hbc-pipeline` against host-native Hermes CLI (`v84`/`v89`/`v96`/`v98`/`v99` `hermesc`, `hermes`, `hbcdump`): `hermes_file_oracle`, `hermes_lift_oracle`, `hermes_lower_oracle`, `6,833`-row `hbc_dream_gate`, and `hbc_v99_rewrite_vm_gate` (`7,706` `.hbc` fixtures, zero Docker) |
+| **Oracle (`static_core`)** | `./scripts/test-local.sh static-oracle` | Isolated `tests/static-pipeline` against host-native OpenHarmony `static_core` `0.1.0.7` CLI (`ets2panda`, `ark`, `ark_disasm`, `ark_verifier` + `etsstdlib.abc`): `static_corpus_offline_gate`, `static_dream_gate`, and `static_hybrid_hap_taint_gate` (`#69`, zero Docker; `.github/workflows/static-core-oracle.yml`) |
 | **Corpus (L2)** | `./scripts/test-local.sh corpus` | Host-native `#[ignore]` corpus suites (`file-isa`, `hap-file`, fused `lift-analysis`, `lift-taint`, `merge-abc`, `lift-lower`, `lift-decompile` incl. `wild_gate_offline`, and `hbc-pipeline` offline gates) |
 | **All** | `./scripts/test-local.sh all` | `full` + `corpus` |
 
@@ -23,7 +24,7 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 
 ## 2. External Oracles & Lock Discipline
 
-- **`oracles.lock.toml`**: Single root lockfile pinning the `ghcr.io/erek-rs/oracle-abc@sha256:...` container digest and SHA-256 checksums of `corpus-abc-*.tar.zst`, `wild-haps-*.tar.zst`, `hermes-cli-linux-x64-*.tar.zst` (`toolchain-hermes-v2`), and `corpus-hbc-*.tar.zst` (`corpus-hbc-v2`) published on `erek-rs/erek-oracles` GitHub Releases. Unpinned `:latest` tags are banned.
+- **`oracles.lock.toml`**: Single root lockfile pinning the `ghcr.io/erek-rs/oracle-abc@sha256:...` container digest and SHA-256 checksums of `corpus-abc-*.tar.zst`, `wild-haps-*.tar.zst`, `hermes-cli-linux-x64-*.tar.zst` (`toolchain-hermes-v2`), `corpus-hbc-*.tar.zst` (`corpus-hbc-v2`), `static-core-cli-linux-x64-*.tar.zst` (`toolchain-static-v1`), and `corpus-static-*.tar.zst` (`corpus-static-v1`) published on `erek-rs/erek-oracles` GitHub Releases. Unpinned `:latest` tags are banned.
 - **Co-located Probe Sources**: Taint probe JS sources (`tests/lift-taint/probes_src/`) and `yield*` fixtures (`tests/lift-decompile/yield_star_src/`) live in-repo alongside `probes_annotations.json`, verified in L1 by `probe_sources_match_annotations_lines`.
 - **Private Commercial Benchmarks (`erek-rs/erek-private-bench`)**: Closed-source commercial bundles (`modules.abc`) live strictly in private Release assets and execute in private scheduled/dispatched workflows so proprietary symbols never appear in public CI logs, while `wild_haps_public_ohos_taint_scale_gate` enforces multi-megabyte `--merge-abc` PTA/IFDS scale on every public PR.
 
@@ -64,4 +65,4 @@ All CI triggers are 100% automatic (`pull_request`, `push` to `main`, daily `sch
 
 ## 4. Self-Cleaning Divergence Ledgers
 
-The JSON ledgers in `scripts/` (`pandasm-dis-divergences.json`, `pandasm-asm-divergences.json`, `test262-vm-divergences.json`, `dream-gate-divergences.json`, `test262-dream-divergences.json`, `wild-dream-divergences.json`, `hbc-dream-divergences.json`) fail CI in **both** directions: regressions fail as undocumented divergences, and fixed entries fail as stale rows until deleted.
+The JSON ledgers in `scripts/` (`pandasm-dis-divergences.json`, `pandasm-asm-divergences.json`, `test262-vm-divergences.json`, `dream-gate-divergences.json`, `test262-dream-divergences.json`, `wild-dream-divergences.json`, `hbc-dream-divergences.json`, `static-dream-divergences.json`) fail CI in **both** directions: regressions fail as undocumented divergences, and fixed entries fail as stale rows until deleted.

@@ -22,8 +22,8 @@ use super::escape::{PureBuiltinGuard, compute_seal_internal_esm_exports};
 use super::graph::{DetHashMap, DetHashSet, HybridBitSet, ObjId, PtaGraph};
 use super::scan::{
     ConstMethodRefMemo, SliceInit, class_named_methods, collect_active_harness_receivers_in,
-    is_clean_external_heritage, is_load_const, is_numeric_prop_sym, is_super_call_kind,
-    may_be_global_object_ctor,
+    is_clean_external_heritage, is_load_const, is_numeric_prop_sym, is_static_scalar_val,
+    is_super_call_kind, may_be_global_object_ctor,
 };
 use super::this_filter::ThisFilterIndex;
 use super::{
@@ -547,7 +547,7 @@ impl<'m> Pta<'m> {
         let mut raw_class_defs: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
-            if fd.is_external {
+            if fd.is_bodyless() {
                 continue;
             }
             let fid = FuncId::new(fi as u32);
@@ -1028,7 +1028,7 @@ impl<'m> Pta<'m> {
         let harness_opt = self.config.harness_func.filter(|&hf| {
             self.module
                 .func(hf)
-                .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+                .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
         });
         if let Some(hfunc) = harness_opt {
             self.demand_base_ctx = true;
@@ -1175,6 +1175,34 @@ impl<'m> Pta<'m> {
                 let Some(inst) = self.module.inst(iid) else {
                     continue;
                 };
+                if let Op::CallStatic { callee, args } = &inst.op {
+                    let target_callee = *callee;
+                    let has_non_const_arg = args.iter().any(|&a| !is_load_const(self.module, a));
+                    let is_init = self.module.func(target_callee).is_some_and(|tfd| {
+                        crate::module_link::is_singleton_init_func(self.module, tfd)
+                    });
+                    let keep_target = root_keep.is_none()
+                        || is_init
+                        || has_non_const_arg
+                        || root_keep.is_some_and(|rk| rk.contains(&target_callee));
+                    if keep_target {
+                        if !already_scanned_calls.contains(&iid) {
+                            self.scanned_calls.push((iid, ctx));
+                            self.untainted_calls.push((iid, ctx));
+                            if self
+                                .call_targets
+                                .entry((iid, ctx))
+                                .or_default()
+                                .insert(target_callee)
+                            {
+                                self.stats.call_edges_resolved += 1;
+                            }
+                        }
+                        let _ = self.try_record_dyn_hop(target_callee, 1);
+                        self.wire_call(iid, ctx, target_callee);
+                    }
+                    continue;
+                }
                 let Op::Call {
                     callee,
                     this,
@@ -1266,7 +1294,12 @@ impl<'m> Pta<'m> {
         matches!(o, Obj::Site { .. })
             && matches!(loc, ObjLoc::Site(site, _) if matches!(
                 self.module.inst(site).map(|i| &i.op),
-                Some(Op::AllocArray { .. } | Op::CopyRestArgs { .. } | Op::GetUnmappedArgs)
+                Some(
+                    Op::AllocArray { .. }
+                        | Op::NewArray { .. }
+                        | Op::CopyRestArgs { .. }
+                        | Op::GetUnmappedArgs
+                )
             ))
     }
 
@@ -1990,6 +2023,38 @@ impl<'m> Pta<'m> {
                 Handler::RecordMegaStorageObj { group, is_recorded } => {
                     self.fire_record_mega_canary_obj(group, is_recorded, o);
                 }
+                Handler::CheckCastFilter { dst, target } => {
+                    let allow = match o {
+                        Obj::Site { site, .. } => match self.module.inst(site).map(|i| &i.op) {
+                            Some(
+                                Op::NewObject { class: scid }
+                                | Op::NewArray {
+                                    array_class: scid, ..
+                                },
+                            ) => crate::callgraph::is_static_subtype_of(self.module, *scid, target),
+                            _ => true,
+                        },
+                        _ => true,
+                    };
+                    if allow {
+                        self.add_fact(dst, o);
+                    }
+                }
+                Handler::CallVirt {
+                    call,
+                    caller_ctx,
+                    callee,
+                } => {
+                    self.resolve_call_virt_pta(call, caller_ctx, callee, o);
+                }
+                Handler::EtsCallByName {
+                    call,
+                    caller_ctx,
+                    method,
+                    explicit_arity,
+                } => {
+                    self.resolve_ets_call_by_name_pta(call, caller_ctx, method, explicit_arity, o);
+                }
             }
         }
     }
@@ -2064,7 +2129,7 @@ impl<'m> Pta<'m> {
         let Some(fd) = self.module.func(func) else {
             return;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             return;
         };
         if self.activated.insert((func, ctx)) {
@@ -2206,66 +2271,100 @@ impl<'m> Pta<'m> {
                 self.tainted_calls.insert((call, caller_ctx));
                 self.activate_incomplete_call_targets(call, caller_ctx);
                 if let Some(inst) = self.module.inst(call) {
-                    if let Some(r) = inst.result {
+                    if let Some(r) = inst.result
+                        && !is_static_scalar_val(self.module, r)
+                    {
                         self.add_fact(Ptr::Local(r, caller_ctx), Obj::Unknown);
                     }
-                    if let Op::Call {
-                        callee,
-                        this,
-                        args,
-                        kind,
-                    } = &inst.op
-                    {
-                        let (callee, this, kind, args) = (*callee, *this, *kind, args.clone());
-                        if is_super_call_kind(kind) {
-                            self.add_fact(Ptr::SuperCustomRet(call, caller_ctx), Obj::Unknown);
-                        }
-                        if let Some((recv, stores_args)) =
-                            self.inherited_array_proto_call(callee, this, kind, caller_ctx)
-                        {
-                            let recv_ptr = Ptr::Local(recv, caller_ctx);
-                            self.register(recv_ptr, Handler::TaintEscapeIndex);
-                            if self.demand_base_ctx {
-                                self.register(recv_ptr, Handler::ActivateEscaped);
-                                for &a in &args {
-                                    self.register(
-                                        Ptr::Local(a, caller_ctx),
-                                        Handler::ActivateEscaped,
-                                    );
-                                }
+                    let op_cloned = inst.op.clone();
+                    match &op_cloned {
+                        Op::Call {
+                            callee,
+                            this,
+                            args,
+                            kind,
+                        } => {
+                            let (callee, this, kind, args) = (*callee, *this, *kind, args.clone());
+                            if is_super_call_kind(kind) {
+                                self.add_fact(Ptr::SuperCustomRet(call, caller_ctx), Obj::Unknown);
                             }
-                            if stores_args {
-                                if kind == CallKind::Apply {
-                                    self.register(
-                                        recv_ptr,
-                                        Handler::Store {
-                                            value: Ptr::SpreadElem(call, caller_ctx),
-                                            slot: Slot::Index,
-                                            is_own_define: false,
-                                        },
-                                    );
-                                } else {
-                                    for a in args {
+                            if let Some((recv, stores_args)) =
+                                self.inherited_array_proto_call(callee, this, kind, caller_ctx)
+                            {
+                                let recv_ptr = Ptr::Local(recv, caller_ctx);
+                                self.register(recv_ptr, Handler::TaintEscapeIndex);
+                                if self.demand_base_ctx {
+                                    self.register(recv_ptr, Handler::ActivateEscaped);
+                                    for &a in &args {
+                                        self.register(
+                                            Ptr::Local(a, caller_ctx),
+                                            Handler::ActivateEscaped,
+                                        );
+                                    }
+                                }
+                                if stores_args {
+                                    if kind == CallKind::Apply {
                                         self.register(
                                             recv_ptr,
                                             Handler::Store {
-                                                value: Ptr::Local(a, caller_ctx),
+                                                value: Ptr::SpreadElem(call, caller_ctx),
                                                 slot: Slot::Index,
                                                 is_own_define: false,
                                             },
                                         );
+                                    } else {
+                                        for a in args {
+                                            self.register(
+                                                recv_ptr,
+                                                Handler::Store {
+                                                    value: Ptr::Local(a, caller_ctx),
+                                                    slot: Slot::Index,
+                                                    is_own_define: false,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            let mut escape_vals = args;
-                            if let Some(t) = this {
-                                escape_vals.push(t);
-                            }
-                            for ev in escape_vals {
-                                self.register(Ptr::Local(ev, caller_ctx), Handler::TaintEscape);
+                            } else {
+                                let mut escape_vals = args;
+                                if let Some(t) = this {
+                                    escape_vals.push(t);
+                                }
+                                for ev in escape_vals {
+                                    self.register(Ptr::Local(ev, caller_ctx), Handler::TaintEscape);
+                                }
                             }
                         }
+                        Op::CallStatic { callee, args } => {
+                            let caller_fn = self
+                                .base
+                                .edge_at(call)
+                                .map(|e| e.caller)
+                                .or_else(|| self.links.inst_func(self.module, call));
+                            let skip_this = caller_fn.is_some_and(|cf| {
+                                crate::callgraph::is_clean_external_static_super_ctor_call(
+                                    self.module,
+                                    cf,
+                                    *callee,
+                                    args.len(),
+                                )
+                            });
+                            for (i, &a) in args.iter().enumerate() {
+                                if !(skip_this && i == 0) && !is_static_scalar_val(self.module, a) {
+                                    self.register(Ptr::Local(a, caller_ctx), Handler::TaintEscape);
+                                }
+                            }
+                        }
+                        Op::CallVirt { receiver, args, .. }
+                        | Op::EtsCallByName { receiver, args, .. } => {
+                            self.register(Ptr::Local(*receiver, caller_ctx), Handler::TaintEscape);
+                            for &a in args.iter() {
+                                if !is_static_scalar_val(self.module, a) {
+                                    self.register(Ptr::Local(a, caller_ctx), Handler::TaintEscape);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

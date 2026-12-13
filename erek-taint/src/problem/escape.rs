@@ -8,10 +8,11 @@ use erek_analysis::builtins::{
 use erek_analysis::callgraph::{func_or_lit_defines_prop, is_closed_local_cb_arg};
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId};
-use erek_ir::{CallKind, Const, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId};
+use erek_ir::op::EtsAsyncKind;
+use erek_ir::{CallKind, Const, Dialect, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId};
 
 use crate::fact::{HeapKey, TaintBase, TaintFact};
-use crate::names::call_base_value;
+use crate::names::CallSiteView;
 use crate::oracle::Oracle;
 use crate::reactive::RenderClosureKind;
 use crate::summary::Endpoint;
@@ -63,6 +64,8 @@ impl<'m> TaintProblem<'m> {
             site_inst.op,
             Op::AllocObject { .. }
                 | Op::AllocArray { .. }
+                | Op::NewObject { .. }
+                | Op::NewArray { .. }
                 | Op::AllocRegExp { .. }
                 | Op::CreateObjectWithExcludedKeys { .. }
                 | Op::CopyRestArgs { .. }
@@ -93,6 +96,8 @@ impl<'m> TaintProblem<'m> {
                     Some(
                         Op::AllocObject { .. }
                             | Op::AllocArray { .. }
+                            | Op::NewObject { .. }
+                            | Op::NewArray { .. }
                             | Op::CreateObjectWithExcludedKeys { .. }
                             | Op::CopyRestArgs { .. }
                             | Op::GetUnmappedArgs
@@ -114,7 +119,12 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     match &inst.op {
-                        Op::Mov { src } => {
+                        Op::Mov { src }
+                        | Op::CheckCast { val: src, .. }
+                        | Op::EtsAsyncOp {
+                            kind: EtsAsyncKind::Await | EtsAsyncKind::Unpack | EtsAsyncKind::Resolve,
+                            arg: Some(src),
+                        } => {
                             if tracked.contains(src)
                                 && let Some(r) = inst.result
                             {
@@ -162,6 +172,21 @@ impl<'m> TaintProblem<'m> {
                             value,
                             ..
                         }
+                        | Op::StoreField {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::EtsStoreByName {
+                            obj: object,
+                            val: value,
+                            ..
+                        }
+                        | Op::StoreElem {
+                            arr: object,
+                            val: value,
+                            ..
+                        }
                         | Op::SetObjectWithProto {
                             proto: value,
                             obj: object,
@@ -189,7 +214,10 @@ impl<'m> TaintProblem<'m> {
                         | Op::LoadPrivate { obj: object, .. }
                         | Op::LoadSuper {
                             this_value: object, ..
-                        } => {
+                        }
+                        | Op::LoadField { obj: object, .. }
+                        | Op::EtsLoadByName { obj: object, .. }
+                        | Op::LoadElem { arr: object, .. } => {
                             if stored_into_container
                                 && tracked.contains(object)
                                 && let Some(r) = inst.result
@@ -211,7 +239,18 @@ impl<'m> TaintProblem<'m> {
                         | Op::ThrowUndefinedIfHole { .. }
                         | Op::ThrowUndefinedIfHoleWithName { .. }
                         | Op::ThrowIfNotObject { .. }
-                        | Op::ThrowConstAssignment { .. } => {}
+                        | Op::ThrowConstAssignment { .. }
+                        | Op::StaticCompare { .. }
+                        | Op::StaticUnary { .. }
+                        | Op::StaticBinary { .. }
+                        | Op::StaticCast { .. }
+                        | Op::StaticInstanceOf { .. }
+                        | Op::ArrayLen { .. }
+                        | Op::EtsEquals { .. }
+                        | Op::EtsTypeOf { .. }
+                        | Op::EtsIsTrue { .. }
+                        | Op::EtsIsNullValue { .. }
+                        | Op::EtsNullCheck { .. } => {}
                         Op::GetIterator { obj } | Op::GetAsyncIterator { obj } => {
                             if stored_into_container
                                 && tracked.contains(obj)
@@ -220,14 +259,16 @@ impl<'m> TaintProblem<'m> {
                                 changed |= tracked.insert(r);
                             }
                         }
-                        Op::Call {
-                            callee,
-                            this,
-                            args,
-                            kind,
-                        } => {
-                            let base_opt = call_base_value(self.module, inst);
-                            let callee_hit = tracked.contains(callee);
+                        op if crate::names::is_call_op(op) => {
+                            let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                                continue;
+                            };
+                            let callee_opt = view.callee_val;
+                            let this = view.this_arg;
+                            let args = view.explicit_args;
+                            let kind = view.kind;
+                            let base_opt = view.base_value(self.module, inst);
+                            let callee_hit = callee_opt.is_some_and(|cv| tracked.contains(&cv));
                             let this_hit = this.is_some_and(|t| tracked.contains(&t))
                                 || base_opt.is_some_and(|bv| tracked.contains(&bv));
                             let arg_hit = args.iter().any(|a| tracked.contains(a));
@@ -249,6 +290,7 @@ impl<'m> TaintProblem<'m> {
                                     && matches!(
                                         site_inst.op,
                                         Op::AllocArray { .. }
+                                            | Op::NewArray { .. }
                                             | Op::CopyRestArgs { .. }
                                             | Op::GetUnmappedArgs
                                     )
@@ -258,9 +300,13 @@ impl<'m> TaintProblem<'m> {
                                 let benign_reactive_callee = callee_hit
                                     && this_hit
                                     && self.reactive.is_non_escaping_view_call(iid)
-                                    && self
-                                        .module
-                                        .value(crate::names::peel_movs_fast(self.module, *callee))
+                                    && callee_opt
+                                        .and_then(|cv| {
+                                            self.module.value(crate::names::peel_movs_fast(
+                                                self.module,
+                                                cv,
+                                            ))
+                                        })
                                         .and_then(|v| match v.def {
                                             ValueDef::Inst(liid) => self.module.inst(liid),
                                             _ => None,
@@ -431,12 +477,13 @@ impl<'m> TaintProblem<'m> {
                                 };
                                 if callee_hit {
                                     let benign_method_load = this_hit
-                                        && self
-                                            .module
-                                            .value(crate::names::peel_movs_fast(
-                                                self.module,
-                                                *callee,
-                                            ))
+                                        && callee_opt
+                                            .and_then(|cv| {
+                                                self.module.value(crate::names::peel_movs_fast(
+                                                    self.module,
+                                                    cv,
+                                                ))
+                                            })
                                             .and_then(|v| match v.def {
                                                 ValueDef::Inst(liid) => self.module.inst(liid),
                                                 _ => None,
@@ -480,7 +527,7 @@ impl<'m> TaintProblem<'m> {
                                         let mutates_base = sum.flows.iter().any(|f| {
                                             matches!(f.to, Endpoint::Base | Endpoint::Field(_))
                                         });
-                                        if mutates_base && let Some(bv) = base_opt.or(*this) {
+                                        if mutates_base && let Some(bv) = base_opt.or(this) {
                                             if is_owner_local_alloc(bv) {
                                                 if !stored_into_container {
                                                     stored_into_container = true;
@@ -783,6 +830,8 @@ impl<'m> TaintProblem<'m> {
                 site_inst.op,
                 Op::AllocObject { .. }
                     | Op::AllocArray { .. }
+                    | Op::NewObject { .. }
+                    | Op::NewArray { .. }
                     | Op::AllocRegExp { .. }
                     | Op::CreateObjectWithExcludedKeys { .. }
                     | Op::CopyRestArgs { .. }
@@ -814,6 +863,8 @@ impl<'m> TaintProblem<'m> {
                     Some(
                         Op::AllocObject { .. }
                             | Op::AllocArray { .. }
+                            | Op::NewObject { .. }
+                            | Op::NewArray { .. }
                             | Op::CreateObjectWithExcludedKeys { .. }
                             | Op::CopyRestArgs { .. }
                             | Op::GetUnmappedArgs
@@ -964,7 +1015,12 @@ impl<'m> TaintProblem<'m> {
                             Op::Mov { src }
                             | Op::AllocClosure { func: src }
                             | Op::Await { value: src }
-                            | Op::AwaitUncaught { value: src, .. } => {
+                            | Op::AwaitUncaught { value: src, .. }
+                            | Op::CheckCast { val: src, .. }
+                            | Op::EtsAsyncOp {
+                                kind: EtsAsyncKind::Await | EtsAsyncKind::Unpack,
+                                arg: Some(src),
+                            } => {
                                 let has_src = tracked_by_func
                                     .get(&cur_fid)
                                     .is_some_and(|s| s.contains(src));
@@ -1215,6 +1271,9 @@ impl<'m> TaintProblem<'m> {
                             | Op::LoadSuper {
                                 this_value: object, ..
                             }
+                            | Op::LoadField { obj: object, .. }
+                            | Op::EtsLoadByName { obj: object, .. }
+                            | Op::LoadElem { arr: object, .. }
                             | Op::GetIterator { obj: object }
                             | Op::GetAsyncIterator { obj: object }
                             | Op::IteratorNext { iterator: object } => {
@@ -1285,8 +1344,24 @@ impl<'m> TaintProblem<'m> {
                             | Op::ThrowUndefinedIfHole { .. }
                             | Op::ThrowUndefinedIfHoleWithName { .. }
                             | Op::ThrowIfNotObject { .. }
-                            | Op::ThrowConstAssignment { .. } => {}
-                            Op::Return { value: Some(v) } | Op::AsyncResolve { value: v, .. } => {
+                            | Op::ThrowConstAssignment { .. }
+                            | Op::StaticCompare { .. }
+                            | Op::StaticUnary { .. }
+                            | Op::StaticBinary { .. }
+                            | Op::StaticCast { .. }
+                            | Op::StaticInstanceOf { .. }
+                            | Op::ArrayLen { .. }
+                            | Op::EtsEquals { .. }
+                            | Op::EtsTypeOf { .. }
+                            | Op::EtsIsTrue { .. }
+                            | Op::EtsIsNullValue { .. }
+                            | Op::EtsNullCheck { .. } => {}
+                            Op::Return { value: Some(v) }
+                            | Op::AsyncResolve { value: v, .. }
+                            | Op::EtsAsyncOp {
+                                kind: EtsAsyncKind::Resolve,
+                                arg: Some(v),
+                            } => {
                                 let hit =
                                     tracked_by_func.get(&cur_fid).is_some_and(|s| s.contains(v));
                                 if hit {
@@ -1315,25 +1390,31 @@ impl<'m> TaintProblem<'m> {
                             Op::Return { value: None } => {}
                             Op::AsyncReject { value: v, .. }
                             | Op::Throw { value: v }
+                            | Op::EtsAsyncOp {
+                                kind: EtsAsyncKind::Reject,
+                                arg: Some(v),
+                            }
                             | Op::AsyncGeneratorResolve { value: v, .. }
                             | Op::AsyncGeneratorReject { value: v, .. } => {
                                 if tracked_by_func.get(&cur_fid).is_some_and(|s| s.contains(v)) {
                                     return true;
                                 }
                             }
-                            Op::Call {
-                                callee,
-                                this,
-                                args,
-                                kind,
-                            } => {
-                                let base_opt = call_base_value(self.module, inst);
+                            op if crate::names::is_call_op(op) => {
+                                let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                                    continue;
+                                };
+                                let callee_opt = view.callee_val;
+                                let this = view.this_arg;
+                                let args = view.explicit_args;
+                                let kind = view.kind;
+                                let base_opt = view.base_value(self.module, inst);
                                 let (raw_callee_hit, this_hit, arg_hit, fe_arr_hit) = {
                                     let Some(ts) = tracked_by_func.get(&cur_fid) else {
                                         continue;
                                     };
                                     (
-                                        ts.contains(callee),
+                                        callee_opt.is_some_and(|cv| ts.contains(&cv)),
                                         this.is_some_and(|t| ts.contains(&t))
                                             || base_opt.is_some_and(|bv| ts.contains(&bv)),
                                         args.iter().any(|a| ts.contains(a)),
@@ -1359,6 +1440,7 @@ impl<'m> TaintProblem<'m> {
                                     && matches!(
                                         site_inst.op,
                                         Op::AllocArray { .. }
+                                            | Op::NewArray { .. }
                                             | Op::CopyRestArgs { .. }
                                             | Op::GetUnmappedArgs
                                     )
@@ -1371,9 +1453,13 @@ impl<'m> TaintProblem<'m> {
                                 let site_cls = self.compute_class(iid, true).0;
                                 let benign_method_callee = raw_callee_hit
                                     && this_hit
-                                    && self
-                                        .module
-                                        .value(crate::names::peel_movs_fast(self.module, *callee))
+                                    && callee_opt
+                                        .and_then(|cv| {
+                                            self.module.value(crate::names::peel_movs_fast(
+                                                self.module,
+                                                cv,
+                                            ))
+                                        })
                                         .and_then(|v| match v.def {
                                             ValueDef::Inst(liid) => self.module.inst(liid),
                                             _ => None,
@@ -1839,7 +1925,7 @@ impl<'m> TaintProblem<'m> {
                                             let mutates_base = sum.flows.iter().any(|f| {
                                                 matches!(f.to, Endpoint::Base | Endpoint::Field(_))
                                             });
-                                            if mutates_base && let Some(bv) = base_opt.or(*this) {
+                                            if mutates_base && let Some(bv) = base_opt.or(this) {
                                                 if is_local_alloc_in(cur_fid, bv) {
                                                     stored_in_container = true;
                                                     if let Some(s) =
@@ -1888,41 +1974,48 @@ impl<'m> TaintProblem<'m> {
                                     return true;
                                 }
                                 if !self.call_has_body_callee(iid) {
-                                    let tracks_closure =
-                                        matches!(
-                                            site_inst.op,
-                                            Op::AllocClosure { .. } | Op::DefineFunc { .. }
-                                        ) || tracked_by_func.get(&cur_fid).is_some_and(|ts| {
+                                    let is_closure_op = |op: &Op| -> bool {
+                                        match op {
+                                            Op::AllocClosure { .. } | Op::DefineFunc { .. } => true,
+                                            Op::NewObject { class } => {
+                                                let mut lms = std::collections::BTreeSet::new();
+                                                crate::gap::collect_static_lambda_methods(
+                                                    self.module,
+                                                    *class,
+                                                    &mut lms,
+                                                );
+                                                !lms.is_empty()
+                                            }
+                                            _ => false,
+                                        }
+                                    };
+                                    let tracks_closure = is_closure_op(&site_inst.op)
+                                        || tracked_by_func.get(&cur_fid).is_some_and(|ts| {
                                             args.iter().any(|a| {
                                                 ts.contains(a)
-                                                    && (matches!(
-                                                        self.module
-                                                            .value(crate::names::peel_movs_fast(
-                                                                self.module,
-                                                                *a,
-                                                            ))
-                                                            .and_then(|v| match v.def {
-                                                                ValueDef::Inst(di) => {
-                                                                    self.module.inst(di)
-                                                                }
-                                                                _ => None,
-                                                            })
-                                                            .map(|i| &i.op),
-                                                        Some(
-                                                            Op::AllocClosure { .. }
-                                                                | Op::DefineFunc { .. }
-                                                        )
-                                                    ) || self
-                                                        .oracle
-                                                        .borrow()
-                                                        .known_sites_at(*a, iid)
-                                                        .iter()
-                                                        .any(|s| {
-                                                            matches!(
-                                                                self.module.inst(s).map(|i| &i.op),
-                                                                Some(Op::AllocClosure { .. })
-                                                            )
-                                                        }))
+                                                    && (self
+                                                        .module
+                                                        .value(crate::names::peel_movs_fast(
+                                                            self.module,
+                                                            *a,
+                                                        ))
+                                                        .and_then(|v| match v.def {
+                                                            ValueDef::Inst(di) => {
+                                                                self.module.inst(di)
+                                                            }
+                                                            _ => None,
+                                                        })
+                                                        .is_some_and(|i| is_closure_op(&i.op))
+                                                        || self
+                                                            .oracle
+                                                            .borrow()
+                                                            .known_sites_at(*a, iid)
+                                                            .iter()
+                                                            .any(|s| {
+                                                                self.module.inst(s).is_some_and(
+                                                                    |i| is_closure_op(&i.op),
+                                                                )
+                                                            }))
                                             })
                                         });
                                     if !tracks_closure
@@ -1996,7 +2089,21 @@ impl<'m> TaintProblem<'m> {
                                         call_edges_seen.push(edge_tuple);
                                     }
                                     let mut sub_added = false;
+                                    if sub_fd.dialect == Dialect::StaticArkTS
+                                        && let Op::CallStatic { args: raw_args, .. } = &inst.op
                                     {
+                                        let cur_tracked = tracked_by_func.get(&cur_fid).cloned();
+                                        let sub_set = tracked_by_func.entry(sub_fid).or_default();
+                                        if let Some(ts) = cur_tracked {
+                                            for (k, &ra) in raw_args.iter().enumerate() {
+                                                if ts.contains(&ra)
+                                                    && let Some(&ap) = sub_fd.params.get(k)
+                                                {
+                                                    sub_added |= sub_set.insert(ap);
+                                                }
+                                            }
+                                        }
+                                    } else {
                                         let sub_set = tracked_by_func.entry(sub_fid).or_default();
                                         if recv_is_tracked {
                                             if matches!(kind, CallKind::New) {

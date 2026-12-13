@@ -1,7 +1,7 @@
 //! TypeScript `enum Name { ... }` IIFE recovery (`Issue #35` Wave 2B).
 //!
-//! Gated strictly on `opts.ts || opts.extension.is_some()` so plain JavaScript
-//! emission (`!opts.ts && opts.extension.is_none()`) never emits TypeScript-only
+//! Gated strictly on `opts.ts || opts.has_sugar_extension()` so plain JavaScript
+//! emission (`!opts.ts && !opts.has_sugar_extension()`) never emits TypeScript-only
 //! `enum` declarations.
 //!
 //! Recognizes both `es2abc` two-block / diamond enum initialization sequences

@@ -33,14 +33,11 @@ use crate::structure::{Leaf, SNode};
 pub const fn format_static_scalar_ty(ty: StaticScalarTy) -> &'static str {
     match ty {
         StaticScalarTy::U1 => "boolean",
-        StaticScalarTy::I8 => "byte",
-        StaticScalarTy::U8 => "ubyte",
+        StaticScalarTy::I8 | StaticScalarTy::U8 => "byte",
         StaticScalarTy::I16 => "short",
         StaticScalarTy::U16 => "char",
-        StaticScalarTy::I32 => "int",
-        StaticScalarTy::U32 => "uint",
-        StaticScalarTy::I64 => "long",
-        StaticScalarTy::U64 => "ulong",
+        StaticScalarTy::I32 | StaticScalarTy::U32 => "int",
+        StaticScalarTy::I64 | StaticScalarTy::U64 => "long",
         StaticScalarTy::F32 => "float",
         StaticScalarTy::F64 => "double",
     }
@@ -147,16 +144,17 @@ fn split_union_descriptor_members(inner: &str) -> Vec<&str> {
 }
 
 fn format_leaf_class_descriptor(desc: &str) -> String {
+    format_leaf_class_descriptor_mode(desc, false)
+}
+
+fn format_leaf_class_descriptor_mode(desc: &str, heritage_clause: bool) -> String {
     match desc {
         "Z" => return "boolean".to_string(),
-        "B" => return "byte".to_string(),
-        "H" => return "ubyte".to_string(),
+        "B" | "H" => return "byte".to_string(),
         "S" => return "short".to_string(),
         "C" => return "char".to_string(),
-        "I" => return "int".to_string(),
-        "U" => return "uint".to_string(),
-        "J" => return "long".to_string(),
-        "Q" => return "ulong".to_string(),
+        "I" | "U" => return "int".to_string(),
+        "J" | "Q" => return "long".to_string(),
         "F" => return "float".to_string(),
         "D" => return "double".to_string(),
         "V" => return "void".to_string(),
@@ -182,8 +180,43 @@ fn format_leaf_class_descriptor(desc: &str) -> String {
         "std/core/Long" => return "Long".to_string(),
         "std/core/Float" => return "Float".to_string(),
         "std/core/Double" => return "Double".to_string(),
-        "std/core/Promise" => return "Promise".to_string(),
+        "std/core/Array" | "escompat/Array" => return "Array<Any>".to_string(),
+        "std/core/Promise" | "escompat/Promise" => return "Promise<Any>".to_string(),
+        "std/core/ArrayLike" => return "ArrayLike<Any>".to_string(),
+        "std/core/Iterable" => return "Iterable<Any>".to_string(),
+        "std/core/IterableIterator" => return "IterableIterator<Any>".to_string(),
+        "std/core/Iterator" => return "Iterator<Any>".to_string(),
+        "std/core/Set" | "escompat/Set" => return "Set<Any>".to_string(),
+        "std/core/Map" | "escompat/Map" => return "Map<Any, Any>".to_string(),
+        "std/core/Record" | "escompat/Record" => return "Record<Any, Any>".to_string(),
+        "std/core/WeakSet" | "escompat/WeakSet" => return "WeakSet<Object>".to_string(),
+        "std/core/WeakMap" | "escompat/WeakMap" => return "WeakMap<Object, Any>".to_string(),
         _ => {}
+    }
+    if let Some(arity_s) = stripped.strip_prefix("std/core/Function")
+        && let Ok(arity) = arity_s.parse::<usize>()
+        && arity <= 16
+    {
+        if heritage_clause {
+            let targs = vec!["Any"; arity + 1].join(", ");
+            return format!("Function{arity}<{targs}>");
+        }
+        let params: Vec<String> = (0..arity).map(|i| format!("p{i}: Any")).collect();
+        return format!("({}) => Any", params.join(", "));
+    }
+    if let Some(arity_s) = stripped.strip_prefix("std/core/Tuple")
+        && let Ok(arity) = arity_s.parse::<usize>()
+        && arity <= 16
+    {
+        if heritage_clause {
+            if arity == 0 {
+                return "Tuple0".to_string();
+            }
+            let targs = vec!["Any"; arity].join(", ");
+            return format!("Tuple{arity}<{targs}>");
+        }
+        let elems = vec!["Any"; arity].join(", ");
+        return format!("[{elems}]");
     }
     let simple = stripped.rsplit('/').next().unwrap_or(stripped);
     let clean = sanitize(simple);
@@ -237,23 +270,95 @@ pub fn format_static_descriptor(raw_desc: &str) -> String {
                 vals.push(format_leaf_class_descriptor(d));
             }
             DescTask::AppendArrayDims(dims) => {
-                let base = vals.pop().unwrap_or_else(|| "Object".to_string());
-                let wrapped = if base.contains(" | ") {
-                    format!("({base}){}", "[]".repeat(dims))
-                } else {
-                    format!("{base}{}", "[]".repeat(dims))
-                };
-                vals.push(wrapped);
+                let mut cur = vals.pop().unwrap_or_else(|| "Object".to_string());
+                if is_erased_fixed_array_elem_ty(&cur) {
+                    cur = "Any".to_string();
+                }
+                for _ in 0..dims {
+                    cur = format!("FixedArray<{cur}>");
+                }
+                vals.push(cur);
             }
             DescTask::JoinUnion(count) => {
                 let start = vals.len().saturating_sub(count);
-                let parts = vals.split_off(start);
+                let parts: Vec<String> = vals
+                    .split_off(start)
+                    .into_iter()
+                    .map(|p| {
+                        if count > 1 && p.contains(" => ") {
+                            format!("({p})")
+                        } else {
+                            p
+                        }
+                    })
+                    .collect();
                 vals.push(parts.join(" | "));
             }
         }
     }
 
     vals.pop().unwrap_or_else(|| "Object".to_string())
+}
+
+/// Format a [`ClassId`] for an `extends` or `implements` heritage clause
+/// (keeping `Function1<Any, Any>` nominal interface syntax instead of arrow
+/// type syntax).
+#[must_use]
+pub fn format_static_heritage_class_ty(module: &Module, class_id: ClassId) -> String {
+    let Some(cls) = module.class(class_id) else {
+        return "Object".to_string();
+    };
+    let desc = sym_str(module, cls.descriptor);
+    if !desc.is_empty() {
+        format_leaf_class_descriptor_mode(&desc, true)
+    } else {
+        let name = sym_str(module, cls.name);
+        format_leaf_class_descriptor_mode(&name, true)
+    }
+}
+
+/// Whether `cid` is an `ets2panda`-synthesized `%%partial-<Class>` /
+/// `__partial_<Class>` carrier (or extends `std.core.%%partial-Object`).
+#[must_use]
+pub fn is_static_partial_class(module: &Module, cid: ClassId) -> bool {
+    let Some(cls) = module.class(cid) else {
+        return false;
+    };
+    let raw_name = sym_str(module, cls.name);
+    let simple_name = raw_name.rsplit(['/', '.']).next().unwrap_or(&raw_name);
+    if simple_name.starts_with("%%partial-") || simple_name.starts_with("__partial_") {
+        return true;
+    }
+    let desc = sym_str(module, cls.descriptor);
+    let stripped = desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(&desc);
+    let simple_desc = stripped.rsplit('/').next().unwrap_or(stripped);
+    if simple_desc.starts_with("%%partial-") || simple_desc.starts_with("__partial_") {
+        return true;
+    }
+    if let Some(scid) = cls.super_class
+        && let Some(scls) = module.class(scid)
+    {
+        let sdesc = sym_str(module, scls.descriptor);
+        if matches!(
+            sdesc.as_str(),
+            "Lstd/core/%%partial-Object;" | "Lstd/core/__partial_Object;"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `desc` is an internal compiler/runtime metadata annotation
+/// (`Larkruntime/annotation/*` or `L_ES*`) suppressed in default mode.
+#[must_use]
+pub fn is_internal_compiler_annotation_desc(desc: &str) -> bool {
+    is_internal_async_annotation_desc(desc)
+        || desc.starts_with("Larkruntime/annotation/")
+        || desc.starts_with("L_ES")
 }
 
 /// Format a [`ClassId`] in `module.classes` as its ArkTS 1.2 type spelling.
@@ -283,8 +388,31 @@ pub fn parse_static_array_ty(module: &Module, array_class: ClassId) -> (String, 
     if dims == 0 {
         return ("Object".to_string(), 0);
     }
-    let elem_ty = format_static_descriptor(&desc[dims..]);
+    let mut elem_ty = format_static_descriptor(&desc[dims..]);
+    if is_erased_fixed_array_elem_ty(&elem_ty) {
+        elem_ty = "Any".to_string();
+    }
     (elem_ty, dims - 1)
+}
+
+fn is_erased_fixed_array_elem_ty(rendered_elem_ty: &str) -> bool {
+    let t = rendered_elem_ty.trim();
+    t.contains(" => ")
+        || (t.starts_with('[') && t.ends_with(']'))
+        || matches!(
+            t,
+            "Array<Any>"
+                | "Promise<Any>"
+                | "Set<Any>"
+                | "Map<Any, Any>"
+                | "Record<Any, Any>"
+                | "ArrayLike<Any>"
+                | "Iterable<Any>"
+                | "IterableIterator<Any>"
+                | "Iterator<Any>"
+                | "WeakSet<Object>"
+                | "WeakMap<Object, Any>"
+        )
 }
 
 /// Format an [`erek_ir::Ty`] into its ArkTS 1.2 type annotation iteratively
@@ -341,7 +469,21 @@ pub fn format_static_ty(module: &Module, ty: &Ty) -> String {
                 stack.push((sub, 0, Vec::with_capacity(sub.len())));
             }
         } else {
-            let joined = parts.join(" | ");
+            let formatted_parts: Vec<String> = if parts.len() > 1 {
+                parts
+                    .iter()
+                    .map(|p| {
+                        if p.contains(" => ") {
+                            format!("({p})")
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect()
+            } else {
+                std::mem::take(parts)
+            };
+            let joined = formatted_parts.join(" | ");
             stack.pop();
             if stack.is_empty() {
                 return joined;
@@ -435,6 +577,9 @@ pub fn is_static_async_func(module: &Module, func_id: FuncId) -> bool {
     if matches!(fd.kind, FunctionKind::Async | FunctionKind::AsyncArrow) {
         return true;
     }
+    if sym_str(module, fd.name).starts_with("%%async-") {
+        return true;
+    }
     for ann in &fd.annotations {
         if let Some(acls) = module.class(ann.class) {
             let desc = sym_str(module, acls.descriptor);
@@ -481,6 +626,34 @@ pub fn format_static_async_return_ty(
     func_id: FuncId,
     declared_ret: Option<&Ty>,
 ) -> String {
+    let all_returns_void_sentinel = || -> bool {
+        let Some(fd) = module.func(func_id) else {
+            return false;
+        };
+        let mut saw_ret = false;
+        for &bid in &fd.blocks {
+            let Some(bl) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &bl.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Return { value: None } => saw_ret = true,
+                    Op::Return { value: Some(v) } => {
+                        saw_ret = true;
+                        if !is_null_or_undef_sentinel_value(module, *v) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        saw_ret
+    };
+
     if let Some(ret_ty) = declared_ret {
         match ret_ty {
             Ty::Static(StaticTy::Reference(cid)) => {
@@ -488,6 +661,30 @@ pub fn format_static_async_return_ty(
                     .class(*cid)
                     .map(|c| sym_str(module, c.descriptor))
                     .unwrap_or_default();
+                if let Some(u_inner) = desc.strip_prefix("{U").and_then(|s| s.strip_suffix('}')) {
+                    let non_promise: Vec<&str> = split_union_descriptor_members(u_inner)
+                        .into_iter()
+                        .filter(|&m| m != "Lstd/core/Promise;" && m != "Lescompat/Promise;")
+                        .collect();
+                    if !non_promise.is_empty() {
+                        if non_promise.len() == 1
+                            && (matches!(
+                                non_promise[0],
+                                "Lstd/core/Void;" | "Lstd/core/void;" | "V"
+                            ) || (matches!(
+                                non_promise[0],
+                                "Lstd/core/Null;" | "Lstd/core/Object;"
+                            ) && all_returns_void_sentinel()))
+                        {
+                            return "Promise<void>".to_string();
+                        }
+                        let formatted: Vec<String> = non_promise
+                            .into_iter()
+                            .map(format_static_descriptor)
+                            .collect();
+                        return format!("Promise<{}>", formatted.join(" | "));
+                    }
+                }
                 let is_erased_wrapper = desc == "Lstd/core/Promise;"
                     || desc == "Lescompat/Promise;"
                     || desc.ends_with("/Coroutine;");
@@ -499,6 +696,34 @@ pub fn format_static_async_return_ty(
                     return format!("Promise<{inner}>");
                 }
             }
+            Ty::Union(members) => {
+                let non_promise: Vec<&Ty> = members
+                    .iter()
+                    .filter(|m| {
+                        !matches!(
+                            m,
+                            Ty::Static(StaticTy::Reference(cid))
+                                if module.class(*cid).is_some_and(|c| {
+                                    matches!(
+                                        sym_str(module, c.descriptor).as_str(),
+                                        "Lstd/core/Promise;" | "Lescompat/Promise;"
+                                    )
+                                })
+                        )
+                    })
+                    .collect();
+                if !non_promise.is_empty() {
+                    let parts: Vec<String> = non_promise
+                        .into_iter()
+                        .map(|m| format_static_ty(module, m))
+                        .collect();
+                    let joined = parts.join(" | ");
+                    if (joined == "null" || joined == "undefined") && all_returns_void_sentinel() {
+                        return "Promise<void>".to_string();
+                    }
+                    return format!("Promise<{joined}>");
+                }
+            }
             _ => {
                 let inner = format_static_ty(module, ret_ty);
                 return format!("Promise<{inner}>");
@@ -507,10 +732,11 @@ pub fn format_static_async_return_ty(
     }
 
     // Erased `Lstd/core/Promise;` or absent return_ty: inspect `ets.async.resolve`
-    // value operands inside `func_id`.
+    // and direct `Op::Return` value operands inside `func_id`.
     let Some(fd) = module.func(func_id) else {
         return "Promise<void>".to_string();
     };
+    let is_0107_async = sym_str(module, fd.name).starts_with("%%async-");
     let mut saw_resolve = false;
     let mut non_void_tys: Vec<String> = Vec::new();
     for &bid in &fd.blocks {
@@ -521,21 +747,41 @@ pub fn format_static_async_return_ty(
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
-            if let Op::EtsAsyncOp {
-                kind: EtsAsyncKind::Resolve,
-                arg: Some(v),
-            } = &inst.op
-            {
-                saw_resolve = true;
-                if is_null_or_undef_sentinel_value(module, *v) {
-                    continue;
-                }
-                if let Some(val) = module.value(*v) {
-                    let formatted = format_static_ty(module, &val.ty);
-                    if formatted != "void" && !non_void_tys.contains(&formatted) {
-                        non_void_tys.push(formatted);
+            match &inst.op {
+                Op::EtsAsyncOp {
+                    kind: EtsAsyncKind::Resolve,
+                    arg: Some(v),
+                } => {
+                    saw_resolve = true;
+                    if is_null_or_undef_sentinel_value(module, *v) {
+                        continue;
+                    }
+                    if let Some(val) = module.value(*v) {
+                        let formatted = format_static_ty(module, &val.ty);
+                        if formatted != "void" && !non_void_tys.contains(&formatted) {
+                            non_void_tys.push(formatted);
+                        }
                     }
                 }
+                Op::Return { value: Some(v) } if is_0107_async => {
+                    saw_resolve = true;
+                    if is_null_or_undef_sentinel_value(module, *v) {
+                        continue;
+                    }
+                    if let Some(val) = module.value(*v) {
+                        let formatted = format_static_ty(module, &val.ty);
+                        if formatted != "void"
+                            && formatted != "Promise<Any>"
+                            && !non_void_tys.contains(&formatted)
+                        {
+                            non_void_tys.push(formatted);
+                        }
+                    }
+                }
+                Op::Return { value: None } if is_0107_async => {
+                    saw_resolve = true;
+                }
+                _ => {}
             }
         }
     }
@@ -543,7 +789,7 @@ pub fn format_static_async_return_ty(
         if saw_resolve {
             "Promise<void>".to_string()
         } else {
-            "Promise<Object>".to_string()
+            "Promise<Any>".to_string()
         }
     } else if non_void_tys.len() == 1 {
         format!("Promise<{}>", non_void_tys[0])
@@ -655,6 +901,22 @@ pub struct StaticLambdaRegistry {
     /// across closure creation vs invocation (`Lit`, immutable SSA `Temp`, or
     /// unmutated formal `Ident`).
     pub foldable_ctor_calls: HashSet<InstId>,
+    /// `(func_id, slot_idx)` reference formal parameters proven to accept `undefined`
+    /// (`Const::Null` / `Const::Undefined` passed at a call site or checked in body).
+    pub optional_undef_params: HashSet<(FuncId, usize)>,
+    /// `(func_id, slot_idx)` reference formal parameters proven to accept `null`
+    /// (`Op::EtsNullValue` passed at a call site or checked in body).
+    pub nullable_params: HashSet<(FuncId, usize)>,
+    /// `func_id`s whose non-void reference return value can be `undefined`.
+    pub optional_undef_returns: HashSet<FuncId>,
+    /// `func_id`s whose non-void reference return value can be `null`.
+    pub nullable_returns: HashSet<FuncId>,
+    /// `(class_id, field_id)` reference fields assigned `null` (`Op::EtsNullValue`
+    /// or a `nullable_params` parameter).
+    pub nullable_fields: HashSet<(ClassId, FieldId)>,
+    /// `(class_id, field_id)` concrete-class instance fields left `undefined` by
+    /// `<ctor>` (`this.fld = undefined` or omitted in `<ctor>`).
+    pub optional_undef_fields: HashSet<(ClassId, FieldId)>,
 }
 
 /// Whether `cls` has compiler-synthesized lambda carrier metadata or naming.
@@ -673,14 +935,27 @@ pub fn is_lambda_carrier_class_candidate(module: &Module, cls: &ClassData) -> bo
     }
     let name = sym_str(module, cls.name);
     let desc = sym_str(module, cls.descriptor);
+    if name.contains("%%partial-")
+        || name.contains("__partial_")
+        || desc.contains("%%partial-")
+        || desc.contains("__partial_")
+        || cls.super_class.is_some_and(|scid| {
+            module.class(scid).is_some_and(|scls| {
+                matches!(
+                    sym_str(module, scls.descriptor).as_str(),
+                    "Lstd/core/%%partial-Object;" | "Lstd/core/__partial_Object;"
+                )
+            })
+        })
+    {
+        return false;
+    }
     let has_lambda_name = name.contains("%%lambda-")
         || name.contains("LambdaObject")
         || name.contains("$lambda$")
-        || name.contains("%%partial-")
         || desc.contains("%%lambda-")
         || desc.contains("LambdaObject")
-        || desc.contains("$lambda$")
-        || desc.contains("%%partial-");
+        || desc.contains("$lambda$");
     if has_lambda_name {
         return true;
     }
@@ -737,6 +1012,8 @@ fn analyze_lambda_ctor_captures(
         let inst = module.inst(iid)?;
         match &inst.op {
             Op::Mov { .. }
+            | Op::LoadConst(_)
+            | Op::EtsNullValue
             | Op::CheckCast { .. }
             | Op::StaticCast { .. }
             | Op::EtsNullCheck { .. }
@@ -761,6 +1038,9 @@ fn analyze_lambda_ctor_captures(
             } => {
                 if *class != class_id || chase_param_through_casts(module, *obj) != Some(0) {
                     return None;
+                }
+                if is_null_or_undef_sentinel_value(module, *val) {
+                    continue;
                 }
                 let p_idx = chase_param_through_casts(module, *val)?;
                 if p_idx == 0 || (p_idx as usize) > arity {
@@ -913,12 +1193,30 @@ fn detect_delegated_lambda_helper(
         }
     }
 
-    // Remaining `formal_count` args must forward `Param(1 + j)`.
+    // Remaining `formal_count` args must forward `Param(1 + j)` without narrowing
+    // `Object` to an erased generic type (`Set<Any>`, `Array<Any>`, etc.), which
+    // would break contravariant callback typing at `Array.from(...)` call sites.
     for j in 0..formal_count {
-        if chase_param_through_casts(module, args[expected_fields.len() + j])
-            != Some((1 + j) as u16)
-        {
+        let fwd_val = args[expected_fields.len() + j];
+        if chase_param_through_casts(module, fwd_val) != Some((1 + j) as u16) {
             return None;
+        }
+        if let Some(erek_ir::Ty::Static(StaticTy::Reference(hcid))) = helper_fd
+            .sig
+            .as_ref()
+            .and_then(|s| s.param_tys.get(expected_fields.len() + j))
+            .or_else(|| {
+                helper_fd
+                    .params
+                    .get(expected_fields.len() + j)
+                    .and_then(|&vid| module.value(vid))
+                    .map(|v| &v.ty)
+            })
+        {
+            let h_ty = format_static_class_ty(module, *hcid);
+            if is_erased_fixed_array_elem_ty(&h_ty) {
+                return None;
+            }
         }
     }
 
@@ -1105,7 +1403,9 @@ impl StaticLambdaRegistry {
         }
 
         if plans.is_empty() {
-            return Self::default();
+            let mut reg = Self::default();
+            populate_static_nullability_hints(&mut reg, module);
+            return reg;
         }
 
         // Verify that all uses of each candidate `cid` outside `cid` itself are
@@ -1294,13 +1594,21 @@ impl StaticLambdaRegistry {
             })
         });
 
-        Self {
+        let mut reg = Self {
             plans,
             suppressed_classes,
             suppressed_helpers,
             leading_captured_params,
             foldable_ctor_calls,
-        }
+            optional_undef_params: HashSet::new(),
+            nullable_params: HashSet::new(),
+            optional_undef_returns: HashSet::new(),
+            nullable_returns: HashSet::new(),
+            nullable_fields: HashSet::new(),
+            optional_undef_fields: HashSet::new(),
+        };
+        populate_static_nullability_hints(&mut reg, module);
+        reg
     }
 
     /// Look up the closure-class fold plan for `class_id`.
@@ -1374,6 +1682,353 @@ impl StaticLambdaRegistry {
                 .collect::<Vec<(String, Expr)>>(),
         };
         Some((plan.body_func, plan.arrow_kind, captures))
+    }
+}
+
+fn classify_static_null_undef(module: &Module, mut v: ValueId) -> (bool, bool) {
+    for _ in 0..16 {
+        let Some(val) = module.value(v) else {
+            break;
+        };
+        match val.def {
+            ValueDef::Const(cid) => {
+                return (
+                    matches!(module.consts.get(cid), Some(Const::Null | Const::Undefined)),
+                    false,
+                );
+            }
+            ValueDef::Inst(iid) => {
+                let Some(inst) = module.inst(iid) else {
+                    break;
+                };
+                match &inst.op {
+                    Op::Mov { src } => {
+                        v = *src;
+                        continue;
+                    }
+                    Op::LoadConst(cid) => {
+                        return (
+                            matches!(
+                                module.consts.get(*cid),
+                                Some(Const::Null | Const::Undefined)
+                            ),
+                            false,
+                        );
+                    }
+                    Op::EtsNullValue => return (false, true),
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    (false, false)
+}
+
+fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Module) {
+    if module.dialect != Dialect::StaticArkTS
+        && !module
+            .functions
+            .iter()
+            .any(|fd| module.func_dialect(fd) == Dialect::StaticArkTS)
+    {
+        return;
+    }
+
+    // 1. Pre-compute concrete-class instance fields left uninitialized or assigned
+    //    only `undefined` in `<ctor>` (`ESE0280`), so reads of `obj.<fld>` also
+    //    propagate `| undefined` to downstream call parameters (`Bad_call_incompatible_parameter2`).
+    for (ci, cls) in module.classes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
+        if cls.is_external()
+            || cls.role != ClassRole::Normal
+            || is_static_global_class(module, cid)
+            || cls.modifiers.intersects(
+                Modifiers::INTERFACE
+                    .union(Modifiers::ANNOTATION)
+                    .union(Modifiers::ENUM)
+                    .union(Modifiers::ABSTRACT),
+            )
+        {
+            continue;
+        }
+        let ctor_fids: Vec<FuncId> = cls
+            .methods
+            .iter()
+            .copied()
+            .filter(|&fid| {
+                module.func(fid).is_some_and(|fd| {
+                    !fd.is_external()
+                        && (fd.kind == FunctionKind::Constructor
+                            || sym_str(module, fd.name) == "<ctor>")
+                })
+            })
+            .collect();
+        let mut non_undef_assigned: HashSet<FieldId> = HashSet::new();
+        for &cfid in &ctor_fids {
+            let Some(cfd) = module.func(cfid) else {
+                continue;
+            };
+            for &bid in &cfd.blocks {
+                let Some(bl) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &bl.insts {
+                    if let Some(inst) = module.inst(iid)
+                        && let Op::StoreField {
+                            obj,
+                            class,
+                            field,
+                            val,
+                        } = &inst.op
+                        && *class == cid
+                        && chase_param_through_casts(module, *obj) == Some(0)
+                    {
+                        let (is_u, _) = classify_static_null_undef(module, *val);
+                        if !is_u {
+                            non_undef_assigned.insert(*field);
+                        }
+                    }
+                }
+            }
+        }
+        for (fi_idx, fld) in cls.fields.iter().enumerate() {
+            if fld.is_external() || fld.modifiers.contains(Modifiers::STATIC) {
+                continue;
+            }
+            let field_id = FieldId::new(fi_idx as u32);
+            if !ctor_fids.is_empty()
+                && fld.initial_value.is_none()
+                && !non_undef_assigned.contains(&field_id)
+            {
+                reg.optional_undef_fields.insert((cid, field_id));
+            }
+        }
+    }
+
+    let classify_arg_null_undef = |v: ValueId,
+                                   opt_flds: &HashSet<(ClassId, FieldId)>,
+                                   null_flds: &HashSet<(ClassId, FieldId)>|
+     -> (bool, bool) {
+        let (mut u, mut n) = classify_static_null_undef(module, v);
+        let cv = crate::recover::chase_mov(module, v);
+        if let Some(val) = module.value(cv)
+            && let ValueDef::Inst(diid) = val.def
+            && let Some(dinst) = module.inst(diid)
+            && let Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } =
+                &dinst.op
+        {
+            u |= opt_flds.contains(&(*class, *field));
+            n |= null_flds.contains(&(*class, *field));
+        }
+        (u, n)
+    };
+
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if module.func_dialect(fd) != Dialect::StaticArkTS {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        for &bid in &fd.blocks {
+            let Some(bl) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &bl.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::CallStatic { callee, args } => {
+                        for (idx, &a) in args.iter().enumerate() {
+                            let (is_u, is_n) = classify_arg_null_undef(
+                                a,
+                                &reg.optional_undef_fields,
+                                &reg.nullable_fields,
+                            );
+                            if is_u {
+                                reg.optional_undef_params.insert((*callee, idx));
+                            }
+                            if is_n {
+                                reg.nullable_params.insert((*callee, idx));
+                            }
+                        }
+                    }
+                    Op::CallVirt { callee, args, .. } => {
+                        for (idx, &a) in args.iter().enumerate() {
+                            let (is_u, is_n) = classify_arg_null_undef(
+                                a,
+                                &reg.optional_undef_fields,
+                                &reg.nullable_fields,
+                            );
+                            if is_u {
+                                reg.optional_undef_params.insert((*callee, 1 + idx));
+                            }
+                            if is_n {
+                                reg.nullable_params.insert((*callee, 1 + idx));
+                            }
+                        }
+                    }
+                    Op::StaticCompare {
+                        op: erek_ir::StaticCmpOp::Eq | erek_ir::StaticCmpOp::Ne,
+                        lhs,
+                        rhs,
+                        ..
+                    }
+                    | Op::Compare {
+                        op: CmpOp::Eq | CmpOp::NotEq | CmpOp::StrictEq | CmpOp::StrictNotEq,
+                        lhs,
+                        rhs,
+                    }
+                    | Op::EtsEquals { lhs, rhs, .. } => {
+                        if let Some(p) = chase_param_through_casts(module, *lhs) {
+                            let (is_u, is_n) = classify_static_null_undef(module, *rhs);
+                            if is_u {
+                                reg.optional_undef_params.insert((fid, p as usize));
+                            }
+                            if is_n {
+                                reg.nullable_params.insert((fid, p as usize));
+                            }
+                        }
+                        if let Some(p) = chase_param_through_casts(module, *rhs) {
+                            let (is_u, is_n) = classify_static_null_undef(module, *lhs);
+                            if is_u {
+                                reg.optional_undef_params.insert((fid, p as usize));
+                            }
+                            if is_n {
+                                reg.nullable_params.insert((fid, p as usize));
+                            }
+                        }
+                    }
+                    Op::EtsIsNullValue { val } => {
+                        if let Some(p) = chase_param_through_casts(module, *val) {
+                            reg.nullable_params.insert((fid, p as usize));
+                        }
+                    }
+                    Op::StoreField {
+                        class, field, val, ..
+                    }
+                    | Op::StoreStaticField { class, field, val } => {
+                        if classify_static_null_undef(module, *val).1 {
+                            reg.nullable_fields.insert((*class, *field));
+                        }
+                    }
+                    Op::Return { value: Some(v) } => {
+                        let (is_u, is_n) = classify_static_null_undef(module, *v);
+                        if is_u {
+                            reg.optional_undef_returns.insert(fid);
+                        }
+                        if is_n {
+                            reg.nullable_returns.insert(fid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Forward call-site parameter hints from `0.1.0.7` `native <name>` stubs onto
+    // their paired `%%async-<name>` implementation methods.
+    for cls in &module.classes {
+        let mut native_by_key: HashMap<(bool, String), FuncId> = HashMap::new();
+        for &fid in &cls.methods {
+            if let Some(fd) = module.func(fid)
+                && fd.modifiers.contains(Modifiers::NATIVE)
+                && fd.is_bodyless()
+            {
+                let is_st = fd.modifiers.contains(Modifiers::STATIC);
+                native_by_key.insert((is_st, sym_str(module, fd.name)), fid);
+            }
+        }
+        if native_by_key.is_empty() {
+            continue;
+        }
+        for &fid in &cls.methods {
+            let Some(fd) = module.func(fid) else {
+                continue;
+            };
+            let raw = sym_str(module, fd.name);
+            if let Some(base) = raw.strip_prefix("%%async-") {
+                let is_st = fd.modifiers.contains(Modifiers::STATIC);
+                if let Some(&nfid) = native_by_key.get(&(is_st, base.to_string())) {
+                    let max_slots = fd
+                        .sig
+                        .as_ref()
+                        .map(|s| s.param_tys.len())
+                        .unwrap_or(fd.params.len())
+                        .max(16);
+                    for s in 0..max_slots {
+                        if reg.optional_undef_params.contains(&(nfid, s)) {
+                            reg.optional_undef_params.insert((fid, s));
+                        }
+                        if reg.nullable_params.contains(&(nfid, s)) {
+                            reg.nullable_params.insert((fid, s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate widened parameters into stored fields and return types.
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if module.func_dialect(fd) != Dialect::StaticArkTS {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        let val_nullability = |v: ValueId| -> (bool, bool) {
+            let (mut u, mut n) = classify_static_null_undef(module, v);
+            if let Some(p) = chase_param_through_casts(module, v) {
+                u |= reg.optional_undef_params.contains(&(fid, p as usize));
+                n |= reg.nullable_params.contains(&(fid, p as usize));
+            } else if let Some(val) = module.value(crate::recover::chase_mov(module, v))
+                && let ValueDef::Inst(piid) = val.def
+                && let Some(pinst) = module.inst(piid)
+                && let Op::Phi { entries } = &pinst.op
+            {
+                for (_, iv) in entries {
+                    let (iu, inull) = classify_static_null_undef(module, *iv);
+                    u |= iu;
+                    n |= inull;
+                    if let Some(p) = chase_param_through_casts(module, *iv) {
+                        u |= reg.optional_undef_params.contains(&(fid, p as usize));
+                        n |= reg.nullable_params.contains(&(fid, p as usize));
+                    }
+                }
+            }
+            (u, n)
+        };
+
+        for &bid in &fd.blocks {
+            let Some(bl) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &bl.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::StoreField {
+                        class, field, val, ..
+                    }
+                    | Op::StoreStaticField { class, field, val } => {
+                        if val_nullability(*val).1 {
+                            reg.nullable_fields.insert((*class, *field));
+                        }
+                    }
+                    Op::Return { value: Some(v) } => {
+                        let (u, n) = val_nullability(*v);
+                        if u {
+                            reg.optional_undef_returns.insert(fid);
+                        }
+                        if n {
+                            reg.nullable_returns.insert(fid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -1661,13 +2316,15 @@ pub(crate) fn substitute_static_arrow_captures(
     rf_params: &[String],
     hidden_params: usize,
     captures: &[(String, Expr)],
-) -> Vec<SNode> {
+) -> (Vec<SNode>, Option<Vec<String>>) {
     if captures.is_empty() {
-        return nodes.to_vec();
+        return (nodes.to_vec(), None);
     }
     let mut this_field_map: HashMap<&str, &Expr> = HashMap::new();
     let mut param_name_map: HashMap<&str, &Expr> = HashMap::new();
-    let visible = &rf_params[hidden_params.min(rf_params.len())..];
+    let start = hidden_params.min(rf_params.len());
+    let visible = &rf_params[start..];
+    let mut leading_cap_count = 0usize;
 
     for (key, val) in captures {
         if let Some(idx_str) = key.strip_prefix(PARAM_CAPTURE_PREFIX) {
@@ -1675,6 +2332,7 @@ pub(crate) fn substitute_static_arrow_captures(
                 && let Some(pname) = visible.get(idx)
             {
                 param_name_map.insert(pname.as_str(), val);
+                leading_cap_count = leading_cap_count.max(idx + 1);
             }
         } else {
             this_field_map.insert(key.as_str(), val);
@@ -1683,7 +2341,76 @@ pub(crate) fn substitute_static_arrow_captures(
 
     let mut cloned = nodes.to_vec();
     if this_field_map.is_empty() && param_name_map.is_empty() {
-        return cloned;
+        return (cloned, None);
+    }
+
+    // Alpha-rename any visible arrow formal parameter or inner local/loop/catch
+    // binding that shadows an outer captured identifier (`c04`, `AliasFunction`,
+    // `ArrowFunctionRuntime`).
+    let mut cap_idents: HashSet<String> = HashSet::new();
+    for (_, val) in captures {
+        let mut estack = vec![val];
+        while let Some(cur) = estack.pop() {
+            if let Expr::Ident(n) | Expr::Temp { name: n, .. } = cur
+                && n != "this"
+            {
+                cap_idents.insert(n.clone());
+            }
+            estack.extend(expr_children(cur));
+        }
+    }
+    let mut body_idents: HashSet<String> = cap_idents.clone();
+    for p in rf_params {
+        body_idents.insert(p.trim_start_matches("...").to_string());
+    }
+    collect_all_snode_ident_names(&cloned, &mut body_idents);
+
+    let mint_alpha_fresh = |base: &str, tag: &str, used: &mut HashSet<String>| -> String {
+        let mut suffix = 0usize;
+        loop {
+            let cand = if suffix == 0 {
+                format!("{base}${tag}")
+            } else {
+                format!("{base}${tag}{suffix}")
+            };
+            if !used.contains(&cand) {
+                used.insert(cand.clone());
+                return cand;
+            }
+            suffix += 1;
+        }
+    };
+
+    let mut alpha_renames: HashMap<String, String> = HashMap::new();
+    let mut overridden_params: Option<Vec<String>> = None;
+    let arrow_formal_start = (start + leading_cap_count).min(rf_params.len());
+    for idx in arrow_formal_start..rf_params.len() {
+        let pname = &rf_params[idx];
+        let (prefix, raw_pname) = pname
+            .strip_prefix("...")
+            .map_or(("", pname.as_str()), |rest| ("...", rest));
+        if raw_pname != "this"
+            && cap_idents.contains(raw_pname)
+            && !param_name_map.contains_key(raw_pname)
+        {
+            let fresh = mint_alpha_fresh(raw_pname, "arg", &mut body_idents);
+            let new_vec = overridden_params.get_or_insert_with(|| rf_params.to_vec());
+            new_vec[idx] = format!("{prefix}{fresh}");
+            alpha_renames.insert(raw_pname.to_string(), fresh);
+        }
+    }
+
+    collect_colliding_local_bindings(
+        &cloned,
+        &cap_idents,
+        &param_name_map,
+        &mut body_idents,
+        &mut alpha_renames,
+        &mint_alpha_fresh,
+    );
+
+    if !alpha_renames.is_empty() {
+        apply_alpha_renames_in_nodes(&mut cloned, &alpha_renames);
     }
 
     let mut subst_in_expr = |root: &mut Expr| {
@@ -1802,7 +2529,386 @@ pub(crate) fn substitute_static_arrow_captures(
         }
     }
 
-    cloned
+    (cloned, overridden_params)
+}
+
+fn collect_all_snode_ident_names(nodes: &[SNode], out: &mut HashSet<String>) {
+    fn collect_expr(root: &Expr, out: &mut HashSet<String>) {
+        let mut estack = vec![root];
+        while let Some(cur) = estack.pop() {
+            if let Expr::Ident(n) | Expr::Temp { name: n, .. } = cur {
+                out.insert(n.clone());
+            }
+            estack.extend(expr_children(cur));
+        }
+    }
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Raw(Stmt::Declare { name, value, .. }) => {
+                                out.insert(name.clone());
+                                collect_expr(value, out);
+                            }
+                            Leaf::Raw(Stmt::PhiDecl { name, .. } | Stmt::CatchBind { name }) => {
+                                out.insert(name.clone());
+                            }
+                            Leaf::Raw(Stmt::PhiAssign { target, value, .. }) => {
+                                out.insert(target.clone());
+                                collect_expr(value, out);
+                            }
+                            Leaf::Decl { name, value, .. } => {
+                                out.insert(name.clone());
+                                if let Some(v) = value {
+                                    collect_expr(v, out);
+                                }
+                            }
+                            Leaf::Assign { target, value } => {
+                                out.insert(target.clone());
+                                collect_expr(value, out);
+                            }
+                            Leaf::Destructure { obj, keys, rest } => {
+                                collect_expr(obj, out);
+                                for (_, target) in keys {
+                                    out.insert(target.clone());
+                                }
+                                out.insert(rest.clone());
+                            }
+                            Leaf::ObjDestructure { obj, keys, .. } => {
+                                collect_expr(obj, out);
+                                for (_, target) in keys {
+                                    out.insert(target.clone());
+                                }
+                            }
+                            Leaf::Raw(Stmt::LexStore { name, value, .. }) => {
+                                out.insert(name.clone());
+                                collect_expr(value, out);
+                            }
+                            Leaf::Raw(
+                                Stmt::Expr(e)
+                                | Stmt::Return(Some(e))
+                                | Stmt::Throw(e)
+                                | Stmt::GlobalStore { value: e, .. },
+                            ) => collect_expr(e, out),
+                            Leaf::Raw(
+                                Stmt::StoreProp { object, value, .. }
+                                | Stmt::StorePrivate { object, value, .. },
+                            ) => {
+                                collect_expr(object, out);
+                                collect_expr(value, out);
+                            }
+                            Leaf::Raw(
+                                Stmt::StoreIndex {
+                                    object,
+                                    index: k,
+                                    value,
+                                    ..
+                                }
+                                | Stmt::StoreDyn {
+                                    object,
+                                    key: k,
+                                    value,
+                                    ..
+                                },
+                            ) => {
+                                collect_expr(object, out);
+                                collect_expr(k, out);
+                                collect_expr(value, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    collect_expr(cond, out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        collect_expr(c, out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    collect_expr(cond, out);
+                    stack.push(body);
+                }
+                SNode::ForOf {
+                    binding,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    out.insert(binding.clone());
+                    collect_expr(iter, out);
+                    stack.push(body);
+                }
+                SNode::ForIn { binding, obj, body } => {
+                    out.insert(binding.clone());
+                    collect_expr(obj, out);
+                    stack.push(body);
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches {
+                        if let Some(bname) = &c.binding {
+                            out.insert(bname.clone());
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(b);
+                }
+                SNode::Switch { disc, cases } => {
+                    collect_expr(disc, out);
+                    for c in cases {
+                        for t in &c.tests {
+                            collect_expr(t, out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn collect_colliding_local_bindings(
+    nodes: &[SNode],
+    cap_idents: &HashSet<String>,
+    param_name_map: &HashMap<&str, &Expr>,
+    body_idents: &mut HashSet<String>,
+    alpha_renames: &mut HashMap<String, String>,
+    mint_fresh: &impl Fn(&str, &str, &mut HashSet<String>) -> String,
+) {
+    let mut register = |bname: &str| {
+        if bname != "this"
+            && cap_idents.contains(bname)
+            && !param_name_map.contains_key(bname)
+            && !alpha_renames.contains_key(bname)
+        {
+            let fresh = mint_fresh(bname, "loc", body_idents);
+            alpha_renames.insert(bname.to_string(), fresh);
+        }
+    };
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Decl { name, .. }
+                            | Leaf::Raw(
+                                Stmt::Declare { name, .. }
+                                | Stmt::PhiDecl { name, .. }
+                                | Stmt::CatchBind { name }
+                                | Stmt::LexStore {
+                                    own: true, name, ..
+                                },
+                            ) => register(name),
+                            Leaf::Raw(Stmt::ScopePush { names }) => {
+                                for slot in names.iter().flatten() {
+                                    register(slot);
+                                }
+                            }
+                            Leaf::Destructure { keys, rest, .. } => {
+                                for (_, target) in keys {
+                                    register(target);
+                                }
+                                register(rest);
+                            }
+                            Leaf::ObjDestructure { keys, .. } => {
+                                for (_, target) in keys {
+                                    register(target);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { body, .. }
+                | SNode::DoWhile { body, .. }
+                | SNode::Block(body)
+                | SNode::Labeled { body, .. } => stack.push(body),
+                SNode::ForOf { binding, body, .. } | SNode::ForIn { binding, body, .. } => {
+                    register(binding);
+                    stack.push(body);
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches.iter().rev() {
+                        if let Some(bname) = &c.binding {
+                            register(bname);
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn apply_alpha_renames_in_nodes(nodes: &mut [SNode], renames: &HashMap<String, String>) {
+    let rename_ident = |ident: &mut String| {
+        if let Some(rep) = renames.get(ident.as_str()) {
+            *ident = rep.clone();
+        }
+    };
+    let mut rename_expr = |root: &mut Expr| {
+        let mut stack: Vec<&mut Expr> = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let Expr::Ident(name) | Expr::Temp { name, .. } = cur
+                && let Some(rep) = renames.get(name.as_str())
+            {
+                *name = rep.clone();
+            }
+            stack.extend(expr_children_mut(cur));
+        }
+    };
+
+    let mut nstack: Vec<&mut [SNode]> = vec![nodes];
+    while let Some(slice) = nstack.pop() {
+        let Some((first, rest)) = slice.split_first_mut() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            nstack.push(rest);
+        }
+        match first {
+            SNode::Stmts(leaves) => {
+                for leaf in leaves.iter_mut() {
+                    match leaf {
+                        Leaf::Decl { name, .. } => rename_ident(name),
+                        Leaf::Assign { target, .. } => rename_ident(target),
+                        Leaf::Destructure { keys, rest, .. } => {
+                            for (_, target) in keys {
+                                rename_ident(target);
+                            }
+                            rename_ident(rest);
+                        }
+                        Leaf::ObjDestructure { keys, .. } => {
+                            for (_, target) in keys {
+                                rename_ident(target);
+                            }
+                        }
+                        Leaf::Raw(
+                            Stmt::Declare { name, .. }
+                            | Stmt::PhiDecl { name, .. }
+                            | Stmt::CatchBind { name }
+                            | Stmt::LexStore { name, .. },
+                        ) => rename_ident(name),
+                        Leaf::Raw(Stmt::PhiAssign { target, .. }) => rename_ident(target),
+                        Leaf::Raw(Stmt::ScopePush { names }) => {
+                            for slot in names.iter_mut().flatten() {
+                                rename_ident(slot);
+                            }
+                        }
+                        Leaf::Raw(_) => {}
+                    }
+                    subst_leaf_exprs_mut(leaf, &mut rename_expr);
+                }
+            }
+            SNode::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                rename_expr(cond);
+                nstack.push(otherwise);
+                nstack.push(then);
+            }
+            SNode::While { cond, body, .. } => {
+                if let Some(c) = cond {
+                    rename_expr(c);
+                }
+                nstack.push(body);
+            }
+            SNode::DoWhile { body, cond, .. } => {
+                rename_expr(cond);
+                nstack.push(body);
+            }
+            SNode::ForOf {
+                binding,
+                iter,
+                body,
+                ..
+            } => {
+                rename_ident(binding);
+                rename_expr(iter);
+                nstack.push(body);
+            }
+            SNode::ForIn { binding, obj, body } => {
+                rename_ident(binding);
+                rename_expr(obj);
+                nstack.push(body);
+            }
+            SNode::Block(body) | SNode::Labeled { body, .. } => nstack.push(body),
+            SNode::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                if let Some(fin) = finally {
+                    nstack.push(fin);
+                }
+                for c in catches.iter_mut().rev() {
+                    if let Some(bname) = &mut c.binding {
+                        rename_ident(bname);
+                    }
+                    nstack.push(&mut c.body);
+                }
+                nstack.push(body);
+            }
+            SNode::Switch { disc, cases } => {
+                rename_expr(disc);
+                for c in cases.iter_mut().rev() {
+                    for t in &mut c.tests {
+                        rename_expr(t);
+                    }
+                    nstack.push(&mut c.body);
+                }
+            }
+            SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+        }
+    }
 }
 
 fn subst_leaf_exprs_mut(leaf: &mut Leaf, f: &mut impl FnMut(&mut Expr)) {
@@ -1884,7 +2990,9 @@ pub(crate) fn fold_static_func(
     fold_static_boolean_conditions(module, func_id, params, body);
     crate::folds::fold_with_params(body, params, stats);
     fold_static_inline_arrows(body);
+    propagate_static_checkcasts(module, func_id, params, body);
     crate::folds::unnest_deep_abrupt_else_chains(body);
+    pin_unlabeled_jumps_across_labeled_blocks(body);
 }
 
 fn next_non_elided_idx(leaves: &[Leaf], start: usize) -> Option<usize> {
@@ -2131,6 +3239,21 @@ fn fold_static_async(
         }
     });
 
+    // 3b. Strip `return undefined;` / `return null;` on `Promise<void>` `0.1.0.7` `%%async-*` bodies.
+    if void_return
+        && module
+            .func(func_id)
+            .is_some_and(|fd| sym_str(module, fd.name).starts_with("%%async-"))
+    {
+        walk_stmts_runs_mut(body, |leaves| {
+            for l in leaves.iter_mut() {
+                if let Leaf::Raw(Stmt::Return(Some(Expr::Lit(Lit::Undefined | Lit::Null)))) = l {
+                    *l = Leaf::Raw(Stmt::Return(None));
+                }
+            }
+        });
+    }
+
     // 4. Unwrap synthetic outer coroutine catch-all `try { ... } catch (e) { throw e; }`
     //    when `ets2panda` wrapped the entire async body in a `Reject(e)` handler.
     let non_empty_count = body.iter().filter(|n| !is_pure_elided_snode(n)).count();
@@ -2216,114 +3339,130 @@ fn is_sole_rethrow_of(nodes: &[SNode], binding: &str) -> bool {
     saw_throw
 }
 
-/// Fold `const arr = new ElemType[N]; arr[0] = e0; ... arr[N-1] = e_{N-1};`
-/// into `const arr = [e0, e1, ..., e_{N-1}];` (`#68` §1).
+/// Fold `const arr = new FixedArray<T>(N); arr[0] = e0; ... arr[N-1] = e_{N-1};`
+/// into `const arr = ([e0, e1, ..., e_{N-1}] as FixedArray<T>);` (`#68` §1, `#69`),
+/// iterating bottom-up to fold nested multi-dimensional array literals (`FixedArray<FixedArray<B>>`).
 fn fold_static_array_literals(body: &mut [SNode], stats: &mut FoldStats) {
     const MAX_ARRAY_LIT_LEN: usize = 512;
 
     walk_stmts_runs_mut(body, |leaves| {
-        let mut i = 0usize;
-        while i < leaves.len() {
-            let alloc_info = match &leaves[i] {
-                Leaf::Raw(Stmt::Declare {
-                    name,
-                    mutable: false,
-                    value: Expr::StaticNewArray { len, .. },
-                    value_id,
-                }) => const_nonneg_usize(len)
-                    .filter(|&n| (1..=MAX_ARRAY_LIT_LEN).contains(&n))
-                    .map(|n| (*value_id, name.clone(), n)),
-                _ => None,
-            };
-            let Some((arr_vid, arr_name, expected_len)) = alloc_info else {
-                i += 1;
-                continue;
-            };
-
-            // Scan forward for sequential `arr[0] = e0`, ..., `arr[N-1] = e_{N-1}`
-            // while ensuring no intervening statement reads or writes `arr`.
-            let mut store_indices: Vec<usize> = Vec::with_capacity(expected_len);
-            let mut elem_exprs: Vec<Expr> = Vec::with_capacity(expected_len);
-            let mut next_elem_idx = 0usize;
-            let mut aborted = false;
-
-            for (j, leaf) in leaves.iter().enumerate().skip(i + 1) {
-                if next_elem_idx == expected_len {
-                    break;
-                }
-                if let Leaf::Raw(Stmt::StoreIndex {
-                    object,
-                    index,
-                    value,
-                    own: false,
-                }) = leaf
-                    && matches_temp_or_ident(object, arr_vid, &arr_name)
-                {
-                    if const_nonneg_usize(index) == Some(next_elem_idx)
-                        && !expr_mentions_array(value, arr_vid, &arr_name)
-                    {
-                        store_indices.push(j);
-                        elem_exprs.push(value.clone());
-                        next_elem_idx += 1;
-                        continue;
-                    }
-                    aborted = true;
-                    break;
-                }
-
-                // Intervening statements are only safe to keep above the
-                // moved literal declaration when they are `Elided` markers
-                // (zero runtime operation) OR immutable pure-atom declarations
-                // whose values and all already-collected element expressions
-                // `e_0..e_k` are pure atoms (`Lit`/`Ident`/`Temp`) free of
-                // side-effect reordering and write-after-read / shadowing hazards.
-                let safe_intervening = match leaf {
-                    Leaf::Raw(Stmt::Elided { .. }) => true,
+        for _pass in 0..8 {
+            let mut changed = false;
+            let mut i = 0usize;
+            while i < leaves.len() {
+                let alloc_info = match &leaves[i] {
                     Leaf::Raw(Stmt::Declare {
-                        name: decl_name,
+                        name,
                         mutable: false,
-                        value: decl_val,
-                        ..
-                    }) => {
-                        is_pure_atom_expr(decl_val)
-                            && !expr_mentions_array(decl_val, arr_vid, &arr_name)
-                            && elem_exprs.iter().all(|e| {
-                                is_pure_atom_expr(e) && !expr_mentions_ident_name(e, decl_name)
-                            })
+                        value:
+                            Expr::StaticNewArray {
+                                elem_ty,
+                                extra_dims,
+                                len,
+                            },
+                        value_id,
+                    }) => const_nonneg_usize(len)
+                        .filter(|&n| (1..=MAX_ARRAY_LIT_LEN).contains(&n))
+                        .map(|n| {
+                            let mut full_ty = format!("FixedArray<{elem_ty}>");
+                            for _ in 0..*extra_dims {
+                                full_ty = format!("FixedArray<{full_ty}>");
+                            }
+                            (*value_id, name.clone(), n, full_ty)
+                        }),
+                    _ => None,
+                };
+                let Some((arr_vid, arr_name, expected_len, full_ty)) = alloc_info else {
+                    i += 1;
+                    continue;
+                };
+
+                let mut store_indices: Vec<usize> = Vec::with_capacity(expected_len);
+                let mut elem_exprs: Vec<Expr> = Vec::with_capacity(expected_len);
+                let mut next_elem_idx = 0usize;
+                let mut aborted = false;
+
+                for (j, leaf) in leaves.iter().enumerate().skip(i + 1) {
+                    if next_elem_idx == expected_len {
+                        break;
                     }
-                    _ => false,
-                };
-                if !safe_intervening {
-                    aborted = true;
-                    break;
-                }
-            }
+                    if let Leaf::Raw(Stmt::StoreIndex {
+                        object,
+                        index,
+                        value,
+                        own: false,
+                    }) = leaf
+                        && matches_temp_or_ident(object, arr_vid, &arr_name)
+                    {
+                        if const_nonneg_usize(index) == Some(next_elem_idx)
+                            && !expr_mentions_array(value, arr_vid, &arr_name)
+                        {
+                            store_indices.push(j);
+                            elem_exprs.push(value.clone());
+                            next_elem_idx += 1;
+                            continue;
+                        }
+                        aborted = true;
+                        break;
+                    }
 
-            if !aborted
-                && next_elem_idx == expected_len
-                && let Some(&last_store) = store_indices.last()
-            {
-                let lit_expr = Expr::ArrayBuild {
-                    elements: elem_exprs.into_iter().map(ArrayElem::Item).collect(),
-                };
-                // Place `const arr = [e0, ..., e_{N-1}];` at `last_store` so any
-                // intervening element temp declarations stay above it in exact
-                // evaluation order.
-                leaves[last_store] = Leaf::Raw(Stmt::Declare {
-                    name: arr_name,
-                    mutable: false,
-                    value: lit_expr,
-                    value_id: arr_vid,
-                });
-                for &sidx in store_indices[..store_indices.len() - 1].iter().rev() {
-                    leaves.remove(sidx);
+                    // Intervening `Elided` markers or immutable `const` temp
+                    // declarations that do not mention `arr` are safe to keep
+                    // above `last_store` whenever every already-collected element
+                    // `e_0..e_k` is an immutable pure atom (`Lit`/`Ident`/`Temp`)
+                    // distinct from `decl_name`.
+                    let safe_intervening = match leaf {
+                        Leaf::Raw(Stmt::Elided { .. }) => true,
+                        Leaf::Raw(Stmt::Declare {
+                            name: decl_name,
+                            mutable: false,
+                            value: decl_val,
+                            ..
+                        }) => {
+                            is_safe_intervening_array_builder_expr(decl_val)
+                                && !expr_mentions_array(decl_val, arr_vid, &arr_name)
+                                && elem_exprs.iter().all(|e| {
+                                    is_pure_atom_expr(e) && !expr_mentions_ident_name(e, decl_name)
+                                })
+                        }
+                        _ => false,
+                    };
+                    if !safe_intervening {
+                        aborted = true;
+                        break;
+                    }
                 }
-                leaves.remove(i);
-                stats.array_lit += 1;
-                continue;
-            }
 
-            i += 1;
+                if !aborted
+                    && next_elem_idx == expected_len
+                    && let Some(&last_store) = store_indices.last()
+                {
+                    let lit_expr = Expr::TypeAs {
+                        expr: Box::new(Expr::ArrayBuild {
+                            elements: elem_exprs.into_iter().map(ArrayElem::Item).collect(),
+                        }),
+                        ty: full_ty,
+                    };
+                    leaves[last_store] = Leaf::Raw(Stmt::Declare {
+                        name: arr_name,
+                        mutable: false,
+                        value: lit_expr,
+                        value_id: arr_vid,
+                    });
+                    for &sidx in store_indices[..store_indices.len() - 1].iter().rev() {
+                        leaves.remove(sidx);
+                    }
+                    leaves.remove(i);
+                    stats.array_lit += 1;
+                    changed = true;
+                    continue;
+                }
+
+                i += 1;
+            }
+            if !changed {
+                break;
+            }
         }
     });
 }
@@ -2346,6 +3485,64 @@ fn const_nonneg_usize(expr: &Expr) -> Option<usize> {
 
 fn is_pure_atom_expr(expr: &Expr) -> bool {
     matches!(expr, Expr::Lit(_) | Expr::Ident(_) | Expr::Temp { .. })
+}
+
+fn is_safe_intervening_array_builder_expr(root: &Expr) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(_)
+            | Expr::Ident(_)
+            | Expr::Temp { .. }
+            | Expr::Closure { .. }
+            | Expr::StaticNewArray { .. } => {}
+            Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::Compare { .. }
+            | Expr::Logical { .. }
+            | Expr::Conditional { .. }
+            | Expr::TypeAs { .. }
+            | Expr::NonNull { .. }
+            | Expr::ArrayBuild { .. }
+            | Expr::ArrayLit { .. }
+            | Expr::PropName { .. } => {
+                stack.extend(expr_children(cur));
+            }
+            Expr::Call {
+                kind: erek_ir::op::CallKind::New,
+                args,
+                ..
+            } => {
+                stack.extend(args.iter());
+            }
+            Expr::Call {
+                callee,
+                this: None,
+                args,
+                kind: erek_ir::op::CallKind::Direct,
+            } if args.is_empty()
+                && matches!(
+                    callee.as_ref(),
+                    Expr::PropName { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "toBoolean"
+                                | "toByte"
+                                | "toShort"
+                                | "toChar"
+                                | "toInt"
+                                | "toLong"
+                                | "toFloat"
+                                | "toDouble"
+                        )
+                ) =>
+            {
+                stack.extend(expr_children(callee));
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn expr_mentions_ident_name(root: &Expr, target: &str) -> bool {
@@ -2660,6 +3857,23 @@ fn is_provably_static_int_expr(
                     return (false, false);
                 }
             }
+            Expr::Call {
+                callee,
+                this: None,
+                args,
+                kind: erek_ir::op::CallKind::Direct,
+            } if args.is_empty()
+                && matches!(
+                    callee.as_ref(),
+                    Expr::PropName { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "toByte" | "toShort" | "toChar" | "toInt" | "toLong"
+                        )
+                ) =>
+            {
+                saw_typed_int = true;
+            }
             Expr::Lit(Lit::Int64(_) | Lit::UInt64(_)) => {
                 saw_typed_int = true;
             }
@@ -2962,5 +4176,840 @@ fn walk_all_exprs_mut(nodes: &mut [SNode], f: &mut impl FnMut(&mut Expr)) {
             }
             SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
         }
+    }
+}
+
+/// Because `Dialect::StaticArkTS` emits `SNode::Labeled { label, body }` as
+/// `label: do { ... } while (false);` (`ets2panda` `ESY0038` forbids labeling
+/// non-loop statements), any uncaptured `break;` or `continue;` inside `body`
+/// targeting an outer loop or `switch` must have an explicit label pinned so
+/// `do ... while (false)` never captures it.
+fn pin_unlabeled_jumps_across_labeled_blocks(body: &mut Vec<SNode>) {
+    let mut has_labeled = false;
+    let mut used_labels: HashSet<String> = HashSet::new();
+    let mut scan_stack: Vec<&[SNode]> = vec![body];
+    while let Some(slice) = scan_stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Labeled { label, body: b } => {
+                    has_labeled = true;
+                    used_labels.insert(label.clone());
+                    scan_stack.push(b);
+                }
+                SNode::While { label, body: b, .. } | SNode::DoWhile { label, body: b, .. } => {
+                    if let Some(l) = label {
+                        used_labels.insert(l.clone());
+                    }
+                    scan_stack.push(b);
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    scan_stack.push(otherwise);
+                    scan_stack.push(then);
+                }
+                SNode::Block(b) | SNode::ForOf { body: b, .. } | SNode::ForIn { body: b, .. } => {
+                    scan_stack.push(b);
+                }
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        scan_stack.push(fin);
+                    }
+                    for c in catches {
+                        scan_stack.push(&c.body);
+                    }
+                    scan_stack.push(b);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        scan_stack.push(&c.body);
+                    }
+                }
+                SNode::Stmts(_)
+                | SNode::Break { .. }
+                | SNode::Continue { .. }
+                | SNode::Honest(_) => {}
+            }
+        }
+    }
+    if !has_labeled {
+        return;
+    }
+
+    let mint_label = |used: &mut HashSet<String>, counter: &mut usize| -> String {
+        loop {
+            let cand = format!("L$loop{}", *counter);
+            *counter += 1;
+            if used.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    };
+
+    // `(need_break, need_cont)` inside any `SNode::Labeled` reachable from
+    // `nodes` without crossing an inner loop (or inner `switch` for `break`).
+    let needs_outer_jump_label = |nodes: &[SNode]| -> (bool, bool) {
+        let mut need_break = false;
+        let mut need_cont = false;
+        // `(slice, inside_labeled, inside_switch)`
+        let mut stack: Vec<(&[SNode], bool, bool)> = vec![(nodes, false, false)];
+        while let Some((slice, in_lbl, in_sw)) = stack.pop() {
+            for n in slice {
+                match n {
+                    SNode::Break { label: None } if in_lbl && !in_sw => {
+                        need_break = true;
+                    }
+                    SNode::Continue { label: None } if in_lbl => {
+                        need_cont = true;
+                    }
+                    SNode::Labeled { body: b, .. } => {
+                        stack.push((b, true, in_sw));
+                    }
+                    SNode::If {
+                        then, otherwise, ..
+                    } => {
+                        stack.push((otherwise, in_lbl, in_sw));
+                        stack.push((then, in_lbl, in_sw));
+                    }
+                    SNode::Block(b) => {
+                        stack.push((b, in_lbl, in_sw));
+                    }
+                    SNode::Try {
+                        body: b,
+                        catches,
+                        finally,
+                        ..
+                    } => {
+                        if let Some(fin) = finally {
+                            stack.push((fin, in_lbl, in_sw));
+                        }
+                        for c in catches {
+                            stack.push((&c.body, in_lbl, in_sw));
+                        }
+                        stack.push((b, in_lbl, in_sw));
+                    }
+                    SNode::Switch { cases, .. } => {
+                        for c in cases {
+                            stack.push((&c.body, in_lbl, true));
+                        }
+                    }
+                    // Inner loops capture their own unlabeled `break`/`continue`.
+                    SNode::While { .. }
+                    | SNode::DoWhile { .. }
+                    | SNode::ForOf { .. }
+                    | SNode::ForIn { .. }
+                    | SNode::Stmts(_)
+                    | SNode::Break { .. }
+                    | SNode::Continue { .. }
+                    | SNode::Honest(_) => {}
+                }
+            }
+            if need_break && need_cont {
+                break;
+            }
+        }
+        (need_break, need_cont)
+    };
+
+    let mut label_counter = 0usize;
+    // `(slice, active_break_lbl, active_cont_lbl, inside_labeled)`
+    type Frame<'a> = (&'a mut [SNode], Option<String>, Option<String>, bool);
+    let mut stack: Vec<Frame<'_>> = vec![(body.as_mut_slice(), None, None, false)];
+
+    while let Some((slice, brk_lbl, cnt_lbl, in_lbl)) = stack.pop() {
+        let Some((first, rest)) = slice.split_first_mut() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push((rest, brk_lbl.clone(), cnt_lbl.clone(), in_lbl));
+        }
+        match first {
+            SNode::Break { label } if in_lbl && label.is_none() => {
+                if let Some(bl) = brk_lbl {
+                    *label = Some(bl);
+                }
+            }
+            SNode::Continue { label } if in_lbl && label.is_none() => {
+                if let Some(cl) = cnt_lbl {
+                    *label = Some(cl);
+                }
+            }
+            SNode::Labeled { body: b, .. } => {
+                stack.push((b, brk_lbl, cnt_lbl, true));
+            }
+            SNode::While { label, body: b, .. } | SNode::DoWhile { label, body: b, .. } => {
+                let (nb, nc) = needs_outer_jump_label(b);
+                if (nb || nc) && label.is_none() {
+                    *label = Some(mint_label(&mut used_labels, &mut label_counter));
+                }
+                let my_lbl = label.clone();
+                stack.push((b, my_lbl.clone(), my_lbl, false));
+            }
+            SNode::ForOf { body: b, .. } | SNode::ForIn { body: b, .. } => {
+                stack.push((b, None, None, false));
+            }
+            SNode::Switch { .. } => {
+                let need_sw_wrap = match first {
+                    SNode::Switch { cases, .. } => {
+                        cases.iter().any(|c| needs_outer_jump_label(&c.body).0)
+                    }
+                    _ => false,
+                };
+                if need_sw_wrap {
+                    let sw_lbl = mint_label(&mut used_labels, &mut label_counter);
+                    let old_sw = std::mem::replace(first, SNode::Block(Vec::new()));
+                    *first = SNode::Labeled {
+                        label: sw_lbl.clone(),
+                        body: vec![old_sw],
+                    };
+                    if let SNode::Labeled { body: wrapped, .. } = first
+                        && let Some(SNode::Switch { cases, .. }) = wrapped.first_mut()
+                    {
+                        for c in cases.iter_mut().rev() {
+                            stack.push((&mut c.body, Some(sw_lbl.clone()), cnt_lbl.clone(), false));
+                        }
+                    }
+                } else if let SNode::Switch { cases, .. } = first {
+                    for c in cases.iter_mut().rev() {
+                        stack.push((&mut c.body, None, cnt_lbl.clone(), false));
+                    }
+                }
+            }
+            SNode::If {
+                then, otherwise, ..
+            } => {
+                stack.push((otherwise, brk_lbl.clone(), cnt_lbl.clone(), in_lbl));
+                stack.push((then, brk_lbl, cnt_lbl, in_lbl));
+            }
+            SNode::Block(b) => {
+                stack.push((b, brk_lbl, cnt_lbl, in_lbl));
+            }
+            SNode::Try {
+                body: b,
+                catches,
+                finally,
+                ..
+            } => {
+                if let Some(fin) = finally {
+                    stack.push((fin, brk_lbl.clone(), cnt_lbl.clone(), in_lbl));
+                }
+                for c in catches.iter_mut().rev() {
+                    stack.push((&mut c.body, brk_lbl.clone(), cnt_lbl.clone(), in_lbl));
+                }
+                stack.push((b, brk_lbl, cnt_lbl, in_lbl));
+            }
+            SNode::Stmts(_) | SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+        }
+    }
+}
+
+/// Propagate dominance-scoped `x as TargetTy;` (`Op::CheckCast`) type narrowings
+/// across subsequent reads of `x` until `x` is reassigned (`#69`), restricted to
+/// variables whose static type is erased (`Object` / `Any`), nullable/optional,
+/// or untyped (never clobbering a narrower concrete class/array like `FixedArray<B>`
+/// with an upcast `FixedArray<A>`), using an explicit heap workstack.
+fn propagate_static_checkcasts(
+    module: &Module,
+    func_id: FuncId,
+    params: &[String],
+    body: &mut [SNode],
+) {
+    enum CastTask<'a> {
+        Seq(&'a mut [SNode]),
+        RestoreMap(HashMap<String, String>),
+        KillVars(Vec<String>),
+    }
+
+    let var_base_tys = collect_local_base_static_tys(module, func_id, params, body);
+
+    let mut active_casts: HashMap<String, String> = HashMap::new();
+    let mut stack: Vec<CastTask<'_>> = vec![CastTask::Seq(body)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            CastTask::RestoreMap(saved) => {
+                active_casts = saved;
+            }
+            CastTask::KillVars(vars) => {
+                for v in vars {
+                    active_casts.remove(&v);
+                }
+            }
+            CastTask::Seq(slice) => {
+                let Some((first, rest)) = slice.split_first_mut() else {
+                    continue;
+                };
+                if !rest.is_empty() {
+                    stack.push(CastTask::Seq(rest));
+                }
+                match first {
+                    SNode::Stmts(leaves) => {
+                        for leaf in leaves.iter_mut() {
+                            if let Leaf::Raw(Stmt::Expr(Expr::TypeAs { expr, ty })) = leaf
+                                && let Expr::Ident(vname) | Expr::Temp { name: vname, .. } =
+                                    expr.as_ref()
+                                && vname != "this"
+                                && vname != "super"
+                                && is_downcast_or_nonnull_narrowing(var_base_tys.get(vname), ty)
+                                && !matches!(
+                                    ty.as_str(),
+                                    "Object" | "Any" | "null" | "undefined" | "void" | "never"
+                                )
+                            {
+                                active_casts.insert(vname.clone(), ty.clone());
+                                continue;
+                            }
+                            if !active_casts.is_empty() {
+                                subst_leaf_exprs_mut(leaf, &mut |e| {
+                                    rewrite_expr_with_active_casts(e, &active_casts);
+                                });
+                            }
+                            match leaf {
+                                Leaf::Raw(
+                                    Stmt::Declare { name, .. }
+                                    | Stmt::PhiDecl { name, .. }
+                                    | Stmt::CatchBind { name },
+                                )
+                                | Leaf::Decl { name, .. } => {
+                                    active_casts.remove(name);
+                                }
+                                Leaf::Raw(Stmt::PhiAssign { target, .. })
+                                | Leaf::Assign { target, .. } => {
+                                    active_casts.remove(target);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    SNode::If {
+                        cond,
+                        then,
+                        otherwise,
+                    } => {
+                        if !active_casts.is_empty() {
+                            rewrite_expr_with_active_casts(cond, &active_casts);
+                        }
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(then, &mut killed);
+                        collect_assigned_var_names(otherwise, &mut killed);
+                        let mut post_if = active_casts.clone();
+                        for k in &killed {
+                            post_if.remove(k);
+                        }
+                        let saved_for_else = active_casts.clone();
+                        stack.push(CastTask::RestoreMap(post_if));
+                        stack.push(CastTask::Seq(otherwise));
+                        stack.push(CastTask::RestoreMap(saved_for_else));
+                        stack.push(CastTask::Seq(then));
+                    }
+                    SNode::While { cond, body: b, .. } => {
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(b, &mut killed);
+                        for k in &killed {
+                            active_casts.remove(k);
+                        }
+                        if let Some(c) = cond
+                            && !active_casts.is_empty()
+                        {
+                            rewrite_expr_with_active_casts(c, &active_casts);
+                        }
+                        let post_loop = active_casts.clone();
+                        stack.push(CastTask::RestoreMap(post_loop));
+                        stack.push(CastTask::Seq(b));
+                    }
+                    SNode::DoWhile { body: b, cond, .. } => {
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(b, &mut killed);
+                        for k in &killed {
+                            active_casts.remove(k);
+                        }
+                        if !active_casts.is_empty() {
+                            rewrite_expr_with_active_casts(cond, &active_casts);
+                        }
+                        let post_loop = active_casts.clone();
+                        stack.push(CastTask::RestoreMap(post_loop));
+                        stack.push(CastTask::Seq(b));
+                    }
+                    SNode::ForOf { iter, body: b, .. } => {
+                        if !active_casts.is_empty() {
+                            rewrite_expr_with_active_casts(iter, &active_casts);
+                        }
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(b, &mut killed);
+                        for k in &killed {
+                            active_casts.remove(k);
+                        }
+                        let post_loop = active_casts.clone();
+                        stack.push(CastTask::RestoreMap(post_loop));
+                        stack.push(CastTask::Seq(b));
+                    }
+                    SNode::ForIn { obj, body: b, .. } => {
+                        if !active_casts.is_empty() {
+                            rewrite_expr_with_active_casts(obj, &active_casts);
+                        }
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(b, &mut killed);
+                        for k in &killed {
+                            active_casts.remove(k);
+                        }
+                        let post_loop = active_casts.clone();
+                        stack.push(CastTask::RestoreMap(post_loop));
+                        stack.push(CastTask::Seq(b));
+                    }
+                    SNode::Block(b) | SNode::Labeled { body: b, .. } => {
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(b, &mut killed);
+                        stack.push(CastTask::KillVars(killed));
+                        stack.push(CastTask::Seq(b));
+                    }
+                    SNode::Try {
+                        body: b,
+                        catches,
+                        finally,
+                        ..
+                    } => {
+                        let mut killed = Vec::new();
+                        collect_assigned_var_names(b, &mut killed);
+                        for c in catches.iter() {
+                            collect_assigned_var_names(&c.body, &mut killed);
+                        }
+                        if let Some(fin) = finally.as_ref() {
+                            collect_assigned_var_names(fin, &mut killed);
+                        }
+                        let mut pre_try = active_casts.clone();
+                        for k in &killed {
+                            pre_try.remove(k);
+                        }
+                        stack.push(CastTask::RestoreMap(pre_try.clone()));
+                        if let Some(fin) = finally {
+                            stack.push(CastTask::Seq(fin));
+                            stack.push(CastTask::RestoreMap(pre_try.clone()));
+                        }
+                        for c in catches.iter_mut().rev() {
+                            stack.push(CastTask::Seq(&mut c.body));
+                            stack.push(CastTask::RestoreMap(pre_try.clone()));
+                        }
+                        stack.push(CastTask::Seq(b));
+                    }
+                    SNode::Switch { disc, cases } => {
+                        if !active_casts.is_empty() {
+                            rewrite_expr_with_active_casts(disc, &active_casts);
+                        }
+                        let mut killed = Vec::new();
+                        for c in cases.iter() {
+                            collect_assigned_var_names(&c.body, &mut killed);
+                        }
+                        let mut post_sw = active_casts.clone();
+                        for k in &killed {
+                            post_sw.remove(k);
+                        }
+                        let saved = active_casts.clone();
+                        stack.push(CastTask::RestoreMap(post_sw));
+                        for c in cases.iter_mut().rev() {
+                            for t in &mut c.tests {
+                                if !saved.is_empty() {
+                                    rewrite_expr_with_active_casts(t, &saved);
+                                }
+                            }
+                            stack.push(CastTask::Seq(&mut c.body));
+                            stack.push(CastTask::RestoreMap(saved.clone()));
+                        }
+                    }
+                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_expr_with_active_casts(root: &mut Expr, active_casts: &HashMap<String, String>) {
+    let mut stack: Vec<&mut Expr> = vec![root];
+    while let Some(cur) = stack.pop() {
+        if let Expr::TypeAs { expr, ty } = cur
+            && let Expr::Ident(n) | Expr::Temp { name: n, .. } = expr.as_ref()
+            && active_casts.get(n) == Some(ty)
+        {
+            continue;
+        }
+        if let Expr::NonNull { expr } = cur
+            && let Expr::Ident(n) | Expr::Temp { name: n, .. } = expr.as_ref()
+            && let Some(ty) = active_casts.get(n)
+        {
+            let inner = (**expr).clone();
+            *cur = Expr::TypeAs {
+                expr: Box::new(inner),
+                ty: ty.clone(),
+            };
+            continue;
+        }
+        let narrowed_ty = match cur {
+            Expr::Ident(n) | Expr::Temp { name: n, .. } => active_casts.get(n).cloned(),
+            _ => None,
+        };
+        if let Some(ty) = narrowed_ty {
+            let inner = std::mem::replace(cur, Expr::SuperMarker);
+            *cur = Expr::TypeAs {
+                expr: Box::new(inner),
+                ty,
+            };
+            continue;
+        }
+        stack.extend(expr_children_mut(cur));
+    }
+}
+
+fn collect_assigned_var_names(nodes: &[SNode], out: &mut Vec<String>) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Raw(
+                                Stmt::Declare { name, .. }
+                                | Stmt::PhiDecl { name, .. }
+                                | Stmt::CatchBind { name },
+                            )
+                            | Leaf::Decl { name, .. } => out.push(name.clone()),
+                            Leaf::Raw(Stmt::PhiAssign { target, .. })
+                            | Leaf::Assign { target, .. } => out.push(target.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. }
+                | SNode::Block(b)
+                | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches {
+                        if let Some(bname) = &c.binding {
+                            out.push(bname.clone());
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(b);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn is_downcast_or_nonnull_narrowing(var_base_ty: Option<&String>, target_ty: &str) -> bool {
+    let Some(base) = var_base_ty else {
+        return true;
+    };
+    let b = base.trim();
+    b == target_ty.trim()
+        || b == "Object"
+        || b == "Any"
+        || b.contains(" | ")
+        || is_erased_fixed_array_elem_ty(b)
+        || b == "FixedArray<Object>"
+        || b == "FixedArray<Any>"
+}
+
+fn collect_local_base_static_tys(
+    module: &Module,
+    func_id: FuncId,
+    params: &[String],
+    body: &[SNode],
+) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    if let Some(fd) = module.func(func_id) {
+        let sig_opt = fd.sig.as_ref();
+        for (idx, pname) in params.iter().enumerate() {
+            if let Some(pty) = sig_opt.and_then(|s| s.param_tys.get(idx)).or_else(|| {
+                fd.params
+                    .get(idx)
+                    .and_then(|&vid| module.value(vid))
+                    .map(|v| &v.ty)
+            }) {
+                map.insert(pname.clone(), format_static_ty(module, pty));
+            }
+        }
+    }
+
+    let mut stack: Vec<&[SNode]> = vec![body];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Raw(Stmt::Declare {
+                                name,
+                                value,
+                                value_id,
+                                ..
+                            }) => {
+                                if let Expr::TypeAs { ty, .. } = value {
+                                    map.insert(name.clone(), ty.clone());
+                                } else if matches!(value, Expr::PropIndex { .. }) {
+                                    // `arr[i]` on `Array<Any>` / `[Any]` produces `Any` even if
+                                    // `$_get`'s SSA result was `Lstd/core/Object;`.
+                                    map.insert(name.clone(), "Any".to_string());
+                                } else if let Some(val) = module.value(*value_id) {
+                                    map.insert(name.clone(), format_static_ty(module, &val.ty));
+                                }
+                            }
+                            Leaf::Raw(Stmt::PhiDecl { name, value_id }) => {
+                                if let Some(val) = module.value(*value_id) {
+                                    map.insert(name.clone(), format_static_ty(module, &val.ty));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. }
+                | SNode::Block(b)
+                | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(b);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::structure::CatchClause;
+
+    #[test]
+    fn substitute_static_arrow_captures_alpha_renames_reassigned_params_and_inner_locals() {
+        let this_cap = |field: &str| Expr::PropName {
+            object: Box::new(Expr::Ident("this".to_string())),
+            name: field.to_string(),
+            dot_legal: true,
+        };
+        let add = |a: Expr, b: Expr| Expr::Binary {
+            op: erek_ir::op::BinOp::Add,
+            left: Box::new(a),
+            right: Box::new(b),
+        };
+
+        // Arrow formal `x` (reassigned via `Leaf::Assign`), inner `Leaf::Decl` `y`,
+        // `PhiDecl`/`PhiAssign` `z`, `ForOf` binding `item`, and `CatchClause` binding `err`
+        // all collide with free identifiers in `captures`.
+        let body = vec![
+            SNode::Stmts(vec![
+                Leaf::Assign {
+                    target: "x".to_string(),
+                    value: add(Expr::Ident("x".to_string()), this_cap("cap_x")),
+                },
+                Leaf::Decl {
+                    name: "y".to_string(),
+                    mutable: true,
+                    value: Some(this_cap("cap_y")),
+                },
+                Leaf::Assign {
+                    target: "y".to_string(),
+                    value: add(Expr::Ident("y".to_string()), Expr::Ident("x".to_string())),
+                },
+                Leaf::Raw(Stmt::PhiDecl {
+                    name: "z".to_string(),
+                    value_id: ValueId::new(10),
+                }),
+                Leaf::Raw(Stmt::PhiAssign {
+                    target: "z".to_string(),
+                    value: add(this_cap("cap_z"), Expr::Ident("y".to_string())),
+                    to: BlockId::new(1),
+                    exceptional: false,
+                }),
+            ]),
+            SNode::ForOf {
+                is_await: false,
+                binding: "item".to_string(),
+                iter: Expr::Ident("items".to_string()),
+                body: vec![SNode::Stmts(vec![Leaf::Assign {
+                    target: "x".to_string(),
+                    value: add(
+                        Expr::Ident("item".to_string()),
+                        add(this_cap("cap_item"), Expr::Ident("z".to_string())),
+                    ),
+                }])],
+            },
+            SNode::Try {
+                body: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Return(Some(
+                    Expr::Ident("x".to_string()),
+                )))])],
+                catches: vec![CatchClause {
+                    binding: Some("err".to_string()),
+                    type_classes: Vec::new(),
+                    body: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Return(Some(add(
+                        Expr::Ident("err".to_string()),
+                        this_cap("cap_err"),
+                    ))))])],
+                }],
+                note: None,
+                finally: None,
+            },
+        ];
+
+        let rf_params = vec!["this".to_string(), "x".to_string()];
+        let captures = vec![
+            ("cap_x".to_string(), Expr::Ident("x".to_string())),
+            ("cap_y".to_string(), Expr::Ident("y".to_string())),
+            ("cap_z".to_string(), Expr::Ident("z".to_string())),
+            ("cap_item".to_string(), Expr::Ident("item".to_string())),
+            ("cap_err".to_string(), Expr::Ident("err".to_string())),
+        ];
+
+        let (subst, overridden_params) =
+            substitute_static_arrow_captures(&body, &rf_params, 1, &captures);
+        assert_eq!(
+            overridden_params,
+            Some(vec!["this".to_string(), "x$arg".to_string()])
+        );
+
+        let SNode::Stmts(leaves) = &subst[0] else {
+            panic!("expected leading SNode::Stmts");
+        };
+        assert_eq!(
+            leaves[0],
+            Leaf::Assign {
+                target: "x$arg".to_string(),
+                value: add(
+                    Expr::Ident("x$arg".to_string()),
+                    Expr::Ident("x".to_string())
+                ),
+            }
+        );
+        assert_eq!(
+            leaves[1],
+            Leaf::Decl {
+                name: "y$loc".to_string(),
+                mutable: true,
+                value: Some(Expr::Ident("y".to_string())),
+            }
+        );
+        assert_eq!(
+            leaves[2],
+            Leaf::Assign {
+                target: "y$loc".to_string(),
+                value: add(
+                    Expr::Ident("y$loc".to_string()),
+                    Expr::Ident("x$arg".to_string()),
+                ),
+            }
+        );
+        assert_eq!(
+            leaves[3],
+            Leaf::Raw(Stmt::PhiDecl {
+                name: "z$loc".to_string(),
+                value_id: ValueId::new(10),
+            })
+        );
+        assert_eq!(
+            leaves[4],
+            Leaf::Raw(Stmt::PhiAssign {
+                target: "z$loc".to_string(),
+                value: add(
+                    Expr::Ident("z".to_string()),
+                    Expr::Ident("y$loc".to_string())
+                ),
+                to: BlockId::new(1),
+                exceptional: false,
+            })
+        );
+
+        let SNode::ForOf {
+            binding: for_b,
+            body: for_body,
+            ..
+        } = &subst[1]
+        else {
+            panic!("expected SNode::ForOf");
+        };
+        assert_eq!(for_b, "item$loc");
+        let SNode::Stmts(for_leaves) = &for_body[0] else {
+            panic!("expected loop Stmts");
+        };
+        assert_eq!(
+            for_leaves[0],
+            Leaf::Assign {
+                target: "x$arg".to_string(),
+                value: add(
+                    Expr::Ident("item$loc".to_string()),
+                    add(
+                        Expr::Ident("item".to_string()),
+                        Expr::Ident("z$loc".to_string()),
+                    ),
+                ),
+            }
+        );
+
+        let SNode::Try { catches, .. } = &subst[2] else {
+            panic!("expected SNode::Try");
+        };
+        assert_eq!(catches[0].binding.as_deref(), Some("err$loc"));
+        let SNode::Stmts(catch_leaves) = &catches[0].body[0] else {
+            panic!("expected catch Stmts");
+        };
+        assert_eq!(
+            catch_leaves[0],
+            Leaf::Raw(Stmt::Return(Some(add(
+                Expr::Ident("err$loc".to_string()),
+                Expr::Ident("err".to_string()),
+            ))))
+        );
     }
 }

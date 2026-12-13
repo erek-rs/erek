@@ -8,11 +8,12 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use erek_analysis::dataflow::call_base_value;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::{ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
-use crate::names::resolve_namespace_classes_cached;
+use crate::names::{
+    CallSiteView, canonical_static_field_slot, is_call_op, resolve_namespace_classes_cached,
+};
 use crate::oracle::Oracle;
 use crate::reactive::{
     CONTEXT_ANY_SYM, ChannelDomain, channel_any_sym, channel_domain_of_sym, is_context_sym,
@@ -231,6 +232,13 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                                 for sr in &ext.slots {
                                     self.t_module_slots.insert((sr.class_id, sr.slot));
                                 }
+                            }
+                        }
+                        Op::LoadStaticField { class, field } => {
+                            if let Some(slot_key) =
+                                canonical_static_field_slot(p.module, &p.links, *class, *field)
+                            {
+                                self.t_module_slots.insert(slot_key);
                             }
                         }
                         Op::LoadProp { object, name } => {
@@ -465,7 +473,8 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             && p.callgraph
                 .callers_of(fid)
                 .iter()
-                .any(|&nc| self.site_reaches_t(nc))
+                .filter_map(|&nc| p.ctor_call_alloc_site(nc))
+                .any(|s| self.site_reaches_t(s))
         {
             return true;
         }
@@ -531,6 +540,29 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                                 .slots
                                 .iter()
                                 .any(|sr| self.t_module_slots.contains(&(sr.class_id, sr.slot)))
+                        {
+                            return true;
+                        }
+                    }
+                    Some(Op::LoadStaticField { class, field }) => {
+                        if let Some(slot_key) =
+                            canonical_static_field_slot(p.module, &p.links, *class, *field)
+                            && self.t_module_slots.contains(&slot_key)
+                        {
+                            return true;
+                        }
+                    }
+                    Some(
+                        Op::LoadField { obj: parent, .. }
+                        | Op::EtsLoadByName { obj: parent, .. }
+                        | Op::LoadElem { arr: parent, .. },
+                    ) => {
+                        let (p_known, p_res) = {
+                            let oracle = p.oracle.borrow();
+                            (oracle.known_sites_at(*parent, at), oracle.resolve(*parent))
+                        };
+                        if p_known.iter().any(|s| self.site_reaches_t(s))
+                            || p_res.sites.iter().any(|s| self.site_reaches_t(s))
                         {
                             return true;
                         }
@@ -603,6 +635,10 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             | Op::StoreGlobalRecord { name, .. }
             | Op::TryStoreGlobal { name, .. } => self.global_sym_read_by_t(*name),
             Op::StoreModuleVar { index, .. } => self.t_module_slots.contains(&(f_cid, *index)),
+            Op::StoreStaticField { class, field, .. } => {
+                canonical_static_field_slot(p.module, &p.links, *class, *field)
+                    .is_some_and(|k| self.t_module_slots.contains(&k))
+            }
             Op::PutLexVar {
                 env, level, slot, ..
             } => {
@@ -652,7 +688,11 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         self.t_has_imprecise_lex
                     }
             }
-            Op::Throw { .. } => p.uncaught_state.harness_has_try_regions,
+            Op::Throw { .. }
+            | Op::EtsAsyncOp {
+                kind: erek_ir::op::EtsAsyncKind::Reject,
+                arg: Some(_),
+            } => p.uncaught_state.harness_has_try_regions,
             Op::StoreProp {
                 object: dst,
                 name,
@@ -697,12 +737,20 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             | Op::StoreSuper {
                 this_value: dst, ..
             }
+            | Op::StoreField { obj: dst, .. }
+            | Op::EtsStoreByName { obj: dst, .. }
+            | Op::StoreElem { arr: dst, .. }
             | Op::SetObjectWithProto { obj: dst, .. }
             | Op::DefineGetterSetterByValue { obj: dst, .. }
             | Op::CopyDataProps { dst, .. }
             | Op::ArraySpread { dst, .. }
             | Op::DefineMethod { object: dst, .. } => self.dst_reaches_t(fid, *dst, iid),
-            Op::Call { this, args, .. } => {
+            op if is_call_op(op) => {
+                let Some(view) = CallSiteView::from_inst(p.module, inst) else {
+                    return false;
+                };
+                let this = view.this_arg;
+                let args = view.explicit_args;
                 if let Some((dom, _)) = p.reactive.handle_new_init_at(iid)
                     && self.t_has_domain_read[dom.idx()]
                 {
@@ -814,12 +862,12 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                                 });
                         if mutates_base {
                             if let Some(t) = this
-                                && self.dst_reaches_t(fid, *t, iid)
+                                && self.dst_reaches_t(fid, t, iid)
                             {
                                 return true;
                             }
-                            if let Some(bv) = call_base_value(p.module, inst)
-                                && Some(bv) != *this
+                            if let Some(bv) = view.base_value(p.module, inst)
+                                && Some(bv) != this
                                 && self.dst_reaches_t(fid, bv, iid)
                             {
                                 return true;
@@ -849,14 +897,14 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         }
                         let mut any_op_reaches = false;
                         if let Some(t) = this
-                            && !p.cannot_be_user_heap_site(*t)
-                            && self.dst_reaches_t(fid, *t, iid)
+                            && !p.cannot_be_user_heap_site(t)
+                            && self.dst_reaches_t(fid, t, iid)
                         {
                             any_op_reaches = true;
                         }
                         if !any_op_reaches
-                            && let Some(bv) = call_base_value(p.module, inst)
-                            && Some(bv) != *this
+                            && let Some(bv) = view.base_value(p.module, inst)
+                            && Some(bv) != this
                             && !p.cannot_be_user_heap_site(bv)
                             && self.dst_reaches_t(fid, bv, iid)
                         {

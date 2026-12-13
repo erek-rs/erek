@@ -786,16 +786,16 @@ fn static_abc_builder_decodes_summarizes_and_disassembles_across_v0006_and_v0107
         );
         assert!(
             pa.contains(
-                ".record com.example.Runnable <ets.interface, ets.abstract, access.record=public>"
+                ".record com.example.Runnable <ets.abstract, ets.interface, access.record=public>"
             ),
             "missing interface record header:\n{pa}"
         );
         assert!(
-            pa.contains(".record com.example.AppWidget <final, ets.extends=com.example.BaseWidget, ets.implements=com.example.Runnable, access.record=public>"),
+            pa.contains(".record com.example.AppWidget <final, ets.implements=com.example.Runnable, ets.extends=com.example.BaseWidget, access.record=public, ets.annotation.type=runtime, ets.annotation.class=arkui.annotations.Track, "),
             "missing AppWidget record header:\n{pa}"
         );
         assert!(
-            pa.contains("com.example.AppWidget._cctor_() <static, cctor, access.function=public>"),
+            pa.contains("com.example.AppWidget._cctor_() <cctor, static, access.function=public>"),
             "missing _cctor_ rename:\n{pa}"
         );
         assert!(
@@ -1175,4 +1175,364 @@ fn static_abc_builder_rejects_dynamic_only_javascript_and_typescript_source_lang
         assert_eq!(file.classes[&sid].source_lang, ok_lang);
         assert_eq!(file.classes[&sid].methods[0].source_lang, ok_lang);
     }
+}
+
+#[test]
+fn static_empty_h_annotation_array_and_ark_disasm_pandasm_parity() {
+    let mut b = StaticAbcBuilder::new();
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let mod_ann_cls = b.add_external_class("Larkruntime/annotation/Module;");
+    let async_ann_cls = b.add_external_class("Larkruntime/annotation/Async;");
+    let int_ext = b.add_external_class("Lstd/core/Int;");
+    // Register `MIN_VALUE` before `MAX_VALUE` in the builder, then reference
+    // `MAX_VALUE` first in bytecode to verify `ark_disasm` first-seen external
+    // field ordering!
+    let f_min = b.add_external_field(
+        int_ext,
+        "MIN_VALUE",
+        StaticType::I32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let f_max = b.add_external_field(
+        int_ext,
+        "MAX_VALUE",
+        StaticType::I32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+
+    // Canonical ArkTS 1.2 union descriptors (including nested array-of-union).
+    let union_opt = b.add_external_class("L{ULstd/core/Null;Lstd/core/String;};");
+    let union_nested =
+        b.add_external_class("{ULstd/core/String;[{ULstd/core/Int;Lstd/core/String;}}");
+
+    let exported_cls_a = b.add_class("Ldemo/Alpha;", AccessFlags::PUBLIC);
+    b.class_set_super(exported_cls_a, obj_cls);
+    let exported_cls_b = b.add_class("Ldemo/Beta;", AccessFlags::PUBLIC);
+    b.class_set_super(exported_cls_b, obj_cls);
+
+    // 1. `ETSGLOBAL` with empty `'H'` (`StaticAnnotationValue::EmptyArray`) annotation
+    //    plus `i8 = -128` (`0xffffff80`), omitted `i64`/`u16`/`f32` field initializers,
+    //    and escaped strings (`\'`, `\?`, `\\`, `\n`, unescaped `"`).
+    let ets_global = b.add_class(
+        "Ldemo/ETSGLOBAL;",
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    b.class_set_super(ets_global, obj_cls);
+    let k_exported = b.intern_string("exported");
+    let empty_mod_ann = b.add_annotation(
+        mod_ann_cls,
+        vec![StaticAnnotationElem {
+            name: k_exported,
+            value: StaticAnnotationValue::EmptyArray,
+        }],
+    );
+    b.class_add_annotation(ets_global, empty_mod_ann);
+
+    b.add_field(
+        ets_global,
+        "MIN_BYTE",
+        StaticType::I8,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::I32(-128)),
+    );
+    b.add_field(
+        ets_global,
+        "HIDDEN_I64",
+        StaticType::I64,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::I64(-99)),
+    );
+    b.add_field(
+        ets_global,
+        "HIDDEN_U16",
+        StaticType::U16,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::I32(0x41)),
+    );
+    let s_escaped = b.intern_string("'quote'\n\"raw\"?\\end");
+    b.add_field(
+        ets_global,
+        "BANNER",
+        StaticType::Reference(str_cls),
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        Some(StaticFieldInit::String(s_escaped)),
+    );
+
+    // 2. Namespace record with non-empty `'W'` (`RecordArray`) of 2 records.
+    let ns_cls = b.add_class("Ldemo/Ns;", AccessFlags::PUBLIC | AccessFlags::ABSTRACT);
+    b.class_set_super(ns_cls, obj_cls);
+    let typed_mod_ann = b.add_annotation(
+        mod_ann_cls,
+        vec![StaticAnnotationElem {
+            name: k_exported,
+            value: StaticAnnotationValue::RecordArray(vec![exported_cls_a, exported_cls_b]),
+        }],
+    );
+    b.class_add_annotation(ns_cls, typed_mod_ann);
+
+    // 3. 11 literal arrays (`array_0`..`array_10`) to verify lexicographic `.array`
+    //    ordering (`array_0`, `array_1`, `array_10`, `array_2`, ...) and `%g` `f64` print.
+    for i in 0..10 {
+        b.add_typed_literal_array(StaticTypedArray::I32(vec![i]));
+    }
+    let lit_10 = b.add_typed_literal_array(StaticTypedArray::F64(vec![2.0, 2e11, 2.222224]));
+
+    // 4. Static helper (`pairs(i32) -> i32`), 0-arg static caller (`num_vregs=0, num_args=0`,
+    //    verifying `call.acc.short <static> ..., v0, 0x0`), and annotated instance method!
+    let p_i32_to_i32 = b.add_proto(StaticType::I32, &[StaticType::I32]);
+    let m_pairs = b.add_method(
+        ets_global,
+        "pairs",
+        p_i32_to_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_pairs,
+        0,
+        1,
+        &[StaticBytecode::Lda(Reg(0)), StaticBytecode::Return],
+    )
+    .unwrap();
+    // Static methods carry annotations in `.abc` model, but `ark_disasm` omits
+    // `ets.annotation.*` on static `.function` headers.
+    b.method_add_annotation(m_pairs, empty_mod_ann);
+
+    let p_union = b.add_proto(
+        StaticType::Reference(union_opt),
+        &[StaticType::Reference(union_nested)],
+    );
+    let m_inst = b.add_method(exported_cls_a, "work", p_union, AccessFlags::PUBLIC);
+    let k_val = b.intern_string("value");
+    let inst_ann = b.add_annotation(
+        async_ann_cls,
+        vec![StaticAnnotationElem {
+            name: k_val,
+            value: StaticAnnotationValue::Method(m_pairs),
+        }],
+    );
+    b.method_add_annotation(m_inst, inst_ann);
+    b.method_set_body(
+        m_inst,
+        1,
+        2,
+        &[
+            StaticBytecode::MovNull(Reg(0)),
+            StaticBytecode::LdaObj(Reg(0)),
+            StaticBytecode::ReturnObj,
+        ],
+    )
+    .unwrap();
+
+    let p_void = b.add_proto(StaticType::Void, &[]);
+    let m_zero = b.add_method(
+        ets_global,
+        "zeroArgCaller",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_zero,
+        0,
+        0,
+        &[
+            StaticBytecode::Ldstatic(f_max.entity_id()),
+            StaticBytecode::CallAccShort(m_pairs.entity_id(), Reg(0), Imm(0)),
+            StaticBytecode::Ldstatic(f_min.entity_id()),
+            StaticBytecode::Fldai(Imm(i64::from(2.0f32.to_bits() as i32))),
+            StaticBytecode::LdaConst(Reg(0), lit_10.entity_id()),
+            StaticBytecode::LdaStr(s_escaped.entity_id()),
+            StaticBytecode::ReturnVoid,
+        ],
+    )
+    .unwrap();
+
+    let bytes = b.finalize().expect("finalize static parity fixture");
+    inspect_summary(&bytes, true).expect("inspect_summary accepts static empty 'H' array");
+    let file = decode(&bytes).expect("decode accepts static empty 'H' array");
+    let lazy_file =
+        decode_lazy(Arc::from(bytes.as_slice())).expect("decode_lazy accepts static empty 'H'");
+
+    let global_sid = file.strings.get("Ldemo/ETSGLOBAL;").unwrap();
+    assert_eq!(
+        file.classes[&global_sid].annotations.compile_time[0].elements[0].value,
+        AnnotationValue::Array {
+            tag: b'H',
+            values: Vec::new(),
+        }
+    );
+
+    let pa_bytes = pandasm::emit_file(&file, "demo.abc");
+    assert_eq!(pa_bytes, pandasm::emit_file(&lazy_file, "demo.abc"));
+    let pa = String::from_utf8(pa_bytes).expect("UTF-8 pandasm");
+
+    assert!(
+        !pa.contains("# ===================="),
+        "static pandasm must not emit dynamic section banners:\n{pa}"
+    );
+    // Lexicographic `.array` key order: `array_10` comes between `array_1` and `array_2`.
+    let pos_a1 = pa.find(".array array_1 i32").expect("array_1");
+    let pos_a10 = pa
+        .find(".array array_10 f64 3 { 2 2e+11 2.22222 }")
+        .expect("array_10 g6 formatting");
+    let pos_a2 = pa.find(".array array_2 i32").expect("array_2");
+    assert!(
+        pos_a1 < pos_a10 && pos_a10 < pos_a2,
+        "expected lexicographic .array ordering:\n{pa}"
+    );
+    // Empty `'H'` array omits `ets.annotation.element.array.component.type`.
+    assert!(
+        pa.contains("ets.annotation.class=arkruntime.annotation.Module, ets.annotation.id=id_")
+            && pa.contains(
+                "ets.annotation.element.name=exported, ets.annotation.element.type=array, ets.annotation.element.value=>"
+            ),
+        "expected empty 'H' annotation formatting without component.type:\n{pa}"
+    );
+    // Typed `'W'` `RecordArray` emits `component.type=record` and one `value=` per item.
+    assert!(
+        pa.contains("ets.annotation.element.type=array, ets.annotation.element.array.component.type=record, ets.annotation.element.value=demo.Alpha, ets.annotation.element.value=demo.Beta>"),
+        "expected multi-element RecordArray formatting:\n{pa}"
+    );
+    // Field value filter & string escaping:
+    assert!(
+        pa.contains("\ti8 MIN_BYTE = 0xffffff80 <static, access.field=public>\n")
+            && pa.contains("\ti64 HIDDEN_I64 <static, access.field=public>\n")
+            && pa.contains("\tu16 HIDDEN_U16 <static, access.field=public>\n")
+            && pa.contains(
+                "\tstd.core.String BANNER = \"\\'quote\\'\\n\"raw\"\\?\\\\end\" <static, access.field=public>\n"
+            ),
+        "unexpected field value / string escape formatting:\n{pa}"
+    );
+    // External field first-seen instruction walk order (`MAX_VALUE` before `MIN_VALUE`):
+    let pos_fmax = pa
+        .find("i32 MAX_VALUE <static, external")
+        .expect("MAX_VALUE");
+    let pos_fmin = pa
+        .find("i32 MIN_VALUE <static, external")
+        .expect("MIN_VALUE");
+    assert!(
+        pos_fmax < pos_fmin,
+        "expected first-seen external field order:\n{pa}"
+    );
+    // Union return/arg types + instance method annotation + static method annotation omission:
+    assert!(
+        pa.contains(".function {Ustd.core.Null,std.core.String} demo.Alpha.work(demo.Alpha a0, {Ustd.core.String,{Ustd.core.Int,std.core.String}[]} a1) <access.function=public, ets.annotation.type=class, ets.annotation.class=arkruntime.annotation.Async, ")
+            && pa.contains("ets.annotation.element.type=method, ets.annotation.element.value=demo.ETSGLOBAL.pairs:(i32)>"),
+        "expected union demangling and instance method annotation:\n{pa}"
+    );
+    assert!(
+        pa.contains(
+            ".function i32 demo.ETSGLOBAL.pairs(i32 a0) <static, access.function=public> {"
+        ),
+        "static function header must omit ets.annotation.* matching ark_disasm:\n{pa}"
+    );
+    // `<static>` modifier, `v0` register when `num_vregs == 0 && num_args == 0`, and hex `fldai`:
+    assert!(
+        pa.contains("\tcall.acc.short <static> demo.ETSGLOBAL.pairs:(i32), v0, 0x0\n")
+            && pa.contains("\tfldai 0x40000000\n")
+            && pa.contains("\tlda.str \"\\'quote\\'\\n\"raw\"\\?\\\\end\"\n"),
+        "expected <static> call.acc.short v0, hex fldai, and escaped lda.str:\n{pa}"
+    );
+
+    // Mutate the `'H'` (`0x48`) empty array's ULEB128 `count` byte from `0` to `1`
+    // and recalculate Adler-32: `decode`, `decode_lazy`, and `inspect_summary` must
+    // reject non-zero `'H'` array counts with `Error::Malformed`!
+    let mut corrupted = bytes.clone();
+    // Locate `[name_off(4)][val_off(4)][0x48]` for the 1-element `'H'` annotation.
+    let mut patched = false;
+    for pos in 72..corrupted.len().saturating_sub(13) {
+        let count_u16 = u16::from_le_bytes([corrupted[pos + 2], corrupted[pos + 3]]);
+        if count_u16 == 1 && corrupted[pos + 12] == b'H' {
+            let val_off = u32::from_le_bytes([
+                corrupted[pos + 8],
+                corrupted[pos + 9],
+                corrupted[pos + 10],
+                corrupted[pos + 11],
+            ]) as usize;
+            if val_off < corrupted.len() && corrupted[val_off] == 0 {
+                corrupted[val_off] = 1;
+                patched = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        patched,
+        "failed to locate empty 'H' annotation item in static .abc"
+    );
+    // Recompute Adler-32 over `corrupted[12..]` into `corrupted[8..12]`.
+    let adler = {
+        const MOD_ADLER: u32 = 65_521;
+        let (mut a, mut b_sum) = (1u32, 0u32);
+        for &byte in &corrupted[12..] {
+            a = (a + u32::from(byte)) % MOD_ADLER;
+            b_sum = (b_sum + a) % MOD_ADLER;
+        }
+        (b_sum << 16) | a
+    };
+    corrupted[8..12].copy_from_slice(&adler.to_le_bytes());
+
+    assert!(matches!(
+        decode(&corrupted),
+        Err(Error::Malformed {
+            field: "annotation array element tag",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_lazy(Arc::from(corrupted.as_slice())),
+        Err(Error::Malformed {
+            field: "annotation array element tag",
+            ..
+        })
+    ));
+    assert!(matches!(
+        inspect_summary(&corrupted, true),
+        Err(Error::Malformed {
+            field: "annotation array element tag",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn deeply_nested_static_union_descriptors_demangle_within_256_kib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("static-union-256k".into())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let depth = 512usize;
+            let mut desc = String::with_capacity(depth * 10 + 32);
+            for _ in 0..depth {
+                desc.push_str("[{ULa/B;");
+            }
+            desc.push_str("Lc/D;");
+            for _ in 0..depth {
+                desc.push('}');
+            }
+            let mut b = StaticAbcBuilder::new();
+            let deep_u = b.add_external_class(&desc);
+            let cls = b.add_class("Ldemo/DeepUnion;", AccessFlags::PUBLIC);
+            let proto = b.add_proto(StaticType::Reference(deep_u), &[]);
+            let m = b.add_method(cls, "f", proto, AccessFlags::PUBLIC | AccessFlags::STATIC);
+            b.method_set_body(
+                m,
+                1,
+                0,
+                &[
+                    StaticBytecode::MovNull(Reg(0)),
+                    StaticBytecode::LdaObj(Reg(0)),
+                    StaticBytecode::ReturnObj,
+                ],
+            )
+            .unwrap();
+            let bytes = b.finalize().expect("finalize deep union");
+            let file = decode(&bytes).expect("decode deep union");
+            let pa = String::from_utf8(pandasm::emit_file(&file, "deep_union.abc")).unwrap();
+            assert!(pa.contains("{Ua.B,{Ua.B,") && pa.contains(",c.D}[]"));
+        })
+        .expect("spawn 256k thread");
+    handle
+        .join()
+        .expect("256 KiB union demangle thread panicked");
 }

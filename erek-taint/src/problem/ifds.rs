@@ -7,7 +7,7 @@ use erek_ir::op::SuperKey;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Module, Op};
 
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
-use crate::names::{call_base_value, resolve_namespace_classes_cached};
+use crate::names::{CallSiteView, is_call_op, resolve_namespace_classes_cached};
 use crate::summary::Endpoint;
 
 use super::indexes::{const_string_sym, is_global_object};
@@ -228,6 +228,36 @@ impl IfdsProblem for TaintProblem<'_> {
                     .unwrap_or(ClassId::new(0));
                 if !is_exceptional && self.operand_matches_fact(*value, fact, curr) {
                     out.emit(Fact::of(fact.rebased(TaintBase::ModuleVar(cid, *index))));
+                }
+                self.pass_through_at_sink(source, succ, out);
+            }
+            // ── Static-dialect class static fields (`#67`) ───────────
+            Op::LoadStaticField { class, field } => {
+                if let Some(result) = curr_inst.result
+                    && let Some((dcid, dslot)) = crate::names::canonical_static_field_slot(
+                        module,
+                        &self.links,
+                        *class,
+                        *field,
+                    )
+                    && fact.base == TaintBase::ModuleVar(dcid, dslot)
+                    && self.can_emit_local_result(result, &fact.fields, Some(succ))
+                {
+                    out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                }
+                self.pass_through_at_sink(source, succ, out);
+            }
+            Op::StoreStaticField { class, field, val } => {
+                if !is_exceptional
+                    && self.operand_matches_fact(*val, fact, curr)
+                    && let Some((dcid, dslot)) = crate::names::canonical_static_field_slot(
+                        module,
+                        &self.links,
+                        *class,
+                        *field,
+                    )
+                {
+                    out.emit(Fact::of(fact.rebased(TaintBase::ModuleVar(dcid, dslot))));
                 }
                 self.pass_through_at_sink(source, succ, out);
             }
@@ -611,6 +641,20 @@ impl IfdsProblem for TaintProblem<'_> {
                 self.load_rule(fact, *this_value, fk, curr, Some(succ), out);
                 self.pass_through_at_sink(source, succ, out);
             }
+            Op::LoadField { obj, class, field } => {
+                let fk = crate::names::resolve_static_field_sym(module, *class, *field)
+                    .map_or(FieldKey::AnyDynamic, FieldKey::Named);
+                self.load_rule(fact, *obj, fk, curr, Some(succ), out);
+                self.pass_through_at_sink(source, succ, out);
+            }
+            Op::EtsLoadByName { obj, field } => {
+                self.load_rule(fact, *obj, FieldKey::Named(*field), curr, Some(succ), out);
+                self.pass_through_at_sink(source, succ, out);
+            }
+            Op::LoadElem { arr, .. } => {
+                self.load_rule(fact, *arr, FieldKey::AnyIndex, curr, Some(succ), out);
+                self.pass_through_at_sink(source, succ, out);
+            }
             // ── Stores (heap re-keying + concrete-singleton strong kills) ─
             Op::StoreProp {
                 object,
@@ -757,6 +801,56 @@ impl IfdsProblem for TaintProblem<'_> {
                     curr,
                     is_exceptional,
                     !is_exceptional,
+                    out,
+                ) {
+                    self.pass_through_at_sink(source, succ, out);
+                }
+            }
+            Op::StoreField {
+                obj,
+                class,
+                field,
+                val,
+            } => {
+                let fk = crate::names::resolve_static_field_sym(module, *class, *field)
+                    .map_or(FieldKey::AnyDynamic, FieldKey::Named);
+                let allow_strong = !is_exceptional && matches!(fk, FieldKey::Named(_));
+                if self.store_rule(
+                    fact,
+                    *obj,
+                    fk,
+                    *val,
+                    curr,
+                    is_exceptional,
+                    allow_strong,
+                    out,
+                ) {
+                    self.pass_through_at_sink(source, succ, out);
+                }
+            }
+            Op::EtsStoreByName { obj, field, val } => {
+                if self.store_rule(
+                    fact,
+                    *obj,
+                    FieldKey::Named(*field),
+                    *val,
+                    curr,
+                    is_exceptional,
+                    !is_exceptional,
+                    out,
+                ) {
+                    self.pass_through_at_sink(source, succ, out);
+                }
+            }
+            Op::StoreElem { arr, val, .. } => {
+                if self.store_rule(
+                    fact,
+                    *arr,
+                    FieldKey::AnyIndex,
+                    *val,
+                    curr,
+                    is_exceptional,
+                    false,
                     out,
                 ) {
                     self.pass_through_at_sink(source, succ, out);
@@ -953,7 +1047,71 @@ impl IfdsProblem for TaintProblem<'_> {
                 self.generic_propagate(curr_inst, fact, out);
                 self.pass_through_at_sink(source, succ, out);
             }
-            Op::GetResumeMode { .. } => {
+            Op::GetResumeMode { .. }
+            | Op::NewObject { .. }
+            | Op::NewArray { .. }
+            | Op::StaticCompare { .. }
+            | Op::StaticInstanceOf { .. }
+            | Op::ArrayLen { .. }
+            | Op::LoadType { .. }
+            | Op::EtsEquals { .. }
+            | Op::EtsTypeOf { .. }
+            | Op::EtsIsTrue { .. }
+            | Op::EtsIsNullValue { .. }
+            | Op::EtsNullValue => {
+                self.pass_through_at_sink(source, succ, out);
+            }
+            Op::CheckCast { val, .. } | Op::EtsNullCheck { val } => {
+                if !is_exceptional
+                    && let Some(result) = curr_inst.result
+                    && fact.local_base().is_some_and(|lv| {
+                        lv == *val
+                            || crate::names::peel_movs_fast(module, lv)
+                                == crate::names::peel_movs_fast(module, *val)
+                    })
+                    && self.can_emit_local_result(result, &fact.fields, Some(succ))
+                {
+                    out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                }
+                self.pass_through_at_sink(source, succ, out);
+            }
+            Op::EtsAsyncOp { kind, arg } => {
+                match kind {
+                    erek_ir::op::EtsAsyncKind::Await
+                    | erek_ir::op::EtsAsyncKind::Unpack
+                    | erek_ir::op::EtsAsyncKind::Resolve => {
+                        if !is_exceptional
+                            && let (Some(src), Some(result)) = (arg, curr_inst.result)
+                            && fact.local_base().is_some_and(|lv| {
+                                lv == *src
+                                    || crate::names::peel_movs_fast(module, lv)
+                                        == crate::names::peel_movs_fast(module, *src)
+                            })
+                            && self.can_emit_local_result(result, &fact.fields, Some(succ))
+                        {
+                            out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                        }
+                    }
+                    erek_ir::op::EtsAsyncKind::Reject => {
+                        if let Some(src) = arg
+                            && self.operand_matches_fact(*src, fact, curr)
+                        {
+                            if is_exceptional {
+                                if let Some(exc) =
+                                    self.handler_exception_for(curr_inst.block, succ_inst.block)
+                                {
+                                    out.emit(Fact::of(fact.rebased(TaintBase::Local(exc))));
+                                }
+                            } else if let Some(result) = curr_inst.result
+                                && fact.local_base() == Some(*src)
+                                && self.can_emit_local_result(result, &fact.fields, Some(succ))
+                            {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                            }
+                        }
+                    }
+                    erek_ir::op::EtsAsyncKind::Dispatch => {}
+                }
                 self.pass_through_at_sink(source, succ, out);
             }
             // ── Everything else: the generic operand→result rule ─────
@@ -1018,11 +1176,25 @@ impl IfdsProblem for TaintProblem<'_> {
                     }
                     return;
                 }
-                if let Fact::Taint(fact) = source
-                    && fact.is_state_base()
-                    && self.allow_state_into_callee_id(call, callee, source_id, fact)
-                {
-                    out.pass_through();
+                if let Fact::Taint(fact) = source {
+                    if fact.is_state_base()
+                        && self.allow_state_into_callee_id(call, callee, source_id, fact)
+                    {
+                        out.pass_through();
+                    }
+                    if let Some(fd) = module.func(callee)
+                        && fd.dialect == erek_ir::Dialect::StaticArkTS
+                        && !fd.modifiers.contains(erek_ir::Modifiers::STATIC)
+                        && let Some(&p_this) = fd.params.first()
+                        && let Some(call_inst) = module.inst(call)
+                        && let Some(view) = CallSiteView::from_inst(module, call_inst)
+                        && view
+                            .explicit_args
+                            .iter()
+                            .any(|&av| self.operand_matches_fact(av, fact, call))
+                    {
+                        out.emit(Fact::of(fact.rebased(TaintBase::Local(p_this))));
+                    }
                 }
                 return;
             }
@@ -1045,15 +1217,12 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 return;
             }
-            let Op::Call {
-                callee: callee_val,
-                this,
-                args,
-                kind,
-            } = &call_inst.op
-            else {
+            let Some(view) = CallSiteView::from_inst(module, call_inst) else {
                 return;
             };
+            let this = view.this_arg;
+            let args = view.explicit_args;
+            let kind = view.kind;
             let Some(fd) = module.func(callee) else {
                 return;
             };
@@ -1065,8 +1234,183 @@ impl IfdsProblem for TaintProblem<'_> {
                 {
                     out.pass_through();
                 }
-                let base = call_base_value(module, call_inst);
+                let base = view.base_value(module, call_inst);
                 self.gap_enter(call, callee, gap, fact, args, base, out);
+                if fd.dialect == erek_ir::Dialect::StaticArkTS
+                    && !fd.modifiers.contains(erek_ir::Modifiers::STATIC)
+                    && let Some(&p_this) = fd.params.first()
+                {
+                    let cb_matches = args
+                        .get(gap.param as usize)
+                        .is_some_and(|&cbv| self.operand_matches_fact(cbv, fact, call))
+                        || (!gap.prop_callbacks.is_empty()
+                            && args
+                                .iter()
+                                .any(|&av| self.operand_matches_fact(av, fact, call)));
+                    if cb_matches {
+                        out.emit(Fact::of(fact.rebased(TaintBase::Local(p_this))));
+                    }
+                }
+                return;
+            }
+
+            // Direct 1-to-1 `Op::CallStatic` -> `Dialect::StaticArkTS` formal binding (`#67`).
+            if fd.dialect == erek_ir::Dialect::StaticArkTS
+                && let Op::CallStatic { args: raw_args, .. } = &call_inst.op
+            {
+                let has_implicit_this = !fd.modifiers.contains(erek_ir::Modifiers::STATIC);
+                match &fact.base {
+                    TaintBase::Local(v) => {
+                        for (k, &a) in raw_args.iter().enumerate() {
+                            if a != *v {
+                                continue;
+                            }
+                            let Some(&p) = fd.params.get(k) else {
+                                continue;
+                            };
+                            let allow_prop = match fact.fields.elements().first() {
+                                Some(&FieldKey::Named(prop)) => {
+                                    if has_implicit_this && k == 0 {
+                                        self.can_callee_touch_this_prop(prop, callee)
+                                    } else {
+                                        let vis_idx = if has_implicit_this { k - 1 } else { k };
+                                        self.can_callee_touch_param_prop(prop, callee, vis_idx)
+                                    }
+                                }
+                                _ => true,
+                            };
+                            if allow_prop {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                            }
+                        }
+                    }
+                    _ => {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Static `std.interop` spread-varargs invocation (`ESValue.invokeMethod`, etc.)
+            // resolved to a concrete `Dialect::DynamicEcma` callee (`#67`).
+            if fd.dialect == erek_ir::Dialect::DynamicEcma
+                && let Some((interop_this, arr_v)) =
+                    crate::names::static_interop_varargs_spread(module, call_inst)
+            {
+                let binding = param_binding(module, callee);
+                let unwrap_spread_fields = |fields: &FieldChain| -> Option<FieldChain> {
+                    if fields.is_empty() {
+                        Some(FieldChain::new())
+                    } else if matches!(
+                        fields.elements()[0],
+                        FieldKey::AnyIndex | FieldKey::AnyDynamic
+                    ) {
+                        let mut rest = FieldChain::new();
+                        for &k in &fields.elements()[1..] {
+                            rest = rest.pushed(k, self.cap());
+                        }
+                        Some(rest)
+                    } else {
+                        None
+                    }
+                };
+                match &fact.base {
+                    TaintBase::Local(v) => {
+                        if let Some(t) = interop_this
+                            && (*v == t
+                                || crate::names::peel_movs_fast(module, *v)
+                                    == crate::names::peel_movs_fast(module, t))
+                        {
+                            let allow_this_prop = match fact.fields.elements().first() {
+                                Some(&FieldKey::Named(prop)) => {
+                                    self.can_callee_touch_this_prop(prop, callee)
+                                }
+                                _ => true,
+                            };
+                            if allow_this_prop {
+                                match binding {
+                                    ParamBinding::OverApproxAll => {
+                                        for &p in &fd.params {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                                        }
+                                        self.emit_spread_variadic_arg(callee, &fact.fields, out);
+                                    }
+                                    ParamBinding::Precise {
+                                        this_slot: Some(slot),
+                                        ..
+                                    } => {
+                                        if let Some(&p) = fd.params.get(slot) {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                                        }
+                                    }
+                                    ParamBinding::Precise {
+                                        this_slot: None, ..
+                                    } => {}
+                                }
+                            }
+                        }
+                        if (*v == arr_v
+                            || crate::names::peel_movs_fast(module, *v)
+                                == crate::names::peel_movs_fast(module, arr_v))
+                            && let Some(ef) = unwrap_spread_fields(&fact.fields)
+                        {
+                            match binding {
+                                ParamBinding::OverApproxAll => {
+                                    for &p in &fd.params {
+                                        out.emit(Fact::of(TaintFact {
+                                            base: TaintBase::Local(p),
+                                            fields: ef.clone(),
+                                        }));
+                                    }
+                                }
+                                ParamBinding::Precise { formal_base, .. } => {
+                                    for &p in fd.params.iter().skip(formal_base) {
+                                        out.emit(Fact::of(TaintFact {
+                                            base: TaintBase::Local(p),
+                                            fields: ef.clone(),
+                                        }));
+                                    }
+                                }
+                            }
+                            self.emit_spread_variadic_arg(callee, &ef, out);
+                        }
+                    }
+                    TaintBase::Heap(hk) => {
+                        if self.heap_may_reach(*hk, arr_v, call)
+                            && let Some(ef) = unwrap_spread_fields(&fact.fields)
+                        {
+                            match binding {
+                                ParamBinding::OverApproxAll => {
+                                    for &p in &fd.params {
+                                        out.emit(Fact::of(TaintFact {
+                                            base: TaintBase::Local(p),
+                                            fields: ef.clone(),
+                                        }));
+                                    }
+                                }
+                                ParamBinding::Precise { formal_base, .. } => {
+                                    for &p in fd.params.iter().skip(formal_base) {
+                                        out.emit(Fact::of(TaintFact {
+                                            base: TaintBase::Local(p),
+                                            fields: ef.clone(),
+                                        }));
+                                    }
+                                }
+                            }
+                            self.emit_spread_variadic_arg(callee, &ef, out);
+                        }
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
+                        }
+                    }
+                    _ => {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
+                        }
+                    }
+                }
                 return;
             }
 
@@ -1116,7 +1460,7 @@ impl IfdsProblem for TaintProblem<'_> {
                             && let Some(slot) = this_slot
                             && let Some(&p) = fd.params.get(slot)
                         {
-                            let matches_this = if *kind == CallKind::SuperForwardAllArgs {
+                            let matches_this = if kind == CallKind::SuperForwardAllArgs {
                                 let caller_this =
                                     self.links.inst_func(module, call).and_then(|cf| {
                                         let cfd = module.func(cf)?;
@@ -1254,7 +1598,7 @@ impl IfdsProblem for TaintProblem<'_> {
                         }
                     }
                     // Mini-gap channel: `[AnyIndex, ...]` tag on direct callee calls.
-                    if *v == *callee_val
+                    if view.callee_val == Some(*v)
                         && !fact.fields.is_empty()
                         && fact.fields.elements()[0] == FieldKey::AnyIndex
                     {
@@ -1403,10 +1747,7 @@ impl IfdsProblem for TaintProblem<'_> {
         };
 
         if fact.is_state_base() {
-            let is_uncaught_exit = matches!(
-                exit_inst.op,
-                Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
-            );
+            let is_uncaught_exit = is_uncaught_exit_op(&exit_inst.op);
             let handler_exc = match (call_site, return_site) {
                 (Some(call), Some(rs)) => {
                     let exc = self.exceptional_handler_for_call(call, rs);
@@ -1434,8 +1775,8 @@ impl IfdsProblem for TaintProblem<'_> {
             {
                 self.emit_require_module_exports(module, call, fact, result, return_site, out);
             }
-            if let (Op::Throw { value }, Some(exc)) = (&exit_inst.op, handler_exc)
-                && self.operand_matches_fact(*value, fact, exit)
+            if let (Some(value), Some(exc)) = (thrown_value_of_op(&exit_inst.op), handler_exc)
+                && self.operand_matches_fact(value, fact, exit)
             {
                 out.emit(Fact::of(fact.rebased(TaintBase::Local(exc))));
             }
@@ -1473,21 +1814,22 @@ impl IfdsProblem for TaintProblem<'_> {
                 let Some(call_inst) = module.inst(call) else {
                     return;
                 };
-                let is_new_ctor_this = !fact.fields.is_empty()
-                    && self.ctor_this_of(callee) == Some(v)
-                    && matches!(
-                        call_inst.op,
-                        Op::Call {
-                            kind: CallKind::New | CallKind::NewSpread,
-                            ..
-                        }
-                    );
-                if is_new_ctor_this {
+                let new_ctor_site =
+                    if !fact.fields.is_empty() && self.ctor_this_of(callee) == Some(v) {
+                        self.ctor_call_alloc_site(call)
+                    } else {
+                        None
+                    };
+                if let Some(alloc_site) = new_ctor_site {
                     out.emit(Fact::of(TaintFact {
-                        base: TaintBase::Heap(self.heap_key_for_single_site(call, false)),
+                        base: TaintBase::Heap(self.heap_key_for_single_site(alloc_site, false)),
                         fields: fact.fields.clone(),
                     }));
-                    if let Some(result) = call_inst.result {
+                    if let Op::CallStatic { args: raw_args, .. } = &call_inst.op {
+                        if let Some(&this_arg) = raw_args.first() {
+                            out.emit(Fact::of(fact.rebased(TaintBase::Local(this_arg))));
+                        }
+                    } else if let Some(result) = call_inst.result {
                         out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
                     }
                 } else if let Some(gap) = &gap {
@@ -1517,78 +1859,111 @@ impl IfdsProblem for TaintProblem<'_> {
                         };
                     if !fact.fields.is_empty()
                         && allow_param_side_effect
-                        && let Op::Call {
-                            this, args, kind, ..
-                        } = &call_inst.op
                         && let Some(fd) = module.func(callee)
                     {
-                        match param_binding(module, callee) {
-                            ParamBinding::Precise {
-                                this_slot,
-                                formal_base,
-                            } => {
-                                if !matches!(kind, CallKind::New | CallKind::NewSpread)
-                                    && let Some(slot) = this_slot
-                                    && fd.params.get(slot) == Some(&v)
+                        if fd.dialect == erek_ir::Dialect::StaticArkTS
+                            && let Op::CallStatic { args: raw_args, .. } = &call_inst.op
+                        {
+                            for (k, &p) in fd.params.iter().enumerate() {
+                                if p == v
+                                    && let Some(&caller_arg) = raw_args.get(k)
                                 {
-                                    if let Some(caller_this) = *this {
-                                        out.emit(Fact::of(
-                                            fact.rebased(TaintBase::Local(caller_this)),
-                                        ));
-                                    } else if *kind == CallKind::SuperForwardAllArgs
-                                        && let Some(&v_this) = args.first()
-                                    {
-                                        out.emit(Fact::of(fact.rebased(TaintBase::Local(v_this))));
-                                    }
-                                }
-                                for (i, &p) in fd.params.iter().skip(formal_base).enumerate() {
-                                    if p != v {
-                                        continue;
-                                    }
-                                    match kind {
-                                        CallKind::Direct
-                                        | CallKind::Dynamic
-                                        | CallKind::New
-                                        | CallKind::Super
-                                        | CallKind::SuperArrow
-                                        | CallKind::ClassInit => {
-                                            if let Some(&caller_arg) = args.get(i) {
-                                                out.emit(Fact::of(
-                                                    fact.rebased(TaintBase::Local(caller_arg)),
-                                                ));
-                                            }
-                                        }
-                                        CallKind::SuperForwardAllArgs => {
-                                            if let Some(cf) = self.links.inst_func(module, call)
-                                                && let Some(cfd) = module.func(cf)
-                                                && let ParamBinding::Precise {
-                                                    formal_base: cfb,
-                                                    ..
-                                                } = param_binding(module, cf)
-                                                && let Some(&cp) = cfd.params.get(cfb + i)
-                                            {
-                                                out.emit(Fact::of(
-                                                    fact.rebased(TaintBase::Local(cp)),
-                                                ));
-                                            }
-                                        }
-                                        CallKind::Apply
-                                        | CallKind::SuperSpread
-                                        | CallKind::NewSpread => {}
-                                    }
+                                    out.emit(Fact::of(fact.rebased(TaintBase::Local(caller_arg))));
                                 }
                             }
-                            ParamBinding::OverApproxAll => {
-                                if fd.params.contains(&v) {
+                        } else if fd.dialect == erek_ir::Dialect::DynamicEcma
+                            && let Some((interop_this, _)) =
+                                crate::names::static_interop_varargs_spread(module, call_inst)
+                        {
+                            if let Some(caller_this) = interop_this {
+                                let matches_this_slot = match param_binding(module, callee) {
+                                    ParamBinding::Precise {
+                                        this_slot: Some(slot),
+                                        ..
+                                    } => fd.params.get(slot) == Some(&v),
+                                    ParamBinding::Precise {
+                                        this_slot: None, ..
+                                    } => false,
+                                    ParamBinding::OverApproxAll => fd.params.contains(&v),
+                                };
+                                if matches_this_slot {
+                                    out.emit(Fact::of(fact.rebased(TaintBase::Local(caller_this))));
+                                }
+                            }
+                        } else if let Some(view) = CallSiteView::from_inst(module, call_inst) {
+                            let this = view.this_arg;
+                            let args = view.explicit_args;
+                            let kind = view.kind;
+                            match param_binding(module, callee) {
+                                ParamBinding::Precise {
+                                    this_slot,
+                                    formal_base,
+                                } => {
                                     if !matches!(kind, CallKind::New | CallKind::NewSpread)
-                                        && let Some(caller_this) = *this
+                                        && let Some(slot) = this_slot
+                                        && fd.params.get(slot) == Some(&v)
                                     {
-                                        out.emit(Fact::of(
-                                            fact.rebased(TaintBase::Local(caller_this)),
-                                        ));
+                                        if let Some(caller_this) = this {
+                                            out.emit(Fact::of(
+                                                fact.rebased(TaintBase::Local(caller_this)),
+                                            ));
+                                        } else if kind == CallKind::SuperForwardAllArgs
+                                            && let Some(&v_this) = args.first()
+                                        {
+                                            out.emit(Fact::of(
+                                                fact.rebased(TaintBase::Local(v_this)),
+                                            ));
+                                        }
                                     }
-                                    for &a in args {
-                                        out.emit(Fact::of(fact.rebased(TaintBase::Local(a))));
+                                    for (i, &p) in fd.params.iter().skip(formal_base).enumerate() {
+                                        if p != v {
+                                            continue;
+                                        }
+                                        match kind {
+                                            CallKind::Direct
+                                            | CallKind::Dynamic
+                                            | CallKind::New
+                                            | CallKind::Super
+                                            | CallKind::SuperArrow
+                                            | CallKind::ClassInit => {
+                                                if let Some(&caller_arg) = args.get(i) {
+                                                    out.emit(Fact::of(
+                                                        fact.rebased(TaintBase::Local(caller_arg)),
+                                                    ));
+                                                }
+                                            }
+                                            CallKind::SuperForwardAllArgs => {
+                                                if let Some(cf) = self.links.inst_func(module, call)
+                                                    && let Some(cfd) = module.func(cf)
+                                                    && let ParamBinding::Precise {
+                                                        formal_base: cfb,
+                                                        ..
+                                                    } = param_binding(module, cf)
+                                                    && let Some(&cp) = cfd.params.get(cfb + i)
+                                                {
+                                                    out.emit(Fact::of(
+                                                        fact.rebased(TaintBase::Local(cp)),
+                                                    ));
+                                                }
+                                            }
+                                            CallKind::Apply
+                                            | CallKind::SuperSpread
+                                            | CallKind::NewSpread => {}
+                                        }
+                                    }
+                                }
+                                ParamBinding::OverApproxAll => {
+                                    if fd.params.contains(&v) {
+                                        if !matches!(kind, CallKind::New | CallKind::NewSpread)
+                                            && let Some(caller_this) = this
+                                        {
+                                            out.emit(Fact::of(
+                                                fact.rebased(TaintBase::Local(caller_this)),
+                                            ));
+                                        }
+                                        for &a in args {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(a))));
+                                        }
                                     }
                                 }
                             }
@@ -1620,8 +1995,8 @@ impl IfdsProblem for TaintProblem<'_> {
                     }
                 }
             }
-            Op::Throw { value } => {
-                if v != *value {
+            op if thrown_value_of_op(op).is_some() => {
+                if Some(v) != thrown_value_of_op(op) {
                     return;
                 }
                 let Some(exc) = self.exceptional_handler_for_call(call, rs) else {
@@ -1634,7 +2009,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 out.emit(Fact::of(fact.rebased(TaintBase::Local(exc))));
             }
-            Op::Call { .. } | Op::RequireModule { .. } => {
+            op if is_call_or_require_op(op) => {
                 if v != UNCAUGHT_EXCEPTION_VALUE {
                     return;
                 }
@@ -1728,12 +2103,12 @@ impl IfdsProblem for TaintProblem<'_> {
             self.apply_block_entry_phis_sink(call_inst.block, return_site, source, out);
             return;
         }
-        let Op::Call {
-            this, args, kind, ..
-        } = &call_inst.op
-        else {
+        let Some(view) = CallSiteView::from_inst(module, call_inst) else {
             return;
         };
+        let this = view.this_arg;
+        let args = view.explicit_args;
+        let kind = view.kind;
         let on_operand = fact
             .local_base()
             .is_some_and(|v| call_inst.op.has_operand(v));
@@ -1746,7 +2121,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 returns_primitive,
                 ..
             } => {
-                let base = call_base_value(module, call_inst);
+                let base = view.base_value(module, call_inst);
                 let result = call_inst.result;
                 let has_body = self.call_has_body_callee(call);
                 let prim_return =
@@ -1795,7 +2170,7 @@ impl IfdsProblem for TaintProblem<'_> {
                                     eff_leftover,
                                     args,
                                     base,
-                                    *this,
+                                    this,
                                     result,
                                     is_handler_site,
                                     from_heap,
@@ -1952,15 +2327,12 @@ impl IfdsProblem for TaintProblem<'_> {
         let Some(exit_inst) = module.inst(callee_exit) else {
             return;
         };
-        if !matches!(
-            exit_inst.op,
-            Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
-        ) {
+        if !is_uncaught_exit_op(&exit_inst.op) {
             return;
         }
         let is_state = fact.is_state_base();
         if !is_state
-            && matches!(exit_inst.op, Op::Call { .. } | Op::RequireModule { .. })
+            && is_call_or_require_op(&exit_inst.op)
             && fact.local_base() != Some(UNCAUGHT_EXCEPTION_VALUE)
         {
             return;
@@ -1973,20 +2345,16 @@ impl IfdsProblem for TaintProblem<'_> {
         if is_state && self.can_uncaught_unwind_observe_state(call_site, callee, source_id, fact) {
             out.pass_through();
         }
-        match &exit_inst.op {
-            Op::Throw { value } => {
-                if self.operand_matches_fact(*value, fact, callee_exit) {
-                    out.emit(Fact::of(
-                        fact.rebased(TaintBase::Local(UNCAUGHT_EXCEPTION_VALUE)),
-                    ));
-                }
+        if let Some(value) = thrown_value_of_op(&exit_inst.op) {
+            if self.operand_matches_fact(value, fact, callee_exit) {
+                out.emit(Fact::of(
+                    fact.rebased(TaintBase::Local(UNCAUGHT_EXCEPTION_VALUE)),
+                ));
             }
-            Op::Call { .. } | Op::RequireModule { .. }
-                if fact.local_base() == Some(UNCAUGHT_EXCEPTION_VALUE) =>
-            {
-                out.pass_through();
-            }
-            _ => {}
+        } else if is_call_or_require_op(&exit_inst.op)
+            && fact.local_base() == Some(UNCAUGHT_EXCEPTION_VALUE)
+        {
+            out.pass_through();
         }
     }
 
@@ -2076,7 +2444,7 @@ impl IfdsProblem for TaintProblem<'_> {
                 }
                 match &exit_inst.op {
                     Op::Return { .. } => true,
-                    Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. } => {
+                    op if is_uncaught_exit_op(op) => {
                         if self.in_path_replay {
                             return false;
                         }
@@ -2092,13 +2460,13 @@ impl IfdsProblem for TaintProblem<'_> {
                         if !no_uncaught_unwind {
                             return false;
                         }
-                        match &exit_inst.op {
-                            Op::Call { .. } | Op::RequireModule { .. } => true,
-                            Op::Throw { value } => {
-                                !self.protected_blocks.get(b_idx)
-                                    || !self.operand_matches_fact(*value, tf, exit)
-                            }
-                            _ => false,
+                        if is_call_or_require_op(op) {
+                            true
+                        } else if let Some(value) = thrown_value_of_op(op) {
+                            !self.protected_blocks.get(b_idx)
+                                || !self.operand_matches_fact(value, tf, exit)
+                        } else {
+                            false
                         }
                     }
                     _ => false,
@@ -2216,10 +2584,12 @@ impl IfdsProblem for TaintProblem<'_> {
             Fact::Taint(tf) => {
                 tf.is_state_base()
                     && !self.gap_call_sites.contains(&call_site)
-                    && match &exit_inst.op {
-                        Op::Call { .. } | Op::RequireModule { .. } => true,
-                        Op::Throw { value } => !self.operand_matches_fact(*value, tf, exit),
-                        _ => false,
+                    && if is_call_or_require_op(&exit_inst.op) {
+                        true
+                    } else if let Some(value) = thrown_value_of_op(&exit_inst.op) {
+                        !self.operand_matches_fact(value, tf, exit)
+                    } else {
+                        false
                     }
             }
         }
@@ -2246,19 +2616,17 @@ impl IfdsProblem for TaintProblem<'_> {
         let Some(exit_inst) = module.inst(exit) else {
             return false;
         };
-        if matches!(
-            exit_inst.op,
-            Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
-        ) && !self.has_uncaught_observers_for(callee)
-        {
+        if is_uncaught_exit_op(&exit_inst.op) && !self.has_uncaught_observers_for(callee) {
             return false;
         }
         if fact.is_state_base() {
             let leaves = self.state_can_leave_callee(None, callee, fact_id, fact);
-            match &exit_inst.op {
-                Op::Return { .. } | Op::Call { .. } | Op::RequireModule { .. } => leaves,
-                Op::Throw { value } => leaves || self.operand_matches_fact(*value, fact, exit),
-                _ => false,
+            if matches!(exit_inst.op, Op::Return { .. }) || is_call_or_require_op(&exit_inst.op) {
+                leaves
+            } else if let Some(value) = thrown_value_of_op(&exit_inst.op) {
+                leaves || self.operand_matches_fact(value, fact, exit)
+            } else {
+                false
             }
         } else if let Some(v) = fact.local_base() {
             match &exit_inst.op {
@@ -2276,8 +2644,11 @@ impl IfdsProblem for TaintProblem<'_> {
                                         )
                                     }))))
                 }
-                Op::Throw { value } => v == *value || self.operand_matches_fact(*value, fact, exit),
-                Op::Call { .. } | Op::RequireModule { .. } => v == UNCAUGHT_EXCEPTION_VALUE,
+                op if thrown_value_of_op(op).is_some() => {
+                    let value = thrown_value_of_op(op).unwrap_or(v);
+                    v == value || self.operand_matches_fact(value, fact, exit)
+                }
+                op if is_call_or_require_op(op) => v == UNCAUGHT_EXCEPTION_VALUE,
                 _ => false,
             }
         } else {
@@ -2504,6 +2875,28 @@ impl<'m> TaintProblem<'m> {
             }
         }
     }
+}
+
+#[inline]
+fn is_call_or_require_op(op: &Op) -> bool {
+    is_call_op(op) || matches!(op, Op::RequireModule { .. })
+}
+
+#[inline]
+fn thrown_value_of_op(op: &Op) -> Option<erek_ir::ValueId> {
+    match op {
+        Op::Throw { value } => Some(*value),
+        Op::EtsAsyncOp {
+            kind: erek_ir::op::EtsAsyncKind::Reject,
+            arg: Some(value),
+        } => Some(*value),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_uncaught_exit_op(op: &Op) -> bool {
+    thrown_value_of_op(op).is_some() || is_call_or_require_op(op)
 }
 
 #[inline]

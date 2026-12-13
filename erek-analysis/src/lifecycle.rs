@@ -16,11 +16,12 @@
 use std::collections::VecDeque;
 
 use erek_ir::consts::Const;
+use erek_ir::frame::FrameSlots;
 use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, ValueId};
-use erek_ir::module::{FuncRole, FunctionKind, Modifiers, Module};
+use erek_ir::module::{Dialect, FuncRole, FunctionKind, Modifiers, Module};
 use erek_ir::op::{CallKind, Op};
-use erek_ir::ty::Ty;
+use erek_ir::ty::{StaticTy, Ty};
 
 use crate::module_link::ModuleLinkTable;
 
@@ -240,24 +241,44 @@ impl EntryPlan {
             values: Vec::new(),
         });
 
-        // 1. Run top-level module initializers in topological order.
+        // 1. Run top-level module and static class initializers in topological order.
         for &init_fid in &self.init_funcs {
-            if m.func(init_fid)
-                .is_none_or(|fd| fd.is_external || fd.blocks.is_empty())
-            {
+            let Some(init_fd) = m.func(init_fid) else {
+                continue;
+            };
+            if init_fd.is_bodyless() || init_fd.blocks.is_empty() {
                 continue;
             }
-            let callee = const_method_ref_val(m, init_fid);
-            let _ = emit_inst_val(
-                m,
-                b_entry,
-                Op::Call {
-                    callee,
-                    this: Some(undef_val),
-                    args: Vec::new(),
-                    kind: CallKind::Direct,
-                },
-            );
+            let is_static_no_slot_init = init_fd.dialect == Dialect::StaticArkTS
+                || (init_fd.frame_abi.explicit && init_fd.frame_abi.slots == FrameSlots::NONE);
+            if is_static_no_slot_init {
+                let ret_ty = init_fd
+                    .sig
+                    .as_ref()
+                    .and_then(|s| s.return_ty.clone())
+                    .unwrap_or(Ty::Static(StaticTy::Void));
+                let _ = emit_inst_val_typed(
+                    m,
+                    b_entry,
+                    Op::CallStatic {
+                        callee: init_fid,
+                        args: Box::new([]),
+                    },
+                    ret_ty,
+                );
+            } else {
+                let callee = const_method_ref_val(m, init_fid);
+                let _ = emit_inst_val(
+                    m,
+                    b_entry,
+                    Op::Call {
+                        callee,
+                        this: Some(undef_val),
+                        args: Vec::new(),
+                        kind: CallKind::Direct,
+                    },
+                );
+            }
         }
 
         // 2. Materialize shared preamble values and pre-interned symbols in exact order.
@@ -291,7 +312,42 @@ impl EntryPlan {
         let mut teardown_calls: Vec<(FuncId, ValueId, Vec<ValueId>)> = Vec::new();
 
         for comp in &self.components {
-            let inst_obj = if is_invocable_internal(m, comp.ctor) {
+            let is_static_ctor = m
+                .func(comp.ctor)
+                .is_some_and(|fd| fd.dialect == Dialect::StaticArkTS);
+            let inst_obj = if is_static_ctor {
+                let obj = emit_inst_val_typed(
+                    m,
+                    b_entry,
+                    Op::NewObject {
+                        class: comp.class_id,
+                    },
+                    Ty::Static(StaticTy::Reference(comp.class_id)),
+                );
+                if is_invocable_internal(m, comp.ctor) {
+                    let ctor_args = resolve_arg_specs(
+                        m,
+                        b_entry,
+                        &comp.ctor_args,
+                        undef_val,
+                        empty_shape,
+                        &preamble_vals,
+                    );
+                    let mut full_args = Vec::with_capacity(1 + ctor_args.len());
+                    full_args.push(obj);
+                    full_args.extend(ctor_args);
+                    let _ = emit_inst_val_typed(
+                        m,
+                        b_entry,
+                        Op::CallStatic {
+                            callee: comp.ctor,
+                            args: full_args.into_boxed_slice(),
+                        },
+                        Ty::Static(StaticTy::Void),
+                    );
+                }
+                obj
+            } else if is_invocable_internal(m, comp.ctor) {
                 let ctor_args = resolve_arg_specs(
                     m,
                     b_entry,
@@ -529,10 +585,14 @@ pub fn plan_module_init_entries(module: &Module, links: &ModuleLinkTable) -> Ent
 fn default_single_module_entries(module: &Module) -> Vec<FuncId> {
     let mut mains = Vec::new();
     for (fi, fd) in module.functions.iter().enumerate() {
-        if !fd.is_external
-            && !fd.blocks.is_empty()
-            && crate::module_link::is_module_init_func(module, fd)
-        {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
+            continue;
+        }
+        let is_static_zero_arg_cctor = fd.dialect == Dialect::StaticArkTS
+            && fd.frame_abi.slots == FrameSlots::NONE
+            && fd.params.is_empty()
+            && crate::module_link::is_singleton_init_func(module, fd);
+        if crate::module_link::is_module_init_func(module, fd) || is_static_zero_arg_cctor {
             mains.push(FuncId::new(fi as u32));
         }
     }
@@ -544,7 +604,7 @@ fn default_single_module_entries(module: &Module) -> Vec<FuncId> {
         .iter()
         .enumerate()
         .filter_map(|(fi, fd)| {
-            (!fd.is_external && !fd.blocks.is_empty()).then_some(FuncId::new(fi as u32))
+            (!fd.is_bodyless() && !fd.blocks.is_empty()).then_some(FuncId::new(fi as u32))
         })
         .collect()
 }
@@ -604,7 +664,7 @@ fn link_normal_edge(m: &mut Module, from: BlockId, to: BlockId) {
 
 fn is_invocable_internal(m: &Module, target: FuncId) -> bool {
     m.func(target)
-        .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+        .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
 }
 
 fn const_method_ref_val(m: &mut Module, target: FuncId) -> ValueId {
@@ -619,7 +679,40 @@ fn const_method_ref_val(m: &mut Module, target: FuncId) -> ValueId {
 
 fn invoke_method(m: &mut Module, b: BlockId, target: FuncId, this_val: ValueId, args: &[ValueId]) {
     let Some(fd) = m.func(target) else { return };
-    if fd.is_external || fd.blocks.is_empty() {
+    if fd.is_bodyless() || fd.blocks.is_empty() {
+        return;
+    }
+    if fd.dialect == Dialect::StaticArkTS {
+        let ret_ty = fd
+            .sig
+            .as_ref()
+            .and_then(|s| s.return_ty.clone())
+            .unwrap_or(Ty::Static(StaticTy::Void));
+        let is_static =
+            fd.modifiers.contains(Modifiers::STATIC) || fd.frame_abi.slots == FrameSlots::NONE;
+        let is_non_virt =
+            fd.modifiers.contains(Modifiers::PRIVATE) || fd.kind == FunctionKind::Constructor;
+        let op = if is_static {
+            Op::CallStatic {
+                callee: target,
+                args: args.to_vec().into_boxed_slice(),
+            }
+        } else if is_non_virt {
+            let mut full = Vec::with_capacity(1 + args.len());
+            full.push(this_val);
+            full.extend_from_slice(args);
+            Op::CallStatic {
+                callee: target,
+                args: full.into_boxed_slice(),
+            }
+        } else {
+            Op::CallVirt {
+                callee: target,
+                receiver: this_val,
+                args: args.to_vec().into_boxed_slice(),
+            }
+        };
+        let _ = emit_inst_val_typed(m, b, op, ret_ty);
         return;
     }
     let callee = const_method_ref_val(m, target);
@@ -636,6 +729,10 @@ fn invoke_method(m: &mut Module, b: BlockId, target: FuncId, this_val: ValueId, 
 }
 
 fn emit_inst_val(m: &mut Module, b: BlockId, op: Op) -> ValueId {
+    emit_inst_val_typed(m, b, op, Ty::Any)
+}
+
+fn emit_inst_val_typed(m: &mut Module, b: BlockId, op: Op, ty: Ty) -> ValueId {
     let iid = InstId::new(m.insts.len() as u32);
     let vid = ValueId::new(m.values.len() as u32);
     m.insts.push(Inst {
@@ -646,7 +743,7 @@ fn emit_inst_val(m: &mut Module, b: BlockId, op: Op) -> ValueId {
     });
     m.values.push(Value {
         def: ValueDef::Inst(iid),
-        ty: Ty::Any,
+        ty,
     });
     if let Some(bb) = m.block_mut(b) {
         bb.insts.push(iid);

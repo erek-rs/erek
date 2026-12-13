@@ -11,7 +11,9 @@ use crate::dataflow::ifds::CallGraphOracle;
 use crate::frame::frame_slots_of;
 
 use super::reactive::ReactiveCallHandler;
-use super::scan::{is_numeric_prop_sym, is_pure_primitive_op, is_super_call_kind};
+use super::scan::{
+    is_numeric_prop_sym, is_pure_primitive_op, is_static_scalar_val, is_super_call_kind,
+};
 use super::solver::Pta;
 use super::this_filter::extract_instance_method_call_prop;
 use super::{Handler, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Slot};
@@ -60,8 +62,15 @@ impl<'m> Pta<'m> {
                     let Some(inst) = self.module.inst(iid) else {
                         continue;
                     };
-                    if let Op::Return { value: Some(v) } = &inst.op {
-                        returns.push(*v);
+                    match &inst.op {
+                        Op::Return { value: Some(v) }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Resolve,
+                            arg: Some(v),
+                        } => {
+                            returns.push(*v);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -434,13 +443,223 @@ impl<'m> Pta<'m> {
         }
     }
 
+    /// On-the-fly virtual/interface dispatch for [`Op::CallVirt`] (`#67`).
+    pub(super) fn resolve_call_virt_pta(
+        &mut self,
+        call: InstId,
+        caller_ctx: PackedCtx,
+        callee: FuncId,
+        o: Obj,
+    ) {
+        let static_class_opt = match o {
+            Obj::Site { site, .. } => match self.module.inst(site).map(|i| &i.op) {
+                Some(
+                    Op::NewObject { class: ocid }
+                    | Op::NewArray {
+                        array_class: ocid, ..
+                    },
+                ) => Some(*ocid),
+                _ => None,
+            },
+            _ => None,
+        };
+        let caller_fn = self
+            .base
+            .edge_at(call)
+            .map(|e| e.caller)
+            .or_else(|| self.links.inst_func(self.module, call));
+        let next_hop = caller_fn
+            .and_then(|f| self.func_hop.get(f.index()).copied())
+            .unwrap_or(u8::MAX)
+            .saturating_add(1);
+
+        if let Some(ocid) = static_class_opt {
+            if let Some(tfid) =
+                crate::callgraph::resolve_static_virtual_method_on_class(self.module, ocid, callee)
+                && self
+                    .module
+                    .func(tfid)
+                    .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+            {
+                if self
+                    .call_targets
+                    .entry((call, caller_ctx))
+                    .or_default()
+                    .insert(tfid)
+                {
+                    self.stats.call_edges_resolved += 1;
+                }
+                if self.demand_base_ctx
+                    && (self.call_unknown.contains(&(call, caller_ctx))
+                        || self.tainted_calls.contains(&(call, caller_ctx)))
+                {
+                    self.activate(tfid, PackedCtx::NONE);
+                }
+                if self.try_record_dyn_hop(tfid, next_hop) {
+                    self.wire_call(call, caller_ctx, tfid);
+                } else {
+                    self.hop_cut_calls.insert(call);
+                }
+            } else {
+                if self.call_unknown.insert((call, caller_ctx)) {
+                    self.stats.call_sites_partial += 1;
+                    self.activate_incomplete_call_targets(call, caller_ctx);
+                }
+                if let Some(result) = self.module.inst(call).and_then(|i| i.result)
+                    && !is_static_scalar_val(self.module, result)
+                {
+                    self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
+                }
+            }
+            return;
+        }
+
+        if let Obj::Proto(loc) = o
+            && let Some(grp) = self.mega_canary_group(loc)
+        {
+            self.taint_mega_canary_deferred(grp);
+        }
+        if self.call_unknown.insert((call, caller_ctx)) {
+            self.stats.call_sites_partial += 1;
+            self.activate_incomplete_call_targets(call, caller_ctx);
+        }
+        if let Some(result) = self.module.inst(call).and_then(|i| i.result)
+            && !is_static_scalar_val(self.module, result)
+        {
+            self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
+        }
+        let cha_targets: Vec<FuncId> = self.base.callees_of_call_at(call).to_vec();
+        for tfid in cha_targets {
+            if self
+                .call_targets
+                .entry((call, caller_ctx))
+                .or_default()
+                .insert(tfid)
+            {
+                self.stats.call_edges_resolved += 1;
+            }
+            if self.try_record_dyn_hop(tfid, next_hop) {
+                self.wire_call(call, caller_ctx, tfid);
+            } else {
+                self.hop_cut_calls.insert(call);
+            }
+        }
+    }
+
+    /// On-the-fly name-based static/interop method dispatch for [`Op::EtsCallByName`] (`#67`).
+    pub(super) fn resolve_ets_call_by_name_pta(
+        &mut self,
+        call: InstId,
+        caller_ctx: PackedCtx,
+        method: erek_ir::Sym,
+        explicit_arity: usize,
+        o: Obj,
+    ) {
+        let static_class_opt = match o {
+            Obj::Site { site, .. } => match self.module.inst(site).map(|i| &i.op) {
+                Some(
+                    Op::NewObject { class: ocid }
+                    | Op::NewArray {
+                        array_class: ocid, ..
+                    },
+                ) => Some(*ocid),
+                _ => None,
+            },
+            _ => None,
+        };
+        let caller_fn = self
+            .base
+            .edge_at(call)
+            .map(|e| e.caller)
+            .or_else(|| self.links.inst_func(self.module, call));
+        let next_hop = caller_fn
+            .and_then(|f| self.func_hop.get(f.index()).copied())
+            .unwrap_or(u8::MAX)
+            .saturating_add(1);
+
+        if let Some(ocid) = static_class_opt {
+            if let Some(tfid) = crate::callgraph::resolve_static_named_method_on_class(
+                self.module,
+                ocid,
+                method,
+                Some(explicit_arity),
+            ) && self
+                .module
+                .func(tfid)
+                .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+            {
+                if self
+                    .call_targets
+                    .entry((call, caller_ctx))
+                    .or_default()
+                    .insert(tfid)
+                {
+                    self.stats.call_edges_resolved += 1;
+                }
+                if self.demand_base_ctx
+                    && (self.call_unknown.contains(&(call, caller_ctx))
+                        || self.tainted_calls.contains(&(call, caller_ctx)))
+                {
+                    self.activate(tfid, PackedCtx::NONE);
+                }
+                if self.try_record_dyn_hop(tfid, next_hop) {
+                    self.wire_call(call, caller_ctx, tfid);
+                } else {
+                    self.hop_cut_calls.insert(call);
+                }
+            } else {
+                if self.call_unknown.insert((call, caller_ctx)) {
+                    self.stats.call_sites_partial += 1;
+                    self.activate_incomplete_call_targets(call, caller_ctx);
+                }
+                if let Some(result) = self.module.inst(call).and_then(|i| i.result)
+                    && !is_static_scalar_val(self.module, result)
+                {
+                    self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
+                }
+            }
+            return;
+        }
+
+        if let Obj::Proto(loc) = o
+            && let Some(grp) = self.mega_canary_group(loc)
+        {
+            self.taint_mega_canary_deferred(grp);
+        }
+        if self.call_unknown.insert((call, caller_ctx)) {
+            self.stats.call_sites_partial += 1;
+            self.activate_incomplete_call_targets(call, caller_ctx);
+        }
+        if let Some(result) = self.module.inst(call).and_then(|i| i.result)
+            && !is_static_scalar_val(self.module, result)
+        {
+            self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
+        }
+        let cha_targets: Vec<FuncId> = self.base.callees_of_call_at(call).to_vec();
+        for tfid in cha_targets {
+            if self
+                .call_targets
+                .entry((call, caller_ctx))
+                .or_default()
+                .insert(tfid)
+            {
+                self.stats.call_edges_resolved += 1;
+            }
+            if self.try_record_dyn_hop(tfid, next_hop) {
+                self.wire_call(call, caller_ctx, tfid);
+            } else {
+                self.hop_cut_calls.insert(call);
+            }
+        }
+    }
+
     /// Wire call `call` (in `caller_ctx`) into `callee` with adaptive
     /// `1-CFA -> 0-CFA` (`PackedCtx::COLLAPSED`) promotion (`#98`).
     pub(super) fn wire_call(&mut self, call: InstId, caller_ctx: PackedCtx, callee: FuncId) {
         let Some(fd) = self.module.func(callee) else {
             return;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             return;
         }
         if !self.wired.insert((call, caller_ctx, callee)) {
@@ -575,7 +794,189 @@ impl<'m> Pta<'m> {
         let Some(fd) = self.module.func(callee) else {
             return;
         };
+        let callee_dialect = fd.dialect;
+        let callee_owner_cid = fd.class_id;
         let callee_params = fd.params.clone();
+        match self.module.inst(call).map(|i| (&i.op, i.result)) {
+            Some((Op::CallStatic { args, .. }, opt_res)) => {
+                let args_vec: Vec<ValueId> = args.to_vec();
+                match callee_dialect {
+                    erek_ir::Dialect::StaticArkTS => {
+                        for (i, a) in args_vec.into_iter().enumerate() {
+                            if !is_static_scalar_val(self.module, a)
+                                && let Some(&p) = callee_params.get(i)
+                            {
+                                self.add_edge(Ptr::Local(a, caller_ctx), Ptr::Local(p, callee_ctx));
+                            }
+                        }
+                    }
+                    erek_ir::Dialect::DynamicEcma => {
+                        let callee_variadics = self
+                            .variadic_sinks
+                            .get(&callee)
+                            .cloned()
+                            .unwrap_or_default();
+                        match crate::dataflow::param_binding(self.module, callee) {
+                            crate::dataflow::ParamBinding::Precise { formal_base, .. } => {
+                                for (i, a) in args_vec.into_iter().enumerate() {
+                                    if is_static_scalar_val(self.module, a) {
+                                        continue;
+                                    }
+                                    if let Some(&p) = callee_params.get(formal_base + i) {
+                                        self.add_edge(
+                                            Ptr::Local(a, caller_ctx),
+                                            Ptr::Local(p, callee_ctx),
+                                        );
+                                    }
+                                    for &(var_iid, skip) in &callee_variadics {
+                                        if i >= skip {
+                                            let var_loc = ObjLoc::Site(var_iid, callee_ctx);
+                                            self.note_bucket_deferred(var_loc, Slot::Index);
+                                            self.add_edge(
+                                                Ptr::Local(a, caller_ctx),
+                                                Ptr::Field(var_loc, Slot::Index),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            crate::dataflow::ParamBinding::OverApproxAll => {
+                                for a in args_vec {
+                                    if is_static_scalar_val(self.module, a) {
+                                        continue;
+                                    }
+                                    for &p in &callee_params {
+                                        self.add_edge(
+                                            Ptr::Local(a, caller_ctx),
+                                            Ptr::Local(p, callee_ctx),
+                                        );
+                                    }
+                                    for &(var_iid, _) in &callee_variadics {
+                                        let var_loc = ObjLoc::Site(var_iid, callee_ctx);
+                                        self.note_bucket_deferred(var_loc, Slot::Index);
+                                        self.add_edge(
+                                            Ptr::Local(a, caller_ctx),
+                                            Ptr::Field(var_loc, Slot::Index),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(result) = opt_res
+                    && !is_static_scalar_val(self.module, result)
+                {
+                    let returns = self.returns_of_func(callee);
+                    for v in returns {
+                        self.add_edge(Ptr::Local(v, callee_ctx), Ptr::Local(result, caller_ctx));
+                    }
+                }
+                return;
+            }
+            Some((
+                Op::CallVirt { receiver, args, .. } | Op::EtsCallByName { receiver, args, .. },
+                opt_res,
+            )) => {
+                let recv_val = *receiver;
+                let args_vec: Vec<ValueId> = args.to_vec();
+                match callee_dialect {
+                    erek_ir::Dialect::StaticArkTS => {
+                        if let Some(&this_p) = callee_params.first() {
+                            self.register_deferred(
+                                Ptr::Local(recv_val, caller_ctx),
+                                Handler::CheckCastFilter {
+                                    dst: Ptr::Local(this_p, callee_ctx),
+                                    target: callee_owner_cid,
+                                },
+                            );
+                        }
+                        for (i, a) in args_vec.into_iter().enumerate() {
+                            if !is_static_scalar_val(self.module, a)
+                                && let Some(&p) = callee_params.get(1 + i)
+                            {
+                                self.add_edge(Ptr::Local(a, caller_ctx), Ptr::Local(p, callee_ctx));
+                            }
+                        }
+                    }
+                    erek_ir::Dialect::DynamicEcma => {
+                        let callee_variadics = self
+                            .variadic_sinks
+                            .get(&callee)
+                            .cloned()
+                            .unwrap_or_default();
+                        match crate::dataflow::param_binding(self.module, callee) {
+                            crate::dataflow::ParamBinding::Precise {
+                                this_slot,
+                                formal_base,
+                            } => {
+                                if let Some(t_idx) = this_slot
+                                    && !is_static_scalar_val(self.module, recv_val)
+                                    && let Some(&this_p) = callee_params.get(t_idx)
+                                {
+                                    self.add_edge(
+                                        Ptr::Local(recv_val, caller_ctx),
+                                        Ptr::Local(this_p, callee_ctx),
+                                    );
+                                }
+                                for (i, a) in args_vec.into_iter().enumerate() {
+                                    if is_static_scalar_val(self.module, a) {
+                                        continue;
+                                    }
+                                    if let Some(&p) = callee_params.get(formal_base + i) {
+                                        self.add_edge(
+                                            Ptr::Local(a, caller_ctx),
+                                            Ptr::Local(p, callee_ctx),
+                                        );
+                                    }
+                                    for &(var_iid, skip) in &callee_variadics {
+                                        if i >= skip {
+                                            let var_loc = ObjLoc::Site(var_iid, callee_ctx);
+                                            self.note_bucket_deferred(var_loc, Slot::Index);
+                                            self.add_edge(
+                                                Ptr::Local(a, caller_ctx),
+                                                Ptr::Field(var_loc, Slot::Index),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            crate::dataflow::ParamBinding::OverApproxAll => {
+                                for a in std::iter::once(recv_val).chain(args_vec) {
+                                    if is_static_scalar_val(self.module, a) {
+                                        continue;
+                                    }
+                                    for &p in &callee_params {
+                                        self.add_edge(
+                                            Ptr::Local(a, caller_ctx),
+                                            Ptr::Local(p, callee_ctx),
+                                        );
+                                    }
+                                    for &(var_iid, _) in &callee_variadics {
+                                        let var_loc = ObjLoc::Site(var_iid, callee_ctx);
+                                        self.note_bucket_deferred(var_loc, Slot::Index);
+                                        self.add_edge(
+                                            Ptr::Local(a, caller_ctx),
+                                            Ptr::Field(var_loc, Slot::Index),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(result) = opt_res
+                    && !is_static_scalar_val(self.module, result)
+                {
+                    let returns = self.returns_of_func(callee);
+                    for v in returns {
+                        self.add_edge(Ptr::Local(v, callee_ctx), Ptr::Local(result, caller_ctx));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(Op::Call {
             callee: callee_val,
             this,
@@ -823,18 +1224,52 @@ impl<'m> Pta<'m> {
     /// partial (`resolution_complete == false`), external, or excluded by
     /// root-slicing.
     pub(super) fn is_call_incomplete(&self, call: InstId, caller_ctx: PackedCtx) -> bool {
-        if self.call_unknown.contains(&(call, caller_ctx)) {
+        if self.call_unknown.contains(&(call, caller_ctx)) || self.hop_cut_calls.contains(&call) {
             return true;
         }
-        let is_super = matches!(
-            self.module.inst(call).map(|i| &i.op),
-            Some(Op::Call { kind, .. }) if is_super_call_kind(*kind)
-        );
         let caller_fn = self
             .base
             .edge_at(call)
             .map(|e| e.caller)
             .or_else(|| self.links.inst_func(self.module, call));
+        match self.module.inst(call).map(|i| &i.op) {
+            Some(Op::CallStatic { callee, args }) => {
+                if self.wired.contains(&(call, caller_ctx, *callee)) {
+                    return false;
+                }
+                if caller_fn.is_some_and(|cf| {
+                    crate::callgraph::is_clean_external_static_super_ctor_call(
+                        self.module,
+                        cf,
+                        *callee,
+                        args.len(),
+                    )
+                }) && args
+                    .iter()
+                    .skip(1)
+                    .all(|&a| is_static_scalar_val(self.module, a))
+                {
+                    return false;
+                }
+                return true;
+            }
+            Some(Op::CallVirt { .. } | Op::EtsCallByName { .. }) => {
+                let Some(pset) = self.call_targets.get(&(call, caller_ctx)) else {
+                    return true;
+                };
+                if pset.is_empty() {
+                    return true;
+                }
+                return pset
+                    .iter()
+                    .any(|&callee| !self.wired.contains(&(call, caller_ctx, callee)));
+            }
+            _ => {}
+        }
+        let is_super = matches!(
+            self.module.inst(call).map(|i| &i.op),
+            Some(Op::Call { kind, .. }) if is_super_call_kind(*kind)
+        );
         let include_base_targets = self.slice_allow.is_some()
             || is_super
             || caller_fn == self.config.harness_func

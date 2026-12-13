@@ -1,6 +1,8 @@
 //! End-to-end ArkTS 1.2 Static `.abc` (`0.0.0.6`–`0.1.0.7`) L1 CLI integration
 //! tests across `info`, `dis`, `decompile` (baseline typed ArkTS 1.2, `--arkui`,
-//! `--split-modules`, `--all`, `--forensic`), `analyze`, and `rewrite` (`#66`, `#68`).
+//! `--split-modules`, `--all`, `--forensic`), `analyze` (`--callgraph`), `taint`
+//! (static-only `.hap` `--preset ohos` lifecycle + polymorphic `CallVirt`, and
+//! hybrid 1.1 ↔ 1.2 `.hap` `--all --link-modules`), and `rewrite` (`#66`, `#67`, `#68`).
 //!
 //! 100% synthetic programmatic fixtures via `erek::abc::StaticAbcBuilder`,
 //! `erek::abc::Builder`, and `erek::pkg::StoredZipBuilder` — zero binary blobs,
@@ -12,14 +14,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Parser;
 use erek::abc::isa::{
-    Imm, Reg, STATIC_ETS_CTOR_NAME, STATIC_ETS_STRING_CLASS_DESCRIPTOR, StaticBytecode as S,
-    Version, static_insn,
+    EntityId, Imm, Reg, STATIC_ETS_CTOR_NAME, STATIC_ETS_STRING_CLASS_DESCRIPTOR,
+    StaticBytecode as S, Version, static_insn,
 };
 use erek::abc::static_builder::{
     StaticAbcBuilder, StaticCatchDef, StaticFieldInit, StaticMethodDebugDef, StaticTryDef,
     StaticType,
 };
-use erek::abc::{AccessFlags, Builder, Bytecode, SourceLang, Type, isa};
+use erek::abc::{
+    AccessFlags, Builder, Bytecode, CodeEntity, ModuleRecordDef, SourceLang, Type, isa,
+};
 use erek::pkg::{MODULE_ABC, MODULE_JSON, MODULE_STATIC_ABC, StoredZipBuilder};
 use erek_cli::cli::Cli;
 use erek_cli::decompile::{self, DecompileOptions};
@@ -144,9 +148,9 @@ fn synth_dynamic_arkts_abc() -> Vec<u8> {
 /// - `final class MetricItem extends BaseEntity implements Measurable` with typed
 ///   fields & methods and `super(...)` constructor chaining
 /// - `new MetricItem(...)` allocation + constructor invocation
-/// - typed `try { ... } catch (e: TaskFailure)` exception handler
+/// - `try { ... } catch (e)` with `if (e instanceof TaskFailure)` + `else { throw e; }`
 /// - `ets2panda` synthetic `LambdaObject-scale` closure class folded to `(x: int): int => ...`
-/// - stackless coroutine `@Async` (`ets.async.*`) folded to `async` / `await`
+/// - stackless coroutine `@Async` (`ets.async.*`) folded to `async` / `await` (`Promise<Any>`)
 /// - top-level `static native aniRuntimeVersion(): int` ANI declaration
 fn synth_static_arkts_core_abc(version: Version) -> Vec<u8> {
     let mut b = StaticAbcBuilder::with_version(version);
@@ -1031,10 +1035,12 @@ fn decompile_emits_typed_arkts_1_2_oop_try_catch_arrow_and_async_await() {
             file_text.contains("new MetricItem(id, weight)"),
             "missing `new MetricItem(id, weight)` ({tag}):\n{file_text}"
         );
-        // 4) Typed `catch (e: TaskFailure)`
+        // 4) Untyped `catch (e)` (`ESE33781`) with guarded `if (e instanceof TaskFailure)` + `else { throw e; }`
         assert!(
-            file_text.contains("} catch (e: TaskFailure) {\n    return e.code;\n  }"),
-            "missing typed `catch (e: TaskFailure)` ({tag}):\n{file_text}"
+            file_text.contains(
+                "} catch (e) {\n    if (e instanceof TaskFailure) {\n      return e.code;\n    } else {\n      throw e;\n    }\n  }"
+            ),
+            "missing ets2panda-valid untyped `catch (e)` + `if (e instanceof TaskFailure)` guard ({tag}):\n{file_text}"
         );
         // 5) Folded `ets2panda` closure-class arrow `(x: int): int => ...` with carrier suppressed
         assert!(
@@ -1045,16 +1051,16 @@ fn decompile_emits_typed_arkts_1_2_oop_try_catch_arrow_and_async_await() {
             file_text.contains("(x: int): int =>") && file_text.contains("return x * factor;"),
             "missing folded typed closure-class arrow ({tag}):\n{file_text}"
         );
-        // 6) `async` / `await` coroutine recovery with internal `@Async` suppressed
+        // 6) `async` / `await` coroutine recovery with erased `Promise` rendered as `Promise<Any>` (`ESE0170`) and internal `@Async` suppressed
         assert!(
             !file_text.contains("@Async"),
             "internal @Async runtime annotation must not leak ({tag}):\n{file_text}"
         );
         assert!(
-            file_text
-                .contains("export async function awaitLabel(task: Promise): Promise<string> {")
-                && file_text.contains("await task"),
-            "missing async/await coroutine output ({tag}):\n{file_text}"
+            file_text.contains(
+                "export async function awaitLabel(task: Promise<Any>): Promise<string> {"
+            ) && file_text.contains("await task"),
+            "missing async/await coroutine output with `Promise<Any>` ({tag}):\n{file_text}"
         );
     }
 }
@@ -1482,6 +1488,104 @@ fn decompile_forensic_preserves_local_abstract_interface_and_native_ani_declarat
             && intact_forensic_ets.contains("export native function aniRuntimeVersion(): int;"),
         "{intact_forensic_ets}"
     );
+
+    // 3) Synthetic `__partial_*` carrier suppression vs `--forensic` retention (`EmitOptions::with_forensic`):
+    //    default `erek decompile` (and `--split-modules`) suppresses `ets2panda` `__partial_*`
+    //    classes so emitted `.ets` recompiles cleanly, whereas `erek --forensic decompile`
+    //    retains `__partial_*` carriers for low-level forensic inspection.
+    let partial_abc = {
+        let mut b = StaticAbcBuilder::with_version(V0_1_0_7);
+        let obj_cls = b.add_external_class("Lstd/core/Object;");
+        let partial_obj_cls = b.add_external_class("Lstd/core/%%partial-Object;");
+        let str_cls = b.add_external_class(STATIC_ETS_STRING_CLASS_DESCRIPTOR);
+
+        let user_cls = b.add_class("Lcom/example/forensic/UserModel;", AccessFlags::PUBLIC);
+        b.class_set_super(user_cls, obj_cls);
+        let _ = b.add_field(
+            user_cls,
+            "name",
+            StaticType::Reference(str_cls),
+            AccessFlags::PUBLIC,
+            None,
+        );
+
+        let partial_cls = b.add_class(
+            "Lcom/example/forensic/__partial_UserModel;",
+            AccessFlags::PUBLIC | AccessFlags::SYNTHETIC,
+        );
+        b.class_set_super(partial_cls, partial_obj_cls);
+        let _ = b.add_field(
+            partial_cls,
+            "name",
+            StaticType::Reference(str_cls),
+            AccessFlags::PUBLIC,
+            None,
+        );
+
+        b.add_exported_class(user_cls);
+        b.add_exported_class(partial_cls);
+        b.finalize()
+            .expect("finalize static __partial_* forensic .abc")
+    };
+    let partial_path = dir.join("partial_carrier.abc");
+    std::fs::write(&partial_path, &partial_abc).expect("write partial_carrier.abc");
+
+    let default_partial_out = run_erek_ok(&["decompile", partial_path.to_str().expect("utf8")]);
+    let default_partial_ets =
+        String::from_utf8(default_partial_out.stdout).expect("utf8 default decompile");
+    assert!(
+        default_partial_ets.contains("export class UserModel {"),
+        "UserModel must be emitted in default decompile:\n{default_partial_ets}"
+    );
+    assert!(
+        !default_partial_ets.contains("__partial_UserModel"),
+        "synthetic __partial_UserModel must be suppressed in default decompile:\n{default_partial_ets}"
+    );
+
+    let forensic_partial_out = run_erek_ok(&[
+        "--forensic",
+        "decompile",
+        partial_path.to_str().expect("utf8"),
+    ]);
+    let forensic_partial_ets =
+        String::from_utf8(forensic_partial_out.stdout).expect("utf8 forensic decompile");
+    assert!(
+        forensic_partial_ets.contains("export class UserModel {")
+            && forensic_partial_ets.contains("__partial_UserModel"),
+        "synthetic __partial_UserModel must be retained under `erek --forensic decompile`:\n{forensic_partial_ets}"
+    );
+
+    let split_default_dir = dir.join("split_partial_default");
+    let split_forensic_dir = dir.join("split_partial_forensic");
+    run_erek_ok(&[
+        "decompile",
+        "--split-modules",
+        partial_path.to_str().expect("utf8"),
+        "-o",
+        split_default_dir.to_str().expect("utf8"),
+    ]);
+    run_erek_ok(&[
+        "--forensic",
+        "decompile",
+        "--split-modules",
+        partial_path.to_str().expect("utf8"),
+        "-o",
+        split_forensic_dir.to_str().expect("utf8"),
+    ]);
+    let split_default_ets =
+        std::fs::read_to_string(split_default_dir.join("com/example/forensic.ets"))
+            .expect("read split default forensic.ets");
+    let split_forensic_ets =
+        std::fs::read_to_string(split_forensic_dir.join("com/example/forensic.ets"))
+            .expect("read split --forensic forensic.ets");
+    assert!(
+        !split_default_ets.contains("__partial_UserModel"),
+        "default --split-modules must suppress __partial_UserModel:\n{split_default_ets}"
+    );
+    assert!(
+        split_forensic_ets.contains("__partial_UserModel"),
+        "--forensic --split-modules must retain __partial_UserModel:\n{split_forensic_ets}"
+    );
 }
 
 // ── 6. `erek rewrite` Phase-A read-only diagnostic & `erek analyze` ──────────
@@ -1554,4 +1658,965 @@ fn rewrite_rejects_static_arkts_with_exit_code_2_and_phase_a_readonly_diagnostic
     assert_eq!(an_val["summary"]["functions"], 13);
     assert_eq!(an_val["summary"]["external_functions"], 1);
     assert_eq!(an_val["pta"]["alias_rung_used"], 2);
+}
+
+// ── 7. Wave 3B (`#67`): Static `.hap` Taint, Hybrid 1.1 ↔ 1.2 `.hap` Taint & Static Call-Graph ──
+
+/// Synthesize a static `0.1.0.7` `.abc` exercising:
+/// - `EntryAbility` extending external `L@ohos/app/ability/UIAbility/UIAbility;`
+///   with `<ctor>` and 1-arg `onCreate(want: Want)` flowing `want` into
+///   `UIAbilityContext.startAbility(want)` via `--preset ohos` lifecycle harness;
+/// - polymorphic `BaseSender` -> `HttpSender` + sibling `NoopSender` hierarchy
+///   where `@kit.TelephonyKit` (`L@kit/TelephonyKit/sim;::getSimTelephoneNumber`)
+///   flows through `new HttpSender(secret)` -> `ETSGLOBAL.dispatchSender(BaseSender)`
+///   -> `CallVirt(BaseSender.send)` -> `@ohos.net.http.HttpRequest.request` sink,
+///   while sibling `NoopSender.send` (`WebviewController.loadUrl`) has 0 false-positive hits.
+fn synth_static_ohos_taint_abc() -> Vec<u8> {
+    let mut b = StaticAbcBuilder::with_version(V0_1_0_7);
+
+    // External runtime & OpenHarmony SDK classes
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let str_cls = b.add_external_class(STATIC_ETS_STRING_CLASS_DESCRIPTOR);
+    let ui_ability_cls = b.add_external_class("L@ohos/app/ability/UIAbility/UIAbility;");
+    let want_cls = b.add_external_class("L@ohos/app/ability/Want/Want;");
+    let ui_ctx_cls = b.add_external_class("L@ohos/app/ability/common/UIAbilityContext;");
+    let sim_cls = b.add_external_class("L@kit/TelephonyKit/sim;");
+    let http_glob_cls = b.add_external_class("L@ohos/net/http/ETSGLOBAL;");
+    let http_req_cls = b.add_external_class("L@ohos/net/http/HttpRequest;");
+    let webview_cls = b.add_external_class("L@ohos/web/webview/WebviewController;");
+
+    // Polymorphic sender hierarchy + static UIAbility + ETSGLOBAL
+    let base_sender_cls = b.add_class(
+        "Lcom/example/app/BaseSender;",
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    b.class_set_super(base_sender_cls, obj_cls);
+
+    let http_sender_cls = b.add_class(
+        "Lcom/example/app/HttpSender;",
+        AccessFlags::PUBLIC | AccessFlags::FINAL,
+    );
+    b.class_set_super(http_sender_cls, base_sender_cls);
+
+    let noop_sender_cls = b.add_class(
+        "Lcom/example/app/NoopSender;",
+        AccessFlags::PUBLIC | AccessFlags::FINAL,
+    );
+    b.class_set_super(noop_sender_cls, base_sender_cls);
+
+    let entry_ability_cls = b.add_class("Lcom/example/app/EntryAbility;", AccessFlags::PUBLIC);
+    b.class_set_super(entry_ability_cls, ui_ability_cls);
+
+    let glob_cls = b.add_class("Lcom/example/app/ETSGLOBAL;", AccessFlags::PUBLIC);
+    for exported in [
+        base_sender_cls,
+        http_sender_cls,
+        noop_sender_cls,
+        entry_ability_cls,
+        glob_cls,
+    ] {
+        b.add_exported_class(exported);
+    }
+
+    // Fields
+    let f_base_secret = b.add_field(
+        base_sender_cls,
+        "secret",
+        StaticType::Reference(str_cls),
+        AccessFlags::PROTECTED,
+        None,
+    );
+    let f_noop_ctrl = b.add_field(
+        noop_sender_cls,
+        "ctrl",
+        StaticType::Reference(webview_cls),
+        AccessFlags::PRIVATE,
+        None,
+    );
+    let f_ab_ctx = b.add_field(
+        entry_ability_cls,
+        "context",
+        StaticType::Reference(ui_ctx_cls),
+        AccessFlags::PUBLIC,
+        None,
+    );
+
+    // Prototypes
+    let p_void_0 = b.add_proto(StaticType::Void, &[]);
+    let p_void_str = b.add_proto(StaticType::Void, &[StaticType::Reference(str_cls)]);
+    let p_void_want = b.add_proto(StaticType::Void, &[StaticType::Reference(want_cls)]);
+    let p_void_sender = b.add_proto(StaticType::Void, &[StaticType::Reference(base_sender_cls)]);
+    let p_str_i32 = b.add_proto(StaticType::Reference(str_cls), &[StaticType::I32]);
+    let p_http_0 = b.add_proto(StaticType::Reference(http_req_cls), &[]);
+
+    // External runtime & SDK methods
+    let m_obj_ctor = b.add_external_method(
+        obj_cls,
+        STATIC_ETS_CTOR_NAME,
+        p_void_0,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    let m_ui_ability_ctor = b.add_external_method(
+        ui_ability_cls,
+        STATIC_ETS_CTOR_NAME,
+        p_void_0,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    let m_start_ability =
+        b.add_external_method(ui_ctx_cls, "startAbility", p_void_want, AccessFlags::PUBLIC);
+    let m_get_sim_phone = b.add_external_method(
+        sim_cls,
+        "getSimTelephoneNumber",
+        p_str_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let m_create_http = b.add_external_method(
+        http_glob_cls,
+        "createHttp",
+        p_http_0,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let m_http_request =
+        b.add_external_method(http_req_cls, "request", p_void_str, AccessFlags::PUBLIC);
+    let m_webview_load_url =
+        b.add_external_method(webview_cls, "loadUrl", p_void_str, AccessFlags::PUBLIC);
+
+    // `BaseSender`: `<ctor>(secret: string)` + `abstract send(): void`
+    let m_base_ctor = b.add_method(
+        base_sender_cls,
+        STATIC_ETS_CTOR_NAME,
+        p_void_str,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(
+        m_base_ctor,
+        0,
+        2,
+        &[
+            S::CallShort(m_obj_ctor.entity_id(), Reg(0), Reg(0)),
+            S::StobjVObj(Reg(1), Reg(0), f_base_secret.entity_id()),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode BaseSender.<ctor>");
+
+    let m_base_send = b.add_method(
+        base_sender_cls,
+        "send",
+        p_void_0,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+
+    // `HttpSender extends BaseSender`: `<ctor>(secret: string)` + `send()` -> `HttpRequest.request`
+    let m_http_ctor = b.add_method(
+        http_sender_cls,
+        STATIC_ETS_CTOR_NAME,
+        p_void_str,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(
+        m_http_ctor,
+        0,
+        2,
+        &[
+            S::CallShort(m_base_ctor.entity_id(), Reg(0), Reg(1)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode HttpSender.<ctor>");
+
+    let m_http_send = b.add_method(http_sender_cls, "send", p_void_0, AccessFlags::PUBLIC);
+    // num_vregs = 2 (`v0`, `v1`), num_args = 1 (`v2 = this`)
+    b.method_set_body(
+        m_http_send,
+        2,
+        1,
+        &[
+            S::LdobjVObj(Reg(0), Reg(2), f_base_secret.entity_id()),
+            S::CallShort(m_create_http.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(1)),
+            S::CallVirtShort(m_http_request.entity_id(), Reg(1), Reg(0)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode HttpSender.send");
+
+    // Sibling negative control `NoopSender extends BaseSender`: never instantiated with tainted
+    // `secret`, so its `WebviewController.loadUrl` call must produce 0 false-positive hits.
+    let m_noop_ctor = b.add_method(
+        noop_sender_cls,
+        STATIC_ETS_CTOR_NAME,
+        p_void_str,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(
+        m_noop_ctor,
+        0,
+        2,
+        &[
+            S::CallShort(m_base_ctor.entity_id(), Reg(0), Reg(1)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode NoopSender.<ctor>");
+
+    let m_noop_send = b.add_method(noop_sender_cls, "send", p_void_0, AccessFlags::PUBLIC);
+    b.method_set_body(
+        m_noop_send,
+        2,
+        1,
+        &[
+            S::LdobjVObj(Reg(0), Reg(2), f_base_secret.entity_id()),
+            S::LdobjVObj(Reg(1), Reg(2), f_noop_ctrl.entity_id()),
+            S::CallVirtShort(m_webview_load_url.entity_id(), Reg(1), Reg(0)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode NoopSender.send");
+
+    // `ETSGLOBAL.dispatchSender(sender: BaseSender)` -> polymorphic `CallVirt(BaseSender.send)`
+    let m_dispatch_sender = b.add_method(
+        glob_cls,
+        "dispatchSender",
+        p_void_sender,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_dispatch_sender,
+        0,
+        1,
+        &[
+            S::CallVirtShort(m_base_send.entity_id(), Reg(0), Reg(0)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode ETSGLOBAL.dispatchSender");
+
+    // `EntryAbility extends UIAbility`: `<ctor>()` + 1-arg `onCreate(want: Want)`
+    let m_ab_ctor = b.add_method(
+        entry_ability_cls,
+        STATIC_ETS_CTOR_NAME,
+        p_void_0,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(
+        m_ab_ctor,
+        0,
+        1,
+        &[
+            S::CallShort(m_ui_ability_ctor.entity_id(), Reg(0), Reg(0)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode EntryAbility.<ctor>");
+
+    let m_on_create = b.add_method(
+        entry_ability_cls,
+        "onCreate",
+        p_void_want,
+        AccessFlags::PUBLIC,
+    );
+    let pn_want = b.intern_string("want");
+    b.method_set_debug_info(
+        m_on_create,
+        StaticMethodDebugDef {
+            line_start: 20,
+            param_names: vec![pn_want],
+            ..StaticMethodDebugDef::default()
+        },
+    );
+    // num_vregs = 2 (`v0`, `v1`), num_args = 2 (`v2 = this`, `v3 = want`)
+    b.method_set_body(
+        m_on_create,
+        2,
+        2,
+        &[
+            // 1) Lifecycle `want` -> `this.context.startAbility(want)`
+            S::LdobjVObj(Reg(0), Reg(2), f_ab_ctx.entity_id()),
+            S::CallVirtShort(m_start_ability.entity_id(), Reg(0), Reg(3)),
+            // 2) `@kit.TelephonyKit` source -> `new HttpSender(secret)` -> `CallVirt(BaseSender.send)`
+            static_insn::Movi::new(Reg(0), Imm(0)),
+            S::CallShort(m_get_sim_phone.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(0)),
+            S::InitobjShort(m_http_ctor.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(1)),
+            S::CallShort(m_dispatch_sender.entity_id(), Reg(1), Reg(0)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode EntryAbility.onCreate");
+
+    b.finalize()
+        .expect("finalize static OHOS taint .abc (0.1.0.7)")
+}
+
+#[test]
+fn taint_preset_ohos_analyzes_static_only_hap_lifecycle_and_polymorphic_callvirt() {
+    let dir = tempdir("taint-static-ohos-hap");
+    let static_abc = synth_static_ohos_taint_abc();
+    let hap_bytes = static_only_hap("entry", &static_abc);
+    let hap_path = dir.join("static_ohos.hap");
+    std::fs::write(&hap_path, &hap_bytes).expect("write static_ohos.hap");
+
+    let args = [
+        "taint",
+        hap_path.to_str().expect("utf8"),
+        "--preset",
+        "ohos",
+        "--json",
+    ];
+    let out1 = run_erek_ok(&args);
+    let out2 = run_erek_ok(&args);
+    assert!(out1.stderr.is_empty(), "stderr={:?}", out1.stderr);
+    assert_eq!(
+        out1.stdout, out2.stdout,
+        "N20 bit-exact deterministic JSON output across repeated runs"
+    );
+
+    let rep1: serde_json::Value =
+        serde_json::from_slice(&out1.stdout).expect("parse static taint json");
+    let rep2: serde_json::Value =
+        serde_json::from_slice(&out2.stdout).expect("parse repeated static taint json");
+    assert_eq!(rep1, rep2);
+    assert_eq!(rep1["module"], "entry");
+    assert_eq!(rep1["config"]["ohos_lifecycle"], true);
+
+    let hits = rep1["hits"].as_array().expect("hits array");
+    // Expected hit 1: `EntryAbility.onCreate(want)` -> `UIAbilityContext.startAbility`
+    let start_ability_hit = hits
+        .iter()
+        .find(|h| {
+            h["sink"]
+                .as_str()
+                .is_some_and(|s| s.contains("startAbility"))
+        })
+        .unwrap_or_else(|| {
+            panic!("missing UIAbilityContext.startAbility lifecycle hit in: {rep1}")
+        });
+    assert!(
+        !start_ability_hit["path"]
+            .as_array()
+            .expect("startAbility path")
+            .is_empty(),
+        "expected non-empty witness path for lifecycle startAbility hit: {start_ability_hit}"
+    );
+
+    // Expected hit 2: `@kit.TelephonyKit` -> `new HttpSender(secret)` -> `CallVirt(BaseSender.send)` -> `HttpRequest.request`
+    let http_hit = hits
+        .iter()
+        .find(|h| {
+            h["sink"]
+                .as_str()
+                .is_some_and(|s| s.contains("net.http") && s.contains("request"))
+        })
+        .unwrap_or_else(|| {
+            panic!("missing @ohos.net.http.HttpRequest.request polymorphic CallVirt hit in: {rep1}")
+        });
+    assert!(
+        !http_hit["path"]
+            .as_array()
+            .expect("http.request path")
+            .is_empty(),
+        "expected non-empty witness path for HttpSender.send hit: {http_hit}"
+    );
+
+    // Sibling negative control (`NoopSender.send` -> `WebviewController.loadUrl`) must have 0 hits.
+    assert!(
+        !hits.iter().any(|h| {
+            h["sink"]
+                .as_str()
+                .is_some_and(|s| s.contains("loadUrl") || s.contains("WebviewController"))
+        }),
+        "sibling NoopSender must produce 0 false-positive hits, got: {hits:?}"
+    );
+
+    // Control check: disabling `ohos_lifecycle = false` drops ONLY the `EntryAbility.onCreate(want)`
+    // lifecycle hit while preserving `@kit.TelephonyKit` -> `HttpSender` -> `HttpRequest.request`.
+    let no_lh_cfg_path = dir.join("no_lifecycle.toml");
+    std::fs::write(
+        &no_lh_cfg_path,
+        "preset = \"ohos\"\nohos_lifecycle = false\n",
+    )
+    .expect("write no_lifecycle.toml");
+    let no_lh_out = run_erek_ok(&[
+        "taint",
+        hap_path.to_str().expect("utf8"),
+        "--config",
+        no_lh_cfg_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    let no_lh_rep: serde_json::Value =
+        serde_json::from_slice(&no_lh_out.stdout).expect("parse no-lifecycle taint json");
+    let no_lh_hits = no_lh_rep["hits"].as_array().expect("no-lifecycle hits");
+    assert!(
+        !no_lh_hits.iter().any(|h| {
+            h["sink"]
+                .as_str()
+                .is_some_and(|s| s.contains("startAbility"))
+        }),
+        "EntryAbility.onCreate(want) -> startAbility must require ohos_lifecycle harness: {no_lh_rep}"
+    );
+    assert!(
+        no_lh_hits.iter().any(|h| {
+            h["sink"]
+                .as_str()
+                .is_some_and(|s| s.contains("net.http") && s.contains("request"))
+        }),
+        "SDK source -> HttpSender CallVirt hit must persist without lifecycle harness: {no_lh_rep}"
+    );
+}
+
+/// Synthesize dynamic `ets/modules.abc` (`12.x`) containing two ESM module records:
+/// - `Ldyn_provider;` exporting `readDynamicSecret()` calling `__erek_dyn_source__()`
+/// - `Ldyn_sink;` exporting `forwardToJsSink(x)` calling `__erek_dyn_sink__(x)`
+fn synth_hybrid_dynamic_interop_abc() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let proto = b.create_proto(Type::Void, &[]);
+    let placeholder = EntityId(u16::MAX as u32);
+
+    // 1. ESM module `Ldyn_provider;` exporting `readDynamicSecret` in slot 0
+    let prov_cls = b.add_class("Ldyn_provider;");
+    b.class_set_source_lang(prov_cls, SourceLang::EcmaScript);
+    let prov_mod_field = b.class_add_field(
+        prov_cls,
+        "moduleRecordIdx",
+        Type::U32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let s_read_secret = b.add_string("readDynamicSecret");
+    let prov_lit = b.add_literal_array("dyn_provider_mod");
+    b.literal_array_add_module_data(
+        prov_lit,
+        &[],
+        &[ModuleRecordDef::LocalExport {
+            local_name: s_read_secret,
+            export_name: s_read_secret,
+        }],
+    )
+    .expect("dyn_provider module data");
+    b.field_set_value_literalarray(prov_mod_field, prov_lit)
+        .expect("bind dyn_provider moduleRecordIdx");
+
+    let (read_code, read_offsets) = isa::encode(&[
+        Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = __erek_dyn_source__
+        Bytecode::Callarg0(Imm(1)),                       // 1: acc = __erek_dyn_source__()
+        Bytecode::Return,                                 // 2: return acc
+    ])
+    .expect("encode readDynamicSecret");
+    let m_read_secret = b.class_add_method(
+        prov_cls,
+        "readDynamicSecret",
+        proto,
+        AccessFlags::STATIC,
+        &read_code,
+        2,
+        3,
+    );
+    b.method_set_source_lang(m_read_secret, SourceLang::EcmaScript);
+    let s_dyn_src = b.add_string("__erek_dyn_source__");
+    b.relocate_code_id(
+        m_read_secret,
+        read_offsets[0],
+        0,
+        CodeEntity::String(s_dyn_src),
+    )
+    .expect("relocate __erek_dyn_source__");
+
+    let (prov_main_code, prov_main_offsets) = isa::encode(&[
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
+        Bytecode::Stmodulevar(Imm(0)),
+        Bytecode::Returnundefined,
+    ])
+    .expect("encode Ldyn_provider;::func_main_0");
+    let m_prov_main = b.class_add_method(
+        prov_cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &prov_main_code,
+        2,
+        3,
+    );
+    b.method_set_source_lang(m_prov_main, SourceLang::EcmaScript);
+    b.relocate_code_id(
+        m_prov_main,
+        prov_main_offsets[0],
+        0,
+        CodeEntity::Method(m_read_secret),
+    )
+    .expect("relocate readDynamicSecret");
+
+    // 2. ESM module `Ldyn_sink;` exporting `forwardToJsSink(x)` in slot 0
+    let sink_cls = b.add_class("Ldyn_sink;");
+    b.class_set_source_lang(sink_cls, SourceLang::EcmaScript);
+    let sink_mod_field = b.class_add_field(
+        sink_cls,
+        "moduleRecordIdx",
+        Type::U32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let s_fwd = b.add_string("forwardToJsSink");
+    let sink_lit = b.add_literal_array("dyn_sink_mod");
+    b.literal_array_add_module_data(
+        sink_lit,
+        &[],
+        &[ModuleRecordDef::LocalExport {
+            local_name: s_fwd,
+            export_name: s_fwd,
+        }],
+    )
+    .expect("dyn_sink module data");
+    b.field_set_value_literalarray(sink_mod_field, sink_lit)
+        .expect("bind dyn_sink moduleRecordIdx");
+
+    // `num_vregs = 2, num_args = 4` -> `Reg(5)` is explicit JS formal parameter 0 (`x`).
+    let (fwd_code, fwd_offsets) = isa::encode(&[
+        Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = __erek_dyn_sink__
+        Bytecode::Callarg1(Imm(1), Reg(5)),               // 1: __erek_dyn_sink__(x)
+        Bytecode::Returnundefined,                        // 2
+    ])
+    .expect("encode forwardToJsSink");
+    let m_fwd = b.class_add_method(
+        sink_cls,
+        "forwardToJsSink",
+        proto,
+        AccessFlags::STATIC,
+        &fwd_code,
+        2,
+        4,
+    );
+    b.method_set_source_lang(m_fwd, SourceLang::EcmaScript);
+    let s_dyn_sink = b.add_string("__erek_dyn_sink__");
+    b.relocate_code_id(m_fwd, fwd_offsets[0], 0, CodeEntity::String(s_dyn_sink))
+        .expect("relocate __erek_dyn_sink__");
+
+    let (sink_main_code, sink_main_offsets) = isa::encode(&[
+        Bytecode::Definefunc(Imm(0), placeholder, Imm(1)),
+        Bytecode::Stmodulevar(Imm(0)),
+        Bytecode::Returnundefined,
+    ])
+    .expect("encode Ldyn_sink;::func_main_0");
+    let m_sink_main = b.class_add_method(
+        sink_cls,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &sink_main_code,
+        2,
+        3,
+    );
+    b.method_set_source_lang(m_sink_main, SourceLang::EcmaScript);
+    b.relocate_code_id(
+        m_sink_main,
+        sink_main_offsets[0],
+        0,
+        CodeEntity::Method(m_fwd),
+    )
+    .expect("relocate forwardToJsSink");
+
+    b.deduplicate();
+    b.finalize().expect("finalize hybrid dynamic .abc")
+}
+
+/// Synthesize static `ets/modules_static.abc` (`0.1.0.7`) pairing with
+/// [`synth_hybrid_dynamic_interop_abc`]:
+/// - **Dynamic 1.1 -> Static 1.2**: `ETSGLOBAL.bridgeFromDynamic()` calling
+///   `std.interop.ESValue.load("./dyn_provider", null)` -> `NewArray` +
+///   `std.interop.ESValue.invokeMethod(mod, "readDynamicSecret", arr)` ->
+///   `std.interop.ESValue.toString(res)` -> `<native, static>`
+///   `StaticAuditSink.sendToNativeSink(s)`.
+/// - **Static 1.2 -> Dynamic 1.1**: `ETSGLOBAL.bridgeToDynamic()` calling
+///   `<native, static>` `StaticTokenSource.readDeviceSecret()` ->
+///   `std.interop.ESValue.wrapString(secret)` -> `NewArray` + `StarrObj(0)` ->
+///   `std.interop.ESValue.load("./dyn_sink", null)` ->
+///   `std.interop.ESValue.invokeMethod(mod, "forwardToJsSink", arr)`.
+fn synth_hybrid_static_interop_abc() -> Vec<u8> {
+    let mut b = StaticAbcBuilder::with_version(V0_1_0_7);
+
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let str_cls = b.add_external_class(STATIC_ETS_STRING_CLASS_DESCRIPTOR);
+    let esval_cls = b.add_external_class("Lstd/interop/ESValue;");
+    let esval_arr_cls = b.add_external_class("[Lstd/interop/ESValue;");
+
+    let audit_sink_cls = b.add_class("Lentry/StaticAuditSink;", AccessFlags::PUBLIC);
+    b.class_set_super(audit_sink_cls, obj_cls);
+
+    let token_src_cls = b.add_class("Lentry/StaticTokenSource;", AccessFlags::PUBLIC);
+    b.class_set_super(token_src_cls, obj_cls);
+
+    let glob_cls = b.add_class("Lentry/ETSGLOBAL;", AccessFlags::PUBLIC);
+    b.add_exported_class(audit_sink_cls);
+    b.add_exported_class(token_src_cls);
+    b.add_exported_class(glob_cls);
+
+    // Prototypes matching real `ets2panda` `0.1.0.7` `std.interop.ESValue` signatures
+    let p_void_0 = b.add_proto(StaticType::Void, &[]);
+    let p_void_str = b.add_proto(StaticType::Void, &[StaticType::Reference(str_cls)]);
+    let p_str_0 = b.add_proto(StaticType::Reference(str_cls), &[]);
+    let p_es_load = b.add_proto(
+        StaticType::Reference(esval_cls),
+        &[
+            StaticType::Reference(str_cls),
+            StaticType::Reference(obj_cls),
+        ],
+    );
+    let p_es_wrap_str = b.add_proto(
+        StaticType::Reference(esval_cls),
+        &[StaticType::Reference(str_cls)],
+    );
+    let p_es_invoke_method = b.add_proto(
+        StaticType::Reference(esval_cls),
+        &[
+            StaticType::Reference(str_cls),
+            StaticType::Reference(esval_arr_cls),
+        ],
+    );
+
+    let m_es_load = b.add_external_method(
+        esval_cls,
+        "load",
+        p_es_load,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let m_es_wrap_str = b.add_external_method(
+        esval_cls,
+        "wrapString",
+        p_es_wrap_str,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let m_es_invoke_method = b.add_external_method(
+        esval_cls,
+        "invokeMethod",
+        p_es_invoke_method,
+        AccessFlags::PUBLIC,
+    );
+    let m_es_to_string = b.add_external_method(esval_cls, "toString", p_str_0, AccessFlags::PUBLIC);
+
+    // `<native, static>` static sink & static source
+    let m_send_to_native_sink = b.add_method(
+        audit_sink_cls,
+        "sendToNativeSink",
+        p_void_str,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::NATIVE,
+    );
+    let m_read_device_secret = b.add_method(
+        token_src_cls,
+        "readDeviceSecret",
+        p_str_0,
+        AccessFlags::PUBLIC | AccessFlags::STATIC | AccessFlags::NATIVE,
+    );
+
+    // 1. Dynamic 1.1 -> Static 1.2: `ETSGLOBAL.bridgeFromDynamic()`
+    let s_dyn_prov = b.intern_string("./dyn_provider");
+    let s_read_dyn_secret = b.intern_string("readDynamicSecret");
+    let m_from_dyn = b.add_method(
+        glob_cls,
+        "bridgeFromDynamic",
+        p_void_0,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_from_dyn,
+        3,
+        0,
+        &[
+            S::LdaStr(s_dyn_prov.entity_id()),
+            S::StaObj(Reg(0)),
+            S::LdaNull,
+            S::StaObj(Reg(1)),
+            S::CallShort(m_es_load.entity_id(), Reg(0), Reg(1)),
+            S::StaObj(Reg(0)),
+            static_insn::Movi::new(Reg(1), Imm(0)),
+            S::Newarr(Reg(2), Reg(1), esval_arr_cls.entity_id()),
+            S::LdaStr(s_read_dyn_secret.entity_id()),
+            S::StaObj(Reg(1)),
+            S::Call(
+                m_es_invoke_method.entity_id(),
+                Reg(0),
+                Reg(1),
+                Reg(2),
+                Reg(0),
+            ),
+            S::StaObj(Reg(0)),
+            S::CallShort(m_es_to_string.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(0)),
+            S::CallShort(m_send_to_native_sink.entity_id(), Reg(0), Reg(0)),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode ETSGLOBAL.bridgeFromDynamic");
+
+    // 2. Static 1.2 -> Dynamic 1.1: `ETSGLOBAL.bridgeToDynamic()`
+    let s_dyn_sink = b.intern_string("./dyn_sink");
+    let s_fwd_js_sink = b.intern_string("forwardToJsSink");
+    let m_to_dyn = b.add_method(
+        glob_cls,
+        "bridgeToDynamic",
+        p_void_0,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_to_dyn,
+        3,
+        0,
+        &[
+            S::CallShort(m_read_device_secret.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(0)),
+            S::CallShort(m_es_wrap_str.entity_id(), Reg(0), Reg(0)),
+            S::StaObj(Reg(0)),
+            static_insn::Movi::new(Reg(1), Imm(1)),
+            S::Newarr(Reg(2), Reg(1), esval_arr_cls.entity_id()),
+            static_insn::Movi::new(Reg(1), Imm(0)),
+            S::LdaObj(Reg(0)),
+            S::StarrObj(Reg(2), Reg(1)),
+            S::LdaStr(s_dyn_sink.entity_id()),
+            S::StaObj(Reg(0)),
+            S::LdaNull,
+            S::StaObj(Reg(1)),
+            S::CallShort(m_es_load.entity_id(), Reg(0), Reg(1)),
+            S::StaObj(Reg(0)),
+            S::LdaStr(s_fwd_js_sink.entity_id()),
+            S::StaObj(Reg(1)),
+            S::Call(
+                m_es_invoke_method.entity_id(),
+                Reg(0),
+                Reg(1),
+                Reg(2),
+                Reg(0),
+            ),
+            S::ReturnVoid,
+        ],
+    )
+    .expect("encode ETSGLOBAL.bridgeToDynamic");
+
+    b.finalize()
+        .expect("finalize hybrid static interop .abc (0.1.0.7)")
+}
+
+#[test]
+fn taint_all_link_modules_bridges_hybrid_1_1_and_1_2_hap_both_directions() {
+    let dir = tempdir("taint-hybrid-11-12-hap");
+    let dyn_abc = synth_hybrid_dynamic_interop_abc();
+    let static_abc = synth_hybrid_static_interop_abc();
+    let hap_bytes = hybrid_arkts_hap("entry", &dyn_abc, &static_abc);
+    let hap_path = dir.join("hybrid_interop.hap");
+    std::fs::write(&hap_path, &hap_bytes).expect("write hybrid_interop.hap");
+
+    let cfg_toml = r#"
+[[sources]]
+kind = "call_return"
+name = "__erek_dyn_source__"
+
+[[sources]]
+kind = "call_return"
+name = "StaticTokenSource.readDeviceSecret"
+
+[[sinks]]
+kind = "call"
+name = "StaticAuditSink.sendToNativeSink"
+
+[[sinks]]
+kind = "call"
+name = "__erek_dyn_sink__"
+"#;
+    let cfg_path = dir.join("hybrid_taint.toml");
+    std::fs::write(&cfg_path, cfg_toml).expect("write hybrid_taint.toml");
+
+    let args = [
+        "taint",
+        hap_path.to_str().expect("utf8"),
+        "--all",
+        "--link-modules",
+        "--preset",
+        "ohos",
+        "--config",
+        cfg_path.to_str().expect("utf8"),
+        "--json",
+    ];
+    let out1 = run_erek_ok(&args);
+    let out2 = run_erek_ok(&args);
+    assert!(out1.stderr.is_empty(), "stderr={:?}", out1.stderr);
+    assert_eq!(
+        out1.stdout, out2.stdout,
+        "N20 bit-exact repeatability across repeated hybrid taint runs"
+    );
+
+    let val: serde_json::Value =
+        serde_json::from_slice(&out1.stdout).expect("parse hybrid taint json");
+    assert_eq!(val["module"], "entry+entry__modules_static");
+
+    let hits = val["hits"].as_array().expect("hits array");
+    let dyn_to_static = hits
+        .iter()
+        .find(|h| h["sink"] == "StaticAuditSink.sendToNativeSink")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing Dynamic 1.1 -> Static 1.2 hit (`StaticAuditSink.sendToNativeSink`): {val}"
+            )
+        });
+    assert!(
+        dyn_to_static["path"]
+            .as_array()
+            .expect("dyn->static path")
+            .len()
+            >= 2,
+        "expected multi-step witness path for Dynamic 1.1 -> Static 1.2 flow: {dyn_to_static}"
+    );
+
+    let static_to_dyn = hits
+        .iter()
+        .find(|h| h["sink"] == "__erek_dyn_sink__")
+        .unwrap_or_else(|| {
+            panic!("missing Static 1.2 -> Dynamic 1.1 hit (`__erek_dyn_sink__`): {val}")
+        });
+    assert!(
+        static_to_dyn["path"]
+            .as_array()
+            .expect("static->dyn path")
+            .len()
+            >= 2,
+        "expected multi-step witness path for Static 1.2 -> Dynamic 1.1 flow: {static_to_dyn}"
+    );
+
+    // Control check: without `--link-modules`, `entry` (`1.1`) and `entry__modules_static` (`1.2`)
+    // are analyzed in isolation and neither cross-dialect flow can complete.
+    let unlinked_out = run_erek_ok(&[
+        "taint",
+        hap_path.to_str().expect("utf8"),
+        "--all",
+        "--config",
+        cfg_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    let unlinked_arr: serde_json::Value =
+        serde_json::from_slice(&unlinked_out.stdout).expect("parse unlinked hybrid taint json");
+    let mod_reports = unlinked_arr.as_array().expect("2 per-module reports");
+    assert_eq!(mod_reports.len(), 2);
+    for mrep in mod_reports {
+        assert!(
+            mrep["hits"].as_array().expect("hits").is_empty(),
+            "unlinked per-module analysis must not fire cross-dialect hits: {mrep}"
+        );
+    }
+}
+
+#[test]
+fn analyze_callgraph_json_reports_static_call_edges_and_qualified_class_method_names() {
+    let dir = tempdir("analyze-static-callgraph");
+    let static_abc = synth_static_arkts_core_abc(V0_1_0_7);
+    let abc_path = dir.join("static_core_0_1_0_7.abc");
+    std::fs::write(&abc_path, &static_abc).expect("write static_core_0_1_0_7.abc");
+
+    let args = [
+        "analyze",
+        abc_path.to_str().expect("utf8"),
+        "--callgraph",
+        "--json",
+    ];
+    let out1 = run_erek_ok(&args);
+    let out2 = run_erek_ok(&args);
+    assert!(out1.stderr.is_empty(), "stderr={:?}", out1.stderr);
+    assert_eq!(out1.stdout, out2.stdout, "N20 deterministic callgraph JSON");
+
+    let val: serde_json::Value =
+        serde_json::from_slice(&out1.stdout).expect("parse static callgraph json");
+    let call_sites = val["summary"]["call_sites"]
+        .as_u64()
+        .expect("summary.call_sites");
+    let resolved_internal = val["summary"]["resolution"]["resolved_internal"]
+        .as_u64()
+        .expect("resolved_internal");
+    let resolved_external = val["summary"]["resolution"]["resolved_external"]
+        .as_u64()
+        .expect("resolved_external");
+    assert!(
+        call_sites >= 6,
+        "expected >= 6 static call sites, got {val}"
+    );
+    assert!(
+        resolved_internal >= 4,
+        "expected >= 4 resolved internal CallStatic/CallVirt sites, got {val}"
+    );
+    assert!(
+        resolved_external >= 2,
+        "expected >= 2 resolved external CallStatic sites, got {val}"
+    );
+    assert_eq!(val["summary"]["resolution"]["unknown"], 0);
+
+    let funcs = val["callgraph"]["functions"]
+        .as_array()
+        .expect("callgraph.functions array");
+
+    // Verify qualified `Class::method` caller & callee names across `CallStatic` (`<ctor>`)
+    // and `CallVirt` (`MetricItem::measure`, `LambdaObject-scale::$_invoke`).
+    let item_ctor_cg = funcs
+        .iter()
+        .find(|f| f["function"] == "com.example.model.MetricItem::<ctor>")
+        .unwrap_or_else(|| panic!("missing qualified caller MetricItem::<ctor> in {funcs:?}"));
+    let item_ctor_sites = item_ctor_cg["sites"]
+        .as_array()
+        .expect("MetricItem::<ctor> sites");
+    assert!(
+        item_ctor_sites.iter().any(|s| {
+            s["targets"].as_array().is_some_and(|ts| {
+                ts.iter()
+                    .any(|t| t["name"] == "com.example.model.BaseEntity::<ctor>")
+            })
+        }),
+        "expected CallStatic edge MetricItem::<ctor> -> BaseEntity::<ctor>, got {item_ctor_cg}"
+    );
+
+    let base_ctor_cg = funcs
+        .iter()
+        .find(|f| f["function"] == "com.example.model.BaseEntity::<ctor>")
+        .unwrap_or_else(|| panic!("missing qualified caller BaseEntity::<ctor> in {funcs:?}"));
+    assert!(
+        base_ctor_cg["sites"]
+            .as_array()
+            .expect("sites")
+            .iter()
+            .any(|s| {
+                s["targets"].as_array().is_some_and(|ts| {
+                    ts.iter()
+                        .any(|t| t["name"] == "std.core.Object::<ctor>" && t["external"] == true)
+                })
+            }),
+        "expected external CallStatic edge BaseEntity::<ctor> -> std.core.Object::<ctor>, got {base_ctor_cg}"
+    );
+
+    let eval_cg = funcs
+        .iter()
+        .find(|f| f["function"] == "evaluateItem")
+        .unwrap_or_else(|| panic!("missing ETSGLOBAL evaluateItem caller in {funcs:?}"));
+    let eval_targets: Vec<&str> = eval_cg["sites"]
+        .as_array()
+        .expect("evaluateItem sites")
+        .iter()
+        .flat_map(|s| s["targets"].as_array().expect("targets"))
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected_callee in [
+        "com.example.model.MetricItem::<ctor>",
+        "com.example.model.MetricItem::measure",
+        "com.example.service.LambdaObject-scale::<ctor>",
+        "com.example.service.LambdaObject-scale::$_invoke",
+    ] {
+        assert!(
+            eval_targets.contains(&expected_callee),
+            "missing resolved CallStatic/CallVirt callee {expected_callee:?} in evaluateItem targets {eval_targets:?}"
+        );
+    }
+
+    // Human-readable `--callgraph` text report also renders qualified `Class::method` names.
+    let txt_out = run_erek_ok(&["analyze", abc_path.to_str().expect("utf8"), "--callgraph"]);
+    let txt = String::from_utf8(txt_out.stdout).expect("utf8 callgraph text");
+    for needle in [
+        "call graph:",
+        "com.example.model.MetricItem::<ctor>",
+        "com.example.model.MetricItem::measure",
+        "std.core.Object::<ctor> (external)",
+    ] {
+        assert!(txt.contains(needle), "missing {needle:?} in:\n{txt}");
+    }
 }

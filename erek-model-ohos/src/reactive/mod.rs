@@ -7,7 +7,7 @@ mod accessors;
 pub(crate) mod arkui_v2;
 mod observed;
 mod sdk;
-mod storage;
+pub(crate) mod storage;
 mod storage_handles;
 mod view_methods;
 mod wrappers;

@@ -5,8 +5,8 @@
 //! element is 4 bytes wide.
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, SourceLang,
-    Type, decode, encode,
+    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, EncodeOptions,
+    Error, SourceLang, Type, decode, decode_lazy, encode, encode_with_options, inspect_summary,
 };
 
 fn build_with_array_annotation() -> Vec<u8> {
@@ -138,4 +138,98 @@ fn record_array_element_resolves_to_entity_offset() {
         other => panic!("expected Array element, got {other:?}"),
     }
     let _ = cls;
+}
+
+#[test]
+fn empty_untyped_array_tag_h_roundtrips_and_nonzero_is_rejected() {
+    let mut b = Builder::new();
+    b.set_api(12, "beta1");
+    let cls = b.add_global_class();
+    b.class_set_source_lang(cls, SourceLang::EcmaScript);
+    let name = b.add_string("exported");
+    let ann = b.create_annotation_ex(
+        cls,
+        &[AnnotationElemDefEx {
+            name,
+            tag: b'H', // AnnotationValueType::Array (empty-only VOID component array)
+            value: AnnotationElemValue::Array(Vec::new()),
+        }],
+    );
+    b.class_add_annotation(cls, ann);
+    let proto = b.create_proto(Type::Tagged, &[]);
+    let m = b.class_add_method(cls, "f", proto, AccessFlags::PUBLIC, &[0x65], 1, 0);
+    b.method_set_source_lang(m, SourceLang::EcmaScript);
+    b.deduplicate_annotations();
+    let bytes = b.finalize().expect("empty 'H' array finalizes");
+
+    inspect_summary(&bytes, true).expect("inspect_summary accepts empty 'H' array");
+    let file = decode(&bytes).expect("decode accepts empty 'H' array");
+    let lazy_file =
+        decode_lazy(std::sync::Arc::from(bytes.as_slice())).expect("decode_lazy accepts empty 'H'");
+
+    for decoded in [&file, &lazy_file] {
+        let g = decoded.classes.values().find(|c| !c.is_external).unwrap();
+        assert_eq!(
+            g.annotations.compile_time[0].elements[0].value,
+            AnnotationValue::Array {
+                tag: b'H',
+                values: Vec::new(),
+            }
+        );
+    }
+
+    // Round-trip via `encode_with_options(..., verify: true)` preserves tag `b'H'`.
+    let reencoded =
+        encode_with_options(&file, EncodeOptions { verify: true }).expect("encode round-trip");
+    let file2 = decode(&reencoded).expect("second decode");
+    let g2 = file2.classes.values().find(|c| !c.is_external).unwrap();
+    assert_eq!(
+        g2.annotations.compile_time[0].elements[0].value,
+        AnnotationValue::Array {
+            tag: b'H',
+            values: Vec::new(),
+        }
+    );
+
+    // Non-empty `AnnotationValue::Array { tag: b'H', .. }` must be rejected on `encode`
+    // and on `Builder::finalize`.
+    let mut bad_file = file;
+    let bad_cls = bad_file
+        .classes
+        .values_mut()
+        .find(|c| !c.is_external)
+        .unwrap();
+    bad_cls.annotations.compile_time[0].elements[0].value = AnnotationValue::Array {
+        tag: b'H',
+        values: vec![AnnotationValue::I32(1)],
+    };
+    assert!(matches!(
+        encode(&bad_file),
+        Err(Error::Malformed {
+            field: "annotation array element tag",
+            ..
+        })
+    ));
+
+    let mut bad_b = Builder::new();
+    bad_b.set_api(12, "beta1");
+    let bad_g = bad_b.add_global_class();
+    bad_b.class_set_source_lang(bad_g, SourceLang::EcmaScript);
+    let bad_n = bad_b.add_string("exported");
+    let bad_ann = bad_b.create_annotation_ex(
+        bad_g,
+        &[AnnotationElemDefEx {
+            name: bad_n,
+            tag: b'H',
+            value: AnnotationElemValue::Array(vec![1]),
+        }],
+    );
+    bad_b.class_add_annotation(bad_g, bad_ann);
+    assert!(matches!(
+        bad_b.finalize(),
+        Err(Error::Malformed {
+            field: "annotation array element tag",
+            ..
+        })
+    ));
 }
