@@ -20,6 +20,8 @@ pub mod decompile;
 )]
 pub mod generated;
 #[cfg(feature = "analysis")]
+mod interop;
+#[cfg(feature = "analysis")]
 pub mod lifecycle;
 pub mod name_cache;
 pub mod ohmurl;

@@ -2590,7 +2590,7 @@ impl ItemContainer {
             let elem_len = self.annotations[aid.idx()].elements.len();
             for ei in 0..elem_len {
                 let elem = self.annotations[aid.idx()].elements[ei];
-                if !matches!(elem.tag, b'K'..=b'Z' | b'@') {
+                if !matches!(elem.tag, b'H' | b'K'..=b'Z' | b'@') {
                     continue;
                 }
                 scratch.clear();

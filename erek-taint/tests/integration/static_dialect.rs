@@ -1,0 +1,4064 @@
+//! Hermetic L1 integration tests for `Dialect::StaticArkTS` IFDS taint analysis,
+//! virtual dispatch PTA receiver narrowing, `D5` singleton strong-update field
+//! overwrite sanitization, static fields (`<cctor>`, inheritance, & external stub
+//! canonicalization), typed arrays, casts/null-checks/async ops, engine-neutral
+//! static stdlib summaries (`StringBuilder`, `String`, `escompat.JSON`,
+//! `Promise.then` + static lambda closures), bidirectional cross-dialect
+//! `DynamicEcma` <-> `StaticArkTS` calls, `PlatformNameRules::static_callee_candidates`,
+//! witness path replay, and `256 KiB`-stack scaling.
+
+use std::sync::Arc;
+
+use erek_analysis::module_link::merge_ir_modules;
+use erek_ir::consts::Const;
+use erek_ir::frame::FrameAbi;
+use erek_ir::function::{
+    Block, Catch, Edge, EdgeKind, FunctionData, Inst, TryRegion, Value, ValueDef,
+};
+use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ValueId};
+use erek_ir::module::{
+    ClassData, ClassRole, Dialect, FieldData, FuncRole, FunctionKind, Modifiers, Module, Signature,
+    SourceLang,
+};
+use erek_ir::op::{
+    CallKind, EtsAsyncKind, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy,
+};
+use erek_ir::ty::{StaticTy, Ty};
+use erek_taint::{
+    AnalysisPlatform, CompositeNameRules, PlatformNameRules, SinkSpec, SourceSpec, TaintConfig,
+    TaintPlatformModel, run_taint,
+};
+
+fn new_static_module() -> Module {
+    Module::with_dialect(Dialect::StaticArkTS)
+}
+
+fn add_static_class(
+    m: &mut Module,
+    descriptor: &str,
+    name: &str,
+    modifiers: Modifiers,
+    role: ClassRole,
+    super_class: Option<ClassId>,
+    interfaces: Vec<ClassId>,
+) -> ClassId {
+    let cid = ClassId::new(m.classes.len() as u32);
+    let desc_sym = m.sym.intern(descriptor);
+    let name_sym = m.sym.intern(name);
+    let mut cls = ClassData::new(desc_sym, name_sym);
+    cls.modifiers = modifiers;
+    cls.source_lang = SourceLang::ArkTS;
+    cls.role = role;
+    cls.super_class = super_class;
+    cls.interfaces = interfaces;
+    m.classes.push(cls);
+    cid
+}
+
+fn add_static_field(
+    m: &mut Module,
+    class_id: ClassId,
+    name: &str,
+    ty: Ty,
+    is_static: bool,
+) -> FieldId {
+    let fid = FieldId::new(m.classes[class_id.index()].fields.len() as u32);
+    let name_sym = m.sym.intern(name);
+    let modifiers = if is_static {
+        Modifiers::PUBLIC.union(Modifiers::STATIC)
+    } else {
+        Modifiers::PUBLIC
+    };
+    m.classes[class_id.index()].fields.push(FieldData {
+        name: name_sym,
+        ty,
+        modifiers,
+        initial_value: None,
+        annotations: Vec::new(),
+    });
+    fid
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder mirrors full static method metadata"
+)]
+fn add_static_method(
+    m: &mut Module,
+    class_id: ClassId,
+    name: &str,
+    kind: FunctionKind,
+    modifiers: Modifiers,
+    role: FuncRole,
+    explicit_param_tys: Vec<Ty>,
+    return_ty: Option<Ty>,
+) -> (FuncId, Vec<ValueId>, Option<BlockId>) {
+    let fid = FuncId::new(m.functions.len() as u32);
+    let name_sym = m.sym.intern(name);
+    let is_static = modifiers.contains(Modifiers::STATIC);
+    let mut fd = FunctionData::with_dialect_and_modifiers(
+        class_id,
+        name_sym,
+        kind,
+        Dialect::StaticArkTS,
+        modifiers,
+    );
+    fd.role = role;
+    fd.frame_abi = FrameAbi::for_static_arkts(is_static);
+
+    let mut full_param_tys = Vec::with_capacity(usize::from(!is_static) + explicit_param_tys.len());
+    if !is_static {
+        full_param_tys.push(Ty::Static(StaticTy::Reference(class_id)));
+    }
+    full_param_tys.extend(explicit_param_tys);
+
+    let mut param_vals = Vec::with_capacity(full_param_tys.len());
+    for (idx, pty) in full_param_tys.iter().enumerate() {
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(idx as u16),
+            ty: pty.clone(),
+        });
+        param_vals.push(vid);
+    }
+    fd.params = param_vals.clone();
+    fd.sig = Some(Signature {
+        return_ty,
+        param_tys: full_param_tys,
+    });
+    let is_bodyless = fd.is_bodyless();
+    m.functions.push(fd);
+    m.classes[class_id.index()].methods.push(fid);
+
+    let entry_bb = if is_bodyless {
+        None
+    } else {
+        Some(alloc_block(m, fid))
+    };
+    (fid, param_vals, entry_bb)
+}
+
+fn alloc_block(m: &mut Module, fid: FuncId) -> BlockId {
+    let bid = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(fid).expect("func").blocks.push(bid);
+    bid
+}
+
+fn link_edge(m: &mut Module, from: BlockId, to: BlockId, kind: EdgeKind) {
+    m.block_mut(to)
+        .expect("block")
+        .preds
+        .push(Edge { from, kind });
+}
+
+fn emit_typed(m: &mut Module, b: BlockId, op: Op, ty: Ty) -> (InstId, ValueId) {
+    let iid = InstId::new(m.insts.len() as u32);
+    let vid = ValueId::new(m.values.len() as u32);
+    m.insts.push(Inst {
+        op,
+        result: Some(vid),
+        block: b,
+        loc: None,
+    });
+    m.values.push(Value {
+        def: ValueDef::Inst(iid),
+        ty,
+    });
+    m.block_mut(b).expect("block").insts.push(iid);
+    (iid, vid)
+}
+
+fn emit_no_res(m: &mut Module, b: BlockId, op: Op) -> InstId {
+    let iid = InstId::new(m.insts.len() as u32);
+    m.insts.push(Inst {
+        op,
+        result: None,
+        block: b,
+        loc: None,
+    });
+    m.block_mut(b).expect("block").insts.push(iid);
+    iid
+}
+
+fn emit_i32_const(m: &mut Module, b: BlockId, val: i32) -> ValueId {
+    let cid = m.consts.push(Const::Int32(val as u32));
+    emit_typed(m, b, Op::LoadConst(cid), Ty::Static(StaticTy::I32)).1
+}
+
+fn emit_string_const(m: &mut Module, b: BlockId, text: &str, str_cid: ClassId) -> ValueId {
+    let sym = m.sym.intern(text);
+    let cid = m.consts.push(Const::String(sym));
+    emit_typed(
+        m,
+        b,
+        Op::LoadConst(cid),
+        Ty::Static(StaticTy::Reference(str_cid)),
+    )
+    .1
+}
+
+fn assert_valid_ir(m: &Module, label: &str) {
+    let report = erek_ir::verify_module(m);
+    assert!(
+        report.is_ok(),
+        "{label} failed verify_module: {:?}",
+        report.errors
+    );
+}
+
+// ── 1. Virtual Dispatch PTA Narrowing, EtsCallByName, Param ABI & D5 Strong Update ──
+
+#[test]
+fn static_virtual_dispatch_pta_narrowing_and_d5_strong_update_sanitization() {
+    let mut m = new_static_module();
+    let glob_cid = add_static_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "pkg.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid = add_static_class(
+        &mut m,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    let src_cid = add_static_class(
+        &mut m,
+        "Lpkg/Source;",
+        "pkg.Source",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (read_secret_fid, _, _) = add_static_method(
+        &mut m,
+        src_cid,
+        "readSecret",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let audit_cid = add_static_class(
+        &mut m,
+        "Lpkg/Audit;",
+        "pkg.Audit",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let mut make_sink = |name: &str| -> FuncId {
+        add_static_method(
+            &mut m,
+            audit_cid,
+            name,
+            FunctionKind::Function,
+            Modifiers::PUBLIC
+                .union(Modifiers::STATIC)
+                .union(Modifiers::EXTERNAL),
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+            Some(void_ty.clone()),
+        )
+        .0
+    };
+    let sink_a_fid = make_sink("sinkA");
+    let sink_b_fid = make_sink("sinkB");
+    let sink_by_name_fid = make_sink("sinkByName");
+    let sink_sanitized_fid = make_sink("sinkSanitized");
+    let sink_clean_inst_fid = make_sink("sinkCleanInstance");
+    let sink_param_user_fid = make_sink("sinkParamUser");
+    let sink_param_this_fid = make_sink("sinkParamThis");
+
+    // Base class `Lpkg/Sender;` with virtual `send(this)`
+    let sender_cid = add_static_class(
+        &mut m,
+        "Lpkg/Sender;",
+        "pkg.Sender",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (base_send_fid, _, b_base_send) = add_static_method(
+        &mut m,
+        sender_cid,
+        "send",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    emit_no_res(&mut m, b_base_send.unwrap(), Op::Return { value: None });
+
+    // `ImplA extends Sender` with `payload: String`
+    let impl_a_cid = add_static_class(
+        &mut m,
+        "Lpkg/ImplA;",
+        "pkg.ImplA",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        Some(sender_cid),
+        Vec::new(),
+    );
+    let payload_field = add_static_field(&mut m, impl_a_cid, "payload", str_ty.clone(), false);
+    let (impl_a_ctor, a_ctor_params, b_a_ctor) = add_static_method(
+        &mut m,
+        impl_a_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_ac = b_a_ctor.unwrap();
+    emit_no_res(
+        &mut m,
+        b_ac,
+        Op::StoreField {
+            obj: a_ctor_params[0],
+            class: impl_a_cid,
+            field: payload_field,
+            val: a_ctor_params[1],
+        },
+    );
+    emit_no_res(&mut m, b_ac, Op::Return { value: None });
+
+    let (_impl_a_send, a_send_params, b_a_send) = add_static_method(
+        &mut m,
+        impl_a_cid,
+        "send",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_as = b_a_send.unwrap();
+    let (_, loaded_a) = emit_typed(
+        &mut m,
+        b_as,
+        Op::LoadField {
+            obj: a_send_params[0],
+            class: impl_a_cid,
+            field: payload_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_as,
+        Op::CallStatic {
+            callee: sink_a_fid,
+            args: Box::new([loaded_a]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_as, Op::Return { value: None });
+
+    let (_impl_a_deliver, a_deliv_params, b_a_deliv) = add_static_method(
+        &mut m,
+        impl_a_cid,
+        "deliver",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_ad = b_a_deliv.unwrap();
+    let payload_sym = m.sym.intern("payload");
+    let (_, loaded_by_name) = emit_typed(
+        &mut m,
+        b_ad,
+        Op::EtsLoadByName {
+            obj: a_deliv_params[0],
+            field: payload_sym,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_ad,
+        Op::CallStatic {
+            callee: sink_by_name_fid,
+            args: Box::new([loaded_by_name]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_ad, Op::Return { value: None });
+
+    // Sibling `ImplB extends Sender` overriding `send(this)` -> `sinkB`
+    let impl_b_cid = add_static_class(
+        &mut m,
+        "Lpkg/ImplB;",
+        "pkg.ImplB",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        Some(sender_cid),
+        Vec::new(),
+    );
+    let b_field = add_static_field(&mut m, impl_b_cid, "payload", str_ty.clone(), false);
+    let (_impl_b_send, b_send_params, b_b_send) = add_static_method(
+        &mut m,
+        impl_b_cid,
+        "send",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_bs = b_b_send.unwrap();
+    let (_, loaded_b) = emit_typed(
+        &mut m,
+        b_bs,
+        Op::LoadField {
+            obj: b_send_params[0],
+            class: impl_b_cid,
+            field: b_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_bs,
+        Op::CallStatic {
+            callee: sink_b_fid,
+            args: Box::new([loaded_b]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_bs, Op::Return { value: None });
+
+    // Instance method `handleInput(this, userArg)` testing `SourceSpec::FunctionParams { params: Some([0]) }`
+    // where `params[0]` is `this` and `params[1]` is visible user formal `0` (`implicit_this = 1`).
+    let (_handle_fid, h_params, b_handle) = add_static_method(
+        &mut m,
+        impl_a_cid,
+        "handleInput",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_h = b_handle.unwrap();
+    let (_, this_payload) = emit_typed(
+        &mut m,
+        b_h,
+        Op::LoadField {
+            obj: h_params[0],
+            class: impl_a_cid,
+            field: payload_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_h,
+        Op::CallStatic {
+            callee: sink_param_this_fid,
+            args: Box::new([this_payload]),
+        },
+        void_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_h,
+        Op::CallStatic {
+            callee: sink_param_user_fid,
+            args: Box::new([h_params[1]]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_h, Op::Return { value: None });
+
+    // Single-execution module initializer `ETSGLOBAL.<cctor>()` (`FuncRole::ModuleInit`)
+    let (_, _, b_main_opt) = add_static_method(
+        &mut m,
+        glob_cid,
+        "<cctor>",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_main = b_main_opt.unwrap();
+    let (_, secret) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: read_secret_fid,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+
+    // 1) `a1 = new ImplA(secret)` upcast via `CheckCast` to `Sender`, dispatched via `CallVirt(Sender.send)`
+    //    and `EtsCallByName("deliver")`.
+    let (_, a1) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: impl_a_cid },
+        Ty::Static(StaticTy::Reference(impl_a_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: impl_a_ctor,
+            args: Box::new([a1, secret]),
+        },
+        void_ty.clone(),
+    );
+    let (_, a1_as_sender) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CheckCast {
+            val: a1,
+            target: sender_cid,
+            non_null: false,
+        },
+        Ty::Static(StaticTy::Reference(sender_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: base_send_fid,
+            receiver: a1_as_sender,
+            args: Box::new([]),
+        },
+        void_ty.clone(),
+    );
+    let clean_tag = emit_string_const(&mut m, b_main, "tag", str_cid);
+    let deliver_sym = m.sym.intern("deliver");
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsCallByName {
+            receiver: a1_as_sender,
+            method: deliver_sym,
+            args: Box::new([clean_tag]),
+        },
+        void_ty.clone(),
+    );
+
+    // 2) `a2 = new ImplA(secret); a2.payload = "clean"` (`D5` singleton strong-update overwrite!)
+    let (_, a2) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: impl_a_cid },
+        Ty::Static(StaticTy::Reference(impl_a_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: impl_a_ctor,
+            args: Box::new([a2, secret]),
+        },
+        void_ty.clone(),
+    );
+    let clean_str = emit_string_const(&mut m, b_main, "sanitized", str_cid);
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreField {
+            obj: a2,
+            class: impl_a_cid,
+            field: payload_field,
+            val: clean_str,
+        },
+    );
+    let (_, after_overwrite) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: a2,
+            class: impl_a_cid,
+            field: payload_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_sanitized_fid,
+            args: Box::new([after_overwrite]),
+        },
+        void_ty.clone(),
+    );
+
+    // 2b) `a2_aliased = new ImplA(secret); a2_cast = CheckCast(EtsNullCheck(Mov(a2_aliased)));`
+    //     `a2_cast.payload = "sanitized"` must strong-kill BOTH `Local(a2_aliased).payload`
+    //     and `Heap(Site { site: new_a2_aliased, weak: false }).payload` (`D5`)!
+    let impl_a_ref_ty = Ty::Static(StaticTy::Reference(impl_a_cid));
+    let (_, a2_aliased) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: impl_a_cid },
+        impl_a_ref_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: impl_a_ctor,
+            args: Box::new([a2_aliased, secret]),
+        },
+        void_ty.clone(),
+    );
+    let (_, a2_mov) = emit_typed(
+        &mut m,
+        b_main,
+        Op::Mov { src: a2_aliased },
+        impl_a_ref_ty.clone(),
+    );
+    emit_no_res(&mut m, b_main, Op::EtsNullCheck { val: a2_mov });
+    let (_, a2_cast) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CheckCast {
+            val: a2_mov,
+            target: impl_a_cid,
+            non_null: true,
+        },
+        impl_a_ref_ty,
+    );
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreField {
+            obj: a2_cast,
+            class: impl_a_cid,
+            field: payload_field,
+            val: clean_str,
+        },
+    );
+    let (_, after_alias_on_orig) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: a2_aliased,
+            class: impl_a_cid,
+            field: payload_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_sanitized_fid,
+            args: Box::new([after_alias_on_orig]),
+        },
+        void_ty.clone(),
+    );
+    let (_, after_alias_on_cast) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: a2_cast,
+            class: impl_a_cid,
+            field: payload_field,
+        },
+        str_ty,
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_sanitized_fid,
+            args: Box::new([after_alias_on_cast]),
+        },
+        void_ty.clone(),
+    );
+
+    // 3) `a3 = new ImplA("clean")` must NOT receive cross-instance constructor taint from `a1`/`a2`!
+    let (_, a3) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: impl_a_cid },
+        Ty::Static(StaticTy::Reference(impl_a_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: impl_a_ctor,
+            args: Box::new([a3, clean_str]),
+        },
+        void_ty.clone(),
+    );
+    let (_, clean_inst_payload) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: a3,
+            class: impl_a_cid,
+            field: payload_field,
+        },
+        Ty::Static(StaticTy::Reference(str_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_clean_inst_fid,
+            args: Box::new([clean_inst_payload]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+    assert_valid_ir(&m, "virtual dispatch & D5 strong update module");
+
+    for rung in [1u8, 2u8] {
+        let cfg = TaintConfig {
+            sources: vec![
+                SourceSpec::CallReturn {
+                    name: "pkg.Source.readSecret".to_owned(),
+                },
+                SourceSpec::FunctionParams {
+                    name: "pkg.ImplA.handleInput".to_owned(),
+                    params: Some(vec![0]),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkA".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkB".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkByName".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkSanitized".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkCleanInstance".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkParamUser".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkParamThis".to_owned(),
+                },
+            ],
+            alias_rung: rung,
+            seed_all_functions: true,
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&m, &cfg);
+        let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+        assert!(
+            hit_sinks.contains(&"pkg.Audit.sinkA"),
+            "rung {rung}: ImplA::send must receive taint via CallVirt: {hit_sinks:?}"
+        );
+        assert!(
+            hit_sinks.contains(&"pkg.Audit.sinkByName"),
+            "rung {rung}: ImplA::deliver must receive taint via EtsCallByName: {hit_sinks:?}"
+        );
+        assert!(
+            hit_sinks.contains(&"pkg.Audit.sinkParamUser"),
+            "rung {rung}: visible user formal 0 (params[1]) must be seeded on instance method: {hit_sinks:?}"
+        );
+        assert!(
+            !hit_sinks.contains(&"pkg.Audit.sinkB"),
+            "rung {rung}: sibling ImplB::send must NOT receive ImplA receiver taint: {hit_sinks:?}"
+        );
+        assert!(
+            !hit_sinks.contains(&"pkg.Audit.sinkSanitized"),
+            "rung {rung}: D5 singleton StoreField overwrite must sanitize a2.payload: {hit_sinks:?}"
+        );
+        assert!(
+            !hit_sinks.contains(&"pkg.Audit.sinkCleanInstance"),
+            "rung {rung}: clean new ImplA(clean) instance must NOT be polluted by sibling ctor call: {hit_sinks:?}"
+        );
+        assert!(
+            !hit_sinks.contains(&"pkg.Audit.sinkParamThis"),
+            "rung {rung}: FunctionParams([0]) must NOT seed implicit `this` (params[0]): {hit_sinks:?}"
+        );
+    }
+}
+
+// ── 2. Static Fields, Typed Arrays, Casts/NullCheck/Async, & Negative Controls ──
+
+#[test]
+fn static_fields_typed_arrays_casts_async_and_scalar_negative_controls() {
+    let mut m = new_static_module();
+    let glob_cid = add_static_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "pkg.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid = add_static_class(
+        &mut m,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+    let bool_ty = Ty::Static(StaticTy::U1);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let src_cid = add_static_class(
+        &mut m,
+        "Lpkg/Source;",
+        "pkg.Source",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (src_str_fid, _, _) = add_static_method(
+        &mut m,
+        src_cid,
+        "secretToken",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let (src_len_fid, _, _) = add_static_method(
+        &mut m,
+        src_cid,
+        "taintedLen",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(i32_ty.clone()),
+    );
+
+    let audit_cid = add_static_class(
+        &mut m,
+        "Lpkg/Audit;",
+        "pkg.Audit",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let mut make_sink = |name: &str, arg_ty: Ty| -> FuncId {
+        add_static_method(
+            &mut m,
+            audit_cid,
+            name,
+            FunctionKind::Function,
+            Modifiers::PUBLIC
+                .union(Modifiers::STATIC)
+                .union(Modifiers::EXTERNAL),
+            FuncRole::Normal,
+            vec![arg_ty],
+            Some(void_ty.clone()),
+        )
+        .0
+    };
+    let sink_static_tok = make_sink("sinkStaticTok", str_ty.clone());
+    let sink_static_safe = make_sink("sinkStaticSafe", str_ty.clone());
+    let sink_arr_tok = make_sink("sinkArrTok", str_ty.clone());
+    let sink_arr_safe = make_sink("sinkArrSafe", str_ty.clone());
+    let sink_tainted_len_arr = make_sink("sinkTaintedLenArr", str_ty.clone());
+    let sink_cast_async_tok = make_sink("sinkCastAsyncTok", str_ty.clone());
+    let sink_cast_async_safe = make_sink("sinkCastAsyncSafe", str_ty.clone());
+    let sink_caught_reject = make_sink("sinkCaughtReject", str_ty.clone());
+    let sink_neg_bool = make_sink("sinkNegBool", bool_ty.clone());
+    let sink_neg_i32 = make_sink("sinkNegI32", i32_ty.clone());
+    let sink_neg_typeof = make_sink("sinkNegTypeof", str_ty.clone());
+
+    // Carrier class `Lpkg/Credential;` with `.token` and `.safe`
+    let cred_base_cid = add_static_class(
+        &mut m,
+        "Lpkg/CredBase;",
+        "pkg.CredBase",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let cred_cid = add_static_class(
+        &mut m,
+        "Lpkg/Credential;",
+        "pkg.Credential",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        Some(cred_base_cid),
+        Vec::new(),
+    );
+    let cred_ty = Ty::Static(StaticTy::Reference(cred_cid));
+    let tok_field = add_static_field(&mut m, cred_cid, "token", str_ty.clone(), false);
+    let safe_field = add_static_field(&mut m, cred_cid, "safe", str_ty.clone(), false);
+
+    // Static field holder hierarchy: `BaseHolder` declares `static current: Credential`,
+    // `SubHolder extends BaseHolder`, plus an `EXTERNAL` duplicate stub of `BaseHolder`!
+    let base_holder_cid = add_static_class(
+        &mut m,
+        "Lpkg/BaseHolder;",
+        "pkg.BaseHolder",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let _base_static_field =
+        add_static_field(&mut m, base_holder_cid, "current", cred_ty.clone(), true);
+    let sub_holder_cid = add_static_class(
+        &mut m,
+        "Lpkg/SubHolder;",
+        "pkg.SubHolder",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        Some(base_holder_cid),
+        Vec::new(),
+    );
+    let sub_inherited_field =
+        add_static_field(&mut m, sub_holder_cid, "current", cred_ty.clone(), true);
+    let ext_holder_stub = add_static_class(
+        &mut m,
+        "Lpkg/BaseHolder;",
+        "pkg.BaseHolder",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let ext_stub_field =
+        add_static_field(&mut m, ext_holder_stub, "current", cred_ty.clone(), true);
+
+    // `<cctor>` on `BaseHolder` initializes `SubHolder.current` with a tainted `Credential`!
+    let (_, _, b_cctor_opt) = add_static_method(
+        &mut m,
+        base_holder_cid,
+        "<cctor>",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ClassStaticInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_cctor = b_cctor_opt.unwrap();
+    let (_, cctor_sec) = emit_typed(
+        &mut m,
+        b_cctor,
+        Op::CallStatic {
+            callee: src_str_fid,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let clean_cctor = emit_string_const(&mut m, b_cctor, "public", str_cid);
+    let (_, cred_obj) = emit_typed(
+        &mut m,
+        b_cctor,
+        Op::NewObject { class: cred_cid },
+        cred_ty.clone(),
+    );
+    emit_no_res(
+        &mut m,
+        b_cctor,
+        Op::StoreField {
+            obj: cred_obj,
+            class: cred_cid,
+            field: tok_field,
+            val: cctor_sec,
+        },
+    );
+    emit_no_res(
+        &mut m,
+        b_cctor,
+        Op::StoreField {
+            obj: cred_obj,
+            class: cred_cid,
+            field: safe_field,
+            val: clean_cctor,
+        },
+    );
+    emit_no_res(
+        &mut m,
+        b_cctor,
+        Op::StoreStaticField {
+            class: sub_holder_cid,
+            field: sub_inherited_field,
+            val: cred_obj,
+        },
+    );
+    emit_no_res(&mut m, b_cctor, Op::Return { value: None });
+
+    // Helper function reading `LoadStaticField` via duplicate `EXTERNAL` stub `ext_holder_stub`
+    let (read_static_helper, _, b_rsh_opt) = add_static_method(
+        &mut m,
+        glob_cid,
+        "readStaticState",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_rsh = b_rsh_opt.unwrap();
+    let (_, loaded_cred_stub) = emit_typed(
+        &mut m,
+        b_rsh,
+        Op::LoadStaticField {
+            class: ext_holder_stub,
+            field: ext_stub_field,
+        },
+        cred_ty.clone(),
+    );
+    let (_, st_tok) = emit_typed(
+        &mut m,
+        b_rsh,
+        Op::LoadField {
+            obj: loaded_cred_stub,
+            class: cred_cid,
+            field: tok_field,
+        },
+        str_ty.clone(),
+    );
+    let (_, st_safe) = emit_typed(
+        &mut m,
+        b_rsh,
+        Op::LoadField {
+            obj: loaded_cred_stub,
+            class: cred_cid,
+            field: safe_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_rsh,
+        Op::CallStatic {
+            callee: sink_static_tok,
+            args: Box::new([st_tok]),
+        },
+        void_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_rsh,
+        Op::CallStatic {
+            callee: sink_static_safe,
+            args: Box::new([st_safe]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_rsh, Op::Return { value: None });
+
+    // Main entrypoint exercising arrays, casts, null checks, async ops, try/catch Reject, and scalar queries
+    let (main_fid, _, b_main_opt) = add_static_method(
+        &mut m,
+        glob_cid,
+        "main",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_main = b_main_opt.unwrap();
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: read_static_helper,
+            args: Box::new([]),
+        },
+        void_ty.clone(),
+    );
+
+    let (_, sec) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: src_str_fid,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let clean = emit_string_const(&mut m, b_main, "clean_val", str_cid);
+    let idx0 = emit_i32_const(&mut m, b_main, 0);
+
+    // Negative control A: `NewArray` with TAINTED `len` storing clean element must NOT taint elements!
+    let (_, tainted_len) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: src_len_fid,
+            args: Box::new([]),
+        },
+        i32_ty.clone(),
+    );
+    let arr_str_cid = add_static_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "std.core.String[]",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let arr_str_ty = Ty::Static(StaticTy::Reference(arr_str_cid));
+    let (_, arr_clean) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewArray {
+            array_class: arr_str_cid,
+            len: tainted_len,
+        },
+        arr_str_ty,
+    );
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreElem {
+            elem_ty: StaticElemTy::Ref,
+            arr: arr_clean,
+            idx: idx0,
+            val: clean,
+        },
+    );
+    let (_, elem_from_tainted_len) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadElem {
+            elem_ty: StaticElemTy::Ref,
+            arr: arr_clean,
+            idx: idx0,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_tainted_len_arr,
+            args: Box::new([elem_from_tainted_len]),
+        },
+        void_ty.clone(),
+    );
+
+    // Typed array `Credential[]`: `StoreElem` + `LoadElem` preserves `.token` vs `.safe` field chain!
+    let arr_cred_cid = add_static_class(
+        &mut m,
+        "[Lpkg/Credential;",
+        "pkg.Credential[]",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let arr_cred_ty = Ty::Static(StaticTy::Reference(arr_cred_cid));
+    let len1 = emit_i32_const(&mut m, b_main, 1);
+    let (_, item) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: cred_cid },
+        cred_ty.clone(),
+    );
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreField {
+            obj: item,
+            class: cred_cid,
+            field: tok_field,
+            val: sec,
+        },
+    );
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreField {
+            obj: item,
+            class: cred_cid,
+            field: safe_field,
+            val: clean,
+        },
+    );
+    let (_, cred_arr) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewArray {
+            array_class: arr_cred_cid,
+            len: len1,
+        },
+        arr_cred_ty,
+    );
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreElem {
+            elem_ty: StaticElemTy::Ref,
+            arr: cred_arr,
+            idx: idx0,
+            val: item,
+        },
+    );
+    let (_, loaded_elem) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadElem {
+            elem_ty: StaticElemTy::Ref,
+            arr: cred_arr,
+            idx: idx0,
+        },
+        cred_ty.clone(),
+    );
+    let (_, arr_tok) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: loaded_elem,
+            class: cred_cid,
+            field: tok_field,
+        },
+        str_ty.clone(),
+    );
+    let (_, arr_safe) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: loaded_elem,
+            class: cred_cid,
+            field: safe_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_arr_tok,
+            args: Box::new([arr_tok]),
+        },
+        void_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_arr_safe,
+            args: Box::new([arr_safe]),
+        },
+        void_ty.clone(),
+    );
+
+    // `CheckCast` + `EtsNullCheck` + `EtsAsyncOp(Resolve -> Await)` preserve `.token` field chain!
+    emit_no_res(&mut m, b_main, Op::EtsNullCheck { val: loaded_elem });
+    let (_, casted_base) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CheckCast {
+            val: loaded_elem,
+            target: cred_base_cid,
+            non_null: false,
+        },
+        Ty::Static(StaticTy::Reference(cred_base_cid)),
+    );
+    let (_, casted_back) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CheckCast {
+            val: casted_base,
+            target: cred_cid,
+            non_null: false,
+        },
+        cred_ty.clone(),
+    );
+    let (_, resolved_async) = emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsAsyncOp {
+            kind: EtsAsyncKind::Resolve,
+            arg: Some(casted_back),
+        },
+        cred_ty.clone(),
+    );
+    let (_, awaited_cred) = emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsAsyncOp {
+            kind: EtsAsyncKind::Await,
+            arg: Some(resolved_async),
+        },
+        cred_ty,
+    );
+    let (_, ca_tok) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: awaited_cred,
+            class: cred_cid,
+            field: tok_field,
+        },
+        str_ty.clone(),
+    );
+    let (_, ca_safe) = emit_typed(
+        &mut m,
+        b_main,
+        Op::LoadField {
+            obj: awaited_cred,
+            class: cred_cid,
+            field: safe_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_cast_async_tok,
+            args: Box::new([ca_tok]),
+        },
+        void_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_cast_async_safe,
+            args: Box::new([ca_safe]),
+        },
+        void_ty.clone(),
+    );
+
+    // Negative controls B: `StaticInstanceOf`, `EtsTypeOf`, `EtsEquals`, `EtsIsTrue`,
+    // `EtsIsNullValue`, `ArrayLen`, `StaticCompare`, `StaticBinary(Cmp)` MUST NOT leak taint!
+    let (_, is_inst) = emit_typed(
+        &mut m,
+        b_main,
+        Op::StaticInstanceOf {
+            val: item,
+            target: cred_cid,
+        },
+        bool_ty.clone(),
+    );
+    let (_, eq_res) = emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsEquals {
+            strict: true,
+            lhs: sec,
+            rhs: clean,
+        },
+        bool_ty.clone(),
+    );
+    let (_, is_null) = emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsIsNullValue { val: sec },
+        bool_ty.clone(),
+    );
+    let (_, is_true) = emit_typed(&mut m, b_main, Op::EtsIsTrue { val: sec }, bool_ty.clone());
+    let (_, cmp_res) = emit_typed(
+        &mut m,
+        b_main,
+        Op::StaticCompare {
+            ty: StaticCmpTy::I32,
+            op: StaticCmpOp::Eq,
+            lhs: tainted_len,
+            rhs: idx0,
+        },
+        bool_ty,
+    );
+    for bv in [is_inst, eq_res, is_null, is_true, cmp_res] {
+        emit_typed(
+            &mut m,
+            b_main,
+            Op::CallStatic {
+                callee: sink_neg_bool,
+                args: Box::new([bv]),
+            },
+            void_ty.clone(),
+        );
+    }
+    let (_, arr_len_v) = emit_typed(
+        &mut m,
+        b_main,
+        Op::ArrayLen { arr: cred_arr },
+        i32_ty.clone(),
+    );
+    let (_, three_way) = emit_typed(
+        &mut m,
+        b_main,
+        Op::StaticBinary {
+            ty: StaticScalarTy::I32,
+            op: StaticBinOp::Cmp,
+            lhs: tainted_len,
+            rhs: idx0,
+        },
+        i32_ty,
+    );
+    for iv in [arr_len_v, three_way] {
+        emit_typed(
+            &mut m,
+            b_main,
+            Op::CallStatic {
+                callee: sink_neg_i32,
+                args: Box::new([iv]),
+            },
+            void_ty.clone(),
+        );
+    }
+    let (_, typeof_v) = emit_typed(&mut m, b_main, Op::EtsTypeOf { val: sec }, str_ty.clone());
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_neg_typeof,
+            args: Box::new([typeof_v]),
+        },
+        void_ty.clone(),
+    );
+
+    // Protected `TryRegion` catching `EtsAsyncOp(Reject, Some(sec))`!
+    let b_try = alloc_block(&mut m, main_fid);
+    let b_catch = alloc_block(&mut m, main_fid);
+    let b_done = alloc_block(&mut m, main_fid);
+    emit_no_res(&mut m, b_main, Op::Branch { dest: b_try });
+    link_edge(&mut m, b_main, b_try, EdgeKind::Normal);
+
+    emit_typed(
+        &mut m,
+        b_try,
+        Op::EtsAsyncOp {
+            kind: EtsAsyncKind::Reject,
+            arg: Some(sec),
+        },
+        str_ty.clone(),
+    );
+    emit_no_res(&mut m, b_try, Op::Branch { dest: b_done });
+    link_edge(&mut m, b_try, b_done, EdgeKind::Normal);
+    link_edge(&mut m, b_try, b_catch, EdgeKind::Exceptional);
+
+    let exc_val = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::ExceptionParam(b_catch),
+        ty: str_ty,
+    });
+    m.func_mut(main_fid).unwrap().try_regions.push(TryRegion {
+        protected: vec![b_try],
+        catches: vec![Catch {
+            type_class: None,
+            handler: b_catch,
+            exception: exc_val,
+        }],
+    });
+    emit_typed(
+        &mut m,
+        b_catch,
+        Op::CallStatic {
+            callee: sink_caught_reject,
+            args: Box::new([exc_val]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut m, b_catch, Op::Branch { dest: b_done });
+    link_edge(&mut m, b_catch, b_done, EdgeKind::Normal);
+    emit_no_res(&mut m, b_done, Op::Return { value: None });
+
+    assert_valid_ir(
+        &m,
+        "static fields, arrays, casts, async, & negative controls",
+    );
+
+    for rung in [0u8, 1u8, 2u8] {
+        let cfg = TaintConfig {
+            sources: vec![
+                SourceSpec::CallReturn {
+                    name: "pkg.Source.secretToken".to_owned(),
+                },
+                SourceSpec::CallReturn {
+                    name: "pkg.Source.taintedLen".to_owned(),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkStaticTok".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkStaticSafe".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkArrTok".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkArrSafe".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkTaintedLenArr".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkCastAsyncTok".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkCastAsyncSafe".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkCaughtReject".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkNegBool".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkNegI32".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkNegTypeof".to_owned(),
+                },
+            ],
+            alias_rung: rung,
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&m, &cfg);
+        let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+        for expected in [
+            "pkg.Audit.sinkStaticTok",
+            "pkg.Audit.sinkArrTok",
+            "pkg.Audit.sinkCastAsyncTok",
+            "pkg.Audit.sinkCaughtReject",
+        ] {
+            assert!(
+                hit_sinks.contains(&expected),
+                "rung {rung}: expected hit on {expected}, got {hit_sinks:?}"
+            );
+        }
+        for forbidden in [
+            "pkg.Audit.sinkStaticSafe",
+            "pkg.Audit.sinkArrSafe",
+            "pkg.Audit.sinkTaintedLenArr",
+            "pkg.Audit.sinkCastAsyncSafe",
+            "pkg.Audit.sinkNegBool",
+            "pkg.Audit.sinkNegI32",
+            "pkg.Audit.sinkNegTypeof",
+        ] {
+            assert!(
+                !hit_sinks.contains(&forbidden),
+                "rung {rung}: unexpected false-positive leak on {forbidden}: {hit_sinks:?}"
+            );
+        }
+    }
+}
+
+// ── 3. Static Stdlib Summaries (`StringBuilder`, `String`, `JSON`, `Promise.then`) & Lambda Captures ──
+
+#[test]
+fn static_stdlib_summaries_and_lambda_closure_callback_gaps() {
+    let mut m = new_static_module();
+    let glob_cid = add_static_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "pkg.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid = add_static_class(
+        &mut m,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let sb_cid = add_static_class(
+        &mut m,
+        "Lstd/core/StringBuilder;",
+        "std.core.StringBuilder",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let json_cid = add_static_class(
+        &mut m,
+        "Lescompat/JSON;",
+        "escompat.JSON",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let prom_cid = add_static_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "std.core.Promise",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let sb_ty = Ty::Static(StaticTy::Reference(sb_cid));
+    let prom_ty = Ty::Static(StaticTy::Reference(prom_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    // External stdlib declarations
+    let (sb_ctor0, _, _) = add_static_method(
+        &mut m,
+        sb_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let (sb_ctor1, _, _) = add_static_method(
+        &mut m,
+        sb_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (sb_append, _, _) = add_static_method(
+        &mut m,
+        sb_cid,
+        "append",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(sb_ty.clone()),
+    );
+    let (sb_to_string, _, _) = add_static_method(
+        &mut m,
+        sb_cid,
+        "toString",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let (str_concat, _, _) = add_static_method(
+        &mut m,
+        str_cid,
+        "concat",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(str_ty.clone()),
+    );
+    let (json_stringify, _, _) = add_static_method(
+        &mut m,
+        json_cid,
+        "stringify",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(str_ty.clone()),
+    );
+    let (json_parse, _, _) = add_static_method(
+        &mut m,
+        json_cid,
+        "parse",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(str_ty.clone()),
+    );
+
+    // Static lambda class `Lpkg/ThenLambda;` with captured field `captured: String` and `invoke(this, payload)`
+    let lambda_cid = add_static_class(
+        &mut m,
+        "Lpkg/ThenLambda;",
+        "pkg.ThenLambda",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let lambda_ty = Ty::Static(StaticTy::Reference(lambda_cid));
+    let cap_field = add_static_field(&mut m, lambda_cid, "captured", str_ty.clone(), false);
+
+    let (prom_then, _, _) = add_static_method(
+        &mut m,
+        prom_cid,
+        "then",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![lambda_ty.clone()],
+        Some(prom_ty.clone()),
+    );
+
+    // Sources & sinks
+    let src_cid = add_static_class(
+        &mut m,
+        "Lpkg/Source;",
+        "pkg.Source",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (src_secret_fid, _, _) = add_static_method(
+        &mut m,
+        src_cid,
+        "readSecret",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let (src_promise_fid, _, _) = add_static_method(
+        &mut m,
+        src_cid,
+        "fetchPromise",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(prom_ty.clone()),
+    );
+
+    let audit_cid = add_static_class(
+        &mut m,
+        "Lpkg/Audit;",
+        "pkg.Audit",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let mut make_sink = |name: &str, arg_ty: Ty| -> FuncId {
+        add_static_method(
+            &mut m,
+            audit_cid,
+            name,
+            FunctionKind::Function,
+            Modifiers::PUBLIC
+                .union(Modifiers::STATIC)
+                .union(Modifiers::EXTERNAL),
+            FuncRole::Normal,
+            vec![arg_ty],
+            Some(void_ty.clone()),
+        )
+        .0
+    };
+    let sink_sb_append = make_sink("sinkSbAppend", str_ty.clone());
+    let sink_sb_ctor = make_sink("sinkSbCtor", str_ty.clone());
+    let sink_lambda_cap = make_sink("sinkLambdaCaptured", str_ty.clone());
+    let sink_lambda_payload = make_sink("sinkLambdaPayload", str_ty.clone());
+    let sink_promise_chain = make_sink("sinkPromiseChained", prom_ty.clone());
+
+    // `ThenLambda.<ctor>(this, cap)` and `ThenLambda.invoke(this, payload)`
+    let (lam_ctor, lc_params, b_lc_opt) = add_static_method(
+        &mut m,
+        lambda_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_lc = b_lc_opt.unwrap();
+    emit_no_res(
+        &mut m,
+        b_lc,
+        Op::StoreField {
+            obj: lc_params[0],
+            class: lambda_cid,
+            field: cap_field,
+            val: lc_params[1],
+        },
+    );
+    emit_no_res(&mut m, b_lc, Op::Return { value: None });
+
+    let (_lam_invoke, li_params, b_li_opt) = add_static_method(
+        &mut m,
+        lambda_cid,
+        "invoke",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(str_ty.clone()),
+    );
+    let b_li = b_li_opt.unwrap();
+    let (_, cap_loaded) = emit_typed(
+        &mut m,
+        b_li,
+        Op::LoadField {
+            obj: li_params[0],
+            class: lambda_cid,
+            field: cap_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_li,
+        Op::CallStatic {
+            callee: sink_lambda_cap,
+            args: Box::new([cap_loaded]),
+        },
+        void_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_li,
+        Op::CallStatic {
+            callee: sink_lambda_payload,
+            args: Box::new([li_params[1]]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(
+        &mut m,
+        b_li,
+        Op::Return {
+            value: Some(li_params[1]),
+        },
+    );
+
+    // `ETSGLOBAL.main()`
+    let (_, _, b_main_opt) = add_static_method(
+        &mut m,
+        glob_cid,
+        "main",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_main = b_main_opt.unwrap();
+    let (_, secret) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: src_secret_fid,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let prefix = emit_string_const(&mut m, b_main, "hdr:", str_cid);
+
+    // Flow A: `sb = new StringBuilder(); sb.append(secret); s = prefix.concat(sb.toString()); JSON.parse(JSON.stringify(s))`
+    let (_, sb1) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: sb_cid },
+        sb_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sb_ctor0,
+            args: Box::new([sb1]),
+        },
+        void_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: sb_append,
+            receiver: sb1,
+            args: Box::new([secret]),
+        },
+        sb_ty.clone(),
+    );
+    let (_, sb1_str) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: sb_to_string,
+            receiver: sb1,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let (_, cat_str) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: str_concat,
+            receiver: prefix,
+            args: Box::new([sb1_str]),
+        },
+        str_ty.clone(),
+    );
+    let (_, json_s) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: json_stringify,
+            args: Box::new([cat_str]),
+        },
+        str_ty.clone(),
+    );
+    let (_, parsed_s) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: json_parse,
+            args: Box::new([json_s]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_sb_append,
+            args: Box::new([parsed_s]),
+        },
+        void_ty.clone(),
+    );
+
+    // Flow B: `sb2 = new StringBuilder(secret); sb2.toString()`
+    let (_, sb2) = emit_typed(&mut m, b_main, Op::NewObject { class: sb_cid }, sb_ty);
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sb_ctor1,
+            args: Box::new([sb2, secret]),
+        },
+        void_ty.clone(),
+    );
+    let (_, sb2_str) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: sb_to_string,
+            receiver: sb2,
+            args: Box::new([]),
+        },
+        str_ty,
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_sb_ctor,
+            args: Box::new([sb2_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // Flow C: `prom = Source.fetchPromise(); lam = new ThenLambda(secret); prom2 = prom.then(lam)`
+    let (_, prom) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: src_promise_fid,
+            args: Box::new([]),
+        },
+        prom_ty.clone(),
+    );
+    let (_, lam) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: lambda_cid },
+        lambda_ty,
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: lam_ctor,
+            args: Box::new([lam, secret]),
+        },
+        void_ty.clone(),
+    );
+    let (_, prom2) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: prom_then,
+            receiver: prom,
+            args: Box::new([lam]),
+        },
+        prom_ty,
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: sink_promise_chain,
+            args: Box::new([prom2]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+    assert_valid_ir(&m, "static stdlib summaries & lambda callback gap");
+
+    for rung in [0u8, 1u8, 2u8] {
+        let cfg = TaintConfig {
+            sources: vec![
+                SourceSpec::CallReturn {
+                    name: "pkg.Source.readSecret".to_owned(),
+                },
+                SourceSpec::CallReturn {
+                    name: "pkg.Source.fetchPromise".to_owned(),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkSbAppend".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkSbCtor".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkLambdaCaptured".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkLambdaPayload".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.Audit.sinkPromiseChained".to_owned(),
+                },
+            ],
+            alias_rung: rung,
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&m, &cfg);
+        let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+        for expected in [
+            "pkg.Audit.sinkSbAppend",
+            "pkg.Audit.sinkSbCtor",
+            "pkg.Audit.sinkLambdaCaptured",
+            "pkg.Audit.sinkLambdaPayload",
+            "pkg.Audit.sinkPromiseChained",
+        ] {
+            assert!(
+                hit_sinks.contains(&expected),
+                "rung {rung}: missing expected stdlib/lambda hit {expected}; got {hit_sinks:?}"
+            );
+        }
+    }
+}
+
+// ── 4. Cross-Dialect `Dialect::DynamicEcma` <-> `Dialect::StaticArkTS` Propagation ──
+
+#[test]
+fn cross_dialect_dynamic_ecma_and_static_methods_propagate_bidirectionally() {
+    let mut m_dyn = Module::with_dialect(Dialect::DynamicEcma);
+    let dyn_glob_desc = m_dyn.sym.intern("Ldyn/Entry;");
+    let dyn_glob_name = m_dyn.sym.intern("dyn.Entry");
+    let mut dyn_cls = ClassData::new(dyn_glob_desc, dyn_glob_name);
+    dyn_cls.role = ClassRole::ModuleRecord;
+    m_dyn.classes.push(dyn_cls);
+
+    // Dynamic helper `dynTransform(func, newTarget, this, x)` (`FrameAbi::DYNAMIC_DEFAULT` = `ARCH_3`, 3 hidden slots!)
+    let dyn_helper_sym = m_dyn.sym.intern("dynTransform");
+    let mut dyn_helper_fd =
+        FunctionData::new(ClassId::new(0), dyn_helper_sym, FunctionKind::Function);
+    for idx in 0..4u16 {
+        let pv = ValueId::new(m_dyn.values.len() as u32);
+        m_dyn.values.push(Value {
+            def: ValueDef::Param(idx),
+            ty: Ty::Any,
+        });
+        dyn_helper_fd.params.push(pv);
+    }
+    let dyn_x = dyn_helper_fd.params[3];
+    let dyn_helper_fid = FuncId::new(m_dyn.functions.len() as u32);
+    m_dyn.functions.push(dyn_helper_fd);
+    m_dyn.classes[0].methods.push(dyn_helper_fid);
+    let b_dh = alloc_block(&mut m_dyn, dyn_helper_fid);
+    emit_no_res(&mut m_dyn, b_dh, Op::Return { value: Some(dyn_x) });
+
+    // Dynamic entry `dynMain(func, newTarget, this)`
+    let dyn_main_sym = m_dyn.sym.intern("dynMain");
+    let mut dyn_main_fd = FunctionData::new(ClassId::new(0), dyn_main_sym, FunctionKind::Function);
+    dyn_main_fd.role = FuncRole::ModuleInit;
+    for idx in 0..3u16 {
+        let pv = ValueId::new(m_dyn.values.len() as u32);
+        m_dyn.values.push(Value {
+            def: ValueDef::Param(idx),
+            ty: Ty::Any,
+        });
+        dyn_main_fd.params.push(pv);
+    }
+    let dyn_main_fid = FuncId::new(m_dyn.functions.len() as u32);
+    m_dyn.functions.push(dyn_main_fd);
+    m_dyn.classes[0].methods.push(dyn_main_fid);
+    let b_dm = alloc_block(&mut m_dyn, dyn_main_fid);
+    emit_no_res(&mut m_dyn, b_dm, Op::Return { value: None });
+    assert_valid_ir(&m_dyn, "standalone dynamic module");
+
+    // Static module
+    let mut m_stat = new_static_module();
+    let stat_glob = add_static_class(
+        &mut m_stat,
+        "Lpkg/ETSGLOBAL;",
+        "pkg.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid_local = add_static_class(
+        &mut m_stat,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let str_ty_local = Ty::Static(StaticTy::Reference(str_cid_local));
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    // Static function `staticEcho(arg0)` (`FrameSlots::NONE`, `implicit_this = 0`)
+    let (_stat_echo_local, se_params, b_se) = add_static_method(
+        &mut m_stat,
+        stat_glob,
+        "staticEcho",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::Normal,
+        vec![str_ty_local.clone()],
+        Some(str_ty_local.clone()),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_se.unwrap(),
+        Op::Return {
+            value: Some(se_params[0]),
+        },
+    );
+
+    // Static instance method `Box.unwrapWith(this, suffix)` (`FrameSlots::NONE`, `params[0] == this`, `params[1] == suffix`)
+    let box_cid_local = add_static_class(
+        &mut m_stat,
+        "Lpkg/Box;",
+        "pkg.Box",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (_box_unwrap_local, bu_params, b_bu) = add_static_method(
+        &mut m_stat,
+        box_cid_local,
+        "unwrapWith",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty_local.clone()],
+        Some(str_ty_local),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_bu.unwrap(),
+        Op::Return {
+            value: Some(bu_params[1]),
+        },
+    );
+
+    let (_stat_entry_local, _, b_st_entry) = add_static_method(
+        &mut m_stat,
+        stat_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty),
+    );
+    emit_no_res(&mut m_stat, b_st_entry.unwrap(), Op::Return { value: None });
+    assert_valid_ir(&m_stat, "standalone static module");
+
+    let mut merged = merge_ir_modules(&[("dyn_entry", &m_dyn), ("stat_pkg", &m_stat)]);
+    assert_valid_ir(&merged, "initial merged module");
+
+    let f_dyn_transform = FuncId::new(0);
+    let f_dyn_main = FuncId::new(1);
+    let f_stat_echo = FuncId::new(2);
+    let f_box_unwrap = FuncId::new(3);
+    let f_stat_cctor = FuncId::new(4);
+    let merged_str_cid = ClassId::new(2);
+    let merged_box_cid = ClassId::new(3);
+    let merged_str_ty = Ty::Static(StaticTy::Reference(merged_str_cid));
+    let merged_void_ty = Ty::Static(StaticTy::Void);
+
+    let ext_io_cid = add_static_class(
+        &mut merged,
+        "Lpkg/BridgeIo;",
+        "pkg.BridgeIo",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (f_stat_src, _, _) = add_static_method(
+        &mut merged,
+        ext_io_cid,
+        "staticSource",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(merged_str_ty.clone()),
+    );
+    let (f_stat_sink, _, _) = add_static_method(
+        &mut merged,
+        ext_io_cid,
+        "sinkFromDynamic",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![merged_str_ty.clone()],
+        Some(merged_void_ty.clone()),
+    );
+
+    // Direction A (`DynamicEcma -> StaticArkTS -> DynamicEcma`):
+    let b_dyn_entry = merged.func(f_dyn_main).unwrap().blocks[0];
+    merged.block_mut(b_dyn_entry).unwrap().insts.clear();
+    let dyn_sec_sym = merged.sym.intern("DYN_SECRET");
+    let (_, v_dyn_sec) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::TryGetGlobal {
+            name: dyn_sec_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let echo_key_sym = merged.sym.intern("echo");
+    let unwrap_key_sym = merged.sym.intern("unwrap");
+    let c_echo_key = merged.consts.push(Const::String(echo_key_sym));
+    let c_unwrap_key = merged.consts.push(Const::String(unwrap_key_sym));
+    let c_echo_ref = merged.consts.push(Const::MethodRef {
+        func: f_stat_echo,
+        kind: erek_ir::consts::LitMethodKind::Method,
+    });
+    let c_unwrap_ref = merged.consts.push(Const::MethodRef {
+        func: f_box_unwrap,
+        kind: erek_ir::consts::LitMethodKind::Method,
+    });
+    let bridge_shape = merged.consts.push(Const::ObjectLiteral {
+        keys: vec![c_echo_key, c_unwrap_key],
+        values: vec![c_echo_ref, c_unwrap_ref],
+    });
+    let (_, v_bridge_obj) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::AllocObject {
+            shape: bridge_shape,
+        },
+        Ty::Any,
+    );
+    let (_, v_echo_fn) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::LoadProp {
+            object: v_bridge_obj,
+            name: echo_key_sym,
+        },
+        Ty::Any,
+    );
+    let (_, v_r1) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::Call {
+            callee: v_echo_fn,
+            this: None,
+            args: vec![v_dyn_sec],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, v_dummy_box) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::NewObject {
+            class: merged_box_cid,
+        },
+        Ty::Static(StaticTy::Reference(merged_box_cid)),
+    );
+    let (_, v_unwrap_fn) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::LoadProp {
+            object: v_bridge_obj,
+            name: unwrap_key_sym,
+        },
+        Ty::Any,
+    );
+    let (_, v_r2) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::Call {
+            callee: v_unwrap_fn,
+            this: Some(v_dummy_box),
+            args: vec![v_r1],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let dyn_sink_sym = merged.sym.intern("dynSinkFromStatic");
+    let (_, v_dyn_sink) = emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::TryGetGlobal {
+            name: dyn_sink_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut merged,
+        b_dyn_entry,
+        Op::Call {
+            callee: v_dyn_sink,
+            this: None,
+            args: vec![v_r2],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut merged, b_dyn_entry, Op::Return { value: None });
+
+    // Direction B (`StaticArkTS -> DynamicEcma ARCH_3 -> StaticArkTS`):
+    let b_stat_cctor = merged.func(f_stat_cctor).unwrap().blocks[0];
+    merged.block_mut(b_stat_cctor).unwrap().insts.clear();
+    let (_, v_stat_sec) = emit_typed(
+        &mut merged,
+        b_stat_cctor,
+        Op::CallStatic {
+            callee: f_stat_src,
+            args: Box::new([]),
+        },
+        merged_str_ty.clone(),
+    );
+    let (_, v_from_dyn) = emit_typed(
+        &mut merged,
+        b_stat_cctor,
+        Op::CallStatic {
+            callee: f_dyn_transform,
+            args: Box::new([v_stat_sec]),
+        },
+        merged_str_ty,
+    );
+    emit_typed(
+        &mut merged,
+        b_stat_cctor,
+        Op::CallStatic {
+            callee: f_stat_sink,
+            args: Box::new([v_from_dyn]),
+        },
+        merged_void_ty,
+    );
+    emit_no_res(&mut merged, b_stat_cctor, Op::Return { value: None });
+
+    assert_valid_ir(&merged, "bidirectional cross-dialect module");
+
+    for rung in [0u8, 1u8, 2u8] {
+        let cfg = TaintConfig {
+            sources: vec![
+                SourceSpec::GlobalLoad {
+                    name: "DYN_SECRET".to_owned(),
+                },
+                SourceSpec::CallReturn {
+                    name: "pkg.BridgeIo.staticSource".to_owned(),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "dynSinkFromStatic".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.BridgeIo.sinkFromDynamic".to_owned(),
+                },
+            ],
+            alias_rung: rung,
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&merged, &cfg);
+        let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+        assert!(
+            hit_sinks.contains(&"dynSinkFromStatic"),
+            "rung {rung}: DynamicEcma -> StaticArkTS (static & instance) -> DynamicEcma must propagate: {hit_sinks:?}"
+        );
+        assert!(
+            hit_sinks.contains(&"pkg.BridgeIo.sinkFromDynamic"),
+            "rung {rung}: StaticArkTS -> DynamicEcma (ARCH_3) -> StaticArkTS must propagate: {hit_sinks:?}"
+        );
+    }
+}
+
+#[test]
+fn unbalanced_seed_inside_dynamic_callee_esvalue_summaries_and_native_sink_witness_replay() {
+    // Dynamic module (`dyn_provider`):
+    // - `readDynamicSecret(func, newTarget, this)` (`Dialect::DynamicEcma`, `ARCH_3`, `Modifiers::NONE`):
+    //   `SourceSpec::CallReturn` (`readNativeSecret`) fires INSIDE `readDynamicSecret` (no taint
+    //   enters from its static caller!) and returns the tainted value.
+    // - `forwardToJsSink(func, newTarget, this, secretVal)` (`Dialect::DynamicEcma`, `ARCH_3`,
+    //   `Modifiers::NONE`): receives `secretVal` from a static caller via `Op::CallStatic` and
+    //   forwards it to `jsNativeSink(secretVal)`.
+    let mut m_dyn = Module::with_dialect(Dialect::DynamicEcma);
+    let dyn_desc = m_dyn.sym.intern("Ldyn/Provider;");
+    let dyn_name = m_dyn.sym.intern("dyn.Provider");
+    let mut dyn_cls = ClassData::new(dyn_desc, dyn_name);
+    dyn_cls.role = ClassRole::ModuleRecord;
+    m_dyn.classes.push(dyn_cls);
+
+    let read_dyn_sym = m_dyn.sym.intern("readDynamicSecret");
+    let mut read_dyn_fd = FunctionData::new(ClassId::new(0), read_dyn_sym, FunctionKind::Function);
+    read_dyn_fd.frame_abi = FrameAbi::from_call_type_bits(0xF);
+    for idx in 0..3u16 {
+        let pv = ValueId::new(m_dyn.values.len() as u32);
+        m_dyn.values.push(Value {
+            def: ValueDef::Param(idx),
+            ty: Ty::Any,
+        });
+        read_dyn_fd.params.push(pv);
+    }
+    let f_read_dyn_local = FuncId::new(m_dyn.functions.len() as u32);
+    m_dyn.functions.push(read_dyn_fd);
+    m_dyn.classes[0].methods.push(f_read_dyn_local);
+    let b_rd = alloc_block(&mut m_dyn, f_read_dyn_local);
+    let read_native_sym = m_dyn.sym.intern("readNativeSecret");
+    let (_, v_rn_fn) = emit_typed(
+        &mut m_dyn,
+        b_rd,
+        Op::TryGetGlobal {
+            name: read_native_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_dyn_secret) = emit_typed(
+        &mut m_dyn,
+        b_rd,
+        Op::Call {
+            callee: v_rn_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_rd,
+        Op::Return {
+            value: Some(v_dyn_secret),
+        },
+    );
+
+    let fwd_dyn_sym = m_dyn.sym.intern("forwardToJsSink");
+    let mut fwd_dyn_fd = FunctionData::new(ClassId::new(0), fwd_dyn_sym, FunctionKind::Function);
+    fwd_dyn_fd.frame_abi = FrameAbi::from_call_type_bits(0xF);
+    for idx in 0..4u16 {
+        let pv = ValueId::new(m_dyn.values.len() as u32);
+        m_dyn.values.push(Value {
+            def: ValueDef::Param(idx),
+            ty: Ty::Any,
+        });
+        fwd_dyn_fd.params.push(pv);
+    }
+    let fwd_param_secret = fwd_dyn_fd.params[3];
+    let f_fwd_dyn_local = FuncId::new(m_dyn.functions.len() as u32);
+    m_dyn.functions.push(fwd_dyn_fd);
+    m_dyn.classes[0].methods.push(f_fwd_dyn_local);
+    let b_fd = alloc_block(&mut m_dyn, f_fwd_dyn_local);
+    let js_sink_sym = m_dyn.sym.intern("jsNativeSink");
+    let (_, v_js_sink) = emit_typed(
+        &mut m_dyn,
+        b_fd,
+        Op::TryGetGlobal {
+            name: js_sink_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_fd,
+        Op::Call {
+            callee: v_js_sink,
+            this: None,
+            args: vec![fwd_param_secret],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut m_dyn, b_fd, Op::Return { value: None });
+    assert_valid_ir(&m_dyn, "standalone dyn_provider module");
+
+    // Static module (`stat_consumer`) with 0-caller `public static` methods on `ETSGLOBAL`:
+    // - `ETSGLOBAL.bridgeFromDynamic()` (`FuncRole::Normal`, 0 callers)
+    // - `ETSGLOBAL.bridgeToDynamic()` (`FuncRole::Normal`, 0 callers)
+    let mut m_stat = new_static_module();
+    let stat_glob = add_static_class(
+        &mut m_stat,
+        "Lentry/ETSGLOBAL;",
+        "entry.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let void_ty_local = Ty::Static(StaticTy::Void);
+    let (_, _, b_bfd_local) = add_static_method(
+        &mut m_stat,
+        stat_glob,
+        "bridgeFromDynamic",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty_local.clone()),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_bfd_local.unwrap(),
+        Op::Return { value: None },
+    );
+    let (_, _, b_btd_local) = add_static_method(
+        &mut m_stat,
+        stat_glob,
+        "bridgeToDynamic",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty_local),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_btd_local.unwrap(),
+        Op::Return { value: None },
+    );
+    assert_valid_ir(&m_stat, "standalone stat_consumer module");
+
+    let mut merged = merge_ir_modules(&[("dyn_provider", &m_dyn), ("stat_consumer", &m_stat)]);
+    let f_read_dyn = FuncId::new(0);
+    let f_fwd_dyn = FuncId::new(1);
+    let f_bridge_from_dyn = FuncId::new(2);
+    let f_bridge_to_dyn = FuncId::new(3);
+
+    let str_cid = add_static_class(
+        &mut merged,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let obj_cid = add_static_class(
+        &mut merged,
+        "Lstd/core/Object;",
+        "std.core.Object",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let esval_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/ESValue;",
+        "std.interop.ESValue",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        Some(obj_cid),
+        Vec::new(),
+    );
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let obj_ty = Ty::Static(StaticTy::Reference(obj_cid));
+    let esval_ty = Ty::Static(StaticTy::Reference(esval_cid));
+    let bool_ty = Ty::Static(StaticTy::U1);
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    let (esval_to_string, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "toString",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let (esval_get_prop, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "getProperty",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_set_prop, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "setProperty",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone(), esval_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (esval_unwrap, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "unwrap",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(obj_ty.clone()),
+    );
+    let (esval_is_string, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "isString",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(bool_ty.clone()),
+    );
+    let (esval_wrap_string, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "wrapString",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_inst_empty, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "instantiateEmptyObject",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(esval_ty.clone()),
+    );
+
+    let stat_src_cid = add_static_class(
+        &mut merged,
+        "Lentry/StaticSecretProvider;",
+        "entry.StaticSecretProvider",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (f_get_stat_secret, _, _) = add_static_method(
+        &mut merged,
+        stat_src_cid,
+        "getStaticSecret",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let audit_cid = add_static_class(
+        &mut merged,
+        "Lentry/StaticAuditSink;",
+        "entry.StaticAuditSink",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (f_send_native, _, _) = add_static_method(
+        &mut merged,
+        audit_cid,
+        "sendToNativeSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (f_send_prop_native, _, _) = add_static_method(
+        &mut merged,
+        audit_cid,
+        "sendPropToNativeSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (f_send_mut_native, _, _) = add_static_method(
+        &mut merged,
+        audit_cid,
+        "sendMutatedToNativeSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![obj_ty],
+        Some(void_ty.clone()),
+    );
+    let (f_sink_pred_clean, _, _) = add_static_method(
+        &mut merged,
+        audit_cid,
+        "sinkPredicateClean",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![bool_ty],
+        Some(void_ty.clone()),
+    );
+
+    // Populate `ETSGLOBAL.bridgeFromDynamic()` (0 callers!):
+    let b_from = merged.func(f_bridge_from_dyn).unwrap().blocks[0];
+    merged.block_mut(b_from).unwrap().insts.clear();
+    let (_, v_dyn_esval) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: f_read_dyn,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    // 1) `ESValue.toString` on `Op::CallVirt` -> `<native, static>` `sendToNativeSink`
+    let (_, v_str_virt) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallVirt {
+            callee: esval_to_string,
+            receiver: v_dyn_esval,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let (send_native_iid, _) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: f_send_native,
+            args: Box::new([v_str_virt]),
+        },
+        void_ty.clone(),
+    );
+    // 2) `ESValue.getProperty` + `ESValue.toString` on `Op::CallStatic` (`final class ESValue`)
+    let k_tok = emit_string_const(&mut merged, b_from, "token", str_cid);
+    let (_, v_prop_esval) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_dyn_esval, k_tok]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_prop_mov) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::Mov { src: v_prop_esval },
+        esval_ty.clone(),
+    );
+    let (_, v_str_stat) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_prop_mov]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: f_send_prop_native,
+            args: Box::new([v_str_stat]),
+        },
+        void_ty.clone(),
+    );
+    // 3) `ESValue.setProperty(box, "k", v_dyn_esval)` (`Param(1) -> Base`) + `ESValue.unwrap`
+    let (_, v_empty_box) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: esval_inst_empty,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: esval_set_prop,
+            args: Box::new([v_empty_box, k_tok, v_dyn_esval]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_unwrapped) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: esval_unwrap,
+            args: Box::new([v_empty_box]),
+        },
+        Ty::Static(StaticTy::Reference(obj_cid)),
+    );
+    emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: f_send_mut_native,
+            args: Box::new([v_unwrapped]),
+        },
+        void_ty.clone(),
+    );
+    // 4) Negative control: `ESValue.isString` pure boolean predicate must NOT propagate taint!
+    let (_, v_is_str) = emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallVirt {
+            callee: esval_is_string,
+            receiver: v_dyn_esval,
+            args: Box::new([]),
+        },
+        Ty::Static(StaticTy::U1),
+    );
+    emit_typed(
+        &mut merged,
+        b_from,
+        Op::CallStatic {
+            callee: f_sink_pred_clean,
+            args: Box::new([v_is_str]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut merged, b_from, Op::Return { value: None });
+
+    // Populate `ETSGLOBAL.bridgeToDynamic()` (0 callers!):
+    let b_to = merged.func(f_bridge_to_dyn).unwrap().blocks[0];
+    merged.block_mut(b_to).unwrap().insts.clear();
+    let (_, v_stat_sec) = emit_typed(
+        &mut merged,
+        b_to,
+        Op::CallStatic {
+            callee: f_get_stat_secret,
+            args: Box::new([]),
+        },
+        str_ty,
+    );
+    let (_, v_wrapped_sec) = emit_typed(
+        &mut merged,
+        b_to,
+        Op::CallStatic {
+            callee: esval_wrap_string,
+            args: Box::new([v_stat_sec]),
+        },
+        esval_ty,
+    );
+    emit_typed(
+        &mut merged,
+        b_to,
+        Op::CallStatic {
+            callee: f_fwd_dyn,
+            args: Box::new([v_wrapped_sec]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut merged, b_to, Op::Return { value: None });
+
+    assert_valid_ir(&merged, "unbalanced cross-dialect ESValue interop module");
+
+    for rung in [0u8, 1u8, 2u8] {
+        let cfg = TaintConfig {
+            sources: vec![
+                SourceSpec::CallReturn {
+                    name: "readNativeSecret".to_owned(),
+                },
+                SourceSpec::CallReturn {
+                    name: "getStaticSecret".to_owned(),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sendToNativeSink".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sendPropToNativeSink".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sendMutatedToNativeSink".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sinkPredicateClean".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "jsNativeSink".to_owned(),
+                },
+            ],
+            alias_rung: rung,
+            // Disable `native_identity` so only genuine `std.interop.ESValue` summaries succeed!
+            native_identity: false,
+            follow_returns_past_seeds: true,
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&merged, &cfg);
+        let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+        for expected in [
+            "sendToNativeSink",
+            "sendPropToNativeSink",
+            "sendMutatedToNativeSink",
+            "jsNativeSink",
+        ] {
+            let hit = report
+                .hits
+                .iter()
+                .find(|h| h.sink == expected)
+                .unwrap_or_else(|| {
+                    panic!("rung {rung}: missing expected hit {expected}; got {hit_sinks:?}")
+                });
+            assert!(
+                !hit.path.is_empty(),
+                "rung {rung}: hit {expected} must carry a non-empty witness path"
+            );
+        }
+        assert!(
+            !hit_sinks.contains(&"sinkPredicateClean"),
+            "rung {rung}: pure ESValue.isString predicate must NOT propagate taint: {hit_sinks:?}"
+        );
+
+        let dyn_to_stat_hit = report
+            .hits
+            .iter()
+            .find(|h| h.sink == "sendToNativeSink")
+            .unwrap();
+        assert_eq!(dyn_to_stat_hit.call, send_native_iid);
+        let dyn_to_stat_ops: Vec<&str> =
+            dyn_to_stat_hit.path.iter().map(|s| s.op.as_str()).collect();
+        assert!(
+            dyn_to_stat_ops.contains(&"Call")
+                && dyn_to_stat_ops.contains(&"Return")
+                && dyn_to_stat_ops.contains(&"CallVirt")
+                && dyn_to_stat_ops.last() == Some(&"CallStatic"),
+            "rung {rung}: witness path for Dynamic (seed inside callee) -> Static must replay Call -> Return -> CallVirt -> CallStatic: {dyn_to_stat_ops:?}"
+        );
+
+        let stat_to_dyn_hit = report
+            .hits
+            .iter()
+            .find(|h| h.sink == "jsNativeSink")
+            .unwrap();
+        let stat_to_dyn_ops: Vec<&str> =
+            stat_to_dyn_hit.path.iter().map(|s| s.op.as_str()).collect();
+        assert!(
+            stat_to_dyn_ops.first() == Some(&"CallStatic")
+                && stat_to_dyn_ops.last() == Some(&"Call")
+                && stat_to_dyn_ops.len() >= 3,
+            "rung {rung}: witness path for Static -> Dynamic must span CallStatic -> Call: {stat_to_dyn_ops:?}"
+        );
+    }
+}
+
+// ── 5. PlatformNameRules::static_callee_candidates, Native Matching, Witness Replay & 256 KiB Stack ──
+
+#[derive(Debug)]
+struct VendorStaticRuleA;
+
+impl PlatformNameRules for VendorStaticRuleA {
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        is_static: bool,
+        is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        if class_descriptor == "Lcom/vendor/NetClient;" && method_name == "request" && !is_static {
+            out.push("vendor.net.sharedRequest".to_owned());
+            out.push("vendor.net.clientRequest".to_owned());
+        }
+        if class_descriptor == "Lcom/vendor/NativeBridge;"
+            && method_name == "nativeSend"
+            && is_static
+            && is_native
+        {
+            out.push("vendor.native.send".to_owned());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct VendorStaticRuleB;
+
+impl PlatformNameRules for VendorStaticRuleB {
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        _is_static: bool,
+        _is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        if class_descriptor == "Lcom/vendor/NetClient;" && method_name == "request" {
+            out.push("vendor.net.sharedRequest".to_owned());
+            out.push("vendor.net.secondaryRequest".to_owned());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LeafPlatformA;
+impl AnalysisPlatform for LeafPlatformA {}
+impl TaintPlatformModel for LeafPlatformA {
+    fn name_rules(&self) -> &dyn PlatformNameRules {
+        &VendorStaticRuleA
+    }
+}
+
+#[derive(Debug)]
+struct LeafPlatformB;
+impl AnalysisPlatform for LeafPlatformB {}
+impl TaintPlatformModel for LeafPlatformB {
+    fn name_rules(&self) -> &dyn PlatformNameRules {
+        &VendorStaticRuleB
+    }
+}
+
+#[derive(Debug)]
+struct CustomStaticPlatform {
+    rules: CompositeNameRules,
+}
+
+impl AnalysisPlatform for CustomStaticPlatform {}
+
+impl TaintPlatformModel for CustomStaticPlatform {
+    fn name_rules(&self) -> &dyn PlatformNameRules {
+        &self.rules
+    }
+}
+
+#[test]
+fn platform_static_callee_candidates_native_matching_and_witness_path_replay() {
+    let composite_rules = CompositeNameRules::new(Box::new([
+        Arc::new(LeafPlatformA) as Arc<dyn TaintPlatformModel>,
+        Arc::new(LeafPlatformB) as Arc<dyn TaintPlatformModel>,
+    ]));
+    let mut direct_cands = Vec::new();
+    composite_rules.static_callee_candidates(
+        "Lcom/vendor/NetClient;",
+        "request",
+        false,
+        false,
+        &mut direct_cands,
+    );
+    assert_eq!(
+        direct_cands,
+        vec![
+            "vendor.net.sharedRequest".to_owned(),
+            "vendor.net.clientRequest".to_owned(),
+            "vendor.net.secondaryRequest".to_owned(),
+        ],
+        "CompositeNameRules::static_callee_candidates must preserve order and deduplicate"
+    );
+
+    let mut m = new_static_module();
+    let glob_cid = add_static_class(
+        &mut m,
+        "Lcom/vendor/ETSGLOBAL;",
+        "com.vendor.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid = add_static_class(
+        &mut m,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    let net_cid = add_static_class(
+        &mut m,
+        "Lcom/vendor/NetClient;",
+        "com.vendor.NetClient",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (net_ctor, _, _) = add_static_method(
+        &mut m,
+        net_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let (net_request, _, _) = add_static_method(
+        &mut m,
+        net_cid,
+        "request",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let native_cid = add_static_class(
+        &mut m,
+        "Lcom/vendor/NativeBridge;",
+        "com.vendor.NativeBridge",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (native_send, _, _) = add_static_method(
+        &mut m,
+        native_cid,
+        "nativeSend",
+        FunctionKind::Function,
+        Modifiers::PUBLIC
+            .union(Modifiers::STATIC)
+            .union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let pkt_cid = add_static_class(
+        &mut m,
+        "Lcom/vendor/Packet;",
+        "com.vendor.Packet",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let body_field = add_static_field(&mut m, pkt_cid, "body", str_ty.clone(), false);
+    let (relay_fid, r_params, b_relay_opt) = add_static_method(
+        &mut m,
+        pkt_cid,
+        "relay",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_relay = b_relay_opt.unwrap();
+    let (_, loaded_body) = emit_typed(
+        &mut m,
+        b_relay,
+        Op::LoadField {
+            obj: r_params[0],
+            class: pkt_cid,
+            field: body_field,
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut m,
+        b_relay,
+        Op::CallStatic {
+            callee: native_send,
+            args: Box::new([loaded_body]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_relay, Op::Return { value: None });
+
+    let (_, _, b_main_opt) = add_static_method(
+        &mut m,
+        glob_cid,
+        "main",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_main = b_main_opt.unwrap();
+    let (_, client) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: net_cid },
+        Ty::Static(StaticTy::Reference(net_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: net_ctor,
+            args: Box::new([client]),
+        },
+        void_ty.clone(),
+    );
+    let (_, resp) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: net_request,
+            receiver: client,
+            args: Box::new([]),
+        },
+        str_ty,
+    );
+    let (_, pkt) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject { class: pkt_cid },
+        Ty::Static(StaticTy::Reference(pkt_cid)),
+    );
+    emit_no_res(
+        &mut m,
+        b_main,
+        Op::StoreField {
+            obj: pkt,
+            class: pkt_cid,
+            field: body_field,
+            val: resp,
+        },
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: relay_fid,
+            receiver: pkt,
+            args: Box::new([]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+    assert_valid_ir(
+        &m,
+        "platform static_callee_candidates & native witness module",
+    );
+
+    let platform: Arc<dyn TaintPlatformModel> = Arc::new(CustomStaticPlatform {
+        rules: composite_rules,
+    });
+    for sink_name in [
+        "nativeSend",
+        "NativeBridge.nativeSend",
+        "com.vendor.NativeBridge.nativeSend",
+        "vendor.native.send",
+    ] {
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::CallReturn {
+                name: "vendor.net.secondaryRequest".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: sink_name.to_owned(),
+            }],
+            platform_model: Some(Arc::clone(&platform)),
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&m, &cfg);
+        assert_eq!(
+            report.hits.len(),
+            1,
+            "expected exact hit for native sink `{sink_name}`, got {:?}",
+            report.hits
+        );
+        let hit = &report.hits[0];
+        assert_eq!(hit.position, "arg 0");
+        assert!(
+            hit.path.len() >= 4,
+            "witness path for `{sink_name}` must be non-empty and multi-step, got {:?}",
+            hit.path
+        );
+        let ops: Vec<&str> = hit.path.iter().map(|s| s.op.as_str()).collect();
+        assert!(
+            ops.contains(&"CallVirt")
+                && ops.contains(&"StoreField")
+                && ops.contains(&"LoadField")
+                && ops.last() == Some(&"CallStatic"),
+            "witness path must replay static ops end-to-end, got {ops:?}"
+        );
+    }
+}
+
+#[test]
+fn deep_static_inheritance_and_call_chain_fits_in_256kib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("static-taint-256k".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            const DEPTH: usize = 48;
+            let mut m = new_static_module();
+            let glob_cid = add_static_class(
+                &mut m,
+                "Lpkg/ETSGLOBAL;",
+                "pkg.ETSGLOBAL",
+                Modifiers::PUBLIC,
+                ClassRole::Global,
+                None,
+                Vec::new(),
+            );
+            let str_cid = add_static_class(
+                &mut m,
+                "Lstd/core/String;",
+                "std.core.String",
+                Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+                ClassRole::Normal,
+                None,
+                Vec::new(),
+            );
+            let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+            let void_ty = Ty::Static(StaticTy::Void);
+
+            let io_cid = add_static_class(
+                &mut m,
+                "Lpkg/Io;",
+                "pkg.Io",
+                Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+                ClassRole::Normal,
+                None,
+                Vec::new(),
+            );
+            let (src_fid, _, _) = add_static_method(
+                &mut m,
+                io_cid,
+                "source",
+                FunctionKind::Function,
+                Modifiers::PUBLIC
+                    .union(Modifiers::STATIC)
+                    .union(Modifiers::EXTERNAL),
+                FuncRole::Normal,
+                Vec::new(),
+                Some(str_ty.clone()),
+            );
+            let (sink_fid, _, _) = add_static_method(
+                &mut m,
+                io_cid,
+                "sink",
+                FunctionKind::Function,
+                Modifiers::PUBLIC
+                    .union(Modifiers::STATIC)
+                    .union(Modifiers::EXTERNAL),
+                FuncRole::Normal,
+                vec![str_ty.clone()],
+                Some(void_ty.clone()),
+            );
+
+            let mut classes = Vec::with_capacity(DEPTH);
+            let mut hop_funcs = Vec::with_capacity(DEPTH);
+            let mut prev_super = None;
+            for idx in 0..DEPTH {
+                let desc = format!("Lpkg/Node{idx};");
+                let name = format!("pkg.Node{idx}");
+                let cid = add_static_class(
+                    &mut m,
+                    &desc,
+                    &name,
+                    Modifiers::PUBLIC,
+                    ClassRole::Normal,
+                    prev_super,
+                    Vec::new(),
+                );
+                add_static_field(&mut m, cid, "stash", str_ty.clone(), true);
+                let (hfid, hparams, hb) = add_static_method(
+                    &mut m,
+                    cid,
+                    "forward",
+                    FunctionKind::Function,
+                    Modifiers::PUBLIC.union(Modifiers::STATIC),
+                    FuncRole::Normal,
+                    vec![str_ty.clone()],
+                    Some(str_ty.clone()),
+                );
+                classes.push(cid);
+                hop_funcs.push((hfid, hparams[0], hb.unwrap()));
+                prev_super = Some(cid);
+            }
+
+            for idx in 0..DEPTH {
+                let (_, param_v, bb) = hop_funcs[idx];
+                let ret_v = if idx + 1 < DEPTH {
+                    let next_callee = hop_funcs[idx + 1].0;
+                    emit_typed(
+                        &mut m,
+                        bb,
+                        Op::CallStatic {
+                            callee: next_callee,
+                            args: Box::new([param_v]),
+                        },
+                        str_ty.clone(),
+                    )
+                    .1
+                } else {
+                    emit_no_res(
+                        &mut m,
+                        bb,
+                        Op::StoreStaticField {
+                            class: classes[DEPTH - 1],
+                            field: FieldId::new(0),
+                            val: param_v,
+                        },
+                    );
+                    emit_typed(
+                        &mut m,
+                        bb,
+                        Op::LoadStaticField {
+                            class: classes[0],
+                            field: FieldId::new(0),
+                        },
+                        str_ty.clone(),
+                    )
+                    .1
+                };
+                emit_no_res(&mut m, bb, Op::Return { value: Some(ret_v) });
+            }
+
+            let (_, _, b_main_opt) = add_static_method(
+                &mut m,
+                glob_cid,
+                "main",
+                FunctionKind::Function,
+                Modifiers::PUBLIC.union(Modifiers::STATIC),
+                FuncRole::ModuleInit,
+                Vec::new(),
+                Some(void_ty.clone()),
+            );
+            let b_main = b_main_opt.unwrap();
+            let (_, s0) = emit_typed(
+                &mut m,
+                b_main,
+                Op::CallStatic {
+                    callee: src_fid,
+                    args: Box::new([]),
+                },
+                str_ty.clone(),
+            );
+            let (_, s_out) = emit_typed(
+                &mut m,
+                b_main,
+                Op::CallStatic {
+                    callee: hop_funcs[0].0,
+                    args: Box::new([s0]),
+                },
+                str_ty,
+            );
+            emit_typed(
+                &mut m,
+                b_main,
+                Op::CallStatic {
+                    callee: sink_fid,
+                    args: Box::new([s_out]),
+                },
+                void_ty,
+            );
+            emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+            assert_valid_ir(&m, "256 KiB stack deep static chain");
+
+            let cfg = TaintConfig {
+                sources: vec![SourceSpec::CallReturn {
+                    name: "pkg.Io.source".to_owned(),
+                }],
+                sinks: vec![SinkSpec::Call {
+                    name: "pkg.Io.sink".to_owned(),
+                }],
+                ..TaintConfig::default()
+            };
+            let report = run_taint(&m, &cfg);
+            assert_eq!(report.hits.len(), 1);
+            assert!(!report.hits[0].path.is_empty());
+        })
+        .expect("spawn 256 KiB test thread");
+    handle
+        .join()
+        .expect("256 KiB static taint thread must succeed");
+}
+
+#[test]
+fn json_parse_dynamic_reviver_and_static_type_overload_propagate_cleanly() {
+    use erek_ir::op::EnvBase;
+
+    // 1. Dynamic ECMAScript module exercising 2-arg `JSON.parse(text, reviver)`
+    //    (both sink inside `reviver(key, val)` and sink on `reviver`'s return)
+    //    plus 1-arg `JSON.parse(text)`.
+    let mut m_dyn = Module::with_dialect(Dialect::DynamicEcma);
+    let dyn_glob_desc = m_dyn.sym.intern("L_GLOBAL;");
+    let dyn_glob_name = m_dyn.sym.intern("_GLOBAL");
+    let mut dyn_glob_cls = ClassData::new(dyn_glob_desc, dyn_glob_name);
+    dyn_glob_cls.role = ClassRole::Global;
+    dyn_glob_cls.source_lang = SourceLang::EcmaScript;
+    m_dyn.classes.push(dyn_glob_cls);
+    let dyn_glob_cid = ClassId::new(0);
+
+    let add_dyn_fn = |m: &mut Module,
+                      name: &str,
+                      kind: FunctionKind,
+                      role: FuncRole,
+                      explicit_arity: usize|
+     -> (FuncId, Vec<ValueId>, BlockId) {
+        let fid = FuncId::new(m.functions.len() as u32);
+        let nsym = m.sym.intern(name);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            dyn_glob_cid,
+            nsym,
+            kind,
+            Dialect::DynamicEcma,
+            Modifiers::NONE,
+        );
+        fd.role = role;
+        fd.frame_abi = FrameAbi::DYNAMIC_DEFAULT;
+        let total = 3 + explicit_arity;
+        let mut params = Vec::with_capacity(total);
+        for i in 0..total {
+            let v = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i as u16),
+                ty: Ty::Any,
+            });
+            params.push(v);
+        }
+        fd.params = params.clone();
+        m.functions.push(fd);
+        m.classes[dyn_glob_cid.index()].methods.push(fid);
+        let bb = alloc_block(m, fid);
+        (fid, params, bb)
+    };
+
+    // `reviver(key, val) { sinkInReviver(val); return val; }`
+    let (f_reviver, rev_params, b_rev) = add_dyn_fn(
+        &mut m_dyn,
+        "reviver",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        2,
+    );
+    let s_sink_in_rev = m_dyn.sym.intern("sinkInReviver");
+    let (_, fn_sink_in_rev) = emit_typed(
+        &mut m_dyn,
+        b_rev,
+        Op::TryGetGlobal {
+            name: s_sink_in_rev,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_rev,
+        Op::Call {
+            callee: fn_sink_in_rev,
+            this: None,
+            args: vec![rev_params[4]],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_rev,
+        Op::Return {
+            value: Some(rev_params[4]),
+        },
+    );
+
+    // `mintReviver(key, val) { return REVIVER_MINT_SRC; }`
+    let (f_mint_rev, _, b_mint) = add_dyn_fn(
+        &mut m_dyn,
+        "mintReviver",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        2,
+    );
+    let s_mint_src = m_dyn.sym.intern("REVIVER_MINT_SRC");
+    let (_, v_minted) = emit_typed(
+        &mut m_dyn,
+        b_mint,
+        Op::TryGetGlobal {
+            name: s_mint_src,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_mint,
+        Op::Return {
+            value: Some(v_minted),
+        },
+    );
+
+    let (_, _, b_dyn_main) = add_dyn_fn(
+        &mut m_dyn,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        0,
+    );
+    let s_dyn_src = m_dyn.sym.intern("DYN_JSON_SRC");
+    let s_json = m_dyn.sym.intern("JSON");
+    let s_parse = m_dyn.sym.intern("parse");
+    let s_sink_rev_ret = m_dyn.sym.intern("sinkReviverReturned");
+    let s_sink_mint_ret = m_dyn.sym.intern("sinkReviverMinted");
+
+    let (_, v_tainted_json) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::TryGetGlobal {
+            name: s_dyn_src,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let clean_json_sym = m_dyn.sym.intern("{\"ok\":true}");
+    let clean_json_cid = m_dyn.consts.push(Const::String(clean_json_sym));
+    let (_, v_clean_json) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::LoadConst(clean_json_cid),
+        Ty::Any,
+    );
+    let (_, v_json_obj) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::TryGetGlobal {
+            name: s_json,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_parse_fn) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::LoadProp {
+            object: v_json_obj,
+            name: s_parse,
+        },
+        Ty::Any,
+    );
+    let (_, v_cb_rev) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::DefineFunc {
+            body: f_reviver,
+            length: 2,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+        },
+        Ty::Any,
+    );
+    let (_, v_parsed_with_rev) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::Call {
+            callee: v_parse_fn,
+            this: Some(v_json_obj),
+            args: vec![v_tainted_json, v_cb_rev],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, fn_sink_rev_ret) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::TryGetGlobal {
+            name: s_sink_rev_ret,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::Call {
+            callee: fn_sink_rev_ret,
+            this: None,
+            args: vec![v_parsed_with_rev],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+
+    let (_, v_cb_mint) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::DefineFunc {
+            body: f_mint_rev,
+            length: 2,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+        },
+        Ty::Any,
+    );
+    let (_, v_parsed_minted) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::Call {
+            callee: v_parse_fn,
+            this: Some(v_json_obj),
+            args: vec![v_clean_json, v_cb_mint],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, fn_sink_mint_ret) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::TryGetGlobal {
+            name: s_sink_mint_ret,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::Call {
+            callee: fn_sink_mint_ret,
+            this: None,
+            args: vec![v_parsed_minted],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut m_dyn, b_dyn_main, Op::Return { value: None });
+    assert_valid_ir(&m_dyn, "dynamic JSON.parse reviver module");
+
+    // 2. Static ArkTS 1.2 module exercising 2-arg `escompat.JSON.parse(text, type)`
+    //    and `std.core.JSON.parse(text, type)`.
+    let mut m_stat = new_static_module();
+    let glob_cid = add_static_class(
+        &mut m_stat,
+        "Lpkg/ETSGLOBAL;",
+        "pkg.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid = add_static_class(
+        &mut m_stat,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let obj_cid = add_static_class(
+        &mut m_stat,
+        "Lstd/core/Object;",
+        "std.core.Object",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let type_cid = add_static_class(
+        &mut m_stat,
+        "Lstd/core/Type;",
+        "std.core.Type",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let escompat_json_cid = add_static_class(
+        &mut m_stat,
+        "Lescompat/JSON;",
+        "escompat.JSON",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let stdcore_json_cid = add_static_class(
+        &mut m_stat,
+        "Lstd/core/JSON;",
+        "std.core.JSON",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let dto_cid = add_static_class(
+        &mut m_stat,
+        "Lpkg/Dto;",
+        "pkg.Dto",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let obj_ty = Ty::Static(StaticTy::Reference(obj_cid));
+    let type_ty = Ty::Static(StaticTy::Reference(type_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+    let ext_static = Modifiers::PUBLIC
+        .union(Modifiers::STATIC)
+        .union(Modifiers::EXTERNAL);
+
+    let (f_stat_src, _, _) = add_static_method(
+        &mut m_stat,
+        glob_cid,
+        "staticJsonSource",
+        FunctionKind::Function,
+        ext_static,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let (f_esc_parse2, _, _) = add_static_method(
+        &mut m_stat,
+        escompat_json_cid,
+        "parse",
+        FunctionKind::Function,
+        ext_static,
+        FuncRole::Normal,
+        vec![str_ty.clone(), type_ty.clone()],
+        Some(obj_ty.clone()),
+    );
+    let (f_std_parse2, _, _) = add_static_method(
+        &mut m_stat,
+        stdcore_json_cid,
+        "parse",
+        FunctionKind::Function,
+        ext_static,
+        FuncRole::Normal,
+        vec![str_ty.clone(), type_ty.clone()],
+        Some(obj_ty.clone()),
+    );
+    let (f_sink_esc, _, _) = add_static_method(
+        &mut m_stat,
+        glob_cid,
+        "sinkEscompatJson2",
+        FunctionKind::Function,
+        ext_static,
+        FuncRole::Normal,
+        vec![obj_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (f_sink_std, _, _) = add_static_method(
+        &mut m_stat,
+        glob_cid,
+        "sinkStdCoreJson2",
+        FunctionKind::Function,
+        ext_static,
+        FuncRole::Normal,
+        vec![obj_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let (_, _, b_stat_main_opt) = add_static_method(
+        &mut m_stat,
+        glob_cid,
+        "main",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_stat_main = b_stat_main_opt.unwrap();
+    let (_, v_stat_json) = emit_typed(
+        &mut m_stat,
+        b_stat_main,
+        Op::CallStatic {
+            callee: f_stat_src,
+            args: Box::new([]),
+        },
+        str_ty,
+    );
+    let (_, v_dto_type) = emit_typed(
+        &mut m_stat,
+        b_stat_main,
+        Op::LoadType { class: dto_cid },
+        type_ty,
+    );
+    let (_, v_esc_parsed) = emit_typed(
+        &mut m_stat,
+        b_stat_main,
+        Op::CallStatic {
+            callee: f_esc_parse2,
+            args: Box::new([v_stat_json, v_dto_type]),
+        },
+        obj_ty.clone(),
+    );
+    emit_typed(
+        &mut m_stat,
+        b_stat_main,
+        Op::CallStatic {
+            callee: f_sink_esc,
+            args: Box::new([v_esc_parsed]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_std_parsed) = emit_typed(
+        &mut m_stat,
+        b_stat_main,
+        Op::CallStatic {
+            callee: f_std_parse2,
+            args: Box::new([v_stat_json, v_dto_type]),
+        },
+        obj_ty,
+    );
+    emit_typed(
+        &mut m_stat,
+        b_stat_main,
+        Op::CallStatic {
+            callee: f_sink_std,
+            args: Box::new([v_std_parsed]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut m_stat, b_stat_main, Op::Return { value: None });
+    assert_valid_ir(&m_stat, "static JSON.parse(text, type) module");
+
+    let merged = merge_ir_modules(&[("dyn_json", &m_dyn), ("stat_json", &m_stat)]);
+    assert_valid_ir(&merged, "merged dynamic+static JSON.parse module");
+
+    for rung in [0u8, 1u8, 2u8] {
+        let cfg = TaintConfig {
+            sources: vec![
+                SourceSpec::GlobalLoad {
+                    name: "DYN_JSON_SRC".to_owned(),
+                },
+                SourceSpec::GlobalLoad {
+                    name: "REVIVER_MINT_SRC".to_owned(),
+                },
+                SourceSpec::CallReturn {
+                    name: "pkg.ETSGLOBAL.staticJsonSource".to_owned(),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sinkInReviver".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sinkReviverReturned".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sinkReviverMinted".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.ETSGLOBAL.sinkEscompatJson2".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "pkg.ETSGLOBAL.sinkStdCoreJson2".to_owned(),
+                },
+            ],
+            alias_rung: rung,
+            native_identity: false,
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&merged, &cfg);
+        assert_eq!(report.gap_sites_resolved, 2);
+        assert_eq!(report.gap_sites_unresolved, 0);
+        let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+        for expected in [
+            "sinkInReviver",
+            "sinkReviverReturned",
+            "sinkReviverMinted",
+            "pkg.ETSGLOBAL.sinkEscompatJson2",
+            "pkg.ETSGLOBAL.sinkStdCoreJson2",
+        ] {
+            assert!(
+                hit_sinks.contains(&expected),
+                "rung {rung}: expected hit on {expected}, got {hit_sinks:?}"
+            );
+        }
+        for h in &report.hits {
+            assert!(!h.path.is_empty(), "rung {rung}: empty path on {h:?}");
+        }
+    }
+}

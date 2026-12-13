@@ -51,7 +51,10 @@ use erek_ir::{FuncId, InstId, Loc, Module, Op};
 
 use crate::fact::{Fact, TaintFact};
 use crate::gap::GapCallGraph;
-use crate::names::{ClassPropStores, call_base_value, callee_name_candidates_indexed_with_rules};
+use crate::names::{
+    CallSiteView, ClassPropStores, call_inst_name_candidates_with_rules,
+    emit_static_class_method_candidates,
+};
 use crate::oracle::Oracle;
 use crate::platform::{AnalysisPlatform, PlatformNameRules, TaintPlatformModel};
 use crate::problem::TaintProblem;
@@ -893,26 +896,36 @@ fn collect_hits(
         let Some(inst) = module.inst(iid) else {
             continue;
         };
-        let Op::Call {
-            callee, this, args, ..
-        } = &inst.op
-        else {
+        let Some(view) = CallSiteView::from_inst(module, inst) else {
             continue;
         };
-        let mut names = callee_name_candidates_indexed_with_rules(
+        let mut names = call_inst_name_candidates_with_rules(
             module,
             problem.links(),
             Some(problem.prop_stores()),
             name_rules,
             edge.caller,
-            *callee,
+            inst,
+            callgraph.callees_of_call_at(iid),
         );
         for f in callgraph.callees_of_call_at(iid) {
             if let Some(fd) = module.func(*f)
                 && let Some(n) = module.sym.resolve(fd.name)
-                && !names.iter().any(|x| x == n)
             {
-                names.push(n.to_owned());
+                if fd.dialect == erek_ir::Dialect::StaticArkTS {
+                    emit_static_class_method_candidates(
+                        module,
+                        fd.class_id,
+                        n,
+                        fd.modifiers.contains(erek_ir::Modifiers::STATIC),
+                        fd.modifiers.contains(erek_ir::Modifiers::NATIVE),
+                        name_rules,
+                        &mut names,
+                    );
+                }
+                if !names.iter().any(|x| x == n) {
+                    names.push(n.to_owned());
+                }
             }
         }
         if !config
@@ -931,19 +944,28 @@ fn collect_hits(
             if !names.iter().any(|n| n == name) {
                 continue;
             }
-            let base = call_base_value(module, inst);
+            let base = view.base_value(module, inst);
             for fact in &facts {
                 let Fact::Taint(tf) = &fact else { continue };
-                let position = if let Some(pos) = args
+                let position = if let Some(pos) = view
+                    .explicit_args
                     .iter()
                     .position(|&a| problem.operand_matches_fact(a, tf, iid))
                 {
                     format!("arg {pos}")
-                } else if this.is_some_and(|t| problem.operand_matches_fact(t, tf, iid)) {
+                } else if view
+                    .this_arg
+                    .is_some_and(|t| problem.operand_matches_fact(t, tf, iid))
+                {
                     "this".to_owned()
-                } else if base.is_some_and(|b| problem.operand_matches_fact(b, tf, iid)) {
+                } else if base != view.this_arg
+                    && base.is_some_and(|b| problem.operand_matches_fact(b, tf, iid))
+                {
                     "base".to_owned()
-                } else if problem.operand_matches_fact(*callee, tf, iid) {
+                } else if view
+                    .callee_val
+                    .is_some_and(|cv| problem.operand_matches_fact(cv, tf, iid))
+                {
                     "callee".to_owned()
                 } else {
                     continue; // unrelated fact at the call node

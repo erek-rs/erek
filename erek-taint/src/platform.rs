@@ -213,6 +213,19 @@ pub trait PlatformNameRules: Debug + Send + Sync + 'static {
         let _ = method_name;
         false
     }
+
+    /// Append platform-specific canonical callee name candidates for a static-dialect
+    /// method reference (`class_descriptor` e.g. `"Lpkg/Service;"`, `method_name` e.g. `"fetch"`).
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        is_static: bool,
+        is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        let _ = (class_descriptor, method_name, is_static, is_native, out);
+    }
 }
 
 /// No-op [`PlatformNameRules`] implementation for standard ECMAScript analysis.

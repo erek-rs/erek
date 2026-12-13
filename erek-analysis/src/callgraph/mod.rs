@@ -34,7 +34,14 @@ mod class_hierarchy;
 pub mod closed_dispatch;
 pub mod reactive;
 
-use class_hierarchy::ClassHierarchyIndex;
+pub(crate) use class_hierarchy::{
+    ClassHierarchyIndex, canonical_static_field_decl_and_key, canonical_static_field_key,
+    canonicalize_static_class_id, is_clean_external_static_super_ctor_call, resolve_field_sym,
+};
+pub use class_hierarchy::{
+    is_static_subtype_of, resolve_static_named_method_on_class,
+    resolve_static_virtual_method_on_class,
+};
 pub use closed_dispatch::{
     ClosedDispatchIndex, ClosedDispatchOracle, NoAliasOracle, func_or_lit_defines_prop,
     is_closed_local_cb_arg,
@@ -97,8 +104,9 @@ pub struct CallEdge {
 pub struct ResolutionHistogram {
     /// Sites resolved to at least one internal (has-body) function.
     pub resolved_internal: usize,
-    /// Sites resolved whose targets are ALL external (`is_external`
-    /// declarations — T6 attachment points).
+    /// Sites resolved whose targets are ALL external or bodyless
+    /// (`FunctionData::is_bodyless` — `EXTERNAL`, `NATIVE`, or `ABSTRACT`
+    /// declarations; T6 attachment points).
     pub resolved_external: usize,
     /// Sites with mixed internal+external targets.
     pub resolved_mixed: usize,
@@ -210,6 +218,26 @@ impl CallGraph {
                                 }
                             }
                         }
+                        Op::CallStatic { callee, .. } => CallEdge {
+                            caller,
+                            kind: CallKind::Direct,
+                            edge_kind: CallEdgeKind::Direct,
+                            targets: CallTargets::Resolved(vec![*callee]),
+                            resolution_complete: true,
+                        },
+                        Op::CallVirt {
+                            callee, receiver, ..
+                        } => hierarchy.resolve_call_virt(caller, *callee, *receiver),
+                        Op::EtsCallByName {
+                            receiver,
+                            method,
+                            args,
+                        } => hierarchy.resolve_ets_call_by_name(
+                            caller,
+                            *receiver,
+                            *method,
+                            args.len(),
+                        ),
                         Op::RequireModule { specifier } => {
                             let targets =
                                 links.resolve_require_module(module, Some(caller), *specifier);
@@ -310,7 +338,7 @@ impl CallGraph {
                 CallTargets::Resolved(targets) => {
                     let external = targets
                         .iter()
-                        .filter(|t| module.func(**t).is_some_and(|f| f.is_external))
+                        .filter(|t| module.func(**t).is_some_and(|f| f.is_bodyless()))
                         .count();
                     if external == 0 {
                         h.resolved_internal += 1;
@@ -358,54 +386,150 @@ impl CallGraph {
         oracle: &Rung1AliasOracle,
     ) -> CallGraph {
         let open_funcs = compute_open_caller_funcs(module, base);
-        let mut graph = base.clone();
-        let mut bridged: Vec<(FuncId, InstId)> = Vec::new();
+        let mut sites = base.sites.clone();
         for (iid, edge) in base.sites() {
-            if edge.edge_kind != CallEdgeKind::UnknownCallees {
-                continue;
-            }
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
-            let Op::Call { callee, kind, .. } = &inst.op else {
-                continue;
-            };
-            let answer = oracle.query(*callee, iid);
-            let mut funcs = BTreeSet::new();
-            for site in answer.sites.iter() {
-                trace_alloc_site(module, site, &mut funcs);
+            match &inst.op {
+                Op::Call { callee, kind, .. } => {
+                    if edge.edge_kind != CallEdgeKind::UnknownCallees {
+                        continue;
+                    }
+                    let answer = oracle.query(*callee, iid);
+                    let mut funcs = BTreeSet::new();
+                    for site in answer.sites.iter() {
+                        trace_alloc_site(module, site, &mut funcs);
+                    }
+                    if is_super_call(*kind) {
+                        funcs.remove(&edge.caller);
+                    }
+                    if funcs.is_empty() {
+                        continue;
+                    }
+                    let targets: Vec<FuncId> = funcs.into_iter().collect();
+                    let caller_closed = !answer.unbalanced
+                        || !open_funcs.get(edge.caller.index()).copied().unwrap_or(true);
+                    sites.insert(
+                        iid,
+                        CallEdge {
+                            caller: edge.caller,
+                            kind: *kind,
+                            edge_kind: CallEdgeKind::ResolvedValueFlow,
+                            targets: CallTargets::Resolved(targets),
+                            resolution_complete: answer.complete_for_resolution() && caller_closed,
+                        },
+                    );
+                }
+                Op::CallVirt {
+                    callee, receiver, ..
+                } => {
+                    if edge.edge_kind != CallEdgeKind::UnknownCallees && edge.resolution_complete {
+                        continue;
+                    }
+                    let answer = oracle.query(*receiver, iid);
+                    if answer.sites.is_empty() {
+                        continue;
+                    }
+                    let mut funcs = BTreeSet::new();
+                    let mut all_valid = true;
+                    for site in answer.sites.iter() {
+                        let Some(Op::NewObject { class: ocid }) = module.inst(site).map(|i| &i.op)
+                        else {
+                            all_valid = false;
+                            break;
+                        };
+                        let Some(tfid) =
+                            resolve_static_virtual_method_on_class(module, *ocid, *callee)
+                        else {
+                            all_valid = false;
+                            break;
+                        };
+                        if !module.func(tfid).is_some_and(|fd| !fd.is_bodyless()) {
+                            all_valid = false;
+                            break;
+                        }
+                        funcs.insert(tfid);
+                    }
+                    if !all_valid || funcs.is_empty() {
+                        continue;
+                    }
+                    let caller_closed = !answer.unbalanced
+                        || !open_funcs.get(edge.caller.index()).copied().unwrap_or(true);
+                    let complete = answer.complete_for_resolution() && caller_closed;
+                    if edge.edge_kind != CallEdgeKind::UnknownCallees && !complete {
+                        continue;
+                    }
+                    sites.insert(
+                        iid,
+                        CallEdge {
+                            caller: edge.caller,
+                            kind: CallKind::Dynamic,
+                            edge_kind: CallEdgeKind::ResolvedValueFlow,
+                            targets: CallTargets::Resolved(funcs.into_iter().collect()),
+                            resolution_complete: complete,
+                        },
+                    );
+                }
+                Op::EtsCallByName {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    if edge.edge_kind != CallEdgeKind::UnknownCallees && edge.resolution_complete {
+                        continue;
+                    }
+                    let answer = oracle.query(*receiver, iid);
+                    if answer.sites.is_empty() {
+                        continue;
+                    }
+                    let mut funcs = BTreeSet::new();
+                    let mut all_valid = true;
+                    for site in answer.sites.iter() {
+                        let Some(Op::NewObject { class: ocid }) = module.inst(site).map(|i| &i.op)
+                        else {
+                            all_valid = false;
+                            break;
+                        };
+                        let Some(tfid) = resolve_static_named_method_on_class(
+                            module,
+                            *ocid,
+                            *method,
+                            Some(args.len()),
+                        ) else {
+                            all_valid = false;
+                            break;
+                        };
+                        if !module.func(tfid).is_some_and(|fd| !fd.is_bodyless()) {
+                            all_valid = false;
+                            break;
+                        }
+                        funcs.insert(tfid);
+                    }
+                    if !all_valid || funcs.is_empty() {
+                        continue;
+                    }
+                    let caller_closed = !answer.unbalanced
+                        || !open_funcs.get(edge.caller.index()).copied().unwrap_or(true);
+                    let complete = answer.complete_for_resolution() && caller_closed;
+                    if edge.edge_kind != CallEdgeKind::UnknownCallees && !complete {
+                        continue;
+                    }
+                    sites.insert(
+                        iid,
+                        CallEdge {
+                            caller: edge.caller,
+                            kind: CallKind::Dynamic,
+                            edge_kind: CallEdgeKind::ResolvedValueFlow,
+                            targets: CallTargets::Resolved(funcs.into_iter().collect()),
+                            resolution_complete: complete,
+                        },
+                    );
+                }
+                _ => {}
             }
-            if is_super_call(*kind) {
-                funcs.remove(&edge.caller);
-            }
-            if funcs.is_empty() {
-                continue;
-            }
-            let targets: Vec<FuncId> = funcs.into_iter().collect();
-            for t in &targets {
-                bridged.push((*t, iid));
-            }
-            let caller_closed =
-                !answer.unbalanced || !open_funcs.get(edge.caller.index()).copied().unwrap_or(true);
-            graph.sites.insert(
-                iid,
-                CallEdge {
-                    caller: edge.caller,
-                    kind: *kind,
-                    edge_kind: CallEdgeKind::ResolvedValueFlow,
-                    targets: CallTargets::Resolved(targets),
-                    resolution_complete: answer.complete_for_resolution() && caller_closed,
-                },
-            );
         }
-        for (func, call) in bridged {
-            graph.callers.entry(func).or_default().push(call);
-        }
-        for v in graph.callers.values_mut() {
-            v.sort();
-            v.dedup();
-        }
-        graph
+        Self::from_edges(sites)
     }
 
     /// Refine `base` using whole-module closed class, singleton, lexical-scope,
@@ -432,7 +556,7 @@ impl CallGraph {
                 && callees.iter().all(|&f| {
                     module
                         .func(f)
-                        .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+                        .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
                 })
             {
                 let mut uniq = BTreeSet::new();

@@ -12,6 +12,7 @@ use crate::file::{
 };
 use crate::literal::decode_literal_array_values;
 use crate::model::*;
+use crate::string_pool::{StaticAnnBucket, StaticAnnEntry, StaticAnnKey, StaticAnnOwner};
 use crate::types::{
     AccessFlags, AnnotationValueType, Dialect, FunctionKind, SourceLang, Type, TypeId,
     type_id_from_shorty,
@@ -100,6 +101,7 @@ pub(super) fn decode_method_item(
     ann_visiting: &mut HashSet<u32>,
     ann_budget: &mut usize,
     lnp_budget: &mut usize,
+    mut static_ann_entries: Option<&mut Vec<StaticAnnEntry>>,
 ) -> Result<(Method, Option<PendingMethodOps>), Error> {
     let method_off = raw_m.offset;
     let name = str_cache
@@ -210,6 +212,13 @@ pub(super) fn decode_method_item(
             str_cache,
             ann_visiting,
             ann_budget,
+            static_ann_entries.as_deref_mut().map(|out| {
+                (
+                    StaticAnnOwner::Method(method_off),
+                    StaticAnnBucket::CompileTime,
+                    out,
+                )
+            }),
         )?,
         runtime: decode_annotation_list(
             reader,
@@ -221,6 +230,13 @@ pub(super) fn decode_method_item(
             str_cache,
             ann_visiting,
             ann_budget,
+            static_ann_entries.as_deref_mut().map(|out| {
+                (
+                    StaticAnnOwner::Method(method_off),
+                    StaticAnnBucket::Runtime,
+                    out,
+                )
+            }),
         )?,
         compile_time_type: decode_annotation_list(
             reader,
@@ -232,6 +248,13 @@ pub(super) fn decode_method_item(
             str_cache,
             ann_visiting,
             ann_budget,
+            static_ann_entries.as_deref_mut().map(|out| {
+                (
+                    StaticAnnOwner::Method(method_off),
+                    StaticAnnBucket::CompileTimeType,
+                    out,
+                )
+            }),
         )?,
         runtime_type: decode_annotation_list(
             reader,
@@ -243,6 +266,13 @@ pub(super) fn decode_method_item(
             str_cache,
             ann_visiting,
             ann_budget,
+            static_ann_entries.map(|out| {
+                (
+                    StaticAnnOwner::Method(method_off),
+                    StaticAnnBucket::RuntimeType,
+                    out,
+                )
+            }),
         )?,
     };
 
@@ -783,6 +813,7 @@ fn decode_param_annotations(
                 str_cache,
                 ann_visiting,
                 ann_budget,
+                None,
             )?;
             bucket[idx as usize].extend(anns);
         }
@@ -903,6 +934,7 @@ pub(super) fn decode_field_item(
     module_data_offsets: &mut HashSet<u32>,
     scope_names_offsets: &mut HashSet<u32>,
     phase_blob_offsets: &mut HashSet<u32>,
+    mut static_ann_entries: Option<&mut Vec<StaticAnnEntry>>,
 ) -> Result<Field, Error> {
     let field_off = raw_f.offset;
     let name = if raw_f.name_off == ABSENT {
@@ -1144,6 +1176,13 @@ pub(super) fn decode_field_item(
             str_cache,
             ann_visiting,
             ann_budget,
+            static_ann_entries.as_deref_mut().map(|out| {
+                (
+                    StaticAnnOwner::Field(field_off),
+                    StaticAnnBucket::CompileTime,
+                    out,
+                )
+            }),
         )?,
         runtime: decode_annotation_list(
             reader,
@@ -1155,6 +1194,13 @@ pub(super) fn decode_field_item(
             str_cache,
             ann_visiting,
             ann_budget,
+            static_ann_entries.map(|out| {
+                (
+                    StaticAnnOwner::Field(field_off),
+                    StaticAnnBucket::Runtime,
+                    out,
+                )
+            }),
         )?,
         compile_time_type: Vec::new(),
         runtime_type: Vec::new(),
@@ -1209,6 +1255,7 @@ pub(super) fn decode_annotation_list(
     str_cache: &mut StringItemCache,
     ann_visiting: &mut HashSet<u32>,
     ann_budget: &mut usize,
+    mut static_sink: Option<(StaticAnnOwner, StaticAnnBucket, &mut Vec<StaticAnnEntry>)>,
 ) -> Result<Vec<Annotation>, Error> {
     if offsets.is_empty() {
         return Ok(Vec::new());
@@ -1221,6 +1268,7 @@ pub(super) fn decode_annotation_list(
         });
         return Ok(Vec::new());
     }
+    let track_offsets = static_sink.is_some();
     let mut out = Vec::with_capacity(offsets.len());
     for &off in offsets {
         match decode_annotation_at(
@@ -1231,8 +1279,22 @@ pub(super) fn decode_annotation_list(
             str_cache,
             ann_visiting,
             ann_budget,
+            track_offsets,
         ) {
-            Ok(ann) => out.push(ann),
+            Ok((ann, preorder_offs)) => {
+                let decoded_idx = out.len() as u32;
+                out.push(ann);
+                if let Some((owner, bucket, ref mut entries)) = static_sink {
+                    entries.push((
+                        StaticAnnKey {
+                            owner,
+                            bucket,
+                            index: decoded_idx,
+                        },
+                        preorder_offs.into_boxed_slice(),
+                    ));
+                }
+            }
             Err(err) => {
                 if forensic {
                     diagnostics.push(DecodeDiagnostic {
@@ -1279,6 +1341,7 @@ fn open_ann_frame<'a>(
     entity_map: &HashMap<u32, StringId>,
     visiting: &mut HashSet<u32>,
     ann_budget: &mut usize,
+    mut preorder_offs: Option<&mut Vec<u32>>,
 ) -> Result<AnnDecodeFrame<'a>, Error> {
     if !visiting.insert(off) {
         return Err(Error::Malformed {
@@ -1301,6 +1364,9 @@ fn open_ann_frame<'a>(
             context: format!("annotation at offset {off:#x}"),
         });
     };
+    if let Some(offs) = preorder_offs.take() {
+        offs.push(off);
+    }
     let max_elems = (reader.file_size().saturating_sub(off) / 9) as usize;
     Ok(AnnDecodeFrame {
         off,
@@ -1312,6 +1378,10 @@ fn open_ann_frame<'a>(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "annotation root decoder threads entity map, string pool/cache, cycle set, budget, and offset tracking flag"
+)]
 fn decode_annotation_at(
     reader: &AbcReader<'_>,
     root_off: u32,
@@ -1320,10 +1390,18 @@ fn decode_annotation_at(
     str_cache: &mut StringItemCache,
     visiting: &mut HashSet<u32>,
     ann_budget: &mut usize,
-) -> Result<Annotation, Error> {
+    track_offsets: bool,
+) -> Result<(Annotation, Vec<u32>), Error> {
     visiting.clear();
     let res = decode_annotation_at_inner(
-        reader, root_off, entity_map, strings, str_cache, visiting, ann_budget,
+        reader,
+        root_off,
+        entity_map,
+        strings,
+        str_cache,
+        visiting,
+        ann_budget,
+        track_offsets,
     );
     if res.is_err() {
         visiting.clear();
@@ -1331,6 +1409,10 @@ fn decode_annotation_at(
     res
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "iterative annotation decoder threads entity map, string pool/cache, cycle set, budget, and offset tracking flag"
+)]
 fn decode_annotation_at_inner(
     reader: &AbcReader<'_>,
     root_off: u32,
@@ -1339,11 +1421,18 @@ fn decode_annotation_at_inner(
     str_cache: &mut StringItemCache,
     visiting: &mut HashSet<u32>,
     ann_budget: &mut usize,
-) -> Result<Annotation, Error> {
+    track_offsets: bool,
+) -> Result<(Annotation, Vec<u32>), Error> {
     use AnnotationValueType as AVT;
 
+    let mut preorder_offs: Vec<u32> = Vec::new();
     let mut stack: Vec<AnnDecodeFrame<'_>> = vec![open_ann_frame(
-        reader, root_off, entity_map, visiting, ann_budget,
+        reader,
+        root_off,
+        entity_map,
+        visiting,
+        ann_budget,
+        track_offsets.then_some(&mut preorder_offs),
     )?];
     let mut completed: Option<Annotation> = None;
 
@@ -1370,8 +1459,14 @@ fn decode_annotation_at_inner(
                             remaining,
                             decoded,
                         });
-                        let child =
-                            open_ann_frame(reader, next_off, entity_map, visiting, ann_budget)?;
+                        let child = open_ann_frame(
+                            reader,
+                            next_off,
+                            entity_map,
+                            visiting,
+                            ann_budget,
+                            track_offsets.then_some(&mut preorder_offs),
+                        )?;
                         stack.push(child);
                         continue;
                     }
@@ -1482,7 +1577,12 @@ fn decode_annotation_at_inner(
                 AVT::Annotation => {
                     frame.pending = Some(PendingAnnSlot::Scalar { name });
                     next_child = Some(open_ann_frame(
-                        reader, raw_val, entity_map, visiting, ann_budget,
+                        reader,
+                        raw_val,
+                        entity_map,
+                        visiting,
+                        ann_budget,
+                        track_offsets.then_some(&mut preorder_offs),
                     )?);
                     break;
                 }
@@ -1540,7 +1640,12 @@ fn decode_annotation_at_inner(
                             remaining: offsets_iter,
                         });
                         next_child = Some(open_ann_frame(
-                            reader, first_off, entity_map, visiting, ann_budget,
+                            reader,
+                            first_off,
+                            entity_map,
+                            visiting,
+                            ann_budget,
+                            track_offsets.then_some(&mut preorder_offs),
                         )?);
                         break;
                     }
@@ -1608,7 +1713,7 @@ fn decode_annotation_at_inner(
             elements: finished.elements,
         };
         if stack.is_empty() {
-            return Ok(ann);
+            return Ok((ann, preorder_offs));
         }
         completed = Some(ann);
     }
@@ -1671,6 +1776,17 @@ pub(super) fn read_annotation_array_from_elem(
             field: "annotation array element",
             context: format!("annotation at offset {ann_off:#x}, element {elem_idx}"),
         })?;
+    if tag == AnnotationValueType::Array as u8 {
+        if declared_count == 0 {
+            return Ok((AnnotationValueType::Array, Vec::new()));
+        }
+        return Err(Error::Malformed {
+            field: "annotation array element tag",
+            context: format!(
+                "annotation at offset {ann_off:#x}, element {elem_idx}: untyped array tag 0x48 ('H') requires count == 0, got {declared_count}"
+            ),
+        });
+    }
     if (declared_count as usize) > check_sp.len() {
         return Err(Error::Malformed {
             field: "annotation array element",

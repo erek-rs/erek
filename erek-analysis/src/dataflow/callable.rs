@@ -272,13 +272,29 @@ fn is_induction_step_of(module: &Module, arm_val: ValueId, phi_val: ValueId) -> 
 /// instruction that produced `callee` (also peeled across `Op::Mov` / `Op::Phi`).
 #[must_use]
 pub fn call_base_value(module: &Module, call: &Inst) -> Option<ValueId> {
-    let Op::Call { callee, this, .. } = &call.op else {
-        return None;
-    };
-    if let Some(t) = this {
-        return Some(peel_movs(module, *t));
+    match &call.op {
+        Op::Call { callee, this, .. } => {
+            if let Some(t) = this {
+                return Some(peel_movs(module, *t));
+            }
+            base_through_movs(module, *callee).map(|obj| peel_movs(module, obj))
+        }
+        Op::CallVirt { receiver, .. } | Op::EtsCallByName { receiver, .. } => {
+            Some(peel_movs(module, *receiver))
+        }
+        Op::CallStatic { callee, args } => {
+            let has_this_arg0 = module.func(*callee).is_some_and(|fd| {
+                fd.dialect == erek_ir::Dialect::StaticArkTS
+                    && fd.frame_abi.slots.this_index() == Some(0)
+            });
+            if has_this_arg0 {
+                args.first().map(|&v| peel_movs(module, v))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    base_through_movs(module, *callee).map(|obj| peel_movs(module, obj))
 }
 
 fn receiver_of_member_load(op: &Op) -> Option<ValueId> {

@@ -1,6 +1,7 @@
 # EREK
 
 [![CI](https://github.com/erek-rs/erek/actions/workflows/ci.yml/badge.svg)](https://github.com/erek-rs/erek/actions/workflows/ci.yml)
+[![Static Core Oracle](https://github.com/erek-rs/erek/actions/workflows/static-core-oracle.yml/badge.svg)](https://github.com/erek-rs/erek/actions/workflows/static-core-oracle.yml)
 [![codecov](https://codecov.io/github/erek-rs/erek/graph/badge.svg)](https://codecov.io/github/erek-rs/erek)
 
 A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembling, optimizing, rewriting, statically analyzing, and decompiling **OpenHarmony / HarmonyOS NEXT ArkCompiler (`.abc`)** and **Meta Hermes / React Native (`.hbc`, `v84`–`v99`)** bytecode and mobile application packages (`.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, and hybrid RNOH bundles).
@@ -11,13 +12,13 @@ A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembl
 
 - **Multi-Container & Dual-Engine Codecs (`erek-pkg`, `erek-abc`, `erek-hbc`)**:
   - 100% pure Safe Rust readers **and** `.abc` / `v99` `.hbc` / ZIP writers (`#![forbid(unsafe_code)]`, zero workspace or C/C++ dependencies) for `.hap`/`.hsp`/`.app`/`.hqf`/`.apk`/`.aab`/`.ipa` packages, `.abc` containers (`60B` dynamic `0.0.0.2`/`0.0.0.3`/`9.0.0.0`–`24.0.0.0` + `64B`/`72B` static `0.0.0.5`/`0.0.0.6`/`0.1.0.7`, `erek_abc` + `erek_abc::isa`), and Meta Hermes `.hbc` containers (`v84`–`v99`, `erek_hbc` + `erek_hbc::isa`, including V1 `12B` `SmallFuncHeader`, `V98Variant::{Early, Release}`, `ShapeTable`, `UIntSwitchImm` / `StringSwitchImm`, SLD literal pools, UTF-16/ASCII string tables, RegExp bytecode, `DebugInfo` `v84`–`v99`, and FIPS 180-4 footer SHA-1), with zero-copy `Arc<[u8]>` spans and `DecodeMode::{Strict, Forensic}`.
-  - Byte-identical `.pa` disassembler (`erek dis` on `.abc`, `7,435/7,435` vs. upstream `ark_disasm`), semantic `.pa` assembler (`erek asm`), and `hbcdump`-compatible `.hasm` disassembler (`erek dis` on `.hbc`).
-- **Frontend-Neutral `97`-Op SSA IR & Dual-Engine Rewriters (`erek-ir`, `erek-abc-ir`, `erek-hbc-ir`, `erek-opt`)**:
+  - Byte-identical `.pa` disassembler (`erek dis` on `.abc`, `7,435/7,435` dynamic + `72/72` & `etsstdlib.abc` static vs. upstream `ark_disasm`), semantic `.pa` assembler (`erek asm`), and `hbcdump`-compatible `.hasm` disassembler (`erek dis` on `.hbc`).
+- **Frontend-Neutral `125`-Op SSA IR & Dual-Engine Rewriters (`erek-ir`, `erek-abc-ir`, `erek-hbc-ir`, `erek-opt`)**:
   - Flat-arena `SymbolTable` & `HashTable`-backed `ConstPool`, built-in Braun SSA construction (`erek_ir::ssa_build`) + dominance-tree CSSA register allocation (`erek_ir::regalloc`), bit-identical parallel `.abc` & `.hbc` (`v84`–`v99`) SSA lifting, `Effects`-driven optimization (`Peephole`, `SCCP`, `ADCE` + `CfgSimplify`, `CopyProp`, intra-module `inline`), `.abc` lowering (`erek-abc-ir`), and **`v99`-pinned Hermes V1 `.hbc` lowering (`erek-hbc-ir`)** with legacy-coroutine-to-V1-state-machine transformation (`erek rewrite`).
 - **Interprocedural Static, Cross-Module & Cross-Bridge Taint Analysis (`erek-analysis`, `erek-taint`, `erek-model-ohos`, `erek-model-rn`)**:
-  - Engine-neutral iterative Semi-NCA dominators, ECMA-262 builtin fact registry, cursor-driven IFDS tabulation with shared `IfdsResult` CSR, `3`-rung alias & `k=1` whole-module pointer analysis (`PTA`), dynamic 16-slot `ChannelDomain` / `ChannelRegistry`, and generic cross-VM `BridgeSurface` (`link_bridge_modules`) + `CompositePlatform` paired with orthogonal **OpenHarmony (`erek-model-ohos`, `--preset ohos`)** and **React Native / Metro (`erek-model-rn`, `--preset rn`)** domain model packs (automatic `--preset rnoh` composition over `.hap` `resources/rawfile/*.hbc` ↔ `ets/*.abc` ArkTS `UITurboModule` / `emitDeviceEvent` ↔ `@ohos.*` with zero Cartesian-product glue crates).
-- **JS / TS, Metro & ArkUI Decompiler (`erek-decompile`, `erek-model-ohos/decompile`, `erek-model-rn/decompile`)**:
-  - Three-stage expression, control-flow, and state-machine (`function*`, `async`, `async*`, `yield*`, `for await..of`, including Hermes V1 `CreateGenerator` / `spawnAsync` stepper state machines) recovery across both `.abc` and `.hbc` (`v84`/`v89`/`v96`/`v98`/`v99` `hermesc`/`hermes` `6,833`-row Dream Gate) with deduplicated instruction-weight batching, `--split-modules` multi-file bundle recovery (`OHOS_SPLIT_POLICY` & `RN_SPLIT_POLICY` over `ClassRole::ModuleRecord`), and pluggable `--arkui` `@Component struct` reconstruction (`DecompileExtension`).
+  - Engine-neutral iterative Semi-NCA dominators, ECMA-262 & `std.core`/`std.interop` builtin fact registry, cursor-driven IFDS tabulation with shared `IfdsResult` CSR, `3`-rung alias & `k=1` whole-module pointer analysis (`PTA`), dynamic 16-slot `ChannelDomain` / `ChannelRegistry`, and generic cross-VM `BridgeSurface` (`link_bridge_modules`) + `CompositePlatform` paired with orthogonal **OpenHarmony (`erek-model-ohos`, `--preset ohos`, including dynamic ArkTS 1.1 ↔ static ArkTS 1.2 `ESValue`/`JSRuntime` hybrid interop)** and **React Native / Metro (`erek-model-rn`, `--preset rn`)** domain model packs (automatic `--preset rnoh` composition over `.hap` `resources/rawfile/*.hbc` ↔ `ets/*.abc` ArkTS `UITurboModule` / `emitDeviceEvent` ↔ `@ohos.*` with zero Cartesian-product glue crates).
+- **JS / TS, ArkTS 1.2, Metro & ArkUI Decompiler (`erek-decompile`, `erek-model-ohos/decompile`, `erek-model-rn/decompile`)**:
+  - Three-stage expression, control-flow, and state-machine (`function*`, `async`, `async*`, `yield*`, `for await..of`, including Hermes V1 `CreateGenerator` / `spawnAsync` stepper state machines and `static_core` `0.1.0.7` ArkTS 1.2 coroutines) recovery across dynamic/static `.abc` (`72/72` `ets2panda`/`ark` `static_dream_gate`) and `.hbc` (`v84`/`v89`/`v96`/`v98`/`v99` `hermesc`/`hermes` `6,833`-row Dream Gate) with deduplicated instruction-weight batching, `--split-modules` multi-file bundle recovery (`OHOS_SPLIT_POLICY` & `RN_SPLIT_POLICY` over `ClassRole::ModuleRecord` and static package namespaces), and pluggable `--arkui` `@Component` / `@ComponentV2 struct` reconstruction (`DecompileExtension`).
 
 ---
 
@@ -29,7 +30,7 @@ A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembl
 | [`erek-abc`](erek-abc/README.md) | Zero-dependency pure-Rust ArkCompiler `.abc` codec: `isa` (`Bytecode`, modern & `0.0.0.2` decoders, Fenwick encoder, relocation), `Strict`/`Forensic` container reader, deterministic `Builder` / `encode` writer, `StringPool`, and `pandasm` `.pa` layer |
 | [`erek-hbc`](erek-hbc/README.md) | Zero-dependency pure-Rust Meta Hermes `.hbc` (`v84`–`v99`) codec: `isa` (`202`-op `HbcOp`, `CodeSlice` switch codec, Fenwick encoder, `HbcBuiltin`), `Strict`/`Forensic` reader, `ShapeTable`/SLD/RegExp/`DebugInfo`, SHA-1, `v99` `HbcBuilder`, and `.hasm` disassembler |
 | [`erek-pkg`](erek-pkg/README.md) | Pure-Rust magic-byte container unpacker, stored ZIP writer, and module partitioner for `.hap` / `.hsp` / `.app` / `.hqf` / `.apk` / `.aab` / `.ipa` & hybrid RNOH packages |
-| [`erek-ir`](erek-ir/README.md) | Self-contained `97`-op SSA IR kernel: Semi-NCA `DomTree`/`PostDominators`, `UseDefChains`, `ssa_build` (Braun SSA + CFG partitioner), `regalloc` (CSSA dominance-tree coloring), `FuncBuilder`, `collections`, and verifier |
+| [`erek-ir`](erek-ir/README.md) | Self-contained `125`-op SSA IR kernel: Semi-NCA `DomTree`/`PostDominators`, `UseDefChains`, `ssa_build` (Braun SSA + CFG partitioner), `regalloc` (CSSA dominance-tree coloring), `FuncBuilder`, `collections`, and verifier |
 | [`erek-abc-ir`](erek-abc-ir/README.md) | Bidirectional `erek_abc::File` ↔ `erek_ir::Module` SSA lifter, in-place rewriter, and bytecode lowerer |
 | [`erek-hbc-ir`](erek-hbc-ir/README.md) | Bidirectional `erek_hbc::HbcFile` (`v84`–`v99`) ↔ `erek_ir::Module` SSA lifter and Hermes V1 `v99` coroutine state-machine & `SHLocals` bytecode lowerer |
 | [`erek-opt`](erek-opt/README.md) | SSA optimization passes (`Peephole`, `SCCP`, `ADCE`, `CopyProp`, `inline`) |
@@ -76,12 +77,13 @@ Local verification runs natively with **zero Docker / OrbStack dependency**:
 ```sh
 ./scripts/test-local.sh quick      # Fast fmt + clippy + unit tests (<5s incremental)
 ./scripts/test-local.sh full       # Full L1 static gates + synthetic workspace suite (<15s)
-./scripts/test-local.sh oracle     # Optional C++17 differential .abc oracle suite (oracles/abc-cpp)
-./scripts/test-local.sh hbc-oracle # Live Hermes CLI (v84/v89/v96/v98/v99) + 7,706-fixture Dream & v99 Rewrite Gates
-./scripts/test-local.sh all        # Full L1 + local offline corpus suites (.abc + .hbc)
+./scripts/test-local.sh oracle        # Optional C++17 differential .abc oracle suite (oracles/abc-cpp)
+./scripts/test-local.sh hbc-oracle    # Live Hermes CLI (v84/v89/v96/v98/v99) + 7,706-fixture Dream & v99 Rewrite Gates
+./scripts/test-local.sh static-oracle # Live OpenHarmony static_core 0.1.0.7 CLI (ets2panda/ark/ark_disasm) Dream & Hybrid Taint Gates
+./scripts/test-local.sh all           # Full L1 + local offline corpus suites (.abc + .hbc + static)
 ```
 
-Cross-OS builds (`6` 64-bit + `3` 32-bit targets), nightly Rust/C++ `ASan+UBSan` and `TSan` sanitizer gates, `llvm-cov` coverage, host-native Hermes CLI Dream Gates, and Docker-backed `ark_js_vm` / `es2abc` oracle comparisons run across the **`23`-job CI pipeline** (`.github/workflows/ci.yml`).
+Cross-OS builds (`6` 64-bit + `3` 32-bit targets), nightly Rust/C++ `ASan+UBSan` and `TSan` sanitizer gates, `llvm-cov` coverage, host-native Hermes CLI & OpenHarmony `static_core` `0.1.0.7` CLI Dream Gates, and Docker-backed `ark_js_vm` / `es2abc` oracle comparisons run across the **`24`-job CI pipeline** (`.github/workflows/ci.yml`) and **`Static Core Oracle`** workflow (`.github/workflows/static-core-oracle.yml`).
 
 - [**Architecture & Design Index (`design/README.md`)**](design/README.md)
 - [**Engineering Standards (`design/standards.md`)**](design/standards.md) & [**Design Decisions (`design/decisions.md`)**](design/decisions.md)

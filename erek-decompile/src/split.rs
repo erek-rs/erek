@@ -499,7 +499,7 @@ where
     let mut class_all_funcs: HashMap<ClassId, Vec<FuncId>> = HashMap::new();
     let mut class_funcs: HashMap<ClassId, Vec<FuncId>> = HashMap::new();
     let mut unwrapped_inits: BTreeSet<FuncId> = BTreeSet::new();
-    let ext_unwraps_init = !opts.call_entry && opts.extension.is_some();
+    let ext_unwraps_init = !opts.call_entry && opts.has_sugar_extension();
     for (fi, fdata) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
         class_all_funcs.entry(fdata.class_id).or_default().push(fid);
@@ -695,7 +695,7 @@ where
                     .copied()
                     .filter(|f| {
                         unwrapped_inits.contains(f)
-                            || ((opts.ts || opts.extension.is_some())
+                            || ((opts.ts || opts.has_sugar_extension())
                                 && !consumed.contains(f)
                                 && module.func(*f).is_some_and(|fd| {
                                     fd.role.is_module_init()
@@ -737,7 +737,7 @@ where
                         &index.const_method_refs,
                         &mut init_prep,
                     );
-                    if opts.ts || opts.extension.is_some() {
+                    if opts.ts || opts.has_sugar_extension() {
                         batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
                             module,
                             &index.const_method_refs,
@@ -819,7 +819,7 @@ where
                 &index.const_method_refs,
                 &mut batch_prepared,
             );
-            if opts.ts || opts.extension.is_some() {
+            if opts.ts || opts.has_sugar_extension() {
                 batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
                     module,
                     &index.const_method_refs,
@@ -1216,8 +1216,8 @@ fn emit_single_record(
     // 3. Per-record local module-slot predeclarations (never duplicating `import` locals,
     //    hoisted module-stored `enum`s, or top-level extension declarations!).
     let mut suppressed_lets = BTreeSet::new();
-    let ext_unwraps_init = !opts.call_entry && opts.extension.is_some();
-    if opts.ts || opts.extension.is_some() {
+    let ext_unwraps_init = !opts.call_entry && opts.has_sugar_extension();
+    if opts.ts || opts.has_sugar_extension() {
         let ts_enums = std::mem::take(&mut em.ts_enums);
         for &f in top_funcs {
             if module.func(f).is_some_and(|fd| {
@@ -1347,7 +1347,7 @@ fn emit_single_record(
                 method_refs,
                 &mut em.prepared,
             );
-            if opts.ts || opts.extension.is_some() {
+            if opts.ts || opts.has_sugar_extension() {
                 em.ts_enums
                     .extend(crate::ts_enum::desugar_ts_enums_in_batch(
                         module,
@@ -1357,7 +1357,9 @@ fn emit_single_record(
             }
 
             for &f in chunk {
-                if let Some(ext) = opts.extension.as_deref() {
+                if opts.has_sugar_extension()
+                    && let Some(ext) = opts.extension.as_deref()
+                {
                     ext.precompute_components(em, f);
                 }
                 let is_module_init = module.func(f).is_some_and(|fd| {
@@ -1365,6 +1367,7 @@ fn emit_single_record(
                 });
                 if !opts.call_entry
                     && is_module_init
+                    && opts.has_sugar_extension()
                     && opts
                         .extension
                         .as_deref()
@@ -1377,7 +1380,7 @@ fn emit_single_record(
                 if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                     entry_call = Some(emitted.0);
                 }
-                if opts.extension.is_some() {
+                if opts.has_sugar_extension() {
                     em.sugar_components.clear();
                 }
             }
@@ -1386,7 +1389,9 @@ fn emit_single_record(
         }
     } else {
         for &f in top_funcs {
-            if let Some(ext) = opts.extension.as_deref() {
+            if opts.has_sugar_extension()
+                && let Some(ext) = opts.extension.as_deref()
+            {
                 ext.precompute_components(em, f);
             }
             let is_module_init = module.func(f).is_some_and(|fd| {
@@ -1394,6 +1399,7 @@ fn emit_single_record(
             });
             if !opts.call_entry
                 && is_module_init
+                && opts.has_sugar_extension()
                 && opts
                     .extension
                     .as_deref()
@@ -1406,7 +1412,7 @@ fn emit_single_record(
             if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
                 entry_call = Some(emitted.0);
             }
-            if opts.extension.is_some() {
+            if opts.has_sugar_extension() {
                 em.sugar_components.clear();
             }
         }
@@ -1994,7 +2000,7 @@ mod tests {
         ] {
             let baseline = decompile_module_split(&m, &opts);
             assert_eq!(baseline.files.len(), 4);
-            if opts.extension.is_some() {
+            if opts.has_sugar_extension() {
                 assert_eq!(baseline.files[3].rel_path, "com.demo/app/src/Entry.ui");
                 assert!(
                     !baseline.files[3]

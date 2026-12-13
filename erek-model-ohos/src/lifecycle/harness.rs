@@ -5,7 +5,13 @@ use erek_analysis::lifecycle::{
     LifecycleHarnessConfig, LifecycleHookCall, SharedPreambleInit,
 };
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::Module;
+use erek_ir::function::FunctionData;
+use erek_ir::module::{Dialect, Modifiers};
+use erek_ir::op::StaticScalarTy;
+use erek_ir::ty::{StaticTy, Ty};
+use erek_ir::{FuncId, Module};
+
+use crate::ohmurl::OhmUrl;
 
 use super::{
     OHOS_COND_GLOBAL, OHOS_CONTEXT_GLOBAL, OHOS_HARNESS_FUNC, OHOS_WANT_GLOBAL, OhosComponentKind,
@@ -60,8 +66,13 @@ const EXTENSION_STEADY: &[(&str, bool, usize)] = &[
 /// Teardown-phase callbacks on `*ExtensionAbility` instances.
 const EXTENSION_TEARDOWN: &[(&str, bool, usize)] = &[("onDestroy", false, 0)];
 
-/// Creation-phase hooks on ArkUI `ViewPU` / `View` instances.
-const ARKUI_CREATE: &[&str] = &["aboutToAppear"];
+/// Creation-phase hooks on ArkUI `ViewPU` / `View` / static struct instances.
+///
+/// In ArkTS 1.2 (`ets2panda`), decorated field initializers on `@Entry` /
+/// `@Component` / `@ComponentV2` structs are lowered into `__initializeStruct`
+/// rather than `<ctor>`, so `__initializeStruct` must execute before
+/// `aboutToAppear` and steady-state `_build` / `build`.
+const ARKUI_CREATE: &[&str] = &["__initializeStruct", "aboutToAppear"];
 
 /// Steady-state render/page hooks dispatched inside `while (*)` on ArkUI
 /// `ViewPU` / `View` / `ViewV2` instances (`D3`, `#94`).
@@ -70,6 +81,7 @@ const ARKUI_STEADY: &[&str] = &[
     "initialRender",
     "initialRenderView",
     "build",
+    "_build",
     "onDidBuild",
     "rerender",
     "updateStateVars",
@@ -93,6 +105,145 @@ fn build_hook_arg_specs(arity: usize, first_is_want: bool) -> Vec<LifecycleArgSp
             }
         })
         .collect()
+}
+
+fn static_explicit_arity_of_func(fd: &FunctionData) -> usize {
+    let implicit = usize::from(!fd.modifiers.contains(Modifiers::STATIC));
+    if !fd.params.is_empty() {
+        fd.params.len().saturating_sub(implicit)
+    } else if let Some(sig) = &fd.sig {
+        sig.param_tys.len().saturating_sub(implicit)
+    } else {
+        0
+    }
+}
+
+fn static_formal_ty<'m>(
+    module: &'m Module,
+    fd: &'m FunctionData,
+    explicit_arity: usize,
+    explicit_idx: usize,
+) -> Option<&'m Ty> {
+    let implicit = usize::from(!fd.modifiers.contains(Modifiers::STATIC));
+    let param_ty = fd
+        .params
+        .get(implicit + explicit_idx)
+        .and_then(|&vid| module.value(vid))
+        .map(|v| &v.ty);
+    if let Some(ty) = param_ty
+        && !matches!(ty, Ty::Any)
+    {
+        return Some(ty);
+    }
+    if let Some(sig) = &fd.sig {
+        if !fd.params.is_empty() && sig.param_tys.len() == fd.params.len() {
+            if let Some(ty) = sig.param_tys.get(implicit + explicit_idx) {
+                return Some(ty);
+            }
+        } else if sig.param_tys.len() == explicit_arity {
+            if let Some(ty) = sig.param_tys.get(explicit_idx) {
+                return Some(ty);
+            }
+        } else if let Some(ty) = sig.param_tys.get(implicit + explicit_idx) {
+            return Some(ty);
+        }
+    }
+    param_ty
+}
+
+fn dummy_arg_spec_for_static_formal(
+    module: &Module,
+    fd: &FunctionData,
+    explicit_arity: usize,
+    explicit_idx: usize,
+    fallback_obj: LifecycleArgSpec,
+) -> LifecycleArgSpec {
+    match static_formal_ty(module, fd, explicit_arity, explicit_idx) {
+        Some(Ty::Static(st))
+            if StaticScalarTy::from_static_ty(*st).is_some() || matches!(st, StaticTy::Void) =>
+        {
+            LifecycleArgSpec::Undefined
+        }
+        _ => fallback_obj,
+    }
+}
+
+fn build_hook_args_for_func(
+    module: &Module,
+    mfid: FuncId,
+    default_arity: usize,
+    first_is_want: bool,
+    has_ability_preamble: bool,
+) -> Vec<LifecycleArgSpec> {
+    let mut specs = build_hook_arg_specs(default_arity, first_is_want);
+    if let Some(mfd) = module.func(mfid)
+        && mfd.dialect == Dialect::StaticArkTS
+    {
+        let exact_arity = static_explicit_arity_of_func(mfd);
+        specs.truncate(exact_arity);
+        let fallback_obj = if has_ability_preamble {
+            LifecycleArgSpec::SharedPreamble(1)
+        } else {
+            LifecycleArgSpec::FreshEmptyObject
+        };
+        while specs.len() < exact_arity {
+            let explicit_idx = specs.len();
+            specs.push(dummy_arg_spec_for_static_formal(
+                module,
+                mfd,
+                exact_arity,
+                explicit_idx,
+                fallback_obj,
+            ));
+        }
+    }
+    specs
+}
+
+fn build_ctor_args_for_component(
+    module: &Module,
+    ctor: FuncId,
+    dynamic_default: Vec<LifecycleArgSpec>,
+) -> Vec<LifecycleArgSpec> {
+    if let Some(cfd) = module.func(ctor)
+        && cfd.dialect == Dialect::StaticArkTS
+    {
+        let ctor_explicit = static_explicit_arity_of_func(cfd);
+        return (0..ctor_explicit)
+            .map(|idx| {
+                dummy_arg_spec_for_static_formal(
+                    module,
+                    cfd,
+                    ctor_explicit,
+                    idx,
+                    LifecycleArgSpec::FreshEmptyObject,
+                )
+            })
+            .collect();
+    }
+    dynamic_default
+}
+
+fn has_static_monitor_annotation(module: &Module, mfid: FuncId) -> bool {
+    let Some(mfd) = module.func(mfid) else {
+        return false;
+    };
+    if mfd.dialect != Dialect::StaticArkTS {
+        return false;
+    }
+    for ann in &mfd.annotations {
+        let Some(acls) = module.class(ann.class) else {
+            continue;
+        };
+        let desc = module.sym.resolve(acls.descriptor).unwrap_or("");
+        let stripped = OhmUrl::peel_ohmurl_path(OhmUrl::strip_descriptor(desc));
+        let leaf = stripped.rsplit(['/', '.', '$']).next().unwrap_or(stripped);
+        let clean = leaf.strip_suffix("Annotation").unwrap_or(leaf);
+        if matches!(clean, "Monitor" | "SyncMonitor") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Plan OpenHarmony component discovery and module-initializer ordering over
@@ -186,11 +337,16 @@ pub fn plan_ohos_entry_model(
                 let mut creation_calls = Vec::new();
                 for &(mname, first_is_want, arity) in ABILITY_CREATE {
                     if let Some(fids) = comp.methods.get(mname) {
-                        let args = build_hook_arg_specs(arity, first_is_want);
                         for &mfid in fids {
                             creation_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: args.clone(),
+                                args: build_hook_args_for_func(
+                                    module,
+                                    mfid,
+                                    arity,
+                                    first_is_want,
+                                    has_ability,
+                                ),
                             });
                         }
                     }
@@ -198,11 +354,16 @@ pub fn plan_ohos_entry_model(
                 let mut steady_calls = Vec::new();
                 for &(mname, first_is_want, arity) in ABILITY_STEADY {
                     if let Some(fids) = comp.methods.get(mname) {
-                        let args = build_hook_arg_specs(arity, first_is_want);
                         for &mfid in fids {
                             steady_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: args.clone(),
+                                args: build_hook_args_for_func(
+                                    module,
+                                    mfid,
+                                    arity,
+                                    first_is_want,
+                                    has_ability,
+                                ),
                             });
                         }
                     }
@@ -210,11 +371,16 @@ pub fn plan_ohos_entry_model(
                 let mut teardown_calls = Vec::new();
                 for &(mname, first_is_want, arity) in ABILITY_TEARDOWN {
                     if let Some(fids) = comp.methods.get(mname) {
-                        let args = build_hook_arg_specs(arity, first_is_want);
                         for &mfid in fids {
                             teardown_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: args.clone(),
+                                args: build_hook_args_for_func(
+                                    module,
+                                    mfid,
+                                    arity,
+                                    first_is_want,
+                                    has_ability,
+                                ),
                             });
                         }
                     }
@@ -222,7 +388,7 @@ pub fn plan_ohos_entry_model(
                 components.push(LifecycleComponentSpec {
                     class_id: comp.class_id,
                     ctor: comp.ctor,
-                    ctor_args: Vec::new(),
+                    ctor_args: build_ctor_args_for_component(module, comp.ctor, Vec::new()),
                     context_prop: Some(ContextPropSpec {
                         prop_name: "context",
                         global_marker: OHOS_CONTEXT_GLOBAL,
@@ -236,11 +402,16 @@ pub fn plan_ohos_entry_model(
                 let mut creation_calls = Vec::new();
                 for &(mname, first_is_want, arity) in EXTENSION_CREATE {
                     if let Some(fids) = comp.methods.get(mname) {
-                        let args = build_hook_arg_specs(arity, first_is_want);
                         for &mfid in fids {
                             creation_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: args.clone(),
+                                args: build_hook_args_for_func(
+                                    module,
+                                    mfid,
+                                    arity,
+                                    first_is_want,
+                                    has_ability,
+                                ),
                             });
                         }
                     }
@@ -248,11 +419,16 @@ pub fn plan_ohos_entry_model(
                 let mut steady_calls = Vec::new();
                 for &(mname, first_is_want, arity) in EXTENSION_STEADY {
                     if let Some(fids) = comp.methods.get(mname) {
-                        let args = build_hook_arg_specs(arity, first_is_want);
                         for &mfid in fids {
                             steady_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: args.clone(),
+                                args: build_hook_args_for_func(
+                                    module,
+                                    mfid,
+                                    arity,
+                                    first_is_want,
+                                    has_ability,
+                                ),
                             });
                         }
                     }
@@ -260,11 +436,16 @@ pub fn plan_ohos_entry_model(
                 let mut teardown_calls = Vec::new();
                 for &(mname, first_is_want, arity) in EXTENSION_TEARDOWN {
                     if let Some(fids) = comp.methods.get(mname) {
-                        let args = build_hook_arg_specs(arity, first_is_want);
                         for &mfid in fids {
                             teardown_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: args.clone(),
+                                args: build_hook_args_for_func(
+                                    module,
+                                    mfid,
+                                    arity,
+                                    first_is_want,
+                                    has_ability,
+                                ),
                             });
                         }
                     }
@@ -272,7 +453,7 @@ pub fn plan_ohos_entry_model(
                 components.push(LifecycleComponentSpec {
                     class_id: comp.class_id,
                     ctor: comp.ctor,
-                    ctor_args: Vec::new(),
+                    ctor_args: build_ctor_args_for_component(module, comp.ctor, Vec::new()),
                     context_prop: Some(ContextPropSpec {
                         prop_name: "context",
                         global_marker: OHOS_CONTEXT_GLOBAL,
@@ -289,7 +470,7 @@ pub fn plan_ohos_entry_model(
                         for &mfid in fids {
                             creation_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: Vec::new(),
+                                args: build_hook_args_for_func(module, mfid, 0, false, false),
                             });
                         }
                     }
@@ -300,7 +481,7 @@ pub fn plan_ohos_entry_model(
                         for &mfid in fids {
                             steady_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: Vec::new(),
+                                args: build_hook_args_for_func(module, mfid, 0, false, false),
                             });
                         }
                     }
@@ -317,10 +498,13 @@ pub fn plan_ohos_entry_model(
                         .get(&comp.ctor)
                         .is_some_and(|set| set.contains(s));
                     for &mfid in fids {
-                        if is_monitor || func_calls_observe(module, mfid) {
+                        if is_monitor
+                            || has_static_monitor_annotation(module, mfid)
+                            || func_calls_observe(module, mfid)
+                        {
                             steady_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: Vec::new(),
+                                args: build_hook_args_for_func(module, mfid, 0, false, false),
                             });
                         }
                     }
@@ -331,7 +515,7 @@ pub fn plan_ohos_entry_model(
                         for &mfid in fids {
                             teardown_calls.push(LifecycleHookCall {
                                 func: mfid,
-                                args: Vec::new(),
+                                args: build_hook_args_for_func(module, mfid, 0, false, false),
                             });
                         }
                     }
@@ -339,10 +523,14 @@ pub fn plan_ohos_entry_model(
                 components.push(LifecycleComponentSpec {
                     class_id: comp.class_id,
                     ctor: comp.ctor,
-                    ctor_args: vec![
-                        LifecycleArgSpec::Undefined,
-                        LifecycleArgSpec::FreshEmptyObject,
-                    ],
+                    ctor_args: build_ctor_args_for_component(
+                        module,
+                        comp.ctor,
+                        vec![
+                            LifecycleArgSpec::Undefined,
+                            LifecycleArgSpec::FreshEmptyObject,
+                        ],
+                    ),
                     context_prop: None,
                     creation_calls,
                     steady_calls,

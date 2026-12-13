@@ -13,14 +13,16 @@ pub(crate) use erek_analysis::dataflow::is_any_index_compatible_prop_str;
 use erek_analysis::module_link::ModuleLinkTable;
 pub(crate) use erek_ir::query::const_string_sym;
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, DefineClassData, FuncId, InstId, LitMethodKind, Module, Op,
-    Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, Const, DefineClassData, Dialect, FuncId, InstId, LitMethodKind,
+    Modifiers, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::names::{
-    call_method_leaf, callee_name_candidates_indexed_with_rules, normalize_specifier_with_rules,
-    quick_callee_leaf_sym_with_rules,
+    CallSiteView, call_inst_name_candidates_with_rules, call_method_leaf,
+    callee_name_candidates_indexed_with_rules, emit_static_class_method_candidates, is_call_op,
+    normalize_specifier_with_rules, quick_callee_leaf_sym_with_rules, static_call_method_leaf_sym,
+    static_call_name_candidates,
 };
 use crate::platform::PlatformNameRules;
 
@@ -218,7 +220,7 @@ impl HarnessGuard {
             for &iid in &entry_bb.insts {
                 let idx = call_cals.len();
                 pos_map.insert(iid, idx);
-                if matches!(module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                if module.inst(iid).is_some_and(|i| is_call_op(&i.op)) {
                     call_cals.push(collect_callees(iid));
                 }
             }
@@ -226,7 +228,7 @@ impl HarnessGuard {
             for &b in &hfd.blocks[1..] {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
-                    if matches!(module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                    if module.inst(iid).is_some_and(|i| is_call_op(&i.op)) {
                         for &c in callgraph.callees_of_call_at(iid) {
                             let _ = post_cals.set(c.index());
                         }
@@ -260,7 +262,7 @@ impl HarnessGuard {
                 while let Some(cur_b) = queue.pop_front() {
                     if let Some(bb) = module.block(cur_b) {
                         for &iid in &bb.insts {
-                            if matches!(module.inst(iid).map(|i| &i.op), Some(Op::Call { .. })) {
+                            if module.inst(iid).is_some_and(|i| is_call_op(&i.op)) {
                                 calls_vec.push(iid);
                             }
                         }
@@ -363,12 +365,22 @@ pub(super) fn build_harness_guard(module: &Module, harness_fid: Option<FuncId>) 
             };
             match &inst.op {
                 Op::StoreProp { object, value, .. }
-                | Op::StoreOwnPropName { object, value, .. } => {
+                | Op::StoreOwnPropName { object, value, .. }
+                | Op::StoreField {
+                    obj: object,
+                    val: value,
+                    ..
+                }
+                | Op::EtsStoreByName {
+                    obj: object,
+                    val: value,
+                    ..
+                } => {
                     if let Some(sites) = val_sites.get(value).cloned() {
                         val_sites.entry(*object).or_default().extend(sites);
                     }
                 }
-                Op::Mov { src } => {
+                Op::Mov { src } | Op::CheckCast { val: src, .. } => {
                     if let Some(r) = inst.result
                         && let Some(sites) = val_sites.get(src).cloned()
                     {
@@ -387,11 +399,11 @@ pub(super) fn build_harness_guard(module: &Module, harness_fid: Option<FuncId>) 
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
-            if let Op::Call { this, .. } = &inst.op {
+            if let Some(view) = CallSiteView::from_inst(module, inst) {
                 calls.insert(iid);
                 let mut allowed = HashSet::new();
-                if let Some(t) = this
-                    && let Some(sites) = val_sites.get(t)
+                if let Some(t) = view.this_arg
+                    && let Some(sites) = val_sites.get(&t)
                 {
                     allowed.extend(sites.iter().copied());
                 }
@@ -1079,10 +1091,11 @@ impl<'m> TaintProblem<'m> {
         if self.sink_leaves.is_empty() {
             return false;
         }
-        let Op::Call { callee, .. } = &inst.op else {
+        if !is_call_op(&inst.op) {
             return false;
-        };
+        }
         if let Some(leaf) = call_method_leaf(self.module, inst)
+            .or_else(|| static_call_method_leaf_sym(self.module, &inst.op))
             && self
                 .module
                 .sym
@@ -1092,7 +1105,8 @@ impl<'m> TaintProblem<'m> {
         {
             return true;
         }
-        if self.callgraph.callees_of_call_at(call).iter().any(|&f| {
+        let resolved_callees = self.callgraph.callees_of_call_at(call);
+        if resolved_callees.iter().any(|&f| {
             self.module
                 .func(f)
                 .and_then(|fd| self.module.sym.resolve(fd.name))
@@ -1102,31 +1116,39 @@ impl<'m> TaintProblem<'m> {
             return true;
         }
         let name_rules = self.name_rules();
-        if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
-            self.module,
-            &self.links,
-            &self.prop_stores,
-            name_rules,
-            caller,
-            *callee,
-        ) {
-            return self
-                .module
-                .sym
-                .resolve(leaf_sym)
-                .map(|s| s.rsplit('.').next().unwrap_or(s))
-                .is_some_and(|l| self.sink_leaves.contains(l));
+        if let Op::Call { callee, .. } = &inst.op {
+            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
+                self.module,
+                &self.links,
+                &self.prop_stores,
+                name_rules,
+                caller,
+                *callee,
+            ) {
+                return self
+                    .module
+                    .sym
+                    .resolve(leaf_sym)
+                    .map(|s| s.rsplit('.').next().unwrap_or(s))
+                    .is_some_and(|l| self.sink_leaves.contains(l));
+            }
+            callee_name_candidates_indexed_with_rules(
+                self.module,
+                &self.links,
+                Some(&self.prop_stores),
+                name_rules,
+                caller,
+                *callee,
+            )
+            .iter()
+            .any(|c| self.sink_leaves.contains(c.rsplit('.').next().unwrap_or(c)))
+        } else if name_rules.is_none() {
+            false
+        } else {
+            static_call_name_candidates(self.module, inst, resolved_callees, name_rules)
+                .iter()
+                .any(|c| self.sink_leaves.contains(c.rsplit('.').next().unwrap_or(c)))
         }
-        callee_name_candidates_indexed_with_rules(
-            self.module,
-            &self.links,
-            Some(&self.prop_stores),
-            name_rules,
-            caller,
-            *callee,
-        )
-        .iter()
-        .any(|c| self.sink_leaves.contains(c.rsplit('.').next().unwrap_or(c)))
     }
 
     /// Precompute the exact `InstId` bitset of call sites matching `self.config.sinks`
@@ -1150,17 +1172,40 @@ impl<'m> TaintProblem<'m> {
             let Some(inst) = self.module.inst(call_iid) else {
                 continue;
             };
-            let Op::Call { callee, .. } = &inst.op else {
+            if !is_call_op(&inst.op) {
                 continue;
-            };
-            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
-                self.module,
-                &self.links,
-                &self.prop_stores,
-                name_rules,
-                edge.caller,
-                *callee,
-            ) {
+            }
+            let resolved_callees = self.callgraph.callees_of_call_at(call_iid);
+            if let Op::Call { callee, .. } = &inst.op {
+                if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
+                    self.module,
+                    &self.links,
+                    &self.prop_stores,
+                    name_rules,
+                    edge.caller,
+                    *callee,
+                ) {
+                    let direct_match = self
+                        .module
+                        .sym
+                        .resolve(leaf_sym)
+                        .map(|s| s.rsplit('.').next().unwrap_or(s))
+                        .is_some_and(|l| self.sink_leaves.contains(l));
+                    let resolved_match = !direct_match
+                        && resolved_callees.iter().any(|&f| {
+                            self.module
+                                .func(f)
+                                .and_then(|fd| self.module.sym.resolve(fd.name))
+                                .map(|n| n.rsplit('.').next().unwrap_or(n))
+                                .is_some_and(|l| self.sink_leaves.contains(l))
+                        });
+                    if !direct_match && !resolved_match {
+                        continue;
+                    }
+                }
+            } else if name_rules.is_none()
+                && let Some(leaf_sym) = static_call_method_leaf_sym(self.module, &inst.op)
+            {
                 let direct_match = self
                     .module
                     .sym
@@ -1168,35 +1213,44 @@ impl<'m> TaintProblem<'m> {
                     .map(|s| s.rsplit('.').next().unwrap_or(s))
                     .is_some_and(|l| self.sink_leaves.contains(l));
                 let resolved_match = !direct_match
-                    && self
-                        .callgraph
-                        .callees_of_call_at(call_iid)
-                        .iter()
-                        .any(|&f| {
-                            self.module
-                                .func(f)
-                                .and_then(|fd| self.module.sym.resolve(fd.name))
-                                .map(|n| n.rsplit('.').next().unwrap_or(n))
-                                .is_some_and(|l| self.sink_leaves.contains(l))
-                        });
+                    && resolved_callees.iter().any(|&f| {
+                        self.module
+                            .func(f)
+                            .and_then(|fd| self.module.sym.resolve(fd.name))
+                            .map(|n| n.rsplit('.').next().unwrap_or(n))
+                            .is_some_and(|l| self.sink_leaves.contains(l))
+                    });
                 if !direct_match && !resolved_match {
                     continue;
                 }
             }
-            let mut cands = callee_name_candidates_indexed_with_rules(
+            let mut cands: Vec<String> = call_inst_name_candidates_with_rules(
                 self.module,
                 &self.links,
                 Some(&self.prop_stores),
                 name_rules,
                 edge.caller,
-                *callee,
+                inst,
+                resolved_callees,
             );
-            for &f in self.callgraph.callees_of_call_at(call_iid) {
+            for &f in resolved_callees {
                 if let Some(fd) = self.module.func(f)
                     && let Some(n) = self.module.sym.resolve(fd.name)
-                    && !cands.iter().any(|x| x == n)
                 {
-                    cands.push(n.to_owned());
+                    if fd.dialect == Dialect::StaticArkTS {
+                        emit_static_class_method_candidates(
+                            self.module,
+                            fd.class_id,
+                            n,
+                            fd.modifiers.contains(Modifiers::STATIC),
+                            fd.modifiers.contains(Modifiers::NATIVE),
+                            name_rules,
+                            &mut cands,
+                        );
+                    }
+                    if !cands.iter().any(|x| x == n) {
+                        cands.push(n.to_owned());
+                    }
                 }
             }
             if cands.iter().any(|c| sink_names.contains(c.as_str())) {
@@ -1277,11 +1331,16 @@ impl<'m> TaintProblem<'m> {
         for &a in args {
             let known = self.oracle.borrow().known_sites_at(a, call_iid);
             for s in known.iter() {
-                if matches!(
-                    self.module.inst(s).map(|i| &i.op),
-                    Some(Op::AllocClosure { .. })
-                ) && escaped_sites.insert(s)
-                {
+                let is_closure_or_lambda = match self.module.inst(s).map(|i| &i.op) {
+                    Some(Op::AllocClosure { .. }) => true,
+                    Some(Op::NewObject { class }) => {
+                        let mut fns = std::collections::BTreeSet::new();
+                        crate::gap::collect_static_lambda_methods(self.module, *class, &mut fns);
+                        !fns.is_empty()
+                    }
+                    _ => false,
+                };
+                if is_closure_or_lambda && escaped_sites.insert(s) {
                     esc_queue.push_back(s);
                 }
             }
@@ -1323,6 +1382,42 @@ impl<'m> TaintProblem<'m> {
         call_iid: InstId,
         inst: &erek_ir::Inst,
     ) -> bool {
+        let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+            return false;
+        };
+        if view.is_static_op {
+            let args = view.explicit_args;
+            let name_rules = self.name_rules();
+            let is_void_summary = |cand: &str| -> bool {
+                self.registry
+                    .peek(cand, args.len())
+                    .is_some_and(|s| s.flows.is_empty() && s.callback.is_none())
+            };
+            if let SiteClass::Summary { name, .. } = self.compute_class(call_iid, true).0
+                && is_void_summary(&name)
+            {
+                return true;
+            }
+            let cands = static_call_name_candidates(
+                self.module,
+                inst,
+                self.callgraph.callees_of_call_at(call_iid),
+                name_rules,
+            );
+            if cands.is_empty() {
+                return false;
+            }
+            let arg0_non_heap = args
+                .first()
+                .is_some_and(|&a0| self.cannot_be_user_heap_site(a0));
+            return cands.iter().all(|c| {
+                is_console_telemetry_builtin(c.as_str())
+                    || name_rules.is_some_and(|r| {
+                        r.is_non_escaping_call(c.as_str(), args.len(), arg0_non_heap)
+                    })
+                    || is_void_summary(c.as_str())
+            });
+        }
         let Op::Call {
             callee, args, kind, ..
         } = &inst.op

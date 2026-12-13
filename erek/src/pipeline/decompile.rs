@@ -229,7 +229,8 @@ fn decompile_arc(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<DecompiledModule> {
-    let emit_opts = emit_options_for_with_name_cache(opts, kind, name_cache)?;
+    let emit_opts =
+        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
     let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
     let mut ir = lift_module_parts(
         kind, abc, name, provenance, retain_cap, false, exec, observer,
@@ -354,7 +355,8 @@ fn decompile_arc_to_writer_raw<W: std::io::Write>(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<std::io::Result<usize>> {
-    let emit_opts = emit_options_for_with_name_cache(opts, kind, name_cache)?;
+    let emit_opts =
+        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
     let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
     let mut ir = lift_module_parts(
         kind, abc, name, provenance, retain_cap, false, exec, observer,
@@ -462,7 +464,8 @@ fn decompile_arc_to_path(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<usize> {
-    let emit_opts = emit_options_for_with_name_cache(opts, kind, name_cache)?;
+    let emit_opts =
+        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
     let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
     let mut ir = lift_module_parts(
         kind, abc, name, provenance, retain_cap, false, exec, observer,
@@ -585,7 +588,8 @@ fn decompile_split_arc(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<SplitDecompiledModule> {
-    let emit_opts = emit_options_for_with_name_cache(opts, kind, name_cache)?;
+    let emit_opts =
+        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
     let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
     let mut ir = lift_module_parts(
         kind, abc, name, provenance, retain_cap, true, exec, observer,
@@ -692,7 +696,8 @@ fn write_split_arc(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<(usize, usize)> {
-    let emit_opts = emit_options_for_with_name_cache(opts, kind, name_cache)?;
+    let emit_opts =
+        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
     let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
     let mut ir = lift_module_parts(
         kind, abc, name, provenance, retain_cap, true, exec, observer,

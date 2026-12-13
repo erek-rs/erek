@@ -153,7 +153,7 @@ impl<'m> PtaSession<'m> {
     pub fn finish(self) -> PtaOutcome {
         let root_sliced = !self.whole_module
             && self.module.functions.iter().enumerate().any(|(fi, fd)| {
-                !fd.is_external
+                !fd.is_bodyless()
                     && !fd.blocks.is_empty()
                     && !self.accumulated_roots.contains(&FuncId::new(fi as u32))
             });

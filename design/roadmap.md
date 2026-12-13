@@ -13,10 +13,10 @@
 
 ---
 
-## Active ArkCompiler Deep-Water Milestone (`#36`)
+## Completed ArkCompiler Static Core Milestone (`#36` — Phase A Read-Only)
 
-1. **[#36](https://github.com/erek-rs/erek/issues/36) (`#62`–`#69`) — ArkTS 1.2 Static Bytecode (`0.1.0.x` / `ets2panda`) & 1.1↔1.2 Interop ([`design/static-core.md`](static-core.md))**:
-   - Independent static ISA codegen (`#62`, `#64`), `0.0.0.5`/`0.0.0.6`/`0.1.0.7` static container & hybrid `.hap` decoding (`#63`), orthogonal static typed `Op` family (`#65`), static Braun SSA lifter (`#66`), `interop_js`/`ESValue`/`ANI` cross-dialect taint reusing `vendor/ohos-sdk/` (`#67`), typed ArkTS 1.2 decompilation (`#68`), and isolated `ets2panda`/`ark` CI oracle gates (`#69`).
+1. **[#36](https://github.com/erek-rs/erek/issues/36) (`#62`–`#69`) *(Shipped)* — ArkTS 1.2 Static Bytecode (`0.0.0.6`–`0.1.0.7` / `ets2panda`) & 1.1↔1.2 Interop ([`design/static-core.md`](static-core.md))**:
+   - Independent static ISA codegen (`#62`, `#64`), `0.0.0.6`/`0.1.0.7` static container & hybrid `.hap` decoding (`#63`), orthogonal static typed `Op` family (`#65`), static Braun SSA lifter (`#66`), CHA/PTA + `interop_js`/`ESValue`/`ANI` cross-dialect taint reusing `vendor/ohos-sdk/` (`#67`), typed ArkTS 1.2 & static `--arkui` decompilation (`#68`), and isolated `ets2panda`/`ark` CI oracle gates (`#69`, `.github/workflows/static-core-oracle.yml`).
 
 ---
 

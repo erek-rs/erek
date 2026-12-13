@@ -42,6 +42,7 @@ pub fn is_nullish_val(module: &Module, v: ValueId) -> bool {
         Some(ValueDef::Const(c)) => Some(c),
         Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
             Some(Op::LoadConst(c)) => Some(*c),
+            Some(Op::EtsNullValue) => return true,
             _ => None,
         },
         _ => None,
@@ -65,6 +66,7 @@ pub fn peel_movs_and_hole_checks(module: &Module, mut cur: ValueId) -> ValueId {
         match module.inst(iid).map(|i| &i.op) {
             Some(
                 Op::Mov { src }
+                | Op::CheckCast { val: src, .. }
                 | Op::ThrowUndefinedIfHole { value: src, .. }
                 | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
             ) => cur = *src,
@@ -1871,6 +1873,7 @@ fn build_const_string_carriers(
                         }
                     }
                     Op::Mov { .. }
+                    | Op::CheckCast { .. }
                     | Op::ThrowUndefinedIfHole { .. }
                     | Op::ThrowUndefinedIfHoleWithName { .. }
                     | Op::Phi { .. }
@@ -1990,6 +1993,7 @@ fn build_const_string_carriers(
             };
             match &inst.op {
                 Op::Mov { src }
+                | Op::CheckCast { val: src, .. }
                 | Op::ThrowUndefinedIfHole { value: src, .. }
                 | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                     if let Some(r) = inst.result {
@@ -2243,4 +2247,91 @@ fn eval_carrier_prop_load(
         .get(&(cs, prop))
         .copied()
         .unwrap_or(ValLat::Poisoned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+    use erek_ir::consts::Const;
+    use erek_ir::verify_module;
+
+    #[test]
+    fn ets_null_value_is_nullish_not_numeric_and_disqualifies_dyn_prop_carrier() {
+        let mut m = mk_module();
+        let f = add_func_named(&mut m, "func_main_0");
+        m.func_mut(f).unwrap().modifiers =
+            erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+        m.func_mut(f).unwrap().role = erek_ir::module::FuncRole::ModuleInit;
+        let b = entry_of(&m, f);
+
+        let ets_null = emit(&mut m, b, Op::EtsNullValue);
+        let mov_null = emit(&mut m, b, Op::Mov { src: ets_null });
+        let num_c = m.consts.push(Const::Int32(7));
+        let num_v = emit(&mut m, b, Op::LoadConst(num_c));
+        let null_c = m.consts.push(Const::Null);
+        let null_v = emit(&mut m, b, Op::LoadConst(null_c));
+
+        assert!(is_nullish_val(&m, ets_null));
+        assert!(is_nullish_val(&m, mov_null));
+        assert!(!is_definitely_numeric_const(&m, ets_null));
+        assert!(!is_definitely_numeric_const(&m, mov_null));
+        assert!(!is_definitely_numeric_const(&m, null_v));
+        assert!(is_definitely_numeric_const(&m, num_v));
+
+        // End-to-end carrier soundness: `carrier.null = "safe"` followed by
+        // `carrier[EtsNullValue] = "overwritten"` mutates property `"null"`,
+        // so `carrier.null` must NOT fold to `"safe"`.
+        let carrier = alloc_object(&mut m, b);
+        let null_prop = m.sym.intern("null");
+        let safe_sym = m.sym.intern("safe");
+        let safe_c = m.consts.push(Const::String(safe_sym));
+        let safe_v = emit(&mut m, b, Op::LoadConst(safe_c));
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreProp {
+                object: carrier,
+                name: null_prop,
+                value: safe_v,
+            },
+        );
+        let over_sym = m.sym.intern("overwritten");
+        let over_c = m.consts.push(Const::String(over_sym));
+        let over_v = emit(&mut m, b, Op::LoadConst(over_c));
+        emit_void(
+            &mut m,
+            b,
+            Op::StorePropDyn {
+                object: carrier,
+                key: ets_null,
+                value: over_v,
+            },
+        );
+        let loaded = emit(
+            &mut m,
+            b,
+            Op::LoadProp {
+                object: carrier,
+                name: null_prop,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(loaded),
+            },
+        );
+
+        assert!(verify_module(&m).is_ok());
+
+        let links = ModuleLinkTable::build(&m);
+        let cs = ConstStringAnalysis::build(&m, &links);
+        assert_eq!(
+            cs.const_string_sym(&m, loaded),
+            None,
+            "StorePropDyn with EtsNullValue key overwrites property 'null' and must disqualify folding"
+        );
+    }
 }

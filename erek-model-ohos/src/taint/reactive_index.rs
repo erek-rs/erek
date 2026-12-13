@@ -748,6 +748,129 @@ fn harvest_pass1(
                             idx.backing_props.insert(*name);
                         }
                     }
+                    Op::CallStatic { .. } | Op::CallVirt { .. }
+                        if !pre_scan.app_storage_shadowed =>
+                    {
+                        if let Some((mname, s_args)) =
+                            crate::reactive::storage::classify_static_app_storage_call(
+                                module, &inst.op,
+                            )
+                        {
+                            if is_storage_bookkeeping_method_name(mname) {
+                                bookkeeping_noop_calls.insert(iid);
+                                if matches!(mname, "has" | "Has" | "hasProp" | "HasProp") {
+                                    confirmed_channel_has_calls.insert(iid);
+                                }
+                            } else {
+                                match mname {
+                                    "setOrCreate" | "SetOrCreate" | "set" | "Set" => {
+                                        if s_args.len() >= 2 {
+                                            let key_sym = const_string_sym(module, s_args[0])
+                                                .or_else(|| {
+                                                    prop_idx
+                                                        .resolve_const_string_sym(module, s_args[0])
+                                                });
+                                            let ssym = channel_sym_or_any(app_dom, key_sym);
+                                            confirmed_storage_writes.insert(iid, app_dom);
+                                            channel_write_calls
+                                                .entry(iid)
+                                                .or_default()
+                                                .push((ssym, s_args[1]));
+                                            channel_value_operands.push((ssym, iid, s_args[1]));
+                                        } else {
+                                            bookkeeping_noop_calls.insert(iid);
+                                        }
+                                    }
+                                    "get" | "Get" => {
+                                        if !s_args.is_empty() {
+                                            let key_sym = const_string_sym(module, s_args[0])
+                                                .or_else(|| {
+                                                    prop_idx
+                                                        .resolve_const_string_sym(module, s_args[0])
+                                                });
+                                            let ssym = channel_sym_or_any(app_dom, key_sym);
+                                            confirmed_storage_reads.insert(iid, app_dom);
+                                            channel_read_calls.insert(iid, ssym);
+                                        } else {
+                                            bookkeeping_noop_calls.insert(iid);
+                                        }
+                                    }
+                                    "link" | "Link" | "ref" | "Ref" | "prop" | "Prop"
+                                    | "setAndLink" | "SetAndLink" | "setAndRef" | "SetAndRef"
+                                    | "setAndProp" | "SetAndProp" => {
+                                        if !s_args.is_empty() {
+                                            let is_two_way = matches!(
+                                                mname,
+                                                "link"
+                                                    | "Link"
+                                                    | "ref"
+                                                    | "Ref"
+                                                    | "setAndLink"
+                                                    | "SetAndLink"
+                                                    | "setAndRef"
+                                                    | "SetAndRef"
+                                            );
+                                            let key_sym = const_string_sym(module, s_args[0])
+                                                .or_else(|| {
+                                                    prop_idx
+                                                        .resolve_const_string_sym(module, s_args[0])
+                                                });
+                                            let ssym = channel_sym_or_any(app_dom, key_sym);
+                                            wrapper_sites.insert(iid);
+                                            storage_handles.insert(
+                                                iid,
+                                                ChannelHandleInfo {
+                                                    channel_sym: ssym,
+                                                    is_two_way,
+                                                },
+                                            );
+                                            channel_read_calls.insert(iid, ssym);
+                                            wrapper_channel_read_cands.push((
+                                                fid,
+                                                iid,
+                                                inst.result,
+                                            ));
+                                            if matches!(
+                                                mname,
+                                                "setAndLink"
+                                                    | "SetAndLink"
+                                                    | "setAndRef"
+                                                    | "SetAndRef"
+                                                    | "setAndProp"
+                                                    | "SetAndProp"
+                                            ) && let Some(&init_v) = s_args.get(1)
+                                            {
+                                                wrapper_init_args.insert(iid, init_v);
+                                                channel_write_calls
+                                                    .entry(iid)
+                                                    .or_default()
+                                                    .push((ssym, init_v));
+                                                channel_value_operands.push((ssym, iid, init_v));
+                                            }
+                                            if let Some(res) = inst.result {
+                                                wrapper_val_sites.insert(res);
+                                                push_sym_uniq(
+                                                    &mut readable_wrapper_vals,
+                                                    res,
+                                                    ssym,
+                                                );
+                                                if is_two_way {
+                                                    push_sym_uniq(
+                                                        &mut writable_wrapper_vals,
+                                                        res,
+                                                        ssym,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            bookkeeping_noop_calls.insert(iid);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

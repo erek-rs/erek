@@ -316,6 +316,9 @@ enum Ptr {
     /// Element-spread bridge pointer `(inst, ctx)` for `ArraySpread` and
     /// `CallKind::{Apply, NewSpread, SuperSpread}`.
     SpreadElem(InstId, PackedCtx),
+    /// Canonical static class/package field `(declaring_class_descriptor_sym, field_name_sym)`
+    /// shared across all contexts (`LoadStaticField` / `StoreStaticField`, `#67`).
+    StaticField(Sym, Sym),
 }
 
 /// Which buckets a load reads.
@@ -457,6 +460,23 @@ enum Handler {
     RecordMegaStorageObj {
         group: StorageCanaryGroup,
         is_recorded: bool,
+    },
+    /// Static `Op::CheckCast` / virtual-receiver type filter: forwards `Obj`s whose
+    /// static allocation class is a subtype of `target` (passing non-static `Obj`s
+    /// through conservatively; `#67`).
+    CheckCastFilter { dst: Ptr, target: ClassId },
+    /// On-the-fly static virtual/interface dispatch (`Op::CallVirt`, `#67`).
+    CallVirt {
+        call: InstId,
+        caller_ctx: PackedCtx,
+        callee: FuncId,
+    },
+    /// On-the-fly name-based static/interop method dispatch (`Op::EtsCallByName`, `#67`).
+    EtsCallByName {
+        call: InstId,
+        caller_ctx: PackedCtx,
+        method: Sym,
+        explicit_arity: usize,
     },
 }
 

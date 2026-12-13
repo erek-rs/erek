@@ -158,11 +158,60 @@ impl Index {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StaticAnnBucket {
+    CompileTime = 0,
+    Runtime = 1,
+    CompileTimeType = 2,
+    RuntimeType = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StaticAnnOwner {
+    Class(StringId),
+    Method(u32),
+    Field(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StaticAnnKey {
+    pub(crate) owner: StaticAnnOwner,
+    pub(crate) bucket: StaticAnnBucket,
+    pub(crate) index: u32,
+}
+
+pub(crate) type StaticAnnEntry = (StaticAnnKey, Box<[u32]>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StaticAnnOffsets {
+    entries: Vec<StaticAnnEntry>,
+}
+
+impl StaticAnnOffsets {
+    pub(crate) fn from_entries(mut entries: Vec<StaticAnnEntry>) -> Self {
+        entries.sort_by_key(|a| a.0);
+        entries.dedup_by(|a, b| a.0 == b.0);
+        Self { entries }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, key: StaticAnnKey) -> Option<&[u32]> {
+        let pos = self.entries.binary_search_by(|(k, _)| k.cmp(&key)).ok()?;
+        Some(&self.entries[pos].1)
+    }
+}
+
 /// Append-only, deduplicating flat-arena MUTF-8 / UTF-8 string pool.
 #[derive(Clone, Debug)]
 pub struct StringPool {
     arena: Arc<Arena>,
     index: Option<Index>,
+    static_ann_offsets: Option<Arc<StaticAnnOffsets>>,
 }
 
 impl Default for StringPool {
@@ -177,7 +226,17 @@ impl StringPool {
         Self {
             arena: Arc::new(Arena::new()),
             index: Some(Index::new()),
+            static_ann_offsets: None,
         }
+    }
+
+    pub(crate) fn set_static_ann_offsets(&mut self, offsets: StaticAnnOffsets) {
+        self.static_ann_offsets = (!offsets.is_empty()).then(|| Arc::new(offsets));
+    }
+
+    #[inline]
+    pub(crate) fn static_ann_offsets(&self) -> Option<&StaticAnnOffsets> {
+        self.static_ann_offsets.as_deref()
     }
 
     /// Drop the transient reverse-lookup hash tables while retaining all

@@ -32,7 +32,16 @@ pub fn sym_str(module: &Module, sym: Sym) -> String {
 pub fn lit_of(module: &Module, id: ConstId) -> Option<Lit> {
     let mut active = HashSet::new();
     active.insert(id);
-    const_to_lit_with_active(module, module.consts.get(id)?, &mut active)
+    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, false)
+}
+
+/// Convert a pooled constant to a lossless `Dialect::StaticArkTS` [`Lit`]
+/// (`Const::Int8` / `Const::Int32` -> [`Lit::Int64`], and raw Panda
+/// `Const::Null` -> [`Lit::Undefined`]).
+pub fn lit_of_static(module: &Module, id: ConstId) -> Option<Lit> {
+    let mut active = HashSet::new();
+    active.insert(id);
+    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, true)
 }
 
 /// Convert a [`Sym`] to its lossless [`Lit`] (`Lit::String` for valid UTF-8,
@@ -51,7 +60,7 @@ pub fn lit_of_sym(module: &Module, sym: Sym) -> Lit {
 /// to a [`Lit`] tree iteratively with an active-ancestor cycle guard.
 pub fn const_to_lit(module: &Module, c: &Const) -> Option<Lit> {
     let mut active = HashSet::new();
-    const_to_lit_with_active(module, c, &mut active)
+    const_to_lit_with_active(module, c, &mut active, false)
 }
 
 enum ConstBuildFrame<'a> {
@@ -76,20 +85,51 @@ enum ConstBuildFrame<'a> {
     },
 }
 
-fn scalar_const_to_lit(module: &Module, c: &Const) -> Option<Lit> {
+fn scalar_const_to_lit(module: &Module, c: &Const, static_dialect: bool) -> Option<Lit> {
     Some(match c {
         Const::Undefined => Lit::Undefined,
         Const::Hole => Lit::Hole,
-        Const::Null | Const::LitNull(_) => Lit::Null,
+        Const::Null => {
+            if static_dialect {
+                Lit::Undefined
+            } else {
+                Lit::Null
+            }
+        }
+        Const::LitNull(_) => Lit::Null,
         Const::Bool(b) => Lit::Bool(*b),
-        Const::Int8(n) => Lit::Number((*n as f64).to_bits()),
-        Const::Int32(n) => Lit::Number(((*n as i32) as f64).to_bits()),
+        Const::Int8(n) => {
+            if static_dialect {
+                Lit::Int64(*n as i64)
+            } else {
+                Lit::Number((*n as f64).to_bits())
+            }
+        }
+        Const::Int32(n) => {
+            if static_dialect {
+                Lit::Int64((*n as i32) as i64)
+            } else {
+                Lit::Number(((*n as i32) as f64).to_bits())
+            }
+        }
         Const::Float32(bits) => Lit::Number((f32::from_bits(*bits) as f64).to_bits()),
         Const::Number(bits) => Lit::Number(*bits),
         Const::Int64(v) => Lit::Int64(*v),
         Const::UInt64(v) => Lit::UInt64(*v),
-        Const::Accessor(n) | Const::BuiltinTypeIndex(n) => Lit::Number((*n as f64).to_bits()),
-        Const::MethodAffiliate(n) => Lit::Number((*n as f64).to_bits()),
+        Const::Accessor(n) | Const::BuiltinTypeIndex(n) => {
+            if static_dialect {
+                Lit::Int64(*n as i64)
+            } else {
+                Lit::Number((*n as f64).to_bits())
+            }
+        }
+        Const::MethodAffiliate(n) => {
+            if static_dialect {
+                Lit::Int64(*n as i64)
+            } else {
+                Lit::Number((*n as f64).to_bits())
+            }
+        }
         Const::String(s) | Const::EtsImplements(s) => lit_of_sym(module, *s),
         Const::BigInt(s) => Lit::BigInt(sym_str(module, *s)),
         Const::MethodRef { func, .. } => Lit::MethodRef(*func),
@@ -144,8 +184,9 @@ fn const_to_lit_with_active(
     module: &Module,
     root: &Const,
     active: &mut HashSet<ConstId>,
+    static_dialect: bool,
 ) -> Option<Lit> {
-    if let Some(lit) = scalar_const_to_lit(module, root) {
+    if let Some(lit) = scalar_const_to_lit(module, root, static_dialect) {
         return Some(lit);
     }
     let mut expanded_nodes: usize = 1;
@@ -172,7 +213,7 @@ fn const_to_lit_with_active(
                         return None;
                     }
                     let child = module.consts.get(cid)?;
-                    if let Some(lit) = scalar_const_to_lit(module, child) {
+                    if let Some(lit) = scalar_const_to_lit(module, child, static_dialect) {
                         out.push(lit);
                     } else {
                         if !active.insert(cid) {
@@ -215,7 +256,7 @@ fn const_to_lit_with_active(
                     }
                     let vcid = values[*idx - 1];
                     let vchild = module.consts.get(vcid)?;
-                    if let Some(vlit) = scalar_const_to_lit(module, vchild) {
+                    if let Some(vlit) = scalar_const_to_lit(module, vchild, static_dialect) {
                         out.push((k_lit, vlit));
                     } else {
                         *pending_key = Some(k_lit);
@@ -232,7 +273,7 @@ fn const_to_lit_with_active(
                     let kcid = keys[*idx];
                     *idx += 1;
                     let kchild = module.consts.get(kcid)?;
-                    if let Some(klit) = scalar_const_to_lit(module, kchild) {
+                    if let Some(klit) = scalar_const_to_lit(module, kchild, static_dialect) {
                         *pending_key = Some(klit);
                     } else {
                         if !active.insert(kcid) {
@@ -275,7 +316,7 @@ fn const_to_lit_with_active(
                     }
                     let tcid = *target;
                     let child = module.consts.get(tcid)?;
-                    if let Some(lit) = scalar_const_to_lit(module, child) {
+                    if let Some(lit) = scalar_const_to_lit(module, child, static_dialect) {
                         completed = Some(lit);
                     } else {
                         if !active.insert(tcid) {
@@ -854,9 +895,118 @@ pub fn render_lit_m(_module: &Module, lit: &Lit) -> String {
     render_lit_ex(lit, false)
 }
 
+/// Render an `f32` bit pattern as an ArkTS 1.2 `float` literal (`1.5f`, `0.0f`,
+/// `-0.0f`, `Float.NaN`, `Float.POSITIVE_INFINITY`, `Float.NEGATIVE_INFINITY`).
+pub fn render_static_float32(bits: u32) -> String {
+    let v = f32::from_bits(bits);
+    if v.is_nan() {
+        return "Float.NaN".to_string();
+    }
+    if v == f32::INFINITY {
+        return "Float.POSITIVE_INFINITY".to_string();
+    }
+    if v == f32::NEG_INFINITY {
+        return "Float.NEGATIVE_INFINITY".to_string();
+    }
+    let s = format!("{v:?}");
+    if let Some(epos) = s.find(['e', 'E'])
+        && !s[..epos].contains('.')
+    {
+        return format!("{}.0{}f", &s[..epos], &s[epos..]);
+    }
+    format!("{s}f")
+}
+
+/// Render an `f64` bit pattern as an ArkTS 1.2 `double` literal (`1.5`, `0.0`,
+/// `-0.0`, `Double.NaN`, `Double.POSITIVE_INFINITY`, `Double.NEGATIVE_INFINITY`).
+pub fn render_static_float64(bits: u64) -> String {
+    let v = f64::from_bits(bits);
+    if v.is_nan() {
+        return "Double.NaN".to_string();
+    }
+    if v == f64::INFINITY {
+        return "Double.POSITIVE_INFINITY".to_string();
+    }
+    if v == f64::NEG_INFINITY {
+        return "Double.NEGATIVE_INFINITY".to_string();
+    }
+    let s = format!("{v:?}");
+    if let Some(epos) = s.find(['e', 'E'])
+        && !s[..epos].contains('.')
+    {
+        return format!("{}.0{}", &s[..epos], &s[epos..]);
+    }
+    s
+}
+
+/// Render a pooled [`ConstId`] directly as an ArkTS 1.2 constant expression
+/// string (preserving `Const::Float32` `1.5f` / `Float.*` literals as well as
+/// nested array/object literal elements iteratively).
+pub(crate) fn render_const_static(module: &Module, id: ConstId) -> Option<String> {
+    if let Some(Const::Float32(bits)) = module.consts.get(id) {
+        return Some(render_static_float32(*bits));
+    }
+    if let Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) =
+        module.consts.get(id)
+    {
+        enum Task<'a> {
+            Cid(ConstId),
+            EndArr(usize),
+            Slice(&'a [ConstId]),
+        }
+        let mut active = HashSet::new();
+        active.insert(id);
+        let mut tasks = vec![Task::EndArr(items.len()), Task::Slice(items)];
+        let mut vals: Vec<String> = Vec::new();
+        while let Some(t) = tasks.pop() {
+            match t {
+                Task::Slice(slice) => {
+                    for &child in slice.iter().rev() {
+                        tasks.push(Task::Cid(child));
+                    }
+                }
+                Task::Cid(cid) => {
+                    let c = module.consts.get(cid)?;
+                    match c {
+                        Const::Float32(bits) => vals.push(render_static_float32(*bits)),
+                        Const::ArrayLiteral(sub) | Const::TypedArrayLiteral { items: sub, .. } => {
+                            if !active.insert(cid) {
+                                return None;
+                            }
+                            tasks.push(Task::EndArr(sub.len()));
+                            tasks.push(Task::Slice(sub));
+                        }
+                        _ => {
+                            let lit = lit_of_static(module, cid)?;
+                            vals.push(render_lit_static(&lit));
+                        }
+                    }
+                }
+                Task::EndArr(n) => {
+                    let start = vals.len().saturating_sub(n);
+                    let elems = vals.split_off(start);
+                    vals.push(format!("[{}]", elems.join(", ")));
+                }
+            }
+        }
+        return vals.pop();
+    }
+    lit_of_static(module, id).map(|l| render_lit_static(&l))
+}
+
+/// Iterative [`Lit`] renderer for `Dialect::StaticArkTS` (lossless `int`/`long`
+/// decimal integers without `n` suffixes, and `1.5` / `Double.*` for `f64`).
+pub(crate) fn render_lit_static(root: &Lit) -> String {
+    render_lit_impl(root, true, true)
+}
+
 /// Iterative [`Lit`] renderer shared between Stage-A dumps (`js_method_ref = false`)
 /// and Stage-C JS emission (`js_method_ref = true`).
 pub(crate) fn render_lit_ex(root: &Lit, js_method_ref: bool) -> String {
+    render_lit_impl(root, js_method_ref, false)
+}
+
+fn render_lit_impl(root: &Lit, js_method_ref: bool, static_dialect: bool) -> String {
     enum RenderFrame<'a> {
         Array {
             items: &'a [Lit],
@@ -873,19 +1023,50 @@ pub(crate) fn render_lit_ex(root: &Lit, js_method_ref: bool) -> String {
     let scalar = |lit: &Lit| -> Option<String> {
         Some(match lit {
             Lit::Undefined => "undefined".to_string(),
-            Lit::Hole => "undefined/*hole*/".to_string(),
+            Lit::Hole => {
+                if static_dialect {
+                    "undefined".to_string()
+                } else {
+                    "undefined/*hole*/".to_string()
+                }
+            }
             Lit::Null => "null".to_string(),
             Lit::Bool(b) => b.to_string(),
-            Lit::Number(bits) => render_number(*bits),
+            Lit::Number(bits) => {
+                if static_dialect {
+                    render_static_float64(*bits)
+                } else {
+                    render_number(*bits)
+                }
+            }
             Lit::Int64(v) => {
-                if v.unsigned_abs() > MAX_SAFE_INTEGER_MAGNITUDE {
+                if static_dialect {
+                    if *v == i32::MIN as i64 {
+                        "(-2147483647 - 1)".to_string()
+                    } else if *v == i64::MIN {
+                        "(-9223372036854775807 - 1)".to_string()
+                    } else {
+                        v.to_string()
+                    }
+                } else if v.unsigned_abs() > MAX_SAFE_INTEGER_MAGNITUDE {
                     format!("{v}n")
                 } else {
                     v.to_string()
                 }
             }
             Lit::UInt64(v) => {
-                if *v > MAX_SAFE_INTEGER_MAGNITUDE {
+                if static_dialect {
+                    if *v <= i64::MAX as u64 {
+                        v.to_string()
+                    } else {
+                        let sv = *v as i64;
+                        if sv == i64::MIN {
+                            "(-9223372036854775807 - 1)".to_string()
+                        } else {
+                            sv.to_string()
+                        }
+                    }
+                } else if *v > MAX_SAFE_INTEGER_MAGNITUDE {
                     format!("{v}n")
                 } else {
                     v.to_string()

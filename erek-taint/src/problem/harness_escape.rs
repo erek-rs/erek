@@ -449,7 +449,11 @@ impl<'m> TaintProblem<'m> {
                     ) => {
                         out.push(diid);
                     }
-                    Some(Op::GetLexVar { .. } | Op::LoadModuleVar { .. }) if out.is_empty() => {
+                    Some(
+                        Op::GetLexVar { .. }
+                        | Op::LoadModuleVar { .. }
+                        | Op::LoadStaticField { .. },
+                    ) if out.is_empty() => {
                         if let Some(csites) = class_def_sites.and_then(|m| m.get(&cid)) {
                             out.extend_from_slice(csites);
                         }
@@ -472,13 +476,25 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    let Some(Op::StoreModuleVar { index, value }) =
-                        self.module.inst(iid).map(|i| &i.op)
-                    else {
+                    let slot_and_val = match self.module.inst(iid).map(|i| &i.op) {
+                        Some(Op::StoreModuleVar { index, value }) => {
+                            Some(((f.class_id, *index), *value))
+                        }
+                        Some(Op::StoreStaticField { class, field, val }) => {
+                            crate::names::canonical_static_field_slot(
+                                self.module,
+                                &self.links,
+                                *class,
+                                *field,
+                            )
+                            .map(|pair| (pair, *val))
+                        }
+                        _ => None,
+                    };
+                    let Some((pair, value)) = slot_and_val else {
                         continue;
                     };
-                    let seeds = resolve_export_seed_sites(*value, iid, f.class_id);
-                    let pair = (f.class_id, *index);
+                    let seeds = resolve_export_seed_sites(value, iid, pair.0);
                     for s in &seeds {
                         let list = raw_module_slots.entry(*s).or_default();
                         if list.last() != Some(&pair) {
@@ -487,12 +503,12 @@ impl<'m> TaintProblem<'m> {
                     }
                     if (!is_rung2
                         || (seeds.is_empty()
-                            && self.oracle.borrow().site_info_at(*value, iid).has_unknown))
-                        && !is_non_container_export_val(*value)
+                            && self.oracle.borrow().site_info_at(value, iid).has_unknown))
+                        && !is_non_container_export_val(value)
                     {
-                        let list = raw_container_slots.entry(f.class_id).or_default();
-                        if list.last() != Some(index) {
-                            list.push(*index);
+                        let list = raw_container_slots.entry(pair.0).or_default();
+                        if list.last() != Some(&pair.1) {
+                            list.push(pair.1);
                         }
                     }
                 }

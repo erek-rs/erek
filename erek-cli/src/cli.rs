@@ -236,7 +236,9 @@ pub struct TaintArgs {
     #[arg(long, value_name = "NAME")]
     pub preset: Option<String>,
     /// Link all selected container modules (`--all`) into a single unified IR
-    /// module so cross-container `@bundle:` imports resolve end-to-end.
+    /// module so cross-container `@bundle:` imports and hybrid ArkTS 1.1 ↔ 1.2
+    /// (`ets/modules.abc` + `ets/modules_static.abc`) interop bridges resolve
+    /// end-to-end.
     #[arg(long = "link-modules")]
     pub link_modules: bool,
     /// Override `TaintConfig::alias_rung` (`0` = local def-chain, `1` = demand

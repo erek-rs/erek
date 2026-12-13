@@ -6,13 +6,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use erek_analysis::dataflow::call_base_value;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId};
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing};
 use erek_ir::{BlockId, CallKind, FuncId, InstId, Module, Op, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
+use crate::names::{CallSiteView, is_call_op};
 use crate::oracle::Oracle;
 
 use super::escape::LocalSiteEscape;
@@ -169,11 +169,17 @@ impl<'m> TaintProblem<'m> {
         let Some(exit_inst) = module.inst(exit) else {
             return false;
         };
-        if matches!(
-            exit_inst.op,
-            Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
-        ) && !self.has_uncaught_observers_for(callee)
-        {
+        let is_uncaught_op = is_call_op(&exit_inst.op)
+            || matches!(
+                exit_inst.op,
+                Op::Throw { .. }
+                    | Op::RequireModule { .. }
+                    | Op::EtsAsyncOp {
+                        kind: erek_ir::op::EtsAsyncKind::Reject,
+                        arg: Some(_),
+                    }
+            );
+        if is_uncaught_op && !self.has_uncaught_observers_for(callee) {
             return false;
         }
         if !self.config.sinks.is_empty()
@@ -182,9 +188,17 @@ impl<'m> TaintProblem<'m> {
         {
             return false;
         }
+        let thrown_val = match &exit_inst.op {
+            Op::Throw { value }
+            | Op::EtsAsyncOp {
+                kind: erek_ir::op::EtsAsyncKind::Reject,
+                arg: Some(value),
+            } => Some(*value),
+            _ => None,
+        };
         if fact.is_state_base() {
-            if let Op::Throw { value } = &exit_inst.op
-                && self.operand_matches_fact(*value, fact, exit)
+            if let Some(value) = thrown_val
+                && self.operand_matches_fact(value, fact, exit)
             {
                 true
             } else {
@@ -198,8 +212,13 @@ impl<'m> TaintProblem<'m> {
                             && (self.ctor_this_of(callee) == Some(v)
                                 || module.func(callee).is_some_and(|fd| fd.params.contains(&v))))
                 }
-                Op::Throw { value } => v == *value || self.operand_matches_fact(*value, fact, exit),
-                Op::Call { .. } | Op::RequireModule { .. } => v == UNCAUGHT_EXCEPTION_VALUE,
+                _ if thrown_val.is_some() => {
+                    let value = thrown_val.unwrap_or(v);
+                    v == value || self.operand_matches_fact(value, fact, exit)
+                }
+                op if is_call_op(op) || matches!(op, Op::RequireModule { .. }) => {
+                    v == UNCAUGHT_EXCEPTION_VALUE
+                }
                 _ => false,
             }
         } else {
@@ -249,10 +268,16 @@ impl<'m> TaintProblem<'m> {
         }
         if !self.in_path_replay
             && let Some(exit_inst) = module.inst(exit)
-            && matches!(
-                exit_inst.op,
-                Op::Throw { .. } | Op::Call { .. } | Op::RequireModule { .. }
-            )
+            && (is_call_op(&exit_inst.op)
+                || matches!(
+                    exit_inst.op,
+                    Op::Throw { .. }
+                        | Op::RequireModule { .. }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Reject,
+                            arg: Some(_),
+                        }
+                ))
             && !self.has_uncaught_observers_for(callee)
         {
             return false;
@@ -304,7 +329,11 @@ impl<'m> TaintProblem<'m> {
                 && fact.is_state_base()
                 && !matches!(
                     &exit_inst.op,
-                    Op::Throw { value } if self.operand_matches_fact(*value, fact, exit)
+                    Op::Throw { value }
+                    | Op::EtsAsyncOp {
+                        kind: erek_ir::op::EtsAsyncKind::Reject,
+                        arg: Some(value),
+                    } if self.operand_matches_fact(*value, fact, exit)
                 )
             {
                 return self.state_can_leave_callee(Some(cs), callee, source_id, fact);
@@ -1347,8 +1376,9 @@ impl<'m> TaintProblem<'m> {
                 }
             };
             inst.op.for_each_operand(&mut record_val);
-            if matches!(inst.op, Op::Call { .. })
-                && let Some(bv) = call_base_value(self.module, inst)
+            if crate::names::is_call_op(&inst.op)
+                && let Some(bv) = CallSiteView::from_inst(self.module, inst)
+                    .and_then(|vw| vw.base_value(self.module, inst))
             {
                 record_val(bv);
             }
@@ -1368,6 +1398,9 @@ impl<'m> TaintProblem<'m> {
                 | Op::LoadPropIdx { object: recv, .. }
                 | Op::LoadPropDyn { object: recv, .. }
                 | Op::LoadPrivate { obj: recv, .. }
+                | Op::LoadField { obj: recv, .. }
+                | Op::EtsLoadByName { obj: recv, .. }
+                | Op::LoadElem { arr: recv, .. }
                 | Op::LoadSuper {
                     this_value: recv, ..
                 }
@@ -1414,11 +1447,17 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                 }
-                Op::Call { args, kind, .. } => {
-                    if matches!(
-                        kind,
-                        CallKind::Apply | CallKind::NewSpread | CallKind::SuperSpread
-                    ) && let Some(&arr) = args.first()
+                op if is_call_op(op) => {
+                    if let Some((_, arr)) =
+                        crate::names::static_interop_varargs_spread(self.module, inst)
+                    {
+                        check_unk_recv(arr);
+                    } else if let Some(view) = CallSiteView::from_inst(self.module, inst)
+                        && matches!(
+                            view.kind,
+                            CallKind::Apply | CallKind::NewSpread | CallKind::SuperSpread
+                        )
+                        && let Some(&arr) = view.explicit_args.first()
                     {
                         check_unk_recv(arr);
                     }
@@ -1545,10 +1584,9 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     for &iid in &bb.insts {
-                        if !matches!(
-                            self.module.inst(iid).map(|i| &i.op),
-                            Some(Op::Call { .. } | Op::RequireModule { .. })
-                        ) {
+                        if !self.module.inst(iid).is_some_and(|i| {
+                            is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. })
+                        }) {
                             continue;
                         }
                         for &v in self.callgraph.callees_of_call_at(iid) {
@@ -1698,10 +1736,9 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(
-                        self.module.inst(iid).map(|i| &i.op),
-                        Some(Op::Call { .. } | Op::RequireModule { .. })
-                    ) {
+                    if !self.module.inst(iid).is_some_and(|i| {
+                        is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. })
+                    }) {
                         continue;
                     }
                     let mut visit_callee = |v: FuncId| {

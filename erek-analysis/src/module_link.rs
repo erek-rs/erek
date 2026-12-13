@@ -20,15 +20,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use erek_ir::consts::{Const, ConstPool};
+use erek_ir::frame::FrameSlots;
 use erek_ir::function::FunctionData;
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 use erek_ir::module::{
-    ClassData, ClassRole, EsModule, ExportDecl, FuncRole, ImportDecl, Module, ModuleRecord,
-    ModuleRecordKind,
+    ClassData, ClassRole, Dialect, EsModule, ExportDecl, FuncRole, ImportDecl, Modifiers, Module,
+    ModuleRecord, ModuleRecordKind, SourceLang,
 };
 use erek_ir::op::Op;
 use erek_ir::remap::{IdRemapper, remap_module_body};
 use erek_ir::symbol::SymbolTable;
+use erek_ir::ty::Ty;
 
 fn default_strip_descriptor(raw: &str) -> &str {
     raw.strip_prefix('L')
@@ -346,6 +348,180 @@ pub(crate) fn is_singleton_init_func(module: &Module, fd: &FunctionData) -> bool
             && matches!(sym_str(module, fd.name), "func_main_0" | "<cctor>"))
 }
 
+/// Whether `cls` is a `Dialect::StaticArkTS` class or `ETSGLOBAL` carrier
+/// whose `ClassData::{descriptor, name, role}` must never be rewritten during
+/// multi-module normalization (`#67`).
+///
+/// Evaluates `cls` per-class without reading `module.dialect` so merged modules
+/// combining `1.1` dynamic and `1.2` static records behave identically regardless
+/// of merge order (`N20`).
+#[inline]
+pub(crate) fn is_static_global_or_dialect_class(module: &Module, cls: &ClassData) -> bool {
+    if is_metadata_class(module, cls) || cls.role.is_module_record() {
+        return false;
+    }
+    let desc = sym_str(module, cls.descriptor);
+    if desc == "L_GLOBAL;" {
+        return false;
+    }
+    if desc == "LETSGLOBAL;" || desc.ends_with("/ETSGLOBAL;") {
+        return true;
+    }
+    let has_dynamic_method = cls.methods.iter().any(|&fid| {
+        module.func(fid).is_some_and(|fd| {
+            fd.dialect == Dialect::DynamicEcma && fd.role != FuncRole::SyntheticHarness
+        })
+    });
+    if has_dynamic_method {
+        return false;
+    }
+    cls.methods.iter().any(|&fid| {
+        module
+            .func(fid)
+            .is_some_and(|fd| fd.dialect == Dialect::StaticArkTS)
+    }) || cls.fields.iter().any(|f| matches!(f.ty, Ty::Static(_)))
+        || (cls.role == ClassRole::Global && cls.source_lang == SourceLang::ArkTS)
+}
+
+fn collect_static_ir_referenced_classes(module: &Module) -> Vec<bool> {
+    fn mark_ty(ty: &Ty, out: &mut [bool]) {
+        let mut stack = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Ty::Static(erek_ir::ty::StaticTy::Reference(rcid)) => {
+                    if let Some(slot) = out.get_mut(rcid.index()) {
+                        *slot = true;
+                    }
+                }
+                Ty::Union(items) => {
+                    for item in items.iter() {
+                        stack.push(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = vec![false; module.classes.len()];
+    for cls in &module.classes {
+        if let Some(sup) = cls.super_class
+            && let Some(slot) = out.get_mut(sup.index())
+        {
+            *slot = true;
+        }
+        for &iface in &cls.interfaces {
+            if let Some(slot) = out.get_mut(iface.index()) {
+                *slot = true;
+            }
+        }
+        for f in &cls.fields {
+            mark_ty(&f.ty, &mut out);
+        }
+    }
+    for v in &module.values {
+        mark_ty(&v.ty, &mut out);
+    }
+    for fd in &module.functions {
+        if let Some(ref sig) = fd.sig {
+            for pty in &sig.param_tys {
+                mark_ty(pty, &mut out);
+            }
+            if let Some(ref rty) = sig.return_ty {
+                mark_ty(rty, &mut out);
+            }
+        }
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::NewObject { class }
+                    | Op::NewArray {
+                        array_class: class, ..
+                    }
+                    | Op::LoadField { class, .. }
+                    | Op::StoreField { class, .. }
+                    | Op::LoadStaticField { class, .. }
+                    | Op::StoreStaticField { class, .. }
+                    | Op::LoadType { class }
+                    | Op::CheckCast { target: class, .. }
+                    | Op::StaticInstanceOf { target: class, .. } => {
+                        if let Some(slot) = out.get_mut(class.index()) {
+                            *slot = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `cls` is a static class/interface/array/global record eligible for
+/// [`ModuleLinkTable::static_class_by_descriptor`] lookup.
+fn is_static_indexed_class(
+    module: &Module,
+    cid: ClassId,
+    cls: &ClassData,
+    has_owner_module_record: bool,
+    is_static_ir_referenced: bool,
+) -> bool {
+    if is_metadata_class(module, cls) || cls.modifiers.contains(Modifiers::ANNOTATION) {
+        return false;
+    }
+    if has_owner_module_record
+        || cls.role.is_module_record()
+        || module.class_module_record(cid).is_some()
+        || json_const_of(module, cls).is_some()
+        || sym_str(module, cls.descriptor) == "L_GLOBAL;"
+    {
+        return false;
+    }
+    if is_static_global_or_dialect_class(module, cls) {
+        return true;
+    }
+    if cls.role.is_global() {
+        return false;
+    }
+    let has_dynamic_method = cls.methods.iter().any(|&fid| {
+        module.func(fid).is_some_and(|fd| {
+            fd.dialect == Dialect::DynamicEcma && fd.role != FuncRole::SyntheticHarness
+        })
+    });
+    if has_dynamic_method {
+        return false;
+    }
+    let desc = sym_str(module, cls.descriptor);
+    let has_class_desc = (desc.starts_with('L') && desc.ends_with(';')) || desc.starts_with('[');
+    is_static_ir_referenced
+        || cls.source_lang == SourceLang::ArkTS
+        || cls.super_class.is_some()
+        || !cls.interfaces.is_empty()
+        || cls.fields.iter().any(|f| matches!(f.ty, Ty::Static(_)))
+        || (has_class_desc
+            && cls.modifiers.intersects(
+                Modifiers::INTERFACE
+                    | Modifiers::ABSTRACT
+                    | Modifiers::EXTERNAL
+                    | Modifiers::FINAL
+                    | Modifiers::PUBLIC,
+            ))
+        || desc.starts_with('[')
+}
+
+/// Whether `cls` is a static ArkTS package/root global carrier (`LETSGLOBAL;` /
+/// `L<pkg>/ETSGLOBAL;` or static `ClassRole::Global`).
+#[inline]
+fn is_static_global_carrier(module: &Module, cls: &ClassData) -> bool {
+    let desc = sym_str(module, cls.descriptor);
+    desc == "LETSGLOBAL;"
+        || desc.ends_with("/ETSGLOBAL;")
+        || (cls.role == ClassRole::Global && is_static_global_or_dialect_class(module, cls))
+}
+
 /// Whether `fid` is a synthesized entry harness (`explicit_harness == Some(fid)`
 /// or `fd.role == FuncRole::SyntheticHarness`).
 #[inline]
@@ -486,6 +662,11 @@ pub struct ModuleLinkTable {
     require_by_class: BTreeMap<ClassId, FuncId>,
     /// `ModuleRecord::entry_func` → normalized logical path (for relative `require` in CJS/Metro).
     func_rel_path: BTreeMap<FuncId, String>,
+    /// Static class descriptor / slash-path / dot-path lookup → `ClassId`
+    /// (preferring defined `!EXTERNAL` classes over `EXTERNAL` stubs, lowest `ClassId` tie-break).
+    static_by_descriptor: HashMap<String, ClassId>,
+    /// Static `ETSGLOBAL` package/descriptor lookup keys → matching `ClassId`s in ascending order.
+    static_globals_by_key: HashMap<String, Vec<ClassId>>,
 }
 
 impl ModuleLinkTable {
@@ -852,51 +1033,303 @@ impl ModuleLinkTable {
             }
         }
 
-        // Compute deterministic post-order module-init (`func_main_0` / `FuncRole::ModuleInit`) sequence.
-        let mut main_of_class: BTreeMap<ClassId, FuncId> = BTreeMap::new();
+        // Pre-index static class descriptors and static `ETSGLOBAL` package carriers (`#67`)
+        // before computing `init_order` so `EXTERNAL` static class stubs in `super_class` and
+        // static initializer instructions canonicalize to their concrete `!EXTERNAL` `ClassId`.
+        // Pass 1 registers non-`EXTERNAL` defined classes first; Pass 2 fills in `EXTERNAL`-only
+        // descriptors so defined classes always shadow duplicate `EXTERNAL` stubs in merged modules.
+        let mut has_owner_module_record = vec![false; module.classes.len()];
+        for rec in &module.module_records {
+            if let Some(ocid) = rec.owner_class
+                && let Some(slot) = has_owner_module_record.get_mut(ocid.index())
+            {
+                *slot = true;
+            }
+        }
+        let static_ir_referenced = collect_static_ir_referenced_classes(module);
+        let static_eligible: Vec<bool> = module
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(ci, cls)| {
+                is_static_indexed_class(
+                    module,
+                    ClassId::new(ci as u32),
+                    cls,
+                    has_owner_module_record[ci],
+                    static_ir_referenced[ci],
+                )
+            })
+            .collect();
+        let mut static_by_descriptor: HashMap<String, ClassId> = HashMap::new();
+        let mut defined_static_global_descs: HashSet<Sym> = HashSet::new();
+        for (ci, cls) in module.classes.iter().enumerate() {
+            if !cls.modifiers.contains(Modifiers::EXTERNAL)
+                && static_eligible[ci]
+                && is_static_global_carrier(module, cls)
+            {
+                defined_static_global_descs.insert(cls.descriptor);
+            }
+        }
+        let mut static_globals_by_key: HashMap<String, Vec<ClassId>> = HashMap::new();
+        for want_external in [false, true] {
+            for (ci, cls) in module.classes.iter().enumerate() {
+                let cid = ClassId::new(ci as u32);
+                let is_ext = cls.modifiers.contains(Modifiers::EXTERNAL);
+                if is_ext != want_external || !static_eligible[ci] {
+                    continue;
+                }
+                let desc = sym_str(module, cls.descriptor);
+                if !desc.is_empty() {
+                    static_by_descriptor.entry(desc.to_owned()).or_insert(cid);
+                    let stripped = chain.strip_descriptor(desc);
+                    if !stripped.is_empty() {
+                        static_by_descriptor
+                            .entry(stripped.to_owned())
+                            .or_insert(cid);
+                        static_by_descriptor
+                            .entry(stripped.replace('/', "."))
+                            .or_insert(cid);
+                        let peeled = chain.peel_logical_path(desc);
+                        if !peeled.is_empty() && peeled != stripped {
+                            static_by_descriptor.entry(peeled.to_owned()).or_insert(cid);
+                            static_by_descriptor
+                                .entry(peeled.replace('/', "."))
+                                .or_insert(cid);
+                        }
+                    }
+                }
+                let cname = sym_str(module, cls.name);
+                if !cname.is_empty() {
+                    static_by_descriptor.entry(cname.to_owned()).or_insert(cid);
+                }
+            }
+        }
+        let mut push_global_key = |key: String, cid: ClassId| {
+            if key.is_empty() {
+                return;
+            }
+            let list = static_globals_by_key.entry(key).or_default();
+            if !list.contains(&cid) {
+                list.push(cid);
+            }
+        };
+        for (ci, cls) in module.classes.iter().enumerate() {
+            let cid = ClassId::new(ci as u32);
+            if !static_eligible[ci] || !is_static_global_carrier(module, cls) {
+                continue;
+            }
+            if cls.modifiers.contains(Modifiers::EXTERNAL)
+                && defined_static_global_descs.contains(&cls.descriptor)
+            {
+                continue;
+            }
+            let desc = sym_str(module, cls.descriptor);
+            if !desc.is_empty() {
+                push_global_key(desc.to_owned(), cid);
+                let stripped = chain.strip_descriptor(desc);
+                if !stripped.is_empty() {
+                    push_global_key(stripped.to_owned(), cid);
+                    push_global_key(stripped.replace('/', "."), cid);
+                    if let Some(pkg_path) = stripped.strip_suffix("/ETSGLOBAL")
+                        && !pkg_path.is_empty()
+                    {
+                        let norm_pkg = normalize_logical_path(pkg_path, &chain);
+                        for k in candidate_keys(pkg_path, &norm_pkg, &chain) {
+                            push_global_key(k, cid);
+                        }
+                        if let Some(pkg_sub) = chain.extract_package_subpath(&norm_pkg) {
+                            push_global_key(pkg_sub.to_owned(), cid);
+                            push_global_key(pkg_sub.replace('/', "."), cid);
+                            if let Some(collapsed) = chain.collapse_package_subpath(pkg_sub) {
+                                push_global_key(collapsed.replace('/', "."), cid);
+                                push_global_key(collapsed, cid);
+                            }
+                        }
+                    }
+                }
+            }
+            let cname = sym_str(module, cls.name);
+            if !cname.is_empty() {
+                push_global_key(cname.to_owned(), cid);
+                if let Some(pkg_dot) = cname
+                    .strip_suffix(".ETSGLOBAL")
+                    .or_else(|| cname.strip_suffix("/ETSGLOBAL"))
+                    && !pkg_dot.is_empty()
+                {
+                    push_global_key(pkg_dot.to_owned(), cid);
+                    push_global_key(pkg_dot.replace('.', "/"), cid);
+                }
+            }
+        }
+
+        let canon_static_cid = |cid: ClassId| -> ClassId {
+            let Some(cls) = module.class(cid) else {
+                return cid;
+            };
+            if !cls.modifiers.contains(Modifiers::EXTERNAL) {
+                return cid;
+            }
+            let desc = sym_str(module, cls.descriptor);
+            if desc.is_empty() {
+                return cid;
+            }
+            static_by_descriptor.get(desc).copied().unwrap_or(cid)
+        };
+        let push_dep = |edges: &mut BTreeMap<ClassId, Vec<ClassId>>, from: ClassId, to: ClassId| {
+            if from == to {
+                return;
+            }
+            let list = edges.entry(from).or_default();
+            if !list.contains(&to) {
+                list.push(to);
+            }
+        };
+
+        // Propagate superclass `<cctor>` before subclass `<cctor>` across all classes
+        // (including intermediate classes without their own `<cctor>` and `EXTERNAL` stubs).
+        for (ci, cls) in module.classes.iter().enumerate() {
+            let cid = canon_static_cid(ClassId::new(ci as u32));
+            if let Some(raw_sup) = cls.super_class {
+                let sup_cid = canon_static_cid(raw_sup);
+                push_dep(&mut dep_edges, cid, sup_cid);
+            }
+        }
+
+        // Compute deterministic post-order module-init (`func_main_0` / `FuncRole::ModuleInit`)
+        // and `Dialect::StaticArkTS` zero-arg `<cctor>` (`FuncRole::ClassStaticInit`) sequence,
+        // scheduling all `<cctor>` static class initializers ahead of static non-`<cctor>`
+        // `FuncRole::ModuleInit` entrypoints (`ETSGLOBAL.main`).
+        let mut phase2_dep_edges: BTreeMap<ClassId, Vec<ClassId>> = dep_edges.clone();
+        let mut inits_of_class: BTreeMap<ClassId, Vec<FuncId>> = BTreeMap::new();
+        let mut phase1_inits_of_class: BTreeMap<ClassId, Vec<FuncId>> = BTreeMap::new();
+        let mut phase2_static_mains_of_class: BTreeMap<ClassId, Vec<FuncId>> = BTreeMap::new();
         for (fi, f) in module.functions.iter().enumerate() {
-            if !f.is_external && !f.blocks.is_empty() && is_module_init_func(module, f) {
-                main_of_class
-                    .entry(f.class_id)
-                    .or_insert(FuncId::new(fi as u32));
+            if f.is_bodyless() || f.blocks.is_empty() {
+                continue;
+            }
+            let is_static_zero_arg_cctor = f.dialect == Dialect::StaticArkTS
+                && f.frame_abi.slots == FrameSlots::NONE
+                && f.params.is_empty()
+                && is_singleton_init_func(module, f);
+            if is_module_init_func(module, f) || is_static_zero_arg_cctor {
+                let fid = FuncId::new(fi as u32);
+                let owner_cid = canon_static_cid(f.class_id);
+                push_unique_func(inits_of_class.entry(f.class_id).or_default(), fid);
+                let is_static_non_cctor_main = f.dialect == Dialect::StaticArkTS
+                    && f.role != FuncRole::ClassStaticInit
+                    && sym_str(module, f.name) != "<cctor>";
+                if is_static_non_cctor_main {
+                    push_unique_func(
+                        phase2_static_mains_of_class.entry(owner_cid).or_default(),
+                        fid,
+                    );
+                } else {
+                    push_unique_func(phase1_inits_of_class.entry(owner_cid).or_default(), fid);
+                }
+                if is_static_zero_arg_cctor || f.dialect == Dialect::StaticArkTS {
+                    let target_edges = if is_static_non_cctor_main {
+                        &mut phase2_dep_edges
+                    } else {
+                        &mut dep_edges
+                    };
+                    for &b in &f.blocks {
+                        let Some(bb) = module.block(b) else { continue };
+                        for &iid in &bb.insts {
+                            let Some(inst) = module.inst(iid) else {
+                                continue;
+                            };
+                            match &inst.op {
+                                Op::LoadStaticField { class, field }
+                                | Op::StoreStaticField { class, field, .. } => {
+                                    push_dep(target_edges, owner_cid, canon_static_cid(*class));
+                                    if let Some((decl_cid, _)) =
+                                        crate::callgraph::canonical_static_field_decl_and_key(
+                                            module, *class, *field,
+                                        )
+                                    {
+                                        push_dep(
+                                            target_edges,
+                                            owner_cid,
+                                            canon_static_cid(decl_cid),
+                                        );
+                                    }
+                                }
+                                Op::NewObject { class } => {
+                                    push_dep(target_edges, owner_cid, canon_static_cid(*class));
+                                }
+                                Op::CallStatic { callee, .. } => {
+                                    if let Some(cfd) = module.func(*callee) {
+                                        push_dep(
+                                            target_edges,
+                                            owner_cid,
+                                            canon_static_cid(cfd.class_id),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
         }
         for rec in &module.module_records {
             if let (Some(cid), Some(efid), ModuleRecordKind::Esm(_)) =
                 (rec.owner_class, rec.entry_func, &rec.kind)
-                && module
-                    .func(efid)
-                    .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+                && let Some(efd) = module.func(efid)
+                && !efd.is_bodyless()
+                && !efd.blocks.is_empty()
             {
-                main_of_class.entry(cid).or_insert(efid);
+                let list = inits_of_class.entry(cid).or_default();
+                if list.is_empty() {
+                    list.push(efid);
+                    let owner_cid = canon_static_cid(cid);
+                    let is_static_non_cctor_main = efd.dialect == Dialect::StaticArkTS
+                        && efd.role != FuncRole::ClassStaticInit
+                        && sym_str(module, efd.name) != "<cctor>";
+                    let phase_map = if is_static_non_cctor_main {
+                        &mut phase2_static_mains_of_class
+                    } else {
+                        &mut phase1_inits_of_class
+                    };
+                    push_unique_func(phase_map.entry(owner_cid).or_default(), efid);
+                }
             }
         }
         let mut init_order = Vec::new();
-        let mut visited_cls = BTreeSet::new();
-        let mut dfs_stack: Vec<(ClassId, usize)> = Vec::new();
-        for &root_cid in main_of_class.keys() {
-            if !visited_cls.insert(root_cid) {
-                continue;
-            }
-            dfs_stack.push((root_cid, 0));
-            while let Some((cid, next_idx)) = dfs_stack.last_mut() {
-                let cur_cid = *cid;
-                let deps = dep_edges.get(&cur_cid).map(Vec::as_slice).unwrap_or(&[]);
-                let mut pushed = false;
-                while *next_idx < deps.len() {
-                    let d = deps[*next_idx];
-                    *next_idx += 1;
-                    if visited_cls.insert(d) {
-                        dfs_stack.push((d, 0));
-                        pushed = true;
-                        break;
-                    }
+        for (phase_inits, edges) in [
+            (&phase1_inits_of_class, &dep_edges),
+            (&phase2_static_mains_of_class, &phase2_dep_edges),
+        ] {
+            let mut visited_cls = BTreeSet::new();
+            let mut dfs_stack: Vec<(ClassId, usize)> = Vec::new();
+            for &root_cid in phase_inits.keys() {
+                if !visited_cls.insert(root_cid) {
+                    continue;
                 }
-                if !pushed {
-                    if let Some(&fid) = main_of_class.get(&cur_cid) {
-                        init_order.push(fid);
+                dfs_stack.push((root_cid, 0));
+                while let Some((cid, next_idx)) = dfs_stack.last_mut() {
+                    let cur_cid = *cid;
+                    let deps = edges.get(&cur_cid).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut pushed = false;
+                    while *next_idx < deps.len() {
+                        let d = deps[*next_idx];
+                        *next_idx += 1;
+                        if visited_cls.insert(d) {
+                            dfs_stack.push((d, 0));
+                            pushed = true;
+                            break;
+                        }
                     }
-                    dfs_stack.pop();
+                    if !pushed {
+                        if let Some(fids) = phase_inits.get(&cur_cid) {
+                            for &fid in fids {
+                                push_unique_func(&mut init_order, fid);
+                            }
+                        }
+                        dfs_stack.pop();
+                    }
                 }
             }
         }
@@ -913,7 +1346,7 @@ impl ModuleLinkTable {
                 .filter(|&fid| module.func(fid).is_some())
                 .or_else(|| {
                     rec.owner_class
-                        .and_then(|cid| main_of_class.get(&cid).copied())
+                        .and_then(|cid| inits_of_class.get(&cid).and_then(|v| v.first().copied()))
                 });
             let Some(efid) = entry_fid else {
                 continue;
@@ -983,6 +1416,8 @@ impl ModuleLinkTable {
             require_by_key,
             require_by_class,
             func_rel_path,
+            static_by_descriptor,
+            static_globals_by_key,
         };
         for (inst_id, from_cid, spec_val) in dyn_imports {
             table.record_dynamic_import(module, inst_id, from_cid, spec_val);
@@ -1371,6 +1806,96 @@ impl ModuleLinkTable {
     /// `class_id` may expose unmodeled properties).
     pub fn has_unresolved_star(&self, class_id: ClassId) -> bool {
         self.unresolved_star_classes.contains(&class_id)
+    }
+
+    /// Resolve a static [`Dialect::StaticArkTS`] class/interface/global record
+    /// by descriptor (`"Lcom/example/app/Foo;"`), slash-qualified path
+    /// (`"com/example/app/Foo"`), or dot-qualified name (`"com.example.app.Foo"`)
+    /// in `O(1)` (`#67`).
+    ///
+    /// Prefers defined (`!Modifiers::EXTERNAL`) classes over duplicate
+    /// `Modifiers::EXTERNAL` stubs in merged multi-module bundles, breaking ties
+    /// deterministically by lowest [`ClassId`].
+    #[must_use]
+    pub fn static_class_by_descriptor(&self, desc: &str) -> Option<ClassId> {
+        let q = desc.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some(&cid) = self.static_by_descriptor.get(q) {
+            return Some(cid);
+        }
+        let stripped = self.policy_chain.strip_descriptor(q);
+        if stripped != q
+            && let Some(&cid) = self.static_by_descriptor.get(stripped)
+        {
+            return Some(cid);
+        }
+        let peeled = self.policy_chain.peel_logical_path(q);
+        if peeled != q
+            && peeled != stripped
+            && let Some(&cid) = self.static_by_descriptor.get(peeled)
+        {
+            return Some(cid);
+        }
+        None
+    }
+
+    /// Resolve a static package path, module specifier, or `ETSGLOBAL` descriptor
+    /// (e.g. `"Lcom/example/app/ETSGLOBAL;"`, `"com/example/app"`,
+    /// `"com.example.app"`, or `"LETSGLOBAL;"`) to matching static global carrier
+    /// [`ClassId`]s in deterministic ascending [`ClassId`] order (`#67`).
+    #[must_use]
+    pub fn static_global_classes_for_path(
+        &self,
+        _module: &Module,
+        specifier: &str,
+    ) -> Vec<ClassId> {
+        let raw = specifier.trim();
+        if raw.is_empty() || self.policy_chain.is_external_sdk(raw) {
+            return Vec::new();
+        }
+        let mut matched: BTreeSet<ClassId> = BTreeSet::new();
+        if let Some(cids) = self.static_globals_by_key.get(raw) {
+            matched.extend(cids.iter().copied());
+        }
+        let raw_clean = self.policy_chain.strip_descriptor(raw);
+        let norm_opt = (!raw_clean.is_empty() && !self.policy_chain.is_external_sdk(raw_clean))
+            .then(|| normalize_logical_path(raw_clean, &self.policy_chain));
+        let mut candidates = collect_candidates(raw, norm_opt.as_deref(), &self.policy_chain);
+        if let Some(pkg_stem) = raw_clean
+            .strip_suffix("/ETSGLOBAL")
+            .or_else(|| raw_clean.strip_suffix(".ETSGLOBAL"))
+            && !pkg_stem.is_empty()
+        {
+            for k in collect_candidates(pkg_stem, None, &self.policy_chain) {
+                push_unique(&mut candidates, k);
+            }
+        }
+        for cand in &candidates {
+            if let Some(cids) = self.static_globals_by_key.get(cand) {
+                matched.extend(cids.iter().copied());
+            }
+        }
+        if matched.is_empty() {
+            for cand in &candidates {
+                for probe in [
+                    Some(format!("{cand}/index")),
+                    Some(format!("{cand}.index")),
+                    cand.strip_suffix("/index")
+                        .or_else(|| cand.strip_suffix(".index"))
+                        .map(str::to_owned),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(cids) = self.static_globals_by_key.get(&probe) {
+                        matched.extend(cids.iter().copied());
+                    }
+                }
+            }
+        }
+        matched.into_iter().collect()
     }
 
     /// Resolve a synchronous [`Op::RequireModule`] specifier (constant numeric
@@ -2391,7 +2916,7 @@ where
         return Module::new();
     };
     let Some((second_name, second_mod)) = iter.next() else {
-        if !out.module_records.is_empty() {
+        if out.dialect == Dialect::StaticArkTS || !out.module_records.is_empty() {
             return out;
         }
         normalize_module_in_place(&mut out, first_name.as_ref(), &chain);
@@ -2411,6 +2936,9 @@ where
 }
 
 fn normalize_module_in_place(m: &mut Module, mod_name: &str, chain: &SpecifierPolicyChain) {
+    if m.dialect == Dialect::StaticArkTS {
+        return;
+    }
     let standalone = is_standalone_single_module(m, None);
     let top_imports = std::mem::take(&mut m.imports);
     let top_exports = std::mem::take(&mut m.exports);
@@ -2427,7 +2955,10 @@ fn normalize_module_in_place(m: &mut Module, mod_name: &str, chain: &SpecifierPo
         (d, n)
     });
     let global_indices: Vec<usize> = (0..m.classes.len())
-        .filter(|&ci| is_global_class(m, &m.classes[ci]))
+        .filter(|&ci| {
+            is_global_class(m, &m.classes[ci])
+                && !is_static_global_or_dialect_class(m, &m.classes[ci])
+        })
         .collect();
     for ci in global_indices {
         let cid = ClassId::new(ci as u32);

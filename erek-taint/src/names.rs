@@ -25,13 +25,17 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use erek_analysis::dataflow::StaticLexEnvIndex;
+use erek_analysis::callgraph::{
+    resolve_static_named_method_on_class, resolve_static_virtual_method_on_class,
+};
 pub use erek_analysis::dataflow::call_base_value;
+use erek_analysis::dataflow::{ParamBinding, StaticLexEnvIndex, param_binding};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_ir::module::ExportDecl;
+use erek_ir::module::{ClassRole, ExportDecl};
+use erek_ir::ty::{StaticTy, Ty};
 use erek_ir::{
-    CallKind, ClassId, Const, ConstId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
-    ValueId,
+    CallKind, ClassId, Const, ConstId, Dialect, FieldId, FuncId, Inst, InstId, LexEnvKind,
+    Modifiers, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
@@ -3760,6 +3764,508 @@ fn leaf_through_movs(module: &Module, value: ValueId) -> Option<Sym> {
         }
     }
     None
+}
+
+/// Whether `op` is a dynamic or static call instruction (`Op::Call`, `Op::CallStatic`,
+/// `Op::CallVirt`, or `Op::EtsCallByName`).
+#[inline]
+pub(crate) fn is_call_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Call { .. } | Op::CallStatic { .. } | Op::CallVirt { .. } | Op::EtsCallByName { .. }
+    )
+}
+
+/// Normalized call-site operand view across dynamic (`Op::Call`) and static
+/// (`Op::CallStatic`, `Op::CallVirt`, `Op::EtsCallByName`) call instructions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallSiteView<'a> {
+    /// Dynamic callee SSA value (`Some` for `Op::Call`, `None` for static call ops).
+    pub(crate) callee_val: Option<ValueId>,
+    /// Explicit receiver (`this`) operand at the call site:
+    /// - `Op::Call`: `*this`
+    /// - `Op::CallStatic`: `args.first()` when `!callee_fd.modifiers.contains(Modifiers::STATIC)`, else `None`
+    /// - `Op::CallVirt` / `Op::EtsCallByName`: `Some(*receiver)`
+    pub(crate) this_arg: Option<ValueId>,
+    /// Visible source-level arguments (excluding `args[0]` implicit `this` on non-static `Op::CallStatic`).
+    pub(crate) explicit_args: &'a [ValueId],
+    /// Effective call kind (`Direct` for `CallStatic`/`CallVirt`, `Dynamic` for `EtsCallByName`).
+    pub(crate) kind: CallKind,
+    /// Whether this call instruction is a static-dialect op (`CallStatic`/`CallVirt`/`EtsCallByName`).
+    pub(crate) is_static_op: bool,
+}
+
+impl<'a> CallSiteView<'a> {
+    /// Project a call instruction into its normalized [`CallSiteView`].
+    #[inline]
+    pub(crate) fn from_inst(module: &Module, inst: &'a Inst) -> Option<Self> {
+        match &inst.op {
+            Op::Call {
+                callee,
+                this,
+                args,
+                kind,
+            } => Some(Self {
+                callee_val: Some(*callee),
+                this_arg: *this,
+                explicit_args: args.as_slice(),
+                kind: *kind,
+                is_static_op: false,
+            }),
+            Op::CallStatic { callee, args } => {
+                let non_static = module.func(*callee).is_some_and(|fd| {
+                    fd.dialect == Dialect::StaticArkTS && !fd.modifiers.contains(Modifiers::STATIC)
+                });
+                let (this_arg, explicit_args) = if non_static {
+                    (args.first().copied(), args.get(1..).unwrap_or(&[]))
+                } else {
+                    (None, args.as_ref())
+                };
+                Some(Self {
+                    callee_val: None,
+                    this_arg,
+                    explicit_args,
+                    kind: CallKind::Direct,
+                    is_static_op: true,
+                })
+            }
+            Op::CallVirt { receiver, args, .. } => Some(Self {
+                callee_val: None,
+                this_arg: Some(*receiver),
+                explicit_args: args.as_ref(),
+                kind: CallKind::Direct,
+                is_static_op: true,
+            }),
+            Op::EtsCallByName { receiver, args, .. } => Some(Self {
+                callee_val: None,
+                this_arg: Some(*receiver),
+                explicit_args: args.as_ref(),
+                kind: CallKind::Dynamic,
+                is_static_op: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Receiver (`Endpoint::Base`) value at this call site, peeled through `Op::Mov`.
+    #[inline]
+    pub(crate) fn base_value(&self, module: &Module, inst: &Inst) -> Option<ValueId> {
+        if self.is_static_op {
+            self.this_arg.map(|v| peel_movs_fast(module, v))
+        } else {
+            call_base_value(module, inst)
+        }
+    }
+}
+
+/// When `inst` is a static `std.interop` spread-varargs invocation (`ESValue.{invoke, invokeWithRecv, invokeMethod, instantiate}`,
+/// `JSRuntime.{invoke, invokeDynamicFunction, instantiate}`, or `DynamicFunction.{invokeDynamic, invokeR0, unsafeCall}`),
+/// return `(explicit_this_override, varargs_array_operand)`.
+pub(crate) fn static_interop_varargs_spread(
+    module: &Module,
+    inst: &Inst,
+) -> Option<(Option<ValueId>, ValueId)> {
+    let decl_fid = match &inst.op {
+        Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => *callee,
+        _ => return None,
+    };
+    let decl_fd = module.func(decl_fid)?;
+    if decl_fd.dialect != Dialect::StaticArkTS || !decl_fd.is_bodyless() {
+        return None;
+    }
+    let view = CallSiteView::from_inst(module, inst)?;
+    let args = view.explicit_args;
+    let cls_desc = module
+        .class(decl_fd.class_id)
+        .and_then(|c| module.sym.resolve(c.descriptor))?;
+    let m_name = module.sym.resolve(decl_fd.name)?;
+    match cls_desc {
+        "Lstd/interop/ESValue;" | "Lstd/interop/js/ESValue;" => match m_name {
+            "invoke" | "instantiate" => args.first().copied().map(|arr| (None, arr)),
+            "invokeMethod" => args.get(1).copied().map(|arr| (view.this_arg, arr)),
+            "invokeWithRecv" => args.get(1).copied().map(|arr| (args.first().copied(), arr)),
+            _ => None,
+        },
+        "Lstd/interop/js/JSRuntime;" => match m_name {
+            "invoke" => args.get(2).copied().map(|arr| (args.first().copied(), arr)),
+            "invokeDynamicFunction" | "instantiate" => args.get(1).copied().map(|arr| (None, arr)),
+            _ => None,
+        },
+        "Lstd/interop/js/DynamicFunction;" => match m_name {
+            "invokeDynamic" | "invokeR0" | "unsafeCall" => {
+                args.first().copied().map(|arr| (None, arr))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Dialect-aware parameter binding layout for `callee`:
+/// - `Dialect::StaticArkTS`: `STATIC` -> `(this_slot: None, formal_base: 0)`;
+///   non-`STATIC` -> `(this_slot: Some(0), formal_base: 1)` when `!fd.params.is_empty()`.
+/// - `Dialect::DynamicEcma`: delegates to [`erek_analysis::dataflow::param_binding`].
+#[inline]
+pub(crate) fn effective_param_binding(module: &Module, callee: FuncId) -> ParamBinding {
+    let Some(fd) = module.func(callee) else {
+        return ParamBinding::OverApproxAll;
+    };
+    if fd.dialect == Dialect::StaticArkTS {
+        if fd.modifiers.contains(Modifiers::STATIC) {
+            ParamBinding::Precise {
+                this_slot: None,
+                formal_base: 0,
+            }
+        } else if fd.params.is_empty() {
+            ParamBinding::OverApproxAll
+        } else {
+            ParamBinding::Precise {
+                this_slot: Some(0),
+                formal_base: 1,
+            }
+        }
+    } else {
+        param_binding(module, callee)
+    }
+}
+
+/// Resolve the interned field name [`Sym`] for `(class, field)`.
+#[inline]
+pub(crate) fn resolve_static_field_sym(
+    module: &Module,
+    class: ClassId,
+    field: FieldId,
+) -> Option<Sym> {
+    module
+        .class(class)
+        .and_then(|c| c.fields.get(field.index()))
+        .map(|f| f.name)
+}
+
+/// Canonicalize a static field reference `(class, field)` onto `(declaring_cid, decl_field_idx)`
+/// for `TaintBase::ModuleVar(declaring_cid, decl_field_idx)` (`#67`):
+/// - Walks iteratively up `super_class` (with cycle guard) and transitive `interfaces`
+///   to the highest ancestor declaring `field_name` with `Modifiers::STATIC`;
+/// - Unifies duplicate `EXTERNAL` stub classes against defined classes via
+///   [`ModuleLinkTable::static_class_by_descriptor`].
+pub(crate) fn canonical_static_field_slot(
+    module: &Module,
+    links: &ModuleLinkTable,
+    class: ClassId,
+    field: FieldId,
+) -> Option<(ClassId, u32)> {
+    const PARTIAL_EXT_FIELD_TAG: u32 = 0x0080_0000;
+    let field_name = resolve_static_field_sym(module, class, field)?;
+    let canonical_cid = |cid: ClassId| -> ClassId {
+        module
+            .class(cid)
+            .and_then(|c| module.sym.resolve(c.descriptor))
+            .and_then(|d| links.static_class_by_descriptor(d))
+            .unwrap_or(cid)
+    };
+    let has_static_field = |cid: ClassId| -> bool {
+        module.class(cid).is_some_and(|c| {
+            c.fields
+                .iter()
+                .any(|f| f.name == field_name && f.modifiers.contains(Modifiers::STATIC))
+        })
+    };
+
+    let mut decl_cid = canonical_cid(class);
+    let mut found_static = has_static_field(decl_cid) || has_static_field(class);
+    let mut cur = Some(class);
+    let mut visited: Vec<ClassId> = Vec::new();
+    while let Some(cid) = cur {
+        if visited.contains(&cid) {
+            break;
+        }
+        visited.push(cid);
+        let canon = canonical_cid(cid);
+        if has_static_field(canon) || has_static_field(cid) {
+            decl_cid = canon;
+            found_static = true;
+        }
+        cur = module
+            .class(canon)
+            .and_then(|c| c.super_class)
+            .or_else(|| module.class(cid).and_then(|c| c.super_class));
+    }
+
+    if !found_static {
+        let mut queue: VecDeque<ClassId> = VecDeque::new();
+        let mut seen_ifaces: Vec<ClassId> = Vec::new();
+        for &root_cid in &visited {
+            for candidate_cid in [canonical_cid(root_cid), root_cid] {
+                if let Some(cls) = module.class(candidate_cid) {
+                    for &icid in &cls.interfaces {
+                        if !seen_ifaces.contains(&icid) {
+                            seen_ifaces.push(icid);
+                            queue.push_back(icid);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(icid) = queue.pop_front() {
+            let canon_i = canonical_cid(icid);
+            if has_static_field(canon_i) || has_static_field(icid) {
+                decl_cid = canon_i;
+                break;
+            }
+            for expand_cid in [canon_i, icid] {
+                if let Some(icls) = module.class(expand_cid) {
+                    if let Some(sup) = icls.super_class
+                        && !seen_ifaces.contains(&sup)
+                    {
+                        seen_ifaces.push(sup);
+                        queue.push_back(sup);
+                    }
+                    for &sub_i in &icls.interfaces {
+                        if !seen_ifaces.contains(&sub_i) {
+                            seen_ifaces.push(sub_i);
+                            queue.push_back(sub_i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let decl_cls = module.class(decl_cid)?;
+    if let Some(idx) = decl_cls
+        .fields
+        .iter()
+        .position(|f| f.name == field_name && f.modifiers.contains(Modifiers::STATIC))
+        .or_else(|| decl_cls.fields.iter().position(|f| f.name == field_name))
+    {
+        Some((decl_cid, idx as u32))
+    } else {
+        Some((decl_cid, PARTIAL_EXT_FIELD_TAG | field_name.raw()))
+    }
+}
+
+/// Append canonical callee name candidates for a static-dialect method
+/// `(class_id, method_name, is_static, is_native)` in most-qualified-first
+/// deterministic order (`N20`).
+pub fn emit_static_class_method_candidates(
+    module: &Module,
+    class_id: ClassId,
+    method_name: &str,
+    is_static: bool,
+    is_native: bool,
+    name_rules: Option<&dyn PlatformNameRules>,
+    out: &mut Vec<String>,
+) {
+    if method_name.is_empty() {
+        return;
+    }
+    let Some(cls) = module.class(class_id) else {
+        return;
+    };
+    let desc = module.sym.resolve(cls.descriptor).unwrap_or("");
+    let internal = desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(desc);
+
+    if cls.role == ClassRole::Global || internal == "ETSGLOBAL" || internal.ends_with("/ETSGLOBAL")
+    {
+        let raw_pkg = if internal == "ETSGLOBAL" {
+            ""
+        } else {
+            internal.strip_suffix("/ETSGLOBAL").unwrap_or(internal)
+        };
+        let pkg = raw_pkg.replace('/', ".");
+        if !pkg.is_empty() {
+            push_unique(out, format!("{pkg}.ETSGLOBAL.{method_name}"));
+            push_unique(out, format!("{pkg}.{method_name}"));
+        }
+        push_unique(out, format!("ETSGLOBAL.{method_name}"));
+        if let Some(rules) = name_rules {
+            let mut scratch = Vec::new();
+            rules.static_callee_candidates(desc, method_name, is_static, is_native, &mut scratch);
+            for cand in scratch {
+                push_unique(out, cand);
+            }
+        }
+        push_unique(out, method_name.to_string());
+    } else {
+        let full = internal.replace('/', ".");
+        let short = full.rsplit('.').next().unwrap_or(&full);
+        if !full.is_empty() {
+            push_unique(out, format!("{full}.{method_name}"));
+            if short != full {
+                push_unique(out, format!("{short}.{method_name}"));
+            }
+        }
+        if let Some(rules) = name_rules {
+            let mut scratch = Vec::new();
+            rules.static_callee_candidates(desc, method_name, is_static, is_native, &mut scratch);
+            for cand in scratch {
+                push_unique(out, cand);
+            }
+        }
+        if is_native || full.is_empty() {
+            push_unique(out, method_name.to_string());
+        }
+    }
+}
+
+/// Fast method-leaf symbol extraction for static call ops (`Op::CallStatic`,
+/// `Op::CallVirt`, `Op::EtsCallByName`).
+#[inline]
+pub(crate) fn static_call_method_leaf_sym(module: &Module, op: &Op) -> Option<Sym> {
+    match op {
+        Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => {
+            module.func(*callee).map(|fd| fd.name)
+        }
+        Op::EtsCallByName { method, .. } => Some(*method),
+        _ => None,
+    }
+}
+
+/// Resolve deterministic callee name candidates for a static call instruction
+/// (`Op::CallStatic`, `Op::CallVirt`, `Op::EtsCallByName`), ordered most-qualified first.
+pub fn static_call_name_candidates(
+    module: &Module,
+    inst: &Inst,
+    resolved_callees: &[FuncId],
+    name_rules: Option<&dyn PlatformNameRules>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    match &inst.op {
+        Op::CallStatic { callee, .. } => {
+            let Some(fd) = module.func(*callee) else {
+                return out;
+            };
+            let Some(method_name) = module.sym.resolve(fd.name) else {
+                return out;
+            };
+            let is_static = fd.modifiers.contains(Modifiers::STATIC);
+            let is_native = fd.modifiers.contains(Modifiers::NATIVE);
+            emit_static_class_method_candidates(
+                module,
+                fd.class_id,
+                method_name,
+                is_static,
+                is_native,
+                name_rules,
+                &mut out,
+            );
+        }
+        Op::CallVirt {
+            callee, receiver, ..
+        } => {
+            let Some(decl_fd) = module.func(*callee) else {
+                return out;
+            };
+            let Some(method_name) = module.sym.resolve(decl_fd.name) else {
+                return out;
+            };
+            let decl_cid = decl_fd.class_id;
+            let decl_is_native = decl_fd.modifiers.contains(Modifiers::NATIVE);
+            let recv_root = peel_movs_fast(module, *receiver);
+            if let Some(Ty::Static(StaticTy::Reference(rcid))) =
+                module.value(recv_root).map(|v| &v.ty)
+                && *rcid != decl_cid
+            {
+                let r_native = decl_is_native
+                    || resolve_static_virtual_method_on_class(module, *rcid, *callee)
+                        .and_then(|rf| module.func(rf))
+                        .is_some_and(|rfd| rfd.modifiers.contains(Modifiers::NATIVE));
+                emit_static_class_method_candidates(
+                    module,
+                    *rcid,
+                    method_name,
+                    false,
+                    r_native,
+                    name_rules,
+                    &mut out,
+                );
+            }
+            emit_static_class_method_candidates(
+                module,
+                decl_cid,
+                method_name,
+                false,
+                decl_is_native,
+                name_rules,
+                &mut out,
+            );
+        }
+        Op::EtsCallByName {
+            receiver,
+            method,
+            args,
+        } => {
+            let Some(method_name) = module.sym.resolve(*method) else {
+                return out;
+            };
+            let recv_root = peel_movs_fast(module, *receiver);
+            if let Some(Ty::Static(StaticTy::Reference(rcid))) =
+                module.value(recv_root).map(|v| &v.ty)
+            {
+                let r_fd =
+                    resolve_static_named_method_on_class(module, *rcid, *method, Some(args.len()))
+                        .and_then(|rf| module.func(rf));
+                let r_static = r_fd.is_some_and(|fd| fd.modifiers.contains(Modifiers::STATIC));
+                let r_native = r_fd.is_some_and(|fd| fd.modifiers.contains(Modifiers::NATIVE));
+                emit_static_class_method_candidates(
+                    module,
+                    *rcid,
+                    method_name,
+                    r_static,
+                    r_native,
+                    name_rules,
+                    &mut out,
+                );
+            }
+            for &cfid in resolved_callees {
+                if let Some(cfd) = module.func(cfid) {
+                    let c_static = cfd.modifiers.contains(Modifiers::STATIC);
+                    let c_native = cfd.modifiers.contains(Modifiers::NATIVE);
+                    emit_static_class_method_candidates(
+                        module,
+                        cfd.class_id,
+                        method_name,
+                        c_static,
+                        c_native,
+                        name_rules,
+                        &mut out,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Unified callee name candidate resolver across dynamic (`Op::Call`) and static
+/// (`Op::CallStatic`, `Op::CallVirt`, `Op::EtsCallByName`) call instructions.
+pub fn call_inst_name_candidates_with_rules(
+    module: &Module,
+    links: &ModuleLinkTable,
+    prop_stores: Option<&ClassPropStores>,
+    name_rules: Option<&dyn PlatformNameRules>,
+    caller_func: FuncId,
+    inst: &Inst,
+    resolved_callees: &[FuncId],
+) -> Vec<String> {
+    match &inst.op {
+        Op::Call { callee, .. } => callee_name_candidates_indexed_with_rules(
+            module,
+            links,
+            prop_stores,
+            name_rules,
+            caller_func,
+            *callee,
+        ),
+        Op::CallStatic { .. } | Op::CallVirt { .. } | Op::EtsCallByName { .. } => {
+            static_call_name_candidates(module, inst, resolved_callees, name_rules)
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

@@ -160,10 +160,12 @@ impl AnalysisPlatform for OhosAnalysisModel {
 
     fn needs_prepare_module(&self, module: &Module) -> bool {
         crate::reactive::arkui_v2::needs_prepare_ohos_module(module)
+            || crate::interop::needs_prepare_interop_module(module)
     }
 
     fn prepare_module(&self, module: &mut Module) {
         crate::reactive::arkui_v2::prepare_ohos_module(module);
+        crate::interop::prepare_interop_module(module);
     }
 
     fn plan_entry(

@@ -121,7 +121,7 @@ fn ctor_has_no_custom_return(
     let Some(fd) = module.func(ctor) else {
         return false;
     };
-    if fd.is_external || fd.blocks.is_empty() {
+    if fd.is_bodyless() || fd.blocks.is_empty() {
         return false;
     }
     let this_param = frame_slots_of(module, ctor)
@@ -288,7 +288,7 @@ impl ThisFilterIndex {
         let mut unknown_lex_puts: HashSet<(ClassId, LexKindKey, u16)> = HashSet::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
-            if fd.is_external || fd.blocks.is_empty() {
+            if fd.is_bodyless() || fd.blocks.is_empty() {
                 continue;
             }
             let _ = fi;
@@ -768,6 +768,11 @@ impl ThisFilterIndex {
                             name,
                             func: mval,
                             ..
+                        }
+                        | Op::EtsStoreByName {
+                            obj: object,
+                            field: name,
+                            val: mval,
                         } => {
                             let pobj = peel_movs(module, *object);
                             if let Some(&cls_site) =

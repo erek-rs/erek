@@ -224,6 +224,9 @@ fn has_tdz_hole_guard_in_block(module: &Module, def_iid: InstId, target_val: Val
             | Op::StorePropDyn { .. }
             | Op::StoreOwnPropDyn { .. }
             | Op::Call { .. }
+            | Op::CallStatic { .. }
+            | Op::CallVirt { .. }
+            | Op::EtsCallByName { .. }
             | Op::SuspendGenerator { .. }
             | Op::ResumeGenerator { .. } => return false,
             _ => {}
@@ -422,6 +425,52 @@ impl<'m> TaintProblem<'m> {
                                 module_var_writes.entry((f_cid, *index)).or_default(),
                                 *value,
                             );
+                        }
+                        Op::StoreStaticField { class, field, val } => {
+                            if let Some(slot) = crate::names::canonical_static_field_slot(
+                                module,
+                                &self.links,
+                                *class,
+                                *field,
+                            ) {
+                                push_write_slot(module_var_writes.entry(slot).or_default(), *val);
+                            }
+                        }
+                        Op::StoreField {
+                            obj: object,
+                            class,
+                            field,
+                            val: value,
+                        } => {
+                            if is_rung2
+                                && let Some(name) =
+                                    crate::names::resolve_static_field_sym(module, *class, *field)
+                            {
+                                self.record_site_prop_write(
+                                    *object,
+                                    name,
+                                    *value,
+                                    iid,
+                                    &mut site_prop_writes,
+                                    &mut unk_non_numeric_props,
+                                );
+                            }
+                        }
+                        Op::EtsStoreByName {
+                            obj: object,
+                            field: name,
+                            val: value,
+                        } => {
+                            if is_rung2 {
+                                self.record_site_prop_write(
+                                    *object,
+                                    *name,
+                                    *value,
+                                    iid,
+                                    &mut site_prop_writes,
+                                    &mut unk_non_numeric_props,
+                                );
+                            }
                         }
                         Op::StoreProp {
                             object,
@@ -721,7 +770,12 @@ impl<'m> TaintProblem<'m> {
         if let Some(ValueDef::Inst(diid)) = self.module.value(p_obj).map(|v| v.def)
             && matches!(
                 self.module.inst(diid).map(|i| &i.op),
-                Some(Op::AllocObject { .. } | Op::AllocArray { .. })
+                Some(
+                    Op::AllocObject { .. }
+                        | Op::AllocArray { .. }
+                        | Op::NewObject { .. }
+                        | Op::NewArray { .. }
+                )
             )
         {
             push_write_slot(site_prop_writes.entry((diid, sname)).or_default(), sval);
@@ -796,6 +850,9 @@ impl<'m> TaintProblem<'m> {
                     return true;
                 }
                 Op::Call { .. }
+                | Op::CallStatic { .. }
+                | Op::CallVirt { .. }
+                | Op::EtsCallByName { .. }
                 | Op::RequireModule { .. }
                 | Op::Return { .. }
                 | Op::Throw { .. }
@@ -859,7 +916,18 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     match &inst.op {
-                        Op::LoadProp { name, .. } if *name == prop => return false,
+                        Op::LoadProp { name, .. } | Op::EtsLoadByName { field: name, .. }
+                            if *name == prop =>
+                        {
+                            return false;
+                        }
+                        Op::LoadField { class, field, .. } => {
+                            if crate::names::resolve_static_field_sym(self.module, *class, *field)
+                                == Some(prop)
+                            {
+                                return false;
+                            }
+                        }
                         Op::LoadPropDyn { key, .. } => {
                             if const_string_sym(self.module, *key).is_none_or(|s| s == prop) {
                                 return false;
@@ -875,7 +943,7 @@ impl<'m> TaintProblem<'m> {
                         }
                         | Op::CopyDataProps { .. }
                         | Op::CreateObjectWithExcludedKeys { .. } => return false,
-                        Op::Call { .. } => {
+                        op if crate::names::is_call_op(op) => {
                             let has_body = self.call_has_body_callee(iid);
                             let has_gap = self.gap_edges.contains_key(&iid);
                             if has_body || has_gap {
@@ -996,6 +1064,10 @@ impl<'m> TaintProblem<'m> {
                     | Op::StoreGlobalRecord { value, .. }
                     | Op::TryStoreGlobal { value, .. }
                     | Op::StoreModuleVar { value, .. }
+                    | Op::StoreField { val: value, .. }
+                    | Op::EtsStoreByName { val: value, .. }
+                    | Op::StoreElem { val: value, .. }
+                    | Op::StoreStaticField { val: value, .. }
                     | Op::Throw { value } => {
                         if is_this(*value) {
                             return false;
@@ -1006,7 +1078,7 @@ impl<'m> TaintProblem<'m> {
                             this_passed_or_captured = true;
                         }
                     }
-                    Op::Call { kind, .. } => {
+                    op if crate::names::is_call_op(op) => {
                         let mut op_has_this = false;
                         inst.op.for_each_operand(|ov| {
                             if is_this(ov) {
@@ -1014,8 +1086,13 @@ impl<'m> TaintProblem<'m> {
                             }
                         });
                         let is_super = matches!(
-                            kind,
-                            CallKind::Super | CallKind::SuperForwardAllArgs | CallKind::SuperSpread
+                            op,
+                            Op::Call {
+                                kind: CallKind::Super
+                                    | CallKind::SuperForwardAllArgs
+                                    | CallKind::SuperSpread,
+                                ..
+                            }
                         );
                         if op_has_this && !is_super {
                             this_passed_or_captured = true;

@@ -15,6 +15,7 @@
 #   scripts/test-local.sh crate <pkg>     # targeted single-crate unit + integration + clippy
 #   scripts/test-local.sh oracle          # Optional C++17 differential oracle workspace (oracles/abc-cpp)
 #   scripts/test-local.sh hbc-oracle      # Hermes .hbc offline corpus + hermesc/hermes Dream Gate & v99 VM oracle
+#   scripts/test-local.sh static-oracle   # ArkTS 1.2 static_core 0.1.0.7 disasm parity + lift/verify + ets2panda/ark Dream Gate + hybrid taint
 #   scripts/test-local.sh corpus          # L2: offline 7,435 ABC + 128 PA + 7,706 HBC + 156 wild .hap + modules.abc
 #   scripts/test-local.sh all             # full + L2 offline corpus
 set -euo pipefail
@@ -47,12 +48,16 @@ run_fast() {
         EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
         EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
         EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_STATIC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_STATIC_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
             cargo nextest run --workspace
     else
         EREK_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
         EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
         EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
         EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_STATIC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+        EREK_STATIC_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
             cargo test --workspace
     fi
 }
@@ -71,6 +76,8 @@ run_crate() {
     EREK_CORPUS_WILD_ROOT="/nonexistent/erek-l1-hermetic" \
     EREK_HBC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
     EREK_HERMES_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_STATIC_CORPUS_ROOT="/nonexistent/erek-l1-hermetic" \
+    EREK_STATIC_CLI_ROOT="/nonexistent/erek-l1-hermetic" \
         cargo test -p "${pkg}" --all-features --lib --tests
     cargo clippy -p "${pkg}" --all-features --no-deps --all-targets -- -D warnings
 }
@@ -95,6 +102,15 @@ run_hbc_oracle() {
     fi
     echo "==> [HBC Oracle] Hermes v84/v89/v96/v98/v99 offline corpus + live CLI/VM Dream Gate & v99 rewrite parity"
     EREK_REQUIRE_FIXTURES=1 cargo test -p erek-workspace --test hbc-pipeline --release -- --ignored --nocapture
+}
+
+run_static_oracle() {
+    if [ ! -f "exports/static-corpus/index.jsonl" ]; then
+        echo "error: exports/static-corpus/index.jsonl not found; run ./scripts/fetch-corpus.sh static-all first" >&2
+        exit 1
+    fi
+    echo "==> [Static Oracle] ArkTS 1.2 (static_core 0.1.0.7) disasm parity, lift/verify, ets2panda/ark Dream Gate & hybrid 1.1/1.2 taint gate"
+    EREK_REQUIRE_FIXTURES=1 cargo test -p erek-workspace --test static-pipeline --release -- --ignored --nocapture
 }
 
 run_corpus() {
@@ -135,6 +151,12 @@ run_corpus() {
         echo "==> [L2] Hermes .hbc offline corpus sweep"
         cargo test -p erek-workspace --test hbc-pipeline --release -- --ignored \
             hbc_corpus_offline_gate
+    fi
+
+    if [ -f "exports/static-corpus/index.jsonl" ]; then
+        echo "==> [L2] ArkTS 1.2 static .abc offline corpus sweep"
+        cargo test -p erek-workspace --test static-pipeline --release -- --ignored \
+            static_corpus_offline_gate
     fi
 }
 
@@ -184,6 +206,9 @@ case "${mode}" in
     hbc-oracle)
         run_hbc_oracle
         ;;
+    static-oracle)
+        run_static_oracle
+        ;;
     corpus)
         run_corpus
         ;;
@@ -196,7 +221,7 @@ case "${mode}" in
         fi
         ;;
     *)
-        echo "unknown mode '${mode}' (expected: fast | quick | full | crate <pkg> | oracle | hbc-oracle | corpus | all)" >&2
+        echo "unknown mode '${mode}' (expected: fast | quick | full | crate <pkg> | oracle | hbc-oracle | static-oracle | corpus | all)" >&2
         exit 1
         ;;
 esac

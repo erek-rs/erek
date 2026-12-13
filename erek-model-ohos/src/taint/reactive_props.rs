@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use erek_analysis::callgraph::reactive::ChannelDomain;
 use erek_analysis::dataflow::heap::peel_movs;
-use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, Modifiers, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
     CONTEXT_ANY_SYM, ReactiveTaintIndex, ScopedPropKey, WrapperReadPruneCtx, channel_any_sym,
@@ -295,6 +295,58 @@ pub(super) fn associate_reactive_props_and_readers(
                             wrapper_set_calls.insert(iid, (recv, *val_v));
                         }
                         _ => {}
+                    }
+                } else if matches!(inst.op, Op::CallVirt { .. } | Op::CallStatic { .. }) {
+                    let (callee, recv_opt, s_args) = match &inst.op {
+                        Op::CallVirt {
+                            callee,
+                            receiver,
+                            args,
+                        } => (*callee, Some(*receiver), args.as_ref()),
+                        Op::CallStatic { callee, args } => {
+                            let non_static = module
+                                .func(*callee)
+                                .is_some_and(|cfd| !cfd.modifiers.contains(Modifiers::STATIC));
+                            if non_static {
+                                (*callee, args.first().copied(), args.get(1..).unwrap_or(&[]))
+                            } else {
+                                (*callee, None, args.as_ref())
+                            }
+                        }
+                        _ => (FuncId::new(0), None, &[][..]),
+                    };
+                    if let Some(raw_recv) = recv_opt
+                        && let Some(cfd) = module.func(callee)
+                        && let Some(raw_mname) = module.sym.resolve(cfd.name)
+                    {
+                        let mname = raw_mname.rsplit(['#', '.']).next().unwrap_or(raw_mname);
+                        let recv = peel_movs(module, raw_recv);
+                        if let Some(hs_list) = val_handles
+                            .get(&raw_recv)
+                            .or_else(|| val_handles.get(&recv))
+                            && !pre_scan.app_storage_shadowed
+                        {
+                            match (mname, s_args) {
+                                ("get" | "getUnmonitored", []) => {
+                                    wrapper_get_calls.insert(iid, recv);
+                                    handle_get_calls.insert(iid, hs_list.clone());
+                                }
+                                ("set" | "reset", [val_v, ..]) => {
+                                    wrapper_set_calls.insert(iid, (recv, *val_v));
+                                    handle_set_calls.insert(iid, (hs_list.clone(), *val_v));
+                                }
+                                (
+                                    "aboutToBeDeleted"
+                                    | "purgeDependencyOnElmtId"
+                                    | "info"
+                                    | "propName",
+                                    _,
+                                ) => {
+                                    bookkeeping_noop_calls.insert(iid);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }

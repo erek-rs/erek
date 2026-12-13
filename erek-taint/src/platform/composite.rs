@@ -219,6 +219,32 @@ impl PlatformNameRules for CompositeNameRules {
             .iter()
             .any(|m| m.name_rules().is_channel_has_method_name(method_name))
     }
+
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        is_static: bool,
+        is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        let mut scratch = Vec::new();
+        for m in &self.models {
+            scratch.clear();
+            m.name_rules().static_callee_candidates(
+                class_descriptor,
+                method_name,
+                is_static,
+                is_native,
+                &mut scratch,
+            );
+            for cand in scratch.drain(..) {
+                if !cand.is_empty() && !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
 }
 
 /// Framework-neutral [`TaintPlatformModel`] dynamically composing an ordered

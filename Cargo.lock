@@ -309,6 +309,7 @@ dependencies = [
 name = "erek-workspace"
 version = "0.0.0"
 dependencies = [
+ "erek",
  "erek-abc",
  "erek-abc-ir",
  "erek-analysis",

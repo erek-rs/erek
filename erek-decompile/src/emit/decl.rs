@@ -18,7 +18,8 @@ impl<'m> Emitter<'m> {
         func: FuncId,
         out: &mut String,
     ) -> (String, String) {
-        if let Some(ext) = self.opts.extension.clone()
+        if self.opts.has_sugar_extension()
+            && let Some(ext) = self.opts.extension.clone()
             && let Some((emitted_name, raw_name)) = ext.try_emit_top_level_func(self, func, out)
         {
             self.fn_names.reserve(&emitted_name);
@@ -28,10 +29,10 @@ impl<'m> Emitter<'m> {
             fd.role.is_module_init() || sym_str(self.module, fd.name) == "func_main_0"
         });
         let (rf, mut body) = self.func_nodes(func, true);
-        if is_module_init && (self.opts.ts || self.opts.extension.is_some()) {
+        if is_module_init && (self.opts.ts || self.opts.has_sugar_extension()) {
             self.hoist_module_stored_enums(&mut body, out);
         }
-        let dec_plan = if self.opts.ts && self.opts.extension.is_none() {
+        let dec_plan = if self.opts.ts && !self.opts.has_sugar_extension() {
             let mut plan = crate::decorators::extract_ts_decorators(&body, &[]);
             plan.retain_claimed_in_module_with_index(self.module, self.index, &body);
             if !plan.is_empty() {
@@ -42,7 +43,7 @@ impl<'m> Emitter<'m> {
             crate::decorators::ClassDecoratorPlan::default()
         };
         let mut suppressed_fn_lets = dec_plan.dead_helpers;
-        if self.opts.ts || self.opts.extension.is_some() {
+        if self.opts.ts || self.opts.has_sugar_extension() {
             suppressed_fn_lets.extend(crate::ts_enum::collect_emitted_enum_names(
                 &body,
                 &self.ts_enums,
@@ -128,6 +129,7 @@ impl<'m> Emitter<'m> {
         style: InlineHeaderStyle,
         inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
         subst_body: Option<&'b [SNode]>,
+        subst_params: Option<&'b [String]>,
         inline_dec_plan: Option<&'b crate::decorators::ClassDecoratorPlan>,
         dec_scope: &mut stmt::TsDecoratorScope<'b>,
         tasks: &mut Vec<PrintTask<'b>>,
@@ -170,7 +172,29 @@ impl<'m> Emitter<'m> {
             merge_struct_stats(std::mem::take(&mut self.stats.structure), &p.struct_stats);
         self.stats.folds = merge_fold_stats(std::mem::take(&mut self.stats.folds), &p.fold_stats);
 
-        let (params, mut ret) = self.params_ret(&p.rf);
+        let active_body: &'b [SNode] = subst_body.unwrap_or(&p.body);
+        let active_params: &[String] = subst_params.unwrap_or(&p.rf.params);
+        let (params, mut ret) = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+            let mut rf_clone;
+            let rf_ref = if let Some(sp) = subst_params {
+                rf_clone = p.rf.clone();
+                rf_clone.params = sp.to_vec();
+                &rf_clone
+            } else {
+                &p.rf
+            };
+            let force_void = style.arrow
+                && !matches!(rf_ref.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
+                && !crate::static_folds::is_static_async_func(self.module, func)
+                && super::static_arkts::is_static_arrow_declared_ret_erased_object(
+                    self.module,
+                    func,
+                )
+                && super::static_arkts::is_static_arrow_body_pure_void(active_body);
+            self.format_static_params_ret_ex(rf_ref, style.arrow, force_void)
+        } else {
+            self.params_ret(&p.rf)
+        };
         if style.drop_ret_ty {
             ret.clear();
         }
@@ -185,11 +209,10 @@ impl<'m> Emitter<'m> {
             out.push_str(&format!("{body_pad}\"use strict\";\n"));
         }
 
-        let active_body: &'b [SNode] = subst_body.unwrap_or(&p.body);
         let mut suppressed_fn_lets = inline_dec_plan
             .map(|d| d.dead_helpers.clone())
             .unwrap_or_default();
-        if self.opts.ts || self.opts.extension.is_some() {
+        if self.opts.ts || self.opts.has_sugar_extension() {
             suppressed_fn_lets.extend(crate::ts_enum::collect_emitted_enum_names(
                 active_body,
                 &self.ts_enums,
@@ -198,37 +221,61 @@ impl<'m> Emitter<'m> {
         let next_dec_scope = stmt::TsDecoratorScope::new(
             inline_dec_plan.map(|d| &d.classes),
             active_body,
-            &p.rf.params,
+            active_params,
         );
         let prev_kind = std::mem::replace(&mut self.current_kind, p.rf.kind);
-        let prev_hoisted = std::mem::replace(&mut self.hoisted, escaped_temps(active_body));
+        let static_hoisted_decls = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+            let esc = escaped_temps(active_body);
+            Some(super::static_arkts::collect_static_hoisted_decls(
+                self.module,
+                func,
+                active_body,
+                &esc,
+            ))
+        } else {
+            None
+        };
+        let next_hoisted = match &static_hoisted_decls {
+            Some((set, _)) => set.clone(),
+            None => escaped_temps(active_body),
+        };
+        let prev_hoisted = std::mem::replace(&mut self.hoisted, next_hoisted);
         let prev_dec_scope = std::mem::replace(dec_scope, next_dec_scope);
-        let ldecls = lex_decls(active_body, &p.rf.params);
+        let ldecls = lex_decls(active_body, active_params);
         for d in &ldecls {
             if !suppressed_fn_lets.contains(d) {
                 out.push_str(&format!("{body_pad}let {d};\n"));
             }
         }
         let extra_lex =
-            self.own_child_only_lex_decls(func, &p.rf.params, active_body, &ldecls, inline_pool);
+            self.own_child_only_lex_decls(func, active_params, active_body, &ldecls, inline_pool);
         for d in extra_lex {
             if !suppressed_fn_lets.contains(&d) {
                 out.push_str(&format!("{body_pad}let {d};\n"));
             }
         }
-        for h in &self.hoisted {
-            if self.is_hoisted_sugar_component(active_body, h) {
-                continue;
-            }
-            if self.current_dialect == erek_ir::Dialect::StaticArkTS {
-                if let Some(ty_s) =
-                    super::static_arkts::infer_declared_temp_static_ty(self.module, active_body, h)
-                {
-                    out.push_str(&format!("{body_pad}let {h}: {ty_s};\n"));
-                } else {
-                    out.push_str(&format!("{body_pad}let {h};\n"));
+        if let Some((_, decls)) = static_hoisted_decls {
+            for (h, ty_opt, init_opt) in decls {
+                if self.is_hoisted_sugar_component(active_body, &h) {
+                    continue;
                 }
-            } else {
+                match (ty_opt, init_opt) {
+                    (Some(ty_s), Some(init_s)) => {
+                        out.push_str(&format!("{body_pad}let {h}: {ty_s} = {init_s};\n"));
+                    }
+                    (Some(ty_s), None) => {
+                        out.push_str(&format!("{body_pad}let {h}: {ty_s};\n"));
+                    }
+                    (None, _) => {
+                        out.push_str(&format!("{body_pad}let {h};\n"));
+                    }
+                }
+            }
+        } else {
+            for h in &self.hoisted {
+                if self.is_hoisted_sugar_component(active_body, h) {
+                    continue;
+                }
                 out.push_str(&format!(
                     "{body_pad}var {h}; /* hoisted temp: used outside its def's block */\n"
                 ));
@@ -248,7 +295,7 @@ impl<'m> Emitter<'m> {
     }
 
     fn is_hoisted_sugar_component(&self, body: &[SNode], target: &str) -> bool {
-        if self.opts.extension.is_none() || self.sugar_components.is_empty() {
+        if !self.opts.has_sugar_extension() || self.sugar_components.is_empty() {
             return false;
         }
         let mut saw_sugared = false;
@@ -335,7 +382,7 @@ impl<'m> Emitter<'m> {
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
-        if self.opts.extension.is_some()
+        if self.opts.has_sugar_extension()
             && !sendable
             && let Some((rendered, delta_stats, had_fb)) = self
                 .sugar_components

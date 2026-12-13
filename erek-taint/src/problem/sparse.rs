@@ -12,7 +12,10 @@ use erek_ir::{
 };
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
-use crate::names::{call_base_value, peel_movs_fast, resolve_namespace_classes_cached};
+use crate::names::{
+    CallSiteView, canonical_static_field_slot, is_call_op, peel_movs_fast,
+    resolve_namespace_classes_cached, resolve_static_field_sym,
+};
 use crate::reactive::{
     ChannelDomain, LAZY_BRIDGE_VAL_TAG, channel_domain_of_sym, is_context_sym, is_scoped_param_sym,
     matches_channel_sym,
@@ -529,6 +532,17 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                     }
+                    Op::LoadStaticField { class, field } => {
+                        if has_res
+                            && let Some((dcid, dslot)) =
+                                canonical_static_field_slot(module, &self.links, *class, *field)
+                        {
+                            raw_modvar_by_slot
+                                .entry((dcid, dslot))
+                                .or_default()
+                                .push(iid);
+                        }
+                    }
                     Op::GetLexVar { slot, .. } => {
                         has_heap_non_call_op = true;
                         if has_res {
@@ -596,6 +610,9 @@ impl<'m> TaintProblem<'m> {
                     }
                     Op::LoadPrivate { .. }
                     | Op::LoadSuper { .. }
+                    | Op::LoadField { .. }
+                    | Op::EtsLoadByName { .. }
+                    | Op::LoadElem { .. }
                     | Op::StoreProp { .. }
                     | Op::StoreOwnPropName { .. }
                     | Op::StorePropIdx { .. }
@@ -605,6 +622,10 @@ impl<'m> TaintProblem<'m> {
                     | Op::StorePrivate { .. }
                     | Op::DefinePrivate { .. }
                     | Op::StoreSuper { .. }
+                    | Op::StoreField { .. }
+                    | Op::EtsStoreByName { .. }
+                    | Op::StoreElem { .. }
+                    | Op::StoreStaticField { .. }
                     | Op::StoreGlobal { .. }
                     | Op::StoreGlobalRecord { .. }
                     | Op::TryStoreGlobal { .. }
@@ -618,10 +639,21 @@ impl<'m> TaintProblem<'m> {
                     | Op::CopyRestArgs { .. } => {
                         has_heap_non_call_op = true;
                     }
-                    Op::Throw { .. } if b_has_catch_all => {
+                    Op::EtsAsyncOp {
+                        kind: erek_ir::op::EtsAsyncKind::Reject,
+                        arg: Some(_),
+                    }
+                    | Op::Throw { .. }
+                        if b_has_catch_all =>
+                    {
                         has_heap_non_call_op = true;
                     }
-                    Op::Call { args, kind, .. } => {
+                    op if is_call_op(op) => {
+                        let Some(view) = CallSiteView::from_inst(module, inst) else {
+                            continue;
+                        };
+                        let args = view.explicit_args;
+                        let kind = view.kind;
                         if has_res {
                             if let Some(&rsym) = self.reactive.channel_read_calls.get(&iid) {
                                 reactive_channel_insts.push((iid, rsym));
@@ -690,7 +722,8 @@ impl<'m> TaintProblem<'m> {
                         if matches!(
                             kind,
                             CallKind::Apply | CallKind::SuperSpread | CallKind::NewSpread
-                        ) {
+                        ) || crate::names::static_interop_varargs_spread(module, inst).is_some()
+                        {
                             flags |= CALL_SPREAD;
                         }
                         if self.reactive.is_modeled_reactive_call(iid) {
@@ -740,11 +773,12 @@ impl<'m> TaintProblem<'m> {
                                     use crate::summary::Endpoint;
                                     let mut check_base = false;
                                     let mut param_mask = 0u64;
-                                    let mut any_param_from = if (flags & CALL_VARIADIC) != 0 {
-                                        0u16
-                                    } else {
-                                        u16::MAX
-                                    };
+                                    let mut any_param_from =
+                                        if (flags & (CALL_VARIADIC | CALL_SOURCE_CB)) != 0 {
+                                            0u16
+                                        } else {
+                                            u16::MAX
+                                        };
                                     let mut note_ep = |ep: &Endpoint| match *ep {
                                         Endpoint::Base | Endpoint::Field(_) => check_base = true,
                                         Endpoint::Param(p) => {
@@ -769,6 +803,12 @@ impl<'m> TaintProblem<'m> {
                                         for fl in &cb.enter {
                                             note_ep(&fl.from);
                                         }
+                                        if (flags & CALL_GAP) != 0 {
+                                            note_ep(&Endpoint::Param(cb.param));
+                                            for &(obj_idx, _) in &cb.prop_callbacks {
+                                                note_ep(&Endpoint::Param(obj_idx));
+                                            }
+                                        }
                                     }
                                     CallDirectObsSpec {
                                         param_mask,
@@ -783,7 +823,7 @@ impl<'m> TaintProblem<'m> {
                                 } else {
                                     CallDirectObsSpec::NONE
                                 }
-                            } else if (flags & CALL_VARIADIC) != 0 {
+                            } else if (flags & (CALL_VARIADIC | CALL_SOURCE_CB)) != 0 {
                                 CallDirectObsSpec {
                                     param_mask: u64::MAX,
                                     any_param_from: 0,
@@ -1263,7 +1303,7 @@ impl<'m> TaintProblem<'m> {
         };
 
         self.ensure_func_sparse_index(module, func);
-        let is_call = matches!(curr_inst.op, Op::Call { .. });
+        let is_call = is_call_op(&curr_inst.op);
         let is_require = matches!(curr_inst.op, Op::RequireModule { .. });
         let is_call_like = is_call || is_require;
 
@@ -1368,7 +1408,7 @@ impl<'m> TaintProblem<'m> {
             return false;
         };
         self.ensure_func_sparse_index(module, func);
-        let is_call = matches!(curr_inst.op, Op::Call { .. });
+        let is_call = is_call_op(&curr_inst.op);
         let is_require = matches!(curr_inst.op, Op::RequireModule { .. });
         match &tf.base {
             TaintBase::Global(sym) => {
@@ -1450,11 +1490,22 @@ impl<'m> TaintProblem<'m> {
                 };
                 tf.fields.is_empty() || self.can_cut_first(&tf.fields, fk)
             }
+            Op::LoadField { class, field, .. } => {
+                let fk = resolve_static_field_sym(module, *class, *field)
+                    .map_or(FieldKey::AnyDynamic, FieldKey::Named);
+                tf.fields.is_empty() || self.can_cut_first(&tf.fields, fk)
+            }
+            Op::EtsLoadByName { field, .. } => {
+                tf.fields.is_empty() || self.can_cut_first(&tf.fields, FieldKey::Named(*field))
+            }
+            Op::LoadElem { .. } => {
+                tf.fields.is_empty() || self.can_cut_first(&tf.fields, FieldKey::AnyIndex)
+            }
             Op::GetIterator { .. }
             | Op::CreateObjectWithExcludedKeys { .. }
             | Op::ArraySpread { .. }
             | Op::CopyDataProps { .. } => true,
-            Op::Call { .. } | Op::RequireModule { .. } => {
+            op if is_call_op(op) || matches!(op, Op::RequireModule { .. }) => {
                 self.is_direct_state_observer(module, func, inst, fact_id, tf)
             }
             _ => false,
@@ -1562,6 +1613,27 @@ impl<'m> TaintProblem<'m> {
                             self.summary_container_reaches(s, *this_value, inst, false)
                         }))
             }
+            Op::LoadField { obj, class, field } => {
+                if !has_res {
+                    return false;
+                }
+                let fk = resolve_static_field_sym(module, *class, *field)
+                    .map_or(FieldKey::AnyDynamic, FieldKey::Named);
+                self.can_cut_first(&tf.fields, fk) && self.heap_may_reach(sites, *obj, inst)
+            }
+            Op::EtsLoadByName { obj, field } => {
+                has_res
+                    && self.can_cut_first(&tf.fields, FieldKey::Named(*field))
+                    && self.heap_may_reach(sites, *obj, inst)
+            }
+            Op::LoadElem { arr, .. } => {
+                has_res
+                    && ((self.can_cut_first(&tf.fields, FieldKey::AnyIndex)
+                        && self.heap_may_reach(sites, *arr, inst))
+                        || sites
+                            .site()
+                            .is_some_and(|s| self.summary_container_reaches(s, *arr, inst, false)))
+            }
             Op::StoreProp {
                 object,
                 name,
@@ -1623,6 +1695,35 @@ impl<'m> TaintProblem<'m> {
                                 )
                                 && self.site_is_concrete_singleton(&self.oracle.borrow().site_info_at(*this_value, inst)) == Some(site)))
             }
+            Op::StoreField {
+                obj,
+                class,
+                field,
+                val,
+            } => {
+                (!sites.is_empty() && self.operand_matches_fact(*val, tf, inst))
+                    || (include_strong_kill
+                        && matches!(sites, HeapKey::Site { site, weak: false }
+                            if !tf.fields.is_empty()
+                                && resolve_static_field_sym(module, *class, *field)
+                                    .is_some_and(|f| tf.fields.elements()[0] == FieldKey::Named(f))
+                                && self.site_is_concrete_singleton(&self.oracle.borrow().site_info_at(*obj, inst)) == Some(site)))
+            }
+            Op::EtsStoreByName { obj, field, val } => {
+                (!sites.is_empty() && self.operand_matches_fact(*val, tf, inst))
+                    || (include_strong_kill
+                        && matches!(sites, HeapKey::Site { site, weak: false }
+                            if !tf.fields.is_empty()
+                                && tf.fields.elements()[0] == FieldKey::Named(*field)
+                                && self.site_is_concrete_singleton(&self.oracle.borrow().site_info_at(*obj, inst)) == Some(site)))
+            }
+            Op::StoreElem { val: value, .. } | Op::StoreStaticField { val: value, .. } => {
+                !sites.is_empty() && self.operand_matches_fact(*value, tf, inst)
+            }
+            Op::EtsAsyncOp {
+                kind: erek_ir::op::EtsAsyncKind::Reject,
+                arg: Some(value),
+            } => !sites.is_empty() && self.operand_matches_fact(*value, tf, inst),
             Op::StoreGlobal { value, .. }
             | Op::StoreGlobalRecord { value, .. }
             | Op::TryStoreGlobal { value, .. }
@@ -1788,19 +1889,18 @@ impl<'m> TaintProblem<'m> {
                 && spec.uses_arg(0)
                 && self.operand_matches_fact(*specifier, tf, inst);
         }
-        let Op::Call {
-            callee, this, args, ..
-        } = &call_inst.op
-        else {
+        let Some(view) = CallSiteView::from_inst(module, call_inst) else {
             return false;
         };
+        let args = view.explicit_args;
 
-        if (flags & CALL_SPREAD) != 0
-            && args
-                .first()
-                .is_some_and(|&arr| self.heap_may_reach(sites, arr, inst))
-        {
-            return true;
+        if (flags & CALL_SPREAD) != 0 {
+            let spread_arr = crate::names::static_interop_varargs_spread(module, call_inst)
+                .map(|(_, a)| a)
+                .or_else(|| args.first().copied());
+            if spread_arr.is_some_and(|arr| self.heap_may_reach(sites, arr, inst)) {
+                return true;
+            }
         }
 
         if (flags & CALL_REACTIVE) != 0
@@ -1821,12 +1921,18 @@ impl<'m> TaintProblem<'m> {
         if let Some(site) = sites.site()
             && spec.has_direct_call_obs
         {
-            if spec.check_callee && self.operand_matches_fact(*callee, tf, inst) {
+            if spec.check_callee
+                && view
+                    .callee_val
+                    .is_some_and(|callee| self.operand_matches_fact(callee, tf, inst))
+            {
                 return true;
             }
             if spec.check_base {
-                let base = call_base_value(module, call_inst);
-                if this.is_some_and(|t| self.operand_matches_fact(t, tf, inst))
+                let base = view.base_value(module, call_inst);
+                if view
+                    .this_arg
+                    .is_some_and(|t| self.operand_matches_fact(t, tf, inst))
                     || base.is_some_and(|b| {
                         self.operand_matches_fact(b, tf, inst)
                             || self.summary_container_reaches(
@@ -2107,10 +2213,11 @@ impl<'m> TaintProblem<'m> {
                 return true;
             }
         }
-        let non_synth_first_prop = match tf.fields.elements().first() {
-            Some(&FieldKey::Named(prop)) if !is_synthetic_slot_sym(prop) => Some(prop),
+        let first_named_prop = match tf.fields.elements().first() {
+            Some(&FieldKey::Named(prop)) => Some(prop),
             _ => None,
         };
+        let non_synth_first_prop = first_named_prop.filter(|&prop| !is_synthetic_slot_sym(prop));
         let pv = peel_movs_fast(module, v);
         let mut bypassed_use = false;
         if curr_inst.op.has_operand(v) {
@@ -2144,26 +2251,33 @@ impl<'m> TaintProblem<'m> {
                 }
             });
             let op_rel = match &curr_inst.op {
-                Op::Call {
-                    callee,
-                    this,
-                    args,
-                    kind,
-                } => {
-                    if peel_movs_fast(module, *callee) == pv
-                        || this.is_some_and(|t| peel_movs_fast(module, t) == pv)
-                        || call_base_value(module, curr_inst)
-                            .is_some_and(|b| b == v || peel_movs_fast(module, b) == pv)
-                        || args.iter().any(|&a| peel_movs_fast(module, a) == pv)
-                        || (*kind == CallKind::SuperForwardAllArgs
-                            && module.func(func).is_some_and(|fd| fd.params.contains(&v)))
-                    {
-                        true
+                op if is_call_op(op) => {
+                    if let Some(view) = CallSiteView::from_inst(module, curr_inst) {
+                        if view
+                            .callee_val
+                            .is_some_and(|callee| peel_movs_fast(module, callee) == pv)
+                            || view
+                                .this_arg
+                                .is_some_and(|t| peel_movs_fast(module, t) == pv)
+                            || view
+                                .base_value(module, curr_inst)
+                                .is_some_and(|b| b == v || peel_movs_fast(module, b) == pv)
+                            || view
+                                .explicit_args
+                                .iter()
+                                .any(|&a| peel_movs_fast(module, a) == pv)
+                            || (view.kind == CallKind::SuperForwardAllArgs
+                                && module.func(func).is_some_and(|fd| fd.params.contains(&v)))
+                        {
+                            true
+                        } else {
+                            self.reactive.is_modeled_reactive_call(inst)
+                                && self.is_reactive_call_relevant_for_non_operand_local(
+                                    module, inst, v, pv,
+                                )
+                        }
                     } else {
-                        self.reactive.is_modeled_reactive_call(inst)
-                            && self.is_reactive_call_relevant_for_non_operand_local(
-                                module, inst, v, pv,
-                            )
+                        false
                     }
                 }
                 Op::LoadProp { object: obj, name } => {
@@ -2182,7 +2296,10 @@ impl<'m> TaintProblem<'m> {
                         self.local_alias_evidence(v, *obj, inst)
                     }
                 }
-                Op::LoadPropIdx { object: obj, .. }
+                Op::LoadField { obj, .. }
+                | Op::EtsLoadByName { obj, .. }
+                | Op::LoadElem { arr: obj, .. }
+                | Op::LoadPropIdx { object: obj, .. }
                 | Op::LoadPropDyn { object: obj, .. }
                 | Op::LoadPrivate { obj, .. }
                 | Op::LoadSuper {
@@ -2193,12 +2310,110 @@ impl<'m> TaintProblem<'m> {
                 | Op::CreateObjectWithExcludedKeys { obj, .. } => {
                     self.local_alias_evidence(v, *obj, inst)
                 }
-                Op::StoreProp { value, .. }
-                | Op::StoreOwnPropName { value, .. }
+                Op::StoreField {
+                    obj,
+                    class,
+                    field,
+                    val: value,
+                } => {
+                    peel_movs_fast(module, *value) == pv
+                        || (first_named_prop.is_some()
+                            && first_named_prop == resolve_static_field_sym(module, *class, *field)
+                            && self.local_matches_strong_kill_target(
+                                v,
+                                *obj,
+                                &self.oracle.borrow().site_info_at(*obj, inst),
+                                inst,
+                            ))
+                }
+                Op::EtsStoreByName {
+                    obj,
+                    field,
+                    val: value,
+                } => {
+                    peel_movs_fast(module, *value) == pv
+                        || (first_named_prop == Some(*field)
+                            && self.local_matches_strong_kill_target(
+                                v,
+                                *obj,
+                                &self.oracle.borrow().site_info_at(*obj, inst),
+                                inst,
+                            ))
+                }
+                Op::StoreProp {
+                    object,
+                    name,
+                    value,
+                }
+                | Op::StoreOwnPropName {
+                    object,
+                    name,
+                    value,
+                    ..
+                } => {
+                    peel_movs_fast(module, *value) == pv
+                        || (first_named_prop == Some(*name)
+                            && self.local_matches_strong_kill_target(
+                                v,
+                                *object,
+                                &self.oracle.borrow().site_info_at(*object, inst),
+                                inst,
+                            ))
+                }
+                Op::StorePropDyn { object, key, value }
+                | Op::StoreOwnPropDyn {
+                    object, key, value, ..
+                } => {
+                    peel_movs_fast(module, *value) == pv
+                        || (first_named_prop.is_some()
+                            && matches!(
+                                self.classify_dyn_prop_key_precise(*key),
+                                FieldKey::Named(k) if first_named_prop == Some(k)
+                            )
+                            && self.local_matches_strong_kill_target(
+                                v,
+                                *object,
+                                &self.oracle.borrow().site_info_at(*object, inst),
+                                inst,
+                            ))
+                }
+                Op::StorePrivate { obj, value, .. } | Op::DefinePrivate { obj, value, .. } => {
+                    peel_movs_fast(module, *value) == pv
+                        || (first_named_prop.is_some()
+                            && matches!(
+                                self.private_fields.syms_at(inst),
+                                [only_sym] if first_named_prop == Some(*only_sym)
+                            )
+                            && self.local_matches_strong_kill_target(
+                                v,
+                                *obj,
+                                &self.oracle.borrow().site_info_at(*obj, inst),
+                                inst,
+                            ))
+                }
+                Op::StoreSuper {
+                    key,
+                    this_value,
+                    value,
+                } => {
+                    peel_movs_fast(module, *value) == pv
+                        || (matches!(key, SuperKey::Name(s) if first_named_prop == Some(*s))
+                            && self.local_matches_strong_kill_target(
+                                v,
+                                *this_value,
+                                &self.oracle.borrow().site_info_at(*this_value, inst),
+                                inst,
+                            ))
+                }
+                Op::StoreElem { val: value, .. }
+                | Op::StoreStaticField { val: value, .. }
+                | Op::CheckCast { val: value, .. }
+                | Op::EtsNullCheck { val: value }
+                | Op::EtsAsyncOp {
+                    arg: Some(value), ..
+                }
                 | Op::StorePropIdx { value, .. }
                 | Op::StoreOwnPropIdx { value, .. }
-                | Op::StorePropDyn { value, .. }
-                | Op::StoreOwnPropDyn { value, .. }
                 | Op::StoreGlobal { value, .. }
                 | Op::StoreGlobalRecord { value, .. }
                 | Op::TryStoreGlobal { value, .. }
@@ -2296,7 +2511,7 @@ impl<'m> TaintProblem<'m> {
         // Step 1: O(insts/64 + bypassed) direct scan of solver-tracked bypassed calls.
         result.for_each_sparse_bypassed_call(|call| {
             if let Some(inst) = module.inst(call)
-                && matches!(inst.op, Op::Call { .. } | Op::RequireModule { .. })
+                && (is_call_op(&inst.op) || matches!(inst.op, Op::RequireModule { .. }))
                 && needs_reconcile(call, inst)
             {
                 mark_call_bit(&mut marked_words, &mut any_marked, call);
@@ -2349,7 +2564,8 @@ impl<'m> TaintProblem<'m> {
                                 .is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0);
                             if !already
                                 && let Some(inst) = module.inst(iid)
-                                && matches!(inst.op, Op::Call { .. } | Op::RequireModule { .. })
+                                && (is_call_op(&inst.op)
+                                    || matches!(inst.op, Op::RequireModule { .. }))
                                 && needs_reconcile(iid, inst)
                             {
                                 rem_calls.push(iid);
@@ -2488,8 +2704,11 @@ impl<'m> TaintProblem<'m> {
             return;
         }
         if let SiteClass::Summary { name, .. } = self.classify(call)
-            && let Op::Call { args, .. } = &call_inst.op
-            && self.registry.lookup(&name, args.len()).is_some()
+            && let Some(view) = CallSiteView::from_inst(module, call_inst)
+            && self
+                .registry
+                .lookup(&name, view.explicit_args.len())
+                .is_some()
             && self.applied_seen.borrow_mut().insert(call)
         {
             self.applied.borrow_mut().push((call, name.to_string()));

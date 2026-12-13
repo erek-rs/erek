@@ -660,7 +660,7 @@ impl SingletonSiteClassifier {
                     }
                 }
             }
-            if !fd.is_external && !fd.blocks.is_empty() {
+            if !fd.is_bodyless() && !fd.blocks.is_empty() {
                 mark_function_loop_blocks(module, fid, &fd.blocks, &mut loop_blocks);
             }
         }
@@ -679,7 +679,7 @@ impl SingletonSiteClassifier {
         // `FunctionKind::Function` roots as single-execution entries.
         let has_named_init_root = harness_func.is_some()
             || module.functions.iter().any(|fd| {
-                !fd.is_external
+                !fd.is_bodyless()
                     && !fd.blocks.is_empty()
                     && (fd.role == erek_ir::FuncRole::SyntheticHarness
                         || crate::module_link::is_singleton_init_func(module, fd))
@@ -688,7 +688,7 @@ impl SingletonSiteClassifier {
         let mut queue = VecDeque::new();
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
-            if fd.is_external || fd.blocks.is_empty() || escaped[fi] {
+            if fd.is_bodyless() || fd.blocks.is_empty() || escaped[fi] {
                 continue;
             }
             if !effective_callers[fi].is_empty() {
@@ -736,7 +736,10 @@ impl SingletonSiteClassifier {
                                 targets.extend(vf.iter().copied());
                             }
                         }
-                        Op::RequireModule { .. } => {
+                        Op::RequireModule { .. }
+                        | Op::CallStatic { .. }
+                        | Op::CallVirt { .. }
+                        | Op::EtsCallByName { .. } => {
                             if let Some(edge) = callgraph.edge_at(iid)
                                 && let CallTargets::Resolved(ts) = &edge.targets
                             {
@@ -753,7 +756,7 @@ impl SingletonSiteClassifier {
                         let Some(callee_fd) = module.func(callee) else {
                             continue;
                         };
-                        if callee_fd.is_external || callee_fd.blocks.is_empty() {
+                        if callee_fd.is_bodyless() || callee_fd.blocks.is_empty() {
                             continue;
                         }
                         if effective_callers[ci].as_slice() == [iid] {
@@ -971,7 +974,7 @@ fn analyze_closure_callability(
     let mut escaped = vec![false; n_funcs];
 
     for (fi, fd) in module.functions.iter().enumerate() {
-        if fd.is_external
+        if fd.is_bodyless()
             || fd.blocks.is_empty()
             || matches!(
                 fd.kind,
@@ -1398,10 +1401,10 @@ pub(crate) fn mark_const_pool_funcs(
     }
 }
 
-/// Whether `op` allocates one of the four rung-0 keyed sites
-/// (`design/ir.md`, `design/analysis.md` — other allocating ops such as
-/// `CreateIterResultObj` or `GetUnmappedArgs` are *unkeyed* and
-/// conservatively count as unknown).
+/// Whether `op` allocates one of the rung-0 keyed sites
+/// (`design/ir.md`, `design/analysis.md` — dynamic `Alloc*` and static
+/// `NewObject`/`NewArray`; other allocating ops such as `CreateIterResultObj`
+/// or `GetUnmappedArgs` are *unkeyed* and conservatively count as unknown).
 pub fn is_keyed_alloc(op: &Op) -> bool {
     matches!(
         op,
@@ -1409,6 +1412,8 @@ pub fn is_keyed_alloc(op: &Op) -> bool {
             | Op::AllocArray { .. }
             | Op::AllocClosure { .. }
             | Op::AllocRegExp { .. }
+            | Op::NewObject { .. }
+            | Op::NewArray { .. }
     )
 }
 
@@ -1455,7 +1460,18 @@ fn resolve_into(
                 // site and are not "unknown heap" either.
             }
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src }) => stack.push(*src),
+                Some(
+                    Op::Mov { src }
+                    | Op::CheckCast { val: src, .. }
+                    | Op::EtsNullCheck { val: src },
+                ) => stack.push(*src),
+                Some(Op::EtsAsyncOp {
+                    kind:
+                        erek_ir::op::EtsAsyncKind::Await
+                        | erek_ir::op::EtsAsyncKind::Unpack
+                        | erek_ir::op::EtsAsyncKind::Resolve,
+                    arg: Some(src),
+                }) => stack.push(*src),
                 Some(Op::Phi { entries }) => {
                     info.has_phi = true;
                     for (_, v) in entries {
@@ -1497,19 +1513,52 @@ pub fn key_may_alias(a: &HeapRef, b: &HeapRef) -> Tribool {
 
 pub use erek_ir::peel_movs;
 
+#[inline]
+fn step_alloc_passthrough(module: &Module, v: ValueId) -> Option<ValueId> {
+    let ValueDef::Inst(iid) = module.value(v)?.def else {
+        return None;
+    };
+    match &module.inst(iid)?.op {
+        Op::Mov { src } | Op::CheckCast { val: src, .. } | Op::EtsNullCheck { val: src } => {
+            Some(*src)
+        }
+        Op::EtsAsyncOp {
+            kind:
+                erek_ir::op::EtsAsyncKind::Await
+                | erek_ir::op::EtsAsyncKind::Unpack
+                | erek_ir::op::EtsAsyncKind::Resolve,
+            arg: Some(src),
+        } => Some(*src),
+        _ => None,
+    }
+}
+
 /// Check in `O(hops)` time and `O(1)` space (zero heap allocation) whether
-/// peeling `Op::Mov` copies from `val` reaches an `Op::Phi` merge (or a
-/// malformed `Op::Mov` cycle), matching `resolve_alloc_sites(module, val).has_phi`.
+/// peeling pass-through copies/casts from `val` reaches an `Op::Phi` merge (or
+/// a malformed pass-through cycle), matching `resolve_alloc_sites(module, val).has_phi`.
 #[must_use]
 pub fn value_has_local_phi(module: &Module, val: ValueId) -> bool {
-    let u = peel_movs(module, val);
-    let Some(ValueDef::Inst(iid)) = module.value(u).map(|v| v.def) else {
+    let mut tortoise = val;
+    let mut hare = val;
+    let end = loop {
+        let Some(h1) = step_alloc_passthrough(module, hare) else {
+            break hare;
+        };
+        let Some(h2) = step_alloc_passthrough(module, h1) else {
+            break h1;
+        };
+        hare = h2;
+        if let Some(t1) = step_alloc_passthrough(module, tortoise) {
+            tortoise = t1;
+        }
+        if tortoise == hare {
+            return true;
+        }
+    };
+    let Some(ValueDef::Inst(iid)) = module.value(end).map(|v| v.def) else {
         return false;
     };
-    matches!(
-        module.inst(iid).map(|i| &i.op),
-        Some(Op::Phi { .. } | Op::Mov { .. })
-    )
+    matches!(module.inst(iid).map(|i| &i.op), Some(Op::Phi { .. }))
 }
 
 /// Policy marker seam for heap aliasing across the precision ladder

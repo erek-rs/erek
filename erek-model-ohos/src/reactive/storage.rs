@@ -10,7 +10,9 @@ use erek_analysis::callgraph::reactive::{
 use erek_analysis::dataflow::const_strings::{AccessorKey, AccessorPair, ConstStringAnalysis};
 use erek_analysis::dataflow::{StaticLexEnvIndex, is_definitely_pure_primitive_val, peel_movs};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::{CallKind, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, Modifiers, Module, Op, Sym, ValueDef, ValueId};
+
+use crate::ohmurl::OhmUrl;
 
 use super::OhosChannelDomains;
 use super::sdk::{
@@ -21,6 +23,70 @@ use super::storage_handles::{propagate_storage_handles, resolve_storage_global_w
 use super::view_methods::view_family_defines_member_in;
 
 type AccessorLookup = HashMap<AccessorKey, AccessorPair>;
+
+fn is_arkui_storage_sdk_origin(stripped: &str) -> bool {
+    stripped.starts_with("arkui/")
+        || stripped.starts_with("arkui.")
+        || stripped.starts_with("@ohos/")
+        || stripped.starts_with("@ohos.")
+        || stripped.starts_with("@ohos:")
+        || stripped.starts_with("ohos/")
+        || stripped.starts_with("@kit/")
+        || stripped.starts_with("@kit.")
+        || stripped.starts_with("@kit:")
+        || stripped.starts_with("@arkoala/")
+}
+
+fn static_storage_class_leaf(raw: &str) -> &str {
+    let stripped = OhmUrl::strip_descriptor(raw);
+    let peeled = OhmUrl::peel_ohmurl_path(stripped);
+    let leaf = peeled.rsplit(['/', '.', '$']).next().unwrap_or(peeled);
+    leaf.split('<').next().unwrap_or(leaf)
+}
+
+/// Recognize static-dialect (`Op::CallStatic` / `Op::CallVirt`) invocations on
+/// `AppStorage` / `InteropAppStorage` / `InteropStorageBase`, returning
+/// `(method_name, explicit_args_after_this)`.
+pub(crate) fn classify_static_app_storage_call<'m, 'a>(
+    module: &'m Module,
+    op: &'a Op,
+) -> Option<(&'m str, &'a [ValueId])> {
+    let (callee, explicit_args) = match op {
+        Op::CallVirt { callee, args, .. } => (*callee, args.as_ref()),
+        Op::CallStatic { callee, args } => {
+            let non_static = module
+                .func(*callee)
+                .is_some_and(|fd| !fd.modifiers.contains(Modifiers::STATIC));
+            if non_static {
+                (*callee, args.get(1..).unwrap_or(&[]))
+            } else {
+                (*callee, args.as_ref())
+            }
+        }
+        _ => return None,
+    };
+    let fd = module.func(callee)?;
+    let raw_mname = module.sym.resolve(fd.name)?;
+    let mname = raw_mname.rsplit(['#', '.']).next().unwrap_or(raw_mname);
+    let cls = module.class(fd.class_id)?;
+    let desc = module.sym.resolve(cls.descriptor).unwrap_or("");
+    let cname = module.sym.resolve(cls.name).unwrap_or("");
+    let is_app_storage_cls = matches!(
+        static_storage_class_leaf(desc),
+        "AppStorage" | "InteropAppStorage" | "InteropStorageBase"
+    ) || matches!(
+        static_storage_class_leaf(cname),
+        "AppStorage" | "InteropAppStorage" | "InteropStorageBase"
+    );
+    if !is_app_storage_cls {
+        return None;
+    }
+    let stripped_desc = OhmUrl::strip_descriptor(desc);
+    if !cls.is_external() && !fd.is_bodyless() && !is_arkui_storage_sdk_origin(stripped_desc) {
+        return None;
+    }
+    Some((mname, explicit_args))
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -162,6 +228,114 @@ fn classify_storage_calls(
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
+                if !app_storage_shadowed
+                    && let Some((mname, s_args)) =
+                        classify_static_app_storage_call(module, &inst.op)
+                {
+                    match mname {
+                        "setOrCreate" | "SetOrCreate" | "set" | "Set" if s_args.len() >= 2 => {
+                            let key = resolve_storage_key(s_args[0]);
+                            if !is_definitely_pure_primitive_val(module, s_args[1]) {
+                                record_writer(out, app_dom, fid, key);
+                            }
+                            out.storage_api_calls.insert(
+                                iid,
+                                ChannelApiCall::Write {
+                                    domain: app_dom,
+                                    key,
+                                    value: s_args[1],
+                                },
+                            );
+                        }
+                        "get" | "Get" if !s_args.is_empty() => {
+                            let key = resolve_storage_key(s_args[0]);
+                            out.storage_api_calls.insert(
+                                iid,
+                                ChannelApiCall::Read {
+                                    domain: app_dom,
+                                    key,
+                                },
+                            );
+                        }
+                        "prop" | "Prop" if !s_args.is_empty() => {
+                            let key = resolve_storage_key(s_args[0]);
+                            storage_wrapper_calls.insert(
+                                iid,
+                                WrapperCallSite {
+                                    func: fid,
+                                    kind: ReactiveWrapperKind::ChannelBacked,
+                                    init_arg: None,
+                                    channel_domain: Some(app_dom),
+                                    channel_key_val: Some(s_args[0]),
+                                    channel_key: key,
+                                    channel_two_way: false,
+                                },
+                            );
+                        }
+                        "link" | "Link" | "ref" | "Ref" if !s_args.is_empty() => {
+                            let key = resolve_storage_key(s_args[0]);
+                            record_writer(out, app_dom, fid, key);
+                            storage_wrapper_calls.insert(
+                                iid,
+                                WrapperCallSite {
+                                    func: fid,
+                                    kind: ReactiveWrapperKind::ChannelBacked,
+                                    init_arg: None,
+                                    channel_domain: Some(app_dom),
+                                    channel_key_val: Some(s_args[0]),
+                                    channel_key: key,
+                                    channel_two_way: true,
+                                },
+                            );
+                        }
+                        "setAndProp" | "SetAndProp" if s_args.len() >= 2 => {
+                            let key = resolve_storage_key(s_args[0]);
+                            if !is_definitely_pure_primitive_val(module, s_args[1]) {
+                                record_writer(out, app_dom, fid, key);
+                            }
+                            storage_wrapper_calls.insert(
+                                iid,
+                                WrapperCallSite {
+                                    func: fid,
+                                    kind: ReactiveWrapperKind::ChannelBacked,
+                                    init_arg: Some(s_args[1]),
+                                    channel_domain: Some(app_dom),
+                                    channel_key_val: Some(s_args[0]),
+                                    channel_key: key,
+                                    channel_two_way: false,
+                                },
+                            );
+                        }
+                        "setAndLink" | "SetAndLink" | "setAndRef" | "SetAndRef"
+                            if s_args.len() >= 2 =>
+                        {
+                            let key = resolve_storage_key(s_args[0]);
+                            record_writer(out, app_dom, fid, key);
+                            storage_wrapper_calls.insert(
+                                iid,
+                                WrapperCallSite {
+                                    func: fid,
+                                    kind: ReactiveWrapperKind::ChannelBacked,
+                                    init_arg: Some(s_args[1]),
+                                    channel_domain: Some(app_dom),
+                                    channel_key_val: Some(s_args[0]),
+                                    channel_key: key,
+                                    channel_two_way: true,
+                                },
+                            );
+                        }
+                        "keys" | "Keys" => {
+                            out.storage_api_calls.insert(iid, ChannelApiCall::Keys);
+                        }
+                        "has" | "Has" | "hasProp" | "HasProp" | "delete" | "Delete" | "clear"
+                        | "Clear" | "size" | "Size" | "aboutToBeDeleted" => {
+                            out.storage_api_calls
+                                .insert(iid, ChannelApiCall::PrimitiveNoop);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 let Op::Call {
                     callee,
                     this,

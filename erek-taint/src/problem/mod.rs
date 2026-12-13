@@ -68,16 +68,20 @@ use erek_analysis::dataflow::heap::{
     AllocSiteSet, FieldKey, Rung0AliasOracle, SingletonSiteClassifier,
 };
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-pub(crate) use erek_analysis::dataflow::{FuncBitSet, ParamBinding, param_binding};
+pub(crate) use erek_analysis::dataflow::{FuncBitSet, ParamBinding};
 use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicyChain};
-use erek_ir::{BlockId, ClassId, FuncId, FuncRole, InstId, Module, Op, Sym, ValueId};
+use erek_ir::{
+    BlockId, ClassId, Dialect, FuncId, FuncRole, InstId, Modifiers, Module, Op, Sym, ValueId,
+};
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::fact::Fact;
 use crate::gap;
+pub(crate) use crate::names::effective_param_binding as param_binding;
 use crate::names::{
-    ClassPropStores, callee_name_candidates_indexed_with_rules, normalize_specifier_with_rules,
-    quick_callee_leaf_sym_with_rules,
+    CallSiteView, ClassPropStores, call_inst_name_candidates_with_rules,
+    emit_static_class_method_candidates, normalize_specifier_with_rules,
+    quick_callee_leaf_sym_with_rules, static_call_method_leaf_sym,
 };
 use crate::oracle::Oracle;
 use crate::platform::{
@@ -567,11 +571,38 @@ fn build_problem_source_seeds(
     for spec in &config.sources {
         if let SourceSpec::FunctionParams { name, params } = spec {
             for (fi, f) in module.functions.iter().enumerate() {
-                if name == "*" || module.sym.resolve(f.name) == Some(name.as_str()) {
+                let fn_name_opt = module.sym.resolve(f.name);
+                let matched = if name == "*" || fn_name_opt == Some(name.as_str()) {
+                    true
+                } else if f.dialect == Dialect::StaticArkTS
+                    && let Some(fn_name) = fn_name_opt
+                {
+                    let mut fn_cands = Vec::new();
+                    emit_static_class_method_candidates(
+                        module,
+                        f.class_id,
+                        fn_name,
+                        f.modifiers.contains(Modifiers::STATIC),
+                        f.modifiers.contains(Modifiers::NATIVE),
+                        name_rules,
+                        &mut fn_cands,
+                    );
+                    fn_cands.iter().any(|c| c == name)
+                } else {
+                    false
+                };
+                if matched {
+                    let implicit_this = if f.dialect == Dialect::StaticArkTS
+                        && !f.modifiers.contains(Modifiers::STATIC)
+                    {
+                        1usize
+                    } else {
+                        0usize
+                    };
                     let values: Vec<ValueId> = match params {
                         Some(indices) => indices
                             .iter()
-                            .filter_map(|&i| f.params.get(i as usize).copied())
+                            .filter_map(|&i| f.params.get(implicit_this + usize::from(i)).copied())
                             .collect(),
                         None => f.params.clone(),
                     };
@@ -641,24 +672,47 @@ fn build_problem_source_seeds(
             let Some(inst) = module.inst(call) else {
                 continue;
             };
-            let Op::Call { callee, args, .. } = &inst.op else {
+            let Some(view) = CallSiteView::from_inst(module, inst) else {
                 continue;
             };
-            if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
-                module,
-                links,
-                prop_stores,
-                name_rules,
-                edge.caller,
-                *callee,
-            ) {
+            let args = view.explicit_args;
+            let resolved_callees = callgraph.callees_of_call_at(call);
+            if let Some(callee) = view.callee_val {
+                if let Some(leaf_sym) = quick_callee_leaf_sym_with_rules(
+                    module,
+                    links,
+                    prop_stores,
+                    name_rules,
+                    edge.caller,
+                    callee,
+                ) {
+                    let direct_match = module
+                        .sym
+                        .resolve(leaf_sym)
+                        .map(|s| s.rsplit('.').next().unwrap_or(s))
+                        .is_some_and(|l| wanted_leaves.contains(l));
+                    let resolved_match = !direct_match
+                        && resolved_callees.iter().any(|f| {
+                            module
+                                .func(*f)
+                                .and_then(|fd| module.sym.resolve(fd.name))
+                                .map(|n| n.rsplit('.').next().unwrap_or(n))
+                                .is_some_and(|l| wanted_leaves.contains(l))
+                        });
+                    if !direct_match && !resolved_match {
+                        continue;
+                    }
+                }
+            } else if name_rules.is_none()
+                && let Some(leaf_sym) = static_call_method_leaf_sym(module, &inst.op)
+            {
                 let direct_match = module
                     .sym
                     .resolve(leaf_sym)
                     .map(|s| s.rsplit('.').next().unwrap_or(s))
                     .is_some_and(|l| wanted_leaves.contains(l));
                 let resolved_match = !direct_match
-                    && callgraph.callees_of_call_at(call).iter().any(|f| {
+                    && resolved_callees.iter().any(|f| {
                         module
                             .func(*f)
                             .and_then(|fd| module.sym.resolve(fd.name))
@@ -669,20 +723,33 @@ fn build_problem_source_seeds(
                     continue;
                 }
             }
-            let mut cands = callee_name_candidates_indexed_with_rules(
+            let mut cands: Vec<String> = call_inst_name_candidates_with_rules(
                 module,
                 links,
                 Some(prop_stores),
                 name_rules,
                 edge.caller,
-                *callee,
+                inst,
+                resolved_callees,
             );
-            for f in callgraph.callees_of_call_at(call) {
+            for f in resolved_callees {
                 if let Some(fd) = module.func(*f)
                     && let Some(n) = module.sym.resolve(fd.name)
-                    && !cands.iter().any(|x| x == n)
                 {
-                    cands.push(n.to_owned());
+                    if fd.dialect == Dialect::StaticArkTS {
+                        emit_static_class_method_candidates(
+                            module,
+                            fd.class_id,
+                            n,
+                            fd.modifiers.contains(Modifiers::STATIC),
+                            fd.modifiers.contains(Modifiers::NATIVE),
+                            name_rules,
+                            &mut cands,
+                        );
+                    }
+                    if !cands.iter().any(|x| x == n) {
+                        cands.push(n.to_owned());
+                    }
                 }
             }
             if !call_source_names.is_empty()
@@ -1354,7 +1421,9 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     match &inst.op {
-                        Op::Call { .. } | Op::RequireModule { .. } => {
+                        op if crate::names::is_call_op(op)
+                            || matches!(op, Op::RequireModule { .. }) =>
+                        {
                             if !self.site_class.borrow().contains_key(&iid) {
                                 let cls = self
                                     .peek_site_class
@@ -1370,7 +1439,11 @@ impl<'m> TaintProblem<'m> {
                         | Op::StoreOwnPropDyn { key, .. } => {
                             let _ = self.classify_dyn_prop_key_precise(*key);
                         }
-                        Op::Throw { value } if result.has_non_zero_fact_at(iid, &zero) => {
+                        Op::Throw { value }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Reject,
+                            arg: Some(value),
+                        } if result.has_non_zero_fact_at(iid, &zero) => {
                             let mut union_sites = self.oracle.borrow().known_sites_at(*value, iid);
                             if let Some(fs) = self.fresh_result_site(*value) {
                                 union_sites.insert(fs);
@@ -1569,10 +1642,9 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(
-                        self.module.inst(iid).map(|i| &i.op),
-                        Some(Op::Call { .. } | Op::RequireModule { .. })
-                    ) {
+                    if !self.module.inst(iid).is_some_and(|i| {
+                        crate::names::is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. })
+                    }) {
                         continue;
                     }
                     for &v in self.callgraph.callees_of_call_at(iid) {

@@ -812,10 +812,10 @@ fn build_method_handle_array_elem() -> Vec<u8> {
     b.finalize().expect("finalize")
 }
 
-/// The generic 'H' (AVT::Array) tag has no defined element width and the
-/// vendored assembler never emits it for an array element (pandasm
-/// `GetArrayTypeAsChar` maps every component type to a specific tag
-/// 'K'..'@'), so it fails loudly instead of decoding as an empty array.
+/// The generic 'H' (`AVT::Array`, `TypeId::VOID`) tag has zero element width
+/// and is legal **only** for empty arrays (`count == 0`, per upstream
+/// `libpandafile/file_reader.cpp:474-480`); a non-zero count must fail loudly
+/// with `Error::Malformed`.
 #[test]
 fn array_generic_tag_is_hard_error() {
     let mut data = build_single_elem("annElemHxx", b'Q', AnnotationElemValue::Array(vec![7]));

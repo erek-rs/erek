@@ -1007,14 +1007,16 @@ fn static_arkts_three_way_cmp_casts_arrays_and_array_literal_fold() {
     assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
     assert!(dec.text.contains("if (a < b) {"), "{}", dec.text);
     assert!(
-        dec.text.contains("[10, 20, (raw! as Box).val as int]"),
-        "expected folded array literal with casts & non-null:\n{}",
+        dec.text
+            .contains("[10, 20, (raw! as Box).val.toInt()] as FixedArray<int>"),
+        "expected folded FixedArray<int> literal with .toInt() & non-null:\n{}",
         dec.text
     );
     assert!(dec.text.contains(".length"), "{}", dec.text);
     assert!(
-        dec.text
-            .contains("(a as ulong) < (b as ulong) ? -1 : (a as ulong) > (b as ulong) ? 1 : 0"),
+        dec.text.contains(
+            "(a ^ (-9223372036854775807 - 1)) < (b ^ (-9223372036854775807 - 1)) ? -1 : (a ^ (-9223372036854775807 - 1)) > (b ^ (-9223372036854775807 - 1)) ? 1 : 0"
+        ),
         "expected unsigned-honest standalone 3-way UCmp ternary on signed long operands:\n{}",
         dec.text
     );
@@ -1429,8 +1431,10 @@ fn static_arkts_typed_try_catch_multiple_handlers_and_catch_all() {
         dec.text
     );
     assert!(
-        dec.text.contains("  try {\n    return riskyOp();\n  } catch (e: IoFailure) {\n    return e.code;\n  } catch (e$1: ParseFailure) {\n    return -1;\n  } catch (e$2) {\n    return -2;\n  }"),
-        "expected per-handler typed catch clauses + untyped catch-all:\n{}",
+        dec.text.contains(
+            "  try {\n    return riskyOp();\n  } catch (e) {\n    if (e instanceof IoFailure) {\n      return e.code;\n    } else if (e instanceof ParseFailure) {\n      return -1;\n    } else {\n      return -2;\n    }\n  }"
+        ),
+        "expected untyped catch (e) with instanceof chaining + catch-all:\n{}",
         dec.text
     );
 }
@@ -2082,7 +2086,7 @@ fn static_arkts_stackless_coroutine_async_await_resolve_reject_fold() {
     );
     assert!(
         dec.text
-            .contains("export async function fetchScore(task: Promise): Promise<int> {"),
+            .contains("export async function fetchScore(task: Promise<Any>): Promise<int> {"),
         "{}",
         dec.text
     );
@@ -2090,8 +2094,9 @@ fn static_arkts_stackless_coroutine_async_await_resolve_reject_fold() {
     assert!(dec.text.contains("return "), "{}", dec.text);
     assert!(dec.text.contains("throw new Error();"), "{}", dec.text);
     assert!(
-        dec.text
-            .contains("async function ping(p: Promise): Promise<void> {\n  await p;\n  return;\n}"),
+        dec.text.contains(
+            "async function ping(p: Promise<Any>): Promise<void> {\n  await p;\n  return;\n}"
+        ),
         "{}",
         dec.text
     );
@@ -3157,10 +3162,12 @@ fn static_arkts_ieee754_fcmpg_fcmpl_nan_exact_and_ucmp_unsigned_honesty() {
         dec.text
     );
 
-    // `UCmp` unsigned honesty:
+    // `UCmp` unsigned honesty (ArkTS 1.2 32-bit zero-extension bitmask):
     assert!(
-        dec.text.contains("  if ((sx as uint) < (sy as uint)) {\n    return ux < uy;\n  } else {\n    return sx == sy;\n  }"),
-        "expected `(sx as uint) < (sy as uint)` on signed ints, `ux < uy` on uints, and `sx == sy` on Eq:\n{}",
+        dec.text.contains(
+            "  if ((sx.toLong() & 4294967295) < (sy.toLong() & 4294967295)) {\n    return (ux.toLong() & 4294967295) < (uy.toLong() & 4294967295);\n  } else {\n    return sx == sy;\n  }"
+        ),
+        "expected `(sx.toLong() & 4294967295) < (sy.toLong() & 4294967295)` on 32-bit unsigned compare and `sx == sy` on Eq:\n{}",
         dec.text
     );
 }
@@ -3515,20 +3522,21 @@ fn static_arkts_irreducible_multi_handler_and_shared_union_typed_catches() {
     let dec = decompile_module(&m, &EmitOptions::default());
     assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
     assert_eq!(dec.stats.structure.multi_catch, 0, "{}", dec.text);
-    // Irreducible try region emits BOTH typed catch clauses in dispatch order:
+    // Irreducible try region emits untyped `catch` with `instanceof` chaining for BOTH handlers:
     assert!(
-        dec.text.contains(": FirstError) {") && dec.text.contains(": SecondError) {"),
-        "irreducible multi-handler TryRegion must preserve both FirstError and SecondError catch clauses:\n{}",
+        dec.text.contains("instanceof FirstError)") && dec.text.contains("instanceof SecondError)"),
+        "irreducible multi-handler TryRegion must preserve both FirstError and SecondError instanceof guards:\n{}",
         dec.text
     );
-    // Shared handler emits union `FirstError | SecondError` and nested shim emits `NestedError`:
+    // Shared handler emits `e instanceof FirstError || e instanceof SecondError` and nested shim emits `NestedError`:
     assert!(
-        dec.text.contains("catch (e: FirstError | SecondError)"),
-        "shared multi-type handler must emit union catch type:\n{}",
+        dec.text
+            .contains("if (e instanceof FirstError || e instanceof SecondError)"),
+        "shared multi-type handler must emit union instanceof guard:\n{}",
         dec.text
     );
     assert!(
-        dec.text.contains(": NestedError)"),
+        dec.text.contains("instanceof NestedError)"),
         "nested try inside catch shim must resolve its own TryRegion catch type `NestedError`:\n{}",
         dec.text
     );
@@ -3661,7 +3669,7 @@ fn static_arkts_array_literal_fold_never_reorders_intervening_side_effects() {
         dec.text
     );
     assert!(
-        dec.text.contains("new int[2]"),
+        dec.text.contains("new FixedArray<int>(2)"),
         "intervening side-effecting `barEffect()` between `arr[0]` and `arr[1]` must prevent unsafe array-literal fold:\n{}",
         dec.text
     );
@@ -4976,7 +4984,7 @@ fn static_arkts_nested_lambda_inside_noncapturing_outer_lambda() {
     );
     assert!(
         dec.text.contains(
-            "  return (): Function1 => {\n    const computeFactor$1 = computeFactor();\n    return (v: int): int => {\n      return v * computeFactor$1;\n    };\n  };"
+            "  return (): (p0: Any) => Any => {\n    const computeFactor$1 = computeFactor();\n    return (v: int): int => {\n      return v * computeFactor$1;\n    };\n  };"
         ),
         "expected nested arrow with inner capture substituted:\n{}",
         dec.text
@@ -5661,16 +5669,1704 @@ fn static_arkts_two_level_nested_capturing_lambdas_this_fields_and_delegated() {
     );
     assert!(
         dec.text.contains(
-            "export function makeCurriedDirect(seed: int): Function1 {\n  return (x: int): Function1 => {\n    return (y: int): int => {\n      return seed + x + y;\n    };\n  };\n}"
+            "export function makeCurriedDirect(seed: int): (p0: Any) => Any {\n  return (x: int): (p0: Any) => Any => {\n    return (y: int): int => {\n      return seed + x + y;\n    };\n  };\n}"
         ),
         "expected clean 2-level ThisFields curried arrow:\n{}",
         dec.text
     );
     assert!(
         dec.text.contains(
-            "export function makeCurriedDelegated(seed: int): Function1 {\n  return (x: int): Function1 => {\n    return (y: int): int => {\n      return seed + x + y;\n    };\n  };\n}"
+            "export function makeCurriedDelegated(seed: int): (p0: Any) => Any {\n  return (x: int): (p0: Any) => Any => {\n    return (y: int): int => {\n      return seed + x + y;\n    };\n  };\n}"
         ),
         "expected clean 2-level LeadingParams delegated curried arrow:\n{}",
+        dec.text
+    );
+}
+
+// ── 18. Real `ets2panda` `0.1.0.7` Recompilation & VM Equivalence Regressions ─
+
+#[test]
+fn static_arkts_lossless_integer_float32_float64_and_boolean_const_recovery() {
+    let mut m = new_static_module();
+    let cls_glob = add_class(
+        &mut m,
+        "Lconsts/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let cls_cfg = add_class(
+        &mut m,
+        "Lconsts/Config;",
+        "Config",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+
+    // Exact `Const::Int32(4)` (not `Int64`), `Const::Float32(1.5f)`, `Const::Number(2.5)`,
+    // `Const::Int8(1)` on `U1`, and `Const::Int32(65)` on `U16`:
+    let cid_i32_4 = m.consts.intern(Const::Int32(4));
+    let cid_f32_1_5 = m.consts.intern(Const::Float32(1.5_f32.to_bits()));
+    let cid_f64_2_5 = m.consts.intern(Const::Number(2.5_f64.to_bits()));
+    let cid_u1_1 = m.consts.intern(Const::Int8(1));
+    let cid_ch_65 = m.consts.intern(Const::Int32(65));
+
+    add_field(
+        &mut m,
+        cls_cfg,
+        "startDepth",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_i32_4),
+    );
+    add_field(
+        &mut m,
+        cls_cfg,
+        "ratio",
+        Ty::Static(StaticTy::F32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_f32_1_5),
+    );
+    add_field(
+        &mut m,
+        cls_cfg,
+        "scale",
+        Ty::Static(StaticTy::F64),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_f64_2_5),
+    );
+    add_field(
+        &mut m,
+        cls_cfg,
+        "enabled",
+        Ty::Static(StaticTy::U1),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_u1_1),
+    );
+    add_field(
+        &mut m,
+        cls_cfg,
+        "grade",
+        Ty::Static(StaticTy::U16),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_ch_65),
+    );
+
+    let (fn_accept_all, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "acceptScalars",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I64),
+            Ty::Static(StaticTy::F32),
+            Ty::Static(StaticTy::F32),
+            Ty::Static(StaticTy::F32),
+            Ty::Static(StaticTy::F64),
+            Ty::Static(StaticTy::U1),
+        ],
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+
+    let (fn_test, params) = add_static_func(
+        &mut m,
+        cls_glob,
+        "checkLiterals",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &["flagInt"],
+    );
+    {
+        let b = add_block(&mut m, fn_test);
+        let c_i8 = {
+            let cid = m.consts.intern(Const::Int8(7));
+            push_val(&mut m, b, Ty::Static(StaticTy::I32), Op::LoadConst(cid))
+        };
+        let c_neg4 = {
+            let cid = m.consts.intern(Const::Int32((-4_i32) as u32));
+            push_val(&mut m, b, Ty::Static(StaticTy::I32), Op::LoadConst(cid))
+        };
+        let c_imin = {
+            let cid = m.consts.intern(Const::Int32(i32::MIN as u32));
+            push_val(&mut m, b, Ty::Static(StaticTy::I32), Op::LoadConst(cid))
+        };
+        let c_lmin = {
+            let cid = m.consts.intern(Const::Int64(i64::MIN));
+            push_val(&mut m, b, Ty::Static(StaticTy::I64), Op::LoadConst(cid))
+        };
+        let c_f32_neg = {
+            let cid = m.consts.intern(Const::Float32((-2.25_f32).to_bits()));
+            push_val(&mut m, b, Ty::Static(StaticTy::F32), Op::LoadConst(cid))
+        };
+        let c_f32_nan = {
+            let cid = m.consts.intern(Const::Float32(f32::NAN.to_bits()));
+            push_val(&mut m, b, Ty::Static(StaticTy::F32), Op::LoadConst(cid))
+        };
+        let c_f32_inf = {
+            let cid = m.consts.intern(Const::Float32(f32::INFINITY.to_bits()));
+            push_val(&mut m, b, Ty::Static(StaticTy::F32), Op::LoadConst(cid))
+        };
+        let c_f64_ninf = {
+            let cid = m.consts.intern(Const::Number(f64::NEG_INFINITY.to_bits()));
+            push_val(&mut m, b, Ty::Static(StaticTy::F64), Op::LoadConst(cid))
+        };
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_accept_all,
+                args: Box::new([
+                    c_i8, c_neg4, c_imin, c_lmin, c_f32_neg, c_f32_nan, c_f32_inf, c_f64_ninf,
+                    params[0],
+                ]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("static startDepth: int = 4;"),
+        "Const::Int32(4) must emit `4`, never `4.0`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("static ratio: float = 1.5f;"),
+        "Const::Float32(1.5) must emit `1.5f`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("static scale: double = 2.5;"),
+        "Const::Number(2.5) must emit `2.5`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("static enabled: boolean = true;"),
+        "StaticTy::U1 field const init must emit `true`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("static grade: char = (65).toChar();"),
+        "StaticTy::U16 field const init must emit `(65).toChar()`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains(
+            "acceptScalars(7, -4, (-2147483647 - 1), (-9223372036854775807 - 1), -2.25f, Float.NaN, Float.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, flagInt != 0)"
+        ),
+        "expected exact int/min-int/f32/f64/boolean-coerced literals:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_numeric_static_cast_explicit_conversion_methods_and_checkcast() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_item = add_class(
+        &mut m,
+        "Lcast/Item;",
+        "Item",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let fld_score = add_field(
+        &mut m,
+        cls_item,
+        "score",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lcast/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let (fn_casts, params) = add_static_func(
+        &mut m,
+        cls_glob,
+        "convertAll",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::U8),
+            Ty::Static(StaticTy::U32),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::F64),
+        &["x", "ub", "ui", "raw"],
+    );
+    {
+        let b = add_block(&mut m, fn_casts);
+        let c42 = {
+            let cid = m.consts.intern(Const::Int32(42));
+            push_val(&mut m, b, Ty::Static(StaticTy::I32), Op::LoadConst(cid))
+        };
+        let lit_to_long = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I64),
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I64,
+                src: c42,
+            },
+        );
+        let to_byte = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I8),
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I8,
+                src: params[0],
+            },
+        );
+        let to_short = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I16),
+            Op::StaticCast {
+                from: StaticScalarTy::I8,
+                to: StaticScalarTy::I16,
+                src: to_byte,
+            },
+        );
+        let to_char = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U16),
+            Op::StaticCast {
+                from: StaticScalarTy::I16,
+                to: StaticScalarTy::U16,
+                src: to_short,
+            },
+        );
+        let back_int = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticCast {
+                from: StaticScalarTy::U16,
+                to: StaticScalarTy::I32,
+                src: to_char,
+            },
+        );
+        let ub_to_int = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticCast {
+                from: StaticScalarTy::U8,
+                to: StaticScalarTy::I32,
+                src: params[1],
+            },
+        );
+        let ui_to_long = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I64),
+            Op::StaticCast {
+                from: StaticScalarTy::U32,
+                to: StaticScalarTy::I64,
+                src: params[2],
+            },
+        );
+        // Standalone `CheckCast` on `raw` (0 SSA users, just like `ets2panda` `checkcast`!),
+        // followed by `LoadField` reading `raw` directly:
+        let _unused_cast = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_item)),
+            Op::CheckCast {
+                val: params[3],
+                target: cls_item,
+                non_null: true,
+            },
+        );
+        let item_score = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: params[3],
+                class: cls_item,
+                field: fld_score,
+            },
+        );
+        let sum_int = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: back_int,
+                rhs: ub_to_int,
+            },
+        );
+        let sum_int2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: sum_int,
+                rhs: item_score,
+            },
+        );
+        let sum_to_long = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I64),
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I64,
+                src: sum_int2,
+            },
+        );
+        let l1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I64,
+                lhs: lit_to_long,
+                rhs: ui_to_long,
+            },
+        );
+        let l2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I64,
+                lhs: l1,
+                rhs: sum_to_long,
+            },
+        );
+        let as_f32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::StaticCast {
+                from: StaticScalarTy::I64,
+                to: StaticScalarTy::F32,
+                src: l2,
+            },
+        );
+        let as_f64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::F32,
+                to: StaticScalarTy::F64,
+                src: as_f32,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(as_f64),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    for forbidden in [
+        " as byte",
+        " as short",
+        " as char",
+        " as int",
+        " as long",
+        " as float",
+        " as double",
+    ] {
+        assert!(
+            !dec.text.contains(forbidden),
+            "numeric StaticCast must never emit `{forbidden}` (ESE123811):\n{}",
+            dec.text
+        );
+    }
+    assert!(dec.text.contains("(42).toLong()"), "{}", dec.text);
+    assert!(
+        dec.text.contains("x.toByte().toShort().toChar().toInt()"),
+        "{}",
+        dec.text
+    );
+    assert!(dec.text.contains("(ub.toInt() & 255)"), "{}", dec.text);
+    assert!(
+        dec.text.contains("(ui.toLong() & 4294967295)"),
+        "{}",
+        dec.text
+    );
+    assert!(dec.text.contains(".toFloat().toDouble()"), "{}", dec.text);
+    assert!(
+        dec.text.contains("(raw as Item).score"),
+        "post-CheckCast read of `raw` must narrow to `(raw as Item).score`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_untyped_catch_single_typed_guard_and_rethrow() {
+    let mut m = new_static_module();
+    let cls_dom_err = add_class(
+        &mut m,
+        "Lerr/DomainError;",
+        "DomainError",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let fld_status = add_field(
+        &mut m,
+        cls_dom_err,
+        "status",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lerr/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_work, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "doWork",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![],
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    let (fn_handle, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runSingleTypedCatch",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    {
+        let b_try = add_block(&mut m, fn_handle);
+        let b_catch = add_block(&mut m, fn_handle);
+        add_exc_edge(&mut m, b_try, b_catch);
+
+        let r = push_val(
+            &mut m,
+            b_try,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_work,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try, Op::Return { value: Some(r) });
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_dom_err)),
+        });
+        let st = push_val(
+            &mut m,
+            b_catch,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: exc,
+                class: cls_dom_err,
+                field: fld_status,
+            },
+        );
+        push_void(&mut m, b_catch, Op::Return { value: Some(st) });
+
+        m.func_mut(fn_handle).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_try],
+            catches: vec![Catch {
+                type_class: Some(cls_dom_err),
+                handler: b_catch,
+                exception: exc,
+            }],
+        });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        !dec.text.contains("catch (e:"),
+        "typed catch header `catch (e: Type)` must never be emitted (ESE33781):\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains(
+            "  try {\n    return doWork();\n  } catch (e) {\n    if (e instanceof DomainError) {\n      return e.status;\n    } else {\n      throw e;\n    }\n  }"
+        ),
+        "single typed `.catch DomainError` must guard with `e instanceof DomainError` and rethrow non-matching errors:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_partial_classes_suppressed_by_default_and_retained_in_forensic() {
+    let mut m = new_static_module();
+    let cls_partial_obj = add_class(
+        &mut m,
+        "Lstd/core/__partial_Object;",
+        "__partial_Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_pct_partial_obj = add_class(
+        &mut m,
+        "Lstd/core/%%partial-Object;",
+        "%%partial-Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_user = add_class(
+        &mut m,
+        "Ldemo/Widget;",
+        "Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let cid_10 = m.consts.intern(Const::Int32(10));
+    add_field(
+        &mut m,
+        cls_user,
+        "width",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        Some(cid_10),
+    );
+    let cls_partial1 = add_class(
+        &mut m,
+        "Ldemo/__partial_Widget;",
+        "__partial_Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_partial1.index()].super_class = Some(cls_partial_obj);
+    let cls_partial2 = add_class(
+        &mut m,
+        "Ldemo/%%partial-Widget;",
+        "%%partial-Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_partial2.index()].super_class = Some(cls_pct_partial_obj);
+
+    assert_verified(&m);
+    let default_dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        default_dec.text.contains("export class Widget {"),
+        "{}",
+        default_dec.text
+    );
+    assert!(
+        !default_dec.text.contains("partial"),
+        "default mode must suppress `__partial_*` / `%%partial-*` classes (ESE0371):\n{}",
+        default_dec.text
+    );
+
+    let forensic_dec = decompile_module(&m, &EmitOptions::default().with_forensic(true));
+    assert!(
+        forensic_dec
+            .text
+            .contains("class __partial_Widget extends __partial_Object"),
+        "--forensic mode must retain `__partial_Widget`:\n{}",
+        forensic_dec.text
+    );
+    assert!(
+        forensic_dec.text.contains("__partial_Widget"),
+        "{}",
+        forensic_dec.text
+    );
+}
+
+#[test]
+fn static_arkts_loop_and_diamond_phi_hoisting_and_definite_initialization() {
+    let mut m = new_static_module();
+    let cls_node = add_class(
+        &mut m,
+        "Ltrees/TreeNode;",
+        "TreeNode",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let fld_next = add_field(
+        &mut m,
+        cls_node,
+        "next",
+        Ty::Static(StaticTy::Reference(cls_node)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Ltrees/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let (fn_walk, params) = add_static_func(
+        &mut m,
+        cls_glob,
+        "countSteps",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(cls_node)),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["startDepth", "head"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_walk);
+        let b_hdr = add_block(&mut m, fn_walk);
+        let b_body = add_block(&mut m, fn_walk);
+        let b_then = add_block(&mut m, fn_walk);
+        let b_else = add_block(&mut m, fn_walk);
+        let b_latch = add_block(&mut m, fn_walk);
+        let b_exit = add_block(&mut m, fn_walk);
+
+        add_normal_edge(&mut m, b_entry, b_hdr);
+        add_normal_edge(&mut m, b_hdr, b_body);
+        add_normal_edge(&mut m, b_hdr, b_exit);
+        add_normal_edge(&mut m, b_body, b_then);
+        add_normal_edge(&mut m, b_body, b_else);
+        add_normal_edge(&mut m, b_then, b_latch);
+        add_normal_edge(&mut m, b_else, b_latch);
+        add_normal_edge(&mut m, b_latch, b_hdr);
+
+        let c0 = const_i32(&mut m, b_entry, 0);
+        push_void(&mut m, b_entry, Op::Branch { dest: b_hdr });
+
+        let phi_depth_iid = InstId::new(m.insts.len() as u32);
+        let phi_depth = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Phi { entries: vec![] },
+            result: Some(phi_depth),
+            block: b_hdr,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(phi_depth_iid),
+            ty: Ty::Static(StaticTy::I32),
+        });
+        m.block_mut(b_hdr).unwrap().insts.push(phi_depth_iid);
+
+        let phi_acc_iid = InstId::new(m.insts.len() as u32);
+        let phi_acc = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Phi { entries: vec![] },
+            result: Some(phi_acc),
+            block: b_hdr,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(phi_acc_iid),
+            ty: Ty::Static(StaticTy::I32),
+        });
+        m.block_mut(b_hdr).unwrap().insts.push(phi_acc_iid);
+
+        let phi_cur_iid = InstId::new(m.insts.len() as u32);
+        let phi_cur = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Phi { entries: vec![] },
+            result: Some(phi_cur),
+            block: b_hdr,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(phi_cur_iid),
+            ty: Ty::Static(StaticTy::Reference(cls_node)),
+        });
+        m.block_mut(b_hdr).unwrap().insts.push(phi_cur_iid);
+
+        let zero_hdr = const_i32(&mut m, b_hdr, 0);
+        let cmp = push_val(
+            &mut m,
+            b_hdr,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Gt,
+                ty: StaticCmpTy::I32,
+                lhs: phi_depth,
+                rhs: zero_hdr,
+            },
+        );
+        push_void(
+            &mut m,
+            b_hdr,
+            Op::CondBranch {
+                cond: cmp,
+                true_dest: b_body,
+                false_dest: b_exit,
+            },
+        );
+
+        let is_null = push_val(
+            &mut m,
+            b_body,
+            Ty::Static(StaticTy::U1),
+            Op::EtsIsNullValue { val: phi_cur },
+        );
+        push_void(
+            &mut m,
+            b_body,
+            Op::CondBranch {
+                cond: is_null,
+                true_dest: b_then,
+                false_dest: b_else,
+            },
+        );
+
+        let null_node = push_val(&mut m, b_then, Ty::Any, Op::EtsNullValue);
+        push_void(&mut m, b_then, Op::Branch { dest: b_latch });
+
+        let next_node = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::Reference(cls_node)),
+            Op::LoadField {
+                obj: phi_cur,
+                class: cls_node,
+                field: fld_next,
+            },
+        );
+        push_void(&mut m, b_else, Op::Branch { dest: b_latch });
+
+        let phi_next_cur = push_val(
+            &mut m,
+            b_latch,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    (
+                        Edge {
+                            from: b_then,
+                            kind: EdgeKind::Normal,
+                        },
+                        null_node,
+                    ),
+                    (
+                        Edge {
+                            from: b_else,
+                            kind: EdgeKind::Normal,
+                        },
+                        next_node,
+                    ),
+                ],
+            },
+        );
+        let c1 = const_i32(&mut m, b_latch, 1);
+        let next_depth = push_val(
+            &mut m,
+            b_latch,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Sub,
+                ty: StaticScalarTy::I32,
+                lhs: phi_depth,
+                rhs: c1,
+            },
+        );
+        let next_acc = push_val(
+            &mut m,
+            b_latch,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: phi_acc,
+                rhs: c1,
+            },
+        );
+        push_void(&mut m, b_latch, Op::Branch { dest: b_hdr });
+
+        m.inst_mut(phi_depth_iid).unwrap().op = Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_entry,
+                        kind: EdgeKind::Normal,
+                    },
+                    params[0],
+                ),
+                (
+                    Edge {
+                        from: b_latch,
+                        kind: EdgeKind::Normal,
+                    },
+                    next_depth,
+                ),
+            ],
+        };
+        m.inst_mut(phi_acc_iid).unwrap().op = Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_entry,
+                        kind: EdgeKind::Normal,
+                    },
+                    c0,
+                ),
+                (
+                    Edge {
+                        from: b_latch,
+                        kind: EdgeKind::Normal,
+                    },
+                    next_acc,
+                ),
+            ],
+        };
+        m.inst_mut(phi_cur_iid).unwrap().op = Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_entry,
+                        kind: EdgeKind::Normal,
+                    },
+                    params[1],
+                ),
+                (
+                    Edge {
+                        from: b_latch,
+                        kind: EdgeKind::Normal,
+                    },
+                    phi_next_cur,
+                ),
+            ],
+        };
+
+        push_void(
+            &mut m,
+            b_exit,
+            Op::Return {
+                value: Some(phi_acc),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        !dec.text.contains("/* phi */"),
+        "phi variables must never be re-declared inside loop bodies (ESE0143):\n{}",
+        dec.text
+    );
+    let while_pos = dec.text.find("while (").expect("expected while loop");
+    let before_while = &dec.text[..while_pos];
+    let after_while = &dec.text[while_pos..];
+    assert!(
+        before_while.contains(": int = 0;") && before_while.contains(": TreeNode | null = null;"),
+        "all loop & nullable diamond phi declarations must hoist above `while` with valid defaults:\n{}",
+        dec.text
+    );
+    assert!(
+        !after_while.contains("\n    let v"),
+        "zero `let v*` re-declarations may appear inside the `while` body:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_erased_generics_null_pointer_error_indexing_and_async_0107() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr = add_class(
+        &mut m,
+        "Lstd/core/Array;",
+        "Array",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_arr_create, _) = add_static_func(
+        &mut m,
+        cls_arr,
+        "create",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        &[],
+    );
+    let (fn_arr_get, _) = add_static_func(
+        &mut m,
+        cls_arr,
+        "$_get",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &[],
+    );
+    let (fn_arr_set, _) = add_static_func(
+        &mut m,
+        cls_arr,
+        "$_set",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+
+    let cls_npe = add_class(
+        &mut m,
+        "Lstd/core/NullPointerError;",
+        "NullPointerError",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_npe_ctor, _) = add_static_func(
+        &mut m,
+        cls_npe,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_npe)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+
+    let cls_math_glob = add_class(
+        &mut m,
+        "Lstd/math/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_math_max, _) = add_static_func(
+        &mut m,
+        cls_math_glob,
+        "max",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32), Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+
+    let cls_promise = add_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_await_res, _) = add_static_func(
+        &mut m,
+        cls_promise,
+        "awaitResolution",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_promise))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &[],
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Ldemo/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // 1. `mutateAndCheck(items: Array<Any>, len: int): Object`
+    let (fn_mutate, mp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "mutateAndCheck",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["items", "len"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_mutate);
+        let b_ok = add_block(&mut m, fn_mutate);
+        let b_err = add_block(&mut m, fn_mutate);
+        add_normal_edge(&mut m, b_entry, b_ok);
+        add_normal_edge(&mut m, b_entry, b_err);
+
+        let c1 = const_i32(&mut m, b_entry, 1);
+        let cap = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_math_max,
+                args: Box::new([mp[1], c1]),
+            },
+        );
+        let c0 = const_i32(&mut m, b_entry, 0);
+        let cond = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Gt,
+                ty: StaticCmpTy::I32,
+                lhs: cap,
+                rhs: c0,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond,
+                true_dest: b_ok,
+                false_dest: b_err,
+            },
+        );
+
+        let idx0 = const_i32(&mut m, b_ok, 0);
+        let first = push_val(
+            &mut m,
+            b_ok,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_arr_get,
+                receiver: mp[0],
+                args: Box::new([idx0]),
+            },
+        );
+        let fresh = push_val(
+            &mut m,
+            b_ok,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CallStatic {
+                callee: fn_arr_create,
+                args: Box::new([cap, first]),
+            },
+        );
+        let idx0_b = const_i32(&mut m, b_ok, 0);
+        let _ = push_val(
+            &mut m,
+            b_ok,
+            Ty::Static(StaticTy::Void),
+            Op::CallVirt {
+                callee: fn_arr_set,
+                receiver: fresh,
+                args: Box::new([idx0_b, first]),
+            },
+        );
+        let idx0_c = const_i32(&mut m, b_ok, 0);
+        let out_elem = push_val(
+            &mut m,
+            b_ok,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_arr_get,
+                receiver: fresh,
+                args: Box::new([idx0_c]),
+            },
+        );
+        let out_nonnull = push_val(
+            &mut m,
+            b_ok,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CheckCast {
+                val: out_elem,
+                target: cls_obj,
+                non_null: true,
+            },
+        );
+        push_void(
+            &mut m,
+            b_ok,
+            Op::Return {
+                value: Some(out_nonnull),
+            },
+        );
+
+        let npe_obj = push_val(
+            &mut m,
+            b_err,
+            Ty::Static(StaticTy::Reference(cls_npe)),
+            Op::NewObject { class: cls_npe },
+        );
+        let raw_undef = {
+            let cid = m.consts.intern(Const::Null);
+            push_val(&mut m, b_err, Ty::Any, Op::LoadConst(cid))
+        };
+        let _ = push_val(
+            &mut m,
+            b_err,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_npe_ctor,
+                args: Box::new([npe_obj, raw_undef, raw_undef]),
+            },
+        );
+        push_void(&mut m, b_err, Op::Throw { value: npe_obj });
+        push_void(&mut m, b_err, Op::Unreachable);
+    }
+
+    // 2. `0.1.0.7` `%%async-loadAsync` + sibling bodyless `native loadAsync` bridge:
+    let _fn_native_bridge = add_static_func(
+        &mut m,
+        cls_glob,
+        "loadAsync",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::Reference(cls_promise))],
+        Ty::Static(StaticTy::Reference(cls_promise)),
+        &["job"],
+    );
+    let (fn_async_impl, ap) = add_static_func(
+        &mut m,
+        cls_glob,
+        "%%async-loadAsync",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_promise))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["job"],
+    );
+    {
+        let b = add_block(&mut m, fn_async_impl);
+        let awaited = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_await_res,
+                receiver: ap[0],
+                args: Box::new([]),
+            },
+        );
+        let casted = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: awaited,
+                target: cls_str,
+                non_null: true,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(casted),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text
+            .contains("export function mutateAndCheck(items: Array<Any>, len: int): Object {"),
+        "raw Lstd/core/Array; must emit `Array<Any>` (ESE0170):\n{}",
+        dec.text
+    );
+    assert!(dec.text.contains("max(len, 1)"), "{}", dec.text);
+    assert!(dec.text.contains("Array.create<Any>("), "{}", dec.text);
+    assert!(dec.text.contains("items[0]"), "{}", dec.text);
+    assert!(dec.text.contains("[0] = "), "{}", dec.text);
+    assert!(
+        dec.text.contains("throw new NullPointerError();"),
+        "trailing `undefined` args on `new NullPointerError(undefined, undefined)` must be stripped:\n{}",
+        dec.text
+    );
+    assert!(
+        !dec.text.contains("native function loadAsync")
+            && !dec.text.contains("%%async-")
+            && dec.text.contains(
+                "export async function loadAsync(job: Promise<Any>): Promise<string> {\n  const awaitResolution = await job;\n  return awaitResolution as string;\n}"
+            ),
+        "0.1.0.7 `%%async-*` + sibling `native` bridge + `.awaitResolution()` must fold into a single `export async function` with `await`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_unsigned_float_and_float_unsigned_static_casts() {
+    let mut m = new_static_module();
+    let cls_glob = add_class(
+        &mut m,
+        "Lucast/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let (fn_next_u64, np) = add_static_func(
+        &mut m,
+        cls_glob,
+        "nextU64",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U64)],
+        Ty::Static(StaticTy::U64),
+        &["seed"],
+    );
+    {
+        let b = add_block(&mut m, fn_next_u64);
+        push_void(&mut m, b, Op::Return { value: Some(np[0]) });
+    }
+
+    let (fn_casts, p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "unsignedFloatRoundTrip",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U32),
+            Ty::Static(StaticTy::U64),
+            Ty::Static(StaticTy::F32),
+            Ty::Static(StaticTy::F64),
+        ],
+        Ty::Static(StaticTy::F64),
+        &["u32v", "u64v", "f32v", "f64v"],
+    );
+    {
+        let b = add_block(&mut m, fn_casts);
+        let u32_to_f32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::StaticCast {
+                from: StaticScalarTy::U32,
+                to: StaticScalarTy::F32,
+                src: p[0],
+            },
+        );
+        let u32_to_f64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::U32,
+                to: StaticScalarTy::F64,
+                src: p[0],
+            },
+        );
+        let u64_to_f32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::StaticCast {
+                from: StaticScalarTy::U64,
+                to: StaticScalarTy::F32,
+                src: p[1],
+            },
+        );
+        let called_u64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U64),
+            Op::CallStatic {
+                callee: fn_next_u64,
+                args: vec![p[1]].into_boxed_slice(),
+            },
+        );
+        let u64_to_f64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::U64,
+                to: StaticScalarTy::F64,
+                src: called_u64,
+            },
+        );
+        let c_neg1 = {
+            let cid = m.consts.intern(Const::UInt64(u64::MAX));
+            push_val(&mut m, b, Ty::Static(StaticTy::U64), Op::LoadConst(cid))
+        };
+        let lit_u64_to_f64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::U64,
+                to: StaticScalarTy::F64,
+                src: c_neg1,
+            },
+        );
+        let f32_to_u32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U32),
+            Op::StaticCast {
+                from: StaticScalarTy::F32,
+                to: StaticScalarTy::U32,
+                src: p[2],
+            },
+        );
+        let f64_to_u32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U32),
+            Op::StaticCast {
+                from: StaticScalarTy::F64,
+                to: StaticScalarTy::U32,
+                src: p[3],
+            },
+        );
+        let f32_to_u64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U64),
+            Op::StaticCast {
+                from: StaticScalarTy::F32,
+                to: StaticScalarTy::U64,
+                src: p[2],
+            },
+        );
+        let f64_to_u64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U64),
+            Op::StaticCast {
+                from: StaticScalarTy::F64,
+                to: StaticScalarTy::U64,
+                src: p[3],
+            },
+        );
+        let f64_to_u16 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::U16),
+            Op::StaticCast {
+                from: StaticScalarTy::F64,
+                to: StaticScalarTy::U16,
+                src: p[3],
+            },
+        );
+        let u16_to_f64 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::U16,
+                to: StaticScalarTy::F64,
+                src: f64_to_u16,
+            },
+        );
+
+        let f_pair = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F32,
+                lhs: u32_to_f32,
+                rhs: u64_to_f32,
+            },
+        );
+        let f_pair_d = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::F32,
+                to: StaticScalarTy::F64,
+                src: f_pair,
+            },
+        );
+        let u32_sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: f32_to_u32,
+                rhs: f64_to_u32,
+            },
+        );
+        let u32_sum_d = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::F64,
+                src: u32_sum,
+            },
+        );
+        let u64_sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I64,
+                lhs: f32_to_u64,
+                rhs: f64_to_u64,
+            },
+        );
+        let u64_sum_d = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticCast {
+                from: StaticScalarTy::I64,
+                to: StaticScalarTy::F64,
+                src: u64_sum,
+            },
+        );
+        let acc1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F64,
+                lhs: u32_to_f64,
+                rhs: u64_to_f64,
+            },
+        );
+        let acc2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F64,
+                lhs: acc1,
+                rhs: lit_u64_to_f64,
+            },
+        );
+        let acc3 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F64,
+                lhs: acc2,
+                rhs: f_pair_d,
+            },
+        );
+        let acc4 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F64,
+                lhs: acc3,
+                rhs: u32_sum_d,
+            },
+        );
+        let acc5 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F64,
+                lhs: acc4,
+                rhs: u64_sum_d,
+            },
+        );
+        let acc6 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F64),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F64,
+                lhs: acc5,
+                rhs: u16_to_f64,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(acc6) });
+    }
+
+    // Deep chain of 200 alternating `U64 -> F64 -> U64` multi-ref casts to prove
+    // linear O(N) AST size and 256 KiB stack safety:
+    let (fn_chain, cp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "deepMultiRefCastChain",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U64)],
+        Ty::Static(StaticTy::U64),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_chain);
+        let mut cur = cp[0];
+        for _ in 0..100 {
+            let as_f64 = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::F64),
+                Op::StaticCast {
+                    from: StaticScalarTy::U64,
+                    to: StaticScalarTy::F64,
+                    src: cur,
+                },
+            );
+            cur = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::U64),
+                Op::StaticCast {
+                    from: StaticScalarTy::F64,
+                    to: StaticScalarTy::U64,
+                    src: as_f64,
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: Some(cur) });
+    }
+
+    assert_verified(&m);
+    let dec = std::thread::Builder::new()
+        .name("ucast-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || decompile_module(&m, &EmitOptions::default()))
+        .expect("spawn 256k stack thread")
+        .join()
+        .expect("256k stack thread must not overflow");
+
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("(u32v.toLong() & 4294967295).toFloat()"),
+        "U32 -> F32 must zero-extend via toLong() & 4294967295:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("(u32v.toLong() & 4294967295).toDouble()"),
+        "U32 -> F64 must zero-extend via toLong() & 4294967295:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("u64v < 0 ? ((u64v >>> 1 | u64v & 1).toFloat() * 2.0f) : u64v.toFloat()")
+            || dec
+                .text
+                .contains("u64v < 0 ? (u64v >>> 1 | u64v & 1).toFloat() * 2.0f : u64v.toFloat()"),
+        "U64 -> F32 must preserve bit-63 unsigned sticky rounding:\n{}",
+        dec.text
+    );
+    assert_eq!(
+        dec.text.matches("nextU64(u64v)").count(),
+        1,
+        "effectful operand into multi-ref StaticCast(U64 -> F64) must remain temp-bound once:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("((-1).toLong() >>> 1"),
+        "i32-range negative Const::Int64 into U64 -> F64 must widen via (-1).toLong() before >>> 1:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("f32v.toLong().toInt()") && dec.text.contains("f64v.toLong().toInt()"),
+        "F32/F64 -> U32 must convert in-range values via .toLong().toInt():\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("(-1).toLong()") && dec.text.contains("(-9223372036854775807 - 1)"),
+        "F32/F64 -> U64 must handle [2^63, 2^64) and >= 2^64 unsigned ranges:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("f64v.toInt().toChar().toDouble()"),
+        "F64 -> U16 must convert via .toInt().toChar():\n{}",
         dec.text
     );
 }

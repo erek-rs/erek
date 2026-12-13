@@ -22,3 +22,12 @@ toolchain_sha256 = "8f7265c8567eaa53be7488ff882db37ac8a8b86d774f8d4fe246ba9fe5cc
 corpus_release = "corpus-hbc-v2"
 corpus_archive = "corpus-hbc-v2.tar.zst"
 corpus_sha256 = "fa82cdeb97af3ea941a720b87ea22ed6bb6884cd00d2a7d449410c1ca60d41ec"
+
+[static]
+repo = "erek-rs/erek-oracles"
+toolchain_release = "toolchain-static-v1"
+toolchain_archive = "static-core-cli-linux-x64-v1.tar.zst"
+toolchain_sha256 = "370e14c548e738a7a711d717a941a5a93bd0e064ce2f8dd4d2930616f0619e5a"
+corpus_release = "corpus-static-v1"
+corpus_archive = "corpus-static-v1.tar.zst"
+corpus_sha256 = "0f4d740ecf5ace9bb309118dc04a01d7786cf352eb9bc13bae115e81812705c0"

@@ -16,6 +16,7 @@ use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId};
 use erek_ir::{BlockId, FuncId, InstId, Op, ValueId};
 
 use crate::fact::TaintFact;
+use crate::names::is_call_op;
 
 use super::{DetHashMap, FuncBitSet, TaintProblem};
 
@@ -100,10 +101,9 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(
-                        self.module.inst(iid).map(|i| &i.op),
-                        Some(Op::Call { .. } | Op::RequireModule { .. })
-                    ) {
+                    if !self.module.inst(iid).is_some_and(|i| {
+                        is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. })
+                    }) {
                         continue;
                     }
                     for &c in self.callgraph.callees_of_call_at(iid) {
@@ -142,10 +142,9 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if !matches!(
-                        self.module.inst(iid).map(|i| &i.op),
-                        Some(Op::Call { .. } | Op::RequireModule { .. })
-                    ) {
+                    if !self.module.inst(iid).is_some_and(|i| {
+                        is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. })
+                    }) {
                         continue;
                     }
                     for &sub in self.callgraph.callees_of_call_at(iid) {

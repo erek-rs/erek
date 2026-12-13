@@ -11,7 +11,7 @@ use erek_ir::op::SuperKey;
 use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::fact::{HeapKey, TaintBase, TaintFact};
-use crate::names::{call_base_value, peel_movs_fast};
+use crate::names::{CallSiteView, is_call_op, peel_movs_fast, resolve_static_field_sym};
 use crate::oracle::Oracle;
 use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_scoped_param_sym};
 
@@ -273,10 +273,9 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 };
                 for &iid in &bb.insts {
-                    if matches!(
-                        module.inst(iid).map(|i| &i.op),
-                        Some(Op::Call { .. } | Op::RequireModule { .. })
-                    ) {
+                    if module.inst(iid).is_some_and(|i| {
+                        is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. })
+                    }) {
                         self.collect_active_call_targets(module, iid, n_funcs, &mut cals);
                     }
                 }
@@ -297,7 +296,7 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     for &hc in &bb.insts {
-                        if !matches!(module.inst(hc).map(|i| &i.op), Some(Op::Call { .. })) {
+                        if !module.inst(hc).is_some_and(|i| is_call_op(&i.op)) {
                             continue;
                         }
                         let h_idx = hcfg.inst_idx(hc).unwrap_or(u32::MAX);
@@ -413,10 +412,10 @@ impl<'m> TaintProblem<'m> {
                                     continue;
                                 };
                                 for &rc in &bb.insts {
-                                    if !matches!(
-                                        module.inst(rc).map(|i| &i.op),
-                                        Some(Op::Call { .. } | Op::RequireModule { .. })
-                                    ) {
+                                    if !module.inst(rc).is_some_and(|i| {
+                                        is_call_op(&i.op)
+                                            || matches!(i.op, Op::RequireModule { .. })
+                                    }) {
                                         continue;
                                     }
                                     call_cals.clear();
@@ -1110,6 +1109,85 @@ impl<'m> TaintProblem<'m> {
                                 );
                             }
                         }
+                        Op::LoadField { obj, class, field } => {
+                            if !has_res {
+                                continue;
+                            }
+                            let prop_opt = resolve_static_field_sym(module, *class, *field);
+                            let site_bucket =
+                                prop_opt.map_or(SiteBucket::DynWildcard, SiteBucket::Prop);
+                            let (unk_empty, open_unk) =
+                                record_deref_sites(*obj, cand, site_bucket, &mut raw_heap_by_site);
+                            if unk_empty {
+                                raw_all_unk_empty.push(cand);
+                                match prop_opt {
+                                    Some(s) => {
+                                        raw_unk_empty_by_prop.entry(s).or_default().push(cand);
+                                        if is_any_index_prop(s) {
+                                            raw_unk_empty_any_index.push(cand);
+                                        }
+                                    }
+                                    None => raw_unk_empty_dyn_wildcards.push(cand),
+                                }
+                            }
+                            if open_unk {
+                                raw_all_unk_esc.push(cand);
+                                match prop_opt {
+                                    Some(s) => {
+                                        raw_unk_esc_by_prop.entry(s).or_default().push(cand);
+                                        if is_any_index_prop(s) {
+                                            raw_unk_esc_any_index.push(cand);
+                                        }
+                                    }
+                                    None => raw_unk_esc_dyn_wildcards.push(cand),
+                                }
+                            }
+                        }
+                        Op::EtsLoadByName { obj, field } => {
+                            if !has_res {
+                                continue;
+                            }
+                            let (unk_empty, open_unk) = record_deref_sites(
+                                *obj,
+                                cand,
+                                SiteBucket::Prop(*field),
+                                &mut raw_heap_by_site,
+                            );
+                            if unk_empty {
+                                raw_all_unk_empty.push(cand);
+                                raw_unk_empty_by_prop.entry(*field).or_default().push(cand);
+                                if is_any_index_prop(*field) {
+                                    raw_unk_empty_any_index.push(cand);
+                                }
+                            }
+                            if open_unk {
+                                raw_all_unk_esc.push(cand);
+                                raw_unk_esc_by_prop.entry(*field).or_default().push(cand);
+                                if is_any_index_prop(*field) {
+                                    raw_unk_esc_any_index.push(cand);
+                                }
+                            }
+                        }
+                        Op::LoadElem { arr, .. } => {
+                            if !has_res {
+                                continue;
+                            }
+                            let (unk_empty, open_unk) = record_deref_sites(
+                                *arr,
+                                cand,
+                                SiteBucket::DynWildcard,
+                                &mut raw_heap_by_site,
+                            );
+                            if unk_empty {
+                                raw_all_unk_empty.push(cand);
+                                raw_unk_empty_dyn_wildcards.push(cand);
+                            }
+                            if open_unk {
+                                raw_all_unk_esc.push(cand);
+                                raw_unk_esc_dyn_wildcards.push(cand);
+                            }
+                            record_container_elem_sites(*arr, cand, false, &mut raw_heap_by_site);
+                        }
                         Op::StoreProp { value, .. }
                         | Op::StoreOwnPropName { value, .. }
                         | Op::StorePropIdx { value, .. }
@@ -1119,11 +1197,19 @@ impl<'m> TaintProblem<'m> {
                         | Op::StorePrivate { value, .. }
                         | Op::DefinePrivate { value, .. }
                         | Op::StoreSuper { value, .. }
+                        | Op::StoreField { val: value, .. }
+                        | Op::EtsStoreByName { val: value, .. }
+                        | Op::StoreElem { val: value, .. }
+                        | Op::StoreStaticField { val: value, .. }
                         | Op::StoreGlobal { value, .. }
                         | Op::StoreGlobalRecord { value, .. }
                         | Op::TryStoreGlobal { value, .. }
                         | Op::StoreModuleVar { value, .. }
                         | Op::PutLexVar { value, .. }
+                        | Op::EtsAsyncOp {
+                            kind: erek_ir::op::EtsAsyncKind::Reject,
+                            arg: Some(value),
+                        }
                         | Op::Throw { value } => {
                             record_operand_sites(*value, cand, &mut raw_heap_by_site);
                         }
@@ -1272,9 +1358,11 @@ impl<'m> TaintProblem<'m> {
                                 .unfiltered
                                 .push(cand);
                         }
-                        Op::Call {
-                            callee, this, args, ..
-                        } => {
+                        op if is_call_op(op) => {
+                            let Some(view) = CallSiteView::from_inst(module, inst) else {
+                                continue;
+                            };
+                            let args = view.explicit_args;
                             let (flags, spec) = {
                                 let b = self.func_sparse_index.borrow();
                                 b.get(fid.index())
@@ -1288,7 +1376,10 @@ impl<'m> TaintProblem<'m> {
                                 continue;
                             }
                             if (flags & CALL_SPREAD) != 0
-                                && let Some(&arr) = args.first()
+                                && let Some(arr) =
+                                    crate::names::static_interop_varargs_spread(module, inst)
+                                        .map(|(_, a)| a)
+                                        .or_else(|| args.first().copied())
                             {
                                 let (unk_empty, open_unk) = record_deref_sites(
                                     arr,
@@ -1493,14 +1584,16 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                             if spec.has_direct_call_obs {
-                                if spec.check_callee {
-                                    record_operand_sites(*callee, cand, &mut raw_heap_by_site);
+                                if spec.check_callee
+                                    && let Some(callee) = view.callee_val
+                                {
+                                    record_operand_sites(callee, cand, &mut raw_heap_by_site);
                                 }
                                 if spec.check_base {
-                                    if let Some(t) = *this {
+                                    if let Some(t) = view.this_arg {
                                         record_operand_sites(t, cand, &mut raw_heap_by_site);
                                     }
-                                    if let Some(base) = call_base_value(module, inst) {
+                                    if let Some(base) = view.base_value(module, inst) {
                                         record_operand_sites(base, cand, &mut raw_heap_by_site);
                                         record_container_elem_sites(
                                             base,

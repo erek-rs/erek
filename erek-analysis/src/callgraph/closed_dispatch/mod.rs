@@ -1919,7 +1919,65 @@ fn receiver_item_matches_owner(
 fn is_internal_body_func(module: &Module, f: FuncId) -> bool {
     module
         .func(f)
-        .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+        .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+}
+
+fn static_caller_has_closed_callers(ctx: &ClosedEvalCtx<'_>, caller: FuncId) -> bool {
+    let fi = caller.index();
+    if ctx.harvest.func_escaped_as_val.get(fi) {
+        return false;
+    }
+    let Some(fd) = ctx.module.func(caller) else {
+        return false;
+    };
+    if Some(caller) == ctx.harness_fid || crate::module_link::is_singleton_init_func(ctx.module, fd)
+    {
+        return true;
+    }
+    let cg_callers = ctx.callgraph.callers_of(caller);
+    if cg_callers.is_empty() {
+        return false;
+    }
+    if cg_callers.iter().any(|&ciid| {
+        ctx.links.inst_func(ctx.module, ciid) != ctx.harness_fid
+            && !ctx.call_closed_callees.contains_key(&ciid)
+    }) {
+        return false;
+    }
+    if fd.modifiers.contains(erek_ir::Modifiers::PRIVATE) {
+        return true;
+    }
+    if let Some(cls) = ctx.module.class(fd.class_id) {
+        let desc = ctx.module.sym.resolve(cls.descriptor).unwrap_or("");
+        if crate::module_link::is_global_class(ctx.module, cls)
+            || cls.role.is_module_record()
+            || desc == "LETSGLOBAL;"
+            || desc.ends_with("/ETSGLOBAL;")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn closed_static_receiver_sites(
+    ctx: &ClosedEvalCtx<'_>,
+    caller: FuncId,
+    receiver: ValueId,
+    call_iid: InstId,
+) -> Option<AllocSiteSet> {
+    if let Some(sites) = ctx.oracle.precise_sites_at(receiver, call_iid)
+        && !sites.is_empty()
+    {
+        return Some(sites);
+    }
+    if static_caller_has_closed_callers(ctx, caller)
+        && let Some(sites) = ctx.oracle.may_sites_at(receiver, call_iid)
+        && !sites.is_empty()
+    {
+        return Some(sites);
+    }
+    None
 }
 
 fn certify_call_site_callees(
@@ -1935,6 +1993,58 @@ fn certify_call_site_callees(
         return None;
     }
     let inst = ctx.module.inst(call_iid)?;
+    match &inst.op {
+        Op::CallVirt {
+            callee, receiver, ..
+        } => {
+            let sites = closed_static_receiver_sites(ctx, caller, *receiver, call_iid)?;
+            let mut targets = BTreeSet::new();
+            for site in sites.iter() {
+                let Op::NewObject { class: ocid } = &ctx.module.inst(site)?.op else {
+                    return None;
+                };
+                let tfid = crate::callgraph::resolve_static_virtual_method_on_class(
+                    ctx.module, *ocid, *callee,
+                )?;
+                if !is_internal_body_func(ctx.module, tfid) {
+                    return None;
+                }
+                targets.insert(tfid);
+            }
+            if targets.is_empty() {
+                return None;
+            }
+            return Some(targets.into_iter().collect());
+        }
+        Op::EtsCallByName {
+            receiver,
+            method,
+            args,
+        } => {
+            let sites = closed_static_receiver_sites(ctx, caller, *receiver, call_iid)?;
+            let mut targets = BTreeSet::new();
+            for site in sites.iter() {
+                let Op::NewObject { class: ocid } = &ctx.module.inst(site)?.op else {
+                    return None;
+                };
+                let tfid = crate::callgraph::resolve_static_named_method_on_class(
+                    ctx.module,
+                    *ocid,
+                    *method,
+                    Some(args.len()),
+                )?;
+                if !is_internal_body_func(ctx.module, tfid) {
+                    return None;
+                }
+                targets.insert(tfid);
+            }
+            if targets.is_empty() {
+                return None;
+            }
+            return Some(targets.into_iter().collect());
+        }
+        _ => {}
+    }
     let Op::Call {
         callee, this, kind, ..
     } = &inst.op
