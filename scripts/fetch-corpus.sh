@@ -42,10 +42,28 @@ if [ "${MODE}" = "private" ]; then
 fi
 
 eval "$(python3 - <<'PY'
-import tomllib
+import re
 from pathlib import Path
 
-doc = tomllib.loads(Path("oracles.lock.toml").read_text(encoding="utf-8"))
+raw = Path("oracles.lock.toml").read_text(encoding="utf-8")
+try:
+    import tomllib
+    doc = tomllib.loads(raw)
+except ModuleNotFoundError:
+    doc = {}
+    cur = None
+    for line in raw.splitlines():
+        s = line.split("#", 1)[0].strip()
+        if not s:
+            continue
+        m_sec = re.match(r"^\[([A-Za-z0-9_.-]+)\]$", s)
+        if m_sec:
+            cur = doc.setdefault(m_sec.group(1), {})
+            continue
+        m_kv = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"$', s)
+        if m_kv and cur is not None:
+            cur[m_kv.group(1)] = m_kv.group(2)
+
 abc = doc["abc"]
 abc_base = f"https://github.com/{abc['repo']}/releases/download/{abc['corpus_release']}"
 print(f"CORPUS_URL='{abc_base}/{abc['corpus_archive']}'")
