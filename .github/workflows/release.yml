@@ -5,6 +5,22 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish_release_tag:
+        description: 'Optional existing GitHub Release tag (e.g. v0.1.0) to publish via OIDC Trusted Publishing without rebuilding'
+        required: false
+        type: string
+        default: ''
+      publish_pypi:
+        description: 'Publish existing release wheels to PyPI via OIDC (when publish_release_tag is set)'
+        required: false
+        type: boolean
+        default: false
+      publish_crates_io:
+        description: 'Publish 13 workspace crates to crates.io via OIDC (when publish_release_tag is set)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +35,7 @@ env:
 jobs:
   verify-version:
     name: Verify Tag, Versions & Crates Packaging
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_release_tag == ''
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -99,7 +116,7 @@ jobs:
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
           - os: macos-15-intel
@@ -186,7 +203,7 @@ jobs:
             kind: linux
             maturin_target: aarch64-unknown-linux-gnu
             py_arch: arm64
-          - os: macos-latest
+          - os: macos-14
             label: macos-aarch64
             kind: macos
             maturin_target: aarch64-apple-darwin
@@ -332,3 +349,149 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*
+
+  publish-pypi:
+    name: Publish Python Wheels to PyPI (OIDC)
+    needs: [verify-version, github-release]
+    if: >-
+      !cancelled() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.github-release.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '' && inputs.publish_pypi)
+      )
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/erek
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download wheels from current workflow run (tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v7
+        with:
+          name: release-${{ needs.verify-version.outputs.tag }}
+          path: release-bundle
+      - name: Download verified wheels from existing GitHub Release (backfill dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag format: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          mkdir -p release-bundle
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'erek-*.whl' \
+            --pattern 'SHA256SUMS.txt' \
+            --dir release-bundle
+      - name: Verify SHA-256 checksums & stage 6 abi3 wheels
+        run: |
+          set -euo pipefail
+          (
+            cd release-bundle
+            grep -E '\.whl$' SHA256SUMS.txt > SHA256SUMS.wheels
+            sha256sum -c SHA256SUMS.wheels
+          )
+          mkdir -p pypi-wheels
+          cp -v release-bundle/erek-*.whl pypi-wheels/
+          WHL_COUNT=$(find pypi-wheels -maxdepth 1 -type f -name 'erek-*.whl' | wc -l)
+          if [ "$WHL_COUNT" -ne 6 ]; then
+            echo "expected 6 Python abi3 wheels, got ${WHL_COUNT}" >&2
+            exit 1
+          fi
+      - name: Publish wheels to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-wheels/
+          skip-existing: true
+
+  publish-crates-io:
+    name: Publish Workspace Crates to crates.io (OIDC)
+    needs: [verify-version, github-release]
+    if: >-
+      !cancelled() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.github-release.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '' && inputs.publish_crates_io)
+      )
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/erek
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.publish_release_tag != '' && inputs.publish_release_tag || github.ref }}
+      - name: Verify checked-out workspace version matches target release tag
+        id: target
+        env:
+          DISPATCH_TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys, tomllib
+          tag = os.environ.get("DISPATCH_TAG") or os.environ.get("GITHUB_REF_NAME", "")
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag):
+              sys.exit(f"invalid release tag: {tag!r}")
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_ver = cargo["workspace"]["package"]["version"]
+          if tag != f"v{ws_ver}":
+              sys.exit(f"checked-out Cargo.toml version {ws_ver!r} does not match tag {tag!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={ws_ver}\n")
+          print(f"Verified crates.io publish target: v{ws_ver}")
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish 13 library crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          REL_VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          CRATES=(
+            erek-pkg
+            erek-abc
+            erek-hbc
+            erek-ir
+            erek-abc-ir
+            erek-decompile
+            erek-hbc-ir
+            erek-opt
+            erek-analysis
+            erek-taint
+            erek-model-ohos
+            erek-model-rn
+            erek
+          )
+          for c in "${CRATES[@]}"; do
+            ALREADY="$(python3 - "$c" "$REL_VERSION" <<'PY'
+          import json, sys, urllib.error, urllib.request
+          crate_name, ver = sys.argv[1], sys.argv[2]
+          req = urllib.request.Request(
+              f"https://crates.io/api/v1/crates/{crate_name}/{ver}",
+              headers={"User-Agent": f"erek-release-workflow/{ver} (https://github.com/erek-rs/erek)"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  data = json.loads(resp.read())
+                  print("yes" if data.get("version", {}).get("num") == ver else "no")
+          except urllib.error.HTTPError:
+              print("no")
+          PY
+            )"
+            if [ "$ALREADY" = "yes" ]; then
+              echo "==> [SKIP] ${c} v${REL_VERSION} already published on crates.io"
+              continue
+            fi
+            echo "==> [PUBLISH] ${c} v${REL_VERSION} -> crates.io"
+            cargo publish --locked -p "$c"
+          done
