@@ -43,7 +43,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/erek-rs/erek"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "forbid"
@@ -65,19 +65,19 @@ rayon = "1"
 libm = { version = "0.2", default-features = false }
 hashbrown = { version = "0.17", default-features = false }
 
-erek-abc = { version = "0.1.0-alpha.1", path = "erek-abc" }
-erek-hbc = { version = "0.1.0-alpha.1", path = "erek-hbc" }
-erek-ir = { version = "0.1.0-alpha.1", path = "erek-ir" }
-erek-abc-ir = { version = "0.1.0-alpha.1", path = "erek-abc-ir" }
-erek-hbc-ir = { version = "0.1.0-alpha.1", path = "erek-hbc-ir" }
-erek-opt = { version = "0.1.0-alpha.1", path = "erek-opt" }
-erek-analysis = { version = "0.1.0-alpha.1", path = "erek-analysis" }
-erek-taint = { version = "0.1.0-alpha.1", path = "erek-taint" }
-erek-decompile = { version = "0.1.0-alpha.1", path = "erek-decompile" }
-erek-model-ohos = { version = "0.1.0-alpha.1", path = "erek-model-ohos" }
-erek-model-rn = { version = "0.1.0-alpha.1", path = "erek-model-rn" }
-erek-pkg = { version = "0.1.0-alpha.1", path = "erek-pkg" }
-erek = { version = "0.1.0-alpha.1", path = "erek" }
+erek-abc = { version = "0.1.0", path = "erek-abc" }
+erek-hbc = { version = "0.1.0", path = "erek-hbc" }
+erek-ir = { version = "0.1.0", path = "erek-ir" }
+erek-abc-ir = { version = "0.1.0", path = "erek-abc-ir" }
+erek-hbc-ir = { version = "0.1.0", path = "erek-hbc-ir" }
+erek-opt = { version = "0.1.0", path = "erek-opt" }
+erek-analysis = { version = "0.1.0", path = "erek-analysis" }
+erek-taint = { version = "0.1.0", path = "erek-taint" }
+erek-decompile = { version = "0.1.0", path = "erek-decompile" }
+erek-model-ohos = { version = "0.1.0", path = "erek-model-ohos" }
+erek-model-rn = { version = "0.1.0", path = "erek-model-rn" }
+erek-pkg = { version = "0.1.0", path = "erek-pkg" }
+erek = { version = "0.1.0", path = "erek" }
 
 # (The root package has no runtime dependencies by design: it exists only
 # as the cross-crate test container; the shippable binary is erek-cli.)
@@ -115,3 +115,4 @@ rayon = { workspace = true }
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+strip = "symbols"

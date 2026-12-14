@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abc-cpp-oracle"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-abc",
  "erek-abc-file-sys",
@@ -63,7 +63,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "erek-abc"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "bitflags",
  "hashbrown",
@@ -72,14 +72,14 @@ dependencies = [
 
 [[package]]
 name = "erek-abc-file-sys"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "erek-abc-isa-sys"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "cc",
 ]

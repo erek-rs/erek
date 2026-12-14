@@ -21,7 +21,7 @@ flowchart TD
     OPT["erek-opt (Peephole / SCCP / ADCE / CopyProp / Inline)"]
     ABC_IR["erek-abc-ir (File <-> IR lift & lower)"]
     HBC_IR["erek-hbc-ir (HbcFile <-> IR lift & v99 lower)"]
-    IR["erek-ir (97-op SSA IR + ssa_build + regalloc + Verifier)"]
+    IR["erek-ir (125-op SSA IR + ssa_build + regalloc + Verifier)"]
     ABC["erek-abc (.abc isa + decode / encode / pandasm)"]
     HBC["erek-hbc (.hbc isa + decode / v99 HbcBuilder / .hasm)"]
 
@@ -42,14 +42,14 @@ flowchart TD
 | Crate | Role |
 | :--- | :--- |
 | `erek` | Unified zero-feature Safe Rust SDK facade re-exporting all 12 library crates plus terminal-free container ingestion, `PoolConfig`, `PipelineObserver`, `taint.toml` / preset wiring, and `info`/`dis`/`asm`/`decompile`/`analyze`/`taint`/`rewrite` pipelines |
-| `erek-abc` | Zero-dependency pure Safe Rust ArkCompiler `.abc` codec: `isa` (`Bytecode` modern & `0.0.0.2` codec, Fenwick encoder, relocation), `.abc` `decode` & `ItemContainer` `encode`, lossless MUTF-8 `StringPool`, and `pandasm` `.pa` disassembler/assembler |
+| `erek-abc` | Zero-dependency pure Safe Rust ArkCompiler `.abc` codec: dynamic & static (`0.0.0.6`–`0.1.0.7`) `isa`, `.abc` `decode` & `ItemContainer` `encode` (`Builder` + `StaticAbcBuilder`), lossless MUTF-8 `StringPool`, and dynamic/static `pandasm` `.pa` disassembler/assembler |
 | `erek-hbc` | Zero-dependency pure Safe Rust Meta Hermes `.hbc` (`v84`–`v99`) codec: `isa` (`202`-op `HbcOp`, `CodeSlice` switch codec, Fenwick encoder, `HbcBuiltin`), `.hbc` `decode`, `ShapeTable`/SLD/RegExp/`DebugInfo`, FIPS 180-4 SHA-1, `v99` `HbcBuilder`, and `.hasm` disassembler |
 | `oracles/abc-cpp` | Excluded C++17 differential oracle workspace (`erek-abc-isa-sys`, `erek-abc-file-sys`, `abc-cpp-oracle`) |
 | `erek-pkg` | Pure-Rust, zero-C magic-byte unpacker, stored ZIP writer, and module partitioner for `.hap`, `.hsp`, `.app`, `.hqf`, `.apk`, `.aab`, `.ipa`, and hybrid RNOH packages |
-| `erek-ir` | Self-contained `97`-op SSA IR kernel (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `FrameAbi`, `ssa_build` CFG + Braun SSA, `regalloc` CSSA dominance-tree coloring, `dom`/`graph`/`scc`/`usedef`, `FuncBuilder`, `verify_module`) |
-| `erek-abc-ir` | Bidirectional `File ↔ Module` bridge: entity/literal/module lifting (`lift`) and CSSA register allocation, `acc`-as-cache `isel`, RPO layout, IC-slot sync, and `u16` entity compaction (`lower`) |
-| `erek-hbc-ir` | Bidirectional `HbcFile ↔ Module` bridge: `v84`–`v99` lifting (`lift`) and Hermes V1 `v99` coroutine-to-state-machine lowering, `SHLocals` coloring, and `97`-op `isel` (`lower`) |
-| `erek-opt` | `Module → Module` SSA passes: `Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, and opt-in intra-module `inline` |
+| `erek-ir` | Self-contained `125`-op SSA IR kernel (`Module`, `Op`, `Effects`, `Ty`, `TryRegion`, `FrameAbi`, `ssa_build` CFG + Braun SSA, `regalloc` CSSA dominance-tree coloring, `dom`/`graph`/`scc`/`usedef`, `FuncBuilder`, `verify_module`) |
+| `erek-abc-ir` | Bidirectional dynamic (`9.0.0.0`–`24.0.0.0`, plus `0.0.0.2` legacy lift) & static ArkTS 1.2 (`0.0.0.6`–`0.1.0.7`) `File ↔ Module` bridge: entity/literal/module lifting (`lift`) and dynamic/static CSSA register allocation, `acc`-as-cache & typed `isel`, RPO layout, IC-slot sync, and `u16` entity compaction (`lower`) |
+| `erek-hbc-ir` | Bidirectional `HbcFile ↔ Module` bridge: `v84`–`v99` lifting (`lift`) and Hermes V1 `v99` coroutine-to-state-machine lowering, `SHLocals` coloring, and V1 `isel` (`lower`) |
+| `erek-opt` | `Module → Module` dynamic ECMAScript & fixed-width `Dialect::StaticArkTS` SSA passes: `Peephole`, `Sccp`, `Adce` + `CfgSimplify`, `CopyProp`, and opt-in intra-module `inline` |
 | `erek-analysis` | Engine-neutral static analysis library: Semi-NCA dominators, ECMA-262 `builtins`, `ConstStringAnalysis`, IFDS solver, Rung `0`/`1`/`2` alias/PTA ladder, `CallGraph`, `ModuleLinkTable` (`SpecifierPolicyChain`), `EntryPlan` (`lifecycle`), dynamic 16-slot `ChannelDomain(u8)` `ReactiveModelIndex`, and generic cross-VM `bridge` (`BridgeSurface`, `AnalysisPlatform`, `link_bridge_modules`) |
 | `erek-taint` | Engine-neutral access-path IFDS taint engine, ECMA-262 builtin & callback-gap summary library, prototype family resolver, `TaintPlatformModel` / `PlatformNameRules`, `CompositePlatform`, and 16-domain `ReactiveTaintIndex` |
 | `erek-decompile` | Engine-neutral three-stage bytecode → JS/TS decompiler with `.abc` & Hermes V1 async/generator folds, `SplitPathPolicy` + `ClassRole::ModuleRecord` `--split-modules` tree recovery, and `DecompileExtension` syntax-sugar hooks |
@@ -77,4 +77,4 @@ flowchart TD
 | **ArkCompiler** `9.0.0.0`–`24.0.0.0` | API 9–24 (`OpenHarmony-v7.0-Release` pin, incl. `20+ MB` `--merge-abc`) | **Full Support** (`decode`, `encode`, `dis`, `asm`, `lift`, `opt`, `lower`, `decompile`, `analyze`, `taint`) |
 | **Meta Hermes** `v84`–`v96` | React Native `0.69`–`0.77` & RNOH Legacy Hermes `.hbc` (`v84`, `v85`, `v89`, `v90`, `v94`, `v96`) | **Full Support (`#110`, `#111`)** (`decode`, `.hasm` `dis`, `lift`, `opt`, `lower_to_hbc_v99` `rewrite`, `decompile`, `--split-modules`, `analyze`, `taint` `rn`/`rnoh`) |
 | **Meta Hermes V1** `v98`–`v99` | React Native `0.78+` / Static Hermes V1 (`v98` Early/Release & `v99`) | **Full Support (`#111`)** (`decode`, `v99` `HbcBuilder` `encode`, `.hasm` `dis`, `lift`, `opt`, `lower_to_hbc_v99` `rewrite`, V1 coroutine `decompile`, `analyze`, `taint` `rn`/`rnoh`) |
-| **ArkCompiler** `0.0.0.6`–`0.1.0.7` (`STATIC`) | ArkTS 1.2 (`static_core` / `ets2panda` statically typed bytecode, `ets/modules_static.abc` & hybrid `.hap`) | **Phase A Read-Only Full Support (`#36`, `#62`–`#69`)** (`decode`, `dis`, `lift`, `verify_module`, CHA/PTA `analyze`, `ESValue`/`ANI` cross-dialect `taint`, typed ArkTS 1.2 & `--arkui` `decompile`; `rewrite` explicitly rejected in Phase A) |
+| **ArkCompiler** `0.0.0.6`–`0.1.0.7` (`STATIC`) | ArkTS 1.2 (`static_core` / `ets2panda` statically typed bytecode, `ets/modules_static.abc` & hybrid `.hap`; `0.0.0.5` classified/inspected) | **Full Support (`#36`, `#62`–`#69`, `#137`)** (`decode`, `encode`, `.language eTS` `dis` & `asm`, `lift`, `verify_module`, fixed-width `opt`, `rewrite`/`lower`, CHA/PTA `analyze`, `ESValue`/`ANI` cross-dialect `taint`, typed ArkTS 1.2 & `--arkui` `decompile`) |

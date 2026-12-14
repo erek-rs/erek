@@ -79,7 +79,7 @@ def _make_zip(entries: dict[str, bytes]) -> bytes:
 
 
 def test_version_and_classify_payload() -> None:
-    assert erek.__version__ == "0.1.0a1"
+    assert erek.__version__ == "0.1.0"
     assert erek.classify_payload(b"PANDA\x00\x00\x00") == {
         "kind": "abc",
         "version": None,
@@ -432,6 +432,22 @@ def test_static_arkts_assemble_and_rewrite_end_to_end() -> None:
     assert rw["stats"]["optimized_changed"] is True
     assert rw["stats"]["output_instructions"] < rw["stats"]["input_instructions"]
     assert "42" in erek.decompile_bytes(rw["data"], source_name="static_fold.abc")
+
+    # Verify the bindings/erek-py/README.md Quick Start snippet verbatim:
+    readme_abc = erek.assemble_pa(
+        b".language eTS\n"
+        b".record ETSGLOBAL <ets.abstract, access.record=public> {}\n"
+        b".function i32 ETSGLOBAL.add() <static, access.function=public> {\n"
+        b"    ldai 19\n"
+        b"    sta v0\n"
+        b"    ldai 23\n"
+        b"    add2 v0\n"
+        b"    return\n"
+        b"}\n",
+        check=True,
+    )
+    readme_rw = erek.rewrite_bytes(readme_abc, optimize=True, check=True)
+    assert "42" in erek.decompile_bytes(readme_rw["data"], "add.abc")
 
 
 

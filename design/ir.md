@@ -1,6 +1,6 @@
 # SSA Intermediate Representation & Lift / Opt / Lower Pipeline
 
-This document specifies the `erek-ir` semantic SSA representation (including its built-in `ssa_build` CFG + Braun SSA constructor and `regalloc` dominance-tree CSSA register allocator) and the crates that produce, transform, and lower it (`erek-abc-lift`, `erek-hbc-lift`, `erek-opt`, `erek-abc-lower`, `erek-hbc-lower`).
+This document specifies the `erek-ir` semantic SSA representation (including its built-in `ssa_build` CFG + Braun SSA constructor and `regalloc` dominance-tree CSSA register allocator) and the crates that produce, transform, and lower it (`erek-abc-ir`, `erek-hbc-ir`, `erek-opt`).
 
 ---
 
@@ -27,8 +27,8 @@ This document specifies the `erek-ir` semantic SSA representation (including its
 
 ## 2. Op Taxonomy, Effects, Types, CFG & Verifier
 
-1. **Closed `97`-Variant Frontend-Neutral `Op` Enum (`src/op.rs`, `#107`, `ADR-26`)**:
-   - Collapses register-width and call-arity bytecode variants into orthogonal semantic ops: canonical left-to-right compute (`BinaryOp { op, lhs, rhs }`, `UnaryOp`, `Compare { op, lhs, rhs }`, `Mov`, `LoadConst`), allocations (`AllocObject`, `AllocArray`, `AllocRegExp`, `AllocClosure`), property/own-property/super/private accesses, iterators, unified first-class lexical/global/module bindings (`EnvBase::{Current, Value(ValueId)}` across `NewLexEnv`, `NewLexEnvWithName`, `GetEnv`, `GetLexVar`, `PutLexVar`, `DefineFunc`; `LoadModuleVar` with `ModuleVarKind`; `RequireModule`; `StoreGlobal` vs. `TryStoreGlobal` vs. `StoreGlobalRecord`), calls (`Call` with `CallKind`), class/sendable-class definitions (`Box<DefineClassData>`, `MemberAttrs`), generator/async/async-generator suspension ops, guards, `Phi`, and terminators (`Branch`, `CondBranch`, `Switch(Box<SwitchData>)`, `Return`, `Throw`, `Unreachable`).
+1. **Closed `125`-Variant Frontend-Neutral `Op` Enum (`src/op.rs`, `#65`, `#107`, `ADR-26`)**:
+   - Collapses register-width and call-arity bytecode variants into orthogonal semantic ops: `97` dynamic ECMAScript ops (canonical left-to-right `BinaryOp { op, lhs, rhs }`, `UnaryOp`, `Compare { op, lhs, rhs }`, `Mov`, `LoadConst`, allocations, property/own-property/super/private accesses, iterators, first-class lexical/global/module bindings via `EnvBase::{Current, Value(ValueId)}`, `LoadModuleVar`, `RequireModule`, `Call` with `CallKind`, `Box<DefineClassData>`, generator/async suspension ops, guards, `Phi`, and terminators `Branch`, `CondBranch`, `Switch(Box<SwitchData>)`, `Return`, `Throw`, `Unreachable`) plus `28` orthogonal `Dialect::StaticArkTS` typed compute, OOP, and `ets.*` ops ([`static-core.md`](static-core.md) §3).
    - All consumers inspect and mutate instructions through single-point visitors and queries: `Op::for_each_operand`, `Op::for_each_operand_mut`, `Op::for_each_const_id`, `Op::for_each_func_id`, `Op::for_each_sym`, `Op::for_each_block_target`, `Op::effects`, `Op::effects_in`, `Op::has_result`, `Op::is_terminator`, `Op::arity`, and canonical coroutine/async settlement helpers (`ResumeMode`, `CoroutinePayloadKind`, `AsyncSettlement`, `Op::{coroutine_object, coroutine_payload, coroutine_transfer, async_settlement}`; `ADR-02`, `ADR-24`, `ADR-26`).
 2. **Two-Tier First-Class Effects (`src/effects.rs`, `ADR-02`, `ADR-16`)**:
    - `Op::effects(&self)` provides a sound untyped baseline over-approximation (`reads`, `writes` over `MemClasses`, `allocs`, `may_throw`, `may_call`): only unconditionally pure JS ops (`UnOp::{LogicalNot, IsTrue, IsFalse, JumpEqz, JumpNez, TypeOf, Void}`, `CmpOp::{StrictEq, StrictNotEq}`) return `Effects::PURE` without type knowledge, while coercing arithmetic/relational/`in`/`instanceof` ops report `HEAP` (+ `PROTOTYPE`) / `may_throw` / `UnknownCallee`.
@@ -42,7 +42,7 @@ This document specifies the `erek-ir` semantic SSA representation (including its
 
 ---
 
-## 3. Lifting (`erek-abc-lift`: `File → Module`)
+## 3. Lifting (`erek-abc-ir::lift`: `File → Module`)
 
 1. **Two-Pass Entity Reservation & Bit-Identical Parallel Lifting (`#84`, `ADR-23`)**: Pre-reserves `ClassId` and `FuncId` slots plus `ClassData` headers (`D3`) and `sid_to_sym` (`#72`) before translating method bodies across Rayon workers (`LiftOptions { retain_tail_capacity, parallel }`), replaying per-method global symbol/class/constant/literal-array events sequentially via `erek_ir::remap::FragmentRemapper` to produce a `100%` `modules_structurally_eq` `Module`.
 2. **CFG, Exact Try Boundaries & Pre-Throw Block Splitting (`R2-D1`)**: Splits decoded `Bytecode` streams at jump/fallthrough leaders, exact `[try_start, try_end)` boundaries, catch-handler entries, and before any register write (`sta` / `mov`) following a throwing bytecode inside a protected `try` range. If bytecode offset `0` has incoming jump or catch edges, `lift_method` synthesizes a pure zero-predecessor `pre_entry` trampoline so `blocks[0]` satisfies the entry invariant without disturbing standard functions.
@@ -57,15 +57,15 @@ This document specifies the `erek-ir` semantic SSA representation (including its
 
 `optimize_func` runs a fixed multi-pass pipeline (`Peephole → Sccp → Adce → CfgSimplify → CopyProp`, followed by `Peephole → Adce → CfgSimplify → CopyProp`), plus opt-in intra-module inlining (`inline::inline_module`, never run before `erek-decompile`):
 
-- **`Peephole` & `Sccp`**: Evaluate canonical left-to-right `lhs OP rhs` (`#107`, confining Panda's `vreg OP acc` swap to `erek-abc-lift` and `erek-abc-lower`), fold constant-discriminant `Op::Switch` arms under IEEE-754 `===`, and preserve `-0.0` bits (`N37`, including `to_bits()` lattice meet in `Sccp`), canonical `0x7ff8_0000_0000_0000` `NaN` bit patterns across x86 and ARM (`#60`), pure-Rust FDLIBM `libm::pow`-backed ECMA-262 `ecma_pow` (`ADR-19`), nullish non-coercion (`N38`/`N41`), IEEE-754 `===` (`N40`), and modular `ToInt32`/`ToUint32` wrapping (`N42`). `Sccp` traverses exception-augmented CFG edges and forces multi-input catch-handler phis and `ExceptionParam`s to `Bottom` (`ADR-04`).
+- **`Peephole` & `Sccp`**: Evaluate canonical left-to-right `lhs OP rhs` (`#107`, confining Panda's `vreg OP acc` swap to `erek-abc-ir`), fold constant-discriminant `Op::Switch` arms under IEEE-754 `===`, fold fixed-width `Dialect::StaticArkTS` `StaticUnary`/`StaticBinary`/`StaticCompare`/`StaticCast`/`StaticIsInstance`/`StaticNullCheck` ops with zero-divisor and `MIN / -1` exception fidelity (`#137`, [`static-core.md`](static-core.md) §7), and preserve `-0.0` bits (`N37`, including `to_bits()` lattice meet in `Sccp`), canonical `0x7ff8_0000_0000_0000` `NaN` bit patterns across x86 and ARM (`#60`), pure-Rust FDLIBM `libm::pow`-backed ECMA-262 `ecma_pow` (`ADR-19`), nullish non-coercion (`N38`/`N41`), IEEE-754 `===` (`N40`), and modular `ToInt32`/`ToUint32` wrapping (`N42`). `Sccp` traverses exception-augmented CFG edges and forces multi-input catch-handler phis and `ExceptionParam`s to `Bottom` (`ADR-04`).
 - **`Adce` & `CfgSimplify`**: Marks live roots from `Op::effects_in(module).is_removable_if_unused()`, sweeps dead `frame_init_consts` and dead `DebugData` instruction rows, collapses uniform-target `Op::Switch` terminators to `Op::Branch`, and contracts single-edge block chains in `O(B + I)` via union-find + `ExceptionHandlerMap` (`ADR-19`).
 - **`inline`**: Pre-validates call sites (rejecting block-terminal calls, cross-class module ops, super calls, and `Modifiers::{CONCURRENT, SENDABLE}`-into-plain calls before mutating caller CFG, `N82`), snapshots pre-call handler-phi values prior to return-value replacement, binds `[func][new.target][this]` + formals via `FunctionData::frame_abi`, and splices callee blocks (including `Op::Switch`) while preserving enclosing caller `TryRegion` protection.
 
 ---
 
-## 5. Lowering (`erek-abc-lower`: `Module → File`)
+## 5. Lowering (`erek-abc-ir::lower`: `Module → File`)
 
-`erek-abc-lower` supports both in-place container rewriting (`rewrite_file`) and standalone synthesis (`lower_module`):
+`erek-abc-ir::lower` supports both in-place container rewriting (`rewrite_file`, `rewrite_file_owned`) and standalone synthesis (`lower_module`) across dynamic (`9.0.0.0`–`24.0.0.0`) and static ArkTS 1.2 (`0.0.0.6`–`0.1.0.7`, `src/lower/static_lower/`, `#137`) `.abc` files:
 
 1. **Fusion Pre-Pass (`src/fusion.rs`)**: Suppresses single-use expansion intermediates (`DefineFunc`→`AllocClosure`, adjacent constant index loads, global-load defaults) before register coloring.
 2. **Dominance-Tree SSA Coloring & CSSA Out-of-SSA (`erek-ir/src/regalloc/`, `erek-ir/src/parallel_copy.rs`, `src/regalloc.rs`, `ADR-22`, `ADR-27`)**:
@@ -74,14 +74,14 @@ This document specifies the `erek-ir` semantic SSA representation (including its
    - Schedules parallel phi copies with cycle-breaking temporaries on Normal edges (splitting critical edges via trampolines) while enforcing **zero copies on exception edges** (`N21`).
 3. **Instruction Selection, Layout, Debug Replay & Compaction (`src/isel.rs`, `src/layout.rs`, `src/method_body.rs`)**:
    - Emits narrow and `wide.*` instructions using `AccContent` caching, unfused `cmp + jnez`/`jeqz` branches (`ADR-07`), and fallthrough `jmp` elision to the immediately-following RPO block (`ADR-19`).
-   - Assigns 8-bit IC slots before 16-bit slots (`N71`), stores `MethodBody::ic_size` so `erek-abc-file::encode` synchronizes `_ESSlotNumberAnnotation` (`N73`), reconstructs `MethodDebugInfo` line/column tables from lowered instruction PCs (`ADR-18`), and compacts module-wide `u32` `Sym`/`FuncId`/`ConstId` references into typed per-method `u16` `EntityRef` slots (`ADR-10`, `ADR-18`).
+   - Assigns 8-bit IC slots before 16-bit slots (`N71`), stores `MethodBody::ic_size` so `erek-abc::encode` synchronizes `_ESSlotNumberAnnotation` (`N73`), reconstructs `MethodDebugInfo` line/column tables from lowered instruction PCs (`ADR-18`), and compacts module-wide `u32` `Sym`/`FuncId`/`ConstId` references into typed per-method `u16` `EntityRef` / `StaticEntityRef` slots (`ADR-10`, `ADR-18`, `#137`).
 
 ---
 
-## 6. Hermes V1 `v99` Lowering (`erek-hbc-lower`: `Module → v99 .hbc`)
+## 6. Hermes V1 `v99` Lowering (`erek-hbc-ir::lower`: `Module → v99 .hbc`)
 
-`erek-hbc-lower` (`lower_to_hbc_v99`) lowers any valid `erek_ir::Module` (lifted from `.hbc` `v84`–`v99`, cross-engine `.abc`, or synthesized IR) into a deterministic (`N20`) Hermes V1 `v99` `.hbc` binary (`ADR-26` §2.2, `#111`):
+`erek-hbc-ir` (`lower_to_hbc_v99`) lowers any valid dynamic `erek_ir::Module` (lifted from `.hbc` `v84`–`v99`, cross-engine `.abc`, or synthesized IR) into a deterministic (`N20`) Hermes V1 `v99` `.hbc` binary (`ADR-26` §2.2, `#111`):
 
 1. **Coroutine-to-V1-State-Machine Pass (`src/coroutine_lower.rs`)**: Preserves already-lowered V1 coroutines (`Cow::Borrowed` fast path emitting `CreateGenerator`, `GetBuiltinClosure("HermesBuiltin.spawnAsync") + Call4`, and `ThrowIfThisInitialized` with `FuncKind::{Generator, Async}` / `ProhibitConstruct`), while transforming Legacy HBC (`v84`–`v96`) and `.abc` `FunctionKind::{Generator, Async}` suspension functions into V1 outer lexical wrappers + inner `(this, action, value)` state-machine steppers.
 2. **Dominance-Tree CSSA Register Allocation & `SHLocals` Frame Layout (`erek-ir/src/regalloc/`, `erek-ir/src/parallel_copy.rs`, `src/regalloc.rs`, `ADR-27`)**: Colors SSA values in iterative `DomTree` preorder with Boissinot CSSA `N21` zero-copy exception edges, Kahn parallel-copy cycle breaking (`r0`), low `Reg8` staging (`r1..=r5` + `MovLong` auto-widening), and exact V1 `SHLocals` caller frame reservation (`max_call_argc + CALLER_EXTRA_REGISTERS_AT_END_V98`).
-3. **Exhaustive `97`-Op V1 Instruction Selection & Pooling (`src/isel/`, `src/pool.rs`, `src/module_lower.rs`)**: Selects V1 opcodes across all `97` `erek_ir::Op` variants (`0` wildcards), emits `ShapeTable` + `SLD` buffers, `UIntSwitchImm` / `StringSwitchImm`, `0xFF` uncached IC indices, CJS/Metro module tables, and `v99` `HbcDebugInfo`.
+3. **Exhaustive V1 Instruction Selection & Pooling (`src/lower/isel/`, `src/lower/pool.rs`, `src/lower/module_lower.rs`)**: Selects V1 opcodes across all dynamic `erek_ir::Op` variants (`0` wildcards, rejecting `Dialect::StaticArkTS` ops explicitly with `LowerError::StaticArkTsOp`), emits `ShapeTable` + `SLD` buffers, `UIntSwitchImm` / `StringSwitchImm`, `0xFF` uncached IC indices, CJS/Metro module tables, and `v99` `HbcDebugInfo`.

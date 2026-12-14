@@ -1,0 +1,327 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    name: Verify Tag, Versions & Crates Packaging
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify version parity across Cargo.toml, pyproject.toml & git tag
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          root_cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_ver = root_cargo["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", ws_ver):
+              sys.exit(f"invalid semver in Cargo.toml: {ws_ver!r}")
+
+          for dep_name, spec in root_cargo["workspace"]["dependencies"].items():
+              if dep_name == "erek" or dep_name.startswith("erek-"):
+                  dep_ver = spec.get("version")
+                  if dep_ver != ws_ver:
+                      sys.exit(f"workspace dependency {dep_name} version {dep_ver!r} != {ws_ver!r}")
+
+          py_cargo = tomllib.loads(pathlib.Path("bindings/erek-py/Cargo.toml").read_text(encoding="utf-8"))
+          if py_cargo["package"]["version"] != ws_ver:
+              sys.exit(f"bindings/erek-py/Cargo.toml version {py_cargo['package']['version']!r} != {ws_ver!r}")
+
+          oracle_cargo = tomllib.loads(pathlib.Path("oracles/abc-cpp/Cargo.toml").read_text(encoding="utf-8"))
+          if oracle_cargo["workspace"]["package"]["version"] != ws_ver:
+              sys.exit(f"oracles/abc-cpp/Cargo.toml version {oracle_cargo['workspace']['package']['version']!r} != {ws_ver!r}")
+
+          pyproject = tomllib.loads(pathlib.Path("bindings/erek-py/pyproject.toml").read_text(encoding="utf-8"))
+          expected_pep440 = (
+              ws_ver.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc")
+          )
+          if pyproject["project"]["version"] != expected_pep440:
+              sys.exit(
+                  f"bindings/erek-py/pyproject.toml version {pyproject['project']['version']!r} != {expected_pep440!r}"
+              )
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              expected_tag = f"v{ws_ver}"
+              if ref_name != expected_tag:
+                  sys.exit(f"tag {ref_name!r} does not match Cargo.toml version ({expected_tag!r})")
+              tag = ref_name
+          else:
+              tag = f"v{ws_ver}"
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"version={ws_ver}\n")
+              fh.write(f"tag={tag}\n")
+          print(f"Verified release metadata: version={ws_ver}, tag={tag}")
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/vendor-gen.py verify
+      - name: Verify crates.io packaging across all 13 publishable library crates
+        run: |
+          cargo package --locked --no-verify \
+            -p erek-pkg -p erek-abc -p erek-hbc -p erek-ir \
+            -p erek-abc-ir -p erek-hbc-ir -p erek-opt -p erek-decompile \
+            -p erek-analysis -p erek-taint -p erek-model-ohos -p erek-model-rn \
+            -p erek
+
+  cli-dist:
+    name: Build CLI (${{ matrix.target }})
+    needs: [verify-version]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build erek-cli with [profile.dist] (fat-LTO, mimalloc)
+        run: cargo build --profile dist -p erek-cli --locked --target ${{ matrix.target }}
+      - name: Smoke-test & package CLI archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.verify-version.outputs.version }}"
+          TAG="${{ needs.verify-version.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          BIN="target/${TARGET}/dist/erek"
+
+          GOT_VER="$("$BIN" --version | tr -d '\r')"
+          if [ "$GOT_VER" != "erek ${VER}" ]; then
+            echo "unexpected erek --version output: ${GOT_VER} (expected: erek ${VER})" >&2
+            exit 1
+          fi
+
+          STAGE="erek-${TAG}-${TARGET}"
+          mkdir -p "dist-stage/${STAGE}" dist-out
+          cp "$BIN" "dist-stage/${STAGE}/erek"
+          chmod 0755 "dist-stage/${STAGE}/erek"
+          cp LICENSE README.md "dist-stage/${STAGE}/"
+          tar -C dist-stage -czf "dist-out/${STAGE}.tar.gz" "${STAGE}"
+      - name: Smoke-test & package CLI archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.verify-version.outputs.version }}"
+          $tag = "${{ needs.verify-version.outputs.tag }}"
+          $target = "${{ matrix.target }}"
+          $bin = "target/$target/dist/erek.exe"
+
+          $gotVer = (& $bin --version).Trim()
+          if ($gotVer -ne "erek $ver") {
+            throw "unexpected erek --version output: '$gotVer' (expected 'erek $ver')"
+          }
+
+          $stage = "erek-$tag-$target"
+          New-Item -ItemType Directory -Force -Path "dist-stage/$stage" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist-out" | Out-Null
+          Copy-Item $bin "dist-stage/$stage/erek.exe"
+          Copy-Item LICENSE "dist-stage/$stage/LICENSE"
+          Copy-Item README.md "dist-stage/$stage/README.md"
+          Compress-Archive -Path "dist-stage/$stage" -DestinationPath "dist-out/$stage.zip" -Force
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist-out/*
+          if-no-files-found: error
+
+  python-wheels:
+    name: Build Python Wheel (${{ matrix.label }})
+    needs: [verify-version]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: linux-x86_64
+            kind: linux
+            maturin_target: x86_64-unknown-linux-gnu
+            py_arch: x64
+          - os: ubuntu-22.04-arm
+            label: linux-aarch64
+            kind: linux
+            maturin_target: aarch64-unknown-linux-gnu
+            py_arch: arm64
+          - os: macos-latest
+            label: macos-aarch64
+            kind: macos
+            maturin_target: aarch64-apple-darwin
+            py_arch: arm64
+          - os: macos-15-intel
+            label: macos-x86_64
+            kind: macos
+            maturin_target: x86_64-apple-darwin
+            py_arch: x64
+          - os: windows-2022
+            label: windows-x64
+            kind: windows
+            maturin_target: x86_64-pc-windows-msvc
+            py_arch: x64
+          - os: windows-11-arm
+            label: windows-arm64
+            kind: windows
+            maturin_target: aarch64-pc-windows-msvc
+            py_arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build manylinux_2_28 abi3-py39 wheel (Linux)
+        if: matrix.kind == 'linux'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.maturin_target }}
+          manylinux: 2_28
+          rust-toolchain: stable
+          command: build
+          args: --release --locked --manifest-path bindings/erek-py/Cargo.toml --out dist-wheels
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.kind != 'linux'
+        with:
+          targets: ${{ matrix.maturin_target }}
+      - uses: actions/setup-python@v6
+        if: matrix.kind != 'linux'
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.py_arch }}
+      - name: Build native abi3-py39 wheel (macOS)
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip maturin
+          python3 -m maturin build --release --locked \
+            --target "${{ matrix.maturin_target }}" \
+            --manifest-path bindings/erek-py/Cargo.toml \
+            --out dist-wheels
+      - name: Build native abi3-py39 wheel (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade pip maturin
+          python -m maturin build --release --locked `
+            --target "${{ matrix.maturin_target }}" `
+            --manifest-path bindings/erek-py/Cargo.toml `
+            --out dist-wheels
+      - name: Smoke-test built wheel with pytest (Linux & macOS)
+        if: matrix.kind != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .erek-wheel-venv
+          .erek-wheel-venv/bin/pip install --upgrade pip pytest dist-wheels/erek-*.whl
+          .erek-wheel-venv/bin/pytest -v bindings/erek-py/tests/test_erek_py.py
+      - name: Smoke-test built wheel with pytest (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arch = (python -c "import platform; print(platform.machine().lower())").Trim()
+          if ("${{ matrix.label }}" -eq "windows-arm64" -and $arch -ne "arm64") {
+            $whl = Get-ChildItem dist-wheels/erek-*-cp39-abi3-win_arm64.whl
+            if (-not $whl) { throw "missing win_arm64 wheel" }
+            Write-Host "Verified wheel artifact: $($whl.Name)"
+          } else {
+            python -m venv .erek-wheel-venv
+            .\.erek-wheel-venv\Scripts\pip install --upgrade pip pytest (Get-Item dist-wheels/erek-*.whl).FullName
+            .\.erek-wheel-venv\Scripts\pytest -v bindings/erek-py/tests/test_erek_py.py
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.label }}
+          path: dist-wheels/erek-*.whl
+          if-no-files-found: error
+
+  github-release:
+    name: Assemble Checksums & Publish GitHub Release
+    needs: [verify-version, cli-dist, python-wheels]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: release-incoming
+          pattern: '*'
+          merge-multiple: false
+      - name: Consolidate release assets & generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find release-incoming -type f \( -name 'erek-*.tar.gz' -o -name 'erek-*.zip' -o -name 'erek-*.whl' \) -exec cp -v {} release-assets/ \;
+
+          CLI_COUNT=$(find release-assets -maxdepth 1 -type f \( -name 'erek-*.tar.gz' -o -name 'erek-*.zip' \) | wc -l)
+          WHL_COUNT=$(find release-assets -maxdepth 1 -type f -name 'erek-*.whl' | wc -l)
+          if [ "$CLI_COUNT" -ne 6 ]; then
+            echo "expected 6 CLI archives, got ${CLI_COUNT}" >&2
+            exit 1
+          fi
+          if [ "$WHL_COUNT" -ne 6 ]; then
+            echo "expected 6 Python abi3 wheels, got ${WHL_COUNT}" >&2
+            exit 1
+          fi
+
+          (
+            cd release-assets
+            LC_ALL=C ls -1 erek-* | xargs sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ needs.verify-version.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: EREK ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
