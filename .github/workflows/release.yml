@@ -242,32 +242,39 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python -m pip install --upgrade pip maturin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m maturin build --release --locked `
             --target "${{ matrix.maturin_target }}" `
             --manifest-path bindings/erek-py/Cargo.toml `
             --out dist-wheels
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test built wheel with pytest (Linux & macOS)
         if: matrix.kind != 'windows'
         shell: bash
         run: |
           set -euo pipefail
           python3 -m venv .erek-wheel-venv
-          .erek-wheel-venv/bin/pip install --upgrade pip pytest dist-wheels/erek-*.whl
-          .erek-wheel-venv/bin/pytest -v bindings/erek-py/tests/test_erek_py.py
+          .erek-wheel-venv/bin/python -m pip install pytest dist-wheels/erek-*.whl
+          .erek-wheel-venv/bin/python -m pytest -v bindings/erek-py/tests/test_erek_py.py
       - name: Smoke-test built wheel with pytest (Windows)
         if: matrix.kind == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $arch = (python -c "import platform; print(platform.machine().lower())").Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ matrix.label }}" -eq "windows-arm64" -and $arch -ne "arm64") {
             $whl = Get-ChildItem dist-wheels/erek-*-cp39-abi3-win_arm64.whl
             if (-not $whl) { throw "missing win_arm64 wheel" }
             Write-Host "Verified wheel artifact: $($whl.Name)"
           } else {
             python -m venv .erek-wheel-venv
-            .\.erek-wheel-venv\Scripts\pip install --upgrade pip pytest (Get-Item dist-wheels/erek-*.whl).FullName
-            .\.erek-wheel-venv\Scripts\pytest -v bindings/erek-py/tests/test_erek_py.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $whlPath = (Get-Item dist-wheels/erek-*.whl).FullName
+            .\.erek-wheel-venv\Scripts\python.exe -m pip install pytest $whlPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            .\.erek-wheel-venv\Scripts\python.exe -m pytest -v bindings/erek-py/tests/test_erek_py.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - uses: actions/upload-artifact@v7
         with:
