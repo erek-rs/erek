@@ -104,18 +104,32 @@ pub const DEFAULT_VERSION: Version = Version::new(24, 0, 0, 0);
 /// (mirrors the emitter's constant).
 const LAST_HEADER_LITERAL_VERSION: Version = Version::new(12, 0, 6, 0);
 
-/// Parse pandasm text into a [`File`] model, assuming [`DEFAULT_VERSION`].
+/// Parse pandasm text into a [`File`] model.
 ///
-/// The text carries no file version; callers that know it (e.g. from the
-/// input's provenance) should use [`parse_file_with_version`] — the version
-/// selects the literal-table layout (≤12.0.6.0 header table vs 13.x/24.x
-/// collector) and whether method protos carry types.
+/// Automatically targets static ArkTS 1.2 (`Version::new(0, 1, 0, 7)`,
+/// [`crate::FileType::Static`]) when the input declares `.language eTS`, or
+/// assumes [`DEFAULT_VERSION`] (`24.0.0.0`, dynamic) otherwise.
 pub fn parse_file(text: &[u8]) -> Result<File, ParseError> {
+    if let Some((_, b"eTS")) = super::static_parse::peek_language_directive(text) {
+        let [maj, min, pat, bld] = crate::isa::STATIC_VERSION_BYTES;
+        return super::static_parse::parse_static_file(text, Version::new(maj, min, pat, bld));
+    }
     parse_file_with_version(text, DEFAULT_VERSION)
 }
 
 /// [`parse_file`] with an explicit target file version.
 pub fn parse_file_with_version(text: &[u8], version: Version) -> Result<File, ParseError> {
+    if crate::Dialect::is_static_version(version) {
+        return super::static_parse::parse_static_file(text, version);
+    }
+    if let Some((line, b"eTS")) = super::static_parse::peek_language_directive(text) {
+        return Err(ParseError {
+            line,
+            message: format!(
+                "`.language eTS` requires a static .abc version (`0.0.0.6`..=`0.1.0.7`), got `{version}`"
+            ),
+        });
+    }
     Parser::new(version).run(text)
 }
 

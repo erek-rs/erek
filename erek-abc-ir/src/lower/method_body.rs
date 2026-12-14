@@ -91,6 +91,11 @@ pub fn lower_module_bodies(
     file: &File,
     options: LowerOptions,
 ) -> Result<Vec<Option<MethodBody>>, LowerError> {
+    if module.dialect == erek_ir::Dialect::StaticArkTS {
+        return crate::lower::static_lower::container::lower_static_module_bodies(
+            module, file, options,
+        );
+    }
     crate::lower::reject_static_dialect_module(module)?;
     if file.dialect() == Some(erek_abc::Dialect::Static) {
         return Err(LowerError::UnsupportedInstruction {

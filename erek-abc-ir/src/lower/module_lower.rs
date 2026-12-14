@@ -36,9 +36,10 @@ use erek_ir::{
 };
 use rayon::prelude::*;
 
-use self::materialize::Materializer;
+pub(crate) use self::materialize::Materializer;
+pub(crate) use self::metadata::build_annotations;
 use self::metadata::{
-    build_annotations, build_field_shell, build_method_shell, build_module_data, is_external_class,
+    build_field_shell, build_method_shell, build_module_data, is_external_class,
     modifiers_to_access_flags, source_lang_to_file, ty_to_file,
 };
 use crate::lower::layout::LayoutResult;
@@ -82,6 +83,11 @@ pub fn rewrite_file_owned(
     base_file: File,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    if module.dialect == Dialect::StaticArkTS {
+        return crate::lower::static_lower::container::rewrite_static_file_owned(
+            module, base_file, options,
+        );
+    }
     crate::lower::reject_static_dialect_module(module)?;
     if base_file.dialect() == Some(erek_abc::Dialect::Static) {
         return Err(LowerError::UnsupportedInstruction {
@@ -706,6 +712,11 @@ pub fn lower_module_with_options(
     version: Version,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    if module.dialect == Dialect::StaticArkTS {
+        return crate::lower::static_lower::container::lower_static_module_with_options(
+            module, version, options,
+        );
+    }
     crate::lower::reject_static_dialect_module(module)?;
     if erek_abc::Dialect::is_static_version(version) {
         return Err(LowerError::UnsupportedInstruction {
@@ -1286,7 +1297,7 @@ fn finalize_method_debug(
 
 /// Partition `0..module.functions.len()` into contiguous batches bounded by
 /// `MAX_LOWER_BATCH_FUNCS` and `MAX_LOWER_BATCH_INSTS` (`#84`).
-fn build_lower_batches(module: &Module) -> Vec<Range<usize>> {
+pub(crate) fn build_lower_batches(module: &Module) -> Vec<Range<usize>> {
     let total = module.functions.len();
     if total == 0 {
         return Vec::new();
@@ -1340,7 +1351,7 @@ fn lower_batch_parallel(
         .collect()
 }
 
-fn compute_func_method_indices(
+pub(crate) fn compute_func_method_indices(
     classes: &BTreeMap<StringId, Class>,
     func_slots: &[(StringId, usize)],
 ) -> Vec<MethodIdx> {
@@ -1356,7 +1367,7 @@ fn compute_func_method_indices(
         .collect()
 }
 
-fn compute_field_indices(
+pub(crate) fn compute_field_indices(
     classes: &BTreeMap<StringId, Class>,
     field_slots: &[Vec<(StringId, usize)>],
 ) -> Vec<Vec<FieldIdx>> {
@@ -1377,7 +1388,7 @@ fn compute_field_indices(
         .collect()
 }
 
-fn remap_existing_method_indices(
+pub(crate) fn remap_existing_method_indices(
     file: &mut File,
     base_method_count: usize,
     func_to_method_idx: &[MethodIdx],
@@ -1413,12 +1424,19 @@ fn remap_existing_method_indices(
                         remap(midx);
                     }
                 }
+                if let erek_abc::MethodCode::Static(smc) = &mut body.code {
+                    for entity in smc.entities.values_mut() {
+                        if let erek_abc::StaticEntityRef::Method(midx) = entity {
+                            remap(midx);
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-fn remap_existing_field_indices(file: &mut File, base_field_locs: &[(StringId, usize)]) {
+pub(crate) fn remap_existing_field_indices(file: &mut File, base_field_locs: &[(StringId, usize)]) {
     if base_field_locs.is_empty() {
         return;
     }
@@ -1458,6 +1476,15 @@ fn remap_existing_field_indices(file: &mut File, base_field_locs: &[(StringId, u
                 for param_anns in bucket {
                     for ann in param_anns {
                         remap_ann_slice_fields(&mut ann.elements, &remap_f);
+                    }
+                }
+            }
+            if let Some(body) = &mut m.body
+                && let erek_abc::MethodCode::Static(smc) = &mut body.code
+            {
+                for entity in smc.entities.values_mut() {
+                    if let erek_abc::StaticEntityRef::Field(fidx) = entity {
+                        remap_f(fidx);
                     }
                 }
             }
@@ -1553,7 +1580,7 @@ fn remap_ann_slice(elems: &mut [AnnotationElem], remap: &impl Fn(&mut MethodIdx)
 }
 
 #[inline]
-const fn is_literal_array_field_const(c: &Const) -> bool {
+pub(crate) const fn is_literal_array_field_const(c: &Const) -> bool {
     matches!(
         c,
         Const::ArrayLiteral(_) | Const::TypedArrayLiteral { .. } | Const::LiteralBufferRef(_)
@@ -1561,7 +1588,7 @@ const fn is_literal_array_field_const(c: &Const) -> bool {
 }
 
 #[inline]
-fn is_array_ref_field_type(field_type: Type, strings: &StringPool) -> bool {
+pub(crate) fn is_array_ref_field_type(field_type: Type, strings: &StringPool) -> bool {
     match field_type {
         Type::Reference(type_sid) => strings
             .raw_mutf8(type_sid)
@@ -1571,7 +1598,7 @@ fn is_array_ref_field_type(field_type: Type, strings: &StringPool) -> bool {
     }
 }
 
-fn intern_sym(
+pub(crate) fn intern_sym(
     sym_table: &erek_ir::SymbolTable,
     pool: &mut StringPool,
     sym: Sym,

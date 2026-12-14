@@ -4,6 +4,7 @@
 
 mod builder;
 mod container;
+mod static_encode;
 
 pub use builder::{
     AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, AnnotationHandle, Builder,
@@ -113,7 +114,13 @@ pub fn encode(file: &File) -> Result<Vec<u8>, Error> {
 
 /// Encode a decoded [`File`] back to ABC bytes with explicit [`EncodeOptions`].
 pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8>, Error> {
-    if file.dialect() == Some(crate::Dialect::Static) {
+    if file.dialect() == Some(crate::Dialect::Static)
+        || (file.file_type == crate::FileType::Static
+            && crate::Dialect::is_static_version(file.version))
+    {
+        return static_encode::encode_static_file(file, options);
+    }
+    if file.file_type == crate::FileType::Static {
         return Err(Error::UnsupportedOutputVersion(file.version));
     }
     if file.file_type != crate::FileType::Dynamic {
@@ -690,7 +697,7 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
 /// annotation-embedded literal array (`CodeRelocation` with site/owner
 /// context) BEFORE any bytes are emitted, using an explicit iterative
 /// workstack.
-fn validate_annotation_arrays(file: &File) -> Result<(), Error> {
+pub(super) fn validate_annotation_arrays(file: &File) -> Result<(), Error> {
     fn annotations(a: &Annotations) -> impl Iterator<Item = &Annotation> {
         a.compile_time
             .iter()
@@ -874,7 +881,7 @@ fn validate_annotation_arrays(file: &File) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_literal_array_graph(literal_arrays: &[LiteralArray]) -> Result<(), Error> {
+pub(super) fn validate_literal_array_graph(literal_arrays: &[LiteralArray]) -> Result<(), Error> {
     let len = literal_arrays.len();
     for la in literal_arrays {
         for item in &la.values {

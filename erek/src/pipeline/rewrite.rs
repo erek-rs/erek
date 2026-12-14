@@ -118,13 +118,6 @@ fn rewrite_core(
     let t_dec = timings.then(Instant::now);
     let file = erek_abc::decode_lazy(abc_in)
         .map_err(|e| ErekError::processing(format!("{}: decode failed: {e}", ctx())))?;
-    if file.dialect() == Some(erek_abc::Dialect::Static) {
-        return Err(ErekError::processing(format!(
-            "{}: ArkTS 1.2 static_core (.abc {}) is read-only (info/dis/decompile/analyze/taint) in Phase A; bytecode rewriting is not enabled for Dialect::Static",
-            ctx(),
-            file.version
-        )));
-    }
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
             label: name.clone(),
@@ -173,6 +166,12 @@ fn rewrite_core(
     } else {
         Vec::new()
     };
+    let before_static_sigs: Vec<StaticMethodBodySig> =
+        if opts.check && file.dialect() == Some(erek_abc::Dialect::Static) {
+            collect_static_method_body_sigs(&file, false)
+        } else {
+            Vec::new()
+        };
     let lowered = ir.functions.iter().filter(|f| !f.blocks.is_empty()).count();
 
     let rewritten_file = erek_abc_ir::lower::rewrite_file_owned(&ir, file, LowerOptions::default())
@@ -190,7 +189,13 @@ fn rewrite_core(
     drop(rewritten_file);
 
     let output_instructions = if opts.check {
-        check_emitted(&ctx, &abc, methods, &before_body_tags)?
+        check_emitted_with_static_sigs(
+            &ctx,
+            &abc,
+            methods,
+            &before_body_tags,
+            Some(&before_static_sigs),
+        )?
     } else {
         unchecked_output_instructions
     };
@@ -399,11 +404,60 @@ fn check_or_count_emitted_hbc(
     Ok(out_instructions)
 }
 
+type StaticMethodBodySig = (Box<[u8]>, Box<[u8]>, bool, usize, &'static str);
+
+fn collect_static_method_body_sigs(
+    file: &File,
+    skip_synth_byname: bool,
+) -> Vec<StaticMethodBodySig> {
+    let mut sigs = Vec::new();
+    for (&cls_sid, cls) in &file.classes {
+        let cls_bytes = file
+            .strings
+            .to_mutf8_bytes(cls_sid)
+            .unwrap_or_default()
+            .into_owned();
+        if skip_synth_byname && cls_bytes.as_slice() == b"L%%erek_byname;" {
+            continue;
+        }
+        let cls_box = cls_bytes.into_boxed_slice();
+        for m in &cls.methods {
+            let m_box = file
+                .strings
+                .to_mutf8_bytes(m.name)
+                .unwrap_or_default()
+                .into_owned()
+                .into_boxed_slice();
+            let is_static = m.access_flags.contains(erek_abc::AccessFlags::STATIC);
+            sigs.push((
+                cls_box.clone(),
+                m_box,
+                is_static,
+                m.arg_types.len(),
+                body_state(&m.body),
+            ));
+        }
+    }
+    sigs.sort_unstable();
+    sigs
+}
+
+#[cfg(test)]
 fn check_emitted(
     ctx: &dyn Fn() -> String,
     abc: &[u8],
     expected_methods: usize,
     before_body_tags: &[&'static str],
+) -> Result<usize> {
+    check_emitted_with_static_sigs(ctx, abc, expected_methods, before_body_tags, None)
+}
+
+fn check_emitted_with_static_sigs(
+    ctx: &dyn Fn() -> String,
+    abc: &[u8],
+    expected_methods: usize,
+    before_body_tags: &[&'static str],
+    before_static_sigs: Option<&[StaticMethodBodySig]>,
 ) -> Result<usize> {
     let redecoded = erek_abc::decode_lazy(Arc::from(abc)).map_err(|e| {
         ErekError::processing(format!(
@@ -412,19 +466,43 @@ fn check_emitted(
         ))
     })?;
     let (out_methods, out_instructions) = shape(&redecoded);
-    if out_methods != expected_methods {
-        return Err(ErekError::processing(format!(
-            "{}: --check: method count changed {expected_methods} -> {out_methods}",
-            ctx()
-        )));
-    }
-    for (&before_tag, (_, after)) in before_body_tags.iter().zip(redecoded.all_methods()) {
-        let after_tag = body_state(&after.body);
-        if before_tag != after_tag {
+    if redecoded.dialect() == Some(erek_abc::Dialect::Static) {
+        let has_synth_byname = redecoded.class_by_str("L%%erek_byname;").is_some();
+        let count_ok = if has_synth_byname {
+            out_methods >= expected_methods
+        } else {
+            out_methods == expected_methods
+        };
+        if !count_ok {
             return Err(ErekError::processing(format!(
-                "{}: --check: method body presence changed ({before_tag} -> {after_tag})",
-                ctx(),
+                "{}: --check: method count changed {expected_methods} -> {out_methods}",
+                ctx()
             )));
+        }
+        if let Some(before_sigs) = before_static_sigs {
+            let after_sigs = collect_static_method_body_sigs(&redecoded, has_synth_byname);
+            if before_sigs != after_sigs.as_slice() {
+                return Err(ErekError::processing(format!(
+                    "{}: --check: per-method body presence changed on static container",
+                    ctx(),
+                )));
+            }
+        }
+    } else {
+        if out_methods != expected_methods {
+            return Err(ErekError::processing(format!(
+                "{}: --check: method count changed {expected_methods} -> {out_methods}",
+                ctx()
+            )));
+        }
+        for (&before_tag, (_, after)) in before_body_tags.iter().zip(redecoded.all_methods()) {
+            let after_tag = body_state(&after.body);
+            if before_tag != after_tag {
+                return Err(ErekError::processing(format!(
+                    "{}: --check: method body presence changed ({before_tag} -> {after_tag})",
+                    ctx(),
+                )));
+            }
         }
     }
     let relifted = erek_abc_ir::lift::lift_file(&redecoded).map_err(|e| {
@@ -457,8 +535,30 @@ fn output_ext(kind: erek_pkg::BytecodeKind) -> &'static str {
     if kind.is_hbc() { "hbc" } else { "abc" }
 }
 
+fn validate_rel_module_output_path(out_dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let rel = format!("{name}.{ext}");
+    let rel_path = Path::new(&rel);
+    if rel_path.as_os_str().is_empty() {
+        return Err(ErekError::processing("empty module output name"));
+    }
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ErekError::processing(format!(
+                    "unsafe module output name {name:?}"
+                )));
+            }
+        }
+    }
+    Ok(out_dir.join(rel_path))
+}
+
 fn preflight_check_rewrite_batch(modules: &[InputModule]) -> Result<()> {
     for m in modules {
+        let _ = validate_rel_module_output_path(Path::new("."), &m.name, output_ext(m.kind))?;
         if m.kind == erek_pkg::BytecodeKind::HbcDelta
             || erek_pkg::detect_bytecode_kind(&m.abc) == Some(erek_pkg::BytecodeKind::HbcDelta)
         {
@@ -471,9 +571,9 @@ fn preflight_check_rewrite_batch(modules: &[InputModule]) -> Result<()> {
             && let Some(v) = erek_pkg::peek_abc_version(&m.abc)
         {
             let ver = erek_abc::Version::new(v[0], v[1], v[2], v[3]);
-            if erek_abc::Dialect::is_static_version(ver) {
+            if ver == erek_abc::Version::new(0, 0, 0, 5) {
                 return Err(ErekError::processing(format!(
-                    "rewrite {} ({}): ArkTS 1.2 static_core (.abc {ver}) is read-only (info/dis/decompile/analyze/taint) in Phase A; bytecode rewriting is not enabled for Dialect::Static",
+                    "rewrite {} ({}): decode failed: pre-0.0.0.6 static ArkTS 1.2 container ({ver}) is unsupported; minimum supported static .abc version is 0.0.0.6",
                     m.name, m.provenance
                 )));
             }
@@ -499,7 +599,15 @@ pub fn write_all(
     for m in modules {
         let out = rewrite(m, opts)?;
         let ext = output_ext(out.kind);
-        let path = out_dir.join(format!("{}.{ext}", m.name));
+        let path = validate_rel_module_output_path(out_dir, &m.name, ext)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ErekError::processing(format!(
+                    "cannot create output directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
         std::fs::write(&path, &out.abc)
             .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
         written.push((m.name.clone(), path, out.abc.len()));
@@ -525,7 +633,15 @@ pub fn write_all_owned(
     for m in modules {
         let out = rewrite_owned(m, opts, observer)?;
         let ext = output_ext(out.kind);
-        let path = out_dir.join(format!("{}.{ext}", out.name));
+        let path = validate_rel_module_output_path(out_dir, &out.name, ext)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ErekError::processing(format!(
+                    "cannot create output directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
         std::fs::write(&path, &out.abc)
             .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
         let size = out.abc.len();
@@ -765,7 +881,108 @@ mod tests {
     }
 
     #[test]
-    fn write_all_rejects_hybrid_dynamic_and_static_batch_atomically_before_creating_out_dir() {
+    fn write_all_rewrites_hybrid_dynamic_and_static_batch_with_opt_and_check() {
+        use crate::observer::NoopObserver;
+        use erek_abc::isa::{Bytecode, Imm, Reg, StaticBytecode};
+        use erek_abc::static_builder::StaticType;
+        use erek_abc::{AccessFlags, Builder, StaticAbcBuilder, Type};
+
+        let mut dyn_b = Builder::new();
+        dyn_b.set_api(12, "");
+        let dyn_cls = dyn_b.add_global_class();
+        let dyn_proto = dyn_b.create_proto(Type::Void, &[]);
+        let (dyn_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        dyn_b.class_add_method(
+            dyn_cls,
+            "func_main_0",
+            dyn_proto,
+            AccessFlags::STATIC,
+            &dyn_code,
+            1,
+            3,
+        );
+        dyn_b.deduplicate();
+        let dyn_abc = dyn_b.finalize().unwrap();
+
+        let mut st_b = StaticAbcBuilder::new();
+        let st_cls = st_b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+        let st_proto = st_b.add_proto(StaticType::I32, &[]);
+        let st_m = st_b.add_method(
+            st_cls,
+            "compute",
+            st_proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        st_b.method_set_body(
+            st_m,
+            1,
+            0,
+            &[
+                StaticBytecode::Movi(Reg(0), Imm(19)),
+                StaticBytecode::Ldai(Imm(23)),
+                StaticBytecode::Add2(Reg(0)),
+                StaticBytecode::Return,
+            ],
+        )
+        .unwrap();
+        let st_abc = st_b.finalize().unwrap();
+
+        let modules = vec![
+            InputModule {
+                name: "ets/modules".to_string(),
+                kind: erek_pkg::BytecodeKind::Abc,
+                abc: Arc::from(dyn_abc),
+                module_json: None,
+                provenance: "hybrid.hap:ets/modules.abc".to_string(),
+            },
+            InputModule {
+                name: "ets/modules_static".to_string(),
+                kind: erek_pkg::BytecodeKind::Abc,
+                abc: Arc::from(st_abc),
+                module_json: None,
+                provenance: "hybrid.hap:ets/modules_static.abc".to_string(),
+            },
+        ];
+
+        let opts = RewriteOptions {
+            optimize: true,
+            check: true,
+        };
+        let out_dir = std::env::temp_dir().join(format!(
+            "erek_rewrite_hybrid_phase_b_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let written = write_all(&modules, &out_dir, opts).expect("hybrid write_all must succeed");
+        assert_eq!(written.len(), 2);
+        assert!(out_dir.join("ets/modules.abc").is_file());
+        let rewritten_static = std::fs::read(out_dir.join("ets/modules_static.abc")).unwrap();
+        let dec_static = erek_abc::decode(&rewritten_static).unwrap();
+        assert_eq!(dec_static.dialect(), Some(erek_abc::Dialect::Static));
+        let (_, m_after) = dec_static.all_methods().next().unwrap();
+        let insns_after = m_after.body.as_ref().unwrap().static_bytecodes();
+        assert!(
+            insns_after.iter().any(|bc| matches!(
+                bc,
+                StaticBytecode::Ldai(Imm(42)) | StaticBytecode::Movi(_, Imm(42))
+            )),
+            "expected folded constant 42 in optimized static method, got {insns_after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let written_owned = write_all_owned(modules, &out_dir, opts, &mut NoopObserver)
+            .expect("hybrid write_all_owned must succeed");
+        assert_eq!(written_owned.len(), 2);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn write_all_rejects_pre_0_0_0_6_static_batch_atomically_before_creating_out_dir() {
         use crate::observer::NoopObserver;
         use erek_abc::isa::{Bytecode, StaticBytecode};
         use erek_abc::static_builder::StaticType;
@@ -799,7 +1016,8 @@ mod tests {
         );
         st_b.method_set_body(st_m, 0, 0, &[StaticBytecode::ReturnVoid])
             .unwrap();
-        let st_abc = st_b.finalize().unwrap();
+        let mut st_0_0_0_5 = st_b.finalize().unwrap();
+        st_0_0_0_5[12..16].copy_from_slice(&[0, 0, 0, 5]);
 
         let modules = vec![
             InputModule {
@@ -812,14 +1030,14 @@ mod tests {
             InputModule {
                 name: "ets/modules_static".to_string(),
                 kind: erek_pkg::BytecodeKind::Abc,
-                abc: Arc::from(st_abc),
+                abc: Arc::from(st_0_0_0_5),
                 module_json: None,
                 provenance: "hybrid.hap:ets/modules_static.abc".to_string(),
             },
         ];
 
         let out_dir = std::env::temp_dir().join(format!(
-            "erek_rewrite_hybrid_preflight_{}_{}",
+            "erek_rewrite_0_0_0_5_preflight_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -829,12 +1047,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
 
         let err = write_all(&modules, &out_dir, RewriteOptions::default())
-            .expect_err("write_all must preflight-reject hybrid static module");
-        assert!(err.to_string().contains("Phase A") && err.to_string().contains("Dialect::Static"));
-        assert!(
-            !out_dir.exists(),
-            "write_all must not create out_dir or write partial files when preflight rejects batch"
-        );
+            .expect_err("write_all must preflight-reject 0.0.0.5 static module");
+        assert!(err.to_string().contains("0.0.0.5") && err.to_string().contains("0.0.0.6"));
+        assert!(!out_dir.exists());
 
         let err_owned = write_all_owned(
             modules,
@@ -842,14 +1057,10 @@ mod tests {
             RewriteOptions::default(),
             &mut NoopObserver,
         )
-        .expect_err("write_all_owned must preflight-reject hybrid static module");
+        .expect_err("write_all_owned must preflight-reject 0.0.0.5 static module");
         assert!(
-            err_owned.to_string().contains("Phase A")
-                && err_owned.to_string().contains("Dialect::Static")
+            err_owned.to_string().contains("0.0.0.5") && err_owned.to_string().contains("0.0.0.6")
         );
-        assert!(
-            !out_dir.exists(),
-            "write_all_owned must not create out_dir or write partial files when preflight rejects batch"
-        );
+        assert!(!out_dir.exists());
     }
 }

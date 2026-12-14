@@ -538,14 +538,24 @@ fn d4_and_d6_encode_options_and_dialect_gating() {
         encode_with_options(&file, EncodeOptions { verify: false }).expect("unverified encode");
     assert_eq!(verified_bytes, fast_bytes);
 
-    // Static container model is rejected on `encode` with `UnsupportedOutputVersion`.
+    // Static container model at legacy `0.0.0.5` is rejected on `encode` with
+    // `UnsupportedOutputVersion`, while a `0.1.0.7` static container carrying
+    // dynamic `MethodCode::Decoded` bytecodes is rejected cleanly with `Malformed`.
     let mut static_model = file;
     static_model.file_type = FileType::Static;
-    static_model.version = Version::new(0, 1, 0, 7);
+    static_model.version = Version::new(0, 0, 0, 5);
     assert_eq!(static_model.dialect(), Some(Dialect::Static));
     assert!(matches!(
         encode(&static_model),
-        Err(Error::UnsupportedOutputVersion(v)) if v == Version::new(0, 1, 0, 7)
+        Err(Error::UnsupportedOutputVersion(v)) if v == Version::new(0, 0, 0, 5)
+    ));
+    static_model.version = Version::new(0, 1, 0, 7);
+    assert!(matches!(
+        encode(&static_model),
+        Err(Error::Malformed {
+            field: "method_body",
+            ..
+        })
     ));
 
     // Patching `0.1.0.7` onto a 60-byte dynamic `.abc` buffer MUST NOT fall back

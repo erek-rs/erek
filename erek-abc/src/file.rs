@@ -268,6 +268,7 @@ struct RawHeader {
     file_size: u32,
     foreign_off: u32,
     foreign_size: u32,
+    quickened_flag: u32,
     num_classes: u32,
     class_idx_off: u32,
     export_raw_size: u32,
@@ -333,6 +334,7 @@ fn parse_and_validate_layout(
     let foreign_size = read_u32_at(raw, 24).unwrap_or(0);
 
     let (
+        quickened_flag,
         num_classes,
         class_idx_off,
         export_raw_size,
@@ -345,6 +347,7 @@ fn parse_and_validate_layout(
         index_section_off,
     ) = match header_size {
         BASE_HEADER_SIZE => (
+            0,
             read_u32_at(raw, 28).unwrap_or(0),
             read_u32_at(raw, 32).unwrap_or(0),
             0,
@@ -357,6 +360,7 @@ fn parse_and_validate_layout(
             read_u32_at(raw, 56).unwrap_or(0),
         ),
         STATIC_V5_HEADER_SIZE => (
+            read_u32_at(raw, 28).unwrap_or(0),
             read_u32_at(raw, 32).unwrap_or(0),
             read_u32_at(raw, 36).unwrap_or(0),
             0,
@@ -369,6 +373,7 @@ fn parse_and_validate_layout(
             read_u32_at(raw, 60).unwrap_or(0),
         ),
         STATIC_V6_V7_HEADER_SIZE => (
+            read_u32_at(raw, 28).unwrap_or(0),
             read_u32_at(raw, 32).unwrap_or(0),
             read_u32_at(raw, 36).unwrap_or(0),
             read_u32_at(raw, 40).unwrap_or(0),
@@ -474,6 +479,7 @@ fn parse_and_validate_layout(
         file_size,
         foreign_off,
         foreign_size,
+        quickened_flag,
         num_classes,
         class_idx_off,
         export_raw_size,
@@ -636,6 +642,11 @@ impl<'a> AbcReader<'a> {
     #[inline]
     pub fn file_type(&self) -> FileType {
         self.file_type
+    }
+
+    #[inline]
+    pub fn quickened_flag(&self) -> u32 {
+        self.header.quickened_flag
     }
 
     #[inline]

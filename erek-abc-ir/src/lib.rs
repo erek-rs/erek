@@ -15,11 +15,13 @@
 //! - [`lower`] — Format-aware [`erek_ir::Module`] → [`erek_abc::File`] /
 //!   [`erek_abc::MethodBody`] lowerer and rewriter ([`rewrite_file`],
 //!   [`rewrite_file_owned`], [`lower_module`], [`lower_module_with_options`],
-//!   [`lower_function`], [`to_method_body`]): lowers SSA IR back to `.abc`
-//!   bytecodes and container records via Hack–Grund–Goos dominance-tree CSSA
-//!   register allocation ([`erek_ir::regalloc`]), parallel-copy resolution,
-//!   accumulator-as-cache instruction selection, RPO block layout, and `O(1)`
-//!   borrowed byte-keyed entity compaction.
+//!   [`lower_module_bodies`], [`lower_function`], [`lower_static_function`],
+//!   [`to_method_body`]): lowers both [`erek_ir::Dialect::DynamicEcma`] and
+//!   width-typed [`erek_ir::Dialect::StaticArkTS`] (`0.0.0.6`–`0.1.0.7`) SSA IR
+//!   back to `.abc` bytecodes and container records via Hack–Grund–Goos
+//!   dominance-tree CSSA register allocation ([`erek_ir::regalloc`]),
+//!   parallel-copy resolution, accumulator-as-cache instruction selection, RPO
+//!   block layout, and `O(1)` borrowed byte-keyed entity compaction.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -34,7 +36,8 @@ pub use lift::{
 };
 pub use lower::{
     EntityResolver, LayoutResult, LowerError, LowerOptions, LoweredCatchBlock, LoweredTryBlock,
-    RegAlloc, lower_function, lower_function_with_options, lower_module, lower_module_bodies,
-    lower_module_with_options, rebuild_method_debug, rewrite_file, rewrite_file_owned,
+    RegAlloc, StaticLayoutResult, lower_function, lower_function_with_options, lower_module,
+    lower_module_bodies, lower_module_with_options, lower_static_function,
+    lower_static_function_with_options, rebuild_method_debug, rewrite_file, rewrite_file_owned,
     to_method_body,
 };

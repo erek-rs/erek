@@ -5,8 +5,9 @@
 //! conditional constant propagation), [`dce`] (effects-driven aggressive dead
 //! code elimination + `DebugData` sweep + CFG simplification), and [`copyprop`]
 //! (trivial-phi and `Mov`-chain propagation), all backed by the shared ECMA-262
-//! constant-evaluation kernel in [`const_eval`]. [`inline`] provides a guarded
-//! single-callee SSA function inliner on an **opt-in** basis (never run by
+//! and ArkTS 1.2 (`Dialect::StaticArkTS`) constant-evaluation kernel in
+//! [`const_eval`]. [`inline`] provides a guarded single-callee SSA function
+//! inliner for `Dialect::DynamicEcma` on an **opt-in** basis (never run by
 //! [`optimize_module`], preserving function boundaries for callers such as
 //! `erek-decompile`).
 //!
@@ -37,7 +38,11 @@
 //!   primitive scalar constants (`Bool`, `Int8`, `Int32`, `Int64`, `UInt64`,
 //!   `Float32`, `Number`, `String`, `BigInt`, `Null`, `Undefined`) plus
 //!   allocation shapes, and instructions carrying [`erek_ir::Ty::Static`] skip
-//!   dynamic JS `f64` folding (`R3-A11`).
+//!   dynamic JS `f64` folding (`R3-A11`), routing orthogonal
+//!   [`erek_ir::Dialect::StaticArkTS`] operations (`Op::StaticUnary`,
+//!   `Op::StaticBinary`, `Op::StaticCompare`, `Op::StaticCast`,
+//!   `Op::EtsIsNullValue`) through fixed-width two's-complement / IEEE-754
+//!   evaluators that preserve zero-divisor `ArithmeticError` throws (`#137`).
 //! - **Unary, `jeqz`/`jnez`, & bitwise semantics**: `UnOp::BitNot` performs
 //!   32-bit bitwise NOT, `UnOp::LogicalNot` performs boolean negation, and
 //!   [`erek_ir::UnOp::JumpEqz`] / [`erek_ir::UnOp::JumpNez`] match ArkCompiler's

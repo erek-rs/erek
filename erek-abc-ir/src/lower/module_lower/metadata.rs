@@ -254,7 +254,7 @@ pub(super) fn build_field_shell(
     }
 }
 
-pub(super) fn build_annotations(
+pub(crate) fn build_annotations(
     module: &Module,
     anns: &[erek_ir::Annotation],
     class_desc_sids: &[StringId],

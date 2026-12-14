@@ -768,13 +768,22 @@ fn static_arkui_split_modules_ets_paths_cross_file_imports_and_sdk_filtering() {
     assert_eq!(
         rel_paths,
         vec![
+            "entry/src/main/ets/dialogs/Confirm.ets",
             "com/example/components.ets",
             "com/example/pages.ets",
-            "entry/src/main/ets/dialogs/Confirm.ets",
         ]
     );
 
-    let comp_file = &split1.files[0];
+    let dlg_file = &split1.files[0];
+    assert!(
+        dlg_file
+            .text
+            .contains("@CustomDialog\nexport struct ConfirmDialog {\n  build() {\n  }\n}"),
+        "expected BaseCustomDialog subclass to default to @CustomDialog struct:\n{}",
+        dlg_file.text
+    );
+
+    let comp_file = &split1.files[1];
     assert!(
         comp_file
             .text
@@ -784,7 +793,7 @@ fn static_arkui_split_modules_ets_paths_cross_file_imports_and_sdk_filtering() {
     );
     assert!(!comp_file.text.contains("__Options_BadgeCard"));
 
-    let pages_file = &split1.files[1];
+    let pages_file = &split1.files[2];
     assert!(
         pages_file
             .text
@@ -812,15 +821,6 @@ fn static_arkui_split_modules_ets_paths_cross_file_imports_and_sdk_filtering() {
         pages_file.text
     );
     assert!(!pages_file.text.contains("__Options_HomePage"));
-
-    let dlg_file = &split1.files[2];
-    assert!(
-        dlg_file
-            .text
-            .contains("@CustomDialog\nexport struct ConfirmDialog {\n  build() {\n  }\n}"),
-        "expected BaseCustomDialog subclass to default to @CustomDialog struct:\n{}",
-        dlg_file.text
-    );
 }
 
 // ── 3. Slash-Form Static SDK Descriptors on `OhmUrl` ─────────────────────────
@@ -1835,7 +1835,7 @@ fn static_arkui_preserves_non_trampoline_build_and_parameterized_underscore_buil
     let text = &dec.text;
 
     assert!(
-        text.contains("export struct WrappedBuildCard {\n  _build(): void {\n    Column.pop();\n  }\n  build() {\n    Column.create();\n    this._build();\n  }\n}"),
+        text.contains("export struct WrappedBuildCard {\n  build() {\n    Column.create();\n    this._build();\n  }\n  _build(): void {\n    Column.pop();\n  }\n}"),
         "non-trampoline `build()` must keep both `build()` statements and `_build(): void`:\n{text}"
     );
     assert!(

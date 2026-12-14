@@ -131,7 +131,8 @@ pub struct AsmArgs {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
     /// .abc format version to write (a .pa carries no version; defaults to
-    /// the current version, matching upstream ark_asm).
+    /// 24.0.0.0 for dynamic .pa or 0.1.0.7 for static .language eTS .pa,
+    /// matching upstream ark_asm).
     #[arg(long, value_name = "M.m.p.b", value_parser = parse_version)]
     pub version: Option<erek::abc::Version>,
     /// Re-decode the emitted bytes before they leave the process
@@ -162,8 +163,9 @@ fn parse_version(s: &str) -> Result<erek::abc::Version, String> {
 #[derive(Debug, Args)]
 pub struct RewriteArgs {
     /// Input file: bare .abc/.hbc or a container (.hap/.hsp/.app/.hqf/.apk/.aab/.ipa).
-    /// .abc inputs are rewritten in-place onto their container; .hbc inputs (v84–v99)
-    /// are lowered into Hermes V1 v99 bytecode.
+    /// Dynamic (9.0.0.0–24.0.0.0) and static ArkTS 1.2 (0.0.0.6–0.1.0.7) .abc inputs
+    /// are rewritten in-place onto their container; .hbc inputs (v84–v99) are lowered
+    /// into Hermes V1 v99 bytecode.
     pub input: PathBuf,
     /// Output path. With a single module this is the .abc/.hbc file (stdout if
     /// omitted); with --all this is a directory receiving

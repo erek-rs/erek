@@ -1,21 +1,28 @@
-//! Shared ECMA-262 constant-evaluation kernel, branch/switch-folding helpers,
-//! and non-recursive SSA utility routines (`design/ir.md`, `design/decisions.md`
-//! `N23`, `N37`–`N42`, `ADR-19`, `#60`, `#93`, `#107`).
+//! Shared ECMA-262 and ArkTS 1.2 (`static_core`, [`erek_ir::Dialect::StaticArkTS`])
+//! constant-evaluation kernel, branch/switch-folding helpers, and non-recursive
+//! SSA utility routines (`design/ir.md`, `design/static-core.md` §4 & §7,
+//! `design/decisions.md` `N23`, `N37`–`N42`, `ADR-19`, `#60`, `#93`, `#107`, `#137`).
 //!
 //! Both [`crate::peephole::Peephole`] and [`crate::sccp::Sccp`] evaluate
 //! constants exclusively through this module (in left-to-right `lhs OP rhs`
-//! operand order) so their ECMAScript numeric, bitwise, equality, coercion,
-//! truthiness, and terminator-rewriting semantics can never drift.
+//! operand order) so their dynamic ECMAScript and fixed-width static ArkTS
+//! numeric, bitwise, equality, conversion, truthiness, and terminator-rewriting
+//! semantics can never drift.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use erek_ir::{
     BinOp, BlockId, CmpOp, Const, ConstId, Edge, EdgeKind, FuncId, InstId, LocalScope, Module, Op,
-    SwitchData, Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
+    StaticBinOp, StaticCmpOp, StaticCmpTy, StaticScalarTy, StaticTy, StaticUnOp, SwitchData, Sym,
+    SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
 };
 
-/// Canonical quiet `NaN` bit pattern (`+qNaN`, `#60`).
+/// Canonical quiet `f64` `NaN` bit pattern (`+qNaN`, `#60`).
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+/// Canonical quiet `f32` `NaN` bit pattern (`+qNaN`, `#137`).
+pub const CANONICAL_NAN_F32_BITS: u32 = 0x7fc0_0000;
 
 /// ECMA-262 `ToInt32`, shared by all constant-fold consumers (`N42`).
 ///
@@ -63,6 +70,26 @@ pub fn canonicalize_f64_bits(v: f64) -> u64 {
 #[inline]
 pub fn canonical_number_const(v: f64) -> Const {
     Const::Number(canonicalize_f64_bits(v))
+}
+
+/// Normalize an `f32` produced by static constant folding so any `NaN` maps to
+/// [`CANONICAL_NAN_F32_BITS`] while `-0.0f32` (`0x8000_0000`) and all finite or
+/// infinite bit patterns survive verbatim (`#137`).
+#[must_use]
+#[inline]
+pub fn canonicalize_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        CANONICAL_NAN_F32_BITS
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Construct a [`Const::Float32`] with canonicalized `NaN` bits (`#137`).
+#[must_use]
+#[inline]
+pub fn canonical_f32_const(v: f32) -> Const {
+    Const::Float32(canonicalize_f32_bits(v))
 }
 
 /// Whether `x` is a finite odd integer in IEEE-754 `f64`. Any finite integer
@@ -392,15 +419,42 @@ pub fn value_known_truthy_alloc(module: &Module, val: ValueId) -> bool {
     false
 }
 
-/// Unified ECMA-262 `ToBoolean` query combining known scalar/shape constants
-/// with allocation-site truthiness (`AllocObject` / `AllocArray` /
-/// `AllocClosure` / `AllocRegExp`).
+/// Unified truthiness query for [`Op::CondBranch`] and dynamic boolean unary ops:
+/// - For [`Ty::Static`] integer/boolean values (`U1`, `I8`, `U8`, `I16`, `U16`,
+///   `I32`, `U32`, `I64`, `U64`), evaluates `!= 0` strictly on integer/boolean
+///   constants without applying dynamic JS float/string/object `ToBoolean`
+///   coercions (`#137`). Non-integer [`Ty::Static`] values (`F32`, `F64`,
+///   `Reference`, `Void`) return `None`.
+/// - For dynamic values, combines ECMA-262 `ToBoolean` over scalar/shape
+///   constants with allocation-site truthiness (`AllocObject` / `AllocArray` /
+///   `AllocClosure` / `AllocRegExp`).
 #[must_use]
 pub fn eval_truthiness(
     module: &Module,
     operand: ValueId,
     known_const: Option<&Const>,
 ) -> Option<bool> {
+    if let Some(Ty::Static(st)) = module.value(operand).map(|v| &v.ty) {
+        return match st {
+            StaticTy::U1
+            | StaticTy::I8
+            | StaticTy::U8
+            | StaticTy::I16
+            | StaticTy::U16
+            | StaticTy::I32
+            | StaticTy::U32
+            | StaticTy::I64
+            | StaticTy::U64 => match known_const? {
+                Const::Bool(b) => Some(*b),
+                Const::Int8(v) => Some(*v != 0),
+                Const::Int32(v) => Some(*v != 0),
+                Const::Int64(v) => Some(*v != 0),
+                Const::UInt64(v) => Some(*v != 0),
+                _ => None,
+            },
+            StaticTy::F32 | StaticTy::F64 | StaticTy::Reference(_) | StaticTy::Void => None,
+        };
+    }
     if let Some(c) = known_const
         && let Some(b) = const_to_boolean(&module.sym, c)
     {
@@ -633,6 +687,797 @@ pub fn eval_unary_op(
         }
         UnOp::Inc | UnOp::Dec | UnOp::TypeOf => None,
     }
+}
+
+// ─── Fixed-Width Static ArkTS 1.2 (`static_core`) Evaluators (`#137`) ────────
+
+#[inline]
+const fn const_to_static_u1(c: &Const) -> Option<bool> {
+    match c {
+        Const::Bool(b) => Some(*b),
+        Const::Int32(0) | Const::Int8(0) => Some(false),
+        Const::Int32(1) | Const::Int8(1) => Some(true),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn const_to_static_bits32(c: &Const) -> Option<u32> {
+    match c {
+        Const::Int32(bits) => Some(*bits),
+        Const::Int8(v) => Some(*v as u32),
+        Const::Bool(b) => Some(*b as u32),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn const_to_static_bits64(c: &Const) -> Option<u64> {
+    match c {
+        Const::Int64(v) => Some(*v as u64),
+        Const::UInt64(v) => Some(*v),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn const_to_static_shift64_rhs(c: &Const) -> Option<u32> {
+    match c {
+        Const::Int64(v) => Some((*v as u32) & 0x3f),
+        Const::UInt64(v) => Some((*v as u32) & 0x3f),
+        Const::Int32(v) => Some((((*v as i32) as i64) as u32) & 0x3f),
+        Const::Int8(v) => Some((*v as u32) & 0x3f),
+        Const::Bool(b) => Some(*b as u32),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn const_to_static_f32_bits(c: &Const) -> Option<u32> {
+    match c {
+        Const::Float32(bits) => Some(*bits),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn const_to_static_f64_bits(c: &Const) -> Option<u64> {
+    match c {
+        Const::Number(bits) => Some(*bits),
+        _ => None,
+    }
+}
+
+/// Extract an integer [`Const`] of static scalar width `ty` into a 64-bit
+/// two's-complement representation (sign-extended for `I8`/`I16`/`I32`/`I64`,
+/// zero-extended for `U1`/`U8`/`U16`/`U32`/`U64`).
+#[inline]
+const fn const_to_static_int_u64(ty: StaticScalarTy, c: &Const) -> Option<u64> {
+    match ty {
+        StaticScalarTy::U1 => match const_to_static_u1(c) {
+            Some(b) => Some(b as u64),
+            None => None,
+        },
+        StaticScalarTy::I8 => match const_to_static_bits32(c) {
+            Some(b) => Some((((b as u8) as i8) as i64) as u64),
+            None => None,
+        },
+        StaticScalarTy::U8 => match const_to_static_bits32(c) {
+            Some(b) => Some((b as u8) as u64),
+            None => None,
+        },
+        StaticScalarTy::I16 => match const_to_static_bits32(c) {
+            Some(b) => Some((((b as u16) as i16) as i64) as u64),
+            None => None,
+        },
+        StaticScalarTy::U16 => match const_to_static_bits32(c) {
+            Some(b) => Some((b as u16) as u64),
+            None => None,
+        },
+        StaticScalarTy::I32 => match const_to_static_bits32(c) {
+            Some(b) => Some(((b as i32) as i64) as u64),
+            None => None,
+        },
+        StaticScalarTy::U32 => match const_to_static_bits32(c) {
+            Some(b) => Some(b as u64),
+            None => None,
+        },
+        StaticScalarTy::I64 | StaticScalarTy::U64 => const_to_static_bits64(c),
+        StaticScalarTy::F32 | StaticScalarTy::F64 => None,
+    }
+}
+
+/// Pack a 64-bit two's-complement integer bit pattern into the canonical
+/// [`Const`] variant for `ty` (`Const::Bool` for `U1`, sign/zero-extended
+/// `Const::Int32` for `<= 32`-bit integers, `Const::Int64` for `I64`/`U64`).
+#[inline]
+const fn static_int_u64_to_const(ty: StaticScalarTy, bits: u64) -> Option<Const> {
+    match ty {
+        StaticScalarTy::U1 => Some(Const::Bool(bits != 0)),
+        StaticScalarTy::I8 => Some(Const::Int32((((bits as u8) as i8) as i32) as u32)),
+        StaticScalarTy::U8 => Some(Const::Int32((bits as u8) as u32)),
+        StaticScalarTy::I16 => Some(Const::Int32((((bits as u16) as i16) as i32) as u32)),
+        StaticScalarTy::U16 => Some(Const::Int32((bits as u16) as u32)),
+        StaticScalarTy::I32 | StaticScalarTy::U32 => Some(Const::Int32(bits as u32)),
+        StaticScalarTy::I64 | StaticScalarTy::U64 => Some(Const::Int64(bits as i64)),
+        StaticScalarTy::F32 | StaticScalarTy::F64 => None,
+    }
+}
+
+#[inline]
+const fn ordering_to_i32_const(ord: Ordering) -> Const {
+    match ord {
+        Ordering::Less => Const::Int32((-1i32) as u32),
+        Ordering::Equal => Const::Int32(0),
+        Ordering::Greater => Const::Int32(1),
+    }
+}
+
+/// Bit-exact IEEE-754 round-to-nearest-even (`RNE`) conversion from `(mag, neg)`
+/// to `f32` raw bits with sticky-bit tie breaking (zero double-rounding or host
+/// FPU rounding-mode drift).
+#[inline]
+const fn u64_mag_to_f32_bits(mag: u64, neg: bool) -> u32 {
+    if mag == 0 {
+        return 0;
+    }
+    let sign = (neg as u32) << 31;
+    let msb = 63 - mag.leading_zeros();
+    if msb <= 23 {
+        let sig = (mag << (23 - msb)) as u32;
+        let mant = sig & ((1u32 << 23) - 1);
+        let exp = 127 + msb;
+        sign | (exp << 23) | mant
+    } else {
+        let shift = msb - 23;
+        let q = mag >> shift;
+        let rem = mag & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        let sig = (q as u32) + (round_up as u32);
+        let (exp, mant) = if (sig >> 24) != 0 {
+            (127 + msb + 1, 0)
+        } else {
+            (127 + msb, sig & ((1u32 << 23) - 1))
+        };
+        sign | (exp << 23) | mant
+    }
+}
+
+/// Bit-exact IEEE-754 round-to-nearest-even (`RNE`) conversion from `(mag, neg)`
+/// to `f64` raw bits with sticky-bit tie breaking (zero host FPU drift).
+#[inline]
+const fn u64_mag_to_f64_bits(mag: u64, neg: bool) -> u64 {
+    if mag == 0 {
+        return 0;
+    }
+    let sign = (neg as u64) << 63;
+    let msb = 63 - mag.leading_zeros();
+    if msb <= 52 {
+        let sig = mag << (52 - msb);
+        let mant = sig & ((1u64 << 52) - 1);
+        let exp = (1023 + msb) as u64;
+        sign | (exp << 52) | mant
+    } else {
+        let shift = msb - 52;
+        let q = mag >> shift;
+        let rem = mag & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        let sig = q + (round_up as u64);
+        let (exp, mant) = if (sig >> 53) != 0 {
+            ((1023 + msb + 1) as u64, 0)
+        } else {
+            ((1023 + msb) as u64, sig & ((1u64 << 52) - 1))
+        };
+        sign | (exp << 52) | mant
+    }
+}
+
+/// Bit-exact `static_core` saturating `f64` -> `u64` conversion (`NaN -> 0`,
+/// `<= 0 -> 0`, `>= 2^64 / +Inf -> u64::MAX`, finite in-range -> truncated
+/// toward zero; `static_core/isa/isa.yaml`).
+#[inline]
+const fn f64_bits_to_u64_saturating(bits: u64) -> u64 {
+    let sign = (bits >> 63) != 0;
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if biased_exp == 0x7ff {
+        return if frac != 0 || sign { 0 } else { u64::MAX };
+    }
+    let exp = biased_exp - 1023;
+    if exp < 0 || sign {
+        return 0;
+    }
+    if exp >= 64 {
+        return u64::MAX;
+    }
+    let sig = (1u64 << 52) | frac;
+    if exp >= 52 {
+        sig << (exp - 52)
+    } else {
+        sig >> (52 - exp)
+    }
+}
+
+/// Bit-exact `static_core` saturating `f64` -> `i64` conversion (`NaN -> 0`,
+/// `-Inf / <= -2^63 -> i64::MIN`, `+Inf / >= 2^63 -> i64::MAX`, finite in-range
+/// -> truncated toward zero; `static_core/isa/isa.yaml`).
+#[inline]
+const fn f64_bits_to_i64_saturating(bits: u64) -> i64 {
+    let sign = (bits >> 63) != 0;
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if biased_exp == 0x7ff {
+        if frac != 0 {
+            return 0;
+        }
+        return if sign { i64::MIN } else { i64::MAX };
+    }
+    let exp = biased_exp - 1023;
+    if exp < 0 {
+        return 0;
+    }
+    let sig = (1u64 << 52) | frac;
+    if !sign {
+        if exp >= 63 {
+            return i64::MAX;
+        }
+        let mag = if exp >= 52 {
+            sig << (exp - 52)
+        } else {
+            sig >> (52 - exp)
+        };
+        mag as i64
+    } else {
+        if exp >= 63 {
+            return i64::MIN;
+        }
+        let mag = if exp >= 52 {
+            sig << (exp - 52)
+        } else {
+            sig >> (52 - exp)
+        };
+        -(mag as i64)
+    }
+}
+
+/// Evaluate an [`Op::StaticUnary`] over a constant input (`#137`).
+#[must_use]
+pub fn eval_static_unary_op(op: StaticUnOp, ty: StaticScalarTy, src: &Const) -> Option<Const> {
+    match op {
+        StaticUnOp::Neg => match ty {
+            StaticScalarTy::I8
+            | StaticScalarTy::I16
+            | StaticScalarTy::I32
+            | StaticScalarTy::I64 => {
+                let bits = const_to_static_int_u64(ty, src)?;
+                static_int_u64_to_const(ty, bits.wrapping_neg())
+            }
+            _ => None,
+        },
+        StaticUnOp::BitNot => match ty {
+            StaticScalarTy::I8
+            | StaticScalarTy::U8
+            | StaticScalarTy::I16
+            | StaticScalarTy::U16
+            | StaticScalarTy::I32
+            | StaticScalarTy::U32
+            | StaticScalarTy::I64
+            | StaticScalarTy::U64 => {
+                let bits = const_to_static_int_u64(ty, src)?;
+                static_int_u64_to_const(ty, !bits)
+            }
+            _ => None,
+        },
+        StaticUnOp::FNeg => match ty {
+            StaticScalarTy::F32 => {
+                let bits = const_to_static_f32_bits(src)?;
+                let out = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                    CANONICAL_NAN_F32_BITS
+                } else {
+                    bits ^ 0x8000_0000
+                };
+                Some(Const::Float32(out))
+            }
+            StaticScalarTy::F64 => {
+                let bits = const_to_static_f64_bits(src)?;
+                let out = if (bits & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000 {
+                    CANONICAL_NAN_BITS
+                } else {
+                    bits ^ 0x8000_0000_0000_0000
+                };
+                Some(Const::Number(out))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Evaluate an [`Op::StaticBinary`] over constant inputs (`lhs OP rhs`, `#137`):
+/// - Two's-complement wrapping `Add`/`Sub`/`Mul`, bitwise `BitAnd`/`BitOr`/`BitXor`,
+///   and width-masked shifts (`& 0x1f` on 32-bit, `& 0x3f` on 64-bit).
+/// - Integer `Div`/`Rem`/`UDiv`/`URem` return `None` when `rhs == 0` so
+///   `static_core`'s `ArithmeticError` throw is preserved, while `MIN / -1`
+///   wraps to `MIN` and `MIN % -1` evaluates to `0`.
+/// - Three-way comparisons (`Cmp`, `UCmp`, `FCmpl`, `FCmpg`) yield `Const::Int32`
+///   (`-1`, `0`, `1`).
+#[must_use]
+pub fn eval_static_binary_op(
+    op: StaticBinOp,
+    ty: StaticScalarTy,
+    lhs: &Const,
+    rhs: &Const,
+) -> Option<Const> {
+    match ty {
+        StaticScalarTy::I32 | StaticScalarTy::U32 => {
+            let a = const_to_static_bits32(lhs)?;
+            let b = const_to_static_bits32(rhs)?;
+            match op {
+                StaticBinOp::Add => Some(Const::Int32(a.wrapping_add(b))),
+                StaticBinOp::Sub => Some(Const::Int32(a.wrapping_sub(b))),
+                StaticBinOp::Mul => Some(Const::Int32(a.wrapping_mul(b))),
+                StaticBinOp::Div => {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(Const::Int32((a as i32).wrapping_div(b as i32) as u32))
+                    }
+                }
+                StaticBinOp::UDiv => a.checked_div(b).map(Const::Int32),
+                StaticBinOp::Rem => {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(Const::Int32((a as i32).wrapping_rem(b as i32) as u32))
+                    }
+                }
+                StaticBinOp::URem => a.checked_rem(b).map(Const::Int32),
+                StaticBinOp::Shl => Some(Const::Int32(a.wrapping_shl(b & 0x1f))),
+                StaticBinOp::Shr => Some(Const::Int32(a.wrapping_shr(b & 0x1f))),
+                StaticBinOp::Ashr => Some(Const::Int32(((a as i32).wrapping_shr(b & 0x1f)) as u32)),
+                StaticBinOp::BitAnd => Some(Const::Int32(a & b)),
+                StaticBinOp::BitOr => Some(Const::Int32(a | b)),
+                StaticBinOp::BitXor => Some(Const::Int32(a ^ b)),
+                StaticBinOp::Cmp => Some(ordering_to_i32_const((a as i32).cmp(&(b as i32)))),
+                StaticBinOp::UCmp => Some(ordering_to_i32_const(a.cmp(&b))),
+                StaticBinOp::FCmpg | StaticBinOp::FCmpl => None,
+            }
+        }
+        StaticScalarTy::I64 | StaticScalarTy::U64 => {
+            let a = const_to_static_bits64(lhs)?;
+            if matches!(op, StaticBinOp::Shl | StaticBinOp::Shr | StaticBinOp::Ashr) {
+                let shift = const_to_static_shift64_rhs(rhs)?;
+                return match op {
+                    StaticBinOp::Shl => Some(Const::Int64(a.wrapping_shl(shift) as i64)),
+                    StaticBinOp::Shr => Some(Const::Int64(a.wrapping_shr(shift) as i64)),
+                    StaticBinOp::Ashr => Some(Const::Int64((a as i64).wrapping_shr(shift))),
+                    _ => None,
+                };
+            }
+            let b = const_to_static_bits64(rhs)?;
+            match op {
+                StaticBinOp::Add => Some(Const::Int64(a.wrapping_add(b) as i64)),
+                StaticBinOp::Sub => Some(Const::Int64(a.wrapping_sub(b) as i64)),
+                StaticBinOp::Mul => Some(Const::Int64(a.wrapping_mul(b) as i64)),
+                StaticBinOp::Div => {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(Const::Int64((a as i64).wrapping_div(b as i64)))
+                    }
+                }
+                StaticBinOp::UDiv => a.checked_div(b).map(|q| Const::Int64(q as i64)),
+                StaticBinOp::Rem => {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(Const::Int64((a as i64).wrapping_rem(b as i64)))
+                    }
+                }
+                StaticBinOp::URem => a.checked_rem(b).map(|r| Const::Int64(r as i64)),
+                StaticBinOp::BitAnd => Some(Const::Int64((a & b) as i64)),
+                StaticBinOp::BitOr => Some(Const::Int64((a | b) as i64)),
+                StaticBinOp::BitXor => Some(Const::Int64((a ^ b) as i64)),
+                StaticBinOp::Cmp => Some(ordering_to_i32_const((a as i64).cmp(&(b as i64)))),
+                StaticBinOp::UCmp => Some(ordering_to_i32_const(a.cmp(&b))),
+                StaticBinOp::Shl
+                | StaticBinOp::Shr
+                | StaticBinOp::Ashr
+                | StaticBinOp::FCmpg
+                | StaticBinOp::FCmpl => None,
+            }
+        }
+        StaticScalarTy::F32 => {
+            let a = f32::from_bits(const_to_static_f32_bits(lhs)?);
+            let b = f32::from_bits(const_to_static_f32_bits(rhs)?);
+            match op {
+                StaticBinOp::Add => Some(canonical_f32_const(a + b)),
+                StaticBinOp::Sub => Some(canonical_f32_const(a - b)),
+                StaticBinOp::Mul => Some(canonical_f32_const(a * b)),
+                StaticBinOp::Div => Some(canonical_f32_const(a / b)),
+                StaticBinOp::Rem => Some(canonical_f32_const(libm::fmodf(a, b))),
+                StaticBinOp::FCmpl => {
+                    let res = if a.is_nan() || b.is_nan() || a < b {
+                        -1i32
+                    } else if a == b {
+                        0
+                    } else {
+                        1
+                    };
+                    Some(Const::Int32(res as u32))
+                }
+                StaticBinOp::FCmpg => {
+                    let res = if a.is_nan() || b.is_nan() || a > b {
+                        1i32
+                    } else if a == b {
+                        0
+                    } else {
+                        -1
+                    };
+                    Some(Const::Int32(res as u32))
+                }
+                _ => None,
+            }
+        }
+        StaticScalarTy::F64 => {
+            let a = f64::from_bits(const_to_static_f64_bits(lhs)?);
+            let b = f64::from_bits(const_to_static_f64_bits(rhs)?);
+            match op {
+                StaticBinOp::Add => Some(canonical_number_const(a + b)),
+                StaticBinOp::Sub => Some(canonical_number_const(a - b)),
+                StaticBinOp::Mul => Some(canonical_number_const(a * b)),
+                StaticBinOp::Div => Some(canonical_number_const(a / b)),
+                StaticBinOp::Rem => Some(canonical_number_const(libm::fmod(a, b))),
+                StaticBinOp::FCmpl => {
+                    let res = if a.is_nan() || b.is_nan() || a < b {
+                        -1i32
+                    } else if a == b {
+                        0
+                    } else {
+                        1
+                    };
+                    Some(Const::Int32(res as u32))
+                }
+                StaticBinOp::FCmpg => {
+                    let res = if a.is_nan() || b.is_nan() || a > b {
+                        1i32
+                    } else if a == b {
+                        0
+                    } else {
+                        -1
+                    };
+                    Some(Const::Int32(res as u32))
+                }
+                _ => None,
+            }
+        }
+        StaticScalarTy::U1
+        | StaticScalarTy::I8
+        | StaticScalarTy::U8
+        | StaticScalarTy::I16
+        | StaticScalarTy::U16 => None,
+    }
+}
+
+/// Whether `val` (via `known_const` or bounded `Op::Mov` chains) is provably
+/// static `null` (`Const::Null`).
+fn value_known_static_null(module: &Module, val: ValueId, known_const: Option<&Const>) -> bool {
+    if matches!(known_const, Some(Const::Null)) {
+        return true;
+    }
+    let mut cur = val;
+    let bound = module.values.len().min(32);
+    for _ in 0..=bound {
+        let Some(v) = module.value(cur) else {
+            return false;
+        };
+        match v.def {
+            ValueDef::Const(cid) => return matches!(module.consts.get(cid), Some(Const::Null)),
+            ValueDef::Inst(iid) => {
+                let Some(inst) = module.inst(iid) else {
+                    return false;
+                };
+                match &inst.op {
+                    Op::Mov { src } => {
+                        if *src == cur {
+                            return false;
+                        }
+                        cur = *src;
+                    }
+                    Op::LoadConst(cid) => {
+                        return matches!(module.consts.get(*cid), Some(Const::Null));
+                    }
+                    _ => return false,
+                }
+            }
+            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether `val` (via `known_const` or bounded `Op::Mov` chains) is provably a
+/// non-null static reference (`Const::String`, `Op::NewObject`, `Op::NewArray`,
+/// `Op::LoadType`, `Op::AllocArray`).
+fn value_known_static_non_null(module: &Module, val: ValueId, known_const: Option<&Const>) -> bool {
+    if matches!(known_const, Some(Const::String(_))) {
+        return true;
+    }
+    let mut cur = val;
+    let bound = module.values.len().min(32);
+    for _ in 0..=bound {
+        let Some(v) = module.value(cur) else {
+            return false;
+        };
+        match v.def {
+            ValueDef::Const(cid) => {
+                return matches!(module.consts.get(cid), Some(Const::String(_)));
+            }
+            ValueDef::Inst(iid) => {
+                let Some(inst) = module.inst(iid) else {
+                    return false;
+                };
+                match &inst.op {
+                    Op::Mov { src } => {
+                        if *src == cur {
+                            return false;
+                        }
+                        cur = *src;
+                    }
+                    Op::LoadConst(cid) => {
+                        return matches!(module.consts.get(*cid), Some(Const::String(_)));
+                    }
+                    Op::NewObject { .. }
+                    | Op::NewArray { .. }
+                    | Op::LoadType { .. }
+                    | Op::AllocArray { .. } => return true,
+                    _ => return false,
+                }
+            }
+            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return false,
+        }
+    }
+    false
+}
+
+/// Evaluate an [`Op::StaticCompare`] (`lhs CMP rhs` -> [`Const::Bool`] `U1`, `#137`).
+#[must_use]
+pub fn eval_static_compare_op(
+    module: &Module,
+    op: StaticCmpOp,
+    ty: StaticCmpTy,
+    lhs: ValueId,
+    lhs_c: Option<&Const>,
+    rhs: ValueId,
+    rhs_c: Option<&Const>,
+) -> Option<Const> {
+    let res = match ty {
+        StaticCmpTy::I32 => {
+            let a = const_to_static_bits32(lhs_c?)? as i32;
+            let b = const_to_static_bits32(rhs_c?)? as i32;
+            match op {
+                StaticCmpOp::Eq => a == b,
+                StaticCmpOp::Ne => a != b,
+                StaticCmpOp::Lt => a < b,
+                StaticCmpOp::Le => a <= b,
+                StaticCmpOp::Gt => a > b,
+                StaticCmpOp::Ge => a >= b,
+            }
+        }
+        StaticCmpTy::U32 => {
+            let a = const_to_static_bits32(lhs_c?)?;
+            let b = const_to_static_bits32(rhs_c?)?;
+            match op {
+                StaticCmpOp::Eq => a == b,
+                StaticCmpOp::Ne => a != b,
+                StaticCmpOp::Lt => a < b,
+                StaticCmpOp::Le => a <= b,
+                StaticCmpOp::Gt => a > b,
+                StaticCmpOp::Ge => a >= b,
+            }
+        }
+        StaticCmpTy::I64 => {
+            let a = const_to_static_bits64(lhs_c?)? as i64;
+            let b = const_to_static_bits64(rhs_c?)? as i64;
+            match op {
+                StaticCmpOp::Eq => a == b,
+                StaticCmpOp::Ne => a != b,
+                StaticCmpOp::Lt => a < b,
+                StaticCmpOp::Le => a <= b,
+                StaticCmpOp::Gt => a > b,
+                StaticCmpOp::Ge => a >= b,
+            }
+        }
+        StaticCmpTy::U64 => {
+            let a = const_to_static_bits64(lhs_c?)?;
+            let b = const_to_static_bits64(rhs_c?)?;
+            match op {
+                StaticCmpOp::Eq => a == b,
+                StaticCmpOp::Ne => a != b,
+                StaticCmpOp::Lt => a < b,
+                StaticCmpOp::Le => a <= b,
+                StaticCmpOp::Gt => a > b,
+                StaticCmpOp::Ge => a >= b,
+            }
+        }
+        StaticCmpTy::F32 => {
+            let a = f32::from_bits(const_to_static_f32_bits(lhs_c?)?);
+            let b = f32::from_bits(const_to_static_f32_bits(rhs_c?)?);
+            match op {
+                StaticCmpOp::Eq => a == b,
+                StaticCmpOp::Ne => a != b,
+                StaticCmpOp::Lt => a < b,
+                StaticCmpOp::Le => a <= b,
+                StaticCmpOp::Gt => a > b,
+                StaticCmpOp::Ge => a >= b,
+            }
+        }
+        StaticCmpTy::F64 => {
+            let a = f64::from_bits(const_to_static_f64_bits(lhs_c?)?);
+            let b = f64::from_bits(const_to_static_f64_bits(rhs_c?)?);
+            match op {
+                StaticCmpOp::Eq => a == b,
+                StaticCmpOp::Ne => a != b,
+                StaticCmpOp::Lt => a < b,
+                StaticCmpOp::Le => a <= b,
+                StaticCmpOp::Gt => a > b,
+                StaticCmpOp::Ge => a >= b,
+            }
+        }
+        StaticCmpTy::Ref => {
+            if !matches!(op, StaticCmpOp::Eq | StaticCmpOp::Ne) {
+                return None;
+            }
+            let eq = if lhs == rhs && module.value(lhs).is_some() {
+                true
+            } else {
+                let lhs_null = value_known_static_null(module, lhs, lhs_c);
+                let rhs_null = value_known_static_null(module, rhs, rhs_c);
+                if lhs_null && rhs_null {
+                    true
+                } else if (lhs_null && value_known_static_non_null(module, rhs, rhs_c))
+                    || (rhs_null && value_known_static_non_null(module, lhs, lhs_c))
+                {
+                    false
+                } else {
+                    return None;
+                }
+            };
+            if op == StaticCmpOp::Eq { eq } else { !eq }
+        }
+    };
+    Some(Const::Bool(res))
+}
+
+/// Evaluate an [`Op::StaticCast`] (`from -> to`) over a constant input (`#137`),
+/// supporting all 35 `static_core` primitive conversions plus identity and
+/// narrow-integer conversions with bit-exact sticky-bit `RNE` int-to-float
+/// rounding and `static_core` saturating float-to-int clamping.
+#[must_use]
+pub fn eval_static_cast_op(from: StaticScalarTy, to: StaticScalarTy, src: &Const) -> Option<Const> {
+    if from.is_integer() && to.is_integer() {
+        let bits = const_to_static_int_u64(from, src)?;
+        return static_int_u64_to_const(to, bits);
+    }
+
+    if from.is_integer() && to.is_float() {
+        let bits = const_to_static_int_u64(from, src)?;
+        let (mag, neg) = if from.is_signed() {
+            let signed = bits as i64;
+            (signed.unsigned_abs(), signed < 0)
+        } else {
+            (bits, false)
+        };
+        return match to {
+            StaticScalarTy::F32 => Some(Const::Float32(u64_mag_to_f32_bits(mag, neg))),
+            StaticScalarTy::F64 => Some(Const::Number(u64_mag_to_f64_bits(mag, neg))),
+            _ => None,
+        };
+    }
+
+    if from.is_float() && to.is_float() {
+        return match (from, to) {
+            (StaticScalarTy::F32, StaticScalarTy::F32) => {
+                let v = f32::from_bits(const_to_static_f32_bits(src)?);
+                Some(canonical_f32_const(v))
+            }
+            (StaticScalarTy::F32, StaticScalarTy::F64) => {
+                let v = f64::from(f32::from_bits(const_to_static_f32_bits(src)?));
+                Some(canonical_number_const(v))
+            }
+            (StaticScalarTy::F64, StaticScalarTy::F32) => {
+                let v = f64::from_bits(const_to_static_f64_bits(src)?) as f32;
+                Some(canonical_f32_const(v))
+            }
+            (StaticScalarTy::F64, StaticScalarTy::F64) => {
+                let v = f64::from_bits(const_to_static_f64_bits(src)?);
+                Some(canonical_number_const(v))
+            }
+            _ => None,
+        };
+    }
+
+    // Float -> Integer (`F32/F64 -> I32/U32/I64/U64`)
+    let f64_bits = match from {
+        StaticScalarTy::F32 => f64::from(f32::from_bits(const_to_static_f32_bits(src)?)).to_bits(),
+        StaticScalarTy::F64 => const_to_static_f64_bits(src)?,
+        _ => return None,
+    };
+    match to {
+        StaticScalarTy::I32 => {
+            let i = f64_bits_to_i64_saturating(f64_bits)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            Some(Const::Int32(i as u32))
+        }
+        StaticScalarTy::U32 => {
+            let u = f64_bits_to_u64_saturating(f64_bits).min(u64::from(u32::MAX)) as u32;
+            Some(Const::Int32(u))
+        }
+        StaticScalarTy::I64 => Some(Const::Int64(f64_bits_to_i64_saturating(f64_bits))),
+        StaticScalarTy::U64 => Some(Const::Int64(f64_bits_to_u64_saturating(f64_bits) as i64)),
+        StaticScalarTy::U1
+        | StaticScalarTy::I8
+        | StaticScalarTy::U8
+        | StaticScalarTy::I16
+        | StaticScalarTy::U16
+        | StaticScalarTy::F32
+        | StaticScalarTy::F64 => None,
+    }
+}
+
+/// Evaluate [`Op::EtsIsNullValue`] (`ets.isnullvalue` -> [`Const::Bool`] `U1`, `#137`):
+/// - `true` when `val` resolves (through bounded `Op::Mov` chains) to
+///   [`Op::EtsNullValue`];
+/// - `false` when `val` is `Const::Null` (in ArkTS 1.2 `null != undefined`),
+///   `Const::String`, or a heap allocation/type object (`NewObject`, `NewArray`,
+///   `LoadType`, `AllocArray`).
+#[must_use]
+pub fn eval_ets_is_null_value(
+    module: &Module,
+    val: ValueId,
+    known_const: Option<&Const>,
+) -> Option<Const> {
+    if matches!(known_const, Some(Const::Null | Const::String(_))) {
+        return Some(Const::Bool(false));
+    }
+    let mut cur = val;
+    let bound = module.values.len().min(32);
+    for _ in 0..=bound {
+        let v = module.value(cur)?;
+        match v.def {
+            ValueDef::Const(cid) => {
+                return matches!(module.consts.get(cid), Some(Const::Null | Const::String(_)))
+                    .then_some(Const::Bool(false));
+            }
+            ValueDef::Inst(iid) => {
+                let inst = module.inst(iid)?;
+                match &inst.op {
+                    Op::Mov { src } => {
+                        if *src == cur {
+                            return None;
+                        }
+                        cur = *src;
+                    }
+                    Op::EtsNullValue => return Some(Const::Bool(true)),
+                    Op::LoadConst(cid) => {
+                        return matches!(
+                            module.consts.get(*cid),
+                            Some(Const::Null | Const::String(_))
+                        )
+                        .then_some(Const::Bool(false));
+                    }
+                    Op::NewObject { .. }
+                    | Op::NewArray { .. }
+                    | Op::LoadType { .. }
+                    | Op::AllocArray { .. } => return Some(Const::Bool(false)),
+                    _ => return None,
+                }
+            }
+            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
+        }
+    }
+    None
 }
 
 // ─── Shared Branch-Folding & SSA Utility Helpers ─────────────────────────────
@@ -1040,6 +1885,414 @@ mod tests {
         assert_eq!(
             eval_switch(&module, &Const::number(2.0), &data_with_hole),
             SwitchEval::UnknownFrom(1)
+        );
+    }
+
+    #[test]
+    fn static_unary_and_binary_evaluators_preserve_width_overflow_nan_and_zero_div_trap() {
+        let i32_c = |v: i32| Const::Int32(v as u32);
+        let u32_c = Const::Int32;
+
+        // Unary Neg / BitNot / FNeg
+        assert_eq!(
+            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I32, &i32_c(42)),
+            Some(i32_c(-42))
+        );
+        assert_eq!(
+            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I32, &i32_c(i32::MIN)),
+            Some(i32_c(i32::MIN))
+        );
+        assert_eq!(
+            eval_static_unary_op(
+                StaticUnOp::Neg,
+                StaticScalarTy::I64,
+                &Const::Int64(i64::MIN)
+            ),
+            Some(Const::Int64(i64::MIN))
+        );
+        assert_eq!(
+            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I8, &i32_c(5)),
+            Some(i32_c(-5))
+        );
+        assert_eq!(
+            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U8, &Const::Int8(0)),
+            Some(u32_c(255))
+        );
+        assert_eq!(
+            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::I32, &i32_c(0)),
+            Some(i32_c(-1))
+        );
+        assert_eq!(
+            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U64, &Const::UInt64(0)),
+            Some(Const::Int64(-1))
+        );
+        assert_eq!(
+            eval_static_unary_op(
+                StaticUnOp::FNeg,
+                StaticScalarTy::F32,
+                &Const::Float32(0.0f32.to_bits())
+            ),
+            Some(Const::Float32((-0.0f32).to_bits()))
+        );
+        assert_eq!(
+            eval_static_unary_op(
+                StaticUnOp::FNeg,
+                StaticScalarTy::F32,
+                &Const::Float32(0xffc0_0042)
+            ),
+            Some(Const::Float32(CANONICAL_NAN_F32_BITS))
+        );
+        assert_eq!(
+            eval_static_unary_op(
+                StaticUnOp::FNeg,
+                StaticScalarTy::F64,
+                &Const::Number(0.0f64.to_bits())
+            ),
+            Some(Const::Number((-0.0f64).to_bits()))
+        );
+        assert_eq!(
+            eval_static_unary_op(
+                StaticUnOp::FNeg,
+                StaticScalarTy::F64,
+                &Const::Number(0xfff8_0000_0000_0099)
+            ),
+            Some(Const::Number(CANONICAL_NAN_BITS))
+        );
+
+        // Division/remainder by zero MUST return None; MIN / -1 wraps to MIN, MIN % -1 == 0.
+        for op in [
+            StaticBinOp::Div,
+            StaticBinOp::Rem,
+            StaticBinOp::UDiv,
+            StaticBinOp::URem,
+        ] {
+            assert_eq!(
+                eval_static_binary_op(op, StaticScalarTy::I32, &i32_c(17), &i32_c(0)),
+                None
+            );
+            assert_eq!(
+                eval_static_binary_op(op, StaticScalarTy::U32, &u32_c(17), &u32_c(0)),
+                None
+            );
+            assert_eq!(
+                eval_static_binary_op(op, StaticScalarTy::I64, &Const::Int64(17), &Const::Int64(0)),
+                None
+            );
+            assert_eq!(
+                eval_static_binary_op(
+                    op,
+                    StaticScalarTy::U64,
+                    &Const::UInt64(17),
+                    &Const::UInt64(0)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Div,
+                StaticScalarTy::I32,
+                &i32_c(i32::MIN),
+                &i32_c(-1)
+            ),
+            Some(i32_c(i32::MIN))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Rem,
+                StaticScalarTy::I32,
+                &i32_c(i32::MIN),
+                &i32_c(-1)
+            ),
+            Some(i32_c(0))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Div,
+                StaticScalarTy::I64,
+                &Const::Int64(i64::MIN),
+                &Const::Int64(-1)
+            ),
+            Some(Const::Int64(i64::MIN))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Rem,
+                StaticScalarTy::I64,
+                &Const::Int64(i64::MIN),
+                &Const::Int64(-1)
+            ),
+            Some(Const::Int64(0))
+        );
+
+        // Unsigned 64-bit UDiv/URem accepting Const::Int64(-1) as u64::MAX
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::UDiv,
+                StaticScalarTy::U64,
+                &Const::Int64(-1),
+                &Const::Int64(10)
+            ),
+            Some(Const::Int64((u64::MAX / 10) as i64))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::URem,
+                StaticScalarTy::U64,
+                &Const::Int64(-1),
+                &Const::Int64(10)
+            ),
+            Some(Const::Int64((u64::MAX % 10) as i64))
+        );
+
+        // Shift count masking (& 0x1f / & 0x3f) & Shr vs Ashr
+        assert_eq!(
+            eval_static_binary_op(StaticBinOp::Shl, StaticScalarTy::I32, &i32_c(1), &i32_c(33)),
+            Some(i32_c(2))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Shr,
+                StaticScalarTy::U32,
+                &u32_c(0x8000_0000),
+                &i32_c(33)
+            ),
+            Some(u32_c(0x4000_0000))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Ashr,
+                StaticScalarTy::I32,
+                &i32_c(i32::MIN),
+                &i32_c(-1)
+            ),
+            Some(i32_c(-1))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Shl,
+                StaticScalarTy::I64,
+                &Const::Int64(1),
+                &Const::Int64(65)
+            ),
+            Some(Const::Int64(2))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Shr,
+                StaticScalarTy::U64,
+                &Const::Int64(i64::MIN),
+                &Const::Int64(65)
+            ),
+            Some(Const::Int64(1i64 << 62))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Ashr,
+                StaticScalarTy::I64,
+                &Const::Int64(i64::MIN),
+                &Const::Int64(-1)
+            ),
+            Some(Const::Int64(-1))
+        );
+
+        // 3-way Cmp / UCmp / FCmpl / FCmpg -> Const::Int32
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Cmp,
+                StaticScalarTy::I64,
+                &Const::Int64(-1),
+                &Const::Int64(1)
+            ),
+            Some(i32_c(-1))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::UCmp,
+                StaticScalarTy::U64,
+                &Const::Int64(-1),
+                &Const::Int64(1)
+            ),
+            Some(i32_c(1))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::FCmpl,
+                StaticScalarTy::F32,
+                &Const::float32(f32::NAN),
+                &Const::float32(0.0)
+            ),
+            Some(i32_c(-1))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::FCmpg,
+                StaticScalarTy::F32,
+                &Const::float32(f32::NAN),
+                &Const::float32(0.0)
+            ),
+            Some(i32_c(1))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::FCmpl,
+                StaticScalarTy::F32,
+                &Const::float32(0.0),
+                &Const::float32(-0.0)
+            ),
+            Some(i32_c(0))
+        );
+        assert_eq!(
+            eval_static_binary_op(
+                StaticBinOp::Rem,
+                StaticScalarTy::F32,
+                &Const::float32(-2.0),
+                &Const::float32(2.0)
+            ),
+            Some(Const::Float32((-0.0f32).to_bits()))
+        );
+    }
+
+    #[test]
+    fn static_cast_covers_sticky_rne_and_power_of_two_clamping_boundaries() {
+        let i32_c = |v: i32| Const::Int32(v as u32);
+
+        // Double-rounding sticky-bit trap for U64 -> F32:
+        // (1 << 63) + (1 << 39) + 1 rounds down to (1 << 63) + (1 << 39) in f64,
+        // which would then round down to 2^63 (0x5f00_0000) if double-rounded;
+        // direct RNE rounds UP to 0x5f00_0001!
+        let sticky_u64 = (1u64 << 63) + (1u64 << 39) + 1;
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::U64,
+                StaticScalarTy::F32,
+                &Const::UInt64(sticky_u64)
+            ),
+            Some(Const::Float32(0x5f00_0001))
+        );
+        // Exact tie with even LSB rounds down to 0x5f00_0000; odd LSB rounds up to 0x5f00_0002.
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::U64,
+                StaticScalarTy::F32,
+                &Const::UInt64((1u64 << 63) + (1u64 << 39))
+            ),
+            Some(Const::Float32(0x5f00_0000))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::U64,
+                StaticScalarTy::F32,
+                &Const::UInt64((1u64 << 63) + (3u64 << 39))
+            ),
+            Some(Const::Float32(0x5f00_0002))
+        );
+        assert_eq!(
+            eval_static_cast_op(StaticScalarTy::U64, StaticScalarTy::F64, &Const::Int64(-1)),
+            Some(Const::number(18_446_744_073_709_551_616.0))
+        );
+
+        // Float -> Int saturating powers-of-two boundaries & NaN -> 0
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F64,
+                StaticScalarTy::I32,
+                &Const::number(2_147_483_648.0)
+            ),
+            Some(i32_c(i32::MAX))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F32,
+                StaticScalarTy::I32,
+                &Const::float32(2_147_483_648.0)
+            ),
+            Some(i32_c(i32::MAX))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F64,
+                StaticScalarTy::U32,
+                &Const::number(4_294_967_296.0)
+            ),
+            Some(Const::Int32(u32::MAX))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F64,
+                StaticScalarTy::I64,
+                &Const::number(9_223_372_036_854_775_808.0)
+            ),
+            Some(Const::Int64(i64::MAX))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F32,
+                StaticScalarTy::I64,
+                &Const::float32(9_223_372_036_854_775_808.0)
+            ),
+            Some(Const::Int64(i64::MAX))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F64,
+                StaticScalarTy::U64,
+                &Const::number(18_446_744_073_709_551_616.0)
+            ),
+            Some(Const::Int64(u64::MAX as i64))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F64,
+                StaticScalarTy::U64,
+                &Const::number(-0.75)
+            ),
+            Some(Const::Int64(0))
+        );
+        assert_eq!(
+            eval_static_cast_op(
+                StaticScalarTy::F64,
+                StaticScalarTy::I64,
+                &Const::number(f64::NAN)
+            ),
+            Some(Const::Int64(0))
+        );
+
+        // Static truthiness refuses JS float/string/reference ToBoolean on Ty::Static
+        let mut m = Module::new();
+        let sym_s = m.sym.intern("nonempty");
+        let cid_s = m.consts.intern(Const::String(sym_s));
+        let cid_f = m.consts.intern(Const::number(1.0));
+        let cid_i = m.consts.intern(Const::Int32(0));
+        let cls_id = erek_ir::ClassId::new(0);
+        m.classes.push(erek_ir::ClassData::new(sym_s, sym_s));
+        let v_ref = ValueId::new(0);
+        m.values.push(erek_ir::Value {
+            def: ValueDef::Const(cid_s),
+            ty: Ty::Static(StaticTy::Reference(cls_id)),
+        });
+        let v_f64 = ValueId::new(1);
+        m.values.push(erek_ir::Value {
+            def: ValueDef::Const(cid_f),
+            ty: Ty::Static(StaticTy::F64),
+        });
+        let v_i32 = ValueId::new(2);
+        m.values.push(erek_ir::Value {
+            def: ValueDef::Const(cid_i),
+            ty: Ty::Static(StaticTy::I32),
+        });
+        assert_eq!(
+            eval_truthiness(&m, v_ref, Some(&Const::String(sym_s))),
+            None
+        );
+        assert_eq!(eval_truthiness(&m, v_f64, Some(&Const::number(1.0))), None);
+        assert_eq!(
+            eval_truthiness(&m, v_i32, Some(&Const::Int32(0))),
+            Some(false)
+        );
+        assert_eq!(
+            eval_truthiness(&m, v_i32, Some(&Const::Int32(9))),
+            Some(true)
         );
     }
 }

@@ -23,7 +23,7 @@ env:
 
 jobs:
   static-core-oracle:
-    name: static-core-oracle (ArkTS 1.2 disasm parity + lift/verify + ets2panda/ark Dream Gate + hybrid taint)
+    name: static-core-oracle (ArkTS 1.2 disasm/asm + lift/rewrite + ets2panda/ark Dream Gate + hybrid taint)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

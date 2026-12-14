@@ -1343,6 +1343,94 @@ impl File {
             })?;
         ModuleData::from_literal_values(&la.values)
     }
+
+    /// Static `.abc` header `quickened_flag` (`+0x1c`, `0` when unset or dynamic).
+    #[inline]
+    #[must_use]
+    pub fn static_quickened_flag(&self) -> u32 {
+        self.strings
+            .static_container_meta()
+            .map_or(0, |m| m.quickened_flag)
+    }
+
+    /// Set the static `.abc` header `quickened_flag` (`+0x1c`).
+    pub fn set_static_quickened_flag(&mut self, quickened_flag: u32) {
+        self.strings.static_container_meta_mut().quickened_flag = quickened_flag;
+    }
+
+    /// Exported class descriptor [`StringId`]s recorded from a static `.abc`
+    /// header `export_table`, or `None` when not explicitly populated.
+    ///
+    /// When `None`, static [`crate::encode`] auto-exports defined (`!is_external`)
+    /// [`AccessFlags::PUBLIC`] classes whose descriptor equals `"LETSGLOBAL;"`
+    /// or ends with `"/ETSGLOBAL;"`.
+    #[inline]
+    #[must_use]
+    pub fn static_exported_classes(&self) -> Option<&[StringId]> {
+        self.strings
+            .static_container_meta()
+            .and_then(|m| m.exported_classes.as_deref())
+    }
+
+    /// Override the static `.abc` header `export_table` class descriptors
+    /// (`Some(vec)` for an explicit export list, `None` for `ETSGLOBAL`
+    /// auto-discovery on [`crate::encode`]).
+    pub fn set_static_exported_classes(&mut self, exported: Option<Vec<StringId>>) {
+        self.strings.static_container_meta_mut().exported_classes = exported;
+    }
+
+    /// Raw unpadded `0.1.0.7` export metadata blob (`has_metadata == 1`), if
+    /// present on this static `.abc` file.
+    #[inline]
+    #[must_use]
+    pub fn static_export_metadata(&self) -> Option<&[u8]> {
+        self.strings
+            .static_container_meta()
+            .and_then(|m| m.export_metadata.as_deref())
+    }
+
+    /// Set or clear the raw unpadded `0.1.0.7` export metadata blob
+    /// (`has_metadata == 1`).
+    pub fn set_static_export_metadata(&mut self, metadata: Option<Vec<u8>>) {
+        self.strings.static_container_meta_mut().export_metadata = metadata;
+    }
+
+    /// Whether `class_descriptor` was recorded as a `RegionHeader`-only
+    /// external class (omitted from top-level `header.class_idx`).
+    #[inline]
+    #[must_use]
+    pub fn is_static_region_only_class(&self, class_descriptor: StringId) -> bool {
+        self.strings.static_container_meta().is_some_and(|m| {
+            m.region_only_classes
+                .binary_search(&class_descriptor)
+                .is_ok()
+        })
+    }
+
+    /// Set the external class descriptors that should be emitted only in
+    /// `RegionHeader::class_idx` (and omitted from top-level `header.class_idx`).
+    pub fn set_static_region_only_classes(&mut self, mut classes: Vec<StringId>) {
+        classes.sort_unstable();
+        classes.dedup();
+        let mut known: Vec<StringId> = self
+            .classes
+            .iter()
+            .filter_map(|(&sid, cls)| cls.is_external.then_some(sid))
+            .collect();
+        known.extend(classes.iter().copied());
+        known.sort_unstable();
+        known.dedup();
+        let meta = self.strings.static_container_meta_mut();
+        meta.region_only_classes = classes;
+        meta.known_external_classes = Some(known);
+    }
+
+    pub(crate) fn is_known_static_external_class(&self, class_descriptor: StringId) -> bool {
+        self.strings
+            .static_container_meta()
+            .and_then(|m| m.known_external_classes.as_ref())
+            .is_some_and(|known| known.binary_search(&class_descriptor).is_ok())
+    }
 }
 
 impl HasAccessFlags for Method {

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use erek_abc::isa::EntityKind;
 use erek_abc::{
     CatchBlock, EntityRef, LiteralArray, LiteralArrayIdx, LiteralValue, MethodBody, MethodCode,
-    MethodIdx, StringPool, TryBlock,
+    MethodIdx, StringId, StringPool, TryBlock,
 };
 use erek_ir::{Const, ConstId, FuncId, LitMethodKind, Module, Sym, TypedArrayTag};
 
@@ -28,7 +28,7 @@ fn wrap_literal_array_value(wrap: MatNestedWrap, idx: LiteralArrayIdx) -> Litera
     }
 }
 
-pub(super) struct Materializer<'m, 'f> {
+pub(crate) struct Materializer<'m, 'f> {
     module: &'m Module,
     strings: &'f mut StringPool,
     literal_arrays: &'f mut Vec<LiteralArray>,
@@ -43,7 +43,7 @@ pub(super) struct Materializer<'m, 'f> {
 }
 
 impl<'m, 'f> Materializer<'m, 'f> {
-    pub(super) fn new(
+    pub(crate) fn new(
         module: &'m Module,
         strings: &'f mut StringPool,
         literal_arrays: &'f mut Vec<LiteralArray>,
@@ -171,6 +171,15 @@ impl<'m, 'f> Materializer<'m, 'f> {
         Some(EntityRef::string(sid))
     }
 
+    pub(crate) fn intern_string_id(&mut self, module: &Module, sym: Sym) -> Option<StringId> {
+        if let Some(r) = self.base_index
+            && let Some(sid) = r.string_id(module, self.strings, sym)
+        {
+            return Some(sid);
+        }
+        intern_sym(&module.sym, self.strings, sym)
+    }
+
     fn method_idx(&self, func: FuncId) -> Option<MethodIdx> {
         self.func_to_method_idx.get(func.index()).copied()
     }
@@ -179,7 +188,7 @@ impl<'m, 'f> Materializer<'m, 'f> {
         self.method_idx(func).map(EntityRef::Method)
     }
 
-    pub(super) fn literal_array_idx(&mut self, shape: ConstId) -> Option<LiteralArrayIdx> {
+    pub(crate) fn literal_array_idx(&mut self, shape: ConstId) -> Option<LiteralArrayIdx> {
         if let Some(base) = self.base_index
             && let Some(idx) = base.literal_array_idx(shape)
         {
