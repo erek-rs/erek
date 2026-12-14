@@ -1,14 +1,17 @@
 //! # `erek_abc_ir::lower` — lower converter: `erek_ir::Module` → `erek_abc::File` / `MethodBody`
 //!
-//! Format-aware lowering layer (`design/ir.md` §5, `design/decisions.md`)
-//! that compiles the SSA IR ([`erek_ir::Module`]) back to `.abc` bytecode and
-//! container structures: Hack–Grund–Goos dominance-tree SSA register
-//! allocation with Boissinot CSSA isolation and biased coalescing, slot-level
-//! parallel-copy cycle breaking, accumulator-as-cache instruction selection,
-//! basic-block layout with edge trampolines, try-range reconstruction, entity
-//! relocation and per-method `u16` compaction, in-place / owned file rewriting
+//! Format-aware lowering layer (`design/ir.md` §5, `design/static-core.md` §7.4,
+//! `design/decisions.md`) that compiles both dynamic ECMAScript
+//! ([`erek_ir::Dialect::DynamicEcma`]) and static ArkTS 1.2
+//! ([`erek_ir::Dialect::StaticArkTS`]) SSA IR ([`erek_ir::Module`]) back to
+//! `.abc` bytecodes and container structures: Hack–Grund–Goos dominance-tree SSA
+//! register allocation with Boissinot CSSA isolation and biased coalescing,
+//! width-typed (`mov` / `mov.64` / `mov.obj` / `mov.dyn`) parallel-copy cycle
+//! breaking, accumulator-as-cache instruction selection, basic-block layout with
+//! edge trampolines, try-range reconstruction, entity relocation and per-method
+//! `u16` compaction, in-place / owned container-preserving file rewriting
 //! ([`rewrite_file`], [`rewrite_file_owned`]), and standalone whole-module
-//! lowering ([`lower_module`]).
+//! lowering ([`lower_module`], [`lower_module_with_options`]).
 
 pub mod copy_resolve;
 pub mod fusion;
@@ -17,6 +20,7 @@ pub mod layout;
 pub mod method_body;
 pub mod module_lower;
 pub mod regalloc;
+pub mod static_lower;
 
 use erek_ir::{BlockId, Dialect, FuncId, Module, ModuleRecordId, ValueId};
 
@@ -26,6 +30,9 @@ pub use self::module_lower::{
     lower_module, lower_module_with_options, rebuild_method_debug, rewrite_file, rewrite_file_owned,
 };
 pub use self::regalloc::RegAlloc;
+pub use self::static_lower::{
+    StaticLayoutResult, lower_static_function, lower_static_function_with_options,
+};
 
 /// Lowering options.
 ///

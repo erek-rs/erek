@@ -27,5 +27,6 @@ mod lower_parallel_copy_slots;
 mod lower_phi_copy_cond_branch;
 mod lower_phi_swap_loop;
 mod lower_rpo_entry_first;
+mod lower_static_arkts;
 mod lower_try_range_contiguity;
 mod lower_zero_extent_block;

@@ -91,6 +91,7 @@ pub(super) fn decode_method_item(
     raw_m: &RawMethod,
     class_id: u32,
     class_source_file_off: Option<u32>,
+    class_source_lang: SourceLang,
     dialect: Dialect,
     lazy_backing: Option<&Arc<[u8]>>,
     forensic: bool,
@@ -130,18 +131,22 @@ pub(super) fn decode_method_item(
             }
         }
     };
-    let source_lang = match decode_source_lang_for(raw_m.source_lang, dialect) {
-        Ok(lang) => lang,
-        Err(err) => {
-            if forensic {
-                diagnostics.push(DecodeDiagnostic {
-                    kind: "method",
-                    offset: Some(method_off),
-                    message: err.to_string(),
-                });
-                SourceLang::PandaAssembly
-            } else {
-                return Err(err);
+    let source_lang = if dialect == Dialect::Static && raw_m.source_lang.is_none() {
+        class_source_lang
+    } else {
+        match decode_source_lang_for(raw_m.source_lang, dialect) {
+            Ok(lang) => lang,
+            Err(err) => {
+                if forensic {
+                    diagnostics.push(DecodeDiagnostic {
+                        kind: "method",
+                        offset: Some(method_off),
+                        message: err.to_string(),
+                    });
+                    SourceLang::PandaAssembly
+                } else {
+                    return Err(err);
+                }
             }
         }
     };

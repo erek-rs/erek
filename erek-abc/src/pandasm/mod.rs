@@ -43,8 +43,10 @@
 #![forbid(unsafe_code)]
 
 mod insn_ctor;
-mod parse;
+pub(crate) mod parse;
 mod static_emit;
+pub(crate) mod static_insn_ctor;
+mod static_parse;
 
 pub use parse::{DEFAULT_VERSION, ParseError, parse_file, parse_file_with_version};
 

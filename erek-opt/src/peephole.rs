@@ -1,29 +1,32 @@
 //! Peephole optimization: local constant folding and conditional-branch /
 //! switch folding backed by [`crate::const_eval`] (`design/ir.md`,
-//! `design/decisions.md` `N23`, `N37`–`N42`, `#107`).
+//! `design/static-core.md` §7, `design/decisions.md` `N23`, `N37`–`N42`, `#107`, `#137`).
 //!
 //! Key design invariants:
 //!
-//! - Arithmetic, relational/equality, and unary folds delegate to the single
-//!   shared ECMA-262 constant-evaluation kernel in [`crate::const_eval`] using
+//! - Dynamic ECMAScript (`Op::BinaryOp`, `Op::Compare`, `Op::UnaryOp`, strictly
+//!   guarded by `!has_static_ty`) and fixed-width static ArkTS 1.2
+//!   (`Op::StaticUnary`, `Op::StaticBinary`, `Op::StaticCompare`, `Op::StaticCast`,
+//!   `Op::EtsIsNullValue`) folds delegate to [`crate::const_eval`] using
 //!   left-to-right `lhs OP rhs` operand order.
 //! - Folded value instructions become [`Op::LoadConst`] of a freshly interned
 //!   [`Const`] (append-only pool; the instruction keeps its result
 //!   [`erek_ir::ValueId`], so no use rewrites are needed).
 //! - Block-ending [`Op::CondBranch`] and [`Op::Switch`] instructions fold to
 //!   [`Op::Branch`] when all normal arms share one unique target
-//!   (`normal_succs(&op).len() == 1`), when `cond`'s ECMA-262 `ToBoolean`
-//!   truthiness is statically known, or when `discriminant` is a local constant
-//!   resolved by ECMA-262 `===`, pruning any dropped normal predecessor edges
-//!   and matching [`Op::Phi`] incoming entries (`N23`) while leaving producer
-//!   instructions intact if they have observable effects.
+//!   (`normal_succs(&op).len() == 1`), when `cond`'s static integer or ECMA-262
+//!   `ToBoolean` truthiness is statically known, or when `discriminant` is a
+//!   local constant resolved by ECMA-262 `===`, pruning any dropped normal
+//!   predecessor edges and matching [`Op::Phi`] incoming entries (`N23`) while
+//!   leaving producer instructions intact if they have observable effects.
 
 use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, normal_succs};
 
 use crate::FuncPass;
 use crate::const_eval::{
-    SwitchEval, const_ref_of_value, eval_binary_op, eval_compare_op, eval_switch, eval_truthiness,
-    eval_unary_op, fold_terminator_to_jump, has_static_ty,
+    SwitchEval, const_ref_of_value, eval_binary_op, eval_compare_op, eval_ets_is_null_value,
+    eval_static_binary_op, eval_static_cast_op, eval_static_compare_op, eval_static_unary_op,
+    eval_switch, eval_truthiness, eval_unary_op, fold_terminator_to_jump, has_static_ty,
 };
 
 /// The peephole pass: local constant folding and branch/switch simplification.
@@ -65,23 +68,51 @@ impl FuncPass for Peephole {
 
 /// Try to fold a value-producing instruction into a scalar [`Const`].
 fn try_fold(module: &Module, inst_id: InstId) -> Option<Const> {
-    if has_static_ty(module, inst_id) {
-        return None;
-    }
     let inst = module.inst(inst_id)?;
     inst.result?;
     match &inst.op {
+        Op::StaticUnary { op, ty, src } => {
+            let sc = const_ref_of_value(module, *src)?;
+            eval_static_unary_op(*op, *ty, sc)
+        }
+        Op::StaticBinary { op, ty, lhs, rhs } => {
+            let lc = const_ref_of_value(module, *lhs)?;
+            let rc = const_ref_of_value(module, *rhs)?;
+            eval_static_binary_op(*op, *ty, lc, rc)
+        }
+        Op::StaticCompare { op, ty, lhs, rhs } => {
+            let lc = const_ref_of_value(module, *lhs);
+            let rc = const_ref_of_value(module, *rhs);
+            eval_static_compare_op(module, *op, *ty, *lhs, lc, *rhs, rc)
+        }
+        Op::StaticCast { from, to, src } => {
+            let sc = const_ref_of_value(module, *src)?;
+            eval_static_cast_op(*from, *to, sc)
+        }
+        Op::EtsIsNullValue { val } => {
+            let vc = const_ref_of_value(module, *val);
+            eval_ets_is_null_value(module, *val, vc)
+        }
         Op::BinaryOp { op, lhs, rhs } => {
+            if has_static_ty(module, inst_id) {
+                return None;
+            }
             let lc = const_ref_of_value(module, *lhs)?;
             let rc = const_ref_of_value(module, *rhs)?;
             eval_binary_op(*op, lc, rc)
         }
         Op::Compare { op, lhs, rhs } => {
+            if has_static_ty(module, inst_id) {
+                return None;
+            }
             let lc = const_ref_of_value(module, *lhs)?;
             let rc = const_ref_of_value(module, *rhs)?;
             eval_compare_op(&module.sym, *op, lc, rc)
         }
         Op::UnaryOp { op, operand } => {
+            if has_static_ty(module, inst_id) {
+                return None;
+            }
             let oc = const_ref_of_value(module, *operand);
             eval_unary_op(module, *op, *operand, oc)
         }

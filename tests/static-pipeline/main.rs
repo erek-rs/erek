@@ -14,11 +14,16 @@
 //! - `hybrid_taint_gate` (`#[ignore]`): sweeps real `es2abc` (1.1) + `ets2panda` (1.2)
 //!   hybrid `.hap` packages (`ets/modules.abc` + `ets/modules_static.abc`) through
 //!   whole-package cross-dialect `ESValue` taint analysis and witness path replay.
+//! - `asm_and_rewrite_gate` (`#[ignore]`): sweeps all static `.abc` fixtures through
+//!   `dis -> asm (--check) -> ark_verifier -> ark VM` (`static_asm_gate`) and
+//!   `rewrite (optimize: false & true, --check) -> ark_verifier -> ark VM` plus full
+//!   `etsstdlib.abc` (`11,470`-function) rewrite + live VM boot (`static_rewrite_gate`).
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod asm_and_rewrite_gate;
 mod corpus_offline;
 mod dream_gate;
 mod hybrid_taint_gate;

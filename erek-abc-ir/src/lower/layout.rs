@@ -455,7 +455,7 @@ fn invert_bool_branch(bc: &mut Bytecode, target: BlockId) {
 /// Reconstruct [`LoweredTryBlock`] entries from `func.try_regions` using exact
 /// O(1) per-block `(start, end)` spans and [`erek_ir::regalloc::merge_try_block_ranges`]
 /// (`R3-A3`, `N43`).
-fn reconstruct_try_blocks(
+pub(crate) fn reconstruct_try_blocks(
     module: &Module,
     func_id: FuncId,
     block_spans: &HashMap<BlockId, (usize, usize)>,

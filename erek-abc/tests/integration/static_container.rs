@@ -460,13 +460,13 @@ fn static_abc_builder_decodes_summarizes_and_disassembles_across_v0006_and_v0107
         );
         assert_eq!(file_type(&bytes), FileType::Static);
 
-        // Export table & unpadded 11-byte metadata (`"ets-meta-v7"`) inspection.
+        // Export table (`CompareMUtf8ToMUtf8`-sorted) & unpadded 11-byte metadata (`"ets-meta-v7"`) inspection.
         let exported = inspect_exported_classes(&bytes).expect("inspect_exported_classes");
         assert_eq!(
             exported,
             vec![
-                "Lcom/example/ETSGLOBAL;".to_owned(),
                 "Lcom/example/AppWidget;".to_owned(),
+                "Lcom/example/ETSGLOBAL;".to_owned(),
             ]
         );
         let meta = inspect_export_metadata(&bytes).expect("inspect_export_metadata");
@@ -500,10 +500,15 @@ fn static_abc_builder_decodes_summarizes_and_disassembles_across_v0006_and_v0107
         assert_eq!(file.file_type, FileType::Static);
         assert_eq!(file.dialect(), Some(Dialect::Static));
 
-        // `encode(&static_file)` returns `UnsupportedOutputVersion(file.version)`.
+        // `encode(&static_file)` succeeds for `0.0.0.6` and `0.1.0.7` (`#137`),
+        // while legacy `0.0.0.5` remains rejected with `UnsupportedOutputVersion`.
+        let reencoded = encode(&file).expect("static encode succeeds for 0.0.0.6/0.1.0.7");
+        assert!(validate_checksum(&reencoded));
+        let mut v0005 = file.clone();
+        v0005.version = Version::new(0, 0, 0, 5);
         assert!(matches!(
-            encode(&file),
-            Err(Error::UnsupportedOutputVersion(v)) if v == variant.version
+            encode(&v0005),
+            Err(Error::UnsupportedOutputVersion(v)) if v == Version::new(0, 0, 0, 5)
         ));
 
         // Verify region-only external class `Lstd/core/Console;` was discovered and attached

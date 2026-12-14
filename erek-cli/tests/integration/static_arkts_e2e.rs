@@ -1,8 +1,11 @@
 //! End-to-end ArkTS 1.2 Static `.abc` (`0.0.0.6`–`0.1.0.7`) L1 CLI integration
-//! tests across `info`, `dis`, `decompile` (baseline typed ArkTS 1.2, `--arkui`,
-//! `--split-modules`, `--all`, `--forensic`), `analyze` (`--callgraph`), `taint`
-//! (static-only `.hap` `--preset ohos` lifecycle + polymorphic `CallVirt`, and
-//! hybrid 1.1 ↔ 1.2 `.hap` `--all --link-modules`), and `rewrite` (`#66`, `#67`, `#68`).
+//! tests across `info`, `dis`, `asm` (`.language eTS` `0.1.0.7` default &
+//! `--version 0.0.0.6`), `decompile` (baseline typed ArkTS 1.2, `--arkui`,
+//! `--split-modules`, `--all`, `--forensic`), `analyze` (`--callgraph`,
+//! `--dominators`, `--pta`), `taint` (static-only `.hap` `--preset ohos`
+//! lifecycle + polymorphic `CallVirt`, and hybrid 1.1 ↔ 1.2 `.hap` `--all
+//! --link-modules`), and `rewrite` (`--opt`, `--check`, `--all`, `#66`, `#67`,
+//! `#68`, `#137`).
 //!
 //! 100% synthetic programmatic fixtures via `erek::abc::StaticAbcBuilder`,
 //! `erek::abc::Builder`, and `erek::pkg::StoredZipBuilder` — zero binary blobs,
@@ -1588,54 +1591,254 @@ fn decompile_forensic_preserves_local_abstract_interface_and_native_ani_declarat
     );
 }
 
-// ── 6. `erek rewrite` Phase-A read-only diagnostic & `erek analyze` ──────────
+// ── 6. Phase B (`#137`): `erek rewrite` & `erek asm` on Static ArkTS 1.2 (`0.0.0.6`–`0.1.0.7`) ──
+
+/// Minimal static ArkTS 1.2 `.abc` (`computeAnswer(): int` computing `19 + 23`)
+/// for verifying constant folding under `erek rewrite --opt --check`.
+fn synth_foldable_static_arith_abc(version: Version) -> Vec<u8> {
+    let mut b = StaticAbcBuilder::with_version(version);
+    let glob_cls = b.add_class("Lcom/example/math/ETSGLOBAL;", AccessFlags::PUBLIC);
+    b.add_exported_class(glob_cls);
+    let p_i32_0 = b.add_proto(StaticType::I32, &[]);
+    let m_compute = b.add_method(
+        glob_cls,
+        "computeAnswer",
+        p_i32_0,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_compute,
+        1,
+        0,
+        &[
+            static_insn::Movi::new(Reg(0), Imm(19)),
+            S::Ldai(Imm(23)),
+            S::Add2(Reg(0)),
+            S::Return,
+        ],
+    )
+    .expect("encode computeAnswer");
+    b.finalize()
+        .expect("finalize foldable static arithmetic .abc")
+}
 
 #[test]
-fn rewrite_rejects_static_arkts_with_exit_code_2_and_phase_a_readonly_diagnostic() {
-    let dir = tempdir("rewrite-static-readonly");
+fn rewrite_static_arkts_core_and_foldable_arithmetic_across_0_1_0_7_and_0_0_0_6() {
+    let dir = tempdir("rewrite-static-phase-b");
 
     for (ver, expected_ver) in [(V0_1_0_7, "0.1.0.7"), (V0_0_0_6, "0.0.0.6")] {
         let abc = synth_static_arkts_core_abc(ver);
-        let in_path = dir.join(format!("static_{expected_ver}.abc"));
-        let out_path = dir.join(format!("never_written_{expected_ver}.abc"));
-        std::fs::write(&in_path, &abc).expect("write static .abc");
+        let in_path = dir.join(format!("static_in_{expected_ver}.abc"));
+        let unopt_j1_path = dir.join(format!("static_unopt_j1_{expected_ver}.abc"));
+        let unopt_j2_path = dir.join(format!("static_unopt_j2_{expected_ver}.abc"));
+        let opt_j1_path = dir.join(format!("static_opt_j1_{expected_ver}.abc"));
+        let opt_j2_path = dir.join(format!("static_opt_j2_{expected_ver}.abc"));
+        std::fs::write(&in_path, &abc).expect("write input static .abc");
 
-        let in_proc_err = run_argv(&[
+        // In-process `erek_cli::run` unoptimized `--check` + subprocess `-j 2` repeatability.
+        run_argv(&[
             "erek",
+            "-j",
+            "1",
             "rewrite",
+            "--check",
             in_path.to_str().expect("utf8"),
             "-o",
-            out_path.to_str().expect("utf8"),
+            unopt_j1_path.to_str().expect("utf8"),
         ])
-        .expect_err("rewrite must reject Dialect::Static in Phase A");
-        assert_eq!(in_proc_err.exit_code(), 2, "{in_proc_err}");
-        let msg = in_proc_err.to_string();
-        assert!(msg.contains("read-only"), "expected `read-only` in: {msg}");
+        .expect("in-process rewrite --check on static .abc");
+
+        let unopt_j2_out = run_erek_ok(&[
+            "-j",
+            "2",
+            "rewrite",
+            "--check",
+            in_path.to_str().expect("utf8"),
+            "-o",
+            unopt_j2_path.to_str().expect("utf8"),
+        ]);
         assert!(
-            msg.contains("Dialect::Static"),
-            "expected `Dialect::Static` in: {msg}"
+            unopt_j2_out.stderr.is_empty(),
+            "stderr={}",
+            String::from_utf8_lossy(&unopt_j2_out.stderr)
         );
-        assert!(
-            msg.contains(expected_ver),
-            "expected version {expected_ver} in: {msg}"
-        );
-        assert!(
-            !out_path.exists(),
-            "rejected static rewrite must never leave a partial output file"
+        let unopt_j1_bytes = std::fs::read(&unopt_j1_path).expect("read unopt j1 .abc");
+        let unopt_j2_bytes = std::fs::read(&unopt_j2_path).expect("read unopt j2 .abc");
+        assert_eq!(
+            unopt_j1_bytes, unopt_j2_bytes,
+            "N20 bit-exact unoptimized static rewrite determinism (-j 1 vs -j 2) on {expected_ver}"
         );
 
-        let bin_out = run_erek(&[
+        // Optimized `--opt --check` across `-j 1`, `-j 2`, and raw binary `stdout` emission.
+        let opt_j1_out = run_erek_ok(&[
+            "-j",
+            "1",
+            "rewrite",
+            "--opt",
+            "--check",
+            in_path.to_str().expect("utf8"),
+            "-o",
+            opt_j1_path.to_str().expect("utf8"),
+        ]);
+        let opt_j2_out = run_erek_ok(&[
+            "-j",
+            "2",
+            "rewrite",
+            "--opt",
+            "--check",
+            in_path.to_str().expect("utf8"),
+            "-o",
+            opt_j2_path.to_str().expect("utf8"),
+        ]);
+        let stdout_bin_out = run_erek_ok(&[
             "rewrite",
             "--opt",
             "--check",
             in_path.to_str().expect("utf8"),
         ]);
-        assert_eq!(bin_out.status.code(), Some(2));
-        assert!(bin_out.stdout.is_empty());
-        let stderr_txt = String::from_utf8_lossy(&bin_out.stderr);
+        assert!(opt_j1_out.stderr.is_empty());
+        assert!(opt_j2_out.stderr.is_empty());
+        assert!(stdout_bin_out.stderr.is_empty());
+
+        let opt_j1_bytes = std::fs::read(&opt_j1_path).expect("read opt j1 .abc");
+        let opt_j2_bytes = std::fs::read(&opt_j2_path).expect("read opt j2 .abc");
+        assert_eq!(
+            opt_j1_bytes, opt_j2_bytes,
+            "N20 bit-exact optimized static rewrite determinism (-j 1 vs -j 2) on {expected_ver}"
+        );
+        assert_eq!(
+            stdout_bin_out.stdout, opt_j1_bytes,
+            "stdout binary emission must match -o file byte-for-byte on {expected_ver}"
+        );
+
+        // Verify both unoptimized and optimized rewritten static `.abc` pass
+        // `erek info --verify --json`, `erek decompile`, and `erek analyze`.
+        for (label, rewritten_path) in [("unopt", &unopt_j1_path), ("opt", &opt_j1_path)] {
+            let info_out = run_erek_ok(&[
+                "info",
+                "--verify",
+                "--json",
+                rewritten_path.to_str().expect("utf8"),
+            ]);
+            assert!(info_out.stderr.is_empty());
+            let info_val: serde_json::Value =
+                serde_json::from_slice(&info_out.stdout).expect("parse rewritten info json");
+            assert_eq!(info_val["file_type"], "static", "{label} {expected_ver}");
+            assert_eq!(
+                info_val["format_version"], expected_ver,
+                "{label} {expected_ver}"
+            );
+            assert_eq!(
+                info_val["verify"]["verdict"], "ok",
+                "{label} {expected_ver}"
+            );
+            assert_eq!(info_val["counts"]["methods"], 13, "{label} {expected_ver}");
+            assert_eq!(
+                info_val["counts"]["methods_with_body"], 8,
+                "{label} {expected_ver}"
+            );
+            assert_eq!(info_val["counts"]["fields"], 5, "{label} {expected_ver}");
+
+            let dec_out = run_erek_ok(&["decompile", rewritten_path.to_str().expect("utf8")]);
+            assert!(dec_out.stderr.is_empty());
+            let dec_ets = String::from_utf8(dec_out.stdout).expect("utf8 decompiled .ets");
+            for needle in [
+                "interface Measurable",
+                "abstract class BaseEntity",
+                "class MetricItem",
+                "evaluateItem",
+                "awaitLabel",
+                "TaskFailure",
+            ] {
+                assert!(
+                    dec_ets.contains(needle),
+                    "missing {needle:?} in {label} ({expected_ver}) decompiled output:\n{dec_ets}"
+                );
+            }
+
+            let an_out = run_erek_ok(&[
+                "analyze",
+                "--callgraph",
+                "--dominators",
+                "--pta",
+                "--json",
+                rewritten_path.to_str().expect("utf8"),
+            ]);
+            assert!(an_out.stderr.is_empty());
+            let an_val: serde_json::Value =
+                serde_json::from_slice(&an_out.stdout).expect("parse rewritten analyze json");
+            assert_eq!(an_val["summary"]["functions"], 13);
+            assert_eq!(an_val["summary"]["external_functions"], 1);
+            assert_eq!(an_val["pta"]["alias_rung_used"], 2);
+            assert_eq!(an_val["summary"]["resolution"]["unknown"], 0);
+        }
+
+        // Foldable static arithmetic (`19 + 23` -> `42`): verify `--opt` folds
+        // the constant, reduces decoded instruction count, and surfaces `42` in `erek decompile`.
+        let arith_in = synth_foldable_static_arith_abc(ver);
+        let arith_in_path = dir.join(format!("arith_in_{expected_ver}.abc"));
+        let arith_opt_path = dir.join(format!("arith_opt_{expected_ver}.abc"));
+        std::fs::write(&arith_in_path, &arith_in).expect("write arith_in .abc");
+
+        let arith_in_info: serde_json::Value = serde_json::from_slice(
+            &run_erek_ok(&[
+                "info",
+                "--verify",
+                "--json",
+                arith_in_path.to_str().expect("utf8"),
+            ])
+            .stdout,
+        )
+        .expect("parse arith_in info json");
+        let in_insns = arith_in_info["verify"]["instructions_decoded"]
+            .as_u64()
+            .expect("arith_in instructions_decoded");
+        assert_eq!(in_insns, 4);
+
+        let arith_rw_out = run_erek_ok(&[
+            "rewrite",
+            "--opt",
+            "--check",
+            arith_in_path.to_str().expect("utf8"),
+            "-o",
+            arith_opt_path.to_str().expect("utf8"),
+        ]);
+        assert!(arith_rw_out.stderr.is_empty());
+        let rw_summary = String::from_utf8(arith_rw_out.stdout).expect("utf8 rewrite summary");
         assert!(
-            stderr_txt.contains("read-only") && stderr_txt.contains("Dialect::Static"),
-            "stderr={stderr_txt}"
+            rw_summary.contains(", optimized"),
+            "expected `, optimized` in summary: {rw_summary}"
+        );
+
+        let arith_opt_info: serde_json::Value = serde_json::from_slice(
+            &run_erek_ok(&[
+                "info",
+                "--verify",
+                "--json",
+                arith_opt_path.to_str().expect("utf8"),
+            ])
+            .stdout,
+        )
+        .expect("parse arith_opt info json");
+        assert_eq!(arith_opt_info["format_version"], expected_ver);
+        assert_eq!(arith_opt_info["verify"]["verdict"], "ok");
+        let opt_insns = arith_opt_info["verify"]["instructions_decoded"]
+            .as_u64()
+            .expect("arith_opt instructions_decoded");
+        assert!(
+            opt_insns < in_insns,
+            "expected constant folding to reduce instructions ({in_insns} -> {opt_insns}) on {expected_ver}"
+        );
+
+        let arith_dec_out = run_erek_ok(&["decompile", arith_opt_path.to_str().expect("utf8")]);
+        let arith_dec_ets = String::from_utf8(arith_dec_out.stdout).expect("utf8 arith decompile");
+        assert!(
+            arith_dec_ets.contains("return 42;"),
+            "expected folded `return 42;` in decompiled static output ({expected_ver}):\n{arith_dec_ets}"
+        );
+        assert!(
+            !arith_dec_ets.contains("19") && !arith_dec_ets.contains("23"),
+            "unfolded operands 19/23 must not remain after `--opt` ({expected_ver}):\n{arith_dec_ets}"
         );
     }
 
@@ -1658,6 +1861,343 @@ fn rewrite_rejects_static_arkts_with_exit_code_2_and_phase_a_readonly_diagnostic
     assert_eq!(an_val["summary"]["functions"], 13);
     assert_eq!(an_val["summary"]["external_functions"], 1);
     assert_eq!(an_val["pta"]["alias_rung_used"], 2);
+}
+
+#[test]
+fn rewrite_all_opt_check_rewrites_hybrid_1_1_and_1_2_hap_deterministically() {
+    let dir = tempdir("rewrite-hybrid-hap-phase-b");
+    let dyn_abc = synth_dynamic_arkts_abc();
+    let static_abc = synth_static_arkts_core_abc(V0_1_0_7);
+    let hap_bytes = hybrid_arkts_hap("entry", &dyn_abc, &static_abc);
+    let hap_path = dir.join("hybrid_11_12.hap");
+    std::fs::write(&hap_path, &hap_bytes).expect("write hybrid_11_12.hap");
+
+    // Undisambiguated multi-module hybrid `.hap` must fail with exit code 1 and write nothing.
+    let missing_sel_out = dir.join("never_written_hybrid.abc");
+    let undisamb = run_erek(&[
+        "rewrite",
+        hap_path.to_str().expect("utf8"),
+        "-o",
+        missing_sel_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(undisamb.status.code(), Some(1));
+    assert!(!missing_sel_out.exists());
+
+    // `--all --opt --check -o <out_dir>` rewrites both `entry.abc` (12.x dynamic)
+    // and `entry__modules_static.abc` (0.1.0.7 static) deterministically (`-j 1` vs `-j 2`).
+    let out_dir_j1 = dir.join("rewritten_j1");
+    let out_dir_j2 = dir.join("rewritten_j2");
+    let rw_j1 = run_erek_ok(&[
+        "-j",
+        "1",
+        "rewrite",
+        hap_path.to_str().expect("utf8"),
+        "--all",
+        "--opt",
+        "--check",
+        "-o",
+        out_dir_j1.to_str().expect("utf8"),
+    ]);
+    let rw_j2 = run_erek_ok(&[
+        "-j",
+        "2",
+        "rewrite",
+        hap_path.to_str().expect("utf8"),
+        "--all",
+        "--opt",
+        "--check",
+        "-o",
+        out_dir_j2.to_str().expect("utf8"),
+    ]);
+    assert!(rw_j1.stderr.is_empty());
+    assert!(rw_j2.stderr.is_empty());
+
+    assert_eq!(
+        collect_rel_files_sorted(&out_dir_j1),
+        vec![
+            "entry.abc".to_string(),
+            "entry__modules_static.abc".to_string()
+        ]
+    );
+    let dyn_j1 = std::fs::read(out_dir_j1.join("entry.abc")).expect("read entry.abc j1");
+    let dyn_j2 = std::fs::read(out_dir_j2.join("entry.abc")).expect("read entry.abc j2");
+    let st_j1 = std::fs::read(out_dir_j1.join("entry__modules_static.abc"))
+        .expect("read entry__modules_static.abc j1");
+    let st_j2 = std::fs::read(out_dir_j2.join("entry__modules_static.abc"))
+        .expect("read entry__modules_static.abc j2");
+    assert_eq!(dyn_j1, dyn_j2, "N20 determinism on dynamic module");
+    assert_eq!(st_j1, st_j2, "N20 determinism on static module");
+
+    // Verify both emitted `.abc` containers pass `erek info --verify --json`.
+    let dyn_info: serde_json::Value = serde_json::from_slice(
+        &run_erek_ok(&[
+            "info",
+            "--verify",
+            "--json",
+            out_dir_j1.join("entry.abc").to_str().expect("utf8"),
+        ])
+        .stdout,
+    )
+    .expect("parse entry.abc info json");
+    assert_eq!(dyn_info["file_type"], "dynamic");
+    assert!(
+        dyn_info["format_version"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("12.")),
+        "expected 12.x dynamic version, got {dyn_info}"
+    );
+    assert_eq!(dyn_info["verify"]["verdict"], "ok");
+
+    let st_info: serde_json::Value = serde_json::from_slice(
+        &run_erek_ok(&[
+            "info",
+            "--verify",
+            "--json",
+            out_dir_j1
+                .join("entry__modules_static.abc")
+                .to_str()
+                .expect("utf8"),
+        ])
+        .stdout,
+    )
+    .expect("parse entry__modules_static.abc info json");
+    assert_eq!(st_info["file_type"], "static");
+    assert_eq!(st_info["format_version"], "0.1.0.7");
+    assert_eq!(st_info["verify"]["verdict"], "ok");
+    assert_eq!(st_info["counts"]["methods"], 13);
+    assert_eq!(st_info["counts"]["methods_with_body"], 8);
+
+    // Single-module selection `--module entry__modules_static` matches `--all` output byte-for-byte.
+    let single_static_path = dir.join("single_selected_static.abc");
+    run_erek_ok(&[
+        "rewrite",
+        hap_path.to_str().expect("utf8"),
+        "--module",
+        "entry__modules_static",
+        "--opt",
+        "--check",
+        "-o",
+        single_static_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        std::fs::read(&single_static_path).expect("read single_selected_static.abc"),
+        st_j1
+    );
+}
+
+#[test]
+fn rewrite_rejects_pre_0_0_0_6_static_abc_and_hybrid_hap_atomically_with_exit_code_2() {
+    let dir = tempdir("rewrite-reject-0-0-0-5");
+
+    // 1. Minimal static `.abc` with version bytes `[12..16]` patched to `[0, 0, 0, 5]`,
+    //    plus a full `64B`-header `0.0.0.5` static container built via `StaticAbcBuilder`.
+    let mut min_b = StaticAbcBuilder::with_version(V0_1_0_7);
+    let min_cls = min_b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let min_proto = min_b.add_proto(StaticType::Void, &[]);
+    let min_m = min_b.add_method(
+        min_cls,
+        "main",
+        min_proto,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    min_b
+        .method_set_body(min_m, 0, 0, &[S::ReturnVoid])
+        .expect("encode minimal static main");
+    let mut patched_v0005 = min_b.finalize().expect("finalize minimal static .abc");
+    patched_v0005[12..16].copy_from_slice(&[0, 0, 0, 5]);
+
+    let built_v0005 = synth_static_arkts_core_abc(Version::new(0, 0, 0, 5));
+
+    for (tag, bad_abc) in [("patched", &patched_v0005), ("built", &built_v0005)] {
+        let in_path = dir.join(format!("static_0_0_0_5_{tag}.abc"));
+        let out_path = dir.join(format!("never_written_0_0_0_5_{tag}.abc"));
+        std::fs::write(&in_path, bad_abc).expect("write 0.0.0.5 static .abc");
+
+        let in_proc_err = run_argv(&[
+            "erek",
+            "rewrite",
+            "--opt",
+            "--check",
+            in_path.to_str().expect("utf8"),
+            "-o",
+            out_path.to_str().expect("utf8"),
+        ])
+        .expect_err("0.0.0.5 static .abc must be rejected");
+        assert_eq!(in_proc_err.exit_code(), 2, "{tag}: {in_proc_err}");
+        let msg = in_proc_err.to_string();
+        assert!(
+            msg.contains("0.0.0.5") && msg.contains("0.0.0.6"),
+            "{tag}: expected 0.0.0.5 and 0.0.0.6 in diagnostic: {msg}"
+        );
+        assert!(
+            !out_path.exists(),
+            "{tag}: rejected 0.0.0.5 rewrite must never create -o output file"
+        );
+
+        let bin_out = run_erek(&[
+            "rewrite",
+            in_path.to_str().expect("utf8"),
+            "-o",
+            out_path.to_str().expect("utf8"),
+        ]);
+        assert_eq!(bin_out.status.code(), Some(2));
+        assert!(bin_out.stdout.is_empty());
+        let stderr_txt = String::from_utf8_lossy(&bin_out.stderr);
+        assert!(
+            stderr_txt.contains("0.0.0.5") && stderr_txt.contains("0.0.0.6"),
+            "{tag}: stderr={stderr_txt}"
+        );
+        assert!(!out_path.exists());
+
+        // 2. Hybrid 1.1 + 1.2 `.hap` containing a `0.0.0.5` static module must fail
+        //    atomically before creating `-o <out_dir>` or emitting `entry.abc`.
+        let bad_hap = hybrid_arkts_hap("entry", &synth_dynamic_arkts_abc(), bad_abc);
+        let bad_hap_path = dir.join(format!("hybrid_0_0_0_5_{tag}.hap"));
+        let bad_out_dir = dir.join(format!("never_created_dir_{tag}"));
+        std::fs::write(&bad_hap_path, &bad_hap).expect("write hybrid 0.0.0.5 .hap");
+
+        let hap_out = run_erek(&[
+            "rewrite",
+            bad_hap_path.to_str().expect("utf8"),
+            "--all",
+            "--opt",
+            "--check",
+            "-o",
+            bad_out_dir.to_str().expect("utf8"),
+        ]);
+        assert_eq!(hap_out.status.code(), Some(2));
+        assert!(hap_out.stdout.is_empty());
+        let hap_stderr = String::from_utf8_lossy(&hap_out.stderr);
+        assert!(
+            hap_stderr.contains("0.0.0.5") && hap_stderr.contains("0.0.0.6"),
+            "{tag}: hybrid stderr={hap_stderr}"
+        );
+        assert!(
+            !bad_out_dir.exists(),
+            "{tag}: atomic preflight rejection must not create -o <out_dir>"
+        );
+    }
+}
+
+#[test]
+fn dis_to_asm_check_roundtrips_static_arkts_pa_across_0_1_0_7_default_and_0_0_0_6() {
+    let dir = tempdir("dis-asm-static-phase-b");
+    let src_abc = synth_static_arkts_core_abc(V0_1_0_7);
+    let src_abc_path = dir.join("src_0_1_0_7.abc");
+    let pa_path = dir.join("disassembled_static.pa");
+    std::fs::write(&src_abc_path, &src_abc).expect("write src_0_1_0_7.abc");
+
+    // 1. Disassemble static `0.1.0.7` `.abc` to `.pa` via `erek dis`.
+    let dis_out = run_erek_ok(&[
+        "dis",
+        src_abc_path.to_str().expect("utf8"),
+        "-o",
+        pa_path.to_str().expect("utf8"),
+    ]);
+    assert!(dis_out.stderr.is_empty());
+    let pa_text = std::fs::read_to_string(&pa_path).expect("read disassembled .pa");
+    assert!(
+        pa_text.contains(".language eTS"),
+        "expected `.language eTS` in static .pa:\n{pa_text}"
+    );
+
+    // 2. Re-assemble without `--version` (`0.1.0.7` auto-selected on `.language eTS`)
+    //    and with explicit `--version 0.0.0.6`.
+    let out_0107_path = dir.join("assembled_default_0_1_0_7.abc");
+    let out_0006_path = dir.join("assembled_explicit_0_0_0_6.abc");
+
+    run_argv(&[
+        "erek",
+        "asm",
+        "--check",
+        pa_path.to_str().expect("utf8"),
+        "-o",
+        out_0107_path.to_str().expect("utf8"),
+    ])
+    .expect("in-process erek asm --check default 0.1.0.7");
+
+    let asm_stdout_0107 = run_erek_ok(&["asm", "--check", pa_path.to_str().expect("utf8")]);
+    assert!(asm_stdout_0107.stderr.is_empty());
+    assert_eq!(
+        asm_stdout_0107.stdout,
+        std::fs::read(&out_0107_path).expect("read out_0107.abc"),
+        "N20 bit-exact stdout vs -o emission for `erek asm --check`"
+    );
+
+    let asm_0006_out = run_erek_ok(&[
+        "asm",
+        "--check",
+        "--version",
+        "0.0.0.6",
+        pa_path.to_str().expect("utf8"),
+        "-o",
+        out_0006_path.to_str().expect("utf8"),
+    ]);
+    assert!(asm_0006_out.stderr.is_empty());
+
+    for (expected_ver, assembled_path) in [("0.1.0.7", &out_0107_path), ("0.0.0.6", &out_0006_path)]
+    {
+        let info_out = run_erek_ok(&[
+            "info",
+            "--verify",
+            "--json",
+            assembled_path.to_str().expect("utf8"),
+        ]);
+        assert!(info_out.stderr.is_empty());
+        let info_val: serde_json::Value =
+            serde_json::from_slice(&info_out.stdout).expect("parse assembled info json");
+        assert_eq!(info_val["file_type"], "static");
+        assert_eq!(info_val["format_version"], expected_ver);
+        assert_eq!(info_val["verify"]["verdict"], "ok");
+        assert_eq!(info_val["counts"]["methods"], 13);
+        assert_eq!(info_val["counts"]["methods_with_body"], 8);
+        assert_eq!(info_val["counts"]["fields"], 5);
+
+        let dec_out = run_erek_ok(&["decompile", assembled_path.to_str().expect("utf8")]);
+        assert!(dec_out.stderr.is_empty());
+        let dec_ets = String::from_utf8(dec_out.stdout).expect("utf8 assembled decompile");
+        assert!(
+            dec_ets.contains("class MetricItem") && dec_ets.contains("evaluateItem"),
+            "decompile on assembled {expected_ver} .abc missing expected declarations:\n{dec_ets}"
+        );
+    }
+
+    // 3. Passing a dynamic `.abc` version (`--version 12.0.6.0`) on a `.language eTS`
+    //    static `.pa` must fail cleanly as a User error (exit code 1) and write no file.
+    let bad_dyn_out = dir.join("never_written_12_0_6_0.abc");
+    let in_proc_err = run_argv(&[
+        "erek",
+        "asm",
+        "--check",
+        "--version",
+        "12.0.6.0",
+        pa_path.to_str().expect("utf8"),
+        "-o",
+        bad_dyn_out.to_str().expect("utf8"),
+    ])
+    .expect_err("asm --version 12.0.6.0 on static .pa must fail");
+    assert_eq!(in_proc_err.exit_code(), 1, "{in_proc_err}");
+    assert!(!bad_dyn_out.exists());
+
+    let bin_bad_ver = run_erek(&[
+        "asm",
+        "--version",
+        "12.0.6.0",
+        pa_path.to_str().expect("utf8"),
+        "-o",
+        bad_dyn_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(bin_bad_ver.status.code(), Some(1));
+    assert!(bin_bad_ver.stdout.is_empty());
+    let stderr_txt = String::from_utf8_lossy(&bin_bad_ver.stderr);
+    assert!(
+        stderr_txt.contains("12.0.6.0") && stderr_txt.contains(".language eTS"),
+        "stderr={stderr_txt}"
+    );
+    assert!(
+        !bad_dyn_out.exists(),
+        "failed `erek asm --version 12.0.6.0` must not write an output file"
+    );
 }
 
 // ── 7. Wave 3B (`#67`): Static `.hap` Taint, Hybrid 1.1 ↔ 1.2 `.hap` Taint & Static Call-Graph ──

@@ -1,10 +1,11 @@
 //! Sparse Conditional Constant Propagation (Wegman–Zadeck 1991; `design/ir.md`,
-//! `design/decisions.md` `N23`, `N37`–`N42`, `N47`, `#107`).
+//! `design/static-core.md` §7, `design/decisions.md` `N23`, `N37`–`N42`, `N47`, `#107`, `#137`).
 //!
 //! Lattice: `Top → Constant(Const) → Bottom`.
 //! Dual worklist: kinded CFG edges `(from, to, EdgeKind)` + SSA value users.
-//! All operator (`lhs OP rhs`), comparison, unary, `ToBoolean`, and `Switch`
-//! (`===`) evaluations delegate to the shared ECMA-262 kernel in
+//! All dynamic ECMAScript and fixed-width `Dialect::StaticArkTS` operator
+//! (`lhs OP rhs`), comparison, unary, cast, `ets.isnullvalue`, truthiness, and
+//! `Switch` (`===`) evaluations delegate to the shared kernel in
 //! [`crate::const_eval`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,8 +17,10 @@ use erek_ir::{
 
 use crate::FuncPass;
 use crate::const_eval::{
-    SwitchEval, block_phis, eval_binary_op, eval_compare_op, eval_switch, eval_truthiness,
-    eval_unary_op, fold_terminator_to_jump, has_static_ty, is_sccp_lattice_const,
+    SwitchEval, block_phis, eval_binary_op, eval_compare_op, eval_ets_is_null_value,
+    eval_static_binary_op, eval_static_cast_op, eval_static_compare_op, eval_static_unary_op,
+    eval_switch, eval_truthiness, eval_unary_op, fold_terminator_to_jump, has_static_ty,
+    is_sccp_lattice_const,
 };
 
 /// Lattice value for SCCP. [`Const::Number`] stores raw IEEE-754 `u64` bits so
@@ -390,6 +393,80 @@ fn evaluate_inst(
         Op::LoadConst(cid) => match module.consts.get(*cid) {
             Some(c) if is_sccp_lattice_const(c) => Some(LatticeVal::Constant(c.clone())),
             _ => Some(LatticeVal::Bottom),
+        },
+
+        Op::StaticUnary { op, ty, src } => match get_lattice(module, lattice, *src) {
+            LatticeVal::Top => None,
+            LatticeVal::Bottom => Some(LatticeVal::Bottom),
+            LatticeVal::Constant(sc) => Some(
+                eval_static_unary_op(*op, *ty, &sc)
+                    .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+            ),
+        },
+
+        Op::StaticBinary { op, ty, lhs, rhs } => {
+            let lv = get_lattice(module, lattice, *lhs);
+            let rv = get_lattice(module, lattice, *rhs);
+            match (&lv, &rv) {
+                (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
+                (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
+                (LatticeVal::Constant(lc), LatticeVal::Constant(rc)) => Some(
+                    eval_static_binary_op(*op, *ty, lc, rc)
+                        .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+                ),
+            }
+        }
+
+        Op::StaticCompare { op, ty, lhs, rhs } => {
+            let lv = get_lattice(module, lattice, *lhs);
+            let rv = get_lattice(module, lattice, *rhs);
+            if ty.is_ref() {
+                if matches!(lv, LatticeVal::Top) || matches!(rv, LatticeVal::Top) {
+                    return None;
+                }
+                let lc = match &lv {
+                    LatticeVal::Constant(c) => Some(c),
+                    _ => None,
+                };
+                let rc = match &rv {
+                    LatticeVal::Constant(c) => Some(c),
+                    _ => None,
+                };
+                Some(
+                    eval_static_compare_op(module, *op, *ty, *lhs, lc, *rhs, rc)
+                        .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+                )
+            } else {
+                match (&lv, &rv) {
+                    (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
+                    (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
+                    (LatticeVal::Constant(lc), LatticeVal::Constant(rc)) => Some(
+                        eval_static_compare_op(module, *op, *ty, *lhs, Some(lc), *rhs, Some(rc))
+                            .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+                    ),
+                }
+            }
+        }
+
+        Op::StaticCast { from, to, src } => match get_lattice(module, lattice, *src) {
+            LatticeVal::Top => None,
+            LatticeVal::Bottom => Some(LatticeVal::Bottom),
+            LatticeVal::Constant(sc) => Some(
+                eval_static_cast_op(*from, *to, &sc)
+                    .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+            ),
+        },
+
+        Op::EtsIsNullValue { val } => match get_lattice(module, lattice, *val) {
+            LatticeVal::Top => None,
+            LatticeVal::Constant(c) => Some(
+                eval_ets_is_null_value(module, *val, Some(&c))
+                    .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+            ),
+            LatticeVal::Bottom => Some(
+                eval_ets_is_null_value(module, *val, None)
+                    .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+            ),
         },
 
         Op::BinaryOp { op, lhs, rhs } => {

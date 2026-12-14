@@ -376,7 +376,8 @@ fn disassemble_bytes<'py>(
     Ok(PyBytes::new(py, &raw))
 }
 
-/// Assemble pandasm `.pa` text bytes into an `.abc` container.
+/// Assemble dynamic (`.language ECMAScript`) or static ArkTS 1.2 (`.language eTS`,
+/// `0.0.0.6`–`0.1.0.7`) pandasm `.pa` text bytes into an `.abc` container.
 #[pyfunction]
 #[pyo3(signature = (pa, source_name = "input.pa", version = None, check = true))]
 fn assemble_pa<'py>(
@@ -782,8 +783,9 @@ fn taint_bytes<'py>(
     Ok(out)
 }
 
-/// Rewrite an `.abc` or `.hbc` (`v84`–`v99` -> `v99`) module through
-/// `decode -> lift -> [opt] -> lower -> encode` in memory.
+/// Rewrite a dynamic or static ArkTS 1.2 `.abc` (`0.0.0.6`–`0.1.0.7`, `9.0.0.0`–`24.0.0.0`)
+/// or `.hbc` (`v84`–`v99` -> `v99`) module through `decode -> lift -> [opt] -> lower -> encode`
+/// in memory.
 #[pyfunction]
 #[pyo3(signature = (data, source_name = "input.abc", optimize = false, check = true, module = None, jobs = None))]
 fn rewrite_bytes<'py>(

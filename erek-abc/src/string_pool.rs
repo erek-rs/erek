@@ -206,12 +206,30 @@ impl StaticAnnOffsets {
     }
 }
 
+/// Optional `Dialect::Static` container header & external-class visibility
+/// metadata attached to [`StringPool`] (`O(1)` `Arc` clone, zero overhead on
+/// dynamic files).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StaticContainerMeta {
+    pub(crate) quickened_flag: u32,
+    pub(crate) exported_classes: Option<Vec<StringId>>,
+    pub(crate) export_metadata: Option<Vec<u8>>,
+    /// Sorted, deduplicated external class `StringId`s excluded from top-level
+    /// `header.class_idx` (`in_header_class_idx == false`).
+    pub(crate) region_only_classes: Vec<StringId>,
+    /// Sorted, deduplicated snapshot of external class `StringId`s whose
+    /// `header.class_idx` vs. `RegionHeader`-only visibility was explicitly
+    /// observed (`decode`) or configured (`File::set_static_region_only_classes`).
+    pub(crate) known_external_classes: Option<Vec<StringId>>,
+}
+
 /// Append-only, deduplicating flat-arena MUTF-8 / UTF-8 string pool.
 #[derive(Clone, Debug)]
 pub struct StringPool {
     arena: Arc<Arena>,
     index: Option<Index>,
     static_ann_offsets: Option<Arc<StaticAnnOffsets>>,
+    static_container_meta: Option<Arc<StaticContainerMeta>>,
 }
 
 impl Default for StringPool {
@@ -227,6 +245,7 @@ impl StringPool {
             arena: Arc::new(Arena::new()),
             index: Some(Index::new()),
             static_ann_offsets: None,
+            static_container_meta: None,
         }
     }
 
@@ -237,6 +256,22 @@ impl StringPool {
     #[inline]
     pub(crate) fn static_ann_offsets(&self) -> Option<&StaticAnnOffsets> {
         self.static_ann_offsets.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn static_container_meta(&self) -> Option<&StaticContainerMeta> {
+        self.static_container_meta.as_deref()
+    }
+
+    pub(crate) fn static_container_meta_mut(&mut self) -> &mut StaticContainerMeta {
+        let arc = self
+            .static_container_meta
+            .get_or_insert_with(|| Arc::new(StaticContainerMeta::default()));
+        Arc::make_mut(arc)
+    }
+
+    pub(crate) fn set_static_container_meta(&mut self, meta: StaticContainerMeta) {
+        self.static_container_meta = Some(Arc::new(meta));
     }
 
     /// Drop the transient reverse-lookup hash tables while retaining all

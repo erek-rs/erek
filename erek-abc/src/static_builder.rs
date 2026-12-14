@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::error::Error;
@@ -17,7 +19,8 @@ use crate::isa::{
     STATIC_TYPE_ID_I16, STATIC_TYPE_ID_I32, STATIC_TYPE_ID_I64, STATIC_TYPE_ID_REFERENCE,
     STATIC_TYPE_ID_TAGGED, STATIC_TYPE_ID_U1, STATIC_TYPE_ID_U8, STATIC_TYPE_ID_U16,
     STATIC_TYPE_ID_U32, STATIC_TYPE_ID_U64, STATIC_TYPE_ID_VOID, STATIC_VERSION_BYTES,
-    StaticBytecode, StaticEntityKind, Version, encode_static, relocate_static_entity_id,
+    StaticBytecode, StaticEntityKind, StaticOperand, Version, encode_static,
+    relocate_static_entity_id,
 };
 use crate::string_pool::mutf8_encode_cow;
 use crate::types::{AccessFlags, AnnotationValueType as AVT, Dialect, SourceLang};
@@ -26,6 +29,8 @@ const MAGIC: [u8; 8] = *b"PANDA\0\0\0";
 const STATIC_V5_HEADER_SIZE: usize = 64;
 const STATIC_V6_V7_HEADER_SIZE: usize = 72;
 const PRIMITIVE_CLASS_IDX_COUNT: u32 = 12;
+const MAX_INDEX_16: usize = (u16::MAX as usize) - 1; // 65,534
+const MAX_STRING_UTF16_LEN: u32 = 0x7fff_ffff;
 
 /// Handle to an interned MUTF-8 `StringItem` in [`StaticAbcBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -141,6 +146,11 @@ impl StaticMethodId {
 pub struct StaticLiteralArrayId(u32);
 
 impl StaticLiteralArrayId {
+    #[inline]
+    pub(crate) const fn from_raw_internal(raw: u32) -> Self {
+        Self(raw)
+    }
+
     /// Raw 0-based index in the header `literalarray_idx` table.
     #[inline]
     #[must_use]
@@ -304,6 +314,13 @@ pub enum StaticTypedArray {
     String(Vec<StaticStringId>),
 }
 
+/// Target of a method-handle annotation value in [`StaticAbcBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticMethodHandleTarget {
+    Method(StaticMethodId),
+    Field(StaticFieldId),
+}
+
 /// Element value inside a static `AnnotationItem`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StaticAnnotationValue {
@@ -323,12 +340,52 @@ pub enum StaticAnnotationValue {
     Method(StaticMethodId),
     Enum(StaticFieldId),
     Annotation(StaticAnnotationId),
+    MethodHandle {
+        handle_type: u8,
+        target: StaticMethodHandleTarget,
+    },
     LiteralArray(StaticLiteralArrayId),
+    Void,
+    StringNullptr,
     /// Untyped empty annotation array (`tag = b'H'` / `TypeId::VOID`, `count = 0`).
     EmptyArray,
+    U1Array(Vec<bool>),
+    I8Array(Vec<i8>),
+    U8Array(Vec<u8>),
+    I16Array(Vec<i16>),
+    U16Array(Vec<u16>),
     I32Array(Vec<i32>),
+    U32Array(Vec<u32>),
+    I64Array(Vec<i64>),
+    U64Array(Vec<u64>),
+    F32Array(Vec<f32>),
+    F64Array(Vec<f64>),
     StringArray(Vec<StaticStringId>),
     RecordArray(Vec<StaticClassId>),
+    MethodArray(Vec<StaticMethodId>),
+    EnumArray(Vec<StaticFieldId>),
+    AnnotationArray(Vec<StaticAnnotationId>),
+    MethodHandleArray(Vec<(u8, StaticMethodHandleTarget)>),
+}
+
+/// Symbolic entity target for relocate-capable static bytecode emission
+/// ([`StaticAbcBuilder::method_set_body_with_relocs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticCodeEntity {
+    String(StaticStringId),
+    Type(StaticType),
+    Method(StaticMethodId),
+    Field(StaticFieldId),
+    LiteralArray(StaticLiteralArrayId),
+}
+
+/// Explicit entity operand relocation entry for a static instruction at
+/// `insn_index` (`entity_ordinal` in `StaticBytecode::entity_operands_inline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticCodeReloc {
+    pub insn_index: u32,
+    pub entity_ordinal: u32,
+    pub target: StaticCodeEntity,
 }
 
 /// Named element of an `AnnotationItem`.
@@ -412,7 +469,7 @@ impl StagedSourceLang {
 
 #[derive(Clone)]
 struct ClassDef {
-    descriptor: String,
+    descriptor: Box<[u8]>,
     is_external: bool,
     in_header_class_idx: bool,
     super_class: Option<StaticClassId>,
@@ -454,6 +511,14 @@ enum StagedCodeBody {
         bytes: Vec<u8>,
         insn_offsets: Vec<u32>,
         string_relocs: Vec<(u32, u32, StaticStringId)>,
+        multi_region_relocs: Vec<(u32, u32, StaticCodeEntity)>,
+    },
+    Relocated {
+        num_vregs: u32,
+        num_args: u32,
+        bytes: Vec<u8>,
+        insn_offsets: Vec<u32>,
+        relocs: Vec<(u32, u32, StaticCodeEntity)>,
     },
     Raw {
         num_vregs: u32,
@@ -483,6 +548,7 @@ struct MethodDef {
     body: Option<StagedCodeBody>,
     try_blocks: Vec<StagedTryBlock>,
     debug_info: Option<StaticMethodDebugDef>,
+    debug_param_name_slots: Option<Vec<Option<StaticStringId>>>,
     annotations: Vec<StaticAnnotationId>,
     runtime_annotations: Vec<StaticAnnotationId>,
     type_annotations: Vec<StaticAnnotationId>,
@@ -501,6 +567,12 @@ enum LiteralArrayDef {
 }
 
 #[derive(Clone)]
+struct LiteralArrayEntry {
+    def: LiteralArrayDef,
+    in_header_table: bool,
+}
+
+#[derive(Clone)]
 struct AnnotationDef {
     class: StaticClassId,
     elements: Vec<StaticAnnotationElem>,
@@ -513,6 +585,7 @@ enum PatchTarget {
     Method(StaticMethodId),
     LiteralArray(StaticLiteralArrayId),
     Annotation(StaticAnnotationId),
+    MethodHandle(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -526,13 +599,13 @@ struct PatchU32 {
 pub struct StaticAbcBuilder {
     version: Version,
     quickened_flag: u32,
-    strings: Vec<String>,
-    string_lookup: HashMap<String, StaticStringId>,
+    strings: Vec<Box<[u8]>>,
+    string_lookup: HashMap<Box<[u8]>, StaticStringId>,
     classes: Vec<ClassDef>,
     protos: Vec<ProtoDef>,
     fields: Vec<FieldDef>,
     methods: Vec<MethodDef>,
-    literal_arrays: Vec<LiteralArrayDef>,
+    literal_arrays: Vec<LiteralArrayEntry>,
     annotations: Vec<AnnotationDef>,
     exported_classes: Vec<StaticClassId>,
     export_metadata: Option<Vec<u8>>,
@@ -590,11 +663,20 @@ impl StaticAbcBuilder {
     /// Intern (deduplicated in insertion order) a UTF-8 string into the
     /// container's `StringItem` section.
     pub fn intern_string(&mut self, text: &str) -> StaticStringId {
-        if let Some(&existing) = self.string_lookup.get(text) {
+        let raw = mutf8_encode_cow(text);
+        self.intern_mutf8(&raw)
+    }
+
+    /// Intern (deduplicated in insertion order) raw MUTF-8 bytes (without a
+    /// trailing NUL byte) losslessly into the container's `StringItem` section,
+    /// preserving lone surrogates (`ED A0..BF 80..BF`) byte-for-byte.
+    pub fn intern_mutf8(&mut self, mutf8_bytes: &[u8]) -> StaticStringId {
+        let clean = sanitize_mutf8_cow(mutf8_bytes);
+        if let Some(&existing) = self.string_lookup.get(clean.as_ref()) {
             return existing;
         }
         let id = StaticStringId(self.strings.len() as u32);
-        let owned = text.to_owned();
+        let owned: Box<[u8]> = clean.into_owned().into_boxed_slice();
         self.strings.push(owned.clone());
         self.string_lookup.insert(owned, id);
         id
@@ -603,9 +685,23 @@ impl StaticAbcBuilder {
     /// Add a defined (`is_external = false`) class/record with default
     /// `SourceLang::ArkTs` (`STATIC_SOURCE_LANG_ETS = 5`).
     pub fn add_class(&mut self, descriptor: &str, access_flags: AccessFlags) -> StaticClassId {
+        let raw = mutf8_encode_cow(descriptor);
+        self.add_class_mutf8(&raw, access_flags)
+    }
+
+    /// Add a defined (`is_external = false`) class/record from raw MUTF-8
+    /// descriptor bytes.
+    pub fn add_class_mutf8(
+        &mut self,
+        descriptor_mutf8: &[u8],
+        access_flags: AccessFlags,
+    ) -> StaticClassId {
         let id = StaticClassId(self.classes.len() as u32);
+        let descriptor = sanitize_mutf8_cow(descriptor_mutf8)
+            .into_owned()
+            .into_boxed_slice();
         self.classes.push(ClassDef {
-            descriptor: descriptor.to_owned(),
+            descriptor,
             is_external: false,
             in_header_class_idx: true,
             super_class: None,
@@ -627,23 +723,30 @@ impl StaticAbcBuilder {
     /// `"Lstd/core/String;"`, `"[I"`) listed in both `header.class_idx` and
     /// `RegionHeader::class_idx`.
     pub fn add_external_class(&mut self, descriptor: &str) -> StaticClassId {
-        self.add_external_class_with_visibility(descriptor, true)
+        let raw = mutf8_encode_cow(descriptor);
+        self.add_external_class_mutf8(&raw, true)
     }
 
     /// Add an external (`ForeignClassItem`) class/type referenced only via
     /// `RegionHeader::class_idx` (omitted from top-level `header.class_idx`).
     pub fn add_region_only_external_class(&mut self, descriptor: &str) -> StaticClassId {
-        self.add_external_class_with_visibility(descriptor, false)
+        let raw = mutf8_encode_cow(descriptor);
+        self.add_external_class_mutf8(&raw, false)
     }
 
-    fn add_external_class_with_visibility(
+    /// Add an external (`ForeignClassItem`) class/type from raw MUTF-8
+    /// descriptor bytes with explicit top-level `header.class_idx` visibility.
+    pub fn add_external_class_mutf8(
         &mut self,
-        descriptor: &str,
+        descriptor_mutf8: &[u8],
         in_header_class_idx: bool,
     ) -> StaticClassId {
         let id = StaticClassId(self.classes.len() as u32);
+        let descriptor = sanitize_mutf8_cow(descriptor_mutf8)
+            .into_owned()
+            .into_boxed_slice();
         self.classes.push(ClassDef {
-            descriptor: descriptor.to_owned(),
+            descriptor,
             is_external: true,
             in_header_class_idx,
             super_class: None,
@@ -776,10 +879,22 @@ impl StaticAbcBuilder {
         initial_value: Option<StaticFieldInit>,
     ) -> StaticFieldId {
         let name_id = self.intern_string(name);
+        self.add_field_with_name_id(owner, name_id, field_type, access_flags, initial_value)
+    }
+
+    /// Add a defined field using a pre-interned [`StaticStringId`] name.
+    pub fn add_field_with_name_id(
+        &mut self,
+        owner: StaticClassId,
+        name: StaticStringId,
+        field_type: StaticType,
+        access_flags: AccessFlags,
+        initial_value: Option<StaticFieldInit>,
+    ) -> StaticFieldId {
         let id = StaticFieldId(self.fields.len() as u32);
         self.fields.push(FieldDef {
             owner,
-            name: name_id,
+            name,
             field_type,
             access_flags,
             is_external: false,
@@ -804,10 +919,22 @@ impl StaticAbcBuilder {
         access_flags: AccessFlags,
     ) -> StaticFieldId {
         let name_id = self.intern_string(name);
+        self.add_external_field_with_name_id(owner, name_id, field_type, access_flags)
+    }
+
+    /// Add an external (`ForeignFieldItem`) field using a pre-interned
+    /// [`StaticStringId`] name.
+    pub fn add_external_field_with_name_id(
+        &mut self,
+        owner: StaticClassId,
+        name: StaticStringId,
+        field_type: StaticType,
+        access_flags: AccessFlags,
+    ) -> StaticFieldId {
         let id = StaticFieldId(self.fields.len() as u32);
         self.fields.push(FieldDef {
             owner,
-            name: name_id,
+            name,
             field_type,
             access_flags,
             is_external: true,
@@ -842,17 +969,29 @@ impl StaticAbcBuilder {
         access_flags: AccessFlags,
     ) -> StaticMethodId {
         let name_id = self.intern_string(name);
+        self.add_method_with_name_id(owner, name_id, proto, access_flags)
+    }
+
+    /// Add a defined method using a pre-interned [`StaticStringId`] name.
+    pub fn add_method_with_name_id(
+        &mut self,
+        owner: StaticClassId,
+        name: StaticStringId,
+        proto: StaticProtoId,
+        access_flags: AccessFlags,
+    ) -> StaticMethodId {
         let id = StaticMethodId(self.methods.len() as u32);
         self.methods.push(MethodDef {
             owner,
             proto,
-            name: name_id,
+            name,
             access_flags,
             is_external: false,
             source_lang: StagedSourceLang::Typed(SourceLang::ArkTs),
             body: None,
             try_blocks: Vec::new(),
             debug_info: None,
+            debug_param_name_slots: None,
             annotations: Vec::new(),
             runtime_annotations: Vec::new(),
             type_annotations: Vec::new(),
@@ -877,17 +1016,30 @@ impl StaticAbcBuilder {
         access_flags: AccessFlags,
     ) -> StaticMethodId {
         let name_id = self.intern_string(name);
+        self.add_external_method_with_name_id(owner, name_id, proto, access_flags)
+    }
+
+    /// Add an external (`ForeignMethodItem`) method using a pre-interned
+    /// [`StaticStringId`] name.
+    pub fn add_external_method_with_name_id(
+        &mut self,
+        owner: StaticClassId,
+        name: StaticStringId,
+        proto: StaticProtoId,
+        access_flags: AccessFlags,
+    ) -> StaticMethodId {
         let id = StaticMethodId(self.methods.len() as u32);
         self.methods.push(MethodDef {
             owner,
             proto,
-            name: name_id,
+            name,
             access_flags,
             is_external: true,
             source_lang: StagedSourceLang::None,
             body: None,
             try_blocks: Vec::new(),
             debug_info: None,
+            debug_param_name_slots: None,
             annotations: Vec::new(),
             runtime_annotations: Vec::new(),
             type_annotations: Vec::new(),
@@ -936,29 +1088,156 @@ impl StaticAbcBuilder {
                 context: "external method cannot carry a CodeItem body".into(),
             });
         }
-        let (bytes, insn_offsets) = encode_static(program).map_err(|e| Error::Malformed {
+        let sanitized = sanitize_wide_entity_operands_for_encode(program);
+        let (bytes, insn_offsets) = encode_static(&sanitized).map_err(|e| Error::Malformed {
             field: "code",
             context: format!("encode_static failed: {e}"),
         })?;
 
         let mut string_relocs = Vec::new();
+        let mut multi_region_relocs = Vec::new();
+        let num_classes = self.classes.len() as u32;
+        let num_methods = self.methods.len() as u32;
+        let num_fields = self.fields.len() as u32;
+        let num_lits = self.literal_arrays.len() as u32;
         for (insn_idx, insn) in program.iter().enumerate() {
             let byte_off = insn_offsets[insn_idx];
             let (ops, ops_len) = insn.entity_operands_inline();
             for (ent_ord, &(kind, eid)) in ops[..ops_len].iter().enumerate() {
-                if kind == StaticEntityKind::StringId {
-                    string_relocs.push((byte_off, ent_ord as u32, StaticStringId(eid.0)));
+                let ord = ent_ord as u32;
+                match kind {
+                    StaticEntityKind::StringId => {
+                        let sid = StaticStringId(eid.0);
+                        string_relocs.push((byte_off, ord, sid));
+                        if (sid.0 as usize) < self.strings.len() {
+                            multi_region_relocs.push((
+                                byte_off,
+                                ord,
+                                StaticCodeEntity::String(sid),
+                            ));
+                        }
+                    }
+                    StaticEntityKind::TypeId => {
+                        if let Some(prim_ty) = static_type_from_primitive_region_idx(eid.0) {
+                            multi_region_relocs.push((
+                                byte_off,
+                                ord,
+                                StaticCodeEntity::Type(prim_ty),
+                            ));
+                        } else if eid.0 >= PRIMITIVE_CLASS_IDX_COUNT
+                            && (eid.0 - PRIMITIVE_CLASS_IDX_COUNT) < num_classes
+                        {
+                            let cid = StaticClassId(eid.0 - PRIMITIVE_CLASS_IDX_COUNT);
+                            multi_region_relocs.push((
+                                byte_off,
+                                ord,
+                                StaticCodeEntity::Type(StaticType::Reference(cid)),
+                            ));
+                        }
+                    }
+                    StaticEntityKind::MethodId => {
+                        if eid.0 < num_methods {
+                            multi_region_relocs.push((
+                                byte_off,
+                                ord,
+                                StaticCodeEntity::Method(StaticMethodId(eid.0)),
+                            ));
+                        }
+                    }
+                    StaticEntityKind::FieldId => {
+                        if eid.0 < num_fields {
+                            multi_region_relocs.push((
+                                byte_off,
+                                ord,
+                                StaticCodeEntity::Field(StaticFieldId(eid.0)),
+                            ));
+                        }
+                    }
+                    StaticEntityKind::LiteralarrayId => {
+                        if eid.0 < num_lits {
+                            multi_region_relocs.push((
+                                byte_off,
+                                ord,
+                                StaticCodeEntity::LiteralArray(StaticLiteralArrayId(eid.0)),
+                            ));
+                        }
+                    }
                 }
             }
         }
 
+        let m = self
+            .methods
+            .get_mut(method.0 as usize)
+            .ok_or_else(|| Error::Malformed {
+                field: "method",
+                context: format!("invalid StaticMethodId({})", method.0),
+            })?;
         m.body = Some(StagedCodeBody::Encoded {
             num_vregs,
             num_args,
             bytes,
             insn_offsets,
             string_relocs,
+            multi_region_relocs,
         });
+        Ok(())
+    }
+
+    /// Encode `program` via [`encode_static`] and attach explicit symbolic
+    /// [`StaticCodeReloc`] entries across all 5 [`StaticEntityKind`]s, enabling
+    /// per-region `u16` entity relocation when subtables exceed `MAX_INDEX_16`
+    /// (`65,534`).
+    pub fn method_set_body_with_relocs(
+        &mut self,
+        method: StaticMethodId,
+        num_vregs: u32,
+        num_args: u32,
+        program: &[StaticBytecode],
+        relocs: &[StaticCodeReloc],
+    ) -> Result<(), Error> {
+        let is_ext = self
+            .methods
+            .get(method.0 as usize)
+            .ok_or_else(|| Error::Malformed {
+                field: "method",
+                context: format!("invalid StaticMethodId({})", method.0),
+            })?
+            .is_external;
+        if is_ext {
+            return Err(Error::Malformed {
+                field: "method",
+                context: "external method cannot carry a CodeItem body".into(),
+            });
+        }
+        let sanitized = sanitize_wide_entity_operands_for_encode(program);
+        let (bytes, insn_offsets) = encode_static(&sanitized).map_err(|e| Error::Malformed {
+            field: "code",
+            context: format!("encode_static failed: {e}"),
+        })?;
+        let mut staged_relocs = Vec::with_capacity(relocs.len());
+        for r in relocs {
+            let Some(&byte_off) = insn_offsets.get(r.insn_index as usize) else {
+                return Err(Error::Malformed {
+                    field: "code_relocation",
+                    context: format!(
+                        "relocation insn_index {} out of bounds for {} instructions",
+                        r.insn_index,
+                        insn_offsets.len()
+                    ),
+                });
+            };
+            staged_relocs.push((byte_off, r.entity_ordinal, r.target));
+        }
+        if let Some(m) = self.methods.get_mut(method.0 as usize) {
+            m.body = Some(StagedCodeBody::Relocated {
+                num_vregs,
+                num_args,
+                bytes,
+                insn_offsets,
+                relocs: staged_relocs,
+            });
+        }
         Ok(())
     }
 
@@ -1012,6 +1291,18 @@ impl StaticAbcBuilder {
     ) {
         if let Some(m) = self.methods.get_mut(method.0 as usize) {
             m.debug_info = Some(debug_info);
+        }
+    }
+
+    /// Set optional per-parameter presence slots (`None` -> wire `0` for unnamed
+    /// parameters) overriding `StaticMethodDebugDef::param_names` on `method`.
+    pub fn method_set_debug_param_slots(
+        &mut self,
+        method: StaticMethodId,
+        slots: Vec<Option<StaticStringId>>,
+    ) {
+        if let Some(m) = self.methods.get_mut(method.0 as usize) {
+            m.debug_param_name_slots = Some(slots);
         }
     }
 
@@ -1076,7 +1367,25 @@ impl StaticAbcBuilder {
     /// Add a heterogeneous tagged `LiteralArrayItem` (`StaticLiteralTag` pairs).
     pub fn add_literal_array(&mut self, elems: Vec<StaticLiteralElem>) -> StaticLiteralArrayId {
         let id = StaticLiteralArrayId(self.literal_arrays.len() as u32);
-        self.literal_arrays.push(LiteralArrayDef::Tagged(elems));
+        self.literal_arrays.push(LiteralArrayEntry {
+            def: LiteralArrayDef::Tagged(elems),
+            in_header_table: true,
+        });
+        id
+    }
+
+    /// Add an unindexed heterogeneous tagged `LiteralArrayItem` (emitted for
+    /// `AnnotationValue::LiteralArray` without adding an entry to
+    /// `header.literalarray_idx`).
+    pub(crate) fn add_unindexed_literal_array(
+        &mut self,
+        elems: Vec<StaticLiteralElem>,
+    ) -> StaticLiteralArrayId {
+        let id = StaticLiteralArrayId(self.literal_arrays.len() as u32);
+        self.literal_arrays.push(LiteralArrayEntry {
+            def: LiteralArrayDef::Tagged(elems),
+            in_header_table: false,
+        });
         id
     }
 
@@ -1084,9 +1393,29 @@ impl StaticAbcBuilder {
     /// `AsmEmitter` wire layout (`[2 + len: u32, ARRAY_*: u8, len: u32, raw_elements...]`).
     pub fn add_typed_literal_array(&mut self, array: StaticTypedArray) -> StaticLiteralArrayId {
         let id = StaticLiteralArrayId(self.literal_arrays.len() as u32);
-        self.literal_arrays.push(LiteralArrayDef::Typed {
-            array,
-            compact: false,
+        self.literal_arrays.push(LiteralArrayEntry {
+            def: LiteralArrayDef::Typed {
+                array,
+                compact: false,
+            },
+            in_header_table: true,
+        });
+        id
+    }
+
+    /// Add an unindexed homogeneous typed `LiteralArrayItem` (for
+    /// `AnnotationValue::LiteralArray`).
+    pub(crate) fn add_unindexed_typed_literal_array(
+        &mut self,
+        array: StaticTypedArray,
+    ) -> StaticLiteralArrayId {
+        let id = StaticLiteralArrayId(self.literal_arrays.len() as u32);
+        self.literal_arrays.push(LiteralArrayEntry {
+            def: LiteralArrayDef::Typed {
+                array,
+                compact: false,
+            },
+            in_header_table: false,
         });
         id
     }
@@ -1098,9 +1427,12 @@ impl StaticAbcBuilder {
         array: StaticTypedArray,
     ) -> StaticLiteralArrayId {
         let id = StaticLiteralArrayId(self.literal_arrays.len() as u32);
-        self.literal_arrays.push(LiteralArrayDef::Typed {
-            array,
-            compact: true,
+        self.literal_arrays.push(LiteralArrayEntry {
+            def: LiteralArrayDef::Typed {
+                array,
+                compact: true,
+            },
+            in_header_table: true,
         });
         id
     }
@@ -1125,7 +1457,9 @@ impl StaticAbcBuilder {
 
     /// Append an element to an existing heterogeneous tagged `LiteralArrayItem`.
     pub fn literal_array_push(&mut self, lit: StaticLiteralArrayId, elem: StaticLiteralElem) {
-        if let Some(LiteralArrayDef::Tagged(elems)) = self.literal_arrays.get_mut(lit.0 as usize) {
+        if let Some(entry) = self.literal_arrays.get_mut(lit.0 as usize)
+            && let LiteralArrayDef::Tagged(elems) = &mut entry.def
+        {
             elems.push(elem);
         }
     }
@@ -1148,16 +1482,69 @@ impl StaticAbcBuilder {
 
         self.validate_handles_and_cycles()?;
 
-        let region_class_count = PRIMITIVE_CLASS_IDX_COUNT as usize + self.classes.len();
-        if region_class_count > usize::from(u16::MAX)
-            || self.methods.len() > usize::from(u16::MAX)
-            || self.fields.len() > usize::from(u16::MAX)
-            || self.protos.len() >= usize::from(u16::MAX)
-        {
-            return Err(Error::Malformed {
-                field: "index_section",
-                context: "static RegionHeader subtable exceeds u16 index capacity".into(),
+        let mut string_stats = Vec::with_capacity(self.strings.len());
+        for s in &self.strings {
+            let stats = mutf8_string_stats(s).ok_or_else(|| Error::Malformed {
+                field: "string_item",
+                context: "MUTF-8 string UTF-16 length exceeded 0x7fff_ffff".into(),
+            })?;
+            string_stats.push(stats);
+        }
+
+        // Precompute `MethodCompByName` (`(utf16_len, mutf8_bytes)`, stable on
+        // ties/overloads) inline emission order for every defined class without
+        // renumbering `StaticMethodId`.
+        let mut sorted_class_methods: Vec<Vec<StaticMethodId>> =
+            Vec::with_capacity(self.classes.len());
+        for cls in &self.classes {
+            if cls.is_external {
+                sorted_class_methods.push(Vec::new());
+                continue;
+            }
+            let mut mlist = cls.methods.clone();
+            mlist.sort_by(|a, b| {
+                let na = self.methods[a.0 as usize].name.0 as usize;
+                let nb = self.methods[b.0 as usize].name.0 as usize;
+                string_stats[na]
+                    .0
+                    .cmp(&string_stats[nb].0)
+                    .then_with(|| compare_mutf8(&self.strings[na], &self.strings[nb]))
             });
+            sorted_class_methods.push(mlist);
+        }
+
+        let region_class_count = PRIMITIVE_CLASS_IDX_COUNT as usize + self.classes.len();
+        let single_region = region_class_count <= MAX_INDEX_16
+            && self.methods.len() <= MAX_INDEX_16
+            && self.fields.len() <= MAX_INDEX_16
+            && self.protos.len() <= MAX_INDEX_16;
+        let region_plan = if single_region {
+            RegionPlan::Single
+        } else {
+            RegionPlan::Multi(self.build_multi_region_plan(&sorted_class_methods)?)
+        };
+        let mut region_first_off = match &region_plan {
+            RegionPlan::Single => Vec::new(),
+            RegionPlan::Multi(mp) => vec![None; mp.regions.len()],
+        };
+
+        // Precompute dense `header.literalarray_idx` indices for indexed literal arrays.
+        let mut lit_header_indices: Vec<Option<u32>> =
+            Vec::with_capacity(self.literal_arrays.len());
+        let mut next_header_lit_idx = 0u32;
+        for entry in &self.literal_arrays {
+            if entry.in_header_table {
+                lit_header_indices.push(Some(next_header_lit_idx));
+                next_header_lit_idx =
+                    next_header_lit_idx
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Malformed {
+                            field: "literal_array",
+                            context: "literalarray_idx exceeded u32::MAX entries".into(),
+                        })?;
+            } else {
+                lit_header_indices.push(None);
+            }
         }
 
         // Check whether any method has debug info without an explicit source_file
@@ -1181,17 +1568,17 @@ impl StaticAbcBuilder {
 
         // 1. Emit `StringItem`s (`string_offsets[i] > header_size`).
         let mut string_offsets = Vec::with_capacity(self.strings.len());
-        for s in &self.strings {
+        for (s, &stats) in self.strings.iter().zip(&string_stats) {
             let off = current_off(&buf)?;
-            write_mutf8_string_item(&mut buf, s);
+            write_mutf8_bytes_with_stats(&mut buf, s, stats);
             string_offsets.push(off);
         }
         let fallback_empty_str_off = if needs_fallback_empty_str {
-            if let Some(&id) = self.string_lookup.get("") {
+            if let Some(&id) = self.string_lookup.get(b"".as_slice()) {
                 string_offsets[id.0 as usize]
             } else {
                 let off = current_off(&buf)?;
-                write_mutf8_string_item(&mut buf, "");
+                write_mutf8_bytes_with_stats(&mut buf, b"", (0, 1));
                 off
             }
         } else {
@@ -1207,26 +1594,26 @@ impl StaticAbcBuilder {
         for (idx, cls) in self.classes.iter().enumerate() {
             if cls.is_external {
                 let off = current_off(&buf)?;
-                write_mutf8_string_item(&mut buf, &cls.descriptor);
+                if let RegionPlan::Multi(mp) = &region_plan {
+                    mark_region_off(&mut region_first_off, mp.class_reg[idx], off);
+                }
+                write_mutf8_bytes_item(&mut buf, &cls.descriptor)?;
                 class_offsets[idx] = off;
             }
         }
         for (idx, fld) in self.fields.iter().enumerate() {
             if fld.is_external {
                 let off = current_off(&buf)?;
-                let class_idx =
-                    u16::try_from(fld.owner.region_index()).map_err(|_| Error::Malformed {
-                        field: "field",
-                        context: "class_idx overflow".into(),
-                    })?;
-                let type_eid = fld.field_type.entity_id().ok_or_else(|| Error::Malformed {
-                    field: "field_type",
-                    context: "field cannot have Void type".into(),
-                })?;
-                let type_idx = u16::try_from(type_eid.0).map_err(|_| Error::Malformed {
-                    field: "field_type",
-                    context: "type_idx overflow".into(),
-                })?;
+                let reg_idx = match &region_plan {
+                    RegionPlan::Single => 0,
+                    RegionPlan::Multi(mp) => {
+                        let r = mp.field_reg[idx];
+                        mark_region_off(&mut region_first_off, r, off);
+                        r
+                    }
+                };
+                let class_idx = region_plan.class_slot(reg_idx, fld.owner)?;
+                let type_idx = region_plan.type_slot(reg_idx, fld.field_type)?;
                 let name_off = string_offsets[fld.name.0 as usize];
                 buf.extend_from_slice(&class_idx.to_le_bytes());
                 buf.extend_from_slice(&type_idx.to_le_bytes());
@@ -1238,12 +1625,16 @@ impl StaticAbcBuilder {
         for (idx, mth) in self.methods.iter().enumerate() {
             if mth.is_external {
                 let off = current_off(&buf)?;
-                let class_idx =
-                    u16::try_from(mth.owner.region_index()).map_err(|_| Error::Malformed {
-                        field: "method",
-                        context: "class_idx overflow".into(),
-                    })?;
-                let proto_idx = mth.proto.0 as u16;
+                let reg_idx = match &region_plan {
+                    RegionPlan::Single => 0,
+                    RegionPlan::Multi(mp) => {
+                        let r = mp.method_reg[idx];
+                        mark_region_off(&mut region_first_off, r, off);
+                        r
+                    }
+                };
+                let class_idx = region_plan.class_slot(reg_idx, mth.owner)?;
+                let proto_idx = region_plan.proto_slot(reg_idx, mth.proto)?;
                 let name_off = string_offsets[mth.name.0 as usize];
                 buf.extend_from_slice(&class_idx.to_le_bytes());
                 buf.extend_from_slice(&proto_idx.to_le_bytes());
@@ -1258,10 +1649,18 @@ impl StaticAbcBuilder {
 
         // 3. Emit `ProtoItem`s.
         let mut proto_offsets = Vec::with_capacity(self.protos.len());
-        for proto in &self.protos {
+        for (p_idx, proto) in self.protos.iter().enumerate() {
             align_to(&mut buf, 2);
             let off = current_off(&buf)?;
-            write_static_proto_item(&mut buf, proto)?;
+            let reg_idx = match &region_plan {
+                RegionPlan::Single => 0,
+                RegionPlan::Multi(mp) => {
+                    let r = mp.proto_reg[p_idx];
+                    mark_region_off(&mut region_first_off, r, off);
+                    r
+                }
+            };
+            write_static_proto_item(&mut buf, proto, &region_plan, reg_idx)?;
             proto_offsets.push(off);
         }
 
@@ -1274,14 +1673,23 @@ impl StaticAbcBuilder {
             if mth.is_external {
                 continue;
             }
+            let m_reg_idx = match &region_plan {
+                RegionPlan::Single => 0,
+                RegionPlan::Multi(mp) => mp.method_reg[m_idx],
+            };
             let insn_offsets_slice: &[u32] = match &mth.body {
-                Some(StagedCodeBody::Encoded { insn_offsets, .. }) => insn_offsets,
+                Some(
+                    StagedCodeBody::Encoded { insn_offsets, .. }
+                    | StagedCodeBody::Relocated { insn_offsets, .. },
+                ) => insn_offsets,
                 _ => &[],
             };
             let code_byte_len: u32 = match &mth.body {
-                Some(StagedCodeBody::Encoded { bytes, .. } | StagedCodeBody::Raw { bytes, .. }) => {
-                    bytes.len() as u32
-                }
+                Some(
+                    StagedCodeBody::Encoded { bytes, .. }
+                    | StagedCodeBody::Relocated { bytes, .. }
+                    | StagedCodeBody::Raw { bytes, .. },
+                ) => bytes.len() as u32,
                 None => 0,
             };
 
@@ -1305,9 +1713,21 @@ impl StaticAbcBuilder {
 
                 let dbg_off = current_off(&buf)?;
                 write_uleb128(&mut buf, dbg.line_start);
-                write_uleb128(&mut buf, dbg.param_names.len() as u32);
-                for pname in &dbg.param_names {
-                    write_uleb128(&mut buf, string_offsets[pname.0 as usize]);
+                if let Some(slots) = &mth.debug_param_name_slots {
+                    write_uleb128(&mut buf, slots.len() as u32);
+                    for slot in slots {
+                        match slot {
+                            Some(pname) => {
+                                write_uleb128(&mut buf, string_offsets[pname.0 as usize]);
+                            }
+                            None => write_uleb128(&mut buf, 0),
+                        }
+                    }
+                } else {
+                    write_uleb128(&mut buf, dbg.param_names.len() as u32);
+                    for pname in &dbg.param_names {
+                        write_uleb128(&mut buf, string_offsets[pname.0 as usize]);
+                    }
                 }
                 write_uleb128(&mut buf, cp_bytes.len() as u32);
                 buf.extend_from_slice(&cp_bytes);
@@ -1323,22 +1743,59 @@ impl StaticAbcBuilder {
                         bytes,
                         insn_offsets,
                         string_relocs,
+                        multi_region_relocs,
                     } => {
                         let mut patched = bytes.clone();
-                        for &(byte_off, op_idx, str_id) in string_relocs {
-                            if let Some(&str_off) = string_offsets.get(str_id.0 as usize) {
-                                let start = byte_off as usize;
-                                relocate_static_entity_id(
-                                    &mut patched[start..],
-                                    op_idx,
-                                    EntityId(str_off),
-                                )
-                                .map_err(|e| Error::Malformed {
-                                    field: "code_relocation",
-                                    context: e.to_string(),
-                                })?;
+                        if matches!(region_plan, RegionPlan::Single) {
+                            for &(byte_off, op_idx, str_id) in string_relocs {
+                                if let Some(&str_off) = string_offsets.get(str_id.0 as usize) {
+                                    let start = byte_off as usize;
+                                    relocate_static_entity_id(
+                                        &mut patched[start..],
+                                        op_idx,
+                                        EntityId(str_off),
+                                    )
+                                    .map_err(|e| {
+                                        Error::Malformed {
+                                            field: "code_relocation",
+                                            context: e.to_string(),
+                                        }
+                                    })?;
+                                }
                             }
+                        } else {
+                            apply_static_code_relocs(
+                                &mut patched,
+                                multi_region_relocs,
+                                &region_plan,
+                                m_reg_idx,
+                                &string_offsets,
+                                &lit_header_indices,
+                            )?;
                         }
+                        (
+                            *num_vregs,
+                            *num_args,
+                            patched,
+                            Some(insn_offsets.as_slice()),
+                        )
+                    }
+                    StagedCodeBody::Relocated {
+                        num_vregs,
+                        num_args,
+                        bytes,
+                        insn_offsets,
+                        relocs,
+                    } => {
+                        let mut patched = bytes.clone();
+                        apply_static_code_relocs(
+                            &mut patched,
+                            relocs,
+                            &region_plan,
+                            m_reg_idx,
+                            &string_offsets,
+                            &lit_header_indices,
+                        )?;
                         (
                             *num_vregs,
                             *num_args,
@@ -1360,7 +1817,14 @@ impl StaticAbcBuilder {
                 write_uleb128(&mut buf, mth.try_blocks.len() as u32);
                 buf.append(&mut code_bytes);
                 for tb in &mth.try_blocks {
-                    write_try_block(&mut buf, tb, insn_offs_opt, code_byte_len)?;
+                    write_try_block(
+                        &mut buf,
+                        tb,
+                        insn_offs_opt,
+                        code_byte_len,
+                        &region_plan,
+                        m_reg_idx,
+                    )?;
                 }
                 method_code_offsets[m_idx] = Some(code_off);
             }
@@ -1368,19 +1832,23 @@ impl StaticAbcBuilder {
 
         // 5. Emit `LiteralArrayItem`s (recording 4-byte patches for method & nested array refs).
         let mut patches: Vec<PatchU32> = Vec::new();
+        let mut staged_method_handles: Vec<(u8, StaticMethodHandleTarget)> = Vec::new();
         let mut lit_offsets = Vec::with_capacity(self.literal_arrays.len());
-        for lit in &self.literal_arrays {
+        let mut header_lit_offsets = Vec::with_capacity(next_header_lit_idx as usize);
+        for entry in &self.literal_arrays {
             align_to(&mut buf, 4);
             let off = current_off(&buf)?;
-            write_static_literal_array(&mut buf, lit, &string_offsets, &mut patches);
+            write_static_literal_array(&mut buf, &entry.def, &string_offsets, &mut patches);
             lit_offsets.push(off);
+            if entry.in_header_table {
+                header_lit_offsets.push(off);
+            }
         }
 
         // 6. Emit `AnnotationItem`s (plus 8-byte scalar64 and value-array subitems)
         //    and `ParamAnnotationsItem`s.
         let mut ann_offsets = Vec::with_capacity(self.annotations.len());
-        for ann in &self.annotations {
-            // Emit out-of-line 8-byte scalars and value arrays before the AnnotationItem header.
+        for (a_idx, ann) in self.annotations.iter().enumerate() {
             let mut elem_payloads: Vec<(u8, Option<u32>, Option<PatchTarget>)> =
                 Vec::with_capacity(ann.elements.len());
             for elem in &ann.elements {
@@ -1389,12 +1857,21 @@ impl StaticAbcBuilder {
                     &elem.value,
                     &string_offsets,
                     &mut patches,
+                    &mut staged_method_handles,
                 )?;
                 elem_payloads.push(encoded);
             }
             align_to(&mut buf, 2);
             let ann_off = current_off(&buf)?;
-            let class_idx = ann.class.region_index() as u16;
+            let reg_idx = match &region_plan {
+                RegionPlan::Single => 0,
+                RegionPlan::Multi(mp) => {
+                    let r = mp.ann_reg[a_idx];
+                    mark_region_off(&mut region_first_off, r, ann_off);
+                    r
+                }
+            };
+            let class_idx = region_plan.class_slot(reg_idx, ann.class)?;
             let count = u16::try_from(ann.elements.len()).map_err(|_| Error::Malformed {
                 field: "annotation",
                 context: "annotation element count exceeds u16::MAX".into(),
@@ -1461,15 +1938,25 @@ impl StaticAbcBuilder {
             }
         }
 
-        // 7. Emit defined `ClassItem`s (with inline `FieldItem`s and `MethodItem`s).
+        // 7. Emit defined `ClassItem`s (with inline `FieldItem`s in declaration
+        //    order and inline `MethodItem`s in `MethodCompByName` order).
         for (c_idx, cls) in self.classes.iter().enumerate() {
             if cls.is_external {
                 continue;
             }
+            let cls_cid = StaticClassId(c_idx as u32);
             let cls_off = current_off(&buf)?;
             class_offsets[c_idx] = cls_off;
+            let cls_reg_idx = match &region_plan {
+                RegionPlan::Single => 0,
+                RegionPlan::Multi(mp) => {
+                    let r = mp.class_reg[c_idx];
+                    mark_region_off(&mut region_first_off, r, cls_off);
+                    r
+                }
+            };
 
-            write_mutf8_string_item(&mut buf, &cls.descriptor);
+            write_mutf8_bytes_item(&mut buf, &cls.descriptor)?;
             if let Some(sup) = cls.super_class {
                 patches.push(PatchU32 {
                     at: buf.len(),
@@ -1486,8 +1973,8 @@ impl StaticAbcBuilder {
             if !cls.interfaces.is_empty() {
                 buf.push(1); // ClassTag::INTERFACES
                 write_uleb128(&mut buf, cls.interfaces.len() as u32);
-                for iface in &cls.interfaces {
-                    let iface_idx = iface.region_index() as u16;
+                for &iface in &cls.interfaces {
+                    let iface_idx = region_plan.class_slot(cls_reg_idx, iface)?;
                     buf.extend_from_slice(&iface_idx.to_le_bytes());
                 }
             }
@@ -1505,20 +1992,22 @@ impl StaticAbcBuilder {
             }
             buf.push(0); // ClassTag::NOTHING
 
-            let owner_class_idx = StaticClassId(c_idx as u32).region_index() as u16;
-
-            // Inline `FieldItem`s.
+            // Inline `FieldItem`s (kept in declaration order).
             for &fid in &cls.fields {
                 let f_idx = fid.0 as usize;
                 let fld = &self.fields[f_idx];
                 let f_off = current_off(&buf)?;
                 field_offsets[f_idx] = f_off;
-
-                let type_eid = fld.field_type.entity_id().ok_or_else(|| Error::Malformed {
-                    field: "field_type",
-                    context: "field cannot have Void type".into(),
-                })?;
-                let type_idx = type_eid.0 as u16;
+                let f_reg_idx = match &region_plan {
+                    RegionPlan::Single => 0,
+                    RegionPlan::Multi(mp) => {
+                        let r = mp.field_reg[f_idx];
+                        mark_region_off(&mut region_first_off, r, f_off);
+                        r
+                    }
+                };
+                let owner_class_idx = region_plan.class_slot(f_reg_idx, cls_cid)?;
+                let type_idx = region_plan.type_slot(f_reg_idx, fld.field_type)?;
                 let name_off = string_offsets[fld.name.0 as usize];
                 buf.extend_from_slice(&owner_class_idx.to_le_bytes());
                 buf.extend_from_slice(&type_idx.to_le_bytes());
@@ -1561,14 +2050,22 @@ impl StaticAbcBuilder {
                 buf.push(0); // FieldTag::NOTHING
             }
 
-            // Inline `MethodItem`s.
-            for &mid in &cls.methods {
+            // Inline `MethodItem`s (emitted in `MethodCompByName` order).
+            for &mid in &sorted_class_methods[c_idx] {
                 let m_idx = mid.0 as usize;
                 let mth = &self.methods[m_idx];
                 let m_off = current_off(&buf)?;
                 method_offsets[m_idx] = m_off;
-
-                let proto_idx = mth.proto.0 as u16;
+                let m_reg_idx = match &region_plan {
+                    RegionPlan::Single => 0,
+                    RegionPlan::Multi(mp) => {
+                        let r = mp.method_reg[m_idx];
+                        mark_region_off(&mut region_first_off, r, m_off);
+                        r
+                    }
+                };
+                let owner_class_idx = region_plan.class_slot(m_reg_idx, cls_cid)?;
+                let proto_idx = region_plan.proto_slot(m_reg_idx, mth.proto)?;
                 let name_off = string_offsets[mth.name.0 as usize];
                 buf.extend_from_slice(&owner_class_idx.to_le_bytes());
                 buf.extend_from_slice(&proto_idx.to_le_bytes());
@@ -1603,6 +2100,19 @@ impl StaticAbcBuilder {
             }
         }
 
+        // Emit any staged `MethodHandleItem`s now that all field/method offsets exist.
+        let mut method_handle_offsets = Vec::with_capacity(staged_method_handles.len());
+        for &(handle_type, target) in &staged_method_handles {
+            let off = current_off(&buf)?;
+            buf.push(handle_type);
+            let entity_off = match target {
+                StaticMethodHandleTarget::Method(mid) => method_offsets[mid.0 as usize],
+                StaticMethodHandleTarget::Field(fid) => field_offsets[fid.0 as usize],
+            };
+            write_uleb128(&mut buf, entity_off);
+            method_handle_offsets.push(off);
+        }
+
         // 8. Backpatch all 4-byte cross-item offset slots.
         for patch in patches {
             let resolved = match patch.target {
@@ -1611,43 +2121,61 @@ impl StaticAbcBuilder {
                 PatchTarget::Method(mid) => method_offsets[mid.0 as usize],
                 PatchTarget::LiteralArray(lid) => lit_offsets[lid.0 as usize],
                 PatchTarget::Annotation(aid) => ann_offsets[aid.0 as usize],
+                PatchTarget::MethodHandle(mh_idx) => method_handle_offsets[mh_idx],
             };
             buf[patch.at..patch.at + 4].copy_from_slice(&resolved.to_le_bytes());
         }
 
-        // 9. Emit 4-byte-aligned top-level index tables & file-wide `IndexHeader`.
-        let header_class_offs: Vec<u32> = self
+        // 9. Emit 4-byte-aligned top-level index tables (`CompareMUtf8ToMUtf8`-sorted
+        //    `header.class_idx` and `export_table`) & `IndexSection`.
+        let mut header_class_indices: Vec<usize> = self
             .classes
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.in_header_class_idx)
-            .map(|(i, _)| class_offsets[i])
+            .filter_map(|(i, c)| c.in_header_class_idx.then_some(i))
             .collect();
-        let num_classes = header_class_offs.len() as u32;
-        let class_idx_off = if header_class_offs.is_empty() {
+        header_class_indices.sort_by(|&a, &b| {
+            compare_mutf8(&self.classes[a].descriptor, &self.classes[b].descriptor)
+                .then_with(|| a.cmp(&b))
+        });
+        let num_classes = header_class_indices.len() as u32;
+        let class_idx_off = if header_class_indices.is_empty() {
             0
         } else {
             align_to(&mut buf, 4);
             let off = current_off(&buf)?;
-            for &co in &header_class_offs {
-                buf.extend_from_slice(&co.to_le_bytes());
+            for &c_idx in &header_class_indices {
+                buf.extend_from_slice(&class_offsets[c_idx].to_le_bytes());
             }
             off
         };
 
+        let mut sorted_exports = self.exported_classes.clone();
+        sorted_exports.sort_by(|a, b| {
+            compare_mutf8(
+                &self.classes[a.0 as usize].descriptor,
+                &self.classes[b.0 as usize].descriptor,
+            )
+            .then_with(|| a.0.cmp(&b.0))
+        });
+        sorted_exports.dedup_by(|a, b| {
+            a.0 == b.0
+                || self.classes[a.0 as usize].descriptor == self.classes[b.0 as usize].descriptor
+        });
+
         let (export_raw_size, export_off) = if header_size == STATIC_V6_V7_HEADER_SIZE {
             if self.version == Version::new(0, 0, 0, 6) {
-                if self.exported_classes.is_empty() {
+                if sorted_exports.is_empty() {
                     (0, 0)
                 } else {
                     align_to(&mut buf, 4);
                     let off = current_off(&buf)?;
-                    for &cid in &self.exported_classes {
+                    for &cid in &sorted_exports {
                         buf.extend_from_slice(&class_offsets[cid.0 as usize].to_le_bytes());
                     }
-                    (self.exported_classes.len() as u32, off)
+                    (sorted_exports.len() as u32, off)
                 }
-            } else if self.exported_classes.is_empty() && self.export_metadata.is_none() {
+            } else if sorted_exports.is_empty() && self.export_metadata.is_none() {
                 (0, 0)
             } else {
                 align_to(&mut buf, 4);
@@ -1655,13 +2183,13 @@ impl StaticAbcBuilder {
                 if let Some(meta) = &self.export_metadata {
                     buf.extend_from_slice(&1u32.to_le_bytes());
                     buf.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-                    for &cid in &self.exported_classes {
+                    for &cid in &sorted_exports {
                         buf.extend_from_slice(&class_offsets[cid.0 as usize].to_le_bytes());
                     }
                     buf.extend_from_slice(meta);
                 } else {
                     buf.extend_from_slice(&0u32.to_le_bytes());
-                    for &cid in &self.exported_classes {
+                    for &cid in &sorted_exports {
                         buf.extend_from_slice(&class_offsets[cid.0 as usize].to_le_bytes());
                     }
                 }
@@ -1672,22 +2200,18 @@ impl StaticAbcBuilder {
             (0, 0)
         };
 
-        // In `>= 0.0.0.7` (`0.1.0.7`), `literalarray_idx`, `index_section`,
-        // `IndexHeader` subtables, and `lnp_idx` follow `export_table`
-        // directly without 4-byte padding when `metadata.len() % 4 != 0`
-        // (`static_core/libarkfile/file_item_container.cpp:882-908`).
         let align_after_export =
             header_size == STATIC_V5_HEADER_SIZE || self.version == Version::new(0, 0, 0, 6);
 
-        let num_literalarrays = lit_offsets.len() as u32;
-        let literalarray_idx_off = if lit_offsets.is_empty() {
+        let num_literalarrays = header_lit_offsets.len() as u32;
+        let literalarray_idx_off = if header_lit_offsets.is_empty() {
             0
         } else {
             if align_after_export {
                 align_to(&mut buf, 4);
             }
             let off = current_off(&buf)?;
-            for &lo in &lit_offsets {
+            for &lo in &header_lit_offsets {
                 buf.extend_from_slice(&lo.to_le_bytes());
             }
             off
@@ -1707,82 +2231,212 @@ impl StaticAbcBuilder {
             off
         };
 
-        // Region subtables (`class_idx`, `method_idx`, `field_idx`, `proto_idx`).
-        if align_after_export {
-            align_to(&mut buf, 4);
-        }
-        let reg_class_idx_off = current_off(&buf)?;
-        for prim_enc in 0..PRIMITIVE_CLASS_IDX_COUNT {
-            buf.extend_from_slice(&prim_enc.to_le_bytes());
-        }
-        for &co in &class_offsets {
-            buf.extend_from_slice(&co.to_le_bytes());
-        }
-        let reg_class_idx_size = region_class_count as u32;
+        // Emit `IndexHeader` subtables and `IndexSection` (single file-wide
+        // `IndexHeader` when all subtables fit within `MAX_INDEX_16 = 65,534`,
+        // or contiguous disjoint multi-region `IndexHeader`s above `65,534`).
+        let (num_indexes, index_section_off, file_size) = match &region_plan {
+            RegionPlan::Single => {
+                if align_after_export {
+                    align_to(&mut buf, 4);
+                }
+                let reg_class_idx_off = current_off(&buf)?;
+                for prim_enc in 0..PRIMITIVE_CLASS_IDX_COUNT {
+                    buf.extend_from_slice(&prim_enc.to_le_bytes());
+                }
+                for &co in &class_offsets {
+                    buf.extend_from_slice(&co.to_le_bytes());
+                }
+                let reg_class_idx_size = region_class_count as u32;
 
-        let reg_method_idx_size = self.methods.len() as u32;
-        let reg_method_idx_off = if method_offsets.is_empty() {
-            0
-        } else {
-            if align_after_export {
-                align_to(&mut buf, 4);
+                let reg_method_idx_size = self.methods.len() as u32;
+                let reg_method_idx_off = if method_offsets.is_empty() {
+                    0
+                } else {
+                    if align_after_export {
+                        align_to(&mut buf, 4);
+                    }
+                    let off = current_off(&buf)?;
+                    for &mo in &method_offsets {
+                        buf.extend_from_slice(&mo.to_le_bytes());
+                    }
+                    off
+                };
+
+                let reg_field_idx_size = self.fields.len() as u32;
+                let reg_field_idx_off = if field_offsets.is_empty() {
+                    0
+                } else {
+                    if align_after_export {
+                        align_to(&mut buf, 4);
+                    }
+                    let off = current_off(&buf)?;
+                    for &fo in &field_offsets {
+                        buf.extend_from_slice(&fo.to_le_bytes());
+                    }
+                    off
+                };
+
+                let reg_proto_idx_size = self.protos.len() as u32;
+                let reg_proto_idx_off = if proto_offsets.is_empty() {
+                    0
+                } else {
+                    if align_after_export {
+                        align_to(&mut buf, 4);
+                    }
+                    let off = current_off(&buf)?;
+                    for &po in &proto_offsets {
+                        buf.extend_from_slice(&po.to_le_bytes());
+                    }
+                    off
+                };
+
+                if align_after_export {
+                    align_to(&mut buf, 4);
+                }
+                let idx_sec_off = current_off(&buf)?;
+                let fsize = idx_sec_off
+                    .checked_add(40)
+                    .ok_or_else(|| Error::Malformed {
+                        field: "file_size",
+                        context: "static .abc buffer exceeded u32::MAX bytes".into(),
+                    })?;
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&fsize.to_le_bytes());
+                buf.extend_from_slice(&reg_class_idx_size.to_le_bytes());
+                buf.extend_from_slice(&reg_class_idx_off.to_le_bytes());
+                buf.extend_from_slice(&reg_method_idx_size.to_le_bytes());
+                buf.extend_from_slice(&reg_method_idx_off.to_le_bytes());
+                buf.extend_from_slice(&reg_field_idx_size.to_le_bytes());
+                buf.extend_from_slice(&reg_field_idx_off.to_le_bytes());
+                buf.extend_from_slice(&reg_proto_idx_size.to_le_bytes());
+                buf.extend_from_slice(&reg_proto_idx_off.to_le_bytes());
+                (1u32, idx_sec_off, fsize)
             }
-            let off = current_off(&buf)?;
-            for &mo in &method_offsets {
-                buf.extend_from_slice(&mo.to_le_bytes());
+            RegionPlan::Multi(mp) => {
+                #[derive(Clone, Copy)]
+                struct RegionSubtableOffsets {
+                    c_size: u32,
+                    c_off: u32,
+                    m_size: u32,
+                    m_off: u32,
+                    f_size: u32,
+                    f_off: u32,
+                    p_size: u32,
+                    p_off: u32,
+                }
+                let mut subtables: Vec<RegionSubtableOffsets> =
+                    Vec::with_capacity(mp.regions.len());
+                for reg in &mp.regions {
+                    if align_after_export {
+                        align_to(&mut buf, 4);
+                    }
+                    let c_off = current_off(&buf)?;
+                    for prim_enc in 0..PRIMITIVE_CLASS_IDX_COUNT {
+                        buf.extend_from_slice(&prim_enc.to_le_bytes());
+                    }
+                    for &cid in &reg.classes {
+                        buf.extend_from_slice(&class_offsets[cid.0 as usize].to_le_bytes());
+                    }
+                    let c_size = PRIMITIVE_CLASS_IDX_COUNT + (reg.classes.len() as u32);
+
+                    let m_size = reg.methods.len() as u32;
+                    let m_off = if reg.methods.is_empty() {
+                        0
+                    } else {
+                        if align_after_export {
+                            align_to(&mut buf, 4);
+                        }
+                        let off = current_off(&buf)?;
+                        for &mid in &reg.methods {
+                            buf.extend_from_slice(&method_offsets[mid.0 as usize].to_le_bytes());
+                        }
+                        off
+                    };
+
+                    let f_size = reg.fields.len() as u32;
+                    let f_off = if reg.fields.is_empty() {
+                        0
+                    } else {
+                        if align_after_export {
+                            align_to(&mut buf, 4);
+                        }
+                        let off = current_off(&buf)?;
+                        for &fid in &reg.fields {
+                            buf.extend_from_slice(&field_offsets[fid.0 as usize].to_le_bytes());
+                        }
+                        off
+                    };
+
+                    let p_size = reg.protos.len() as u32;
+                    let p_off = if reg.protos.is_empty() {
+                        0
+                    } else {
+                        if align_after_export {
+                            align_to(&mut buf, 4);
+                        }
+                        let off = current_off(&buf)?;
+                        for &pid in &reg.protos {
+                            buf.extend_from_slice(&proto_offsets[pid.0 as usize].to_le_bytes());
+                        }
+                        off
+                    };
+                    subtables.push(RegionSubtableOffsets {
+                        c_size,
+                        c_off,
+                        m_size,
+                        m_off,
+                        f_size,
+                        f_off,
+                        p_size,
+                        p_off,
+                    });
+                }
+
+                if align_after_export {
+                    align_to(&mut buf, 4);
+                }
+                let idx_sec_off = current_off(&buf)?;
+                let n_reg = u32::try_from(mp.regions.len()).map_err(|_| Error::Malformed {
+                    field: "index_section",
+                    context: "num_indexes exceeded u32::MAX".into(),
+                })?;
+                let headers_bytes = n_reg.checked_mul(40).ok_or_else(|| Error::Malformed {
+                    field: "index_section",
+                    context: "IndexHeader table overflowed u32::MAX bytes".into(),
+                })?;
+                let fsize =
+                    idx_sec_off
+                        .checked_add(headers_bytes)
+                        .ok_or_else(|| Error::Malformed {
+                            field: "file_size",
+                            context: "static .abc buffer exceeded u32::MAX bytes".into(),
+                        })?;
+
+                for (r_idx, st) in subtables.iter().enumerate() {
+                    let start = if r_idx == 0 {
+                        0
+                    } else {
+                        region_first_off[r_idx].unwrap_or(idx_sec_off)
+                    };
+                    let end = if r_idx + 1 < subtables.len() {
+                        region_first_off[r_idx + 1].unwrap_or(idx_sec_off)
+                    } else {
+                        fsize
+                    };
+                    buf.extend_from_slice(&start.to_le_bytes());
+                    buf.extend_from_slice(&end.to_le_bytes());
+                    buf.extend_from_slice(&st.c_size.to_le_bytes());
+                    buf.extend_from_slice(&st.c_off.to_le_bytes());
+                    buf.extend_from_slice(&st.m_size.to_le_bytes());
+                    buf.extend_from_slice(&st.m_off.to_le_bytes());
+                    buf.extend_from_slice(&st.f_size.to_le_bytes());
+                    buf.extend_from_slice(&st.f_off.to_le_bytes());
+                    buf.extend_from_slice(&st.p_size.to_le_bytes());
+                    buf.extend_from_slice(&st.p_off.to_le_bytes());
+                }
+                (n_reg, idx_sec_off, fsize)
             }
-            off
         };
-
-        let reg_field_idx_size = self.fields.len() as u32;
-        let reg_field_idx_off = if field_offsets.is_empty() {
-            0
-        } else {
-            if align_after_export {
-                align_to(&mut buf, 4);
-            }
-            let off = current_off(&buf)?;
-            for &fo in &field_offsets {
-                buf.extend_from_slice(&fo.to_le_bytes());
-            }
-            off
-        };
-
-        let reg_proto_idx_size = self.protos.len() as u32;
-        let reg_proto_idx_off = if proto_offsets.is_empty() {
-            0
-        } else {
-            if align_after_export {
-                align_to(&mut buf, 4);
-            }
-            let off = current_off(&buf)?;
-            for &po in &proto_offsets {
-                buf.extend_from_slice(&po.to_le_bytes());
-            }
-            off
-        };
-
-        // Single file-wide `IndexHeader` (`40` bytes).
-        if align_after_export {
-            align_to(&mut buf, 4);
-        }
-        let index_section_off = current_off(&buf)?;
-        let file_size = index_section_off
-            .checked_add(40)
-            .ok_or_else(|| Error::Malformed {
-                field: "file_size",
-                context: "static .abc buffer exceeded u32::MAX bytes".into(),
-            })?;
-        buf.extend_from_slice(&0u32.to_le_bytes()); // start = 0
-        buf.extend_from_slice(&file_size.to_le_bytes()); // end = file_size
-        buf.extend_from_slice(&reg_class_idx_size.to_le_bytes());
-        buf.extend_from_slice(&reg_class_idx_off.to_le_bytes());
-        buf.extend_from_slice(&reg_method_idx_size.to_le_bytes());
-        buf.extend_from_slice(&reg_method_idx_off.to_le_bytes());
-        buf.extend_from_slice(&reg_field_idx_size.to_le_bytes());
-        buf.extend_from_slice(&reg_field_idx_off.to_le_bytes());
-        buf.extend_from_slice(&reg_proto_idx_size.to_le_bytes());
-        buf.extend_from_slice(&reg_proto_idx_off.to_le_bytes());
 
         // 10. Populate static header & compute Adler-32 checksum over `buf[12..]`.
         buf[0..8].copy_from_slice(&MAGIC);
@@ -1798,7 +2452,7 @@ impl StaticAbcBuilder {
             buf[44..48].copy_from_slice(&lnp_idx_off.to_le_bytes());
             buf[48..52].copy_from_slice(&num_literalarrays.to_le_bytes());
             buf[52..56].copy_from_slice(&literalarray_idx_off.to_le_bytes());
-            buf[56..60].copy_from_slice(&1u32.to_le_bytes());
+            buf[56..60].copy_from_slice(&num_indexes.to_le_bytes());
             buf[60..64].copy_from_slice(&index_section_off.to_le_bytes());
         } else {
             buf[40..44].copy_from_slice(&export_raw_size.to_le_bytes());
@@ -1807,13 +2461,217 @@ impl StaticAbcBuilder {
             buf[52..56].copy_from_slice(&lnp_idx_off.to_le_bytes());
             buf[56..60].copy_from_slice(&num_literalarrays.to_le_bytes());
             buf[60..64].copy_from_slice(&literalarray_idx_off.to_le_bytes());
-            buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+            buf[64..68].copy_from_slice(&num_indexes.to_le_bytes());
             buf[68..72].copy_from_slice(&index_section_off.to_le_bytes());
         }
 
         let checksum = adler32_abc(&buf[12..]);
         buf[8..12].copy_from_slice(&checksum.to_le_bytes());
         Ok(buf)
+    }
+
+    fn build_multi_region_plan(
+        &self,
+        sorted_class_methods: &[Vec<StaticMethodId>],
+    ) -> Result<MultiRegionPlan, Error> {
+        let mut regions: Vec<BuiltRegion> = vec![BuiltRegion::default()];
+        let mut class_reg = vec![0usize; self.classes.len()];
+        let mut field_reg = vec![0usize; self.fields.len()];
+        let mut method_reg = vec![0usize; self.methods.len()];
+        let mut proto_reg = vec![0usize; self.protos.len()];
+        let mut ann_reg = vec![0usize; self.annotations.len()];
+
+        let mut req_classes: Vec<StaticClassId> = Vec::new();
+        let mut req_methods: Vec<StaticMethodId> = Vec::new();
+        let mut req_fields: Vec<StaticFieldId> = Vec::new();
+        let mut req_protos: Vec<StaticProtoId> = Vec::new();
+
+        // 1. ForeignClassItem
+        for (c_idx, cls) in self.classes.iter().enumerate() {
+            if cls.is_external {
+                req_classes.clear();
+                req_classes.push(StaticClassId(c_idx as u32));
+                class_reg[c_idx] = assign_to_region(
+                    &mut regions,
+                    &mut req_classes,
+                    &mut req_methods,
+                    &mut req_fields,
+                    &mut req_protos,
+                )?;
+            }
+        }
+        // 2. ForeignFieldItem
+        for (f_idx, fld) in self.fields.iter().enumerate() {
+            if fld.is_external {
+                req_classes.clear();
+                req_fields.clear();
+                req_classes.push(fld.owner);
+                if let StaticType::Reference(tc) = fld.field_type {
+                    req_classes.push(tc);
+                }
+                req_fields.push(StaticFieldId(f_idx as u32));
+                field_reg[f_idx] = assign_to_region(
+                    &mut regions,
+                    &mut req_classes,
+                    &mut req_methods,
+                    &mut req_fields,
+                    &mut req_protos,
+                )?;
+            }
+        }
+        // 3. ForeignMethodItem
+        for (m_idx, mth) in self.methods.iter().enumerate() {
+            if mth.is_external {
+                req_classes.clear();
+                req_methods.clear();
+                req_protos.clear();
+                req_classes.push(mth.owner);
+                req_protos.push(mth.proto);
+                req_methods.push(StaticMethodId(m_idx as u32));
+                method_reg[m_idx] = assign_to_region(
+                    &mut regions,
+                    &mut req_classes,
+                    &mut req_methods,
+                    &mut req_fields,
+                    &mut req_protos,
+                )?;
+            }
+        }
+        // 4. ProtoItem
+        for (p_idx, proto) in self.protos.iter().enumerate() {
+            req_classes.clear();
+            req_protos.clear();
+            if let StaticType::Reference(tc) = proto.return_type {
+                req_classes.push(tc);
+            }
+            for &arg in &proto.arg_types {
+                if let StaticType::Reference(tc) = arg {
+                    req_classes.push(tc);
+                }
+            }
+            req_protos.push(StaticProtoId(p_idx as u32));
+            proto_reg[p_idx] = assign_to_region(
+                &mut regions,
+                &mut req_classes,
+                &mut req_methods,
+                &mut req_fields,
+                &mut req_protos,
+            )?;
+        }
+        // 5. AnnotationItem
+        for (a_idx, ann) in self.annotations.iter().enumerate() {
+            req_classes.clear();
+            req_classes.push(ann.class);
+            ann_reg[a_idx] = assign_to_region(
+                &mut regions,
+                &mut req_classes,
+                &mut req_methods,
+                &mut req_fields,
+                &mut req_protos,
+            )?;
+        }
+        // 6. Defined ClassItem + inline FieldItems + sorted inline MethodItems
+        for (c_idx, cls) in self.classes.iter().enumerate() {
+            if cls.is_external {
+                continue;
+            }
+            let owner_cid = StaticClassId(c_idx as u32);
+            req_classes.clear();
+            req_classes.push(owner_cid);
+            req_classes.extend_from_slice(&cls.interfaces);
+            class_reg[c_idx] = assign_to_region(
+                &mut regions,
+                &mut req_classes,
+                &mut req_methods,
+                &mut req_fields,
+                &mut req_protos,
+            )?;
+
+            for &fid in &cls.fields {
+                let f_idx = fid.0 as usize;
+                let fld = &self.fields[f_idx];
+                req_classes.clear();
+                req_fields.clear();
+                req_classes.push(owner_cid);
+                if let StaticType::Reference(tc) = fld.field_type {
+                    req_classes.push(tc);
+                }
+                req_fields.push(fid);
+                field_reg[f_idx] = assign_to_region(
+                    &mut regions,
+                    &mut req_classes,
+                    &mut req_methods,
+                    &mut req_fields,
+                    &mut req_protos,
+                )?;
+            }
+
+            for &mid in &sorted_class_methods[c_idx] {
+                let m_idx = mid.0 as usize;
+                let mth = &self.methods[m_idx];
+                req_classes.clear();
+                req_methods.clear();
+                req_fields.clear();
+                req_protos.clear();
+                req_classes.push(owner_cid);
+                req_protos.push(mth.proto);
+                req_methods.push(mid);
+                for tb in &mth.try_blocks {
+                    match tb {
+                        StagedTryBlock::Insn(def) => {
+                            for c in &def.catches {
+                                if let Some(tc) = c.type_class {
+                                    req_classes.push(tc);
+                                }
+                            }
+                        }
+                        StagedTryBlock::Raw { catches, .. } => {
+                            for c in catches {
+                                if let Some(tc) = c.type_class {
+                                    req_classes.push(tc);
+                                }
+                            }
+                        }
+                    }
+                }
+                let body_relocs: &[(u32, u32, StaticCodeEntity)] = match &mth.body {
+                    Some(StagedCodeBody::Encoded {
+                        multi_region_relocs,
+                        ..
+                    }) => multi_region_relocs,
+                    Some(StagedCodeBody::Relocated { relocs, .. }) => relocs,
+                    _ => &[],
+                };
+                for &(_, _, ent) in body_relocs {
+                    match ent {
+                        StaticCodeEntity::Type(StaticType::Reference(tc)) => {
+                            req_classes.push(tc);
+                        }
+                        StaticCodeEntity::Method(target_m) => req_methods.push(target_m),
+                        StaticCodeEntity::Field(target_f) => req_fields.push(target_f),
+                        StaticCodeEntity::String(_)
+                        | StaticCodeEntity::Type(_)
+                        | StaticCodeEntity::LiteralArray(_) => {}
+                    }
+                }
+                method_reg[m_idx] = assign_to_region(
+                    &mut regions,
+                    &mut req_classes,
+                    &mut req_methods,
+                    &mut req_fields,
+                    &mut req_protos,
+                )?;
+            }
+        }
+
+        Ok(MultiRegionPlan {
+            regions,
+            class_reg,
+            field_reg,
+            method_reg,
+            proto_reg,
+            ann_reg,
+        })
     }
 
     fn validate_handles_and_cycles(&self) -> Result<(), Error> {
@@ -1879,6 +2737,12 @@ impl StaticAbcBuilder {
                 }),
                 StaticType::Reference(cid) => check_cls(cid, ctx),
                 _ => Ok(()),
+            }
+        };
+        let check_mh = |target: StaticMethodHandleTarget, ctx: &'static str| -> Result<(), Error> {
+            match target {
+                StaticMethodHandleTarget::Method(mid) => check_mth(mid, ctx),
+                StaticMethodHandleTarget::Field(fid) => check_fld(fid, ctx),
             }
         };
 
@@ -1952,6 +2816,28 @@ impl StaticAbcBuilder {
                     context: "defined method cannot be owned by an external class".into(),
                 });
             }
+            if let Some(StagedCodeBody::Relocated { relocs, .. }) = &mth.body {
+                for &(_, _, ent) in relocs {
+                    match ent {
+                        StaticCodeEntity::String(sid) => check_str(sid, "code_string")?,
+                        StaticCodeEntity::Type(ty) => check_ty(ty, false, "code_type")?,
+                        StaticCodeEntity::Method(mid) => check_mth(mid, "code_method")?,
+                        StaticCodeEntity::Field(fid) => check_fld(fid, "code_field")?,
+                        StaticCodeEntity::LiteralArray(lid) => {
+                            check_lit(lid, "code_literal_array")?;
+                            if !self.literal_arrays[lid.0 as usize].in_header_table {
+                                return Err(Error::Malformed {
+                                    field: "code_literal_array",
+                                    context: format!(
+                                        "lda.const target StaticLiteralArrayId({}) is not in header.literalarray_idx",
+                                        lid.0
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             for tb in &mth.try_blocks {
                 match tb {
                     StagedTryBlock::Insn(def) => {
@@ -1979,6 +2865,11 @@ impl StaticAbcBuilder {
                 }
                 for &pn in &dbg.param_names {
                     check_str(pn, "debug_param_name")?;
+                }
+                if let Some(slots) = &mth.debug_param_name_slots {
+                    for pn in slots.iter().flatten() {
+                        check_str(*pn, "debug_param_name")?;
+                    }
                 }
                 for loc in &dbg.locals {
                     check_str(loc.name, "debug_local_name")?;
@@ -2011,7 +2902,7 @@ impl StaticAbcBuilder {
         let mut lit_state = vec![0u8; self.literal_arrays.len()]; // 0=unvisited, 1=visiting, 2=done
         let mut dfs_stack: Vec<(usize, bool)> = Vec::new();
         for root in 0..self.literal_arrays.len() {
-            match &self.literal_arrays[root] {
+            match &self.literal_arrays[root].def {
                 LiteralArrayDef::Tagged(elems) => {
                     for elem in elems {
                         match *elem {
@@ -2060,7 +2951,7 @@ impl StaticAbcBuilder {
                 }
                 lit_state[node] = 1;
                 dfs_stack.push((node, true));
-                if let LiteralArrayDef::Tagged(elems) = &self.literal_arrays[node] {
+                if let LiteralArrayDef::Tagged(elems) = &self.literal_arrays[node].def {
                     for elem in elems {
                         if let StaticLiteralElem::LiteralArray(child) = *elem {
                             let cidx = child.0 as usize;
@@ -2098,6 +2989,9 @@ impl StaticAbcBuilder {
                     StaticAnnotationValue::Annotation(aid) => {
                         check_ann(*aid, "nested_annotation")?;
                     }
+                    StaticAnnotationValue::MethodHandle { target, .. } => {
+                        check_mh(*target, "annotation_method_handle")?;
+                    }
                     StaticAnnotationValue::LiteralArray(lid) => {
                         check_lit(*lid, "annotation_literal_array")?;
                     }
@@ -2109,6 +3003,26 @@ impl StaticAbcBuilder {
                     StaticAnnotationValue::RecordArray(cids) => {
                         for &cid in cids {
                             check_cls(cid, "annotation_record_array")?;
+                        }
+                    }
+                    StaticAnnotationValue::MethodArray(mids) => {
+                        for &mid in mids {
+                            check_mth(mid, "annotation_method_array")?;
+                        }
+                    }
+                    StaticAnnotationValue::EnumArray(fids) => {
+                        for &fid in fids {
+                            check_fld(fid, "annotation_enum_array")?;
+                        }
+                    }
+                    StaticAnnotationValue::AnnotationArray(aids) => {
+                        for &aid in aids {
+                            check_ann(aid, "annotation_annotation_array")?;
+                        }
+                    }
+                    StaticAnnotationValue::MethodHandleArray(mhs) => {
+                        for &(_, target) in mhs {
+                            check_mh(target, "annotation_method_handle_array")?;
                         }
                     }
                     _ => {}
@@ -2136,23 +3050,505 @@ impl StaticAbcBuilder {
                 ann_state[node] = 1;
                 dfs_stack.push((node, true));
                 for elem in &self.annotations[node].elements {
-                    if let StaticAnnotationValue::Annotation(child) = elem.value {
-                        let cidx = child.0 as usize;
-                        if ann_state[cidx] == 1 {
-                            return Err(Error::Malformed {
-                                field: "nested annotation",
-                                context: format!("cyclic StaticAnnotationId({cidx})"),
-                            });
+                    match &elem.value {
+                        StaticAnnotationValue::Annotation(child) => {
+                            let cidx = child.0 as usize;
+                            if ann_state[cidx] == 1 {
+                                return Err(Error::Malformed {
+                                    field: "nested annotation",
+                                    context: format!("cyclic StaticAnnotationId({cidx})"),
+                                });
+                            }
+                            if ann_state[cidx] == 0 {
+                                dfs_stack.push((cidx, false));
+                            }
                         }
-                        if ann_state[cidx] == 0 {
-                            dfs_stack.push((cidx, false));
+                        StaticAnnotationValue::AnnotationArray(children) => {
+                            for child in children {
+                                let cidx = child.0 as usize;
+                                if ann_state[cidx] == 1 {
+                                    return Err(Error::Malformed {
+                                        field: "nested annotation",
+                                        context: format!("cyclic StaticAnnotationId({cidx})"),
+                                    });
+                                }
+                                if ann_state[cidx] == 0 {
+                                    dfs_stack.push((cidx, false));
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct BuiltRegion {
+    classes: Vec<StaticClassId>,
+    class_map: HashMap<StaticClassId, u16>,
+    methods: Vec<StaticMethodId>,
+    method_map: HashMap<StaticMethodId, u16>,
+    fields: Vec<StaticFieldId>,
+    field_map: HashMap<StaticFieldId, u16>,
+    protos: Vec<StaticProtoId>,
+    proto_map: HashMap<StaticProtoId, u16>,
+}
+
+struct MultiRegionPlan {
+    regions: Vec<BuiltRegion>,
+    class_reg: Vec<usize>,
+    field_reg: Vec<usize>,
+    method_reg: Vec<usize>,
+    proto_reg: Vec<usize>,
+    ann_reg: Vec<usize>,
+}
+
+enum RegionPlan {
+    Single,
+    Multi(MultiRegionPlan),
+}
+
+impl RegionPlan {
+    fn class_slot(&self, reg_idx: usize, cid: StaticClassId) -> Result<u16, Error> {
+        match self {
+            Self::Single => u16::try_from(cid.region_index()).map_err(|_| Error::Malformed {
+                field: "class_idx",
+                context: "class_idx exceeds u16::MAX".into(),
+            }),
+            Self::Multi(mp) => mp.regions[reg_idx]
+                .class_map
+                .get(&cid)
+                .copied()
+                .ok_or_else(|| Error::Malformed {
+                    field: "class_idx",
+                    context: format!("missing StaticClassId({}) in region {reg_idx}", cid.0),
+                }),
+        }
+    }
+
+    fn type_slot(&self, reg_idx: usize, ty: StaticType) -> Result<u16, Error> {
+        match ty {
+            StaticType::Void => Err(Error::Malformed {
+                field: "type_idx",
+                context: "Void type has no region class_idx entry".into(),
+            }),
+            StaticType::Reference(cid) => self.class_slot(reg_idx, cid),
+            _ => {
+                let raw = ty.entity_id().map_or(0, |e| e.0);
+                Ok(raw as u16)
+            }
+        }
+    }
+
+    fn method_slot(&self, reg_idx: usize, mid: StaticMethodId) -> Result<u16, Error> {
+        match self {
+            Self::Single => u16::try_from(mid.0).map_err(|_| Error::Malformed {
+                field: "method_idx",
+                context: "method_idx exceeds u16::MAX".into(),
+            }),
+            Self::Multi(mp) => mp.regions[reg_idx]
+                .method_map
+                .get(&mid)
+                .copied()
+                .ok_or_else(|| Error::Malformed {
+                    field: "method_idx",
+                    context: format!("missing StaticMethodId({}) in region {reg_idx}", mid.0),
+                }),
+        }
+    }
+
+    fn field_slot(&self, reg_idx: usize, fid: StaticFieldId) -> Result<u16, Error> {
+        match self {
+            Self::Single => u16::try_from(fid.0).map_err(|_| Error::Malformed {
+                field: "field_idx",
+                context: "field_idx exceeds u16::MAX".into(),
+            }),
+            Self::Multi(mp) => mp.regions[reg_idx]
+                .field_map
+                .get(&fid)
+                .copied()
+                .ok_or_else(|| Error::Malformed {
+                    field: "field_idx",
+                    context: format!("missing StaticFieldId({}) in region {reg_idx}", fid.0),
+                }),
+        }
+    }
+
+    fn proto_slot(&self, reg_idx: usize, pid: StaticProtoId) -> Result<u16, Error> {
+        match self {
+            Self::Single => u16::try_from(pid.0).map_err(|_| Error::Malformed {
+                field: "proto_idx",
+                context: "proto_idx exceeds u16::MAX".into(),
+            }),
+            Self::Multi(mp) => mp.regions[reg_idx]
+                .proto_map
+                .get(&pid)
+                .copied()
+                .ok_or_else(|| Error::Malformed {
+                    field: "proto_idx",
+                    context: format!("missing StaticProtoId({}) in region {reg_idx}", pid.0),
+                }),
+        }
+    }
+}
+
+fn dedup_preserve_order<T: Copy + Eq>(items: &mut Vec<T>) {
+    let mut keep = 0usize;
+    for i in 0..items.len() {
+        let candidate = items[i];
+        if !items[..keep].contains(&candidate) {
+            items[keep] = candidate;
+            keep += 1;
+        }
+    }
+    items.truncate(keep);
+}
+
+fn assign_to_region(
+    regions: &mut Vec<BuiltRegion>,
+    req_classes: &mut Vec<StaticClassId>,
+    req_methods: &mut Vec<StaticMethodId>,
+    req_fields: &mut Vec<StaticFieldId>,
+    req_protos: &mut Vec<StaticProtoId>,
+) -> Result<usize, Error> {
+    dedup_preserve_order(req_classes);
+    dedup_preserve_order(req_methods);
+    dedup_preserve_order(req_fields);
+    dedup_preserve_order(req_protos);
+
+    let max_classes = MAX_INDEX_16 - (PRIMITIVE_CLASS_IDX_COUNT as usize);
+    if req_classes.len() > max_classes
+        || req_methods.len() > MAX_INDEX_16
+        || req_fields.len() > MAX_INDEX_16
+        || req_protos.len() > MAX_INDEX_16
+    {
+        return Err(Error::Malformed {
+            field: "index_section",
+            context: "single item exceeds 16-bit RegionHeader subtable capacity (65,534)".into(),
+        });
+    }
+
+    let fits_current = {
+        let last_idx = regions.len() - 1;
+        let reg = &regions[last_idx];
+        let add_c = req_classes
+            .iter()
+            .filter(|c| !reg.class_map.contains_key(c))
+            .count();
+        let add_m = req_methods
+            .iter()
+            .filter(|m| !reg.method_map.contains_key(m))
+            .count();
+        let add_f = req_fields
+            .iter()
+            .filter(|f| !reg.field_map.contains_key(f))
+            .count();
+        let add_p = req_protos
+            .iter()
+            .filter(|p| !reg.proto_map.contains_key(p))
+            .count();
+        reg.classes.len() + add_c <= max_classes
+            && reg.methods.len() + add_m <= MAX_INDEX_16
+            && reg.fields.len() + add_f <= MAX_INDEX_16
+            && reg.protos.len() + add_p <= MAX_INDEX_16
+    };
+    if !fits_current {
+        regions.push(BuiltRegion::default());
+    }
+    let reg_idx = regions.len() - 1;
+    let reg = &mut regions[reg_idx];
+    for &cid in req_classes.iter() {
+        if !reg.class_map.contains_key(&cid) {
+            let slot = (PRIMITIVE_CLASS_IDX_COUNT as usize + reg.classes.len()) as u16;
+            reg.classes.push(cid);
+            reg.class_map.insert(cid, slot);
+        }
+    }
+    for &mid in req_methods.iter() {
+        if !reg.method_map.contains_key(&mid) {
+            let slot = reg.methods.len() as u16;
+            reg.methods.push(mid);
+            reg.method_map.insert(mid, slot);
+        }
+    }
+    for &fid in req_fields.iter() {
+        if !reg.field_map.contains_key(&fid) {
+            let slot = reg.fields.len() as u16;
+            reg.fields.push(fid);
+            reg.field_map.insert(fid, slot);
+        }
+    }
+    for &pid in req_protos.iter() {
+        if !reg.proto_map.contains_key(&pid) {
+            let slot = reg.protos.len() as u16;
+            reg.protos.push(pid);
+            reg.proto_map.insert(pid, slot);
+        }
+    }
+    req_classes.clear();
+    req_methods.clear();
+    req_fields.clear();
+    req_protos.clear();
+    Ok(reg_idx)
+}
+
+#[inline]
+fn mark_region_off(region_first_off: &mut [Option<u32>], reg_idx: usize, off: u32) {
+    if let Some(slot) = region_first_off.get_mut(reg_idx)
+        && slot.is_none()
+    {
+        *slot = Some(off);
+    }
+}
+
+#[inline]
+const fn static_type_from_primitive_region_idx(raw: u32) -> Option<StaticType> {
+    match raw {
+        0 => Some(StaticType::Bool),
+        1 => Some(StaticType::I8),
+        2 => Some(StaticType::U8),
+        3 => Some(StaticType::I16),
+        4 => Some(StaticType::U16),
+        5 => Some(StaticType::I32),
+        6 => Some(StaticType::U32),
+        7 => Some(StaticType::F32),
+        8 => Some(StaticType::F64),
+        9 => Some(StaticType::I64),
+        10 => Some(StaticType::U64),
+        11 => Some(StaticType::Tagged),
+        _ => None,
+    }
+}
+
+fn apply_static_code_relocs(
+    patched: &mut [u8],
+    relocs: &[(u32, u32, StaticCodeEntity)],
+    region_plan: &RegionPlan,
+    reg_idx: usize,
+    string_offsets: &[u32],
+    lit_header_indices: &[Option<u32>],
+) -> Result<(), Error> {
+    for &(byte_off, op_idx, target) in relocs {
+        let raw_id = match target {
+            StaticCodeEntity::String(sid) => string_offsets
+                .get(sid.0 as usize)
+                .copied()
+                .ok_or_else(|| Error::Malformed {
+                    field: "code_relocation",
+                    context: format!("StaticStringId({}) out of bounds", sid.0),
+                })?,
+            StaticCodeEntity::Type(ty) => u32::from(region_plan.type_slot(reg_idx, ty)?),
+            StaticCodeEntity::Method(mid) => u32::from(region_plan.method_slot(reg_idx, mid)?),
+            StaticCodeEntity::Field(fid) => u32::from(region_plan.field_slot(reg_idx, fid)?),
+            StaticCodeEntity::LiteralArray(lid) => {
+                let h_idx = lit_header_indices
+                    .get(lid.0 as usize)
+                    .and_then(|&x| x)
+                    .ok_or_else(|| Error::Malformed {
+                        field: "code_relocation",
+                        context: format!(
+                            "StaticLiteralArrayId({}) is not in header.literalarray_idx",
+                            lid.0
+                        ),
+                    })?;
+                let _ = u16::try_from(h_idx).map_err(|_| Error::Malformed {
+                    field: "code_relocation",
+                    context: format!("lda.const literalarray_idx {h_idx} exceeds u16::MAX"),
+                })?;
+                h_idx
+            }
+        };
+        let start = byte_off as usize;
+        relocate_static_entity_id(&mut patched[start..], op_idx, EntityId(raw_id)).map_err(
+            |e| Error::Malformed {
+                field: "code_relocation",
+                context: e.to_string(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn sanitize_wide_entity_operands_for_encode(
+    program: &[StaticBytecode],
+) -> Cow<'_, [StaticBytecode]> {
+    use crate::pandasm::parse::RawOperand;
+
+    let needs_clamp = program.iter().any(|insn| {
+        let (ops, ops_len) = insn.entity_operands_inline();
+        ops[..ops_len]
+            .iter()
+            .any(|&(kind, eid)| kind != StaticEntityKind::StringId && eid.0 > u32::from(u16::MAX))
+    });
+    if !needs_clamp {
+        return Cow::Borrowed(program);
+    }
+    let mut cloned = program.to_vec();
+    for insn in &mut cloned {
+        let (eops, eops_len) = insn.entity_operands_inline();
+        let has_wide = eops[..eops_len]
+            .iter()
+            .any(|&(kind, eid)| kind != StaticEntityKind::StringId && eid.0 > u32::from(u16::MAX));
+        if !has_wide {
+            continue;
+        }
+        let (ops, ops_len) = insn.operands_inline();
+        let mut raw_ops = [RawOperand::I(0); StaticBytecode::MAX_OPERANDS];
+        for (dst, &op) in raw_ops[..ops_len].iter_mut().zip(&ops[..ops_len]) {
+            *dst = match op {
+                StaticOperand::Reg(r) => RawOperand::R(r),
+                StaticOperand::Imm(i) => RawOperand::I(i),
+                StaticOperand::Label(l) => RawOperand::L(l),
+                StaticOperand::Entity(kind, raw_id) => {
+                    if kind != StaticEntityKind::StringId && raw_id > u32::from(u16::MAX) {
+                        RawOperand::E(0)
+                    } else {
+                        RawOperand::E(raw_id)
+                    }
+                }
+            };
+        }
+        if let Some(rebuilt) = crate::pandasm::static_insn_ctor::construct_static_insn(
+            insn.mnemonic(),
+            &raw_ops[..ops_len],
+        ) {
+            *insn = rebuilt;
+        }
+    }
+    Cow::Owned(cloned)
+}
+
+fn sanitize_mutf8_cow(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes.contains(&0) {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    for &b in bytes {
+        if b == 0 {
+            out.extend_from_slice(&[0xc0, 0x80]);
+        } else {
+            out.push(b);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn mutf8_string_stats(bytes_without_nul: &[u8]) -> Option<(u32, u8)> {
+    let mut is_ascii = 1u8;
+    for &b in bytes_without_nul {
+        if b > 0x7f {
+            is_ascii = 0;
+            break;
+        }
+    }
+    let len = bytes_without_nul.len();
+    let mut pos = 0usize;
+    let mut utf16_units = 0u64;
+    while pos < len {
+        let d0 = bytes_without_nul[pos];
+        if (d0 & 0x80) == 0 {
+            utf16_units += 1;
+            pos += 1;
+        } else if (d0 & 0x20) == 0 {
+            if len - pos < 2 {
+                utf16_units += 1;
+                pos += 1;
+            } else {
+                utf16_units += 1;
+                pos += 2;
+            }
+        } else if (d0 & 0x10) == 0 {
+            if len - pos < 3 {
+                utf16_units += 1;
+                pos += 1;
+            } else {
+                utf16_units += 1;
+                pos += 3;
+            }
+        } else if len - pos < 4 {
+            utf16_units += 1;
+            pos += 1;
+        } else {
+            utf16_units += 2;
+            pos += 4;
+        }
+    }
+    let utf16_len = u32::try_from(utf16_units).ok()?;
+    (utf16_len <= MAX_STRING_UTF16_LEN).then_some((utf16_len, is_ascii))
+}
+
+fn convert_mutf8_to_utf16_pair(data: &[u8]) -> (u32, usize) {
+    let d0 = data[0];
+    if (d0 & 0x80) == 0 {
+        return (u32::from(d0), 1);
+    }
+    let Some(&d1) = data.get(1) else {
+        return (u32::from(d0), 1);
+    };
+    if (d0 & 0x20) == 0 {
+        return ((u32::from(d0 & 0x1f) << 6) | u32::from(d1 & 0x3f), 2);
+    }
+    let Some(&d2) = data.get(2) else {
+        return (u32::from(d0), 1);
+    };
+    if (d0 & 0x10) == 0 {
+        return (
+            (u32::from(d0 & 0x0f) << 12) | (u32::from(d1 & 0x3f) << 6) | u32::from(d2 & 0x3f),
+            3,
+        );
+    }
+    let Some(&d3) = data.get(3) else {
+        return (u32::from(d0), 1);
+    };
+    let code_point = (u32::from(d0 & 0x0f) << 18)
+        | (u32::from(d1 & 0x3f) << 12)
+        | (u32::from(d2 & 0x3f) << 6)
+        | u32::from(d3 & 0x3f);
+    let lead = ((code_point >> 10).wrapping_add(0xd7c0)) & 0xffff;
+    let tail = (code_point & 0x3ff).wrapping_add(0xdc00);
+    ((lead << 16) | tail, 4)
+}
+
+/// Bit-exact Rust counterpart of `panda::utf::CompareMUtf8ToMUtf8`
+/// (`libpandabase/utils/utf.cpp:228-267`), used by `libarkfile` `File::GetClassId`
+/// (`std::lower_bound` on `header.class_idx` and `export_table`).
+pub(crate) fn compare_mutf8(mut s1: &[u8], mut s2: &[u8]) -> Ordering {
+    let mut c1: u32;
+    let mut c2: u32;
+    loop {
+        let b1 = s1.first().copied().unwrap_or(0);
+        let b2 = s2.first().copied().unwrap_or(0);
+        if b1 == 0 && b2 == 0 {
+            return Ordering::Equal;
+        }
+        if b1 == 0 {
+            return Ordering::Less;
+        }
+        if b2 == 0 {
+            return Ordering::Greater;
+        }
+        let (p1, n1) = convert_mutf8_to_utf16_pair(s1);
+        let (p2, n2) = convert_mutf8_to_utf16_pair(s2);
+        c1 = p1;
+        c2 = p2;
+        s1 = &s1[n1..];
+        s2 = &s2[n2..];
+        if c1 != c2 {
+            break;
+        }
+    }
+    let c1p1 = (c1 >> 16) as u16;
+    let c1p2 = (c1 & 0xffff) as u16;
+    let c2p1 = (c2 >> 16) as u16;
+    let c2p2 = (c2 & 0xffff) as u16;
+    match c1p1.cmp(&c2p1) {
+        Ordering::Equal => c1p2.cmp(&c2p2),
+        ord => ord,
     }
 }
 
@@ -2212,16 +3608,32 @@ fn write_sleb128_i32(buf: &mut Vec<u8>, mut val: i32) {
     }
 }
 
-fn write_mutf8_string_item(buf: &mut Vec<u8>, text: &str) {
-    let raw = mutf8_encode_cow(text);
-    let utf16_len = text.encode_utf16().count() as u32;
-    let is_ascii = u32::from(raw.is_ascii());
-    write_uleb128(buf, (utf16_len << 1) | is_ascii);
-    buf.extend_from_slice(&raw);
+#[inline]
+fn write_mutf8_bytes_with_stats(
+    buf: &mut Vec<u8>,
+    raw_mutf8: &[u8],
+    (utf16_len, is_ascii): (u32, u8),
+) {
+    write_uleb128(buf, (utf16_len << 1) | u32::from(is_ascii));
+    buf.extend_from_slice(raw_mutf8);
     buf.push(0);
 }
 
-fn write_static_proto_item(buf: &mut Vec<u8>, proto: &ProtoDef) -> Result<(), Error> {
+fn write_mutf8_bytes_item(buf: &mut Vec<u8>, raw_mutf8: &[u8]) -> Result<(), Error> {
+    let stats = mutf8_string_stats(raw_mutf8).ok_or_else(|| Error::Malformed {
+        field: "string_item",
+        context: "MUTF-8 string UTF-16 length exceeded 0x7fff_ffff".into(),
+    })?;
+    write_mutf8_bytes_with_stats(buf, raw_mutf8, stats);
+    Ok(())
+}
+
+fn write_static_proto_item(
+    buf: &mut Vec<u8>,
+    proto: &ProtoDef,
+    region_plan: &RegionPlan,
+    reg_idx: usize,
+) -> Result<(), Error> {
     let mut shorties = Vec::with_capacity(1 + proto.arg_types.len());
     let mut refs = Vec::new();
 
@@ -2236,9 +3648,6 @@ fn write_static_proto_item(buf: &mut Vec<u8>, proto: &ProtoDef) -> Result<(), Er
         }
     }
 
-    // `ProtoDataAccessor` reads `u16` blocks of 4 nibbles until a `0` nibble
-    // terminates the stream; if the nibble count is an exact multiple of 4, a
-    // trailing `0x0000` `u16` block terminates the loop.
     let mut pos = 0usize;
     while pos < shorties.len() {
         let mut word = 0u16;
@@ -2255,10 +3664,7 @@ fn write_static_proto_item(buf: &mut Vec<u8>, proto: &ProtoDef) -> Result<(), Er
     }
 
     for cid in refs {
-        let idx = u16::try_from(cid.region_index()).map_err(|_| Error::Malformed {
-            field: "proto_ref_type",
-            context: "class_idx exceeds u16::MAX".into(),
-        })?;
+        let idx = region_plan.class_slot(reg_idx, cid)?;
         buf.extend_from_slice(&idx.to_le_bytes());
     }
     Ok(())
@@ -2286,6 +3692,8 @@ fn write_try_block(
     tb: &StagedTryBlock,
     insn_offsets_opt: Option<&[u32]>,
     code_byte_len: u32,
+    region_plan: &RegionPlan,
+    reg_idx: usize,
 ) -> Result<(), Error> {
     match tb {
         StagedTryBlock::Insn(def) => {
@@ -2313,7 +3721,7 @@ fn write_try_block(
                 }
                 let raw_type_idx = match c.type_class {
                     None => 0,
-                    Some(cid) => cid.region_index() + 1,
+                    Some(cid) => u32::from(region_plan.class_slot(reg_idx, cid)?) + 1,
                 };
                 let handler_pc = insn_boundary_pc(insn_offsets, code_byte_len, c.handler_insn)?;
                 let handler_end_pc = insn_boundary_pc(insn_offsets, code_byte_len, c.end_insn)?;
@@ -2333,7 +3741,7 @@ fn write_try_block(
             for c in catches {
                 let raw_type_idx = match c.type_class {
                     None => 0,
-                    Some(cid) => cid.region_index() + 1,
+                    Some(cid) => u32::from(region_plan.class_slot(reg_idx, cid)?) + 1,
                 };
                 write_uleb128(buf, raw_type_idx);
                 write_uleb128(buf, c.handler_pc);
@@ -2354,10 +3762,22 @@ fn encode_debug_lnp_and_cp(
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum EventKind {
+        EndLocal(i32),
         Line(u32),
         Column(u32),
         StartLocal(usize),
-        EndLocal(i32),
+    }
+
+    impl EventKind {
+        #[inline]
+        const fn priority(self) -> u8 {
+            match self {
+                Self::EndLocal(_) => 0,
+                Self::Line(_) => 1,
+                Self::Column(_) => 2,
+                Self::StartLocal(_) => 3,
+            }
+        }
     }
 
     let resolve_pc = |insn_idx: u32| -> Result<u32, Error> {
@@ -2371,7 +3791,6 @@ fn encode_debug_lnp_and_cp(
     let mut prog = Vec::new();
     let mut cp = Vec::new();
 
-    // Ensure `file_` in `LineNumberProgramProcessor` is always valid (`> header_size`).
     if let Some(sf) = dbg.source_file {
         prog.push(0x09); // SET_FILE
         write_uleb128(&mut cp, string_offsets[sf.0 as usize]);
@@ -2384,76 +3803,121 @@ fn encode_debug_lnp_and_cp(
         write_uleb128(&mut cp, string_offsets[sc.0 as usize]);
     }
 
-    // Collect PC-ordered events (preserving insertion order at equal PCs).
-    let mut events: Vec<(u32, usize, EventKind)> = Vec::new();
+    let mut events: Vec<(u32, u8, usize, EventKind)> = Vec::new();
     let mut seq = 0usize;
     for &(insn_idx, line) in &dbg.lines {
-        events.push((resolve_pc(insn_idx)?, seq, EventKind::Line(line)));
+        let kind = EventKind::Line(line);
+        events.push((resolve_pc(insn_idx)?, kind.priority(), seq, kind));
         seq += 1;
     }
     for &(insn_idx, col) in &dbg.columns {
-        events.push((resolve_pc(insn_idx)?, seq, EventKind::Column(col)));
+        let kind = EventKind::Column(col);
+        events.push((resolve_pc(insn_idx)?, kind.priority(), seq, kind));
         seq += 1;
     }
     for (l_idx, loc) in dbg.locals.iter().enumerate() {
-        events.push((
-            resolve_pc(loc.start_insn)?,
-            seq,
-            EventKind::StartLocal(l_idx),
-        ));
+        let s_pc = resolve_pc(loc.start_insn)?;
+        let e_pc = resolve_pc(loc.end_insn)?;
+        let s_kind = EventKind::StartLocal(l_idx);
+        events.push((s_pc, s_kind.priority(), seq, s_kind));
         seq += 1;
-        events.push((resolve_pc(loc.end_insn)?, seq, EventKind::EndLocal(loc.reg)));
+        let e_kind = EventKind::EndLocal(loc.reg);
+        events.push((e_pc, e_kind.priority(), seq, e_kind));
         seq += 1;
     }
-    events.sort_by_key(|&(pc, order, _)| (pc, order));
+    events.sort_by_key(|&(pc, prio, order, _)| (pc, prio, order));
 
+    let mut active_regs: HashMap<i32, usize> = HashMap::new();
+    let mut deferred_same_pc_ends: Vec<i32> = Vec::new();
     let mut cur_pc = 0u32;
     let mut cur_line = dbg.line_start;
-    for (target_pc, _, kind) in events {
-        if target_pc > cur_pc {
-            prog.push(0x01); // ADVANCE_PC
-            write_uleb128(&mut cp, target_pc - cur_pc);
-            cur_pc = target_pc;
+    let mut idx = 0usize;
+
+    while idx < events.len() {
+        let group_pc = events[idx].0;
+        let group_end = events[idx..]
+            .iter()
+            .position(|e| e.0 != group_pc)
+            .map_or(events.len(), |d| idx + d);
+        deferred_same_pc_ends.clear();
+
+        for &(_, _, _, kind) in &events[idx..group_end] {
+            match kind {
+                EventKind::EndLocal(reg) => {
+                    if let Some(cnt) = active_regs.get_mut(&reg).filter(|c| **c > 0) {
+                        *cnt -= 1;
+                        if group_pc > cur_pc {
+                            prog.push(0x01); // ADVANCE_PC
+                            write_uleb128(&mut cp, group_pc - cur_pc);
+                            cur_pc = group_pc;
+                        }
+                        prog.push(0x05); // END_LOCAL
+                        write_sleb128_i32(&mut prog, reg);
+                    } else {
+                        deferred_same_pc_ends.push(reg);
+                    }
+                }
+                EventKind::Line(target_line) => {
+                    if group_pc > cur_pc {
+                        prog.push(0x01); // ADVANCE_PC
+                        write_uleb128(&mut cp, group_pc - cur_pc);
+                        cur_pc = group_pc;
+                    }
+                    let line_delta = target_line.wrapping_sub(cur_line) as i32;
+                    if line_delta != 0 {
+                        prog.push(0x02); // ADVANCE_LINE
+                        write_sleb128_i32(&mut cp, line_delta);
+                        cur_line = target_line;
+                    }
+                    prog.push(0x10);
+                }
+                EventKind::Column(col) => {
+                    if group_pc > cur_pc {
+                        prog.push(0x01); // ADVANCE_PC
+                        write_uleb128(&mut cp, group_pc - cur_pc);
+                        cur_pc = group_pc;
+                    }
+                    prog.push(0x0b); // SET_COLUMN
+                    write_uleb128(&mut cp, col);
+                }
+                EventKind::StartLocal(l_idx) => {
+                    if group_pc > cur_pc {
+                        prog.push(0x01); // ADVANCE_PC
+                        write_uleb128(&mut cp, group_pc - cur_pc);
+                        cur_pc = group_pc;
+                    }
+                    let loc = &dbg.locals[l_idx];
+                    if let Some(sig) = loc.type_signature {
+                        prog.push(0x04); // START_LOCAL_EXTENDED
+                        write_sleb128_i32(&mut prog, loc.reg);
+                        write_uleb128(&mut cp, string_offsets[loc.name.0 as usize]);
+                        write_uleb128(&mut cp, string_offsets[loc.type_name.0 as usize]);
+                        write_uleb128(&mut cp, string_offsets[sig.0 as usize]);
+                    } else {
+                        prog.push(0x03); // START_LOCAL
+                        write_sleb128_i32(&mut prog, loc.reg);
+                        write_uleb128(&mut cp, string_offsets[loc.name.0 as usize]);
+                        write_uleb128(&mut cp, string_offsets[loc.type_name.0 as usize]);
+                    }
+                    *active_regs.entry(loc.reg).or_insert(0) += 1;
+                }
+            }
         }
-        match kind {
-            EventKind::Line(target_line) => {
-                let diff = (target_line as i64) - (cur_line as i64);
-                let diff_i32 = i32::try_from(diff).map_err(|_| Error::Malformed {
-                    field: "debug_line",
-                    context: "line delta overflowed i32".into(),
-                })?;
-                if diff_i32 != 0 {
-                    prog.push(0x02); // ADVANCE_LINE
-                    write_sleb128_i32(&mut cp, diff_i32);
-                    cur_line = target_line;
+
+        for &reg in &deferred_same_pc_ends {
+            if let Some(cnt) = active_regs.get_mut(&reg).filter(|c| **c > 0) {
+                *cnt -= 1;
+                if group_pc > cur_pc {
+                    prog.push(0x01); // ADVANCE_PC
+                    write_uleb128(&mut cp, group_pc - cur_pc);
+                    cur_pc = group_pc;
                 }
-                // Special opcode `0x10`: `adjust = 4 -> pc_off = 0, line_off = (4 % 15) - 4 = 0`.
-                prog.push(0x10);
-            }
-            EventKind::Column(col) => {
-                prog.push(0x0b); // SET_COLUMN
-                write_uleb128(&mut cp, col);
-            }
-            EventKind::StartLocal(l_idx) => {
-                let loc = &dbg.locals[l_idx];
-                if let Some(sig) = loc.type_signature {
-                    prog.push(0x04); // START_LOCAL_EXTENDED
-                    write_sleb128_i32(&mut prog, loc.reg);
-                    write_uleb128(&mut cp, string_offsets[loc.name.0 as usize]);
-                    write_uleb128(&mut cp, string_offsets[loc.type_name.0 as usize]);
-                    write_uleb128(&mut cp, string_offsets[sig.0 as usize]);
-                } else {
-                    prog.push(0x03); // START_LOCAL
-                    write_sleb128_i32(&mut prog, loc.reg);
-                    write_uleb128(&mut cp, string_offsets[loc.name.0 as usize]);
-                    write_uleb128(&mut cp, string_offsets[loc.type_name.0 as usize]);
-                }
-            }
-            EventKind::EndLocal(reg) => {
                 prog.push(0x05); // END_LOCAL
                 write_sleb128_i32(&mut prog, reg);
             }
         }
+
+        idx = group_end;
     }
     prog.push(0x00); // END_SEQUENCE
     Ok((prog, cp))
@@ -2648,6 +4112,7 @@ fn encode_annotation_elem_value(
     value: &StaticAnnotationValue,
     string_offsets: &[u32],
     patches: &mut Vec<PatchU32>,
+    staged_method_handles: &mut Vec<(u8, StaticMethodHandleTarget)>,
 ) -> Result<(u8, Option<u32>, Option<PatchTarget>), Error> {
     match value {
         StaticAnnotationValue::Bool(v) => Ok((AVT::U1 as u8, Some(u32::from(*v)), None)),
@@ -2695,15 +4160,67 @@ fn encode_annotation_elem_value(
             None,
             Some(PatchTarget::Annotation(*aid)),
         )),
+        StaticAnnotationValue::MethodHandle {
+            handle_type,
+            target,
+        } => {
+            let mh_idx = staged_method_handles.len();
+            staged_method_handles.push((*handle_type, *target));
+            Ok((
+                AVT::MethodHandle as u8,
+                None,
+                Some(PatchTarget::MethodHandle(mh_idx)),
+            ))
+        }
         StaticAnnotationValue::LiteralArray(lid) => Ok((
             AVT::LiteralArray as u8,
             None,
             Some(PatchTarget::LiteralArray(*lid)),
         )),
+        StaticAnnotationValue::Void => Ok((AVT::Void as u8, Some(0), None)),
+        StaticAnnotationValue::StringNullptr => Ok((AVT::StringNullptr as u8, Some(0), None)),
         StaticAnnotationValue::EmptyArray => {
             let off = current_off(buf)?;
             write_uleb128(buf, 0);
             Ok((AVT::Array as u8, Some(off), None))
+        }
+        StaticAnnotationValue::U1Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.push(u8::from(v));
+            }
+            Ok((AVT::ArrayU1 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::I8Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.push(v as u8);
+            }
+            Ok((AVT::ArrayI8 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::U8Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            buf.extend_from_slice(vals);
+            Ok((AVT::ArrayU8 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::I16Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((AVT::ArrayI16 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::U16Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((AVT::ArrayU16 as u8, Some(off), None))
         }
         StaticAnnotationValue::I32Array(vals) => {
             let off = current_off(buf)?;
@@ -2712,6 +4229,46 @@ fn encode_annotation_elem_value(
                 buf.extend_from_slice(&v.to_le_bytes());
             }
             Ok((AVT::ArrayI32 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::U32Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((AVT::ArrayU32 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::I64Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((AVT::ArrayI64 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::U64Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((AVT::ArrayU64 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::F32Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Ok((AVT::ArrayF32 as u8, Some(off), None))
+        }
+        StaticAnnotationValue::F64Array(vals) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, vals.len() as u32);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Ok((AVT::ArrayF64 as u8, Some(off), None))
         }
         StaticAnnotationValue::StringArray(sids) => {
             let off = current_off(buf)?;
@@ -2732,6 +4289,56 @@ fn encode_annotation_elem_value(
                 buf.extend_from_slice(&0u32.to_le_bytes());
             }
             Ok((AVT::ArrayRecord as u8, Some(off), None))
+        }
+        StaticAnnotationValue::MethodArray(mids) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, mids.len() as u32);
+            for &mid in mids {
+                patches.push(PatchU32 {
+                    at: buf.len(),
+                    target: PatchTarget::Method(mid),
+                });
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Ok((AVT::ArrayMethod as u8, Some(off), None))
+        }
+        StaticAnnotationValue::EnumArray(fids) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, fids.len() as u32);
+            for &fid in fids {
+                patches.push(PatchU32 {
+                    at: buf.len(),
+                    target: PatchTarget::Field(fid),
+                });
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Ok((AVT::ArrayEnum as u8, Some(off), None))
+        }
+        StaticAnnotationValue::AnnotationArray(aids) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, aids.len() as u32);
+            for &aid in aids {
+                patches.push(PatchU32 {
+                    at: buf.len(),
+                    target: PatchTarget::Annotation(aid),
+                });
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Ok((AVT::ArrayAnnotation as u8, Some(off), None))
+        }
+        StaticAnnotationValue::MethodHandleArray(mhs) => {
+            let off = current_off(buf)?;
+            write_uleb128(buf, mhs.len() as u32);
+            for &(ht, target) in mhs {
+                let mh_idx = staged_method_handles.len();
+                staged_method_handles.push((ht, target));
+                patches.push(PatchU32 {
+                    at: buf.len(),
+                    target: PatchTarget::MethodHandle(mh_idx),
+                });
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Ok((AVT::ArrayMethodHandle as u8, Some(off), None))
         }
     }
 }

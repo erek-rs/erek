@@ -16,7 +16,9 @@ use crate::error::Error;
 use crate::file::{AbcReader, RawClass, RawField, RawMethod, StringItemCache};
 use crate::literal::{decode_literal_array_values, walk_raw_literal_array};
 use crate::model::*;
-use crate::string_pool::{StaticAnnBucket, StaticAnnEntry, StaticAnnOffsets, StaticAnnOwner};
+use crate::string_pool::{
+    StaticAnnBucket, StaticAnnEntry, StaticAnnOffsets, StaticAnnOwner, StaticContainerMeta,
+};
 use crate::types::{AccessFlags, Dialect, FileType, FunctionKind, SourceLang, Type, TypeId};
 use crate::vendor_enums as sys;
 use crate::{StringId, StringPool};
@@ -306,20 +308,26 @@ fn decode_core(
         }
     }
 
+    let mut raw_export_class_offs: Vec<u32> = Vec::new();
+    let mut raw_export_metadata: Option<Vec<u8>> = None;
     if dialect == Dialect::Static {
         match reader.exported_class_offsets() {
             Ok(export_offs) => {
                 for off in export_offs {
-                    if off != 0 && reader.get_span(off).is_none() {
-                        let err = Error::InvalidOffset(off);
-                        if forensic {
-                            diagnostics.push(DecodeDiagnostic {
-                                kind: "export_table",
-                                offset: Some(off),
-                                message: err.to_string(),
-                            });
+                    if off != 0 {
+                        if reader.get_span(off).is_none() {
+                            let err = Error::InvalidOffset(off);
+                            if forensic {
+                                diagnostics.push(DecodeDiagnostic {
+                                    kind: "export_table",
+                                    offset: Some(off),
+                                    message: err.to_string(),
+                                });
+                            } else {
+                                return Err(err);
+                            }
                         } else {
-                            return Err(err);
+                            raw_export_class_offs.push(off);
                         }
                     }
                 }
@@ -328,6 +336,22 @@ fn decode_core(
                 if forensic {
                     diagnostics.push(DecodeDiagnostic {
                         kind: "export_table",
+                        offset: None,
+                        message: err.to_string(),
+                    });
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        match reader.export_metadata() {
+            Ok(opt) => {
+                raw_export_metadata = opt.map(<[u8]>::to_vec);
+            }
+            Err(err) => {
+                if forensic {
+                    diagnostics.push(DecodeDiagnostic {
+                        kind: "export_metadata",
                         offset: None,
                         message: err.to_string(),
                     });
@@ -367,6 +391,7 @@ fn decode_core(
     let mut staged_classes = Vec::with_capacity(num_classes.min((size / 4) as usize));
     let mut class_off_to_staged: HashMap<u32, usize> = HashMap::new();
     let mut ext_desc_to_staged: HashMap<StringId, usize> = HashMap::new();
+    let mut header_ext_class_sids: Vec<StringId> = Vec::new();
 
     for i in 0..num_classes {
         let class_off = reader.class_off_by_idx(i).unwrap_or(ABSENT);
@@ -385,6 +410,9 @@ fn decode_core(
         if reader.is_external(class_off) {
             if let Some(sid) = str_cache.intern_lossy(&reader, class_off, &mut strings) {
                 entity_map.insert(class_off, sid);
+                if dialect == Dialect::Static {
+                    header_ext_class_sids.push(sid);
+                }
                 let sidx = staged_classes.len();
                 class_off_to_staged.insert(class_off, sidx);
                 ext_desc_to_staged.entry(sid).or_insert(sidx);
@@ -635,6 +663,7 @@ fn decode_core(
                     raw_m,
                     staged.class_off,
                     None,
+                    SourceLang::PandaAssembly,
                     dialect,
                     lazy_backing,
                     forensic,
@@ -765,6 +794,7 @@ fn decode_core(
                 raw_m,
                 staged.class_off,
                 raw_cls.source_file_off,
+                source_lang,
                 dialect,
                 lazy_backing,
                 forensic,
@@ -1570,6 +1600,41 @@ fn decode_core(
 
     if is_static_dialect && !static_ann_entries.is_empty() {
         strings.set_static_ann_offsets(StaticAnnOffsets::from_entries(static_ann_entries));
+    }
+    if is_static_dialect {
+        header_ext_class_sids.sort_unstable();
+        header_ext_class_sids.dedup();
+        let mut region_only_classes = Vec::new();
+        let mut known_external_classes = Vec::new();
+        for (&sid, cls) in &classes {
+            if cls.is_external {
+                known_external_classes.push(sid);
+                if header_ext_class_sids.binary_search(&sid).is_err() {
+                    region_only_classes.push(sid);
+                }
+            }
+        }
+        let mut exported = Vec::with_capacity(raw_export_class_offs.len());
+        for off in raw_export_class_offs {
+            if let Some(&sid) = entity_map.get(&off) {
+                exported.push(sid);
+            } else if reader.is_external(off) {
+                if let Some(sid) = str_cache.intern_lossy(&reader, off, &mut strings) {
+                    exported.push(sid);
+                }
+            } else if let Some((sid, _)) =
+                read_class_descriptor_cached(&reader, off, &mut str_cache, &mut strings)?
+            {
+                exported.push(sid);
+            }
+        }
+        strings.set_static_container_meta(StaticContainerMeta {
+            quickened_flag: reader.quickened_flag(),
+            exported_classes: Some(exported),
+            export_metadata: raw_export_metadata,
+            region_only_classes,
+            known_external_classes: Some(known_external_classes),
+        });
     }
 
     Ok((

@@ -400,3 +400,38 @@ def test_decompile_guard_comments_flag() -> None:
     assert "/* elided ThrowUndefinedIfHoleWithName" in diag_js
 
 
+def test_static_arkts_assemble_and_rewrite_end_to_end() -> None:
+    static_pa = b""".language eTS
+
+.record demo.ETSGLOBAL <ets.abstract, access.record=public> {
+}
+
+.function i32 demo.ETSGLOBAL.compute() <static, access.function=public> {
+\tmovi v0, 0x13
+\tldai 0x17
+\tadd2 v0
+\treturn
+}
+"""
+    abc_0107 = erek.assemble_pa(static_pa, source_name="static_fold.pa", check=True)
+    assert erek.classify_payload(abc_0107) == {"kind": "abc", "version": "0.1.0.7"}
+
+    abc_0006 = erek.assemble_pa(
+        static_pa, source_name="static_fold.pa", version="0.0.0.6", check=True
+    )
+    assert erek.classify_payload(abc_0006) == {"kind": "abc", "version": "0.0.0.6"}
+
+    info = erek.info_bytes(abc_0107, source_name="static_fold.abc", verify=True)
+    assert info["format_version"] == "0.1.0.7"
+    assert info["verify"]["verdict"] == "ok"
+
+    rw = erek.rewrite_bytes(
+        abc_0107, source_name="static_fold.abc", optimize=True, check=True, jobs=2
+    )
+    assert rw["kind"] == "abc"
+    assert rw["stats"]["optimized_changed"] is True
+    assert rw["stats"]["output_instructions"] < rw["stats"]["input_instructions"]
+    assert "42" in erek.decompile_bytes(rw["data"], source_name="static_fold.abc")
+
+
+

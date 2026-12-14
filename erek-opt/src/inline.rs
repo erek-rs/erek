@@ -195,18 +195,26 @@ struct CalleeSummary {
 
 /// Module-wide caches shared across one [`inline_module`] run.
 struct InlineCtx {
-    undef_cid: ConstId,
+    undef_cid: Option<ConstId>,
     empty_funcs: Rc<[FuncId]>,
     const_method_refs_cache: HashMap<ConstId, Rc<[FuncId]>>,
     env_reads_cache: HashMap<FuncId, bool>,
     callee_cache: HashMap<FuncId, CalleeSummary>,
 }
 
+impl InlineCtx {
+    fn ensure_undef_cid(&mut self, module: &mut Module) -> ConstId {
+        *self
+            .undef_cid
+            .get_or_insert_with(|| module.consts.intern(Const::Undefined))
+    }
+}
+
 /// Run the opt-in inliner over a whole module.
 pub fn inline_module(module: &mut Module, policy: &InlinePolicy) -> InlineReport {
     let mut report = InlineReport::default();
     let mut ctx = InlineCtx {
-        undef_cid: module.consts.intern(Const::Undefined),
+        undef_cid: None,
         empty_funcs: Rc::from([]),
         const_method_refs_cache: HashMap::new(),
         env_reads_cache: HashMap::new(),
@@ -333,8 +341,22 @@ fn inline_func(
             let (ic8, ict) = op_ic_slots(&inst.op);
             caller_ic8 = caller_ic8.saturating_add(ic8);
             caller_ic_total = caller_ic_total.saturating_add(ict);
-            if matches!(inst.op, Op::Call { .. }) {
-                sites.push(iid);
+            match &inst.op {
+                Op::Call { .. } => sites.push(iid),
+                Op::CallStatic { callee, .. } => {
+                    let reason = if *callee == caller {
+                        SkipReason::SelfRecursive
+                    } else if module
+                        .func(*callee)
+                        .is_none_or(|f| f.blocks.is_empty() || f.is_external)
+                    {
+                        SkipReason::CalleeNoBody
+                    } else {
+                        SkipReason::CalleeKind
+                    };
+                    report.record_skip(reason);
+                }
+                _ => {}
             }
         }
     }
@@ -399,9 +421,10 @@ fn inline_func(
                 if summary.inst_count > budget || ic_overflow {
                     Some(SkipReason::CallerBudgetExhausted)
                 } else {
+                    let undef_cid = ctx.ensure_undef_cid(module);
                     match inline_site(
                         module,
-                        ctx.undef_cid,
+                        undef_cid,
                         caller,
                         iid,
                         call_block,
@@ -2009,7 +2032,7 @@ mod tests {
         assert_eq!(cyc1, cyc1_pred);
 
         let mut ctx = InlineCtx {
-            undef_cid: module.consts.intern(Const::Undefined),
+            undef_cid: None,
             empty_funcs: Rc::from([]),
             const_method_refs_cache: HashMap::new(),
             env_reads_cache: HashMap::new(),

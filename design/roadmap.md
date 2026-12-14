@@ -13,16 +13,18 @@
 
 ---
 
-## Completed ArkCompiler Static Core Milestone (`#36` — Phase A Read-Only)
+## ArkCompiler Static Core Milestones (`#36` Phase A & `#137` Phase B)
 
-1. **[#36](https://github.com/erek-rs/erek/issues/36) (`#62`–`#69`) *(Shipped)* — ArkTS 1.2 Static Bytecode (`0.0.0.6`–`0.1.0.7` / `ets2panda`) & 1.1↔1.2 Interop ([`design/static-core.md`](static-core.md))**:
+1. **[#36](https://github.com/erek-rs/erek/issues/36) (`#62`–`#69`) *(Shipped — Phase A Read-Only)* — ArkTS 1.2 Static Bytecode (`0.0.0.6`–`0.1.0.7` / `ets2panda`) & 1.1↔1.2 Interop ([`design/static-core.md`](static-core.md))**:
    - Independent static ISA codegen (`#62`, `#64`), `0.0.0.6`/`0.1.0.7` static container & hybrid `.hap` decoding (`#63`), orthogonal static typed `Op` family (`#65`), static Braun SSA lifter (`#66`), CHA/PTA + `interop_js`/`ESValue`/`ANI` cross-dialect taint reusing `vendor/ohos-sdk/` (`#67`), typed ArkTS 1.2 & static `--arkui` decompilation (`#68`), and isolated `ets2panda`/`ark` CI oracle gates (`#69`, `.github/workflows/static-core-oracle.yml`).
+2. **[#137](https://github.com/erek-rs/erek/issues/137) *(Active — Phase B Write, Assemble & Rewrite)* — Static `.abc` Encoder, `.pa` Assembler, Typed SSA Folds & Bytecode Rewriter ([`design/static-core.md`](static-core.md) §7)**:
+   - Lossless `0.0.0.6`–`0.1.0.7` `erek_abc::encode` (`CompareMUtf8ToMUtf8` `header.class_idx` & `export_table`, `MethodCompByName` `ClassItem::methods`), `.language eTS` `pandasm::parse_file*` (`erek asm`), fixed-width `Dialect::StaticArkTS` constant/branch folding (`erek-opt`), width-typed SSA register allocation + instruction selection (`erek-abc-ir::lower`), and live `ark_verifier` + `ark` VM rewrite & assembly equivalence gates (`erek rewrite` / `erek asm`).
 
 ---
 
-## Dual-Pillar Evolution: Zero-C++ Workspace, Symmetric 19-Crate Ring, Hermes (`.hbc`) & RNOH ([#106](https://github.com/erek-rs/erek/issues/106))
+## Dual-Pillar Evolution: Zero-C++ Workspace, Consolidated 14-Crate Ring, Hermes (`.hbc`) & RNOH ([#106](https://github.com/erek-rs/erek/issues/106), [#125](https://github.com/erek-rs/erek/issues/125))
 
-Per `ADR-25` and `ADR-26`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, organized as a symmetric 19-crate dependency ring (`erek-abc-{isa,file,lift,lower}` ↔ `erek-hbc-{isa,file,lift,lower}`, `erek-pkg`, `erek-model-{ohos,rn,rnoh}`, gated by `tests/dependency_ring_gate.rs`; atomic `abcd-*` → `erek-*` workspace rename completed in [#112](https://github.com/erek-rs/erek/issues/112)):
+Per `ADR-25`, `ADR-26`, and `ADR-27`, the monorepo focuses strictly on **ArkCompiler (`.abc`)** and **Meta Hermes (`.hbc`)** plus **RNOH (`.hbc ↔ .abc`)**, consolidated into a symmetric 14-crate workspace ring (`erek-abc`, `erek-hbc`, `erek-pkg`, `erek-ir`, `erek-abc-ir`, `erek-hbc-ir`, `erek-opt`, `erek-analysis`, `erek-taint`, `erek-decompile`, `erek-model-ohos`, `erek-model-rn`, `erek`, `erek-cli`, gated by `tests/dependency_ring_gate.rs`; atomic `abcd-*` → `erek-*` workspace rename completed in [#112](https://github.com/erek-rs/erek/issues/112) and 14-crate consolidation + `erek` SDK facade shipped in [#125](https://github.com/erek-rs/erek/issues/125)):
 
 1. **[Stage 0 — `#107`](https://github.com/erek-rs/erek/issues/107) *(Shipped)* — Frontend-Neutral `erek-ir` Purification**:
    - Canonical left-to-right `lhs OP rhs` operand order, per-function `FrameAbi` + `Dialect`, explicit `FuncRole`/`ClassRole` enums and `Modifiers::{NATIVE, CONCURRENT, SENDABLE}`, first-class `EnvBase` lexical environment values + `Op::GetEnv` (aligned upfront with Hermes V1 & `#65`), standalone `ModuleRecord` (`Esm | Cjs | Metro`), `Op::RequireModule` + `Op::Switch` + `NormalSuccs`, and `tests/ir_neutrality_gate.rs` + `tests/dependency_ring_gate.rs` with zero regressions on all `22` CI gates.
