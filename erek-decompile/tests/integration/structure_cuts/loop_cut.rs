@@ -1692,3 +1692,170 @@ fn loop_cut_pre_try_header_and_split_spine() {
     );
     assert_eq!(s.stats.loop_cut_bails, 0, "no bail: {:?}", s.stats);
 }
+
+/// Hermes rotated `do..while` + `try / catch { continue; } / finally` shape
+/// (`S12.14_A9_T5` & `S12.14_A10_T5`):
+/// 1. Pre-loop guard `if (c0) -> pre_hdr / exit` opening a cross-arm Ramsey scope;
+/// 2. Unprotected pre-try header `pre_hdr` before cut plan `R0` (`h0 -> test`);
+/// 3. Outer handler-protecting plan `R1` whose catch handler `h1` rethrows
+///    without rejoining (`rejoin1 == None`), while the normal-path finally block
+///    `midt` is unprotected;
+/// 4. `test` reading a single-use property `p1.i < 10` (`Op::LoadProp`) in its
+///    condition AND carrying an exit-edge `Op::Phi` into `exit`.
+#[test]
+fn loop_cut_rethrow_chain_prop_cond_exit_phi_and_xarm_exit() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let pre_hdr = add_block(&mut m, f);
+    let hdr = add_block(&mut m, f);
+    let thr1 = add_block(&mut m, f);
+    let midt = add_block(&mut m, f);
+    let test = add_block(&mut m, f);
+    let exit = add_block(&mut m, f);
+    let h0 = add_block(&mut m, f);
+    let h1 = add_block(&mut m, f);
+
+    let init_v = load_number(&mut m, b0, 0.0);
+    let c0 = istrue(&mut m, b0, p1);
+    cond_on(&mut m, b0, c0, pre_hdr, exit);
+
+    call_p1(&mut m, pre_hdr, p1);
+    emit_void(&mut m, pre_hdr, Op::Branch { dest: hdr });
+
+    call_p1(&mut m, hdr, p1);
+    let c1 = istrue(&mut m, hdr, p2);
+    cond_on(&mut m, hdr, c1, midt, thr1);
+
+    emit_void(&mut m, thr1, Op::Throw { value: p2 });
+    emit_void(&mut m, thr1, Op::Unreachable);
+
+    let norm_v = call_p1(&mut m, midt, p2);
+    emit_void(&mut m, midt, Op::Branch { dest: test });
+
+    let e0 = add_exception_param(&mut m, h0);
+    let caught_v = call_p1(&mut m, h0, e0);
+    emit_void(&mut m, h0, Op::Branch { dest: test });
+
+    let e1 = add_exception_param(&mut m, h1);
+    call_p1(&mut m, h1, e1);
+    emit_void(&mut m, h1, Op::Throw { value: e1 });
+    emit_void(&mut m, h1, Op::Unreachable);
+
+    let loop_phi = emit(
+        &mut m,
+        test,
+        Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: midt,
+                        kind: EdgeKind::Normal,
+                    },
+                    norm_v,
+                ),
+                (
+                    Edge {
+                        from: h0,
+                        kind: EdgeKind::Normal,
+                    },
+                    caught_v,
+                ),
+            ],
+        },
+    );
+    let sym_i = m.sym.intern("i");
+    let prop_i = emit(
+        &mut m,
+        test,
+        Op::LoadProp {
+            object: p1,
+            name: sym_i,
+        },
+    );
+    let ten = load_number(&mut m, test, 10.0);
+    let lt = emit(
+        &mut m,
+        test,
+        Op::Compare {
+            op: CmpOp::Less,
+            lhs: prop_i,
+            rhs: ten,
+        },
+    );
+    cond_on(&mut m, test, lt, pre_hdr, exit);
+
+    let out_phi = emit(
+        &mut m,
+        exit,
+        Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b0,
+                        kind: EdgeKind::Normal,
+                    },
+                    init_v,
+                ),
+                (
+                    Edge {
+                        from: test,
+                        kind: EdgeKind::Normal,
+                    },
+                    loop_phi,
+                ),
+            ],
+        },
+    );
+    emit_void(
+        &mut m,
+        exit,
+        Op::Return {
+            value: Some(out_phi),
+        },
+    );
+
+    link(&mut m, b0, pre_hdr);
+    link(&mut m, b0, exit);
+    link(&mut m, pre_hdr, hdr);
+    link(&mut m, hdr, midt);
+    link(&mut m, hdr, thr1);
+    link(&mut m, midt, test);
+    link(&mut m, h0, test);
+    link(&mut m, test, pre_hdr);
+    link(&mut m, test, exit);
+
+    add_try(&mut m, f, vec![hdr, thr1], h0, e0);
+    add_try(&mut m, f, vec![hdr, thr1, h0], h1, e1);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let s = structure(&m, f);
+    assert_eq!(
+        s.stats.loop_cut_rewrites, 1,
+        "rethrow-only outer chain + prop cond + exit phi + cross-arm exit must rewrite: {:?}",
+        s.stats
+    );
+    assert_eq!(s.stats.loop_cut_bails, 0, "no loop-cut bail: {:?}", s.stats);
+    assert_eq!(
+        s.stats.exit_phi_after_loop, 1,
+        "exit phi placed after do..while: {:?}",
+        s.stats
+    );
+    assert_eq!(
+        s.stats.cross_arm_notes, 0,
+        "cross-arm loop exit folded via Ramsey label: {:?}",
+        s.stats
+    );
+    let text = decompiled(&m);
+    let exit_lbl = format!("L${}", exit.index());
+    assert!(
+        text.contains("} while (p1.i < 10.0);")
+            && text.contains("continue;")
+            && text.contains(&format!("break {exit_lbl};")),
+        "expected do..while (p1.i < 10.0) with catch continue and post-loop break {exit_lbl}:\n{text}"
+    );
+}

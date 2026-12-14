@@ -454,20 +454,36 @@ impl<'f> StaticEmitter<'f> {
         let mut instance_fns: BTreeMap<Vec<u8>, (StringId, &'f Class, &'f Method)> =
             BTreeMap::new();
 
-        let mut sorted_classes: Vec<(Vec<u8>, StringId, &'f Class)> = self
-            .file
-            .classes
-            .iter()
-            .map(|(&desc, cls)| (self.str_bytes(desc), desc, cls))
-            .collect();
+        let mut sorted_classes: Vec<(Vec<u8>, StringId, &'f Class, usize)> =
+            Vec::with_capacity(self.file.classes.len());
+        let mut method_base_idx = 0usize;
+        for (&desc, cls) in &self.file.classes {
+            sorted_classes.push((self.str_bytes(desc), desc, cls, method_base_idx));
+            method_base_idx += cls.methods.len();
+        }
         sorted_classes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for &(_, desc, cls) in &sorted_classes {
+        // Match upstream `ark_disasm` (`AddMethodToTables`): external methods
+        // present in `RegionHeader::method_idx` (e.g. left unreferenced after
+        // `arkbytecodeopt` folds `StringBuilder`) are only emitted when actually
+        // referenced by non-external method bodies, literal arrays, or emitted
+        // annotations.
+        let ext_method_referenced = self.collect_referenced_method_mask();
+
+        for &(_, desc, cls, cls_method_base) in &sorted_classes {
             let rec_name = self.class_name(desc);
             if !is_static_system_type(&rec_name) {
                 records.entry(rec_name).or_insert((desc, cls));
             }
-            for method in &cls.methods {
+            for (m_i, method) in cls.methods.iter().enumerate() {
+                if method.is_external
+                    && !ext_method_referenced
+                        .get(cls_method_base + m_i)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 let hdr = self.build_fn_header(desc, cls, method);
                 let sig = hdr.signature();
                 if hdr.is_static {
@@ -483,7 +499,7 @@ impl<'f> StaticEmitter<'f> {
         // on-demand `GetFieldId` insertion order.
         let mut ext_field_first_seen: HashSet<usize> = HashSet::new();
         let mut ext_fields_by_owner: BTreeMap<StringId, Vec<&'f Field>> = BTreeMap::new();
-        for &(_, _, cls) in &sorted_classes {
+        for &(_, _, cls, _) in &sorted_classes {
             if cls.is_external {
                 continue;
             }
@@ -540,6 +556,127 @@ impl<'f> StaticEmitter<'f> {
         }
 
         Ok(())
+    }
+
+    fn collect_referenced_method_mask(&self) -> Vec<bool> {
+        let mut used = vec![false; self.methods.len()];
+        let mark_lit_values = |vals: &[LiteralValue], mask: &mut [bool]| {
+            for v in vals {
+                if let LiteralValue::Method(midx)
+                | LiteralValue::GeneratorMethod(midx)
+                | LiteralValue::AsyncGeneratorMethod(midx)
+                | LiteralValue::AsyncMethod(midx)
+                | LiteralValue::Getter(midx)
+                | LiteralValue::Setter(midx) = v
+                    && let Some(slot) = mask.get_mut(midx.index())
+                {
+                    *slot = true;
+                }
+            }
+        };
+        let mark_anns = |anns: &Annotations, mask: &mut [bool]| {
+            let mut stack: Vec<&Annotation> = Vec::new();
+            for list in [
+                &anns.runtime,
+                &anns.compile_time,
+                &anns.runtime_type,
+                &anns.compile_time_type,
+            ] {
+                for root in list {
+                    stack.push(root);
+                }
+            }
+            while let Some(ann) = stack.pop() {
+                for elem in &ann.elements {
+                    match &elem.value {
+                        AnnotationValue::Method {
+                            method: Some(midx), ..
+                        } => {
+                            if let Some(slot) = mask.get_mut(midx.index()) {
+                                *slot = true;
+                            }
+                        }
+                        AnnotationValue::MethodHandle(mh) => {
+                            if let Some(midx) = mh.target_method
+                                && let Some(slot) = mask.get_mut(midx.index())
+                            {
+                                *slot = true;
+                            }
+                        }
+                        AnnotationValue::LiteralArray(vals) => mark_lit_values(vals, mask),
+                        AnnotationValue::Annotation(child) => stack.push(child),
+                        AnnotationValue::Array { values, .. } => {
+                            for item in values {
+                                match item {
+                                    AnnotationValue::Method {
+                                        method: Some(midx), ..
+                                    } => {
+                                        if let Some(slot) = mask.get_mut(midx.index()) {
+                                            *slot = true;
+                                        }
+                                    }
+                                    AnnotationValue::MethodHandle(mh) => {
+                                        if let Some(midx) = mh.target_method
+                                            && let Some(slot) = mask.get_mut(midx.index())
+                                        {
+                                            *slot = true;
+                                        }
+                                    }
+                                    AnnotationValue::LiteralArray(vals) => {
+                                        mark_lit_values(vals, mask);
+                                    }
+                                    AnnotationValue::Annotation(child) => stack.push(child),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        for la in &self.file.literal_arrays {
+            mark_lit_values(&la.values, &mut used);
+        }
+        for cls in self.file.classes.values() {
+            if cls.is_external {
+                continue;
+            }
+            if self.is_ets_lang {
+                mark_anns(&cls.annotations, &mut used);
+            }
+            for field in &cls.fields {
+                if !field.is_external && self.is_ets_lang {
+                    mark_anns(&field.annotations, &mut used);
+                }
+            }
+            for method in &cls.methods {
+                if method.is_external {
+                    continue;
+                }
+                if !method.is_static() && self.is_ets_lang {
+                    mark_anns(&method.annotations, &mut used);
+                }
+                if let Some(body) = &method.body
+                    && let Some(ents) = body.static_entities()
+                {
+                    for bc in body.static_bytecodes().iter() {
+                        let (ops, len) = bc.entity_operands_inline();
+                        for &(kind, id) in &ops[..len] {
+                            if kind == StaticEntityKind::MethodId
+                                && let Some(&StaticEntityRef::Method(midx)) =
+                                    ents.get(&(kind, id.0))
+                                && let Some(slot) = used.get_mut(midx.index())
+                            {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        used
     }
 
     fn emit_literal_array(&self, idx: usize, values: &[LiteralValue], out: &mut Vec<u8>) {
@@ -731,7 +868,16 @@ impl<'f> StaticEmitter<'f> {
                     let _ = writeln!(out, "nullvalue {}", i16::from(*n as i8));
                 }
                 LiteralValue::LiteralArray(child) | LiteralValue::LiteralBufferIndex(child) => {
-                    let _ = writeln!(out, "lit_offset array_{}", child.0);
+                    if let Some(off) = self
+                        .file
+                        .literal_arrays
+                        .get(child.index())
+                        .and_then(|la| la.source_offset)
+                    {
+                        let _ = writeln!(out, "lit_offset 0x{off:x}, ");
+                    } else {
+                        let _ = writeln!(out, "lit_offset array_{}", child.0);
+                    }
                 }
                 LiteralValue::BuiltinTypeIndex(b) => {
                     let _ = writeln!(out, "builtin_type {b}");
@@ -844,6 +990,12 @@ impl<'f> StaticEmitter<'f> {
             &ordered_ext_fields
         };
 
+        // Match upstream `Disassembler::SerializeFields`: one `std::stringstream`
+        // (`fieldOs`) is reused across all fields of a `.record` without resetting
+        // `fmtflags`, so any `i8`/`u8`/`u32` initializer (`std::hex`) leaves the
+        // stream in hex mode for subsequent integer field initializers in the same
+        // `.record`.
+        let mut field_stream_hex = false;
         for &field in fields_iter {
             out.push(b'\t');
             out.extend_from_slice(&self.type_name_bytes(&field.field_type));
@@ -851,7 +1003,7 @@ impl<'f> StaticEmitter<'f> {
             let fname = self.str_bytes(field.name);
             out.extend_from_slice(file_name_by_path(&fname));
             if field.initial_value.is_some() {
-                self.emit_field_value(field, out);
+                self.emit_field_value(field, &mut field_stream_hex, out);
             }
             self.emit_field_attrs(field, out);
             out.push(b'\n');
@@ -903,26 +1055,35 @@ impl<'f> StaticEmitter<'f> {
         }
     }
 
-    fn emit_field_value(&self, field: &Field, out: &mut Vec<u8>) {
-        // Match `static_core/disassembler/disassembler.cpp` (`FillFieldValue`):
-        // only `u1`, `i8`, `u8`, `i32`, `u32`, `f64`, `String`, and array
-        // literal references render `= <val>`; `i16`, `u16`, `i64`, `u64`, and
-        // `f32` initial values are intentionally omitted by upstream `ark_disasm`.
+    fn emit_field_value(&self, field: &Field, field_stream_hex: &mut bool, out: &mut Vec<u8>) {
+        // Match `static_core/disassembler/disassembler.cpp` (`FillFieldValue` /
+        // `SerializeFieldValue`): only `u1`, `i8`, `u8`, `i32`, `u32`, `f64`,
+        // `String`, and array literal references render `= <val>`; `i16`, `u16`,
+        // `i64`, `u64`, and `f32` initial values are intentionally omitted by
+        // upstream `ark_disasm`, and `i8`/`u8`/`u32` switch the per-record
+        // `fieldOs` stream permanently to `std::hex`.
         match (&field.field_type, &field.initial_value) {
             (Type::Bool, Some(FieldValue::I32(v))) => {
                 let _ = write!(out, " = {}", u8::from(*v != 0));
             }
             (Type::U8, Some(FieldValue::I32(v))) => {
+                *field_stream_hex = true;
                 let _ = write!(out, " = 0x{:x}", u32::from(*v as u8));
             }
             (Type::I8, Some(FieldValue::I32(v))) => {
+                *field_stream_hex = true;
                 let _ = write!(out, " = 0x{:x}", (i32::from(*v as i8)) as u32);
             }
             (Type::U32, Some(FieldValue::I32(v))) => {
+                *field_stream_hex = true;
                 let _ = write!(out, " = 0x{:x}", *v as u32);
             }
             (Type::I32 | Type::Tagged, Some(FieldValue::I32(v))) => {
-                let _ = write!(out, " = {v}");
+                if *field_stream_hex {
+                    let _ = write!(out, " = {:x}", *v as u32);
+                } else {
+                    let _ = write!(out, " = {v}");
+                }
             }
             (Type::F64, Some(FieldValue::F64(v))) => {
                 let _ = write!(out, " = {}", format_g6(*v));
@@ -934,13 +1095,18 @@ impl<'f> StaticEmitter<'f> {
             }
             (Type::Reference(_), Some(FieldValue::LiteralArrayRef { index, .. })) => {
                 out.extend_from_slice(b" = ");
-                self.dump_inline_literal_array(*index, out);
+                self.dump_inline_literal_array(*index, *field_stream_hex, out);
             }
             _ => {}
         }
     }
 
-    fn dump_inline_literal_array(&self, root_idx: LiteralArrayIdx, out: &mut Vec<u8>) {
+    fn dump_inline_literal_array(
+        &self,
+        root_idx: LiteralArrayIdx,
+        field_stream_hex: bool,
+        out: &mut Vec<u8>,
+    ) {
         enum Step<'a> {
             Close(u32),
             Slice {
@@ -993,10 +1159,18 @@ impl<'f> StaticEmitter<'f> {
                     match &values[pos] {
                         LiteralValue::Bool(b) => out.push(if *b { b'1' } else { b'0' }),
                         LiteralValue::Integer(n) => {
-                            let _ = write!(out, "{}", *n as i32);
+                            if field_stream_hex {
+                                let _ = write!(out, "{n:x}");
+                            } else {
+                                let _ = write!(out, "{}", *n as i32);
+                            }
                         }
                         LiteralValue::BigInt(n) => {
-                            let _ = write!(out, "{n}");
+                            if field_stream_hex {
+                                let _ = write!(out, "{:x}", *n as u64);
+                            } else {
+                                let _ = write!(out, "{n}");
+                            }
                         }
                         LiteralValue::Float(f) => {
                             out.extend_from_slice(format_g6(f64::from(*f)).as_bytes());
@@ -1176,16 +1350,27 @@ impl<'f> StaticEmitter<'f> {
         preorder: Option<&[u32]>,
         attrs: &mut Vec<Vec<u8>>,
     ) {
+        enum EmitStep<'a> {
+            Ann {
+                ann: &'a Annotation,
+                type_str: Option<&'a str>,
+            },
+            Elem {
+                parent: &'a Annotation,
+                type_str: Option<&'a str>,
+                elem: &'a crate::annotation::AnnotationElem,
+            },
+        }
+
         // Assign wire `id_<offset>` in iterative left-to-right pre-order (zero recursion).
-        let mut ordered_nodes: Vec<(&Annotation, u32)> = Vec::new();
         let mut node_ids: BTreeMap<usize, u32> = BTreeMap::new();
         let mut pre_stack: Vec<&Annotation> = vec![root_ann];
+        let mut ord = 0usize;
         while let Some(node) = pre_stack.pop() {
-            let ord = ordered_nodes.len();
             let off = preorder
                 .and_then(|s| s.get(ord).copied())
                 .unwrap_or(ord as u32);
-            ordered_nodes.push((node, off));
+            ord += 1;
             node_ids.insert(std::ptr::from_ref(node) as usize, off);
 
             for elem in node.elements.iter().rev() {
@@ -1203,46 +1388,106 @@ impl<'f> StaticEmitter<'f> {
             }
         }
 
-        // Emit nested children before parents (matching `CreatePandasmAnn` where
-        // nested annotations register their `id_<off>` definition first) when
-        // multiple nodes exist; for single-node annotations `rev()` is identical.
-        for (ann, ann_off) in ordered_nodes.into_iter().rev() {
-            attrs.push(format!("ets.annotation.type={ann_type_str}").into_bytes());
+        let push_ann_header = |ann: &Annotation, type_str: Option<&str>, dst: &mut Vec<Vec<u8>>| {
+            if let Some(t) = type_str {
+                dst.push(format!("ets.annotation.type={t}").into_bytes());
+            }
             let mut cls_attr = b"ets.annotation.class=".to_vec();
             cls_attr.extend_from_slice(&self.class_name(ann.class_descriptor));
-            attrs.push(cls_attr);
-            attrs.push(format!("ets.annotation.id=id_{ann_off}").into_bytes());
+            dst.push(cls_attr);
+            let ann_off = node_ids
+                .get(&(std::ptr::from_ref(ann) as usize))
+                .copied()
+                .unwrap_or(0);
+            dst.push(format!("ets.annotation.id=id_{ann_off}").into_bytes());
+        };
 
-            for elem in &ann.elements {
-                let mut name_attr = b"ets.annotation.element.name=".to_vec();
-                name_attr.extend_from_slice(&self.str_bytes(elem.name));
-                attrs.push(name_attr);
-
-                match &elem.value {
-                    AnnotationValue::Array { tag, values } => {
-                        attrs.push(b"ets.annotation.element.type=array".to_vec());
-                        if let Some(comp) = static_ann_array_component_type(*tag) {
-                            attrs.push(
-                                format!("ets.annotation.element.array.component.type={comp}")
-                                    .into_bytes(),
-                            );
-                        }
-                        if values.is_empty() {
-                            attrs.push(b"ets.annotation.element.value=".to_vec());
-                        } else {
-                            for item in values {
-                                let mut val_attr = b"ets.annotation.element.value=".to_vec();
-                                self.write_annotation_scalar_value(item, &node_ids, &mut val_attr);
-                                attrs.push(val_attr);
+        // Match upstream `GetETSAnnotation` + `EnumerateAnnotations` iteratively:
+        // - Zero-element annotations emit their header once.
+        // - Non-empty annotations emit any nested child annotation(s) immediately
+        //   before the referencing element (with `type_str = None`, omitting
+        //   `ets.annotation.type=`) and repeat the annotation header before EVERY
+        //   element.
+        let mut emit_stack: Vec<EmitStep<'_>> = vec![EmitStep::Ann {
+            ann: root_ann,
+            type_str: Some(ann_type_str),
+        }];
+        while let Some(step) = emit_stack.pop() {
+            match step {
+                EmitStep::Ann { ann, type_str } => {
+                    if ann.elements.is_empty() {
+                        push_ann_header(ann, type_str, attrs);
+                    } else {
+                        for elem in ann.elements.iter().rev() {
+                            emit_stack.push(EmitStep::Elem {
+                                parent: ann,
+                                type_str,
+                                elem,
+                            });
+                            match &elem.value {
+                                AnnotationValue::Annotation(child) => {
+                                    emit_stack.push(EmitStep::Ann {
+                                        ann: child,
+                                        type_str: None,
+                                    });
+                                }
+                                AnnotationValue::Array { values, .. } => {
+                                    for item in values.iter().rev() {
+                                        if let AnnotationValue::Annotation(child) = item {
+                                            emit_stack.push(EmitStep::Ann {
+                                                ann: child,
+                                                type_str: None,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    scalar => {
-                        let ty_str = Self::annotation_scalar_type_name(scalar);
-                        attrs.push(format!("ets.annotation.element.type={ty_str}").into_bytes());
-                        let mut val_attr = b"ets.annotation.element.value=".to_vec();
-                        self.write_annotation_scalar_value(scalar, &node_ids, &mut val_attr);
-                        attrs.push(val_attr);
+                }
+                EmitStep::Elem {
+                    parent,
+                    type_str,
+                    elem,
+                } => {
+                    push_ann_header(parent, type_str, attrs);
+
+                    let mut name_attr = b"ets.annotation.element.name=".to_vec();
+                    name_attr.extend_from_slice(&self.str_bytes(elem.name));
+                    attrs.push(name_attr);
+
+                    match &elem.value {
+                        AnnotationValue::Array { tag, values } => {
+                            attrs.push(b"ets.annotation.element.type=array".to_vec());
+                            if let Some(comp) = static_ann_array_component_type(*tag) {
+                                attrs.push(
+                                    format!("ets.annotation.element.array.component.type={comp}")
+                                        .into_bytes(),
+                                );
+                            }
+                            if values.is_empty() {
+                                attrs.push(b"ets.annotation.element.value=".to_vec());
+                            } else {
+                                for item in values {
+                                    let mut val_attr = b"ets.annotation.element.value=".to_vec();
+                                    self.write_annotation_scalar_value(
+                                        item,
+                                        &node_ids,
+                                        &mut val_attr,
+                                    );
+                                    attrs.push(val_attr);
+                                }
+                            }
+                        }
+                        scalar => {
+                            let ty_str = Self::annotation_scalar_type_name(scalar);
+                            attrs
+                                .push(format!("ets.annotation.element.type={ty_str}").into_bytes());
+                            let mut val_attr = b"ets.annotation.element.value=".to_vec();
+                            self.write_annotation_scalar_value(scalar, &node_ids, &mut val_attr);
+                            attrs.push(val_attr);
+                        }
                     }
                 }
             }
@@ -1328,6 +1573,13 @@ impl<'f> StaticEmitter<'f> {
                 offset: _,
             } => {
                 if let Some(midx) = method {
+                    if self
+                        .methods
+                        .get(midx.index())
+                        .is_some_and(|&(_, _, m)| m.is_static())
+                    {
+                        out.extend_from_slice(b"<static> ");
+                    }
                     out.extend_from_slice(&self.method_signature_by_idx(*midx));
                 } else {
                     out.extend_from_slice(&self.str_bytes(*name));
@@ -1353,6 +1605,13 @@ impl<'f> StaticEmitter<'f> {
             }
             AnnotationValue::MethodHandle(mh) => {
                 if let Some(midx) = mh.target_method {
+                    if self
+                        .methods
+                        .get(midx.index())
+                        .is_some_and(|&(_, _, m)| m.is_static())
+                    {
+                        out.extend_from_slice(b"<static> ");
+                    }
                     out.extend_from_slice(&self.method_signature_by_idx(midx));
                 } else if let Some(fidx) = mh.target_field {
                     out.extend_from_slice(&self.field_name_by_idx(fidx, false));

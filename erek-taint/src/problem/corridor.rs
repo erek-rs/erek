@@ -17,7 +17,7 @@ use crate::oracle::Oracle;
 
 use super::escape::LocalSiteEscape;
 use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
-use super::{DetHashMap, FuncBitSet, TaintProblem};
+use super::{DetHashMap, FuncBitSet, InteropPropAccess, TaintProblem};
 
 /// Precomputed whole-module sink corridor (`S_corridor_safe`) when `!config.sinks.is_empty()`.
 struct SinkCorridor {
@@ -1387,7 +1387,10 @@ impl<'m> TaintProblem<'m> {
                 if !has_unknown_deref
                     && self.oracle.borrow().site_info_at(recv, iid).has_unknown
                     && !self.cannot_be_user_heap_site(recv)
-                    && self.fresh_result_site(recv).is_none()
+                    && self.interop_fresh_container_site(recv).is_none()
+                    && self
+                        .fresh_result_site(recv)
+                        .is_none_or(|fs| self.non_interop_fresh_site_escaped(fs))
                     && !self.has_closed_non_unknown_param_sites(recv)
                 {
                     has_unknown_deref = true;
@@ -1448,6 +1451,11 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
                 op if is_call_op(op) => {
+                    if let Some(InteropPropAccess::Load { object, .. }) =
+                        self.interop_prop_access(iid)
+                    {
+                        check_unk_recv(object);
+                    }
                     if let Some((_, arr)) =
                         crate::names::static_interop_varargs_spread(self.module, inst)
                     {

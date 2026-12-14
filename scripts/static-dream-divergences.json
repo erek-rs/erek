@@ -1,6 +1,162 @@
 {
   "schema": "erek-static-dream-divergences-v1",
-  "note": "Self-cleaning ledger for tests/static-pipeline (#69): any unlisted failing fixture OR stale entry whose fixture starts passing fails the gate immediately.",
+  "note": "Self-cleaning ledger for tests/static-pipeline (#69, #142 corpus-static-v2: 324 static fixtures = 323 runnable + 1 non-runnable ANI compile+verify fixture; 293/324 pass = 24/24 curated 100% + 269/300 upstream_runtime, 0 behavior-mismatch, 31 compile-error entries below, 0 disasm_entries across all 324 fixtures + etsstdlib.abc). Any unlisted failing fixture OR stale entry whose fixture starts passing fails the gate immediately.",
   "disasm_entries": [],
-  "dream_entries": []
+  "dream_entries": [
+    {
+      "id": "upstream_runtime/AnnotationForLambdaExpression",
+      "class": "compile-error",
+      "reason": "ets2panda lowers annotated lambdas to unboxed (p0: double) => double lambda_invoke_* helpers while typed export let holders expect boxed (p1: Any) => Any signatures (ESE0127/ESE0318 on show/show2)"
+    },
+    {
+      "id": "upstream_runtime/DefaultParam_2",
+      "class": "compile-error",
+      "reason": "ets2panda lowers optional/default parameters into nullable union dispatch stubs where post-branch smart-cast narrowing is erased in bytecode (ESE0010: Value is possibly nullish)"
+    },
+    {
+      "id": "upstream_runtime/DefaultParam_3",
+      "class": "compile-error",
+      "reason": "ets2panda lowers optional/default parameters into nullable union dispatch stubs where post-branch smart-cast narrowing is erased in bytecode (ESE0010: Value is possibly nullish)"
+    },
+    {
+      "id": "upstream_runtime/DefaultParam_4",
+      "class": "compile-error",
+      "reason": "ets2panda lowers optional/default parameters into nullable union dispatch stubs where post-branch smart-cast narrowing is erased in bytecode (ESE0010: Value is possibly nullish)"
+    },
+    {
+      "id": "upstream_runtime/DefaultParam_5",
+      "class": "compile-error",
+      "reason": "ets2panda erases higher-order default-lambda parameter types to synthetic class descriptor __lambda_lambda_invoke_1 not declareable in user ArkTS 1.2 source (ESE0371)"
+    },
+    {
+      "id": "upstream_runtime/Function",
+      "class": "compile-error",
+      "reason": "ets2panda erases higher-order Function subtype variance across synthetic lambda wrappers ((p1: A) => String vs (p1: Function) => Any, ESE0127)"
+    },
+    {
+      "id": "upstream_runtime/GenericBridges_05",
+      "class": "compile-error",
+      "reason": "ets2panda emits type-erased Object bridge methods alongside specialized primitive overrides (Byte) on generic interface implementations (ESE985118)"
+    },
+    {
+      "id": "upstream_runtime/LambdaAsFuncParamWithDefaultValue",
+      "class": "compile-error",
+      "reason": "ets2panda lowers lambda parameters with default argument values into 2-arg synthetic dispatch overloads while erasing the 1-arg source call signature (ESE0124)"
+    },
+    {
+      "id": "upstream_runtime/NonNullishInLambda",
+      "class": "compile-error",
+      "reason": "ets2panda erases non-nullish generic constraint T extends Object inside captured lambda invoke signatures to nullable union (((p1: Any) => Any))|undefined (ESE0127)"
+    },
+    {
+      "id": "upstream_runtime/NullishInstanceof",
+      "class": "compile-error",
+      "reason": "ets2panda lowers nullish/primitive instanceof checks into bitmask arithmetic over boolean/comparison temporaries rejected by source numeric operator rules (ESE0107)"
+    },
+    {
+      "id": "upstream_runtime/OptionalCall",
+      "class": "compile-error",
+      "reason": "ets2panda lowers optional call chains f?.() using nullish reference sentinel undefined against non-nullable function-typed local slots (() => Any, ESE0318)"
+    },
+    {
+      "id": "upstream_runtime/RecordIndexExpression",
+      "class": "compile-error",
+      "reason": "ets2panda erases Record<number, string> generic type arguments to raw std.core.Record in bytecode descriptors, losing set(Double, String) overload resolution (ESE0127)"
+    },
+    {
+      "id": "upstream_runtime/RecursiveTypeAlias4",
+      "class": "compile-error",
+      "reason": "ets2panda erases recursive union type aliases (type Nested = T | FixedArray<Nested>) to Object/Any in bytecode descriptors, disallowing direct indexed access a[i] (ESE0252)"
+    },
+    {
+      "id": "upstream_runtime/RestTuple4",
+      "class": "compile-error",
+      "reason": "ets2panda lowers fixed-arity tuple rest parameters (...args: [A, B, C]) to single FixedArray/Tuple descriptors in bytecode, losing multi-argument source call arity (ESE0124)"
+    },
+    {
+      "id": "upstream_runtime/RestTuple8",
+      "class": "compile-error",
+      "reason": "ets2panda lowers fixed-arity tuple rest parameters (...args: [A, B]) to single FixedArray/Tuple descriptors in bytecode, losing multi-argument source call arity (ESE0124)"
+    },
+    {
+      "id": "upstream_runtime/SmartCast_08",
+      "class": "compile-error",
+      "reason": "ets2panda erases path-sensitive dominance smart-cast narrowing across compound boolean branches into raw union registers without checkcast (ESE0010: Value is possibly nullish)"
+    },
+    {
+      "id": "upstream_runtime/SmartCast_10",
+      "class": "compile-error",
+      "reason": "ets2panda narrows exhaustive disjoint instanceof branches to type never when re-typechecking decompiled else-branch fallback code (ESE0087: Property toString on never)"
+    },
+    {
+      "id": "upstream_runtime/SmartCast_12",
+      "class": "compile-error",
+      "reason": "ets2panda erases generic class type parameter Box<T> to raw Box in Panda method/field descriptors while source checker requires explicit type arguments (ESE0170)"
+    },
+    {
+      "id": "upstream_runtime/SpreadExpression_immcall",
+      "class": "compile-error",
+      "reason": "ets2panda lowers immediate spread calls foo(...arr) into compiler-internal array-unpacking helper calls with mismatched source parameter arity (ESE0124)"
+    },
+    {
+      "id": "upstream_runtime/SpreadExpressions",
+      "class": "compile-error",
+      "reason": "ets2panda emits direct initobj calls to package-internal escompat.Array.<ctor>() when lowering spread array concatenation, which source visibility rejects (ESE0139)"
+    },
+    {
+      "id": "upstream_runtime/SpreadExpressions_ResizableArray",
+      "class": "compile-error",
+      "reason": "ets2panda emits direct initobj calls to package-internal escompat.Array.<ctor>() when lowering resizable-array spread expressions, which source visibility rejects (ESE0139)"
+    },
+    {
+      "id": "upstream_runtime/Type_from_utility_type",
+      "class": "compile-error",
+      "reason": "ets2panda lowers Partial<A> utility types to compiler-synthesized interface descriptor __partial_A rejected as an unresolved identifier in source (ESE0371)"
+    },
+    {
+      "id": "upstream_runtime/UncheckedCasts",
+      "class": "compile-error",
+      "reason": "ets2panda erases unchecked generic type-parameter casts to nullable union null|Object|undefined assigned into non-undefined Object|null slots (ESE0318)"
+    },
+    {
+      "id": "upstream_runtime/UnionAsAndInstanceof",
+      "class": "compile-error",
+      "reason": "ets2panda erases union callable/type-narrowing branches to raw Object/undefined invocation targets without callable signature in source (ESE0127)"
+    },
+    {
+      "id": "upstream_runtime/ambient_accessor_receiver_import",
+      "class": "compile-error",
+      "reason": "ets2panda synthesizes top-level extension setter __set_valueNew with erased receiver/return signature metadata requiring explicit source type annotation (ESE71336)"
+    },
+    {
+      "id": "upstream_runtime/array_interface",
+      "class": "compile-error",
+      "reason": "ets2panda lowers Partial<AA> array element utility types to compiler-synthesized interface __partial_AA not resolvable in user source (ESE0371)"
+    },
+    {
+      "id": "upstream_runtime/array_literal_context_matching",
+      "class": "compile-error",
+      "reason": "ets2panda erases generic interface ConcatArray<T> type arguments to raw ConcatArray in bytecode descriptors (ESE0170)"
+    },
+    {
+      "id": "upstream_runtime/array_type_inference_issue838",
+      "class": "compile-error",
+      "reason": "ets2panda erases nested inferred generic Array<T> element types to Array<Any> (triggering ESE0010/ESE0252/ESY18871 on erased instanceof Array<T> and element indexing)"
+    },
+    {
+      "id": "upstream_runtime/array_type_test",
+      "class": "compile-error",
+      "reason": "ets2panda synthesizes $OptionsB$ObjectLiteral helper classes with nullable backing fields (FixedArray<String>|undefined) implementing non-null interface properties (ESE985118)"
+    },
+    {
+      "id": "upstream_runtime/array_with_undefined_type",
+      "class": "compile-error",
+      "reason": "ets2panda erases (Object | undefined)[] FixedArray descriptors to [Lstd/core/Object;, causing undefined element initializers to fail non-null Object array typing (ESE0227)"
+    },
+    {
+      "id": "upstream_runtime/arrow_function_default_array_parameter",
+      "class": "compile-error",
+      "reason": "ets2panda synthesizes $ObjectLiteral helper classes with nullable T|undefined backing fields and erased default-parameter dispatch wrappers (ESE985118/ESE0124)"
+    }
+  ]
 }

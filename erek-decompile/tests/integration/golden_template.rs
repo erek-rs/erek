@@ -176,11 +176,11 @@ fn g03_emit_single_quasi() {
   const v1 = [];
   const v2 = [];
   const v3 = 0.0;
-  v1[v3] = "a"; /*own*/
-  v2[v3] = "a"; /*own*/
+  Object.defineProperty(v1, v3, { value: "a", writable: true, enumerable: true, configurable: true }); /*own*/
+  Object.defineProperty(v2, v3, { value: "a", writable: true, enumerable: true, configurable: true }); /*own*/
   const v6 = [];
-  v6[0.0] = v1; /*own*/
-  v6[1.0] = v2; /*own*/
+  Object.defineProperty(v6, 0.0, { value: v1, writable: true, enumerable: true, configurable: true }); /*own*/
+  Object.defineProperty(v6, 1.0, { value: v2, writable: true, enumerable: true, configurable: true }); /*own*/
   return ((_=>_)`a`);
 }
 "#;
@@ -210,14 +210,14 @@ fn g04_emit_multi_part() {
   const v1 = [];
   const v2 = [];
   const v3 = 0.0;
-  v1[v3] = "a"; /*own*/
-  v2[v3] = "a"; /*own*/
+  Object.defineProperty(v1, v3, { value: "a", writable: true, enumerable: true, configurable: true }); /*own*/
+  Object.defineProperty(v2, v3, { value: "a", writable: true, enumerable: true, configurable: true }); /*own*/
   const v6 = 1.0;
-  v1[v6] = "b"; /*own*/
-  v2[v6] = "b"; /*own*/
+  Object.defineProperty(v1, v6, { value: "b", writable: true, enumerable: true, configurable: true }); /*own*/
+  Object.defineProperty(v2, v6, { value: "b", writable: true, enumerable: true, configurable: true }); /*own*/
   const v9 = [];
-  v9[0.0] = v1; /*own*/
-  v9[1.0] = v2; /*own*/
+  Object.defineProperty(v9, 0.0, { value: v1, writable: true, enumerable: true, configurable: true }); /*own*/
+  Object.defineProperty(v9, 1.0, { value: v2, writable: true, enumerable: true, configurable: true }); /*own*/
   return ((_=>_)`a${0}b`);
 }
 "#;

@@ -142,6 +142,7 @@ pub use machines::{
     async_driver_fold, async_generator_machine_fold, async_machine_fold, generator_machine_fold,
     yield_star_fold,
 };
+pub(crate) use scope::disambiguate_block_decls;
 pub use scope::{late_decl_fold, late_decl_fold_with_var_global, rest_param_fold, scope_fold};
 
 /// Fold firing counters (the corpus gate prints them verbatim).
@@ -250,7 +251,21 @@ pub fn fold(nodes: &mut Vec<SNode>, stats: &mut FoldStats) {
 
 /// Run every fold over a structured body with formal parameter names `params`.
 pub(crate) fn fold_with_params(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldStats) {
-    fold_seq(nodes, stats);
+    fold_seq_inner(nodes, stats, true);
+    fold_tagged_templates(nodes);
+    fold_short_circuit_and_optional(nodes);
+    fold_calls_and_leftmost_temps_with_params(nodes, params);
+    literals::fold_inlined_tagged_templates(nodes);
+}
+
+/// Run structural folds for `Dialect::StaticArkTS` without converting `if (x === c)`
+/// chains into `switch` (preserving `ets2panda` smart-cast narrowing and nullish guards).
+pub(crate) fn fold_with_params_for_static(
+    nodes: &mut Vec<SNode>,
+    params: &[String],
+    stats: &mut FoldStats,
+) {
+    fold_seq_inner(nodes, stats, false);
     fold_tagged_templates(nodes);
     fold_short_circuit_and_optional(nodes);
     fold_calls_and_leftmost_temps_with_params(nodes, params);
@@ -484,12 +499,18 @@ fn fold_all_rest_destructure(
     });
 }
 
-pub(in crate::folds) fn fold_seq(nodes: &mut Vec<SNode>, stats: &mut FoldStats) {
+fn fold_seq_inner(nodes: &mut Vec<SNode>, stats: &mut FoldStats, enable_switch_fold: bool) {
     let escaped = crate::emit::escaped_temps(nodes);
     fold_all_rest_destructure(nodes, &escaped, stats);
     let mut use_counts = BTreeMap::new();
     count_temp_uses(nodes, &mut use_counts);
-    fold_seq_with_uses(nodes, Some(&use_counts), &escaped, stats);
+    fold_seq_with_uses(
+        nodes,
+        Some(&use_counts),
+        &escaped,
+        stats,
+        enable_switch_fold,
+    );
 }
 
 fn fold_seq_with_uses(
@@ -497,6 +518,7 @@ fn fold_seq_with_uses(
     global_uses: Option<&BTreeMap<ValueId, usize>>,
     escaped: &BTreeSet<String>,
     stats: &mut FoldStats,
+    enable_switch_fold: bool,
 ) {
     walk_stmts_runs_mut(nodes, |leaves| {
         literals::fold_leaves_with_uses(leaves, global_uses, escaped, stats);
@@ -506,7 +528,9 @@ fn fold_seq_with_uses(
         sweep_dead_loop_exit_throws(seq, stats);
         fold_loops(seq, stats);
         fold_single_pass_for_ins(seq, stats);
-        fold_switches(seq, stats);
+        if enable_switch_fold {
+            fold_switches(seq, stats);
+        }
         fold_finally(seq, stats);
     });
 }

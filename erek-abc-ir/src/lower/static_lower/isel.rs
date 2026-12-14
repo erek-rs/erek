@@ -927,6 +927,15 @@ impl<'a> StaticIselCtx<'a> {
                     StaticEntityKind::TypeId,
                     SymbolicStaticEntity::Type(*target),
                 )?;
+                // Panda `ark_verifier` narrows the register holding `*val` alongside
+                // `acc` only when `acc` and `reg_of(*val)` share a valid same-block
+                // `Origin`. Across a multi-predecessor join + branch (`jne.obj`),
+                // fixed-point merging invalidates `Origin` on `acc`, so reload `*val`
+                // explicitly in the current block whenever `*val` has any additional
+                // uses (`use_counts > 1`) that may rely on the narrowed register type.
+                if self.use_counts.get(val).copied().unwrap_or(0) > 1 {
+                    *acc = AccState::Unknown;
+                }
                 self.ensure_acc(*val, RegKind::Obj, acc, codes)?;
                 if *non_null {
                     codes.push(StaticBytecode::CheckcastNonnull(eid));

@@ -4,15 +4,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use erek_abc::isa::{Label, StaticBytecode};
+use erek_abc::isa::{Label, StaticBytecode, StaticExceptionType};
 use erek_ir::cfg::{block_succs, normal_succs};
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
 
 use super::StaticLayoutResult;
 use super::isel::StaticIselResult;
 use super::regalloc::{StaticRegAlloc, emit_typed_parallel_copies};
+use crate::lift::static_lift::cfg::static_may_throw_ir;
 use crate::lower::LowerError;
-use crate::lower::layout::reconstruct_try_blocks;
+use crate::lower::layout::{LoweredCatchBlock, LoweredTryBlock};
 
 /// Flatten per-block static bytecodes in RPO order, place width-typed edge phi
 /// copies (inline before unconditional terminators or in out-of-line
@@ -51,9 +52,15 @@ pub(crate) fn layout_static_owned(
         }
     }
 
-    // `N21`: Verify no phi copies remain on exception edges or non-terminator edges.
+    // `N21`: Verify no phi copies remain on exception edges or non-terminator edges,
+    // and collect all catch handler entry blocks (normal control flow must never
+    // fall through directly into `handler_pc`, `ark_verifier` error 1002).
     let mut exception_edges: HashSet<(BlockId, BlockId)> = HashSet::new();
+    let mut handler_blocks: HashSet<BlockId> = HashSet::new();
     for region in &func.try_regions {
+        for catch in &region.catches {
+            handler_blocks.insert(catch.handler);
+        }
         for &try_bb in &region.protected {
             for catch in &region.catches {
                 exception_edges.insert((try_bb, catch.handler));
@@ -98,7 +105,9 @@ pub(crate) fn layout_static_owned(
             .and_then(|&iid| module.inst(iid).map(|n| &n.op));
 
         let can_fallthrough_to = |dest: BlockId| -> bool {
-            next_bb == Some(dest) && isel.handler_prologue_len.get(&dest).copied().unwrap_or(0) == 0
+            next_bb == Some(dest)
+                && !handler_blocks.contains(&dest)
+                && isel.handler_prologue_len.get(&dest).copied().unwrap_or(0) == 0
         };
 
         match term {
@@ -309,7 +318,7 @@ pub(crate) fn layout_static_owned(
     }
 
     // Step 5: Reconstruct IR-typed try/catch instruction-index ranges.
-    let try_blocks = reconstruct_try_blocks(module, func_id, &block_spans);
+    let try_blocks = reconstruct_static_try_blocks(module, func_id, &block_spans, &flat);
 
     // Step 6: Build arena-indexed `block_offsets` & `inst_first_bc` vectors when
     // requested by single-function callers (`lower_static_function*`).
@@ -412,4 +421,125 @@ fn invert_static_branch(bc: &mut StaticBytecode, target: BlockId) {
             return;
         }
     };
+}
+
+#[inline]
+const fn needs_verifier_try_exclusion(bc: &StaticBytecode) -> bool {
+    !matches!(bc.exception_mask(), StaticExceptionType::X_NONE) && !static_may_throw_ir(bc)
+}
+
+/// Reconstruct [`LoweredTryBlock`] entries for `Dialect::StaticArkTS`:
+/// - Emits `LoweredCatchBlock::len = 0` (`CatchBlock.code_size == 0`, matching
+///   `es2panda`), so Panda `ark_verifier` never classifies the entry block of a
+///   multi-block or shared-continuation handler as a closed island rejecting
+///   valid jumps (`Verifier error 1003`).
+/// - Aligns protected `[start, start + len)` spans with `erek_ir::regalloc` /
+///   `N21` write-through liveness (`Verifier error 30`): blocks without any
+///   IR-throwing bytecode (`static_may_throw_ir`) are omitted when the region
+///   has throwing blocks, and any leading pre-throw prefix containing one of
+///   the 5 non-IR-throwing yet verifier-throwing bytecodes (`lda.str`,
+///   `lda.const`, `lda.type`, `isinstance`, `ets.typeof`) advances `start` to
+///   the block's first IR-throwing bytecode (after pre-throw `N21` stores).
+fn reconstruct_static_try_blocks(
+    module: &Module,
+    func_id: FuncId,
+    block_spans: &HashMap<BlockId, (usize, usize)>,
+    flat: &[StaticBytecode],
+) -> Vec<LoweredTryBlock> {
+    let mut try_blocks = Vec::new();
+    let Some(func) = module.func(func_id) else {
+        return try_blocks;
+    };
+
+    for region in &func.try_regions {
+        if region.protected.is_empty() || region.catches.is_empty() {
+            continue;
+        }
+
+        let catches: Vec<LoweredCatchBlock> = region
+            .catches
+            .iter()
+            .filter_map(|ch| {
+                let &(handler_start, _) = block_spans.get(&ch.handler)?;
+                Some(LoweredCatchBlock {
+                    type_class: ch.type_class,
+                    handler: handler_start as u32,
+                    len: 0,
+                })
+            })
+            .collect();
+        if catches.is_empty() {
+            continue;
+        }
+
+        let runs = erek_ir::regalloc::merge_try_block_ranges(&region.protected, |bb| {
+            let &(s, e) = block_spans.get(&bb)?;
+            let e = e.min(flat.len());
+            if s >= e {
+                return None;
+            }
+            let rel_first_throw = flat[s..e].iter().position(static_may_throw_ir)?;
+            let adj_start = if flat[s..s + rel_first_throw]
+                .iter()
+                .any(needs_verifier_try_exclusion)
+            {
+                s + rel_first_throw
+            } else {
+                s
+            };
+            (adj_start < e).then_some((adj_start as u32, e as u32))
+        });
+
+        if !runs.is_empty() {
+            for (start, end) in runs {
+                try_blocks.push(LoweredTryBlock {
+                    start,
+                    len: end - start,
+                    catches: catches.clone(),
+                });
+            }
+            continue;
+        }
+
+        // Degenerate non-throwing `TryRegion`: preserve a non-verifier-throwing
+        // (`X_NONE`) span so `region.catches` retains its `.catch` entry on
+        // round-trip re-lifting without synthesizing unmodeled verifier edges.
+        let raw_runs = erek_ir::regalloc::merge_try_block_ranges(&region.protected, |bb| {
+            block_spans.get(&bb).map(|&(s, e)| (s as u32, e as u32))
+        });
+        let mut fallback_spans: Vec<(u32, u32)> = Vec::new();
+        for &(run_start, run_end) in &raw_runs {
+            let s = run_start as usize;
+            let e = (run_end as usize).min(flat.len());
+            let mut seg_start = s;
+            for (offset, bc) in flat[s..e].iter().enumerate() {
+                let pc = s + offset;
+                if needs_verifier_try_exclusion(bc) {
+                    if seg_start < pc {
+                        fallback_spans.push((seg_start as u32, pc as u32));
+                    }
+                    seg_start = pc + 1;
+                }
+            }
+            if seg_start < e {
+                fallback_spans.push((seg_start as u32, e as u32));
+            }
+        }
+        let chosen = if !fallback_spans.is_empty() {
+            &fallback_spans
+        } else {
+            &raw_runs
+        };
+        for &(start, end) in chosen {
+            if start < end {
+                try_blocks.push(LoweredTryBlock {
+                    start,
+                    len: end - start,
+                    catches: catches.clone(),
+                });
+            }
+        }
+    }
+
+    try_blocks
 }

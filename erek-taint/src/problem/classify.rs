@@ -23,7 +23,113 @@ use crate::summary::{CallbackGap, FallbackStep};
 
 use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym};
 use super::liveness::FuncAliasLoads;
-use super::{FuncBitSet, SiteClass, TaintProblem};
+use super::{DetHashSet, FuncBitSet, SiteClass, TaintProblem};
+
+/// Field-sensitive cross-dialect `ESValue` / `JSRuntime` property or indexed element
+/// access projection (`#142`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InteropPropAccess {
+    Load {
+        object: ValueId,
+        key: FieldKey,
+        returns_primitive: bool,
+    },
+    Store {
+        object: ValueId,
+        key: FieldKey,
+        value: ValueId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InteropClassTarget {
+    EsValue,
+    JsRuntime,
+}
+
+#[inline]
+fn parse_interop_summary_target(summary_name: &str) -> Option<(InteropClassTarget, &str)> {
+    if let Some(m) = summary_name
+        .strip_prefix("std.interop.ESValue.")
+        .or_else(|| summary_name.strip_prefix("std.interop.js.ESValue."))
+        .or_else(|| summary_name.strip_prefix("std.interop.esvalue.ESValue."))
+        .or_else(|| summary_name.strip_prefix("escompat.ESValue."))
+        .or_else(|| summary_name.strip_prefix("ESValue."))
+    {
+        return Some((InteropClassTarget::EsValue, m));
+    }
+    if let Some(m) = summary_name
+        .strip_prefix("std.interop.js.JSRuntime.")
+        .or_else(|| summary_name.strip_prefix("std.interop.JSRuntime."))
+        .or_else(|| summary_name.strip_prefix("escompat.JSRuntime."))
+        .or_else(|| summary_name.strip_prefix("JSRuntime."))
+    {
+        return Some((InteropClassTarget::JsRuntime, m));
+    }
+    None
+}
+
+#[inline]
+fn extract_call_method_leaf<'m>(module: &'m Module, inst: &erek_ir::Inst) -> Option<&'m str> {
+    match &inst.op {
+        Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => {
+            let fd = module.func(*callee)?;
+            if !fd.is_external && !fd.blocks.is_empty() {
+                return None;
+            }
+            let raw = module.sym.resolve(fd.name)?;
+            let before_sig = raw.split(':').next().unwrap_or(raw);
+            Some(before_sig.rsplit(['#', '.']).next().unwrap_or(before_sig))
+        }
+        Op::EtsCallByName { method, .. } => {
+            let raw = module.sym.resolve(*method)?;
+            Some(raw.rsplit('.').next().unwrap_or(raw))
+        }
+        Op::Call { kind, .. } => {
+            if matches!(kind, erek_ir::CallKind::New | erek_ir::CallKind::NewSpread) {
+                return None;
+            }
+            let sym = call_method_leaf(module, inst)?;
+            module.sym.resolve(sym)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_interop_prop_method_leaf(leaf: &str) -> bool {
+    leaf.starts_with("getProperty")
+        || leaf.starts_with("setProperty")
+        || leaf.starts_with("getElement")
+        || leaf.starts_with("setElement")
+        || matches!(leaf, "getIndex" | "setIndex")
+}
+
+/// Fast syntactic check whether `inst` may be an interop property/element write call
+/// (`ESValue.setProperty*` / `setIndex` or `JSRuntime.setProperty*` / `setElement*`).
+#[inline]
+pub(crate) fn quick_is_interop_prop_store(module: &Module, inst: &erek_ir::Inst) -> bool {
+    extract_call_method_leaf(module, inst).is_some_and(|leaf| {
+        leaf.starts_with("setProperty") || leaf.starts_with("setElement") || leaf == "setIndex"
+    })
+}
+
+/// Fast syntactic receiver extraction for interop property/element read calls
+/// (`FuncAliasLoads` local-alias reachability).
+#[inline]
+pub(super) fn quick_interop_load_receiver(
+    module: &Module,
+    inst: &erek_ir::Inst,
+) -> Option<ValueId> {
+    let leaf = extract_call_method_leaf(module, inst)?;
+    if !(leaf.starts_with("getProperty") || leaf.starts_with("getElement") || leaf == "getIndex") {
+        return None;
+    }
+    let view = CallSiteView::from_inst(module, inst)?;
+    view.base_value(module, inst)
+        .or(view.this_arg)
+        .or_else(|| view.explicit_args.first().copied())
+}
 
 #[inline]
 fn summary_flags(name: &str, s: &crate::summary::Summary) -> (bool, bool) {
@@ -393,6 +499,660 @@ impl<'m> TaintProblem<'m> {
     /// The k-limit for field chains.
     pub(super) fn cap(&self) -> usize {
         self.config.max_field_chain
+    }
+
+    #[inline]
+    pub(super) fn peek_or_compute_site_class(&self, call: InstId) -> SiteClass {
+        if let Some(c) = self.site_class.borrow().get(&call) {
+            return c.clone();
+        }
+        if let Some(c) = self.peek_site_class.borrow().get(&call) {
+            return c.clone();
+        }
+        let c = self.compute_class(call, true).0;
+        self.peek_site_class.borrow_mut().insert(call, c.clone());
+        c
+    }
+
+    /// Classify an `ESValue` / `JSRuntime` property-key operand into a [`FieldKey`],
+    /// bounded-iteratively peeling `Mov` / `CheckCast` / `EtsNullCheck` and 1-arg
+    /// `ESValue.wrap*` / `JSRuntime.newJSValue*` boxing calls before delegating to
+    /// [`Self::classify_dyn_prop_key_precise`] (`#142`; zero recursion).
+    #[inline(never)]
+    pub(super) fn classify_interop_prop_key(&self, raw_key: ValueId) -> FieldKey {
+        let mut cur = raw_key;
+        for _ in 0..6 {
+            let peeled = crate::names::peel_movs_fast(self.module, cur);
+            cur = peeled;
+            let Some(ValueDef::Inst(def_iid)) = self.module.value(cur).map(|v| v.def) else {
+                break;
+            };
+            let Some(def_inst) = self.module.inst(def_iid) else {
+                break;
+            };
+            match &def_inst.op {
+                Op::Mov { src }
+                | Op::CheckCast { val: src, .. }
+                | Op::EtsNullCheck { val: src } => {
+                    if *src == cur {
+                        break;
+                    }
+                    cur = *src;
+                }
+                op if is_call_op(op) => {
+                    let Some(leaf) = extract_call_method_leaf(self.module, def_inst) else {
+                        break;
+                    };
+                    if !(leaf.starts_with("wrap")
+                        || leaf == "from"
+                        || leaf.starts_with("newJSValue"))
+                    {
+                        break;
+                    }
+                    if self.call_has_body_callee(def_iid) {
+                        break;
+                    }
+                    let Some(vw) = CallSiteView::from_inst(self.module, def_inst) else {
+                        break;
+                    };
+                    if vw.explicit_args.len() != 1 {
+                        break;
+                    }
+                    let cls = self.peek_or_compute_site_class(def_iid);
+                    let SiteClass::Summary { name, .. } = cls else {
+                        break;
+                    };
+                    if !self.registry.is_builtin_hit(&name, 1) {
+                        break;
+                    }
+                    let is_box = match parse_interop_summary_target(&name) {
+                        Some((InteropClassTarget::EsValue, m)) => matches!(
+                            m,
+                            "wrap"
+                                | "wrapString"
+                                | "wrapNumber"
+                                | "wrapBoolean"
+                                | "wrapBigInt"
+                                | "wrapByte"
+                                | "wrapShort"
+                                | "wrapInt"
+                                | "wrapLong"
+                                | "wrapLongLossy"
+                                | "wrapFloat"
+                                | "wrapDouble"
+                                | "from"
+                        ),
+                        Some((InteropClassTarget::JsRuntime, m)) => matches!(
+                            m,
+                            "newJSValueBoolean"
+                                | "newJSValueByte"
+                                | "newJSValueChar"
+                                | "newJSValueShort"
+                                | "newJSValueInt"
+                                | "newJSValueInt32"
+                                | "newJSValueLong"
+                                | "newJSValueFloat"
+                                | "newJSValueDouble"
+                                | "newJSValueString"
+                                | "newJSValueObject"
+                                | "newJSValueBigInt"
+                        ),
+                        None => false,
+                    };
+                    if !is_box {
+                        break;
+                    }
+                    let next = vw.explicit_args[0];
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+        self.classify_dyn_prop_key_precise(cur)
+    }
+
+    /// Whether `iid` (`inst`) is a builtin `ESValue.{instantiateEmptyObject, instantiateEmptyArray}`
+    /// or `JSRuntime.{createObject, createArray}` fresh container allocation (`#142`).
+    #[inline(never)]
+    pub(super) fn is_interop_fresh_container_call(
+        &self,
+        iid: InstId,
+        inst: &erek_ir::Inst,
+    ) -> bool {
+        let Some(leaf) = extract_call_method_leaf(self.module, inst) else {
+            return false;
+        };
+        if !matches!(
+            leaf,
+            "instantiateEmptyObject" | "instantiateEmptyArray" | "createObject" | "createArray"
+        ) {
+            return false;
+        }
+        if self.call_has_body_callee(iid) {
+            return false;
+        }
+        let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+            return false;
+        };
+        if !view.explicit_args.is_empty() {
+            return false;
+        }
+        let cls = self.peek_or_compute_site_class(iid);
+        let SiteClass::Summary { name, .. } = cls else {
+            return false;
+        };
+        if !self.registry.is_builtin_hit(&name, 0) {
+            return false;
+        }
+        matches!(
+            parse_interop_summary_target(&name),
+            Some((
+                InteropClassTarget::EsValue,
+                "instantiateEmptyObject" | "instantiateEmptyArray"
+            )) | Some((
+                InteropClassTarget::JsRuntime,
+                "createObject" | "createArray"
+            ))
+        )
+    }
+
+    /// Resolve `value` (peeling bounded `Mov` / `CheckCast` / `EtsNullCheck` wrappers)
+    /// to its defining [`InstId`] iff it is an interop fresh container allocation
+    /// (`ESValue.{instantiateEmptyObject, instantiateEmptyArray}` or
+    /// `JSRuntime.{createObject, createArray}`; `#142`).
+    pub(super) fn interop_fresh_container_site(&self, value: ValueId) -> Option<InstId> {
+        let mut cur = value;
+        for _ in 0..8 {
+            let ValueDef::Inst(iid) = self.module.value(cur)?.def else {
+                return None;
+            };
+            let inst = self.module.inst(iid)?;
+            if inst.result != Some(cur) {
+                return None;
+            }
+            match &inst.op {
+                Op::Mov { src }
+                | Op::CheckCast { val: src, .. }
+                | Op::EtsNullCheck { val: src } => {
+                    cur = *src;
+                }
+                _ => {
+                    return self
+                        .is_interop_fresh_container_call(iid, inst)
+                        .then_some(iid);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a non-interop [`Self::fresh_result_site`] (`CreateObjectWithExcludedKeys`,
+    /// `CopyRestArgs`, `GetUnmappedArgs`, `GetIterator`, `GetAsyncIterator`, or a Rung-2
+    /// 0-flow summary call) may escape its owning function via a call argument/receiver,
+    /// return/throw/yield, or store into another container (`#142`).
+    pub(super) fn non_interop_fresh_site_escaped(&self, site: InstId) -> bool {
+        if self.in_path_replay {
+            return true;
+        }
+        if let Some(&cached) = self.fresh_site_escaped_memo.borrow().get(&site) {
+            return cached;
+        }
+        let ans = self.non_interop_fresh_site_escaped_uncached(site);
+        self.fresh_site_escaped_memo.borrow_mut().insert(site, ans);
+        ans
+    }
+
+    #[inline(never)]
+    fn non_interop_fresh_site_escaped_uncached(&self, site: InstId) -> bool {
+        let Some(site_inst) = self.module.inst(site) else {
+            return true;
+        };
+        let Some(res_v) = site_inst.result else {
+            return true;
+        };
+        let Some(owner) = self.links.inst_func(self.module, site) else {
+            return true;
+        };
+        let Some(fd) = self.module.func(owner) else {
+            return true;
+        };
+
+        let mut tracked: DetHashSet<ValueId> = DetHashSet::default();
+        tracked.insert(res_v);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &fd.blocks {
+                let Some(bb) = self.module.block(b) else {
+                    continue;
+                };
+                for &iid in &bb.insts {
+                    let Some(inst) = self.module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::Mov { src }
+                        | Op::CheckCast { val: src, .. }
+                        | Op::EtsNullCheck { val: src }
+                        | Op::EtsAsyncOp {
+                            kind:
+                                erek_ir::op::EtsAsyncKind::Await
+                                | erek_ir::op::EtsAsyncKind::Unpack
+                                | erek_ir::op::EtsAsyncKind::Resolve,
+                            arg: Some(src),
+                        } => {
+                            if tracked.contains(src)
+                                && let Some(r) = inst.result
+                            {
+                                changed |= tracked.insert(r);
+                            }
+                        }
+                        Op::Phi { entries } => {
+                            if entries.iter().any(|(_, inc)| tracked.contains(inc))
+                                && let Some(r) = inst.result
+                            {
+                                changed |= tracked.insert(r);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for &b in &fd.blocks {
+            let Some(bb) = self.module.block(b) else {
+                continue;
+            };
+            for &iid in &bb.insts {
+                if iid == site {
+                    continue;
+                }
+                let Some(inst) = self.module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { .. }
+                    | Op::CheckCast { .. }
+                    | Op::EtsNullCheck { .. }
+                    | Op::Phi { .. }
+                    | Op::LoadProp { .. }
+                    | Op::LoadPropIdx { .. }
+                    | Op::LoadPropDyn { .. }
+                    | Op::LoadPrivate { .. }
+                    | Op::LoadSuper { .. }
+                    | Op::LoadField { .. }
+                    | Op::EtsLoadByName { .. }
+                    | Op::LoadElem { .. }
+                    | Op::CreateObjectWithExcludedKeys { .. }
+                    | Op::CopyDataProps { .. }
+                    | Op::ArraySpread { .. }
+                    | Op::GetIterator { .. }
+                    | Op::GetAsyncIterator { .. }
+                    | Op::GetPropIterator { .. }
+                    | Op::NextPropName { .. }
+                    | Op::Compare { .. }
+                    | Op::UnaryOp { .. }
+                    | Op::BinaryOp { .. }
+                    | Op::TestProp { .. }
+                    | Op::DeleteProp { .. }
+                    | Op::CondBranch { .. }
+                    | Op::Branch { .. }
+                    | Op::Switch(_)
+                    | Op::ThrowUndefinedIfHole { .. }
+                    | Op::ThrowUndefinedIfHoleWithName { .. }
+                    | Op::ThrowIfNotObject { .. }
+                    | Op::ThrowConstAssignment { .. }
+                    | Op::StaticCompare { .. }
+                    | Op::StaticUnary { .. }
+                    | Op::StaticBinary { .. }
+                    | Op::StaticCast { .. }
+                    | Op::StaticInstanceOf { .. }
+                    | Op::ArrayLen { .. }
+                    | Op::EtsEquals { .. }
+                    | Op::EtsTypeOf { .. }
+                    | Op::EtsIsTrue { .. }
+                    | Op::EtsIsNullValue { .. } => {}
+                    Op::StoreProp { value, .. }
+                    | Op::StoreOwnPropName { value, .. }
+                    | Op::StorePropIdx { value, .. }
+                    | Op::StoreOwnPropIdx { value, .. }
+                    | Op::StorePropDyn { value, .. }
+                    | Op::StoreOwnPropDyn { value, .. }
+                    | Op::StorePrivate { value, .. }
+                    | Op::DefinePrivate { value, .. }
+                    | Op::StoreSuper { value, .. }
+                    | Op::StoreField { val: value, .. }
+                    | Op::EtsStoreByName { val: value, .. }
+                    | Op::StoreElem { val: value, .. }
+                    | Op::SetObjectWithProto { proto: value, .. }
+                    | Op::DefineMethod { func: value, .. } => {
+                        if tracked.contains(value) {
+                            return true;
+                        }
+                    }
+                    op if is_call_op(op) => {
+                        let Some(view) = CallSiteView::from_inst(self.module, inst) else {
+                            if tracked.iter().any(|&tv| inst.op.has_operand(tv)) {
+                                return true;
+                            }
+                            continue;
+                        };
+                        let callee_hit = view.callee_val.is_some_and(|cv| tracked.contains(&cv));
+                        let base_opt = view.base_value(self.module, inst);
+                        let this_hit = view.this_arg.is_some_and(|t| tracked.contains(&t))
+                            || base_opt.is_some_and(|bv| tracked.contains(&bv));
+                        let arg_hit = view.explicit_args.iter().any(|a| tracked.contains(a));
+                        let fe_hit = self
+                            .reactive
+                            .foreach_update_at(iid)
+                            .is_some_and(|fe| tracked.contains(&fe.arr));
+                        if !(callee_hit || this_hit || arg_hit || fe_hit) {
+                            continue;
+                        }
+                        if !callee_hit
+                            && !this_hit
+                            && view.explicit_args.len() == 1
+                            && matches!(
+                                view.kind,
+                                erek_ir::CallKind::Apply
+                                    | erek_ir::CallKind::NewSpread
+                                    | erek_ir::CallKind::SuperSpread
+                            )
+                            && matches!(site_inst.op, Op::CopyRestArgs { .. } | Op::GetUnmappedArgs)
+                        {
+                            continue;
+                        }
+                        if !callee_hit && let Some(access) = self.interop_prop_access(iid) {
+                            match access {
+                                InteropPropAccess::Load { .. } => continue,
+                                InteropPropAccess::Store { value, .. } => {
+                                    if tracked.contains(&value) {
+                                        return true;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if callee_hit
+                            || self.call_has_body_callee(iid)
+                            || self.gap_edges.contains_key(&iid)
+                        {
+                            return true;
+                        }
+                        let SiteClass::Summary {
+                            name,
+                            returns_primitive,
+                            json_stringify_like,
+                            ..
+                        } = self.peek_or_compute_site_class(iid)
+                        else {
+                            return true;
+                        };
+                        if matches!(
+                            name.as_ref(),
+                            "Iterator.prototype.next" | "Iterator.prototype.return"
+                        ) && !arg_hit
+                        {
+                            continue;
+                        }
+                        let benign_prim_summary = returns_primitive
+                            && !json_stringify_like
+                            && self
+                                .registry
+                                .peek(&name, view.explicit_args.len())
+                                .is_some_and(|s| s.callback.is_none());
+                        if !benign_prim_summary {
+                            return true;
+                        }
+                    }
+                    _ => {
+                        if tracked.iter().any(|&tv| inst.op.has_operand(tv)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Classify a builtin/platform `ESValue` or `JSRuntime` property/element access call
+    /// into [`InteropPropAccess`] (`#142`).
+    ///
+    /// Returns `None` on non-interop calls in O(1) via [`extract_call_method_leaf`], and
+    /// yields to Tier-1 user summary overrides (`!is_builtin_hit`) and concrete user bodies.
+    #[inline(never)]
+    pub(super) fn interop_prop_access(&self, call: InstId) -> Option<InteropPropAccess> {
+        let inst = self.module.inst(call)?;
+        let leaf = extract_call_method_leaf(self.module, inst)?;
+        if !is_interop_prop_method_leaf(leaf) {
+            return None;
+        }
+        if self.call_has_body_callee(call) {
+            return None;
+        }
+        let view = CallSiteView::from_inst(self.module, inst)?;
+        if matches!(
+            view.kind,
+            erek_ir::CallKind::New | erek_ir::CallKind::NewSpread
+        ) {
+            return None;
+        }
+        let cls = self.peek_or_compute_site_class(call);
+        let SiteClass::Summary {
+            name,
+            returns_primitive,
+            ..
+        } = cls
+        else {
+            return None;
+        };
+        let args = view.explicit_args;
+        if !self.registry.is_builtin_hit(&name, args.len()) {
+            return None;
+        }
+        let (target_cls, method) = parse_interop_summary_target(&name)?;
+        match target_cls {
+            InteropClassTarget::EsValue => {
+                let recv_opt = view.base_value(self.module, inst).or_else(|| {
+                    view.this_arg
+                        .map(|v| crate::names::peel_movs_fast(self.module, v))
+                });
+                match method {
+                    "getProperty" | "getPropertySafe" => {
+                        let (object, raw_key) = if let Some(obj) = recv_opt {
+                            (obj, *args.first()?)
+                        } else {
+                            (
+                                crate::names::peel_movs_fast(self.module, *args.first()?),
+                                *args.get(1)?,
+                            )
+                        };
+                        Some(InteropPropAccess::Load {
+                            object,
+                            key: self.classify_interop_prop_key(raw_key),
+                            returns_primitive,
+                        })
+                    }
+                    "getIndex" | "getPropertyByIndex" | "getPropertyByIndexSafe" => {
+                        let object = if let Some(obj) = recv_opt {
+                            let _ = *args.first()?;
+                            obj
+                        } else {
+                            let _ = *args.get(1)?;
+                            crate::names::peel_movs_fast(self.module, *args.first()?)
+                        };
+                        Some(InteropPropAccess::Load {
+                            object,
+                            key: FieldKey::AnyIndex,
+                            returns_primitive,
+                        })
+                    }
+                    "setProperty" => {
+                        let (object, raw_key, value) = if let Some(obj) = recv_opt {
+                            (obj, *args.first()?, *args.get(1)?)
+                        } else {
+                            (
+                                crate::names::peel_movs_fast(self.module, *args.first()?),
+                                *args.get(1)?,
+                                *args.get(2)?,
+                            )
+                        };
+                        Some(InteropPropAccess::Store {
+                            object,
+                            key: self.classify_interop_prop_key(raw_key),
+                            value,
+                        })
+                    }
+                    "setIndex" | "setPropertyByIndex" => {
+                        let (object, value) = if let Some(obj) = recv_opt {
+                            let _ = *args.first()?;
+                            (obj, *args.get(1)?)
+                        } else {
+                            let _ = *args.get(1)?;
+                            (
+                                crate::names::peel_movs_fast(self.module, *args.first()?),
+                                *args.get(2)?,
+                            )
+                        };
+                        Some(InteropPropAccess::Store {
+                            object,
+                            key: FieldKey::AnyIndex,
+                            value,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            InteropClassTarget::JsRuntime => {
+                let jsr_read_args = || -> Option<(ValueId, ValueId)> {
+                    if args.len() >= 2 {
+                        Some((crate::names::peel_movs_fast(self.module, args[0]), args[1]))
+                    } else if view.is_static_op && view.this_arg.is_some() && args.len() == 1 {
+                        Some((
+                            crate::names::peel_movs_fast(self.module, view.this_arg?),
+                            args[0],
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                let jsr_write_args = || -> Option<(ValueId, ValueId, ValueId)> {
+                    if args.len() >= 3 {
+                        Some((
+                            crate::names::peel_movs_fast(self.module, args[0]),
+                            args[1],
+                            args[2],
+                        ))
+                    } else if view.is_static_op && view.this_arg.is_some() && args.len() == 2 {
+                        Some((
+                            crate::names::peel_movs_fast(self.module, view.this_arg?),
+                            args[0],
+                            args[1],
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                match method {
+                    "getProperty" | "getPropertyJSValue" | "getPropertyObject"
+                    | "getPropertyBoolean" | "getPropertyByte" | "getPropertyChar"
+                    | "getPropertyShort" | "getPropertyInt" | "getPropertyInt32"
+                    | "getPropertyLong" | "getPropertyFloat" | "getPropertyDouble"
+                    | "getPropertyString" => {
+                        let (object, raw_key) = jsr_read_args()?;
+                        Some(InteropPropAccess::Load {
+                            object,
+                            key: self.classify_interop_prop_key(raw_key),
+                            returns_primitive,
+                        })
+                    }
+                    "getElement"
+                    | "getElementJSValue"
+                    | "getElementObject"
+                    | "getElementBoolean"
+                    | "getElementByte"
+                    | "getElementChar"
+                    | "getElementShort"
+                    | "getElementInt"
+                    | "getElementInt32"
+                    | "getElementLong"
+                    | "getElementFloat"
+                    | "getElementDouble"
+                    | "getElementString"
+                    | "getPropertyByIndex"
+                    | "getPropertyByIndexJSValue"
+                    | "getPropertyByIndexObject"
+                    | "getPropertyByIndexBoolean"
+                    | "getPropertyByIndexByte"
+                    | "getPropertyByIndexChar"
+                    | "getPropertyByIndexShort"
+                    | "getPropertyByIndexInt"
+                    | "getPropertyByIndexInt32"
+                    | "getPropertyByIndexLong"
+                    | "getPropertyByIndexFloat"
+                    | "getPropertyByIndexDouble"
+                    | "getPropertyByIndexString" => {
+                        let (object, _) = jsr_read_args()?;
+                        Some(InteropPropAccess::Load {
+                            object,
+                            key: FieldKey::AnyIndex,
+                            returns_primitive,
+                        })
+                    }
+                    "setProperty" | "setPropertyJSValue" | "setPropertyObject"
+                    | "setPropertyBoolean" | "setPropertyByte" | "setPropertyChar"
+                    | "setPropertyShort" | "setPropertyInt" | "setPropertyInt32"
+                    | "setPropertyLong" | "setPropertyFloat" | "setPropertyDouble"
+                    | "setPropertyString" => {
+                        let (object, raw_key, value) = jsr_write_args()?;
+                        Some(InteropPropAccess::Store {
+                            object,
+                            key: self.classify_interop_prop_key(raw_key),
+                            value,
+                        })
+                    }
+                    "setElement"
+                    | "setElementJSValue"
+                    | "setElementObject"
+                    | "setElementBoolean"
+                    | "setElementByte"
+                    | "setElementChar"
+                    | "setElementShort"
+                    | "setElementInt"
+                    | "setElementInt32"
+                    | "setElementLong"
+                    | "setElementFloat"
+                    | "setElementDouble"
+                    | "setElementString"
+                    | "setPropertyByIndex"
+                    | "setPropertyByIndexJSValue"
+                    | "setPropertyByIndexObject"
+                    | "setPropertyByIndexBoolean"
+                    | "setPropertyByIndexByte"
+                    | "setPropertyByIndexChar"
+                    | "setPropertyByIndexShort"
+                    | "setPropertyByIndexInt"
+                    | "setPropertyByIndexInt32"
+                    | "setPropertyByIndexLong"
+                    | "setPropertyByIndexFloat"
+                    | "setPropertyByIndexDouble"
+                    | "setPropertyByIndexString" => {
+                        let (object, _, value) = jsr_write_args()?;
+                        Some(InteropPropAccess::Store {
+                            object,
+                            key: FieldKey::AnyIndex,
+                            value,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     /// Classify a call site on the fallback ladder (memoized; counters

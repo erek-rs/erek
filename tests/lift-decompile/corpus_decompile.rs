@@ -46,9 +46,9 @@ use rayon::prelude::*;
 /// Partition `0..module.functions.len()` into `(live_emitted, dead_dropped)`:
 /// - Starting from top-level roots (`!consumed.contains(&fid)`), walks
 ///   inline child functions referenced by live (`!value_dead`)
-///   `DefineFunc` / `DefineClass` / `DefineSendableClass` / `AllocObject`
-///   instructions across **all** blocks in `f.blocks` (including catch and
-///   finally handlers).
+///   `DefineFunc` / `DefineClass` / `DefineSendableClass` / `AllocObject` /
+///   `CreatePrivateNames` instructions across **all** blocks in `f.blocks`
+///   (including catch and finally handlers).
 /// - `value_dead` peels **only** pure SSA passthroughs (`Op::Mov` and
 ///   `Op::AllocClosure`, never `Op::LoadProp` which may invoke getters/proxies),
 ///   requiring zero non-passthrough instruction users and zero `Phi` users.
@@ -157,6 +157,9 @@ fn partition_emitted_and_dead_functions(
                     }
                     Op::AllocObject { shape } => {
                         collect_const_method_refs(module, *shape, bucket);
+                    }
+                    Op::CreatePrivateNames { names, .. } => {
+                        collect_const_method_refs(module, *names, bucket);
                     }
                     _ => {}
                 }

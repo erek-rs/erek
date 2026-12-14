@@ -23,7 +23,7 @@ use crate::summary::Endpoint;
 
 use super::indexes::is_global_object;
 use super::lex_env::DYN_GLOBAL_ANY_SYM;
-use super::{FuncBitSet, SiteClass, TaintProblem};
+use super::{FuncBitSet, InteropPropAccess, SiteClass, TaintProblem};
 
 impl<'m> TaintProblem<'m> {
     /// Inductive fixed-point expansion of `down` across the synthetic lifecycle harness
@@ -587,6 +587,24 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                             }
                         }
                     }
+                    Some(op) if is_call_op(op) => {
+                        if let Some(InteropPropAccess::Load {
+                            object: parent,
+                            returns_primitive: false,
+                            ..
+                        }) = p.interop_prop_access(load_iid)
+                        {
+                            let (p_known, p_res) = {
+                                let oracle = p.oracle.borrow();
+                                (oracle.known_sites_at(parent, at), oracle.resolve(parent))
+                            };
+                            if p_known.iter().any(|s| self.site_reaches_t(s))
+                                || p_res.sites.iter().any(|s| self.site_reaches_t(s))
+                            {
+                                return true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -847,6 +865,9 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                         && !p.call_has_body_callee(iid))
                 {
                     return false;
+                }
+                if let Some(InteropPropAccess::Store { object, .. }) = p.interop_prop_access(iid) {
+                    return self.dst_reaches_t(fid, object, iid);
                 }
                 match p.compute_class(iid, true).0 {
                     SiteClass::Summary { name, .. } => {

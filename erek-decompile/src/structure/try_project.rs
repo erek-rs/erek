@@ -30,10 +30,19 @@ pub(in crate::structure) struct LegacyWrapState {
     pub(in crate::structure) retry_target: Option<(BlockId, String)>,
 }
 
+pub(in crate::structure) struct CutTryOuterStep {
+    pub(in crate::structure) q: usize,
+    pub(in crate::structure) body_tail: Vec<RegionId>,
+    pub(in crate::structure) rejoin_entry: Option<BlockId>,
+}
+
 pub(in crate::structure) struct CutTryPlan {
     pub(in crate::structure) rejoin: usize,
-    pub(in crate::structure) hoisted: Vec<RegionId>,
+    pub(in crate::structure) p_rejoin_entry: BlockId,
+    pub(in crate::structure) all_deferred: Vec<RegionId>,
     pub(in crate::structure) handlers: Vec<BlockId>,
+    pub(in crate::structure) outer_steps: Vec<CutTryOuterStep>,
+    pub(in crate::structure) after_tail: Vec<RegionId>,
 }
 
 pub(in crate::structure) struct LoopCutState {
@@ -49,6 +58,8 @@ pub(in crate::structure) struct LoopCutState {
     pub(in crate::structure) test: BlockId,
     pub(in crate::structure) kept_main: Vec<Stmt>,
     pub(in crate::structure) while_cond: Expr,
+    pub(in crate::structure) phi_exit: Vec<Stmt>,
+    pub(in crate::structure) exit_break_label: Option<String>,
 }
 
 pub(in crate::structure) fn schedule_dedup_handlers(
@@ -1529,15 +1540,12 @@ impl<'m> Ctx<'m> {
                 let p = children.iter().find_map(|&c| self.leading_plan(c));
                 if let Some(p) = p
                     && Some(p) != active
-                    && matches!(
-                        self.cut_classify_with_defer(id, p, active),
-                        Some(CutSplit::Seq { inner: Some(_), .. })
-                    )
-                    && let Some(plan) = self.plan_cut_try(id, p, active)
+                    && let Some(plan) = self.plan_cut_try_mode(id, p, active, true)
                 {
                     self.start_cut_try(plan, CutTryInput::Node(id), p, active, follow, ts);
                     return;
                 }
+                let children = self.flat_seq_children(&children, active);
                 ts.tasks.push(StructTask::SeqStep {
                     children,
                     idx: 0,

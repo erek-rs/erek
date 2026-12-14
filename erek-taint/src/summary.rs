@@ -1382,21 +1382,46 @@ fn push_static_stdlib_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
+fn push_prefixed_interop_group(
+    out: &mut Vec<BuiltinSummarySpec>,
+    keys: &[&'static str],
+    summary: Summary,
+) {
+    if let Some((&last, rest)) = keys.split_last() {
+        for &key in rest {
+            out.push((key, None, summary.clone()));
+        }
+        out.push((last, None, summary));
+    }
+}
+
+#[inline(never)]
 fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    push_static_esvalue_builtins(out);
+    push_static_jsruntime_builtins(out);
+    push_static_dyn_fn_and_transfer_builtins(out);
+}
+
+#[inline(never)]
+fn push_static_esvalue_builtins(out: &mut Vec<BuiltinSummarySpec>) {
     use Endpoint::*;
 
     macro_rules! push_esvalue {
         ($([$($m:literal),+ $(,)?] => $build:expr),+ $(,)?) => {
             $(
-                $(
-                    for key in [
-                        concat!("std.interop.ESValue.", $m),
-                        concat!("std.interop.js.ESValue.", $m),
-                        concat!("ESValue.", $m),
-                    ] {
-                        out.push((key, None, $build));
-                    }
-                )+
+                push_prefixed_interop_group(
+                    out,
+                    &[
+                        $(
+                            concat!("std.interop.ESValue.", $m),
+                            concat!("std.interop.js.ESValue.", $m),
+                            concat!("std.interop.esvalue.ESValue.", $m),
+                            concat!("escompat.ESValue.", $m),
+                            concat!("ESValue.", $m),
+                        )+
+                    ],
+                    $build,
+                );
             )+
         };
     }
@@ -1404,6 +1429,9 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
     push_esvalue!(
         ["<ctor>"] => Summary::new("static ESValue.<ctor>; wrapped value taint → receiver")
             .flow(Param(0), Base),
+        ["instantiateEmptyObject", "instantiateEmptyArray"] => Summary::new(
+            "static ESValue fresh empty container allocation",
+        ),
         [
             "wrap",
             "wrapString",
@@ -1417,6 +1445,7 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "wrapLongLossy",
             "wrapFloat",
             "wrapDouble",
+            "from",
         ] => Summary::new("static ESValue.wrap*; argument taint → wrapped ESValue")
             .flow(Param(0), Return),
         [
@@ -1429,6 +1458,9 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "iterator",
             "getProperty",
             "getPropertySafe",
+            "getIndex",
+            "getPropertyByIndex",
+            "getPropertyByIndexSafe",
         ] => Summary::new("static ESValue projection; receiver taint → return")
             .flow(Base, Return),
         ["toString", "toNumber", "toBigInt", "toBoolean"] => Summary::new(
@@ -1462,8 +1494,10 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "areEqualSafe",
         ] => Summary::new("static ESValue type/equality predicate; pure primitive result")
             .with_returns_primitive(),
-        ["setProperty"] => Summary::new("static ESValue.setProperty; value taint → receiver")
-            .flow(Param(1), Base),
+        ["setProperty", "setIndex", "setPropertyByIndex"] => Summary::new(
+            "static ESValue.setProperty; value taint → receiver",
+        )
+        .flow(Param(1), Base),
         ["invoke", "invokeWithRecv", "instantiate"] => Summary::new(
             "static ESValue dynamic call fallback; receiver + varargs taint → return",
         )
@@ -1478,38 +1512,49 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             .flow(Param(0), Return),
     );
 
-    for key in ["std.interop.js.JSValue.toString", "JSValue.toString"] {
-        out.push((
-            key,
-            None,
-            Summary::new("static JSValue.toString; receiver taint → string")
-                .flow(Base, Return)
-                .with_returns_primitive(),
-        ));
-    }
+    push_prefixed_interop_group(
+        out,
+        &["std.interop.js.JSValue.toString", "JSValue.toString"],
+        Summary::new("static JSValue.toString; receiver taint → string")
+            .flow(Base, Return)
+            .with_returns_primitive(),
+    );
+}
+
+#[inline(never)]
+fn push_static_jsruntime_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
 
     macro_rules! push_jsruntime {
         ($([$($m:literal),+ $(,)?] => $build:expr),+ $(,)?) => {
             $(
-                $(
-                    for key in [
-                        concat!("std.interop.js.JSRuntime.", $m),
-                        concat!("JSRuntime.", $m),
-                    ] {
-                        out.push((key, None, $build));
-                    }
-                )+
+                push_prefixed_interop_group(
+                    out,
+                    &[
+                        $(
+                            concat!("std.interop.js.JSRuntime.", $m),
+                            concat!("std.interop.JSRuntime.", $m),
+                            concat!("escompat.JSRuntime.", $m),
+                            concat!("JSRuntime.", $m),
+                        )+
+                    ],
+                    $build,
+                );
             )+
         };
     }
 
     push_jsruntime!(
+        ["createObject", "createArray"] => Summary::new(
+            "static JSRuntime fresh empty container allocation",
+        ),
         [
             "newJSValueBoolean",
             "newJSValueByte",
             "newJSValueChar",
             "newJSValueShort",
             "newJSValueInt",
+            "newJSValueInt32",
             "newJSValueLong",
             "newJSValueFloat",
             "newJSValueDouble",
@@ -1520,8 +1565,12 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "getPropertyJSValue",
             "getPropertyObject",
             "getProperty",
+            "getElement",
             "getElementJSValue",
             "getElementObject",
+            "getPropertyByIndex",
+            "getPropertyByIndexJSValue",
+            "getPropertyByIndexObject",
             "loadModule",
             "loadModuleWithBundleName",
             "CreateIterator",
@@ -1530,6 +1579,8 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             .flow(Param(0), Return),
         [
             "getValueBoolean",
+            "getValueInt",
+            "getValueInt32",
             "getValueDouble",
             "getValueString",
             "getPropertyBoolean",
@@ -1537,6 +1588,7 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "getPropertyChar",
             "getPropertyShort",
             "getPropertyInt",
+            "getPropertyInt32",
             "getPropertyLong",
             "getPropertyFloat",
             "getPropertyDouble",
@@ -1546,9 +1598,21 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "getElementChar",
             "getElementShort",
             "getElementInt",
+            "getElementInt32",
             "getElementLong",
             "getElementFloat",
             "getElementDouble",
+            "getElementString",
+            "getPropertyByIndexBoolean",
+            "getPropertyByIndexByte",
+            "getPropertyByIndexChar",
+            "getPropertyByIndexShort",
+            "getPropertyByIndexInt",
+            "getPropertyByIndexInt32",
+            "getPropertyByIndexLong",
+            "getPropertyByIndexFloat",
+            "getPropertyByIndexDouble",
+            "getPropertyByIndexString",
         ] => Summary::new("static JSRuntime primitive read; object taint → primitive return")
             .flow(Param(0), Return)
             .with_returns_primitive(),
@@ -1558,6 +1622,7 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "setPropertyChar",
             "setPropertyShort",
             "setPropertyInt",
+            "setPropertyInt32",
             "setPropertyLong",
             "setPropertyFloat",
             "setPropertyDouble",
@@ -1565,16 +1630,32 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
             "setPropertyJSValue",
             "setPropertyObject",
             "setProperty",
+            "setElement",
             "setElementBoolean",
             "setElementByte",
             "setElementChar",
             "setElementShort",
             "setElementInt",
+            "setElementInt32",
             "setElementLong",
             "setElementFloat",
             "setElementDouble",
+            "setElementString",
             "setElementJSValue",
             "setElementObject",
+            "setPropertyByIndex",
+            "setPropertyByIndexBoolean",
+            "setPropertyByIndexByte",
+            "setPropertyByIndexChar",
+            "setPropertyByIndexShort",
+            "setPropertyByIndexInt",
+            "setPropertyByIndexInt32",
+            "setPropertyByIndexLong",
+            "setPropertyByIndexFloat",
+            "setPropertyByIndexDouble",
+            "setPropertyByIndexString",
+            "setPropertyByIndexJSValue",
+            "setPropertyByIndexObject",
         ] => Summary::new("static JSRuntime property/element write; value taint → target object")
             .flow(Param(2), Param(0)),
         ["invoke", "invokeDynamicFunction", "instantiate"] => Summary::new(
@@ -1605,25 +1686,28 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
         ] => Summary::new("static JSRuntime predicate/constant; pure primitive result")
             .with_returns_primitive(),
     );
+}
+
+#[inline(never)]
+fn push_static_dyn_fn_and_transfer_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+    use Endpoint::*;
 
     macro_rules! push_dyn_fn {
         ($($m:literal),+ $(,)?) => {
-            $(
-                for key in [
-                    concat!("std.interop.js.DynamicFunction.", $m),
-                    concat!("DynamicFunction.", $m),
-                ] {
-                    out.push((
-                        key,
-                        None,
-                        Summary::new(
-                            "static DynamicFunction invocation fallback; receiver + arguments taint → return",
-                        )
-                        .flow(Base, Return)
-                        .flow(AnyParamFrom(0), Return),
-                    ));
-                }
-            )+
+            push_prefixed_interop_group(
+                out,
+                &[
+                    $(
+                        concat!("std.interop.js.DynamicFunction.", $m),
+                        concat!("DynamicFunction.", $m),
+                    )+
+                ],
+                Summary::new(
+                    "static DynamicFunction invocation fallback; receiver + arguments taint → return",
+                )
+                .flow(Base, Return)
+                .flow(AnyParamFrom(0), Return),
+            );
         };
     }
 
@@ -1668,21 +1752,19 @@ fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 
     macro_rules! push_transfer_helper {
         ($($m:literal),+ $(,)?) => {
-            $(
-                for key in [
-                    concat!("std.interop.js.InteropTransferHelper.", $m),
-                    concat!("InteropTransferHelper.", $m),
-                ] {
-                    out.push((
-                        key,
-                        None,
-                        Summary::new(
-                            "static InteropTransferHelper buffer transfer; input taint → transferred buffer",
-                        )
-                        .flow(Param(0), Return),
-                    ));
-                }
-            )+
+            push_prefixed_interop_group(
+                out,
+                &[
+                    $(
+                        concat!("std.interop.js.InteropTransferHelper.", $m),
+                        concat!("InteropTransferHelper.", $m),
+                    )+
+                ],
+                Summary::new(
+                    "static InteropTransferHelper buffer transfer; input taint → transferred buffer",
+                )
+                .flow(Param(0), Return),
+            );
         };
     }
 

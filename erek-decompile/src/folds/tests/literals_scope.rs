@@ -21,6 +21,7 @@ fn rest_param_body() -> Vec<SNode> {
                 value: ident("v"),
                 tolerant: false,
                 lexical_record: false,
+                is_const: false,
             }),
             Leaf::Decl {
                 name: "ld".to_string(),
@@ -321,6 +322,7 @@ fn late_decl_fold_bail_pins() {
                     value: ident("v"),
                     tolerant: false,
                     lexical_record: false,
+                    is_const: false,
                 }),
             ]),
         ],
@@ -349,6 +351,7 @@ fn late_decl_fold_bail_pins() {
             value: ident("v"),
             tolerant: false,
             lexical_record: false,
+            is_const: false,
         })])],
         &[],
         false,
@@ -359,6 +362,7 @@ fn late_decl_fold_bail_pins() {
             value: ident("v"),
             tolerant: false,
             lexical_record: true,
+            is_const: false,
         })])],
         &[],
         false,
@@ -472,12 +476,14 @@ fn late_decl_fold_bail_pins() {
                     value: undef(),
                     tolerant: false,
                     lexical_record: true,
+                    is_const: false,
                 }),
                 Leaf::Raw(Stmt::GlobalStore {
                     name: "glob_g".to_string(),
                     value: num(1.0),
                     tolerant: false,
                     lexical_record: false,
+                    is_const: false,
                 }),
                 expr_stmt(Expr::PropName {
                     object: bx(receiver),
@@ -1172,6 +1178,115 @@ fn rest_destructure_key_forms_and_bails() {
         key_load_target(&prop(ident("o"), "k"), &ident("o")),
         Some(&"k".to_string())
     );
+}
+
+#[test]
+fn disambiguate_block_decls_stops_renaming_at_shadowing_inner_contours() {
+    let mut_decl = |name: &str, vid: u32, value: Expr| -> Leaf {
+        Leaf::Raw(Stmt::Declare {
+            name: name.to_string(),
+            mutable: true,
+            value,
+            value_id: ValueId::new(vid),
+        })
+    };
+    let use_call = |arg: Expr| -> Leaf {
+        expr_stmt(Expr::Call {
+            callee: bx(ident("use_fn")),
+            this: None,
+            args: vec![arg],
+            kind: CallKind::Direct,
+        })
+    };
+
+    // `let x = 1; use_fn(x); let x = 2; { let x = 3; use_fn(x); }
+    //  for (const x of items) { use_fn(x); }
+    //  try { use_fn(x); } catch (x) { use_fn(x); }
+    //  use_fn(x); let x = x + 10; use_fn(x);`
+    let mut nodes = vec![
+        run(vec![
+            mut_decl("x", 1, num(1.0)),
+            use_call(ident("x")),
+            mut_decl("x", 2, num(2.0)),
+        ]),
+        SNode::Block(vec![run(vec![
+            mut_decl("x", 3, num(3.0)),
+            use_call(ident("x")),
+        ])]),
+        SNode::ForOf {
+            binding: "x".to_string(),
+            iter: ident("items"),
+            body: vec![run(vec![use_call(ident("x"))])],
+            is_await: false,
+        },
+        SNode::Try {
+            body: vec![run(vec![use_call(ident("x"))])],
+            catches: vec![CatchClause {
+                binding: Some("x".to_string()),
+                type_classes: Vec::new(),
+                body: vec![run(vec![use_call(ident("x"))])],
+            }],
+            note: None,
+            finally: None,
+        },
+        run(vec![
+            use_call(ident("x")),
+            mut_decl(
+                "x",
+                4,
+                Expr::Binary {
+                    op: BinOp::Add,
+                    left: bx(ident("x")),
+                    right: bx(num(10.0)),
+                },
+            ),
+            use_call(ident("x")),
+        ]),
+    ];
+
+    disambiguate_block_decls(&mut nodes, &[], 0, false);
+
+    let expected = vec![
+        run(vec![
+            mut_decl("x", 1, num(1.0)),
+            use_call(ident("x")),
+            mut_decl("x$1", 2, num(2.0)),
+        ]),
+        SNode::Block(vec![run(vec![
+            mut_decl("x", 3, num(3.0)),
+            use_call(ident("x")),
+        ])]),
+        SNode::ForOf {
+            binding: "x".to_string(),
+            iter: ident("items"),
+            body: vec![run(vec![use_call(ident("x"))])],
+            is_await: false,
+        },
+        SNode::Try {
+            body: vec![run(vec![use_call(ident("x$1"))])],
+            catches: vec![CatchClause {
+                binding: Some("x".to_string()),
+                type_classes: Vec::new(),
+                body: vec![run(vec![use_call(ident("x"))])],
+            }],
+            note: None,
+            finally: None,
+        },
+        run(vec![
+            use_call(ident("x$1")),
+            mut_decl(
+                "x$2",
+                4,
+                Expr::Binary {
+                    op: BinOp::Add,
+                    left: bx(ident("x$1")),
+                    right: bx(num(10.0)),
+                },
+            ),
+            use_call(ident("x$2")),
+        ]),
+    ];
+    assert_eq!(nodes, expected);
 }
 
 // ── d-P11: the generator driver fold ───────────────────────────

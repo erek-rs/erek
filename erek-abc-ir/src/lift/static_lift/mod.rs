@@ -28,7 +28,7 @@
 //!   order so `parallel: true` and `parallel: false` produce bit-for-bit
 //!   identical [`erek_ir::Module`]s.
 
-mod cfg;
+pub(crate) mod cfg;
 mod translate;
 
 use std::collections::{BTreeSet, HashMap, HashSet};

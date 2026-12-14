@@ -26,8 +26,8 @@ use super::channel::{
 use super::channel_subsumption::CandUcSet;
 use super::indexes::is_any_index_compatible_prop_str;
 use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym, lex_slot_sym};
-use super::sparse::{CALL_REACTIVE, CALL_SPREAD, CallDirectObsSpec};
-use super::{DetHashMap, DetHashSet, FuncBitSet, TaintProblem};
+use super::sparse::{CALL_REACTIVE, CALL_SINK, CALL_SPREAD, CallDirectObsSpec};
+use super::{DetHashMap, DetHashSet, FuncBitSet, InteropPropAccess, TaintProblem};
 
 const MAX_USER_ROOT_BLOCKS: usize = 512;
 
@@ -739,7 +739,10 @@ impl<'m> TaintProblem<'m> {
                     map.entry(s).or_default().push(bucket, at);
                 }
                 !self.cannot_be_user_heap_site(obj)
-                    && self.fresh_result_site(obj).is_none()
+                    && self.interop_fresh_container_site(obj).is_none()
+                    && self
+                        .fresh_result_site(obj)
+                        .is_none_or(|fs| self.non_interop_fresh_site_escaped(fs))
                     && self.closed_param_sites(obj).is_none()
             } else {
                 false
@@ -1583,7 +1586,78 @@ impl<'m> TaintProblem<'m> {
                                     record_operand_sites(ps.val, cand, &mut raw_heap_by_site);
                                 }
                             }
-                            if spec.has_direct_call_obs {
+                            let mut check_generic_direct_obs = spec.has_direct_call_obs;
+                            if let Some(interop_access) = self.interop_prop_access(iid) {
+                                match interop_access {
+                                    InteropPropAccess::Load { object, key, .. } => {
+                                        if has_res {
+                                            let site_bucket = match key {
+                                                FieldKey::Named(k_sym) => SiteBucket::Prop(k_sym),
+                                                FieldKey::AnyIndex | FieldKey::AnyDynamic => {
+                                                    SiteBucket::DynWildcard
+                                                }
+                                            };
+                                            let (unk_empty, open_unk) = record_deref_sites(
+                                                object,
+                                                cand,
+                                                site_bucket,
+                                                &mut raw_heap_by_site,
+                                            );
+                                            if unk_empty {
+                                                raw_all_unk_empty.push(cand);
+                                                match key {
+                                                    FieldKey::Named(k_sym) => {
+                                                        raw_unk_empty_by_prop
+                                                            .entry(k_sym)
+                                                            .or_default()
+                                                            .push(cand);
+                                                        if is_any_index_prop(k_sym) {
+                                                            raw_unk_empty_any_index.push(cand);
+                                                        }
+                                                    }
+                                                    FieldKey::AnyIndex | FieldKey::AnyDynamic => {
+                                                        raw_unk_empty_dyn_wildcards.push(cand);
+                                                    }
+                                                }
+                                            }
+                                            if open_unk {
+                                                raw_all_unk_esc.push(cand);
+                                                match key {
+                                                    FieldKey::Named(k_sym) => {
+                                                        raw_unk_esc_by_prop
+                                                            .entry(k_sym)
+                                                            .or_default()
+                                                            .push(cand);
+                                                        if is_any_index_prop(k_sym) {
+                                                            raw_unk_esc_any_index.push(cand);
+                                                        }
+                                                    }
+                                                    FieldKey::AnyIndex | FieldKey::AnyDynamic => {
+                                                        raw_unk_esc_dyn_wildcards.push(cand);
+                                                    }
+                                                }
+                                            }
+                                            if matches!(
+                                                key,
+                                                FieldKey::AnyIndex | FieldKey::AnyDynamic
+                                            ) {
+                                                record_container_elem_sites(
+                                                    object,
+                                                    cand,
+                                                    false,
+                                                    &mut raw_heap_by_site,
+                                                );
+                                            }
+                                        }
+                                        check_generic_direct_obs = (flags & CALL_SINK) != 0;
+                                    }
+                                    InteropPropAccess::Store { value, .. } => {
+                                        record_operand_sites(value, cand, &mut raw_heap_by_site);
+                                        check_generic_direct_obs = (flags & CALL_SINK) != 0;
+                                    }
+                                }
+                            }
+                            if check_generic_direct_obs {
                                 if spec.check_callee
                                     && let Some(callee) = view.callee_val
                                 {

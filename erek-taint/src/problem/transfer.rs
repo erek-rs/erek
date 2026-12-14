@@ -13,7 +13,7 @@ use crate::summary::{CallbackGap, Endpoint};
 
 use super::indexes::{ctor_this_of_module, is_any_index_compatible_prop_str, is_global_object};
 use super::lex_env::is_synthetic_slot_sym;
-use super::{DetHashMap, ParamBinding, SiteClass, TaintProblem, param_binding};
+use super::{DetHashMap, InteropPropAccess, ParamBinding, SiteClass, TaintProblem, param_binding};
 
 impl<'m> TaintProblem<'m> {
     /// Whether `site` executes at most once in a concrete program run (`D5`).
@@ -65,10 +65,13 @@ impl<'m> TaintProblem<'m> {
 
     /// Whether a load through `object` may pick up a heap fact keyed by
     /// `hk` (positive site match, or unknown-provenance wildcard
-    /// modulo [`Self::fresh_result_site`]).
+    /// modulo [`Self::interop_fresh_container_site`] and non-escaping
+    /// [`Self::fresh_result_site`]).
     pub(super) fn heap_may_reach(&self, hk: HeapKey, object: ValueId, at: InstId) -> bool {
         let Some(site) = hk.site() else {
-            if self.suppress_empty_heap_wildcard() {
+            if self.suppress_empty_heap_wildcard()
+                || self.interop_fresh_container_site(object).is_some()
+            {
                 return false;
             }
             if matches!(*self.oracle.borrow(), Oracle::Rung0(_)) {
@@ -77,14 +80,19 @@ impl<'m> TaintProblem<'m> {
             let obj = self.oracle.borrow().site_info_at(object, at);
             return obj.has_unknown
                 && !self.cannot_be_user_heap_site(object)
-                && self.fresh_result_site(object).is_none()
+                && self
+                    .fresh_result_site(object)
+                    .is_none_or(|fs| self.non_interop_fresh_site_escaped(fs))
                 && !self.has_closed_non_unknown_param_sites(object);
         };
         if super::channel::is_escaped_wildcard_site(site) {
             let obj = self.oracle.borrow().site_info_at(object, at);
             return obj.has_unknown
                 && !self.cannot_be_user_heap_site(object)
-                && self.fresh_result_site(object).is_none()
+                && self.interop_fresh_container_site(object).is_none()
+                && self
+                    .fresh_result_site(object)
+                    .is_none_or(|fs| self.non_interop_fresh_site_escaped(fs))
                 && self.closed_param_sites(object).is_none();
         }
         if self.is_env_alloc_site(site) {
@@ -906,6 +914,9 @@ impl<'m> TaintProblem<'m> {
 
     /// The uncached worker of [`TaintProblem::fresh_result_site`].
     pub(super) fn fresh_result_site_uncached(&self, value: ValueId) -> Option<InstId> {
+        if let Some(iid) = self.interop_fresh_container_site(value) {
+            return Some(iid);
+        }
         let erek_ir::ValueDef::Inst(iid) = self.module.value(value)?.def else {
             return None;
         };
@@ -1098,6 +1109,64 @@ impl<'m> TaintProblem<'m> {
                     && self.summary_container_reaches(elem_site, object, at, false)
                 {
                     out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Access-path interop load rule (`ESValue.getProperty*` / `JSRuntime.getProperty*` /
+    /// `getIndex` / `getElement*`; `#142`): cuts the leading field key like [`Self::load_rule`],
+    /// flattening any remaining field chain to `FieldChain::new()` when `returns_primitive`
+    /// holds (`JSRuntime.getPropertyString`, `JSRuntime.getPropertyInt`, …).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each parameter is a distinct interop load transfer facet"
+    )]
+    pub(super) fn interop_load_rule(
+        &self,
+        fact: &TaintFact,
+        object: ValueId,
+        key: FieldKey,
+        returns_primitive: bool,
+        at: InstId,
+        succ: Option<InstId>,
+        out: &mut FlowSink<Fact>,
+    ) {
+        if !returns_primitive {
+            self.load_rule(fact, object, key, at, succ, out);
+            return;
+        }
+        let Some(result) = self.module.inst(at).and_then(|i| i.result) else {
+            return;
+        };
+        if !self.can_emit_any_local_at(result, succ) {
+            return;
+        }
+        let empty = FieldChain::new();
+        if !self.can_emit_local_fields(result, &empty) {
+            return;
+        }
+        match &fact.base {
+            TaintBase::Local(v)
+                if self.local_alias_evidence(*v, object, at)
+                    && self.can_cut_first(&fact.fields, key) =>
+            {
+                out.emit(Fact::of(
+                    fact.with_fields(empty).rebased(TaintBase::Local(result)),
+                ));
+            }
+            TaintBase::Heap(hk) => {
+                let matched = (self.heap_may_reach(*hk, object, at)
+                    && self.can_cut_first(&fact.fields, key))
+                    || hk.site().is_some_and(|elem_site| {
+                        matches!(key, FieldKey::AnyIndex | FieldKey::AnyDynamic)
+                            && self.summary_container_reaches(elem_site, object, at, false)
+                    });
+                if matched {
+                    out.emit(Fact::of(
+                        fact.with_fields(empty).rebased(TaintBase::Local(result)),
+                    ));
                 }
             }
             _ => {}
@@ -1530,7 +1599,22 @@ impl<'m> TaintProblem<'m> {
                         }));
                     }
                     if all_sites.is_empty() {
-                        if !self.suppress_empty_heap_wildcard() {
+                        if let Some(fs) = self.interop_fresh_container_site(object) {
+                            self.emit_store_heap_site(
+                                fs,
+                                false,
+                                heap_u,
+                                local_val_sites.as_ref(),
+                                can_subsume_heap,
+                                object,
+                                key,
+                                value,
+                                at,
+                                eff_in_fields,
+                                &chain,
+                                out,
+                            );
+                        } else if !self.suppress_empty_heap_wildcard() {
                             let unk_fields = if no_synth {
                                 FieldChain::new()
                                     .pushed(key, self.cap())
@@ -1773,6 +1857,52 @@ impl<'m> TaintProblem<'m> {
                                             };
                                             out.emit(Fact::of(TaintFact {
                                                 base: TaintBase::Local(*parent),
+                                                fields: p_local_fields,
+                                            }));
+                                        }
+                                        if !p_sites.is_empty() {
+                                            self.emit_heap_sites(
+                                                &p_sites,
+                                                p_res.has_unknown,
+                                                &parent_chain,
+                                                out,
+                                            );
+                                        }
+                                    }
+                                }
+                                Some(op) if crate::names::is_call_op(op) => {
+                                    if let Some(InteropPropAccess::Load {
+                                        object: parent,
+                                        key: pkey,
+                                        returns_primitive: false,
+                                    }) = self.interop_prop_access(load_iid)
+                                    {
+                                        let mut parent_chain =
+                                            FieldChain::new().pushed(pkey, self.cap());
+                                        for &k in chain.elements() {
+                                            parent_chain = parent_chain.pushed(k, self.cap());
+                                        }
+                                        let (p_res, p_sites) = {
+                                            let oracle = self.oracle.borrow();
+                                            (
+                                                oracle.resolve(parent),
+                                                oracle.known_sites_at(parent, at),
+                                            )
+                                        };
+                                        if p_sites.is_empty() || p_res.has_unknown {
+                                            let p_local_fields = if val_open
+                                                && !matches!(
+                                                    pkey,
+                                                    FieldKey::Named(s) if is_synthetic_slot_sym(s)
+                                                ) {
+                                                FieldChain::new()
+                                                    .pushed(pkey, self.cap())
+                                                    .pushed(FieldKey::AnyDynamic, self.cap())
+                                            } else {
+                                                parent_chain.clone()
+                                            };
+                                            out.emit(Fact::of(TaintFact {
+                                                base: TaintBase::Local(parent),
                                                 fields: p_local_fields,
                                             }));
                                         }

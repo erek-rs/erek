@@ -37,13 +37,28 @@ fn read_string_item_mutf8(bytes: &[u8], off: usize) -> &[u8] {
     &bytes[pos..pos + end]
 }
 
-/// Replace file-offset-derived `id_<digits>` annotation identifiers in `.pa`
-/// text with deterministic sequential `id_ord_<k>` tokens (scoped per line so
-/// each record/function's annotation DAG is compared structurally).
+/// Replace file-offset-derived `id_<digits>` annotation identifiers and
+/// `\tlit_offset 0x<hex>, ` nested-array file offsets in `.pa` text with
+/// deterministic sequential `id_ord_<k>` / `lit_ord_<k>` tokens so semantic
+/// `.pa` structure can be compared across different string-table orderings.
 fn canonicalize_pa_ann_ids(pa: &[u8]) -> String {
     let text = String::from_utf8_lossy(pa);
     let mut out = String::with_capacity(text.len());
+    let mut lit_map: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for line in text.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("\tlit_offset 0x")
+            && let Some(end_hex) = rest.find(", ")
+            && rest[..end_hex].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let hex_tok = &rest[..end_hex];
+            let next_lit = lit_map.len();
+            let ord = *lit_map.entry(hex_tok).or_insert(next_lit);
+            out.push_str(&format!(
+                "\tlit_offset lit_ord_{ord}, {}",
+                &rest[end_hex + 2..]
+            ));
+            continue;
+        }
         let mut map: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let bytes = line.as_bytes();
         let mut i = 0usize;
@@ -2212,4 +2227,986 @@ fn linear_time_20000_quotes_and_angle_bracket_stdlib_union_prop_records_roundtri
     let abc2 = encode_with_options(&reparsed, EncodeOptions { verify: true }).expect("encode2");
     let dec2 = decode(&abc2).expect("decode2");
     assert_eq!(emit_file(&dec2, "union_prop.abc"), emitted1);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Static `ark_disasm` Parity & Assembler Edge Cases:
+//    - Multi-element annotation header repetition & nested child emission
+//    - `<static> ` prefix on static `method` annotation values
+//    - Omission of unreferenced `<external>` methods
+//    - `lit_offset 0x<hex>, ` & per-record sticky-hex `i32` field initializers
+//    - Enum/record `.array` element types & same-name static/instance fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn static_pandasm_multi_element_annotations_and_static_method_values_roundtrip() {
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let c_obj = b.add_external_class("Lstd/core/Object;");
+    let c_str = b.add_external_class("Lstd/core/String;");
+    let c_ann = b.add_external_class("Lpkg/Anno;");
+    let c_child = b.add_external_class("Lpkg/ChildAnno;");
+
+    let c_ets = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    b.class_set_super(c_ets, c_obj);
+    b.add_exported_class(c_ets);
+    let c_target = b.add_class("Lpkg/Target;", AccessFlags::PUBLIC);
+    b.class_set_super(c_target, c_obj);
+
+    let p_static_cb = b.add_proto(StaticType::Bool, &[StaticType::Bool]);
+    let p_inst_cb = b.add_proto(StaticType::Bool, &[]);
+    let m_static_cb = b.add_method(
+        c_ets,
+        "test",
+        p_static_cb,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_static_cb,
+        0,
+        1,
+        &[StaticBytecode::Lda(Reg(0)), StaticBytecode::Return],
+    )
+    .unwrap();
+
+    // Overload pair on `Target` sharing demangled param list `(pkg.Target)`:
+    // - `<static> pkg.Target.op:(pkg.Target)` (`is_static = true`, 1 explicit arg)
+    // - `pkg.Target.op:(pkg.Target)` (`is_static = false`, implicit receiver `a0`)
+    let p_target_static = b.add_proto(StaticType::I32, &[StaticType::Reference(c_target)]);
+    let m_target_static = b.add_method(
+        c_target,
+        "op",
+        p_target_static,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_target_static,
+        0,
+        1,
+        &[StaticBytecode::Ldai(Imm(1)), StaticBytecode::Return],
+    )
+    .unwrap();
+    let m_target_inst = b.add_method(c_target, "op", p_inst_cb, AccessFlags::PUBLIC);
+    b.method_set_body(
+        m_target_inst,
+        0,
+        1,
+        &[StaticBytecode::Ldai(Imm(0)), StaticBytecode::Return],
+    )
+    .unwrap();
+
+    let s_empty = b.intern_string("");
+    let s_name = b.intern_string("name");
+    let s_id = b.intern_string("id");
+    let s_nested = b.intern_string("nested");
+    let s_cb = b.intern_string("cb");
+    let s_cbs = b.intern_string("cbs");
+    let s_tag = b.intern_string("tag");
+
+    let child_ann = b.add_annotation(
+        c_child,
+        vec![
+            StaticAnnotationElem {
+                name: s_tag,
+                value: StaticAnnotationValue::I32(7),
+            },
+            StaticAnnotationElem {
+                name: s_id,
+                value: StaticAnnotationValue::I32(8),
+            },
+        ],
+    );
+    let main_ann = b.add_annotation(
+        c_ann,
+        vec![
+            StaticAnnotationElem {
+                name: s_name,
+                value: StaticAnnotationValue::String(s_empty),
+            },
+            StaticAnnotationElem {
+                name: s_nested,
+                value: StaticAnnotationValue::Annotation(child_ann),
+            },
+            StaticAnnotationElem {
+                name: s_cb,
+                value: StaticAnnotationValue::Method(m_static_cb),
+            },
+            StaticAnnotationElem {
+                name: s_cbs,
+                value: StaticAnnotationValue::MethodArray(vec![m_target_static, m_target_inst]),
+            },
+            StaticAnnotationElem {
+                name: s_id,
+                value: StaticAnnotationValue::I32(1),
+            },
+        ],
+    );
+    b.class_add_annotation(c_target, main_ann);
+    let _ = c_str;
+
+    let abc1 = b.finalize().expect("finalize");
+    let dec1 = decode(&abc1).expect("decode1");
+    let pa1_bytes = emit_file(&dec1, "anno_parity.abc");
+    let pa1 = String::from_utf8(pa1_bytes.clone()).expect("utf8");
+
+    // 1. Root 5-element annotation repeats `ets.annotation.type=class, ets.annotation.class=pkg.Anno, ets.annotation.id=id_*`
+    //    before all 5 elements (`name`, `nested`, `cb`, `cbs`, `id`).
+    let target_line = pa1
+        .lines()
+        .find(|l| l.starts_with(".record pkg.Target <"))
+        .expect("pkg.Target header");
+    assert_eq!(
+        target_line
+            .matches("ets.annotation.type=class, ets.annotation.class=pkg.Anno, ")
+            .count(),
+        5,
+        "expected 5 repeated root annotation headers:\n{target_line}"
+    );
+    // 2. Nested 2-element child annotation omits `ets.annotation.type=` and repeats
+    //    `ets.annotation.class=pkg.ChildAnno` before both `tag` and `id`, placed
+    //    immediately before `ets.annotation.element.name=nested`.
+    assert_eq!(
+        target_line
+            .matches("ets.annotation.class=pkg.ChildAnno, ")
+            .count(),
+        2,
+        "expected 2 repeated nested child headers:\n{target_line}"
+    );
+    assert!(
+        !target_line.contains("ets.annotation.type=class, ets.annotation.class=pkg.ChildAnno"),
+        "nested child annotation must omit ets.annotation.type=:\n{target_line}"
+    );
+    let pos_name = target_line
+        .find("ets.annotation.element.name=name")
+        .unwrap();
+    let pos_child = target_line
+        .find("ets.annotation.class=pkg.ChildAnno")
+        .unwrap();
+    let pos_nested = target_line
+        .find("ets.annotation.element.name=nested")
+        .unwrap();
+    assert!(
+        pos_name < pos_child && pos_child < pos_nested,
+        "nested child must appear right before `nested` element:\n{target_line}"
+    );
+
+    // 3. Static `method` annotation values emit `<static> `, whereas instance methods do not.
+    assert!(
+        target_line.contains(
+            "ets.annotation.element.name=cb, ets.annotation.element.type=method, ets.annotation.element.value=<static> pkg.ETSGLOBAL.test:(u1)"
+        ),
+        "expected `<static> ` on static scalar method annotation:\n{target_line}"
+    );
+    assert!(
+        target_line.contains(
+            "ets.annotation.element.name=cbs, ets.annotation.element.type=array, ets.annotation.element.array.component.type=method, ets.annotation.element.value=<static> pkg.Target.op:(pkg.Target), ets.annotation.element.value=pkg.Target.op:(pkg.Target)"
+        ),
+        "expected `<static> ` on static array method item only:\n{target_line}"
+    );
+
+    // 4. Parse back and verify repeated headers merge into a single 5-element root
+    //    `Annotation` with a 2-element nested child and exact static/instance method binding!
+    let reparsed = parse_file(&pa1_bytes).expect("reparse multi-element .pa");
+    let t_sid = reparsed.strings.get("Lpkg/Target;").unwrap();
+    let ct_anns = &reparsed.classes[&t_sid].annotations.compile_time;
+    assert_eq!(
+        ct_anns.len(),
+        1,
+        "repeated element triplets must merge into 1 Annotation"
+    );
+    assert_eq!(ct_anns[0].elements.len(), 5);
+
+    let abc2 = encode_with_options(&reparsed, EncodeOptions { verify: true }).expect("encode2");
+    let dec2 = decode(&abc2).expect("decode2");
+    let pa2 = emit_file(&dec2, "anno_parity.abc");
+    let reparsed2 = parse_file(&pa2).expect("reparse2");
+    let abc3 = encode_with_options(&reparsed2, EncodeOptions { verify: true }).expect("encode3");
+    assert_eq!(abc2, abc3, "asm(dis(asm(pa))) binary fixpoint must hold");
+}
+
+#[test]
+fn static_pandasm_omits_unreferenced_external_methods_and_keeps_referenced_ones() {
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let c_obj = b.add_external_class("Lstd/core/Object;");
+    let c_sb = b.add_external_class("Lstd/core/StringBuilder;");
+    let c_ets = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    b.class_set_super(c_ets, c_obj);
+    b.add_exported_class(c_ets);
+
+    let p_i32 = b.add_proto(StaticType::I32, &[]);
+    let p_void = b.add_proto(StaticType::Void, &[]);
+
+    // Unreferenced external method in `RegionHeader::method_idx` (must be omitted from `.pa`).
+    let _m_unused = b.add_external_method(c_sb, "%%get-stringLength", p_i32, AccessFlags::PUBLIC);
+    // Referenced external method called by `main` (must be emitted in `.pa`).
+    let m_used = b.add_external_method(
+        c_sb,
+        "concatStrings",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+
+    let m_main = b.add_method(
+        c_ets,
+        "main",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_main,
+        0,
+        0,
+        &[
+            StaticBytecode::CallShort(m_used.entity_id(), Reg(0), Reg(0)),
+            StaticBytecode::ReturnVoid,
+        ],
+    )
+    .unwrap();
+
+    let abc = b.finalize().expect("finalize");
+    let dec = decode(&abc).expect("decode");
+    // Lossless container decode preserves both external methods in `File`...
+    let sb_sid = dec.strings.get("Lstd/core/StringBuilder;").unwrap();
+    assert_eq!(dec.classes[&sb_sid].methods.len(), 2);
+
+    // ...while `emit_file` matches `ark_disasm` (`AddMethodToTables`) and omits the unreferenced one.
+    let pa = String::from_utf8(emit_file(&dec, "ext.abc")).expect("utf8");
+    assert!(
+        !pa.contains("%%get-stringLength"),
+        "unreferenced external method must be omitted:\n{pa}"
+    );
+    assert!(
+        pa.contains(".function void std.core.StringBuilder.concatStrings() <external, static, access.function=public>"),
+        "referenced external method must be emitted:\n{pa}"
+    );
+}
+
+#[test]
+fn static_pandasm_hex_lit_offset_and_sticky_hex_field_initializers_roundtrip() {
+    // 1. Per-record sticky `std::hex` field stream (`i32` decimal before `i8`/`u8`/`u32`,
+    //    lowercase unprefixed hex after `i8`/`u8`/`u32` within the same `.record`,
+    //    and reset back to decimal at the next `.record`).
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let c_obj = b.add_external_class("Lstd/core/Object;");
+    let c_a = b.add_class(
+        "Lpkg/AnnoA;",
+        AccessFlags::PUBLIC | AccessFlags::ANNOTATION | AccessFlags::ABSTRACT,
+    );
+    let c_b = b.add_class(
+        "Lpkg/AnnoB;",
+        AccessFlags::PUBLIC | AccessFlags::ANNOTATION | AccessFlags::ABSTRACT,
+    );
+    b.add_field(
+        c_a,
+        "a",
+        StaticType::I32,
+        AccessFlags::PUBLIC,
+        Some(StaticFieldInit::I32(49)),
+    );
+    b.add_field(
+        c_a,
+        "b",
+        StaticType::I8,
+        AccessFlags::PUBLIC,
+        Some(StaticFieldInit::I32(1)),
+    );
+    b.add_field(c_a, "c", StaticType::I16, AccessFlags::PUBLIC, None);
+    b.add_field(
+        c_a,
+        "d",
+        StaticType::I32,
+        AccessFlags::PUBLIC,
+        Some(StaticFieldInit::I32(12)),
+    );
+    b.add_field(
+        c_a,
+        "e",
+        StaticType::I32,
+        AccessFlags::PUBLIC,
+        Some(StaticFieldInit::I32(18)),
+    );
+    b.add_field(
+        c_a,
+        "g",
+        StaticType::F64,
+        AccessFlags::PUBLIC,
+        Some(StaticFieldInit::F64(99.0)),
+    );
+    // Next `.record` resets `field_stream_hex` back to decimal (`18` -> `= 18`, NOT `= 12`).
+    b.add_field(
+        c_b,
+        "fresh",
+        StaticType::I32,
+        AccessFlags::PUBLIC,
+        Some(StaticFieldInit::I32(18)),
+    );
+    let _ = c_obj;
+
+    let abc1 = b.finalize().expect("finalize");
+    let dec1 = decode(&abc1).expect("decode1");
+    let pa1_bytes = emit_file(&dec1, "sticky_hex.abc");
+    let pa1 = String::from_utf8(pa1_bytes.clone()).expect("utf8");
+    assert!(pa1.contains("\ti32 a = 49 <access.field=public>\n"));
+    assert!(pa1.contains("\ti8 b = 0x1 <access.field=public>\n"));
+    assert!(pa1.contains("\ti32 d = c <access.field=public>\n"));
+    assert!(pa1.contains("\ti32 e = 12 <access.field=public>\n"));
+    assert!(pa1.contains("\tf64 g = 99 <access.field=public>\n"));
+    assert!(pa1.contains("\ti32 fresh = 18 <access.field=public>\n"));
+
+    let parsed_hex = parse_file(&pa1_bytes).expect("reparse sticky hex fields");
+    let a_sid = parsed_hex.strings.get("Lpkg/AnnoA;").unwrap();
+    let a_fields = &parsed_hex.classes[&a_sid].fields;
+    assert_eq!(a_fields[0].initial_value, Some(FieldValue::I32(49)));
+    assert_eq!(a_fields[3].initial_value, Some(FieldValue::I32(12)));
+    assert_eq!(a_fields[4].initial_value, Some(FieldValue::I32(18)));
+    let b_sid = parsed_hex.strings.get("Lpkg/AnnoB;").unwrap();
+    assert_eq!(
+        parsed_hex.classes[&b_sid].fields[0].initial_value,
+        Some(FieldValue::I32(18))
+    );
+
+    // 2. `es2panda`-style unaligned post-order `lit_offset 0x<hex>, ` resolution
+    //    (`0x3130`, `0x314f = 0x3130 + 0x1f`, `0x316e = 0x314f + 0x1f`) + inline
+    //    2D `f64[][]` deduplication onto `array_4`, and error on bogus `0xdeadbeef`.
+    let es2panda_pa = br#".language eTS
+
+.array array_0 {
+	i32 0
+	i32 2
+}
+.array array_1 {
+	f64 1
+	f64 2
+	f64 3
+}
+.array array_2 {
+	f64 4
+	f64 -5
+	f64 6
+}
+.array array_3 {
+	f64 7
+	f64 8
+	f64 -9
+}
+.array array_4 {
+	lit_offset 0x3130, 
+	lit_offset 0x314f, 
+	lit_offset 0x316e, 
+}
+
+.record pkg.Color <final, access.record=public> {
+	i32 #ordinal <access.field=private>
+}
+
+.record pkg.Author <ets.annotation, ets.abstract, access.record=public> {
+	pkg.Color[] color = [0, 2] <access.field=public>
+	std.core.Double[][] matrix = [[1, 2, 3], [4, -5, 6], [7, 8, -9]] <access.field=public>
+}
+"#;
+    let parsed_es2 = parse_file(es2panda_pa).expect("parse es2panda hex lit_offset & Color[]");
+    assert_eq!(
+        parsed_es2.literal_arrays.len(),
+        5,
+        "inline `Color[]` and `Double[][]` defaults must deduplicate onto `array_0` and `array_4`"
+    );
+    assert_eq!(
+        parsed_es2.literal_arrays[4].values,
+        vec![
+            LiteralValue::LiteralArray(LiteralArrayIdx(1)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(2)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(3)),
+        ]
+    );
+    let es2_abc1 =
+        encode_with_options(&parsed_es2, EncodeOptions { verify: true }).expect("encode es2");
+    let es2_dec1 = decode(&es2_abc1).expect("decode es2");
+    let es2_emitted = emit_file(&es2_dec1, "es2.abc");
+    assert!(
+        String::from_utf8_lossy(&es2_emitted).contains("\tlit_offset 0x"),
+        "decoded LiteralArray with source_offset must emit `lit_offset 0x<hex>, `"
+    );
+    let es2_reparsed = parse_file(&es2_emitted).expect("reparse builder hex lit_offset");
+    assert_eq!(
+        es2_reparsed.literal_arrays[4].values,
+        vec![
+            LiteralValue::LiteralArray(LiteralArrayIdx(1)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(2)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(3)),
+        ]
+    );
+    let es2_abc2 =
+        encode_with_options(&es2_reparsed, EncodeOptions { verify: true }).expect("encode es2 2");
+    let es2_dec2 = decode(&es2_abc2).expect("decode es2 2");
+    let es2_emitted2 = emit_file(&es2_dec2, "es2.abc");
+    assert_eq!(es2_emitted, es2_emitted2, "disassembled .pa fixpoint");
+    let es2_abc3 = encode_with_options(
+        &parse_file(&es2_emitted2).expect("reparse es2 2"),
+        EncodeOptions { verify: true },
+    )
+    .expect("encode es2 3");
+    assert_eq!(es2_abc2, es2_abc3, "hex lit_offset binary fixpoint");
+
+    // Bogus `lit_offset 0xdeadbeef, ` must fail cleanly with `ParseError`.
+    let bogus_pa = b".language eTS\n.array array_0 i32 1 { 1 }\n.array array_1 {\n\tlit_offset 0xdeadbeef, \n}\n";
+    assert!(parse_file(bogus_pa).is_err());
+    // Unsupported `void` / `any` homogeneous `.array` element types remain rejected,
+    // while top-level record/enum `.array <name> <RecordType> <len> { ... }` succeeds.
+    assert!(parse_file(b".language eTS\n.array array_0 void 0 {}\n").is_err());
+    assert!(parse_file(b".language eTS\n.array array_0 any 1 { 0 }\n").is_err());
+    let top_enum_arr = parse_file(
+        b".language eTS\n.array array_0 pkg.Color 2 { 0 2 }\n.record pkg.Color <final, access.record=public> {}\n",
+    )
+    .expect("parse top-level record/enum .array");
+    assert_eq!(
+        top_enum_arr.literal_arrays[0].values,
+        vec![LiteralValue::Integer(0), LiteralValue::Integer(2)]
+    );
+}
+
+#[test]
+fn static_pandasm_same_name_static_and_instance_fields_roundtrip() {
+    let pa_src = br#".language eTS
+
+.record std.core.Object <external>
+
+.record pkg.Ext <external>
+
+.record pkg.A <ets.extends=std.core.Object, access.record=public> {
+	i32 x = 1 <static, access.field=public>
+	f64 x <access.field=public>
+}
+
+.record pkg.ETSGLOBAL <ets.extends=std.core.Object, access.record=public> {
+}
+
+.function void pkg.A._cctor_() <cctor, static> {
+	ldai 0x1
+	ststatic pkg.A.x
+	return.void
+}
+
+.function void pkg.A._ctor_(pkg.A a0) <ctor, access.function=public> {
+	fldai.64 0xbff0000000000000
+	stobj.64 a0, pkg.A.x
+	return.void
+}
+
+.function i32 pkg.ETSGLOBAL.main() <static, access.function=public> {
+	initobj.short pkg.A._ctor_:(pkg.A)
+	sta.obj v1
+	ldstatic pkg.A.x
+	sta v0
+	ldobj.v.64 v2, v1, pkg.A.x
+	ldstatic pkg.Ext.sharedOrInst
+	ldobj v1, pkg.Ext.sharedOrInst
+	lda v0
+	return
+}
+"#;
+
+    let parsed = parse_file(pa_src).expect("parse same-name static and instance fields");
+    let a_sid = parsed.strings.get("Lpkg/A;").unwrap();
+    let a_fields = &parsed.classes[&a_sid].fields;
+    assert_eq!(a_fields.len(), 2);
+    assert!(a_fields[0].access_flags.contains(AccessFlags::STATIC));
+    assert_eq!(a_fields[0].field_type, Type::I32);
+    assert!(!a_fields[1].access_flags.contains(AccessFlags::STATIC));
+    assert_eq!(a_fields[1].field_type, Type::F64);
+
+    // Undeclared external record `pkg.Ext` referenced via both `ldstatic` and
+    // `ldobj` synthesizes two distinct external fields (`<static>` and instance).
+    let ext_sid = parsed.strings.get("Lpkg/Ext;").unwrap();
+    let ext_fields = &parsed.classes[&ext_sid].fields;
+    assert_eq!(ext_fields.len(), 2);
+    assert!(ext_fields[0].access_flags.contains(AccessFlags::STATIC));
+    assert!(!ext_fields[1].access_flags.contains(AccessFlags::STATIC));
+
+    // Encode -> Decode -> Verify `ststatic`/`ldstatic` point to static `FieldIdx`
+    // and `stobj.64`/`ldobj.v.64` point to instance `FieldIdx`, plus binary fixpoint!
+    let abc1 = encode_with_options(&parsed, EncodeOptions { verify: true }).expect("encode1");
+    let dec1 = decode(&abc1).expect("decode1");
+    let emitted1 = emit_file(&dec1, "same_field.abc");
+    let emitted1_str = String::from_utf8_lossy(&emitted1);
+    assert!(
+        emitted1_str
+            .contains("\ti32 x = 1 <static, access.field=public>\n\tf64 x <access.field=public>\n"),
+        "expected both static and instance `x` fields preserved:\n{emitted1_str}"
+    );
+    let reparsed = parse_file(&emitted1).expect("reparse emitted same_field");
+    let abc2 = encode_with_options(&reparsed, EncodeOptions { verify: true }).expect("encode2");
+    let dec2 = decode(&abc2).expect("decode2");
+    let emitted2 = emit_file(&dec2, "same_field.abc");
+    assert_eq!(emitted1, emitted2, "same-name static/instance .pa fixpoint");
+    let abc3 = encode_with_options(
+        &parse_file(&emitted2).expect("reparse2"),
+        EncodeOptions { verify: true },
+    )
+    .expect("encode3");
+    assert_eq!(
+        abc2, abc3,
+        "same-name static/instance field binary fixpoint"
+    );
+
+    // Calling `ldobj` on a defined record that ONLY declared `<static>` field `x`
+    // must be rejected as an undeclared instance field.
+    let mismatch_pa = b".language eTS\n.record pkg.OnlyStatic <access.record=public> {\n\ti32 x <static, access.field=public>\n}\n.function i32 pkg.OnlyStatic.bad(pkg.OnlyStatic a0) <access.function=public> {\n\tldobj a0, pkg.OnlyStatic.x\n\treturn\n}\n";
+    assert!(parse_file(mismatch_pa).is_err());
+}
+
+#[test]
+fn static_pandasm_hex_lit_offset_verifies_wire_lengths_and_rejects_unreachable_offsets() {
+    // 1. Both large (`0xdeadbeef`) and small (`0x100`) unverified single `lit_offset`s
+    //    must return `Err` instead of silently guessing `p_slot - 1`.
+    for bad_off in ["0xdeadbeef", "0x100", "0x48"] {
+        let single_bad = format!(
+            ".language eTS\n.array array_0 {{\n\tf64 1\n\tf64 2\n\tf64 3\n}}\n.array array_1 {{\n\tlit_offset {bad_off}, \n}}\n"
+        );
+        assert!(
+            parse_file(single_bad.as_bytes()).is_err(),
+            "unreachable single lit_offset `{bad_off}` must fail"
+        );
+    }
+
+    // 2. Off-by-1 wire-length delta (`array_0` has wire_len `4 + 3*(1+8) = 31 = 0x1f`,
+    //    so `0x3130` followed by `0x3150` has delta `0x20 != 0x1f`) must return `Err`.
+    let bad_delta_pa = br#".language eTS
+.array array_0 {
+	f64 1
+	f64 2
+	f64 3
+}
+.array array_1 {
+	f64 4
+	f64 5
+	f64 6
+}
+.array array_2 {
+	lit_offset 0x3130, 
+	lit_offset 0x3150, 
+}
+"#;
+    assert!(
+        parse_file(bad_delta_pa).is_err(),
+        "off-by-1 wire-length delta must be rejected"
+    );
+
+    // 3. Conflicting cross-parent `lit_offset` bindings (two distinct subtrees claiming
+    //    the exact same file offsets `0x3130` and `0x314f`) must return `Err`.
+    let conflicting_parents_pa = br#".language eTS
+.array array_0 {
+	f64 1
+	f64 2
+	f64 3
+}
+.array array_1 {
+	f64 4
+	f64 5
+	f64 6
+}
+.array array_2 {
+	lit_offset 0x3130, 
+	lit_offset 0x314f, 
+}
+.array array_3 {
+	f64 7
+	f64 8
+	f64 9
+}
+.array array_4 {
+	f64 10
+	f64 11
+	f64 12
+}
+.array array_5 {
+	lit_offset 0x3130, 
+	lit_offset 0x314f, 
+}
+"#;
+    assert!(
+        parse_file(conflicting_parents_pa).is_err(),
+        "two distinct array pairs claiming identical offsets must fail"
+    );
+
+    // 4. Valid 3D `es2panda` contiguous post-order subtree (`array_0..array_6`):
+    //    - `array_0`, `array_1`: 2 x `i32` each => wire_len `4 + 2*(1+4) = 14 = 0x0e`
+    //      (`0x2000`, `0x200e`)
+    //    - `array_2` (`[array_0, array_1]`): 2 x `lit_offset` => wire_len `4 + 2*(1+4) = 14 = 0x0e`
+    //      (`0x201c`)
+    //    - `array_3`, `array_4`: 2 x `i32` each => wire_len `0x0e` (`0x202a`, `0x2038`)
+    //    - `array_5` (`[array_3, array_4]`): wire_len `0x0e` (`0x2046`)
+    //    - `array_6` (`[array_2, array_5]`): references `0x201c` and `0x2046`
+    //      (`0x2046 - 0x201c = 0x2a = 14 + 14 + 14 = wire_len(2) + wire_len(3) + wire_len(4)`!)
+    let valid_3d_pa = br#".language eTS
+.array array_0 {
+	i32 10
+	i32 20
+}
+.array array_1 {
+	i32 30
+	i32 40
+}
+.array array_2 {
+	lit_offset 0x2000, 
+	lit_offset 0x200e, 
+}
+.array array_3 {
+	i32 50
+	i32 60
+}
+.array array_4 {
+	i32 70
+	i32 80
+}
+.array array_5 {
+	lit_offset 0x202a, 
+	lit_offset 0x2038, 
+}
+.array array_6 {
+	lit_offset 0x201c, 
+	lit_offset 0x2046, 
+}
+"#;
+    let parsed_3d = parse_file(valid_3d_pa).expect("parse valid 3D es2panda post-order lit_offset");
+    assert_eq!(
+        parsed_3d.literal_arrays[2].values,
+        vec![
+            LiteralValue::LiteralArray(LiteralArrayIdx(0)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(1)),
+        ]
+    );
+    assert_eq!(
+        parsed_3d.literal_arrays[5].values,
+        vec![
+            LiteralValue::LiteralArray(LiteralArrayIdx(3)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(4)),
+        ]
+    );
+    assert_eq!(
+        parsed_3d.literal_arrays[6].values,
+        vec![
+            LiteralValue::LiteralArray(LiteralArrayIdx(2)),
+            LiteralValue::LiteralArray(LiteralArrayIdx(5)),
+        ]
+    );
+
+    // 5. A 1-element nested `StaticAbcBuilder` array (`[[1, 2, 3]]`) emits an exact
+    //    4-byte-aligned `lit_offset 0x<hex>, ` and round-trips via `O(items)` direct
+    //    `StaticAbcBuilder` wire-offset computation.
+    let mut b = StaticAbcBuilder::new();
+    let _g = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let leaf = b.add_literal_array(vec![
+        StaticLiteralElem::F64(1.0),
+        StaticLiteralElem::F64(2.0),
+        StaticLiteralElem::F64(3.0),
+    ]);
+    let _outer = b.add_literal_array(vec![StaticLiteralElem::LiteralArray(leaf)]);
+    let single_abc = b.finalize().expect("finalize 1-elem nested lit array");
+    let single_pa = emit_file(&decode(&single_abc).expect("decode"), "single_nested.abc");
+    let reparsed_single =
+        parse_file(&single_pa).expect("reparse exact StaticAbcBuilder 1-elem lit_offset");
+    assert_eq!(
+        reparsed_single.literal_arrays[1].values,
+        vec![LiteralValue::LiteralArray(LiteralArrayIdx(0))]
+    );
+}
+
+#[test]
+fn static_pandasm_type_directed_record_and_enum_arrays_preserve_literal_variants() {
+    // `.record pkg.Author` is declared BEFORE `pkg.Label`, `pkg.Measure`, and `pkg.Stamp`
+    // (mirroring alphabetical `.pa` emission) AND turns on sticky-hex mode via `i8 tag = 0x1`
+    // prior to inline `pkg.Measure[]`, `pkg.Label[]`, and `pkg.Stamp[]` fields.
+    let pa_src = br#".language eTS
+
+.record std.core.Object <external>
+.record std.core.String <external>
+
+.array array_0 pkg.Measure 2 { 10 1e5 }
+.array array_1 pkg.Label 2 { "ok" "err" }
+.array array_2 pkg.Stamp 2 { 10 20 }
+
+.record pkg.Author <ets.annotation, ets.abstract, access.record=public> {
+	i8 tag = 0x1 <access.field=public>
+	pkg.Measure[] measures = [10, 1e5] <access.field=public>
+	pkg.Label[] labels = ["ok", "err"] <access.field=public>
+	pkg.Stamp[] stamps = [a, 14] <access.field=public>
+}
+
+.record pkg.Label <final, access.record=public> {
+	i32 #ordinal <access.field=private>
+}
+
+.record pkg.Measure <final, access.record=public> {
+	f64 value <access.field=public>
+}
+
+.record pkg.Stamp <final, access.record=public> {
+	i64 #value <access.field=private>
+}
+
+.function pkg.Label pkg.Label.fromValue(std.core.String a0) <static, access.function=public> {
+	lda.null
+	return.obj
+}
+"#;
+
+    let parsed = parse_file(pa_src).expect("parse type-directed record/enum arrays");
+    assert_eq!(
+        parsed.literal_arrays.len(),
+        3,
+        "all 3 inline record/enum arrays must match and deduplicate onto array_0..array_2"
+    );
+    assert_eq!(
+        parsed.literal_arrays[0].values,
+        vec![LiteralValue::Double(10.0), LiteralValue::Double(100_000.0)],
+        "f64-backed record array must preserve Double(10.0) and Double(1e5) without Integer coercion or 0x1e5 sticky-hex bleed"
+    );
+    let ok_sid = parsed.strings.get("ok").expect("ok string");
+    let err_sid = parsed.strings.get("err").expect("err string");
+    assert_eq!(
+        parsed.literal_arrays[1].values,
+        vec![LiteralValue::String(ok_sid), LiteralValue::String(err_sid)],
+        "string-backed BaseEnum (`fromValue(std.core.String)` + `i32 #ordinal`) must resolve to String elements"
+    );
+    assert_eq!(
+        parsed.literal_arrays[2].values,
+        vec![LiteralValue::BigInt(10), LiteralValue::BigInt(20)],
+        "i64-backed record array must preserve BigInt in top-level decimal `.array` and sticky-hex inline `[a, 14]`"
+    );
+
+    // Encode -> Decode -> Emit -> Parse -> Encode fixpoint!
+    let abc1 = encode_with_options(&parsed, EncodeOptions { verify: true }).expect("encode1");
+    let emitted1 = emit_file(&decode(&abc1).expect("decode1"), "type_directed.abc");
+    let reparsed = parse_file(&emitted1).expect("reparse emitted");
+    assert_eq!(
+        reparsed.literal_arrays[0].values,
+        vec![LiteralValue::Double(10.0), LiteralValue::Double(100_000.0)]
+    );
+    assert_eq!(
+        reparsed.literal_arrays[2].values,
+        vec![LiteralValue::BigInt(10), LiteralValue::BigInt(20)]
+    );
+    let abc2 = encode_with_options(&reparsed, EncodeOptions { verify: true }).expect("encode2");
+    let emitted2 = emit_file(&decode(&abc2).expect("decode2"), "type_directed.abc");
+    assert_eq!(
+        emitted1, emitted2,
+        "type-directed record array .pa fixpoint"
+    );
+    let abc3 = encode_with_options(
+        &parse_file(&emitted2).expect("reparse2"),
+        EncodeOptions { verify: true },
+    )
+    .expect("encode3");
+    assert_eq!(abc2, abc3, "type-directed record array binary fixpoint");
+
+    // String-backed `pkg.Label` array must reject unquoted numeric tokens.
+    let bad_str_enum_pa = br#".language eTS
+.record std.core.String <external>
+.array array_0 pkg.Label 1 { 0 }
+.record pkg.Label <final, access.record=public> {
+	i32 #ordinal <access.field=private>
+}
+.function pkg.Label pkg.Label.fromValue(std.core.String a0) <static, access.function=public> {
+	lda.null
+	return.obj
+}
+"#;
+    assert!(parse_file(bad_str_enum_pa).is_err());
+}
+
+#[test]
+fn static_encode_unindexed_field_annotations_disambiguate_by_owner_and_staticness() {
+    use erek_abc::{FieldIdx, MethodHandleType, ResolvedMethodHandle};
+
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let ann_cls = b.add_class(
+        "Lpkg/FieldRefAnno;",
+        AccessFlags::PUBLIC | AccessFlags::ANNOTATION | AccessFlags::ABSTRACT,
+    );
+    let k_st = b.intern_string("mh_static");
+    let k_in = b.intern_string("mh_inst");
+    let k_en = b.intern_string("enum_val");
+    let x_name = b.intern_string("x");
+
+    let alpha_cls = b.add_class("Lpkg/Alpha;", AccessFlags::PUBLIC);
+    let alpha_st = b.add_field_with_name_id(
+        alpha_cls,
+        x_name,
+        StaticType::I32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        None,
+    );
+    let alpha_in = b.add_field_with_name_id(
+        alpha_cls,
+        x_name,
+        StaticType::F64,
+        AccessFlags::PUBLIC,
+        None,
+    );
+    let alpha_ann = b.add_annotation(
+        ann_cls,
+        vec![
+            StaticAnnotationElem {
+                name: k_st,
+                value: StaticAnnotationValue::MethodHandle {
+                    handle_type: MethodHandleType::GetStatic as u8,
+                    target: StaticMethodHandleTarget::Field(alpha_st),
+                },
+            },
+            StaticAnnotationElem {
+                name: k_in,
+                value: StaticAnnotationValue::MethodHandle {
+                    handle_type: MethodHandleType::GetInstance as u8,
+                    target: StaticMethodHandleTarget::Field(alpha_in),
+                },
+            },
+            StaticAnnotationElem {
+                name: k_en,
+                value: StaticAnnotationValue::Enum(alpha_st),
+            },
+        ],
+    );
+    b.class_add_runtime_annotation(alpha_cls, alpha_ann);
+
+    let beta_cls = b.add_class("Lpkg/Beta;", AccessFlags::PUBLIC);
+    let beta_st = b.add_field_with_name_id(
+        beta_cls,
+        x_name,
+        StaticType::I32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        None,
+    );
+    let beta_in =
+        b.add_field_with_name_id(beta_cls, x_name, StaticType::F64, AccessFlags::PUBLIC, None);
+    let beta_ann = b.add_annotation(
+        ann_cls,
+        vec![
+            StaticAnnotationElem {
+                name: k_st,
+                value: StaticAnnotationValue::MethodHandle {
+                    handle_type: MethodHandleType::GetStatic as u8,
+                    target: StaticMethodHandleTarget::Field(beta_st),
+                },
+            },
+            StaticAnnotationElem {
+                name: k_in,
+                value: StaticAnnotationValue::MethodHandle {
+                    handle_type: MethodHandleType::GetInstance as u8,
+                    target: StaticMethodHandleTarget::Field(beta_in),
+                },
+            },
+            StaticAnnotationElem {
+                name: k_en,
+                value: StaticAnnotationValue::Enum(beta_st),
+            },
+        ],
+    );
+    b.class_add_runtime_annotation(beta_cls, beta_ann);
+
+    let gamma_cls = b.add_class("Lpkg/Gamma;", AccessFlags::PUBLIC);
+    let _ = gamma_cls;
+
+    let seed_abc = b.finalize().expect("finalize seed abc");
+    let mut file = decode(&seed_abc).expect("decode seed abc");
+
+    // Strip all wire offsets and `FieldIdx` handles so `encode` MUST resolve
+    // `MethodHandle` and `Enum` references strictly via `(owner_class, name, is_static)`.
+    for cls in file.classes.values_mut() {
+        for f in &mut cls.fields {
+            f.offset = 0;
+        }
+        for ann in &mut cls.annotations.runtime {
+            for elem in &mut ann.elements {
+                match &mut elem.value {
+                    AnnotationValue::MethodHandle(mh) => {
+                        mh.target_field = None;
+                        mh.entity_offset = 0;
+                    }
+                    AnnotationValue::Enum { field, offset, .. } => {
+                        *field = None;
+                        *offset = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let abc = encode_with_options(&file, EncodeOptions { verify: true })
+        .expect("encode owner-scoped same-name fields");
+    let dec = decode(&abc).expect("decode owner-scoped same-name fields");
+
+    let dec_alpha = dec.strings.get("Lpkg/Alpha;").unwrap();
+    let dec_beta = dec.strings.get("Lpkg/Beta;").unwrap();
+    let alpha_elems = &dec.classes[&dec_alpha].annotations.runtime[0].elements;
+    assert!(matches!(
+        alpha_elems[0].value,
+        AnnotationValue::MethodHandle(ResolvedMethodHandle {
+            target_field: Some(FieldIdx(0)),
+            ..
+        })
+    ));
+    assert!(matches!(
+        alpha_elems[1].value,
+        AnnotationValue::MethodHandle(ResolvedMethodHandle {
+            target_field: Some(FieldIdx(1)),
+            ..
+        })
+    ));
+    assert!(matches!(
+        alpha_elems[2].value,
+        AnnotationValue::Enum {
+            field: Some(FieldIdx(0)),
+            ..
+        }
+    ));
+
+    let beta_elems = &dec.classes[&dec_beta].annotations.runtime[0].elements;
+    assert!(matches!(
+        beta_elems[0].value,
+        AnnotationValue::MethodHandle(ResolvedMethodHandle {
+            target_field: Some(FieldIdx(2)),
+            ..
+        })
+    ));
+    assert!(matches!(
+        beta_elems[1].value,
+        AnnotationValue::MethodHandle(ResolvedMethodHandle {
+            target_field: Some(FieldIdx(3)),
+            ..
+        })
+    ));
+    assert!(matches!(
+        beta_elems[2].value,
+        AnnotationValue::Enum {
+            field: Some(FieldIdx(2)),
+            ..
+        }
+    ));
+
+    // Copying an unindexed `Enum { name: "x", field: None, offset: 0 }` onto `Lpkg/Gamma;`
+    // (which does NOT declare `x`) is genuinely ambiguous across `Alpha` and `Beta`, and
+    // must return `Err(Error::CodeRelocation(_))`.
+    let mut ambig_file = file;
+    let gamma_sid = ambig_file.strings.get("Lpkg/Gamma;").unwrap();
+    let ann_cls_sid = ambig_file.strings.get("Lpkg/FieldRefAnno;").unwrap();
+    let k_en_sid = ambig_file.strings.get("enum_val").unwrap();
+    let x_sid = ambig_file.strings.get("x").unwrap();
+    ambig_file
+        .classes
+        .get_mut(&gamma_sid)
+        .unwrap()
+        .annotations
+        .runtime
+        .push(Annotation {
+            class_descriptor: ann_cls_sid,
+            elements: vec![AnnotationElem {
+                name: k_en_sid,
+                value: AnnotationValue::Enum {
+                    name: x_sid,
+                    field: None,
+                    offset: 0,
+                },
+            }],
+        });
+    assert!(matches!(encode(&ambig_file), Err(Error::CodeRelocation(_))));
 }

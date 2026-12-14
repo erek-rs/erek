@@ -25,7 +25,7 @@ use super::indexes::is_global_object;
 use super::lex_env::{
     LEX_ENV_WILDCARD_ID, is_synthetic_slot_sym, lex_slot_sym, normalize_lex_env_id,
 };
-use super::{DetHashMap, DetHashSet, FuncBitSet, SiteClass, TaintProblem};
+use super::{DetHashMap, DetHashSet, FuncBitSet, InteropPropAccess, SiteClass, TaintProblem};
 
 const CLASS_EXITS_ONLY: u64 = 1;
 const TAG_GLOBAL: u64 = 0x10 << 56;
@@ -1879,6 +1879,7 @@ impl<'m> TaintProblem<'m> {
         spec: CallDirectObsSpec,
         sites: HeapKey,
         tf: &TaintFact,
+        include_strong_kill: bool,
     ) -> bool {
         if flags == 0 {
             return false;
@@ -1916,6 +1917,39 @@ impl<'m> TaintProblem<'m> {
             )
         {
             return true;
+        }
+
+        if let Some(interop_access) = self.interop_prop_access(inst) {
+            let interop_hit = match interop_access {
+                InteropPropAccess::Load { object, key, .. } => {
+                    call_inst.result.is_some()
+                        && ((self.can_cut_first(&tf.fields, key)
+                            && self.heap_may_reach(sites, object, inst))
+                            || (matches!(key, FieldKey::AnyIndex | FieldKey::AnyDynamic)
+                                && sites.site().is_some_and(|s| {
+                                    self.summary_container_reaches(s, object, inst, false)
+                                })))
+                }
+                InteropPropAccess::Store { object, key, value } => {
+                    (!sites.is_empty() && self.operand_matches_fact(value, tf, inst))
+                        || (include_strong_kill
+                            && matches!(
+                                (sites, key),
+                                (HeapKey::Site { site, weak: false }, FieldKey::Named(k_sym))
+                                    if !tf.fields.is_empty()
+                                        && tf.fields.elements()[0] == FieldKey::Named(k_sym)
+                                        && self.site_is_concrete_singleton(
+                                            &self.oracle.borrow().site_info_at(object, inst),
+                                        ) == Some(site)
+                            ))
+                }
+            };
+            if interop_hit {
+                return true;
+            }
+            if (flags & CALL_SINK) == 0 {
+                return false;
+            }
         }
 
         if let Some(site) = sites.site()
@@ -1988,6 +2022,7 @@ impl<'m> TaintProblem<'m> {
             spec,
             sites,
             tf,
+            false,
         )
     }
 
@@ -2025,6 +2060,7 @@ impl<'m> TaintProblem<'m> {
             spec,
             sites,
             tf,
+            true,
         ) {
             return true;
         }
@@ -2270,6 +2306,26 @@ impl<'m> TaintProblem<'m> {
                                 && module.func(func).is_some_and(|fd| fd.params.contains(&v)))
                         {
                             true
+                        } else if let Some(interop_access) = self.interop_prop_access(inst) {
+                            match interop_access {
+                                InteropPropAccess::Load { object, .. } => {
+                                    self.local_alias_evidence(v, object, inst)
+                                }
+                                InteropPropAccess::Store {
+                                    object,
+                                    key: FieldKey::Named(k_sym),
+                                    ..
+                                } => {
+                                    first_named_prop == Some(k_sym)
+                                        && self.local_matches_strong_kill_target(
+                                            v,
+                                            object,
+                                            &self.oracle.borrow().site_info_at(object, inst),
+                                            inst,
+                                        )
+                                }
+                                InteropPropAccess::Store { .. } => false,
+                            }
                         } else {
                             self.reactive.is_modeled_reactive_call(inst)
                                 && self.is_reactive_call_relevant_for_non_operand_local(

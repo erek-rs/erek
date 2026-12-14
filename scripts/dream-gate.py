@@ -28,6 +28,7 @@ Pipeline (design/decompile.md §7 d-P4):
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -127,7 +128,80 @@ def extract_first_error_line(text: str) -> str:
     return ""
 
 
-def compile_batch(rows, jobs: int):
+HOST_VERSION_FLAGS = {
+    "9.0.0.0": ("--target-api-version=9",),
+    "11.0.2.0": ("--target-api-version=11",),
+    "12.0.2.0": ("--target-api-version=12", "--target-api-sub-version=beta1"),
+    "12.0.6.0": ("--target-api-version=12", "--target-api-sub-version=beta3"),
+    "13.0.1.0": ("--target-api-version=18",),
+    "24.0.0.0": ("--target-api-version=24",),
+}
+
+
+def compile_batch_host(rows, jobs: int, host_cli: Path):
+    if not rows:
+        return {}
+    es2abc = (host_cli / "bin" / "es2abc").resolve()
+    lib_dir = (host_cli / "lib").resolve()
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+    def compile_one_host(row):
+        rel = row["abc"]
+        src = (GATE / "src" / f"{rel}.js").resolve()
+        out = (GATE / "abc" / rel).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.unlink(missing_ok=True)
+        ver_flags = list(HOST_VERSION_FLAGS.get(row["version"], ("--target-api-version=24",)))
+        profile = row["profile"]
+        if profile == "optimized":
+            prof_flags = ["--opt-level=2"]
+        elif profile == "debug-info":
+            prof_flags = ["--opt-level=0", "--debug-info"]
+        else:
+            prof_flags = ["--opt-level=0"]
+        mode = row.get("mode") or ("module" if row.get("module") else "script")
+        mode_flags = []
+        if mode == "module":
+            mode_flags.append("--module")
+        elif mode == "commonjs":
+            mode_flags.append("--commonjs")
+        cmd = [
+            str(es2abc),
+            *ver_flags,
+            *prof_flags,
+            "--extension=js",
+            *mode_flags,
+            f"--output={out}",
+            str(src),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and out.is_file():
+                return {"abc": rel, "compiled": True}
+            err_msg = (proc.stderr or proc.stdout or f"es2abc exit {proc.returncode}").strip()
+            return {"abc": rel, "compiled": False, "error": extract_first_error_line(err_msg)}
+        except Exception as exc:
+            return {"abc": rel, "compiled": False, "error": extract_first_error_line(str(exc))}
+
+    if jobs <= 1 or len(rows) <= 1:
+        raw_list = [compile_one_host(r) for r in rows]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            raw_list = list(pool.map(compile_one_host, rows))
+    return {item["abc"]: item for item in raw_list}
+
+
+def compile_batch(rows, jobs: int, host_cli: Path | None = None):
+    if host_cli is not None:
+        return compile_batch_host(rows, jobs, host_cli)
     if not rows:
         return {}
     label = f"abcd-dream-compile={os.getpid()}"
@@ -247,7 +321,18 @@ def main():
         default=1,
         help="deterministic every-Nth compare sampling",
     )
+    ap.add_argument(
+        "--host-cli",
+        type=Path,
+        default=None,
+        help="host-native dynamic ArkCompiler CLI root (`exports/abc-cli`) for zero-Docker execution",
+    )
     args = ap.parse_args()
+    host_cli = args.host_cli
+    if host_cli is None and os.environ.get("EREK_ABC_CLI_ROOT"):
+        host_cli = Path(os.environ["EREK_ABC_CLI_ROOT"])
+    if host_cli is not None:
+        host_cli = host_cli.resolve(strict=True)
     if args.gate_dir is not None:
         GATE = args.gate_dir.resolve()
     index = args.index.resolve() if args.index else MANIFEST
@@ -259,7 +344,7 @@ def main():
 
     # ── Step 2: recompile ────────────────────────────────────────────
     if not args.skip_compile:
-        compile_results = compile_batch(rows, args.jobs)
+        compile_results = compile_batch(rows, args.jobs, host_cli=host_cli)
         (GATE / "compile-results.json").write_text(
             json.dumps(compile_results, indent=1), encoding="utf-8"
         )
@@ -298,6 +383,8 @@ def main():
                 "--expect-divergences",
                 str(args.expect_divergences),
             ]
+        if host_cli is not None:
+            compare_cmd += ["--host-cli", str(host_cli)]
         for case in args.cases:
             compare_cmd += ["--case", case]
         proc = subprocess.run(compare_cmd, capture_output=True, text=True)

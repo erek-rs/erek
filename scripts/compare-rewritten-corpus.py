@@ -19,12 +19,14 @@ once, indexes the baked manifest once in memory, and fans out across
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tempfile
 
 # First `<Name>Error:` token — the error constructor name. Upstream's
 # test262 runner matches on exactly this (util_test262.py:163-166).
@@ -134,6 +136,89 @@ def _default_abc_image() -> str:
     raise RuntimeError(f"ARK_TEST_IMAGE unset and no image in {lock}")
 
 
+def run_batch_host(comparable, candidates: Path, jobs: int, host_cli: Path):
+    ark_disasm = (host_cli / "bin" / "ark_disasm").resolve()
+    ark_js_vm = (host_cli / "bin" / "ark_js_vm").resolve()
+    lib_dir = (host_cli / "lib").resolve()
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+    def run_host_vm(cand_path: Path):
+        try:
+            proc = subprocess.run(
+                ["bash", "-c", 'ulimit -s 8192 2>/dev/null || true; exec "$1" "$2"', "_", str(ark_js_vm), str(cand_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            return {
+                "exit_code": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "timeout": False,
+            }
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "exit_code": None,
+                "stdout": (exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                "stderr": (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
+                "timeout": True,
+            }
+
+    def run_one_host(entry):
+        kind, row, relative = entry
+        cand_path = candidates.joinpath(*relative.parts).resolve()
+        raw = cand_path.read_bytes()
+        if len(raw) < 60 or raw[:8] != b"PANDA\x00\x00\x00":
+            return {"mode": kind, "ok": False, "error": "bad header", "stderr": "invalid ABC magic"}
+        ver_str = f"{raw[12]}.{raw[13]}.{raw[14]}.{raw[15]}"
+        if kind == "recorded":
+            res = run_host_vm(cand_path)
+            return {"mode": "recorded", "ok": True, "result": res}
+        if ver_str != row["version"]:
+            return {
+                "mode": "baked",
+                "ok": False,
+                "result": {"error": "", "stderr": f"candidate ABC version {ver_str} != {row['version']}"},
+            }
+        with tempfile.TemporaryDirectory(prefix="ark-compare-") as tmp:
+            try:
+                dis = subprocess.run(
+                    [str(ark_disasm), str(cand_path), str(Path(tmp) / "candidate.pa")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "mode": "baked",
+                    "ok": False,
+                    "result": {"error": "timeout", "stderr": "ark_disasm timed out"},
+                }
+            if dis.returncode != 0:
+                return {
+                    "mode": "baked",
+                    "ok": False,
+                    "result": {"error": "", "stderr": dis.stderr or f"ark_disasm exit {dis.returncode}"},
+                }
+        res = run_host_vm(cand_path)
+        expected = row["runtime"]
+        res["matches"] = all(
+            res[k] == expected[k]
+            for k in ("exit_code", "stdout", "stderr", "timeout")
+        )
+        return {"mode": "baked", "ok": bool(res["matches"]), "result": res}
+
+    if jobs <= 1 or len(comparable) <= 1:
+        return [run_one_host(it) for it in comparable]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        return list(pool.map(run_one_host, comparable))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="exported index.jsonl")
@@ -185,7 +270,18 @@ def main():
         "must still be missing/failing, else the run fails (test262 P2 "
         "hard-error discipline)",
     )
+    parser.add_argument(
+        "--host-cli",
+        type=Path,
+        default=None,
+        help="host-native dynamic ArkCompiler CLI root (`exports/abc-cli`) for zero-Docker execution",
+    )
     args = parser.parse_args()
+    host_cli = args.host_cli
+    if host_cli is None and os.environ.get("EREK_ABC_CLI_ROOT"):
+        host_cli = Path(os.environ["EREK_ABC_CLI_ROOT"])
+    if host_cli is not None:
+        host_cli = host_cli.resolve(strict=True)
     if not args.image:
         args.image = _default_abc_image()
     if args.jobs < 1:
@@ -203,12 +299,15 @@ def main():
     if not rows:
         parser.error("no manifest rows selected")
 
-    image = subprocess.run(
-        ["docker", "image", "inspect", args.image, "--format", "{{.Id}}"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    if host_cli is not None:
+        image = f"host-cli:{host_cli.name}"
+    else:
+        image = subprocess.run(
+            ["docker", "image", "inspect", args.image, "--format", "{{.Id}}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
     results = []
     structural = 0
     comparable = []
@@ -240,66 +339,69 @@ def main():
     label = f"abcd-oracle={os.getpid()}"
 
     if comparable:
-        batch_input = json.dumps(
-            {
-                "jobs": args.jobs,
-                "items": [
-                    {
-                        "kind": kind,
-                        "rel": str(relative),
-                        "case": row["case"],
-                        "version": row["version"],
-                        "profile": row["profile"],
-                    }
-                    for kind, row, relative in comparable
-                ],
-            }
-        )
-        command = [
-            "docker",
-            "run",
-            "--rm",
-            "-i",
-            "--platform",
-            "linux/amd64",
-            "--network",
-            "none",
-            "--label",
-            label,
-            # Pin the stack ulimit to the VM's expected 8 MiB (GH runners'
-            # docker default is 16 MiB, which makes ark_js_vm warn on stderr).
-            "--ulimit",
-            "stack=8388608:8388608",
-            "-v",
-            f"{candidates}:/work:ro",
-            "--entrypoint",
-            "python3",
-            args.image,
-            "-c",
-            CONTAINER_BATCH_WORKER,
-        ]
-        try:
-            proc = subprocess.run(
-                command,
-                input=batch_input,
-                capture_output=True,
-                text=True,
-                timeout=max(300, len(comparable) * 5),
+        if host_cli is not None:
+            raw_outcomes = run_batch_host(comparable, candidates, args.jobs, host_cli)
+        else:
+            batch_input = json.dumps(
+                {
+                    "jobs": args.jobs,
+                    "items": [
+                        {
+                            "kind": kind,
+                            "rel": str(relative),
+                            "case": row["case"],
+                            "version": row["version"],
+                            "profile": row["profile"],
+                        }
+                        for kind, row, relative in comparable
+                    ],
+                }
             )
-            if proc.returncode != 0:
-                print(proc.stderr, file=sys.stderr)
-                raise RuntimeError(
-                    f"batch oracle container failed with exit code {proc.returncode}"
+            command = [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--platform",
+                "linux/amd64",
+                "--network",
+                "none",
+                "--label",
+                label,
+                # Pin the stack ulimit to the VM's expected 8 MiB (GH runners'
+                # docker default is 16 MiB, which makes ark_js_vm warn on stderr).
+                "--ulimit",
+                "stack=8388608:8388608",
+                "-v",
+                f"{candidates}:/work:ro",
+                "--entrypoint",
+                "python3",
+                args.image,
+                "-c",
+                CONTAINER_BATCH_WORKER,
+            ]
+            try:
+                proc = subprocess.run(
+                    command,
+                    input=batch_input,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(300, len(comparable) * 5),
                 )
-            raw_outcomes = json.loads(proc.stdout)
-        finally:
-            lingering = subprocess.run(
-                ["docker", "ps", "-aq", "--filter", f"label={label}"],
-                capture_output=True,
-                text=True,
-            ).stdout.split()
-            if lingering:
-                subprocess.run(["docker", "rm", "-f", *lingering], capture_output=True)
+                if proc.returncode != 0:
+                    print(proc.stderr, file=sys.stderr)
+                    raise RuntimeError(
+                        f"batch oracle container failed with exit code {proc.returncode}"
+                    )
+                raw_outcomes = json.loads(proc.stdout)
+            finally:
+                lingering = subprocess.run(
+                    ["docker", "ps", "-aq", "--filter", f"label={label}"],
+                    capture_output=True,
+                    text=True,
+                ).stdout.split()
+                if lingering:
+                    subprocess.run(["docker", "rm", "-f", *lingering], capture_output=True)
 
         for (kind, row, _relative), outcome in zip(comparable, raw_outcomes):
             if kind == "recorded":

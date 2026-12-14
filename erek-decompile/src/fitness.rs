@@ -286,7 +286,6 @@ pub fn elision_reason(op: &Op) -> Option<&'static str> {
         NotifyConcurrentResult { .. } => {
             "ArkTS @Concurrent result notification; the function's `return` carries the source value"
         }
-        EtsNullCheck { .. } => "ArkTS 1.2 non-null guard; implicit in typed reference access (#68)",
         EtsAsyncOp {
             kind: erek_ir::EtsAsyncKind::Dispatch,
             ..
@@ -816,11 +815,10 @@ mod tests {
             );
             let expect_elided = matches!(
                 inst.op,
-                Op::EtsNullCheck { .. }
-                    | Op::EtsAsyncOp {
-                        kind: EtsAsyncKind::Dispatch,
-                        ..
-                    }
+                Op::EtsAsyncOp {
+                    kind: EtsAsyncKind::Dispatch,
+                    ..
+                }
             );
             assert_eq!(
                 elision_reason(&inst.op).is_some(),
@@ -926,9 +924,6 @@ mod tests {
                 "{name} must not fall back at Stage A: {stat:?}"
             );
             match name {
-                "EtsNullCheck" => {
-                    assert_eq!(stat.get(Outcome::Elided), 1, "{name}: {stat:?}");
-                }
                 "EtsAsyncOp" => {
                     assert_eq!(stat.get(Outcome::Elided), 1, "{name}: {stat:?}");
                     assert_eq!(stat.get(Outcome::Plumbing), 4, "{name}: {stat:?}");

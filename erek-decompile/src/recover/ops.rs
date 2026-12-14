@@ -30,14 +30,13 @@ impl<'a> Recover<'a> {
         match op {
             Op::ThrowConstAssignment { name } => {
                 self.record(op, Outcome::Expressed);
-                let label = match &self.expr_of(*name) {
-                    Expr::Lit(Lit::String(s)) => format!(" '{s}'"),
-                    _ => String::new(),
+                let msg = match &self.expr_of(*name) {
+                    Expr::Lit(Lit::String(s)) if !s.is_empty() => {
+                        format!("Assignment to const variable {s}")
+                    }
+                    _ => "Assignment to constant variable.".to_string(),
                 };
-                out.push(Stmt::Throw(new_error(
-                    "TypeError",
-                    format!("Assignment to constant variable{label}."),
-                )));
+                out.push(Stmt::Throw(new_error("TypeError", msg)));
                 return;
             }
             Op::ThrowUndefinedIfHoleWithName { name, value }
@@ -232,7 +231,10 @@ impl<'a> Recover<'a> {
             // evidence (`...rest` reconstruction, N74-W4) even when the
             // rest array itself is unused (`function(...args) {}` —
             // `.length` still observes it).
-            if !op.effects().is_removable_if_unused() || matches!(op, Op::CopyRestArgs { .. }) {
+            if !op.effects().is_removable_if_unused()
+                || matches!(op, Op::CopyRestArgs { .. })
+                || self.is_unused_consumed_closure_or_class(op)
+            {
                 self.record(op, base_outcome(op));
                 let value = self.expr_for(iid, op);
                 out.push(Stmt::Expr(value));
@@ -295,13 +297,79 @@ impl<'a> Recover<'a> {
                 self.record(op, Outcome::Expressed);
                 out.push(Stmt::ScopePop);
             }
-            Op::CreatePrivateNames { names, .. } => {
+            Op::CreatePrivateNames { count, names } => {
                 self.record(op, Outcome::Expressed);
-                let names = lit_of(self.module, *names)
-                    .and_then(Lit::into_array)
-                    .map(|items| items.into_iter().filter_map(Lit::into_string).collect())
+                let method_entries: Vec<(FuncId, erek_ir::consts::LitMethodKind)> = self
+                    .module
+                    .consts
+                    .get(*names)
+                    .and_then(|c| match c {
+                        erek_ir::Const::ArrayLiteral(elems) => Some(
+                            elems
+                                .iter()
+                                .filter_map(|&ecid| match self.module.consts.get(ecid) {
+                                    Some(erek_ir::Const::MethodRef { func, kind }) => {
+                                        Some((*func, *kind))
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    })
                     .unwrap_or_default();
-                out.push(Stmt::PrivateNames { names });
+                if !method_entries.is_empty() {
+                    let mut cur_slot = *count;
+                    for (func, kind) in method_entries {
+                        let slot = cur_slot;
+                        cur_slot = cur_slot.saturating_add(1);
+                        if matches!(
+                            kind,
+                            erek_ir::consts::LitMethodKind::Method
+                                | erek_ir::consts::LitMethodKind::GeneratorMethod
+                                | erek_ir::consts::LitMethodKind::AsyncGeneratorMethod
+                        ) {
+                            let (var_name, eff_level, own) = self
+                                .scopes
+                                .create_private_slot(iid, slot)
+                                .cloned()
+                                .unwrap_or_else(|| (format!("v0_{slot}"), 0, false));
+                            let fn_kind = match kind {
+                                erek_ir::consts::LitMethodKind::GeneratorMethod => {
+                                    FunctionKind::Generator
+                                }
+                                erek_ir::consts::LitMethodKind::AsyncGeneratorMethod => {
+                                    FunctionKind::AsyncGenerator
+                                }
+                                _ => crate::recover::effective_kind(self.module, func),
+                            };
+                            let fn_name = self
+                                .module
+                                .func(func)
+                                .map(|fd| sym_str(self.module, fd.name))
+                                .unwrap_or_default();
+                            out.push(Stmt::LexStore {
+                                level: eff_level,
+                                slot,
+                                own,
+                                name: var_name,
+                                value: Expr::Closure {
+                                    kind: fn_kind,
+                                    name: fn_name,
+                                    body: func,
+                                    captures: Vec::new(),
+                                },
+                            });
+                        }
+                    }
+                    out.push(Stmt::PrivateNames { names: Vec::new() });
+                } else {
+                    let names = lit_of(self.module, *names)
+                        .and_then(Lit::into_array)
+                        .map(|items| items.into_iter().filter_map(Lit::into_string).collect())
+                        .unwrap_or_default();
+                    out.push(Stmt::PrivateNames { names });
+                }
             }
             Op::StoreProp {
                 object,
@@ -374,12 +442,17 @@ impl<'a> Recover<'a> {
                 length,
             } => {
                 self.record(op, Outcome::Plumbing);
-                out.push(Stmt::DefineMethod {
-                    object: self.expr_of(*object),
-                    name: sym_str(self.module, *name),
-                    func: self.expr_of(*func),
-                    length: *length,
-                });
+                if !self
+                    .inst_result(iid)
+                    .is_some_and(|r| self.has_live_users(r))
+                {
+                    out.push(Stmt::DefineMethod {
+                        object: self.expr_of(*object),
+                        name: sym_str(self.module, *name),
+                        func: self.expr_of(*func),
+                        length: *length,
+                    });
+                }
             }
             Op::DefineGetterSetterByValue {
                 obj,
@@ -494,11 +567,13 @@ impl<'a> Recover<'a> {
                 self.record(op, Outcome::Expressed);
                 let tolerant = matches!(op, Op::TryStoreGlobal { .. });
                 let lexical_record = matches!(op, Op::StoreGlobalRecord { .. });
+                let is_const = matches!(op, Op::StoreGlobalRecord { is_const: true, .. });
                 out.push(Stmt::GlobalStore {
                     name: sym_str(self.module, *name),
                     value: self.expr_of(*value),
                     tolerant,
                     lexical_record,
+                    is_const,
                 });
             }
             Op::StoreModuleVar { index, value } => {
@@ -562,6 +637,7 @@ impl<'a> Recover<'a> {
                         value,
                         tolerant: false,
                         lexical_record: false,
+                        is_const: false,
                     });
                 } else {
                     let owner = crate::static_folds::format_static_class_ty(self.module, *class);
@@ -613,6 +689,22 @@ impl<'a> Recover<'a> {
                     value,
                     own: false,
                 });
+            }
+            Op::EtsNullCheck { val } => {
+                if self.is_static_dialect {
+                    self.record(op, Outcome::Expressed);
+                    let expr = self.expr_of(*val);
+                    out.push(Stmt::Expr(Expr::NonNull {
+                        expr: Box::new(expr),
+                    }));
+                } else {
+                    self.record(op, Outcome::Fallback);
+                    out.push(Stmt::Fallback {
+                        op: op_name(op),
+                        note: fallback_note(op),
+                        loc,
+                    });
+                }
             }
             Op::ThrowDeleteSuperProperty => {
                 self.record(op, Outcome::Fallback);
@@ -901,23 +993,375 @@ impl<'a> Recover<'a> {
         self.expr_of(v)
     }
 
+    fn is_unused_consumed_closure_or_class(&self, op: &Op) -> bool {
+        if self.is_static_dialect {
+            return false;
+        }
+        let has_shape_methods = |shape: erek_ir::ConstId| -> bool {
+            let cache = match self.index {
+                Some(idx) => &idx.const_method_refs,
+                None => self
+                    .local_method_refs
+                    .get_or_init(|| crate::consts::ConstMethodRefCache::build(self.module)),
+            };
+            !cache.get(shape).is_empty()
+        };
+        match op {
+            Op::DefineFunc { .. } | Op::DefineClass(_) | Op::DefineSendableClass(_) => true,
+            Op::AllocObject { shape } => has_shape_methods(*shape),
+            Op::AllocClosure { func: start } | Op::Mov { src: start } => {
+                let mut cur = *start;
+                for _ in 0..=self.module.values.len() {
+                    if !self.inline.contains(&cur) {
+                        return false;
+                    }
+                    let Some(ValueDef::Inst(diid)) = self.module.value(cur).map(|v| v.def) else {
+                        return false;
+                    };
+                    let Some(dinst) = self.module.inst(diid) else {
+                        return false;
+                    };
+                    match &dinst.op {
+                        Op::DefineFunc { .. } | Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                            return true;
+                        }
+                        Op::AllocObject { shape } => return has_shape_methods(*shape),
+                        Op::AllocClosure { func: next } | Op::Mov { src: next } => cur = *next,
+                        _ => return false,
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn static_is_boolean_ty(&self, ty: &erek_ir::Ty) -> bool {
+        match ty {
+            erek_ir::Ty::Static(erek_ir::StaticTy::U1)
+            | erek_ir::Ty::DynPrim(erek_ir::DynPrim::Bool) => true,
+            erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)) => self
+                .module
+                .class(*cid)
+                .is_some_and(|c| sym_str(self.module, c.descriptor) == "Lstd/core/Boolean;"),
+            _ => false,
+        }
+    }
+
+    fn static_array_class_of(&self, arr: ValueId) -> Option<erek_ir::ClassId> {
+        let ca = chase_mov(self.module, arr);
+        let aval = self.module.value(ca)?;
+        if let erek_ir::Ty::Static(erek_ir::StaticTy::Reference(acid)) = aval.ty
+            && self
+                .module
+                .class(acid)
+                .is_some_and(|c| sym_str(self.module, c.descriptor).starts_with('['))
+        {
+            return Some(acid);
+        }
+        if let ValueDef::Inst(aiid) = aval.def
+            && let Some(ainst) = self.module.inst(aiid)
+        {
+            match &ainst.op {
+                Op::NewArray { array_class, .. } => return Some(*array_class),
+                Op::CheckCast { target, .. } => {
+                    if self
+                        .module
+                        .class(*target)
+                        .is_some_and(|c| sym_str(self.module, c.descriptor).starts_with('['))
+                    {
+                        return Some(*target);
+                    }
+                }
+                Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => {
+                    if let Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(acid))) = self
+                        .module
+                        .class(*class)
+                        .and_then(|c| c.fields.get(field.index()))
+                        .map(|f| &f.ty)
+                        && self
+                            .module
+                            .class(*acid)
+                            .is_some_and(|c| sym_str(self.module, c.descriptor).starts_with('['))
+                    {
+                        return Some(*acid);
+                    }
+                }
+                Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => {
+                    if let Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(acid))) = self
+                        .module
+                        .func(*callee)
+                        .and_then(|fd| fd.sig.as_ref())
+                        .and_then(|s| s.return_ty.as_ref())
+                        && self
+                            .module
+                            .class(*acid)
+                            .is_some_and(|c| sym_str(self.module, c.descriptor).starts_with('['))
+                    {
+                        return Some(*acid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn static_array_elem_narrow(&self, root_arr: ValueId) -> Option<erek_ir::StaticTy> {
+        use erek_ir::consts::{Const, TypedArrayTag};
+        let mut pending = vec![root_arr];
+        let mut visited: HashSet<ValueId> = HashSet::new();
+        let mut common: Option<erek_ir::StaticTy> = None;
+        while let Some(raw) = pending.pop() {
+            let ca = chase_mov(self.module, raw);
+            if !visited.insert(ca) {
+                continue;
+            }
+            let single = if let Some(acid) = self.static_array_class_of(ca)
+                && let Some(cls) = self.module.class(acid)
+            {
+                match sym_str(self.module, cls.descriptor).as_str() {
+                    "[Z" | "[Lstd/core/Boolean;" => Some(erek_ir::StaticTy::U1),
+                    "[C" | "[Lstd/core/Char;" => Some(erek_ir::StaticTy::U16),
+                    "[B" | "[Lstd/core/Byte;" => Some(erek_ir::StaticTy::I8),
+                    "[H" => Some(erek_ir::StaticTy::U8),
+                    "[S" | "[Lstd/core/Short;" => Some(erek_ir::StaticTy::I16),
+                    _ => None,
+                }
+            } else if let Some(ValueDef::Inst(aiid)) = self.module.value(ca).map(|v| v.def)
+                && let Some(ainst) = self.module.inst(aiid)
+            {
+                match &ainst.op {
+                    Op::AllocArray { shape: Some(cid) } => {
+                        let tag = match self.module.consts.get(*cid) {
+                            Some(Const::TypedArrayLiteral { tag, .. }) => Some(*tag),
+                            Some(Const::ArrayLiteral(outer)) if outer.len() == 1 => {
+                                match self.module.consts.get(outer[0]) {
+                                    Some(Const::TypedArrayLiteral { tag, .. }) => Some(*tag),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        match tag {
+                            Some(TypedArrayTag::U1) => Some(erek_ir::StaticTy::U1),
+                            Some(TypedArrayTag::U16) => Some(erek_ir::StaticTy::U16),
+                            Some(TypedArrayTag::I8) => Some(erek_ir::StaticTy::I8),
+                            Some(TypedArrayTag::U8) => Some(erek_ir::StaticTy::U8),
+                            Some(TypedArrayTag::I16) => Some(erek_ir::StaticTy::I16),
+                            _ => match self.module.consts.get(*cid) {
+                                Some(Const::ArrayLiteral(items))
+                                    if !items.is_empty()
+                                        && items.iter().all(|&ec| {
+                                            matches!(
+                                                self.module.consts.get(ec),
+                                                Some(Const::Bool(_))
+                                            )
+                                        }) =>
+                                {
+                                    Some(erek_ir::StaticTy::U1)
+                                }
+                                _ => None,
+                            },
+                        }
+                    }
+                    Op::Phi { entries } if !entries.is_empty() => {
+                        for &(_, ev) in entries {
+                            pending.push(ev);
+                        }
+                        continue;
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let ty = single?;
+            if let Some(prev) = common {
+                if prev != ty {
+                    return None;
+                }
+            } else {
+                common = Some(ty);
+            }
+        }
+        common
+    }
+
+    fn static_ref_class_of(&self, root: ValueId) -> Option<erek_ir::ClassId> {
+        let mut pending = vec![root];
+        let mut visited: HashSet<ValueId> = HashSet::new();
+        let mut common: Option<erek_ir::ClassId> = None;
+        while let Some(raw) = pending.pop() {
+            let cv = chase_mov(self.module, raw);
+            if !visited.insert(cv) {
+                continue;
+            }
+            if self.is_raw_null_undef_const(cv) {
+                continue;
+            }
+            let val = self.module.value(cv)?;
+            if let erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)) = val.ty {
+                if let Some(prev) = common {
+                    if prev != cid {
+                        return None;
+                    }
+                } else {
+                    common = Some(cid);
+                }
+                continue;
+            }
+            let ValueDef::Inst(diid) = val.def else {
+                return None;
+            };
+            let dinst = self.module.inst(diid)?;
+            let resolved = match &dinst.op {
+                Op::NewObject { class } | Op::CheckCast { target: class, .. } => Some(*class),
+                Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => self
+                    .module
+                    .class(*class)
+                    .and_then(|c| c.fields.get(field.index()))
+                    .and_then(|f| match f.ty {
+                        erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)) => Some(cid),
+                        _ => None,
+                    }),
+                Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => self
+                    .module
+                    .func(*callee)
+                    .and_then(|fd| fd.sig.as_ref())
+                    .and_then(|s| s.return_ty.as_ref())
+                    .and_then(|rt| match rt {
+                        erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)) => Some(*cid),
+                        _ => None,
+                    }),
+                Op::Phi { entries } if !entries.is_empty() => {
+                    for &(_, ev) in entries {
+                        pending.push(ev);
+                    }
+                    continue;
+                }
+                _ => None,
+            };
+            let cid = resolved?;
+            if let Some(prev) = common {
+                if prev != cid {
+                    return None;
+                }
+            } else {
+                common = Some(cid);
+            }
+        }
+        common
+    }
+
+    fn static_ets_load_by_name_is_bool(&self, obj: ValueId, field: erek_ir::Sym) -> bool {
+        let raw_f = sym_str(self.module, field);
+        let prop = raw_f.strip_prefix("%%property-").unwrap_or(&raw_f);
+        let prop_field = format!("%%property-{prop}");
+        let getter_name = format!("%%get-{prop}");
+        let class_matches_bool = |cls: &erek_ir::module::ClassData| -> Option<bool> {
+            for fld in &cls.fields {
+                let fnm = sym_str(self.module, fld.name);
+                if fnm == raw_f || fnm == prop || fnm == prop_field {
+                    return Some(self.static_is_boolean_ty(&fld.ty));
+                }
+            }
+            for &mfid in &cls.methods {
+                if let Some(fd) = self.module.func(mfid)
+                    && sym_str(self.module, fd.name) == getter_name
+                    && let Some(ret_ty) = fd.sig.as_ref().and_then(|s| s.return_ty.as_ref())
+                {
+                    return Some(self.static_is_boolean_ty(ret_ty));
+                }
+            }
+            None
+        };
+        if let Some(ocid) = self.static_ref_class_of(obj)
+            && let Some(ocls) = self.module.class(ocid)
+        {
+            let odesc = sym_str(self.module, ocls.descriptor);
+            if odesc != "Lstd/core/Object;" && !odesc.starts_with("{U") {
+                let mut work = vec![ocid];
+                let mut visited: HashSet<erek_ir::ClassId> = HashSet::new();
+                let mut saw_hier_bool = false;
+                while let Some(cur_cid) = work.pop() {
+                    if !visited.insert(cur_cid) {
+                        continue;
+                    }
+                    let Some(cur_cls) = self.module.class(cur_cid) else {
+                        continue;
+                    };
+                    if let Some(is_b) = class_matches_bool(cur_cls) {
+                        if !is_b {
+                            return false;
+                        }
+                        saw_hier_bool = true;
+                        continue;
+                    }
+                    if let Some(scid) = cur_cls.super_class {
+                        work.push(scid);
+                    }
+                    for &icid in &cur_cls.interfaces {
+                        work.push(icid);
+                    }
+                }
+                return saw_hier_bool;
+            }
+        }
+        let mut saw_bool = false;
+        for cls in &self.module.classes {
+            if cls.is_external() {
+                continue;
+            }
+            if let Some(is_b) = class_matches_bool(cls) {
+                if !is_b {
+                    return false;
+                }
+                saw_bool = true;
+            }
+        }
+        saw_bool
+    }
+
     pub(super) fn effective_static_val_ty(&self, v: ValueId) -> Option<erek_ir::Ty> {
         let cv = chase_mov(self.module, v);
         let val = self.module.value(cv)?;
-        if !self.is_static_dialect
-            || !matches!(
-                val.ty,
-                erek_ir::Ty::Static(erek_ir::StaticTy::I32)
-                    | erek_ir::Ty::Any
-                    | erek_ir::Ty::Unknown
-                    | erek_ir::Ty::Union(_)
-            )
+        if !self.is_static_dialect {
+            return Some(val.ty.clone());
+        }
+        if let ValueDef::Inst(diid) = val.def
+            && let Some(Op::LoadElem { arr, elem_ty, .. }) = self.module.inst(diid).map(|i| &i.op)
         {
+            if *elem_ty == erek_ir::StaticElemTy::U1 {
+                return Some(erek_ir::Ty::Static(erek_ir::StaticTy::U1));
+            }
+            if let Some(elem_s) = self.static_array_elem_narrow(*arr) {
+                return Some(erek_ir::Ty::Static(elem_s));
+            }
+        }
+        if !matches!(
+            val.ty,
+            erek_ir::Ty::Static(erek_ir::StaticTy::I32)
+                | erek_ir::Ty::Any
+                | erek_ir::Ty::Unknown
+                | erek_ir::Ty::Union(_)
+        ) {
             return Some(val.ty.clone());
         }
         let direct_narrow = |vid: ValueId| -> Option<erek_ir::StaticTy> {
             let v2 = chase_mov(self.module, vid);
             let val2 = self.module.value(v2)?;
+            if let ValueDef::Inst(diid) = val2.def
+                && let Some(Op::LoadElem { arr, elem_ty, .. }) =
+                    self.module.inst(diid).map(|i| &i.op)
+            {
+                if *elem_ty == erek_ir::StaticElemTy::U1 {
+                    return Some(erek_ir::StaticTy::U1);
+                }
+                if let Some(elem_s) = self.static_array_elem_narrow(*arr) {
+                    return Some(elem_s);
+                }
+            }
             if let erek_ir::Ty::Static(
                 s @ (erek_ir::StaticTy::U1
                 | erek_ir::StaticTy::U16
@@ -928,21 +1372,30 @@ impl<'a> Recover<'a> {
             {
                 return Some(s);
             }
+            if self.static_is_boolean_ty(&val2.ty) {
+                return Some(erek_ir::StaticTy::U1);
+            }
             if let ValueDef::Inst(diid) = val2.def
                 && let Some(dinst) = self.module.inst(diid)
             {
                 match &dinst.op {
                     Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => {
                         if let Some(fd) = self.module.func(*callee) {
-                            if let Some(erek_ir::Ty::Static(
-                                s @ (erek_ir::StaticTy::U1
-                                | erek_ir::StaticTy::U16
-                                | erek_ir::StaticTy::I8
-                                | erek_ir::StaticTy::U8
-                                | erek_ir::StaticTy::I16),
-                            )) = fd.sig.as_ref().and_then(|sig| sig.return_ty.as_ref())
+                            if let Some(ret_ty) =
+                                fd.sig.as_ref().and_then(|sig| sig.return_ty.as_ref())
                             {
-                                return Some(*s);
+                                if self.static_is_boolean_ty(ret_ty) {
+                                    return Some(erek_ir::StaticTy::U1);
+                                }
+                                if let erek_ir::Ty::Static(
+                                    s @ (erek_ir::StaticTy::U16
+                                    | erek_ir::StaticTy::I8
+                                    | erek_ir::StaticTy::U8
+                                    | erek_ir::StaticTy::I16),
+                                ) = ret_ty
+                                {
+                                    return Some(*s);
+                                }
                             }
                             let mn = sym_str(self.module, fd.name);
                             match mn.as_str() {
@@ -955,20 +1408,30 @@ impl<'a> Recover<'a> {
                         }
                     }
                     Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => {
-                        if let Some(erek_ir::Ty::Static(
-                            s @ (erek_ir::StaticTy::U1
-                            | erek_ir::StaticTy::U16
-                            | erek_ir::StaticTy::I8
-                            | erek_ir::StaticTy::U8
-                            | erek_ir::StaticTy::I16),
-                        )) = self
+                        if let Some(fty) = self
                             .module
                             .class(*class)
                             .and_then(|c| c.fields.get(field.index()))
                             .map(|f| &f.ty)
                         {
-                            return Some(*s);
+                            if self.static_is_boolean_ty(fty) {
+                                return Some(erek_ir::StaticTy::U1);
+                            }
+                            if let erek_ir::Ty::Static(
+                                s @ (erek_ir::StaticTy::U16
+                                | erek_ir::StaticTy::I8
+                                | erek_ir::StaticTy::U8
+                                | erek_ir::StaticTy::I16),
+                            ) = fty
+                            {
+                                return Some(*s);
+                            }
                         }
+                    }
+                    Op::EtsLoadByName { obj, field }
+                        if self.static_ets_load_by_name_is_bool(*obj, *field) =>
+                    {
+                        return Some(erek_ir::StaticTy::U1);
                     }
                     Op::StaticCompare { .. }
                     | Op::Compare { .. }
@@ -1150,13 +1613,23 @@ impl<'a> Recover<'a> {
         let eff_ty = self.effective_static_val_ty(v);
         match target {
             U1 => {
-                if matches!(
+                let is_boxed_bool = matches!(
                     eff_ty,
-                    Some(
-                        erek_ir::Ty::Static(erek_ir::StaticTy::U1)
-                            | erek_ir::Ty::DynPrim(erek_ir::DynPrim::Bool)
+                    Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)))
+                        if self.module.class(cid).is_some_and(|c| {
+                            sym_str(self.module, c.descriptor) == "Lstd/core/Boolean;"
+                        })
+                );
+                if is_boxed_bool
+                    || matches!(
+                        eff_ty,
+                        Some(
+                            erek_ir::Ty::Static(erek_ir::StaticTy::U1)
+                                | erek_ir::Ty::DynPrim(erek_ir::DynPrim::Bool)
+                        )
                     )
-                ) {
+                    || self.is_u1_bool_value(v)
+                {
                     steps.push(RecStep::Val(v));
                     return;
                 }
@@ -1285,11 +1758,15 @@ impl<'a> Recover<'a> {
                                     continue;
                                 }
                                 if func_idx == Some(i) {
-                                    vals.push(Expr::Fallback {
-                                        op: "Param(funcobj)",
-                                        note: "the hidden function-object slot has no JS surface form",
-                                        operands: vec![],
-                                    });
+                                    if let Some(self_ident) = self.resolvable_funcobj_ident() {
+                                        vals.push(Expr::SelfFunction(self_ident));
+                                    } else {
+                                        vals.push(Expr::Fallback {
+                                            op: "Param(funcobj)",
+                                            note: "the hidden function-object slot has no JS surface form",
+                                            operands: vec![],
+                                        });
+                                    }
                                     continue;
                                 }
                             }
@@ -1679,11 +2156,15 @@ impl<'a> Recover<'a> {
                     Op::LoadNewTarget => vals.push(Expr::NewTarget),
                     Op::LoadGlobalObject => vals.push(Expr::GlobalThis),
                     Op::LoadFunction => {
-                        let name = self
+                        let raw = self
                             .module
                             .func(self.func)
                             .map(|f| sym_str(self.module, f.name))
                             .unwrap_or_default();
+                        let name = match crate::legalize::unmangle_es2abc_name(&raw) {
+                            Some(s) if !s.is_empty() => s.to_string(),
+                            _ => raw,
+                        };
                         vals.push(Expr::SelfFunction(name));
                     }
                     Op::GetUnmappedArgs => vals.push(Expr::Arguments),
@@ -1726,6 +2207,24 @@ impl<'a> Recover<'a> {
                     Op::StaticBinary {
                         op: bop, lhs, rhs, ..
                     } => {
+                        if *bop == erek_ir::StaticBinOp::BitXor {
+                            if self.is_u1_bool_value(*lhs) && self.const_int64_of(*rhs) == Some(1) {
+                                steps.push(RecStep::BuildUnary(erek_ir::op::UnOp::LogicalNot));
+                                steps.push(RecStep::Val(*lhs));
+                                continue;
+                            }
+                            if self.is_u1_bool_value(*rhs) && self.const_int64_of(*lhs) == Some(1) {
+                                steps.push(RecStep::BuildUnary(erek_ir::op::UnOp::LogicalNot));
+                                steps.push(RecStep::Val(*rhs));
+                                continue;
+                            }
+                            if self.is_u1_bool_value(*lhs) && self.is_u1_bool_value(*rhs) {
+                                steps.push(RecStep::BuildCompare(CmpOp::NotEq));
+                                steps.push(RecStep::Val(*rhs));
+                                steps.push(RecStep::Val(*lhs));
+                                continue;
+                            }
+                        }
                         if let Some(mapped) = map_static_bin_op(*bop) {
                             steps.push(RecStep::BuildBinary(mapped));
                             steps.push(RecStep::Val(*rhs));
@@ -1792,7 +2291,16 @@ impl<'a> Recover<'a> {
                                 ) => Some(64u8),
                                 _ => None,
                             };
-                            steps.push(RecStep::BuildCompare(map_static_cmp_op(*cop)));
+                            let mapped_cmp = match (*cop, *ty) {
+                                (erek_ir::StaticCmpOp::Eq, erek_ir::StaticCmpTy::Ref) => {
+                                    CmpOp::StrictEq
+                                }
+                                (erek_ir::StaticCmpOp::Ne, erek_ir::StaticCmpTy::Ref) => {
+                                    CmpOp::StrictNotEq
+                                }
+                                _ => map_static_cmp_op(*cop),
+                            };
+                            steps.push(RecStep::BuildCompare(mapped_cmp));
                             if let Some(bw) = unsigned_bw {
                                 self.push_unsigned_cmp_val_steps(*rhs, *lhs, bw, &mut steps);
                                 self.push_unsigned_cmp_val_steps(*lhs, *rhs, bw, &mut steps);
@@ -1976,6 +2484,10 @@ impl<'a> Recover<'a> {
                     }
                     Op::EtsIsNullValue { val } => {
                         steps.push(RecStep::BuildEtsIsNullValue);
+                        steps.push(RecStep::Val(*val));
+                    }
+                    Op::EtsNullCheck { val } if self.is_static_dialect => {
+                        steps.push(RecStep::BuildNonNull);
                         steps.push(RecStep::Val(*val));
                     }
                     Op::EtsAsyncOp { kind, arg } => match arg {
@@ -2296,8 +2808,15 @@ impl<'a> Recover<'a> {
                     ));
                 }
                 RecStep::BuildTypeAs(ty) => {
-                    let expr = Box::new(pop_expr(&mut vals));
-                    vals.push(Expr::TypeAs { expr, ty });
+                    let inner = pop_expr(&mut vals);
+                    if matches!(&inner, Expr::TypeAs { ty: inner_ty, .. } if inner_ty == &ty) {
+                        vals.push(inner);
+                    } else {
+                        vals.push(Expr::TypeAs {
+                            expr: Box::new(inner),
+                            ty,
+                        });
+                    }
                 }
                 RecStep::BuildNonNull => {
                     let expr = Box::new(pop_expr(&mut vals));
@@ -2426,6 +2945,21 @@ impl<'a> Recover<'a> {
                     }
                     Op::GetModuleNamespace { index } => Some(self.module_namespace_name(*index)),
                     Op::GetLexVar { .. } => self.scopes.name_of(*iid).map(str::to_string),
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                        match op_name_hint(self.module, &inst.op) {
+                            Some(unmangled)
+                                if self.legal.is_taken(&sanitize(&unmangled))
+                                    && self.module.func(cls.ctor).is_some_and(|fd| {
+                                        sym_str(self.module, fd.name).starts_with("#~@")
+                                    }) =>
+                            {
+                                self.module
+                                    .func(cls.ctor)
+                                    .map(|fd| sym_str(self.module, fd.name))
+                            }
+                            other => other,
+                        }
+                    }
                     other => op_name_hint(self.module, other),
                 };
             }
@@ -2471,7 +3005,12 @@ impl<'a> Recover<'a> {
                     let name = self
                         .module
                         .func(*fid)
-                        .map(|f| sym_str(self.module, f.name))
+                        .map(|f| {
+                            let raw = sym_str(self.module, f.name);
+                            crate::legalize::unmangle_es2abc_name(&raw)
+                                .map(str::to_string)
+                                .unwrap_or(raw)
+                        })
                         .unwrap_or_else(|| format!("m${}", fid.index()));
                     // Bug A: body evidence over the metadata gap.
                     let kind = effective_kind(self.module, *fid);
@@ -2604,7 +3143,12 @@ impl<'a> Recover<'a> {
         let name = self
             .module
             .func(body)
-            .map(|f| sym_str(self.module, f.name))
+            .map(|f| {
+                let raw = sym_str(self.module, f.name);
+                crate::legalize::unmangle_es2abc_name(&raw)
+                    .map(str::to_string)
+                    .unwrap_or(raw)
+            })
             .unwrap_or_else(|| format!("<fn#{}>", body.index()));
         let kind = effective_kind(self.module, body);
         let cap_names: Vec<String> = captures
@@ -2640,7 +3184,12 @@ impl<'a> Recover<'a> {
         let name = self
             .module
             .func(ctor)
-            .map(|f| sym_str(self.module, f.name))
+            .map(|f| {
+                let raw = sym_str(self.module, f.name);
+                crate::legalize::unmangle_es2abc_name(&raw)
+                    .map(str::to_string)
+                    .unwrap_or(raw)
+            })
             .unwrap_or_else(|| format!("<fn#{}>", ctor.index()));
         let suppress = heritage.is_some_and(|h| provably_hole(self.module, h));
         match heritage {
@@ -3186,31 +3735,65 @@ impl<'a> Recover<'a> {
         }
     }
 
-    fn is_u1_bool_value(&self, v: ValueId) -> bool {
-        let v = chase_mov(self.module, v);
-        let Some(val) = self.module.value(v) else {
-            return false;
-        };
-        if matches!(
-            val.ty,
-            erek_ir::Ty::Static(erek_ir::StaticTy::U1)
-                | erek_ir::Ty::DynPrim(erek_ir::DynPrim::Bool)
-        ) {
-            return true;
-        }
-        if let ValueDef::Inst(iid) = val.def
-            && let Some(inst) = self.module.inst(iid)
-        {
-            return matches!(
-                inst.op,
+    fn is_u1_bool_value(&self, root: ValueId) -> bool {
+        // Iterative worklist proving every operand obligation in `pending` is `U1` / `Boolean`.
+        let mut pending: Vec<ValueId> = vec![root];
+        let mut visited: HashSet<ValueId> = HashSet::new();
+        while let Some(raw_v) = pending.pop() {
+            let v = chase_mov(self.module, raw_v);
+            if !visited.insert(v) {
+                continue;
+            }
+            let Some(val) = self.module.value(v) else {
+                return false;
+            };
+            if self.static_is_boolean_ty(&val.ty)
+                || self
+                    .effective_static_val_ty(v)
+                    .as_ref()
+                    .is_some_and(|t| self.static_is_boolean_ty(t))
+            {
+                continue;
+            }
+            let ValueDef::Inst(iid) = val.def else {
+                return false;
+            };
+            let Some(inst) = self.module.inst(iid) else {
+                return false;
+            };
+            match &inst.op {
+                Op::StaticBinary {
+                    op:
+                        bop @ (erek_ir::StaticBinOp::BitXor
+                        | erek_ir::StaticBinOp::BitOr
+                        | erek_ir::StaticBinOp::BitAnd),
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if *bop == erek_ir::StaticBinOp::BitXor
+                        && matches!(self.const_int64_of(*rhs), Some(0 | 1))
+                    {
+                        pending.push(*lhs);
+                    } else if *bop == erek_ir::StaticBinOp::BitXor
+                        && matches!(self.const_int64_of(*lhs), Some(0 | 1))
+                    {
+                        pending.push(*rhs);
+                    } else {
+                        pending.push(*lhs);
+                        pending.push(*rhs);
+                    }
+                }
                 Op::StaticCompare { .. }
-                    | Op::StaticInstanceOf { .. }
-                    | Op::EtsEquals { .. }
-                    | Op::EtsIsTrue { .. }
-                    | Op::EtsIsNullValue { .. }
-            );
+                | Op::Compare { .. }
+                | Op::StaticInstanceOf { .. }
+                | Op::EtsEquals { .. }
+                | Op::EtsIsTrue { .. }
+                | Op::EtsIsNullValue { .. } => {}
+                _ => return false,
+            }
         }
-        false
+        true
     }
 
     fn const_int64_of(&self, v: ValueId) -> Option<i64> {
@@ -3628,6 +4211,7 @@ impl<'a> Recover<'a> {
                                         value,
                                         tolerant: false,
                                         lexical_record: false,
+                                        is_const: false,
                                     });
                                 } else {
                                     let owner = crate::static_folds::format_static_class_ty(
@@ -3708,44 +4292,26 @@ impl<'a> Recover<'a> {
                 if self.module.inst(diid).is_some_and(|i| matches!(i.op, Op::NewObject { .. } | Op::NewArray { .. }))
         );
 
-        if same_ref_class {
-            if non_null && !proven_fresh_alloc {
-                steps.push(RecStep::BuildNonNull);
-            }
-            steps.push(RecStep::Val(val));
-            return;
-        }
-
-        if let Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(src_cid))) = val_ty
-            && is_static_subtype_of(self.module, *src_cid, target)
-        {
-            if non_null && !proven_fresh_alloc {
-                steps.push(RecStep::BuildNonNull);
-            }
-            steps.push(RecStep::Val(val));
-            return;
-        }
-
-        if target_desc == "Lstd/core/Object;" {
-            if non_null {
-                if !proven_fresh_alloc {
-                    steps.push(RecStep::BuildNonNull);
-                }
-                steps.push(RecStep::Val(val));
-                return;
-            }
-            if matches!(
+        let is_subtype_or_same = same_ref_class
+            || matches!(
                 val_ty,
-                Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(_)))
-            ) {
-                steps.push(RecStep::Val(val));
-                return;
-            }
+                Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(src_cid)))
+                    if is_static_subtype_of(self.module, *src_cid, target)
+            )
+            || (target_desc == "Lstd/core/Object;"
+                && matches!(
+                    val_ty,
+                    Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(_)))
+                ));
+
+        if is_subtype_or_same && (!non_null || proven_fresh_alloc) {
+            steps.push(RecStep::Val(val));
+            return;
         }
 
         let mut ty_s = crate::static_folds::format_static_class_ty(self.module, target);
         if !non_null
-            && !matches!(ty_s.as_str(), "Any" | "null" | "undefined" | "void")
+            && !matches!(ty_s.as_str(), "Any" | "undefined" | "void")
             && !ty_s.contains("undefined")
             && self.val_may_be_static_undefined(val)
         {
@@ -3760,7 +4326,22 @@ impl<'a> Recover<'a> {
     }
 
     fn val_may_be_static_undefined(&self, v: ValueId) -> bool {
-        let cv = chase_mov(self.module, v);
+        let mut cv = chase_mov(self.module, v);
+        for _ in 0..=self.module.values.len() {
+            if let Some(val) = self.module.value(cv)
+                && let ValueDef::Inst(ciid) = val.def
+                && let Some(cinst) = self.module.inst(ciid)
+                && let Op::CheckCast {
+                    val: inner,
+                    non_null: false,
+                    ..
+                } = cinst.op
+            {
+                cv = chase_mov(self.module, inner);
+                continue;
+            }
+            break;
+        }
         if self.is_raw_null_undef_const(cv) {
             return true;
         }
@@ -3776,9 +4357,24 @@ impl<'a> Recover<'a> {
                     return false;
                 };
                 match &dinst.op {
-                    Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => self
+                    Op::CallStatic { callee, .. } => self
                         .static_lambdas()
                         .is_some_and(|r| r.optional_undef_returns.contains(callee)),
+                    Op::CallVirt {
+                        callee, receiver, ..
+                    } => self.static_lambdas().is_some_and(|r| {
+                        if r.optional_undef_returns.contains(callee) {
+                            return true;
+                        }
+                        let rc = chase_mov(self.module, *receiver);
+                        matches!(
+                            self.module.value(rc).map(|rv| &rv.ty),
+                            Some(erek_ir::Ty::Static(erek_ir::StaticTy::Reference(rcid)))
+                                if r.plan_of(*rcid).is_some_and(|p| {
+                                    r.optional_undef_returns.contains(&p.body_func)
+                                })
+                        )
+                    }),
                     Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => {
                         self.static_lambdas()
                             .is_some_and(|r| r.optional_undef_fields.contains(&(*class, *field)))
@@ -3917,6 +4513,9 @@ impl<'a> Recover<'a> {
             let spread_last = self.is_static_varargs_call(callee, args.len());
             let callee_expr = if owner_desc == "Lstd/core/Array;" && mname == "create" {
                 Box::new(Expr::Ident("Array.create<Any>".to_string()))
+            } else if mname == "$_invoke" {
+                let owner = static_call_owner_name(self.module, owner_cid, &owner_desc);
+                Box::new(Expr::Ident(owner))
             } else {
                 let owner = static_call_owner_name(self.module, owner_cid, &owner_desc);
                 let clean_m = sanitize(&mname);
@@ -4086,6 +4685,8 @@ impl<'a> Recover<'a> {
             steps.push(RecStep::Val(receiver));
             return;
         }
+        let spread_last =
+            callee.is_some_and(|c| self.is_static_varargs_call(c, 1 + eff_args.len()));
         let m_s = sanitize(mname);
         steps.push(RecStep::BuildStaticMemberCall {
             dot_legal: is_legal_ident(&m_s),
@@ -4093,6 +4694,9 @@ impl<'a> Recover<'a> {
             arg_count: eff_args.len(),
         });
         for (i, &a) in eff_args.iter().enumerate().rev() {
+            if spread_last && i + 1 == eff_args.len() {
+                steps.push(RecStep::WrapTopAsSpread);
+            }
             let expected = callee.and_then(|c| self.callee_param_ty(c, 1 + i));
             self.push_val_expected_ty(a, expected.as_ref(), steps);
         }
@@ -4183,7 +4787,15 @@ impl<'a> Recover<'a> {
             };
             elems.push(crate::expr::ArrayElem::Item(elem_expr));
         }
-        Expr::ArrayBuild { elements: elems }
+        let arr_expr = Expr::ArrayBuild { elements: elems };
+        if tag == Some(TypedArrayTag::String) {
+            Expr::TypeAs {
+                expr: Box::new(arr_expr),
+                ty: "FixedArray<string>".to_string(),
+            }
+        } else {
+            arr_expr
+        }
     }
 
     fn peel_nullable_checkcast_for_undef_pair(
@@ -4250,6 +4862,21 @@ impl<'a> Recover<'a> {
                 {
                     return true;
                 }
+            }
+        }
+        if !is_static
+            && matches!(mname.as_str(), "log" | "info" | "warn" | "error" | "debug")
+            && let Some(cls) = self.module.class(cfd.class_id)
+            && sym_str(self.module, cls.descriptor) == "Lstd/core/Console;"
+            && let Some(last_ty) = cfd.sig.as_ref().and_then(|s| s.param_tys.last())
+            && let erek_ir::Ty::Static(erek_ir::StaticTy::Reference(last_cid)) = last_ty
+            && let Some(last_cls) = self.module.class(*last_cid)
+        {
+            let last_desc = sym_str(self.module, last_cls.descriptor);
+            if matches!(last_desc.as_str(), "Lstd/core/Array;" | "Lescompat/Array;")
+                || last_desc.starts_with('[')
+            {
+                return true;
             }
         }
         false

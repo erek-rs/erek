@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::annotation::{AnnotationElem, AnnotationValue};
 use crate::code::{CatchBlock, TryBlock};
@@ -90,6 +90,12 @@ pub(crate) fn parse_static_file(text: &[u8], version: Version) -> Result<File, P
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
+enum RecordScalarTok {
+    Quoted(StringId),
+    Unquoted(Vec<u8>),
+}
+
+#[derive(Clone)]
 enum StagedLitItem {
     Ready(LiteralValue),
     MethodRef {
@@ -99,6 +105,12 @@ enum StagedLitItem {
     },
     ArrayRef {
         key: Vec<u8>,
+        line: usize,
+    },
+    RecordScalar {
+        record_mangled: Vec<u8>,
+        tok: RecordScalarTok,
+        stream_hex: bool,
         line: usize,
     },
 }
@@ -146,10 +158,20 @@ struct RawParsedAnn {
 #[derive(Clone)]
 enum StagedAnnScalar {
     Ready(AnnotationValue),
-    MethodSig { sig: Vec<u8>, line: usize },
-    EnumField { full_field: Vec<u8>, line: usize },
+    MethodSig {
+        sig: Vec<u8>,
+        has_static_mod: bool,
+        line: usize,
+    },
+    EnumField {
+        full_field: Vec<u8>,
+        line: usize,
+    },
     ChildAnn(usize),
-    LitArrayKey { key: Vec<u8>, line: usize },
+    LitArrayKey {
+        key: Vec<u8>,
+        line: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -198,6 +220,7 @@ enum StagedEntityTarget {
     Field {
         owner_desc: StringId,
         field_name: StringId,
+        is_static_op: bool,
         line: usize,
     },
     Method {
@@ -558,13 +581,24 @@ impl StaticPaParser {
                             String::from_utf8_lossy(len_tok)
                         ),
                     })?;
-                let val = self.parse_homogeneous_array_body(
-                    elem_ty,
-                    declared_len,
-                    &body_lines,
-                    start_line,
-                )?;
-                vec![StagedLitItem::Ready(val)]
+                if is_homogeneous_array_elem_type(elem_ty)
+                    || static_prim_mangled_code(elem_ty).is_some()
+                {
+                    let val = self.parse_homogeneous_array_body(
+                        elem_ty,
+                        declared_len,
+                        &body_lines,
+                        start_line,
+                    )?;
+                    vec![StagedLitItem::Ready(val)]
+                } else {
+                    self.parse_record_ref_homogeneous_array_body(
+                        elem_ty,
+                        declared_len,
+                        &body_lines,
+                        start_line,
+                    )?
+                }
             }
             _ => {
                 return Err(ParseError {
@@ -739,6 +773,92 @@ impl StaticPaParser {
                 ),
             }),
         }
+    }
+
+    fn parse_record_ref_homogeneous_array_body(
+        &mut self,
+        elem_ty: &[u8],
+        declared_len: usize,
+        body_lines: &[(usize, Vec<u8>)],
+        header_line: usize,
+    ) -> Result<Vec<StagedLitItem>, ParseError> {
+        let record_mangled = mangle_static_record_name(elem_ty, header_line)?;
+        let mut flat = Vec::new();
+        for (i, (_, lbytes)) in body_lines.iter().enumerate() {
+            if i > 0 {
+                flat.push(b' ');
+            }
+            flat.extend_from_slice(lbytes);
+        }
+        let body = trim_ascii(&flat);
+        if body.starts_with(b"\"") {
+            let raw_strs = extract_quoted_string_sequence(body, declared_len, header_line)?;
+            if raw_strs.len() != declared_len {
+                return Err(ParseError {
+                    line: header_line,
+                    message: format!(
+                        "`.array` declared {declared_len} elements of `{}`, found {}",
+                        String::from_utf8_lossy(elem_ty),
+                        raw_strs.len()
+                    ),
+                });
+            }
+            let mut out = Vec::with_capacity(declared_len);
+            for s in raw_strs {
+                let sid = self.intern_bytes(&s);
+                out.push(StagedLitItem::RecordScalar {
+                    record_mangled: record_mangled.clone(),
+                    tok: RecordScalarTok::Quoted(sid),
+                    stream_hex: false,
+                    line: header_line,
+                });
+            }
+            return Ok(out);
+        }
+
+        let toks: Vec<&[u8]> = body
+            .split(|b: &u8| b.is_ascii_whitespace() || *b == b',')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if toks.len() != declared_len {
+            return Err(ParseError {
+                line: header_line,
+                message: format!(
+                    "`.array` declared {declared_len} elements of `{}`, found {}",
+                    String::from_utf8_lossy(elem_ty),
+                    toks.len()
+                ),
+            });
+        }
+        // Top-level `.array` blocks never inherit `.record` sticky-hex stream state.
+        self.parse_record_ref_array_items(elem_ty, &toks, false, header_line)
+    }
+
+    fn parse_record_ref_array_items(
+        &mut self,
+        elem_ty: &[u8],
+        parts: &[&[u8]],
+        stream_hex: bool,
+        line: usize,
+    ) -> Result<Vec<StagedLitItem>, ParseError> {
+        let record_mangled = mangle_static_record_name(elem_ty, line)?;
+        let mut out = Vec::with_capacity(parts.len());
+        for &raw_p in parts {
+            let p = trim_ascii(raw_p);
+            let tok = if p.starts_with(b"\"") {
+                let s = unescape_outer_quoted_string(p, line)?;
+                RecordScalarTok::Quoted(self.intern_bytes(&s))
+            } else {
+                RecordScalarTok::Unquoted(p.to_vec())
+            };
+            out.push(StagedLitItem::RecordScalar {
+                record_mangled: record_mangled.clone(),
+                tok,
+                stream_hex,
+                line,
+            });
+        }
+        Ok(out)
     }
 
     fn parse_tagged_array_body(
@@ -971,6 +1091,7 @@ impl StaticPaParser {
 
         let mut idx = start_idx + 1;
         let mut closed = false;
+        let mut field_stream_hex = false;
         while idx < raw_lines.len() {
             let lno = idx + 1;
             let clean = trim_ascii(strip_comment_outside_quotes(raw_lines[idx]));
@@ -982,7 +1103,8 @@ impl StaticPaParser {
                 closed = true;
                 break;
             }
-            let fld = self.parse_record_field_line(clean, is_external, lno)?;
+            let fld =
+                self.parse_record_field_line(clean, is_external, &mut field_stream_hex, lno)?;
             if let Some(cls) = self.classes.get_mut(&desc_sid) {
                 cls.fields.push(fld);
             }
@@ -1004,6 +1126,7 @@ impl StaticPaParser {
         &mut self,
         line_bytes: &[u8],
         owner_is_external: bool,
+        field_stream_hex: &mut bool,
         line: usize,
     ) -> Result<StagedField, ParseError> {
         let (ty_tok, after_ty) = split_type_or_name_prefix(line_bytes, line)?;
@@ -1088,7 +1211,13 @@ impl StaticPaParser {
 
         let init = match val_opt {
             None => None,
-            Some(vbytes) => Some(self.parse_field_init_value(&field_type, ty_tok, vbytes, line)?),
+            Some(vbytes) => Some(self.parse_field_init_value(
+                &field_type,
+                ty_tok,
+                vbytes,
+                field_stream_hex,
+                line,
+            )?),
         };
 
         Ok(StagedField {
@@ -1106,6 +1235,7 @@ impl StaticPaParser {
         field_type: &Type,
         ty_tok: &[u8],
         vbytes: &[u8],
+        field_stream_hex: &mut bool,
         line: usize,
     ) -> Result<StagedFieldInit, ParseError> {
         let val = trim_ascii(vbytes);
@@ -1115,10 +1245,12 @@ impl StaticPaParser {
                 Ok(StagedFieldInit::Ready(FieldValue::I32(i32::from(b))))
             }
             Type::I8 => {
+                *field_stream_hex = true;
                 let n = parse_signed_or_hex_i64(val, 32, line)? as i8;
                 Ok(StagedFieldInit::Ready(FieldValue::I32(i32::from(n))))
             }
             Type::U8 => {
+                *field_stream_hex = true;
                 let n = parse_signed_or_hex_i64(val, 32, line)? as u8;
                 Ok(StagedFieldInit::Ready(FieldValue::I32(i32::from(n))))
             }
@@ -1131,10 +1263,11 @@ impl StaticPaParser {
                 Ok(StagedFieldInit::Ready(FieldValue::I32(i32::from(n))))
             }
             Type::I32 | Type::Tagged => {
-                let n = parse_i32_or_u32_bits(val, line)? as i32;
+                let n = parse_i32_or_u32_bits_with_hex_mode(val, *field_stream_hex, line)? as i32;
                 Ok(StagedFieldInit::Ready(FieldValue::I32(n)))
             }
             Type::U32 => {
+                *field_stream_hex = true;
                 let n = parse_i32_or_u32_bits(val, line)? as i32;
                 Ok(StagedFieldInit::Ready(FieldValue::I32(n)))
             }
@@ -1157,7 +1290,8 @@ impl StaticPaParser {
                     return Ok(StagedFieldInit::Ready(FieldValue::String(sid)));
                 }
                 if val.starts_with(b"[") && val.ends_with(b"]") {
-                    let syn_key = self.parse_inline_bracket_array_key(ty_tok, val, line)?;
+                    let syn_key =
+                        self.parse_inline_bracket_array_key(ty_tok, val, *field_stream_hex, line)?;
                     return Ok(StagedFieldInit::ArrayKey { key: syn_key, line });
                 }
                 if val.starts_with(b"array_") {
@@ -1166,7 +1300,8 @@ impl StaticPaParser {
                         line,
                     });
                 }
-                let raw_i32 = parse_i32_or_u32_bits(val, line)? as i32;
+                let raw_i32 =
+                    parse_i32_or_u32_bits_with_hex_mode(val, *field_stream_hex, line)? as i32;
                 Ok(StagedFieldInit::Ready(FieldValue::I32(raw_i32)))
             }
             Type::Void => Err(ParseError {
@@ -1180,6 +1315,7 @@ impl StaticPaParser {
         &mut self,
         ty_tok: &[u8],
         val: &[u8],
+        stream_hex: bool,
         line: usize,
     ) -> Result<Vec<u8>, ParseError> {
         struct InlineArrNode {
@@ -1253,6 +1389,7 @@ impl StaticPaParser {
                 self.parse_1d_inline_bracket_items(
                     &nodes[n_idx].elem_ty,
                     &nodes[n_idx].inner,
+                    stream_hex,
                     line,
                 )?
             };
@@ -1271,6 +1408,7 @@ impl StaticPaParser {
         &mut self,
         elem_ty: &[u8],
         inner: &[u8],
+        stream_hex: bool,
         line: usize,
     ) -> Result<Vec<StagedLitItem>, ParseError> {
         if matches!(elem_ty, b"std.core.String" | b"panda.String" | b"string") {
@@ -1310,7 +1448,7 @@ impl StaticPaParser {
             b"std.core.Byte" => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    let v = parse_signed_or_hex_i64(p, 8, line)? as i8;
+                    let v = parse_signed_int_with_hex_mode(p, 8, stream_hex, line)? as i8;
                     out.push(StagedLitItem::Ready(LiteralValue::Integer(
                         i32::from(v) as u32
                     )));
@@ -1320,7 +1458,7 @@ impl StaticPaParser {
             b"std.core.Short" => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    let v = parse_signed_or_hex_i64(p, 16, line)? as i16;
+                    let v = parse_signed_int_with_hex_mode(p, 16, stream_hex, line)? as i16;
                     out.push(StagedLitItem::Ready(LiteralValue::Integer(
                         i32::from(v) as u32
                     )));
@@ -1330,7 +1468,7 @@ impl StaticPaParser {
             b"std.core.Char" => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    let v = parse_int_in_range(p, 0, i128::from(u16::MAX), line)? as u16;
+                    let v = parse_unsigned_int_with_hex_mode(p, 16, stream_hex, line)? as u16;
                     out.push(StagedLitItem::Ready(LiteralValue::Integer(u32::from(v))));
                 }
                 return Ok(out);
@@ -1338,7 +1476,7 @@ impl StaticPaParser {
             b"std.core.Int" => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    let v = parse_i32_or_u32_bits(p, line)?;
+                    let v = parse_i32_or_u32_bits_with_hex_mode(p, stream_hex, line)?;
                     out.push(StagedLitItem::Ready(LiteralValue::Integer(v)));
                 }
                 return Ok(out);
@@ -1346,7 +1484,7 @@ impl StaticPaParser {
             b"std.core.Long" => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    let v = parse_signed_or_hex_i64(p, 64, line)?;
+                    let v = parse_i64_or_u64_bits_with_hex_mode(p, stream_hex, line)?;
                     out.push(StagedLitItem::Ready(LiteralValue::BigInt(v)));
                 }
                 return Ok(out);
@@ -1368,6 +1506,10 @@ impl StaticPaParser {
                 return Ok(out);
             }
             _ => {}
+        }
+
+        if !is_homogeneous_array_elem_type(elem_ty) && static_prim_mangled_code(elem_ty).is_none() {
+            return self.parse_record_ref_array_items(elem_ty, &parts, stream_hex, line);
         }
 
         let body_line = (line, inner.to_vec());
@@ -2203,9 +2345,11 @@ impl StaticPaParser {
                     }
                     StaticEntityKind::FieldId => {
                         let (owner_desc, fname) = self.split_field_operand(tok, line)?;
+                        let (_, is_static_op) = classify_field_opcode(dummy);
                         StagedEntityTarget::Field {
                             owner_desc,
                             field_name: fname,
+                            is_static_op,
                             line,
                         }
                     }
@@ -2486,10 +2630,20 @@ impl StaticPaParser {
                 let desc_sid = self.resolve_record_descriptor(val, line)?;
                 Ok(StagedAnnScalar::Ready(AnnotationValue::Record(desc_sid)))
             }
-            b"method" => Ok(StagedAnnScalar::MethodSig {
-                sig: val.to_vec(),
-                line,
-            }),
+            b"method" => {
+                let (has_static_mod, clean_sig) = if let Some(rest) = val.strip_prefix(b"<static>")
+                    && rest.first().is_some_and(u8::is_ascii_whitespace)
+                {
+                    (true, trim_ascii(rest))
+                } else {
+                    (false, val)
+                };
+                Ok(StagedAnnScalar::MethodSig {
+                    sig: clean_sig.to_vec(),
+                    has_static_mod,
+                    line,
+                })
+            }
             b"enum" => Ok(StagedAnnScalar::EnumField {
                 full_field: val.to_vec(),
                 line,
@@ -2609,15 +2763,16 @@ impl StaticPaParser {
                                 StagedEntityTarget::Field {
                                     owner_desc,
                                     field_name,
+                                    is_static_op,
                                     line,
                                 },
                             ) => {
-                                let (width, is_static_op) = classify_field_opcode(insn_bc);
+                                let (width, _) = classify_field_opcode(insn_bc);
                                 all_field_refs.push((
                                     *owner_desc,
                                     *field_name,
                                     width,
-                                    is_static_op,
+                                    *is_static_op,
                                     *line,
                                 ));
                             }
@@ -2711,6 +2866,7 @@ impl StaticPaParser {
         }
 
         // 5d. Materialize `file.literal_arrays`!
+        let explicit_bound = max_explicit.map_or(0, |m| (m as usize) + 1);
         let total_lits = assigned_indices
             .iter()
             .copied()
@@ -2718,6 +2874,7 @@ impl StaticPaParser {
             .map_or(0, |m| (m as usize) + 1);
         let mut out_lits = vec![LiteralArray::new(Vec::new()); total_lits];
         let mut inline_slots: Vec<u32> = Vec::new();
+        let mut pending_hex_lit_refs: Vec<(usize, usize, u32, usize)> = Vec::new();
         let staged_lits = std::mem::take(&mut self.literal_arrays);
         for (la, slot_u32) in staged_lits.into_iter().zip(assigned_indices) {
             if la.key.starts_with(b"__inline_field_arr_") {
@@ -2728,18 +2885,21 @@ impl StaticPaParser {
                 match item {
                     StagedLitItem::Ready(v) => vals.push(v),
                     StagedLitItem::ArrayRef { key, line } => {
-                        let target_idx =
-                            lit_key_to_idx
-                                .get(&key)
-                                .copied()
-                                .ok_or_else(|| ParseError {
-                                    line,
-                                    message: format!(
-                                        "undefined literal array `{}`",
-                                        String::from_utf8_lossy(&key)
-                                    ),
-                                })?;
-                        vals.push(LiteralValue::LiteralArray(target_idx));
+                        if let Some(&target_idx) = lit_key_to_idx.get(&key) {
+                            vals.push(LiteralValue::LiteralArray(target_idx));
+                        } else if let Some(hex_off) = parse_hex_u32_lit_offset(&key) {
+                            let val_pos = vals.len();
+                            vals.push(LiteralValue::Integer(0));
+                            pending_hex_lit_refs.push((slot_u32 as usize, val_pos, hex_off, line));
+                        } else {
+                            return Err(ParseError {
+                                line,
+                                message: format!(
+                                    "undefined literal array `{}`",
+                                    String::from_utf8_lossy(&key)
+                                ),
+                            });
+                        }
                     }
                     StagedLitItem::MethodRef { kind, sig, line } => {
                         let (owner_sid, m_local) = self.lookup_method_by_sig(&sig, None, line)?;
@@ -2758,15 +2918,38 @@ impl StaticPaParser {
                         };
                         vals.push(v);
                     }
+                    StagedLitItem::RecordScalar {
+                        record_mangled,
+                        tok,
+                        stream_hex,
+                        line,
+                    } => {
+                        vals.push(self.materialize_record_scalar(
+                            &record_mangled,
+                            &tok,
+                            stream_hex,
+                            line,
+                        )?);
+                    }
                 }
             }
             out_lits[slot_u32 as usize] = LiteralArray::new(vals);
         }
 
+        if !pending_hex_lit_refs.is_empty() {
+            self.resolve_pending_hex_lit_offsets(
+                &mut out_lits,
+                explicit_bound,
+                &inline_slots,
+                &pending_hex_lit_refs,
+                &mut lit_key_to_idx,
+                async_ann_pair,
+            )?;
+        }
+
         // Deduplicate inline field literal arrays against identical existing `.array` entries
         // so `.record` fields printed via `dump_inline_literal_array` reuse the existing
         // `LiteralArrayIdx` instead of growing duplicate `.array` blocks on round-trip!
-        let explicit_bound = max_explicit.map_or(0, |m| (m as usize) + 1);
         let mut inline_remap: HashMap<u32, LiteralArrayIdx> = HashMap::new();
         for slot_u32 in inline_slots {
             // Rewrite any child nested array references already remapped earlier.
@@ -2883,10 +3066,15 @@ impl StaticPaParser {
                                 StagedEntityTarget::Field {
                                     owner_desc,
                                     field_name,
+                                    is_static_op,
                                     line,
                                 } => {
                                     let f_local = self
-                                        .lookup_field_local(*owner_desc, *field_name)
+                                        .lookup_field_local(
+                                            *owner_desc,
+                                            *field_name,
+                                            Some(*is_static_op),
+                                        )
                                         .ok_or_else(|| ParseError {
                                             line: *line,
                                             message: "unresolved field reference".into(),
@@ -3055,6 +3243,636 @@ impl StaticPaParser {
         })
     }
 
+    fn infer_record_array_backing_type(&self, raw_desc: &[u8]) -> Option<Type> {
+        match raw_desc {
+            b"Lstd/core/Boolean;" => return Some(Type::Bool),
+            b"Lstd/core/Byte;" => return Some(Type::I8),
+            b"Lstd/core/Short;" => return Some(Type::I16),
+            b"Lstd/core/Char;" => return Some(Type::U16),
+            b"Lstd/core/Int;" => return Some(Type::I32),
+            b"Lstd/core/Long;" => return Some(Type::I64),
+            b"Lstd/core/Float;" => return Some(Type::F32),
+            b"Lstd/core/Double;" => return Some(Type::F64),
+            b"Lstd/core/String;" | b"Lpanda/String;" => {
+                // Any non-primitive `Type::Reference` sentinel selects quoted-string elements.
+                return Some(Type::Reference(StringId::new(0)));
+            }
+            _ => {}
+        }
+
+        let record_desc = self.lookup_sid_bytes(raw_desc)?;
+        let cls = self.classes.get(&record_desc)?;
+        // 1. ArkTS 1.2 `BaseEnum<T>` / boxed value `fromValue(T)` or `valueOf() -> T`.
+        for m in &cls.methods {
+            if m.pandasm_short_name == b"fromValue"
+                && m.access_flags.contains(AccessFlags::STATIC)
+                && m.arg_types.len() == 1
+            {
+                return Some(m.arg_types[0]);
+            }
+        }
+        for m in &cls.methods {
+            if m.pandasm_short_name == b"valueOf"
+                && !m.access_flags.contains(AccessFlags::STATIC)
+                && m.arg_types.is_empty()
+                && m.return_type != Type::Void
+            {
+                return Some(m.return_type);
+            }
+        }
+
+        // 2. Non-static `#value` / `value` field, or a unique non-static backing field
+        //    (e.g. `i32 #ordinal`, `i64 #ordinal`, `f64 val`).
+        let mut unique_non_static: Option<Type> = None;
+        let mut non_static_count = 0usize;
+        let mut ordinal_ty: Option<Type> = None;
+        for f in &cls.fields {
+            if f.access_flags.contains(AccessFlags::STATIC) {
+                continue;
+            }
+            non_static_count += 1;
+            if non_static_count == 1 {
+                unique_non_static = Some(f.field_type);
+            } else {
+                unique_non_static = None;
+            }
+            if let Some(fname) = self.strings.to_mutf8_bytes(f.name) {
+                let short = super::file_name_by_path(&fname);
+                if short == b"#value" || short == b"value" {
+                    return Some(f.field_type);
+                }
+                if short == b"#ordinal" {
+                    ordinal_ty = Some(f.field_type);
+                }
+            }
+        }
+        if let Some(ty) = unique_non_static {
+            return Some(ty);
+        }
+
+        // 3. Explicit `<ets.enum>` or `ets.extends=std.core.BaseEnum` / `std.core.Enum`.
+        let is_enum_super = cls.super_class.is_some_and(|sup| {
+            self.strings
+                .to_mutf8_bytes(sup)
+                .is_some_and(|b| &*b == b"Lstd/core/BaseEnum;" || &*b == b"Lstd/core/Enum;")
+        });
+        if cls.access_flags.contains(AccessFlags::ENUM) || is_enum_super {
+            return Some(ordinal_ty.unwrap_or(Type::I32));
+        }
+
+        None
+    }
+
+    fn materialize_record_scalar(
+        &self,
+        record_mangled: &[u8],
+        tok: &RecordScalarTok,
+        stream_hex: bool,
+        line: usize,
+    ) -> Result<LiteralValue, ParseError> {
+        let backing = self.infer_record_array_backing_type(record_mangled);
+        match (backing, tok) {
+            (None | Some(Type::Reference(_)), RecordScalarTok::Quoted(sid)) => {
+                Ok(LiteralValue::String(*sid))
+            }
+            (Some(prim), RecordScalarTok::Quoted(_)) => Err(ParseError {
+                line,
+                message: format!(
+                    "expected `{prim:?}` scalar element for record array, found string literal"
+                ),
+            }),
+            (Some(Type::Reference(_)), RecordScalarTok::Unquoted(raw)) => Err(ParseError {
+                line,
+                message: format!(
+                    "expected double-quoted string element for string-backed record array, got `{}`",
+                    String::from_utf8_lossy(raw)
+                ),
+            }),
+            (Some(Type::Bool), RecordScalarTok::Unquoted(raw)) => {
+                Ok(LiteralValue::Bool(parse_bool_tok(raw, line)?))
+            }
+            (Some(Type::I8), RecordScalarTok::Unquoted(raw)) => {
+                let v = parse_signed_int_with_hex_mode(raw, 8, stream_hex, line)? as i8;
+                Ok(LiteralValue::Integer(i32::from(v) as u32))
+            }
+            (Some(Type::U8), RecordScalarTok::Unquoted(raw)) => {
+                let v = parse_unsigned_int_with_hex_mode(raw, 8, stream_hex, line)? as u8;
+                Ok(LiteralValue::Integer(u32::from(v)))
+            }
+            (Some(Type::I16), RecordScalarTok::Unquoted(raw)) => {
+                let v = parse_signed_int_with_hex_mode(raw, 16, stream_hex, line)? as i16;
+                Ok(LiteralValue::Integer(i32::from(v) as u32))
+            }
+            (Some(Type::U16), RecordScalarTok::Unquoted(raw)) => {
+                let v = parse_unsigned_int_with_hex_mode(raw, 16, stream_hex, line)? as u16;
+                Ok(LiteralValue::Integer(u32::from(v)))
+            }
+            (Some(Type::I32 | Type::U32 | Type::Tagged), RecordScalarTok::Unquoted(raw)) => {
+                let v = parse_i32_or_u32_bits_with_hex_mode(raw, stream_hex, line)?;
+                Ok(LiteralValue::Integer(v))
+            }
+            (Some(Type::I64 | Type::U64), RecordScalarTok::Unquoted(raw)) => {
+                let v = parse_i64_or_u64_bits_with_hex_mode(raw, stream_hex, line)?;
+                Ok(LiteralValue::BigInt(v))
+            }
+            (Some(Type::F32), RecordScalarTok::Unquoted(raw)) => {
+                Ok(LiteralValue::Float(parse_f64_tok(raw, line)? as f32))
+            }
+            (Some(Type::F64), RecordScalarTok::Unquoted(raw)) => {
+                Ok(LiteralValue::Double(parse_f64_tok(raw, line)?))
+            }
+            (Some(Type::Void), _) => Err(ParseError {
+                line,
+                message: "`void` cannot be a record array backing type".into(),
+            }),
+            (None, RecordScalarTok::Unquoted(raw)) => {
+                // Opaque/external record without a known backing field: classify
+                // strictly by explicit token syntax without `.record` sticky-hex bleed.
+                if is_explicit_float_token(raw) {
+                    Ok(LiteralValue::Double(parse_f64_tok(raw, line)?))
+                } else if let Ok(v) = parse_i32_or_u32_bits(raw, line) {
+                    Ok(LiteralValue::Integer(v))
+                } else {
+                    Ok(LiteralValue::BigInt(parse_signed_or_hex_i64(
+                        raw, 64, line,
+                    )?))
+                }
+            }
+        }
+    }
+
+    fn resolve_pending_hex_lit_offsets(
+        &self,
+        out_lits: &mut [LiteralArray],
+        explicit_bound: usize,
+        inline_slots: &[u32],
+        pending_hex_lit_refs: &[(usize, usize, u32, usize)],
+        lit_key_to_idx: &mut HashMap<Vec<u8>, LiteralArrayIdx>,
+        async_ann_pair: Option<(StringId, StringId)>,
+    ) -> Result<(), ParseError> {
+        let bound = explicit_bound.min(out_lits.len());
+        if bound == 0 {
+            let &(_, _, hex_off, line) = &pending_hex_lit_refs[0];
+            return Err(ParseError {
+                line,
+                message: format!("undefined literal array `0x{hex_off:x}`"),
+            });
+        }
+
+        let wire_lens: Vec<u32> = out_lits[..bound]
+            .iter()
+            .map(|la| static_literal_array_unaligned_wire_len(&la.values))
+            .collect();
+
+        // 1. Direct `O(items)` `StaticAbcBuilder` offset calculation (zero `crate::encode`):
+        //    computes the exact 4-byte-aligned `LiteralArrayItem` offsets emitted by
+        //    `StaticAbcBuilder::finalize` for `0..bound`.
+        if let Some(builder_map) = self.compute_builder_lit_offset_map(
+            out_lits,
+            bound,
+            inline_slots,
+            &wire_lens,
+            lit_key_to_idx,
+            async_ann_pair,
+        ) && pending_hex_lit_refs
+            .iter()
+            .all(|&(_, _, hex_off, _)| builder_map.contains_key(&hex_off))
+        {
+            for &(p_slot, val_pos, hex_off, _) in pending_hex_lit_refs {
+                let target_idx = builder_map[&hex_off];
+                out_lits[p_slot].values[val_pos] = LiteralValue::LiteralArray(target_idx);
+                lit_key_to_idx.insert(format!("0x{hex_off:x}").into_bytes(), target_idx);
+            }
+            return Ok(());
+        }
+
+        // 2. `es2panda` / `AsmEmitter` wire-length-verified contiguous post-order
+        //    subtree walk (`O(lit_arrays)`, zero heuristic thresholds):
+        //    only accepts `lit_offset 0x<hex>` bindings when `array_p` has `>= 2`
+        //    distinct child offsets and every child offset matches the exact
+        //    contiguous post-order unaligned `wire_lens` delta from `p_slot - 1`.
+        let mut refs_by_parent: BTreeMap<usize, Vec<(usize, u32, usize)>> = BTreeMap::new();
+        for &(p_slot, val_pos, hex_off, line) in pending_hex_lit_refs {
+            refs_by_parent
+                .entry(p_slot)
+                .or_default()
+                .push((val_pos, hex_off, line));
+        }
+
+        // `subtree_start[j]` records the earliest literal-array index in `array_j`'s
+        // verified contiguous post-order subtree (initially `j` for leaf arrays).
+        let mut subtree_start: Vec<usize> = (0..bound).collect();
+        let mut verified_hex_to_idx: HashMap<u32, LiteralArrayIdx> = HashMap::new();
+        let mut verified_idx_to_hex: HashMap<LiteralArrayIdx, u32> = HashMap::new();
+        for (p_slot, entries) in refs_by_parent {
+            let first_err_line = entries[0].2;
+            let first_err_off = entries[0].1;
+            if p_slot == 0 || p_slot >= bound {
+                return Err(ParseError {
+                    line: first_err_line,
+                    message: format!("undefined literal array `0x{first_err_off:x}`"),
+                });
+            }
+
+            let mut unique_offs: Vec<(u32, usize)> = Vec::with_capacity(entries.len());
+            for &(_, hex_off, line) in &entries {
+                if !unique_offs.iter().any(|&(o, _)| o == hex_off) {
+                    unique_offs.push((hex_off, line));
+                }
+            }
+            unique_offs.sort_by_key(|&(o, _)| o);
+
+            // Require at least 2 distinct sibling offsets so the anchor at `p_slot - 1`
+            // is strictly verified against actual `wire_lens` deltas (never guessing
+            // `p_slot - 1` on an unverified single offset).
+            if unique_offs.len() < 2 {
+                return Err(ParseError {
+                    line: unique_offs[0].1,
+                    message: format!("undefined literal array `0x{:x}`", unique_offs[0].0),
+                });
+            }
+
+            let (last_off, last_line) = unique_offs[unique_offs.len() - 1];
+            if last_off < 72 {
+                return Err(ParseError {
+                    line: last_line,
+                    message: format!("undefined literal array `0x{last_off:x}`"),
+                });
+            }
+
+            let mut local_map: HashMap<u32, LiteralArrayIdx> =
+                HashMap::with_capacity(unique_offs.len());
+            let mut expected_child = p_slot - 1;
+            let mut expected_off = last_off;
+            local_map.insert(expected_off, LiteralArrayIdx(expected_child as u32));
+
+            for &(cand_off, cand_line) in unique_offs[..unique_offs.len() - 1].iter().rev() {
+                let child_sub_start = subtree_start[expected_child];
+                let Some(prev_child) = child_sub_start.checked_sub(1) else {
+                    return Err(ParseError {
+                        line: cand_line,
+                        message: format!("undefined literal array `0x{cand_off:x}`"),
+                    });
+                };
+                let mut span_bytes = 0u32;
+                for &w in &wire_lens[prev_child..expected_child] {
+                    span_bytes = span_bytes.checked_add(w).ok_or_else(|| ParseError {
+                        line: cand_line,
+                        message: format!("undefined literal array `0x{cand_off:x}`"),
+                    })?;
+                }
+                let Some(prev_expected_off) = expected_off.checked_sub(span_bytes) else {
+                    return Err(ParseError {
+                        line: cand_line,
+                        message: format!("undefined literal array `0x{cand_off:x}`"),
+                    });
+                };
+                if prev_expected_off < 72 || cand_off != prev_expected_off {
+                    return Err(ParseError {
+                        line: cand_line,
+                        message: format!("undefined literal array `0x{cand_off:x}`"),
+                    });
+                }
+                expected_child = prev_child;
+                expected_off = prev_expected_off;
+                local_map.insert(expected_off, LiteralArrayIdx(expected_child as u32));
+            }
+
+            subtree_start[p_slot] = subtree_start[expected_child];
+            for (val_pos, hex_off, line) in entries {
+                let target_idx = local_map.get(&hex_off).copied().ok_or_else(|| ParseError {
+                    line,
+                    message: format!("undefined literal array `0x{hex_off:x}`"),
+                })?;
+                if verified_hex_to_idx
+                    .get(&hex_off)
+                    .is_some_and(|&prev| prev != target_idx)
+                    || verified_idx_to_hex
+                        .get(&target_idx)
+                        .is_some_and(|&prev_off| prev_off != hex_off)
+                {
+                    return Err(ParseError {
+                        line,
+                        message: format!("conflicting literal array offset `0x{hex_off:x}`"),
+                    });
+                }
+                verified_hex_to_idx.insert(hex_off, target_idx);
+                verified_idx_to_hex.insert(target_idx, hex_off);
+                out_lits[p_slot].values[val_pos] = LiteralValue::LiteralArray(target_idx);
+                lit_key_to_idx.insert(format!("0x{hex_off:x}").into_bytes(), target_idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_builder_lit_offset_map(
+        &self,
+        out_lits: &[LiteralArray],
+        bound: usize,
+        inline_slots: &[u32],
+        wire_lens: &[u32],
+        lit_key_to_idx: &HashMap<Vec<u8>, LiteralArrayIdx>,
+        async_ann_pair: Option<(StringId, StringId)>,
+    ) -> Option<HashMap<u32, LiteralArrayIdx>> {
+        const PRIMITIVE_CLASS_IDX_COUNT: usize = 12;
+        const MAX_INDEX_16: usize = 65_534;
+        const HEADER_AND_GUARD_BYTES: u32 = 72 + 4;
+
+        let mut seen_sid = vec![false; self.strings.len()];
+        let mut strings_bytes = 0u32;
+        let mut mark_sid = |sid: StringId| -> Option<()> {
+            let slot = seen_sid.get_mut(sid.index())?;
+            if !*slot {
+                *slot = true;
+                let raw = self.strings.to_mutf8_bytes(sid)?;
+                strings_bytes = strings_bytes.checked_add(mutf8_item_wire_len(&raw)?)?;
+            }
+            Some(())
+        };
+
+        let mark_lit_strings =
+            |vals: &[LiteralValue], mark: &mut dyn FnMut(StringId) -> Option<()>| -> Option<()> {
+                if vals.len() == 1
+                    && let LiteralValue::ArrayString(sids) = &vals[0]
+                {
+                    for &sid in sids {
+                        mark(sid)?;
+                    }
+                    return Some(());
+                }
+                for v in vals {
+                    if let LiteralValue::String(sid) | LiteralValue::EtsImplements(sid) = v {
+                        mark(*sid)?;
+                    }
+                }
+                Some(())
+            };
+
+        let mark_ann_group =
+            |group: &StagedAnnGroup, mark: &mut dyn FnMut(StringId) -> Option<()>| -> Option<()> {
+                if group.nodes.is_empty() {
+                    return Some(());
+                }
+                let mut visited = vec![false; group.nodes.len()];
+                let mut stack: Vec<usize> = Vec::new();
+                for (i, node) in group.nodes.iter().enumerate() {
+                    if node.is_root {
+                        visited[i] = true;
+                        stack.push(i);
+                    }
+                }
+                while let Some(u) = stack.pop() {
+                    for (ename, sval) in &group.nodes[u].elements {
+                        mark(*ename)?;
+                        match sval {
+                            StagedAnnVal::Scalar(sc) => match sc {
+                                StagedAnnScalar::Ready(AnnotationValue::String(sid)) => {
+                                    mark(*sid)?;
+                                }
+                                StagedAnnScalar::ChildAnn(c) => {
+                                    if let Some(v) = visited.get_mut(*c)
+                                        && !*v
+                                    {
+                                        *v = true;
+                                        stack.push(*c);
+                                    }
+                                }
+                                StagedAnnScalar::LitArrayKey { key, .. } => {
+                                    if let Some(&la_idx) = lit_key_to_idx.get(key)
+                                        && let Some(la) = out_lits.get(la_idx.index())
+                                    {
+                                        mark_lit_strings(&la.values, mark)?;
+                                    }
+                                }
+                                _ => {}
+                            },
+                            StagedAnnVal::Array { items, .. } => {
+                                for item in items {
+                                    match item {
+                                        StagedAnnScalar::Ready(AnnotationValue::String(sid)) => {
+                                            mark(*sid)?;
+                                        }
+                                        StagedAnnScalar::ChildAnn(c) => {
+                                            if let Some(v) = visited.get_mut(*c)
+                                                && !*v
+                                            {
+                                                *v = true;
+                                                stack.push(*c);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(())
+            };
+
+        let mut class_ord: HashMap<StringId, u32> = HashMap::with_capacity(self.classes.len());
+        let mut foreign_bytes = 0u32;
+        let mut total_methods = 0usize;
+        let mut total_fields = 0usize;
+        let mut seen_protos: HashSet<(Type, &[Type])> = HashSet::new();
+        let mut proto_list: Vec<(Type, &[Type])> = Vec::new();
+
+        for (ord_idx, (&cid, cls)) in self.classes.iter().enumerate() {
+            class_ord.insert(cid, ord_idx as u32);
+            if cls.is_external {
+                let raw = self.strings.to_mutf8_bytes(cid)?;
+                foreign_bytes = foreign_bytes.checked_add(mutf8_item_wire_len(&raw)?)?;
+            }
+            for mth in &cls.methods {
+                total_methods += 1;
+                mark_sid(mth.name)?;
+                let pkey = (mth.return_type, mth.arg_types.as_slice());
+                if seen_protos.insert(pkey) {
+                    proto_list.push(pkey);
+                }
+            }
+        }
+
+        if PRIMITIVE_CLASS_IDX_COUNT + self.classes.len() > MAX_INDEX_16
+            || total_methods > MAX_INDEX_16
+            || proto_list.len() > MAX_INDEX_16
+        {
+            return None;
+        }
+
+        for la in &out_lits[..bound] {
+            mark_lit_strings(&la.values, &mut mark_sid)?;
+        }
+        for &slot_u32 in inline_slots {
+            let slot = slot_u32 as usize;
+            if let Some(cand) = out_lits.get(slot)
+                && !out_lits[..bound]
+                    .iter()
+                    .any(|ex| inline_literal_array_matches(&ex.values, &cand.values))
+            {
+                mark_lit_strings(&cand.values, &mut mark_sid)?;
+            }
+        }
+
+        for cls in self.classes.values() {
+            for fld in &cls.fields {
+                total_fields += 1;
+                mark_sid(fld.name)?;
+                if fld.is_external {
+                    foreign_bytes =
+                        foreign_bytes.checked_add(8 + uleb128_wire_len(fld.access_flags.bits()))?;
+                } else if let Some(StagedFieldInit::Ready(FieldValue::String(sid))) = &fld.init {
+                    mark_sid(*sid)?;
+                }
+            }
+            for mth in &cls.methods {
+                if mth.is_external {
+                    foreign_bytes =
+                        foreign_bytes.checked_add(8 + uleb128_wire_len(mth.access_flags.bits()))?;
+                }
+            }
+        }
+        if total_fields > MAX_INDEX_16 {
+            return None;
+        }
+
+        for cls in self.classes.values() {
+            mark_ann_group(&cls.anns, &mut mark_sid)?;
+            for fld in &cls.fields {
+                mark_ann_group(&fld.anns, &mut mark_sid)?;
+            }
+            for mth in &cls.methods {
+                mark_ann_group(&mth.anns, &mut mark_sid)?;
+                if !mth.is_external
+                    && let Some(sbody) = &mth.body
+                {
+                    for (_, target) in &sbody.entity_slots {
+                        if let StagedEntityTarget::String(sid) = target {
+                            mark_sid(*sid)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((async_ann_cls_sid, value_sid)) = async_ann_pair {
+            let attaches_synthetic = self.classes.values().any(|cls| {
+                !cls.is_external
+                    && cls.methods.iter().any(|m| {
+                        !m.is_external
+                            && m.body.is_none()
+                            && m.access_flags.contains(AccessFlags::NATIVE)
+                            && !m
+                                .anns
+                                .nodes
+                                .iter()
+                                .any(|n| n.is_root && n.class_desc == async_ann_cls_sid)
+                            && self.strings.to_mutf8_bytes(m.name).is_some_and(|nb| {
+                                !nb.starts_with(b"%%async-") && {
+                                    let mut target = Vec::with_capacity(8 + nb.len());
+                                    target.extend_from_slice(b"%%async-");
+                                    target.extend_from_slice(&nb);
+                                    let want_st = m.access_flags.contains(AccessFlags::STATIC);
+                                    cls.methods.iter().any(|cand| {
+                                        !cand.is_external
+                                            && cand.access_flags.contains(AccessFlags::STATIC)
+                                                == want_st
+                                            && cand.pandasm_param_types == m.pandasm_param_types
+                                            && self.strings.to_mutf8_bytes(cand.name).as_deref()
+                                                == Some(target.as_slice())
+                                    })
+                                }
+                            })
+                    })
+            });
+            if attaches_synthetic {
+                mark_sid(value_sid)?;
+            }
+        }
+
+        let mut off = HEADER_AND_GUARD_BYTES
+            .checked_add(strings_bytes)?
+            .checked_add(foreign_bytes)?;
+
+        // `ProtoItem` section (2-byte aligned).
+        for (ret_ty, arg_tys) in proto_list {
+            off = (off + 1) & !1;
+            let shorties_len = 1 + arg_tys.len();
+            let shorty_words = (shorties_len / 4) + 1;
+            let ref_count = usize::from(matches!(ret_ty, Type::Reference(_)))
+                + arg_tys
+                    .iter()
+                    .filter(|t| matches!(t, Type::Reference(_)))
+                    .count();
+            let proto_bytes = ((shorty_words + ref_count) * 2) as u32;
+            off = off.checked_add(proto_bytes)?;
+        }
+
+        // `CodeItem` section (1-byte aligned; parsed `.pa` methods carry no `DebugInfoItem`).
+        for cls in self.classes.values() {
+            for mth in &cls.methods {
+                if mth.is_external {
+                    continue;
+                }
+                let Some(sbody) = &mth.body else {
+                    continue;
+                };
+                let (code_bytes, insn_offsets) = crate::isa::encode_static(&sbody.insns).ok()?;
+                let code_len = code_bytes.len() as u32;
+                let hdr_bytes = uleb128_wire_len(sbody.num_vregs)
+                    + uleb128_wire_len(sbody.num_args)
+                    + uleb128_wire_len(code_len)
+                    + uleb128_wire_len(sbody.try_blocks.len() as u32);
+                off = off.checked_add(hdr_bytes)?.checked_add(code_len)?;
+
+                let pc_at = |insn_idx: u32| -> Option<u32> {
+                    let idx = insn_idx as usize;
+                    if idx < insn_offsets.len() {
+                        Some(insn_offsets[idx])
+                    } else if idx == insn_offsets.len() {
+                        Some(code_len)
+                    } else {
+                        None
+                    }
+                };
+                for tb in &sbody.try_blocks {
+                    let start_pc = pc_at(tb.start)?;
+                    let end_pc = pc_at(tb.start.checked_add(tb.len)?)?;
+                    let span_pc = end_pc.checked_sub(start_pc)?;
+                    off = off.checked_add(
+                        uleb128_wire_len(start_pc)
+                            + uleb128_wire_len(span_pc)
+                            + uleb128_wire_len(tb.catches.len() as u32),
+                    )?;
+                    for cb in &tb.catches {
+                        let raw_type_idx = match cb.type_class {
+                            None => 0,
+                            Some(tc_sid) => (PRIMITIVE_CLASS_IDX_COUNT as u32)
+                                .checked_add(*class_ord.get(&tc_sid)?)?
+                                .checked_add(1)?,
+                        };
+                        let h_pc = pc_at(cb.handler)?;
+                        let h_end_pc = pc_at(cb.handler.checked_add(cb.len)?)?;
+                        let h_span = h_end_pc.checked_sub(h_pc)?;
+                        off = off.checked_add(
+                            uleb128_wire_len(raw_type_idx)
+                                + uleb128_wire_len(h_pc)
+                                + uleb128_wire_len(h_span),
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let mut map = HashMap::with_capacity(bound);
+        for (i, &wlen) in wire_lens.iter().enumerate() {
+            off = (off + 3) & !3;
+            map.insert(off, LiteralArrayIdx(i as u32));
+            off = off.checked_add(wlen)?;
+        }
+        Some(map)
+    }
+
     fn has_ets_async_wrapper_pair(&self) -> bool {
         for cls in self.classes.values() {
             if cls.is_external {
@@ -3091,15 +3909,22 @@ impl StaticPaParser {
         false
     }
 
-    fn lookup_field_local(&self, owner_desc: StringId, field_name: StringId) -> Option<usize> {
+    fn lookup_field_local(
+        &self,
+        owner_desc: StringId,
+        field_name: StringId,
+        static_pref: Option<bool>,
+    ) -> Option<usize> {
         let cls = self.classes.get(&owner_desc)?;
         let target_bytes = self.strings.to_mutf8_bytes(field_name)?;
         cls.fields.iter().position(|f| {
-            f.name == field_name
-                || self
-                    .strings
-                    .to_mutf8_bytes(f.name)
-                    .is_some_and(|b| super::file_name_by_path(&b) == &*target_bytes)
+            let is_st = f.access_flags.contains(AccessFlags::STATIC);
+            (static_pref.is_none() || static_pref == Some(is_st))
+                && (f.name == field_name
+                    || self
+                        .strings
+                        .to_mutf8_bytes(f.name)
+                        .is_some_and(|b| super::file_name_by_path(&b) == &*target_bytes))
         })
     }
 
@@ -3111,7 +3936,10 @@ impl StaticPaParser {
         is_static_op: bool,
         line: usize,
     ) -> Result<(), ParseError> {
-        if self.lookup_field_local(owner_desc, field_name).is_some() {
+        if self
+            .lookup_field_local(owner_desc, field_name, Some(is_static_op))
+            .is_some()
+        {
             return Ok(());
         }
         let obj_sid = self.intern_str("Lstd/core/Object;");
@@ -3547,8 +4375,13 @@ impl StaticPaParser {
     ) -> Result<AnnotationValue, ParseError> {
         match sc {
             StagedAnnScalar::Ready(v) => Ok(v.clone()),
-            StagedAnnScalar::MethodSig { sig, line } => {
-                let (owner_sid, m_local) = self.lookup_method_by_sig(sig, None, *line)?;
+            StagedAnnScalar::MethodSig {
+                sig,
+                has_static_mod,
+                line,
+            } => {
+                let (owner_sid, m_local) =
+                    self.lookup_method_by_sig(sig, Some(*has_static_mod), *line)?;
                 let midx = method_idx_map[&(owner_sid, m_local)];
                 let mname = self.classes[&owner_sid].methods[m_local].name;
                 Ok(AnnotationValue::Method {
@@ -3581,7 +4414,8 @@ impl StaticPaParser {
                     message: "unknown enum field in annotation".into(),
                 })?;
                 let f_local = self
-                    .lookup_field_local(owner_sid, fname_sid)
+                    .lookup_field_local(owner_sid, fname_sid, Some(true))
+                    .or_else(|| self.lookup_field_local(owner_sid, fname_sid, None))
                     .ok_or_else(|| ParseError {
                         line: *line,
                         message: "unresolved enum field in annotation".into(),
@@ -3762,8 +4596,39 @@ impl AnnAttrStateMachine {
             });
         }
         self.flush_ann();
-        Ok(self.completed)
+        Ok(merge_repeated_raw_annotations(self.completed))
     }
+}
+
+/// Merge multi-element annotations where upstream `ark_disasm` repeats
+/// `[ets.annotation.type=...,] ets.annotation.class=..., ets.annotation.id=id_<N>`
+/// before every element of the same `AnnotationItem` (including across
+/// interleaved nested child `id_*` definitions), while preserving zero-element
+/// annotations, single-header multi-element annotations, and duplicate
+/// attachments of the same `id_<N>` on one owner.
+fn merge_repeated_raw_annotations(raw_anns: Vec<RawParsedAnn>) -> Vec<RawParsedAnn> {
+    let mut merged: Vec<RawParsedAnn> = Vec::with_capacity(raw_anns.len());
+    for raw in raw_anns {
+        if !raw.elements.is_empty()
+            && let Some(ref raw_id) = raw.id
+            && !raw_id.is_empty()
+            && let Some(existing) = merged.iter_mut().rev().find(|prev| {
+                prev.bucket == raw.bucket
+                    && prev.class_name == raw.class_name
+                    && prev.id.as_deref() == Some(raw_id.as_slice())
+                    && !prev.elements.is_empty()
+                    && raw
+                        .elements
+                        .iter()
+                        .all(|ne| !prev.elements.iter().any(|pe| pe.name == ne.name))
+            })
+        {
+            existing.elements.extend(raw.elements);
+            continue;
+        }
+        merged.push(raw);
+    }
+    merged
 }
 
 // ---------------------------------------------------------------------------
@@ -4089,8 +4954,12 @@ fn collect_ann_refs(
     for node in &group.nodes {
         for (_, val) in &node.elements {
             match val {
-                StagedAnnVal::Scalar(StagedAnnScalar::MethodSig { sig, line }) => {
-                    method_refs.push((sig.clone(), false, false, false, *line));
+                StagedAnnVal::Scalar(StagedAnnScalar::MethodSig {
+                    sig,
+                    has_static_mod,
+                    line,
+                }) => {
+                    method_refs.push((sig.clone(), *has_static_mod, false, false, *line));
                 }
                 StagedAnnVal::Scalar(StagedAnnScalar::EnumField { full_field, line }) => {
                     enum_refs.push((full_field.clone(), *line));
@@ -4098,8 +4967,18 @@ fn collect_ann_refs(
                 StagedAnnVal::Array { items, .. } => {
                     for item in items {
                         match item {
-                            StagedAnnScalar::MethodSig { sig, line } => {
-                                method_refs.push((sig.clone(), false, false, false, *line));
+                            StagedAnnScalar::MethodSig {
+                                sig,
+                                has_static_mod,
+                                line,
+                            } => {
+                                method_refs.push((
+                                    sig.clone(),
+                                    *has_static_mod,
+                                    false,
+                                    false,
+                                    *line,
+                                ));
                             }
                             StagedAnnScalar::EnumField { full_field, line } => {
                                 enum_refs.push((full_field.clone(), *line));
@@ -5230,6 +6109,258 @@ fn parse_u64_tok(tok: &[u8], line: usize) -> Result<u64, ParseError> {
             message: format!("invalid u64 `{s}`"),
         })
     }
+}
+
+fn is_homogeneous_array_elem_type(elem_ty: &[u8]) -> bool {
+    matches!(
+        elem_ty,
+        b"u1"
+            | b"u8"
+            | b"i8"
+            | b"u16"
+            | b"i16"
+            | b"u32"
+            | b"i32"
+            | b"u64"
+            | b"i64"
+            | b"f32"
+            | b"f64"
+            | b"std.core.String"
+            | b"panda.String"
+            | b"string"
+    )
+}
+
+fn parse_hex_u32_lit_offset(key: &[u8]) -> Option<u32> {
+    let hex = key
+        .strip_prefix(b"0x")
+        .or_else(|| key.strip_prefix(b"0X"))?;
+    let s = std::str::from_utf8(hex).ok()?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+fn static_literal_array_unaligned_wire_len(values: &[LiteralValue]) -> u32 {
+    if values.len() == 1 {
+        match &values[0] {
+            LiteralValue::ArrayU1(v) => return 9 + v.len() as u32,
+            LiteralValue::ArrayU8(v) => return 9 + v.len() as u32,
+            LiteralValue::ArrayI8(v) => return 9 + v.len() as u32,
+            LiteralValue::ArrayU16(v) => return 9 + (v.len() as u32) * 2,
+            LiteralValue::ArrayI16(v) => return 9 + (v.len() as u32) * 2,
+            LiteralValue::ArrayU32(v) => return 9 + (v.len() as u32) * 4,
+            LiteralValue::ArrayI32(v) => return 9 + (v.len() as u32) * 4,
+            LiteralValue::ArrayF32(v) => return 9 + (v.len() as u32) * 4,
+            LiteralValue::ArrayString(v) => return 9 + (v.len() as u32) * 4,
+            LiteralValue::ArrayU64(v) => return 9 + (v.len() as u32) * 8,
+            LiteralValue::ArrayI64(v) => return 9 + (v.len() as u32) * 8,
+            LiteralValue::ArrayF64(v) => return 9 + (v.len() as u32) * 8,
+            _ => {}
+        }
+    }
+    let mut total = 4u32;
+    for v in values {
+        total = total.saturating_add(match v {
+            LiteralValue::Integer8(_)
+            | LiteralValue::Bool(_)
+            | LiteralValue::Accessor(_)
+            | LiteralValue::NullValue(_)
+            | LiteralValue::BuiltinTypeIndex(_) => 2,
+            LiteralValue::MethodAffiliate(_) => 3,
+            LiteralValue::Double(_) | LiteralValue::BigInt(_) => 9,
+            _ => 5,
+        });
+    }
+    total
+}
+
+#[inline]
+const fn uleb128_wire_len(mut val: u32) -> u32 {
+    let mut len = 1u32;
+    while val >= 0x80 {
+        val >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn mutf8_item_wire_len(bytes_without_nul: &[u8]) -> Option<u32> {
+    const MAX_STRING_UTF16_LEN: u32 = 0x7fff_ffff;
+    let is_ascii = u8::from(!bytes_without_nul.iter().any(|&b| b > 0x7f));
+    let len = bytes_without_nul.len();
+    let mut pos = 0usize;
+    let mut utf16_units = 0u64;
+    while pos < len {
+        let d0 = bytes_without_nul[pos];
+        if (d0 & 0x80) == 0 {
+            utf16_units += 1;
+            pos += 1;
+        } else if (d0 & 0x20) == 0 {
+            utf16_units += 1;
+            pos += if len - pos < 2 { 1 } else { 2 };
+        } else if (d0 & 0x10) == 0 {
+            utf16_units += 1;
+            pos += if len - pos < 3 { 1 } else { 3 };
+        } else if len - pos < 4 {
+            utf16_units += 1;
+            pos += 1;
+        } else {
+            utf16_units += 2;
+            pos += 4;
+        }
+    }
+    let utf16_len = u32::try_from(utf16_units).ok()?;
+    if utf16_len > MAX_STRING_UTF16_LEN {
+        return None;
+    }
+    let prefix_len = uleb128_wire_len((utf16_len << 1) | u32::from(is_ascii));
+    let body_len = u32::try_from(len).ok()?.checked_add(1)?;
+    prefix_len.checked_add(body_len)
+}
+
+fn is_explicit_float_token(raw: &[u8]) -> bool {
+    let t = trim_ascii(raw);
+    if matches!(
+        t,
+        b"inf"
+            | b"+inf"
+            | b"-inf"
+            | b"Infinity"
+            | b"+Infinity"
+            | b"-Infinity"
+            | b"nan"
+            | b"+nan"
+            | b"-nan"
+            | b"NaN"
+            | b"+NaN"
+            | b"-NaN"
+    ) {
+        return true;
+    }
+    if t.starts_with(b"0x")
+        || t.starts_with(b"0X")
+        || t.starts_with(b"-0x")
+        || t.starts_with(b"-0X")
+    {
+        return false;
+    }
+    t.contains(&b'.') || t.contains(&b'e') || t.contains(&b'E')
+}
+
+fn parse_signed_int_with_hex_mode(
+    tok: &[u8],
+    bits: u32,
+    stream_hex: bool,
+    line: usize,
+) -> Result<i64, ParseError> {
+    let t = trim_ascii(tok);
+    if stream_hex && !t.starts_with(b"0x") && !t.starts_with(b"0X") && !t.starts_with(b"-") {
+        let s = std::str::from_utf8(t).map_err(|_| ParseError {
+            line,
+            message: "non-ASCII integer token".into(),
+        })?;
+        let raw = u64::from_str_radix(s, 16).map_err(|_| ParseError {
+            line,
+            message: format!("invalid hex integer `{s}`"),
+        })?;
+        return match bits {
+            8 if raw <= u64::from(u8::MAX) => Ok(i64::from(raw as u8 as i8)),
+            8 if (raw as u32 as i32) >= i32::from(i8::MIN)
+                && (raw as u32 as i32) <= i32::from(i8::MAX)
+                && raw <= u64::from(u32::MAX) =>
+            {
+                Ok(i64::from(raw as u8 as i8))
+            }
+            16 if raw <= u64::from(u16::MAX) => Ok(i64::from(raw as u16 as i16)),
+            16 if (raw as u32 as i32) >= i32::from(i16::MIN)
+                && (raw as u32 as i32) <= i32::from(i16::MAX)
+                && raw <= u64::from(u32::MAX) =>
+            {
+                Ok(i64::from(raw as u16 as i16))
+            }
+            32 if raw <= u64::from(u32::MAX) => Ok(i64::from(raw as u32 as i32)),
+            _ => Err(ParseError {
+                line,
+                message: format!("hex integer `{s}` out of {bits}-bit range"),
+            }),
+        };
+    }
+    parse_signed_or_hex_i64(t, bits, line)
+}
+
+fn parse_unsigned_int_with_hex_mode(
+    tok: &[u8],
+    bits: u32,
+    stream_hex: bool,
+    line: usize,
+) -> Result<u64, ParseError> {
+    let max_val: u64 = match bits {
+        8 => u64::from(u8::MAX),
+        16 => u64::from(u16::MAX),
+        32 => u64::from(u32::MAX),
+        _ => u64::MAX,
+    };
+    let t = trim_ascii(tok);
+    if stream_hex && !t.starts_with(b"0x") && !t.starts_with(b"0X") && !t.starts_with(b"-") {
+        let s = std::str::from_utf8(t).map_err(|_| ParseError {
+            line,
+            message: "non-ASCII integer token".into(),
+        })?;
+        let raw = u64::from_str_radix(s, 16).map_err(|_| ParseError {
+            line,
+            message: format!("invalid hex integer `{s}`"),
+        })?;
+        if raw > max_val {
+            return Err(ParseError {
+                line,
+                message: format!("hex integer `{s}` out of {bits}-bit unsigned range"),
+            });
+        }
+        return Ok(raw);
+    }
+    let v = parse_int_in_range(t, 0, i128::from(max_val), line)?;
+    Ok(v as u64)
+}
+
+fn parse_i64_or_u64_bits_with_hex_mode(
+    tok: &[u8],
+    stream_hex: bool,
+    line: usize,
+) -> Result<i64, ParseError> {
+    let t = trim_ascii(tok);
+    if stream_hex && !t.starts_with(b"0x") && !t.starts_with(b"0X") && !t.starts_with(b"-") {
+        let s = std::str::from_utf8(t).map_err(|_| ParseError {
+            line,
+            message: "non-ASCII 64-bit integer token".into(),
+        })?;
+        let raw = u64::from_str_radix(s, 16).map_err(|_| ParseError {
+            line,
+            message: format!("invalid hex 64-bit integer `{s}`"),
+        })?;
+        return Ok(raw as i64);
+    }
+    parse_signed_or_hex_i64(t, 64, line)
+}
+
+fn parse_i32_or_u32_bits_with_hex_mode(
+    tok: &[u8],
+    stream_hex: bool,
+    line: usize,
+) -> Result<u32, ParseError> {
+    let t = trim_ascii(tok);
+    if stream_hex && !t.starts_with(b"0x") && !t.starts_with(b"0X") && !t.starts_with(b"-") {
+        let s = std::str::from_utf8(t).map_err(|_| ParseError {
+            line,
+            message: "non-ASCII 32-bit integer token".into(),
+        })?;
+        return u32::from_str_radix(s, 16).map_err(|_| ParseError {
+            line,
+            message: format!("invalid hex 32-bit integer `{s}`"),
+        });
+    }
+    parse_i32_or_u32_bits(t, line)
 }
 
 fn parse_i32_or_u32_bits(tok: &[u8], line: usize) -> Result<u32, ParseError> {

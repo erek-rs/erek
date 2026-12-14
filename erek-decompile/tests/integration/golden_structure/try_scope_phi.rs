@@ -1595,3 +1595,230 @@ fn parallel_phi_fibonacci_cycle() {
         "0,1,8,55"
     );
 }
+
+/// Right-nested `RegionNode::Seq` before a `try/catch` (`S12.5_A3` shape):
+/// preceding diamond `If`s cause acyclic region building to nest the post-`try`
+/// `PhiAssign` trampoline `b_tramp` + next `try` block `b_try2` inside an inner
+/// `RegionNode::Seq`. Flattening non-deferred `Seq` children lets `step_seq`
+/// absorb `b_tramp` into the first `try` body (so `v_res = 1` never overwrites
+/// `catch`'s `v_res = 2` after `catch`) and sets `verified_fallout` to `b_try2`.
+#[test]
+fn nested_seq_try_path_phi_trampoline_absorbed_before_catch_rejoin() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let d1_t = add_block(&mut m, f);
+    let d1_f = add_block(&mut m, f);
+    let m1 = add_block(&mut m, f);
+    let d2_t = add_block(&mut m, f);
+    let d2_f = add_block(&mut m, f);
+    let b_try1 = add_block(&mut m, f);
+    let b_tramp = add_block(&mut m, f);
+    let h1 = add_block(&mut m, f);
+    let h1_ok = add_block(&mut m, f);
+    let h1_bad = add_block(&mut m, f);
+    let b_try2 = add_block(&mut m, f);
+    let h2 = add_block(&mut m, f);
+
+    // Two preceding diamonds so `Builder::start_acyclic` produces right-nested `Seq`s.
+    let c1 = istrue(&mut m, b0, p1);
+    cond_on(&mut m, b0, c1, d1_t, d1_f);
+    call_p1(&mut m, d1_t, p1);
+    emit_void(&mut m, d1_t, Op::Branch { dest: m1 });
+    call_p1(&mut m, d1_f, p2);
+    emit_void(&mut m, d1_f, Op::Branch { dest: m1 });
+
+    let c2 = istrue(&mut m, m1, p2);
+    cond_on(&mut m, m1, c2, d2_t, d2_f);
+    call_p1(&mut m, d2_t, p1);
+    emit_void(&mut m, d2_t, Op::Branch { dest: b_try1 });
+    call_p1(&mut m, d2_f, p2);
+    emit_void(&mut m, d2_f, Op::Branch { dest: b_try1 });
+
+    // First try block: may throw; normal completion flows through unprotected `b_tramp`.
+    let v_norm = call_p1(&mut m, b_try1, p1);
+    emit_void(&mut m, b_try1, Op::Branch { dest: b_tramp });
+    emit_void(&mut m, b_tramp, Op::Branch { dest: b_try2 });
+
+    // Catch handler of first try: conditionally rejoins `b_try2` with `v_caught` or rethrows.
+    let e1 = add_exception_param(&mut m, h1);
+    let c_ok = istrue(&mut m, h1, p2);
+    cond_on(&mut m, h1, c_ok, h1_ok, h1_bad);
+    let v_caught = load_number(&mut m, h1_ok, 42.0);
+    emit_void(&mut m, h1_ok, Op::Branch { dest: b_try2 });
+    emit_void(&mut m, h1_bad, Op::Throw { value: e1 });
+    emit_void(&mut m, h1_bad, Op::Unreachable);
+
+    // Second try block: merges `(b_tramp -> v_norm, h1_ok -> v_caught)` via `Op::Phi`.
+    let v_merged = emit(
+        &mut m,
+        b_try2,
+        Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_tramp,
+                        kind: EdgeKind::Normal,
+                    },
+                    v_norm,
+                ),
+                (
+                    Edge {
+                        from: h1_ok,
+                        kind: EdgeKind::Normal,
+                    },
+                    v_caught,
+                ),
+            ],
+        },
+    );
+    emit_void(
+        &mut m,
+        b_try2,
+        Op::Return {
+            value: Some(v_merged),
+        },
+    );
+
+    let e2 = add_exception_param(&mut m, h2);
+    emit_void(&mut m, h2, Op::Return { value: Some(e2) });
+
+    link(&mut m, b0, d1_t);
+    link(&mut m, b0, d1_f);
+    link(&mut m, d1_t, m1);
+    link(&mut m, d1_f, m1);
+    link(&mut m, m1, d2_t);
+    link(&mut m, m1, d2_f);
+    link(&mut m, d2_t, b_try1);
+    link(&mut m, d2_f, b_try1);
+    link(&mut m, b_try1, b_tramp);
+    link(&mut m, b_tramp, b_try2);
+    link(&mut m, h1, h1_ok);
+    link(&mut m, h1, h1_bad);
+    link(&mut m, h1_ok, b_try2);
+    add_try(&mut m, f, vec![b_try1], h1, e1);
+    add_try(&mut m, f, vec![b_try2], h2, e2);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let d = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        d.stats.structure.cross_arm_notes, 0,
+        "catch conditional must fold cleanly without dropping an arm: {:?}",
+        d.stats.structure
+    );
+    let text = &d.text;
+    let first_catch = text.find("} catch (").expect("first catch present");
+    let caught_assign = text.find("= 42.0;").expect("caught phi assignment present");
+    let second_try = text[first_catch..]
+        .find("try {")
+        .map(|off| first_catch + off)
+        .expect("second try present");
+    assert!(
+        first_catch < caught_assign && caught_assign < second_try,
+        "caught phi assignment (= 42.0) must be inside first catch before second try:\n{text}"
+    );
+    let between_catch_end_and_try2 = &text[caught_assign..second_try];
+    assert!(
+        !between_catch_end_and_try2.contains("= p1();"),
+        "try-path phi assignment must not execute after first catch:\n{text}"
+    );
+}
+
+/// Self-contained `Cov::Uniform(Some(p))` sub-`Seq` containing multi-entry
+/// `Alternates` and a catch retry back-edge (`T$0`) preceded by an unprotected
+/// entry guard (`v99` generator `yield*` lowering): `Seq` flattening must not
+/// break apart the uniform `try` sub-sequence or hoist `Alternates` outside
+/// `T$0`, ensuring throws inside `Alternates` arms still retry via `continue T$0;`.
+#[test]
+fn uniform_try_subseq_with_alternates_and_retry_stays_unsplit() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let p3 = add_param(&mut m, f);
+    let early_ret = add_block(&mut m, f);
+    let try_head = add_block(&mut m, f);
+    let arm_a = add_block(&mut m, f);
+    let arm_b = add_block(&mut m, f);
+    let join1 = add_block(&mut m, f);
+    let join2 = add_block(&mut m, f);
+    let handler = add_block(&mut m, f);
+    let h_rethrow = add_block(&mut m, f);
+    let h_retry = add_block(&mut m, f);
+
+    // Unprotected entry guard `b0`: if (p1) return p1; else goto try_head.
+    let c_guard = istrue(&mut m, b0, p1);
+    cond_on(&mut m, b0, c_guard, early_ret, try_head);
+    emit_void(&mut m, early_ret, Op::Return { value: Some(p1) });
+
+    // Uniform `try` region `R0` over `{try_head, arm_a, arm_b, join1, join2}`
+    // where `{join1, join2}` form `Alternates` targeted from both `arm_a` and `arm_b`.
+    let c_disp = istrue(&mut m, try_head, p2);
+    cond_on(&mut m, try_head, c_disp, arm_a, arm_b);
+
+    let c_a = istrue(&mut m, arm_a, p3);
+    cond_on(&mut m, arm_a, c_a, join1, join2);
+
+    let c_b = istrue(&mut m, arm_b, p1);
+    cond_on(&mut m, arm_b, c_b, join1, join2);
+
+    call_p1(&mut m, join1, p2);
+    emit_void(&mut m, join1, Op::Branch { dest: join2 });
+
+    let r2 = call_p1(&mut m, join2, p3);
+    emit_void(&mut m, join2, Op::Return { value: Some(r2) });
+
+    // Catch handler: either rethrows or retries `try_head` (`continue T$0;`).
+    let exc = add_exception_param(&mut m, handler);
+    let c_h = istrue(&mut m, handler, p1);
+    cond_on(&mut m, handler, c_h, h_rethrow, h_retry);
+    emit_void(&mut m, h_rethrow, Op::Throw { value: exc });
+    emit_void(&mut m, h_rethrow, Op::Unreachable);
+    call_p1(&mut m, h_retry, exc);
+    emit_void(&mut m, h_retry, Op::Branch { dest: try_head });
+
+    link(&mut m, b0, early_ret);
+    link(&mut m, b0, try_head);
+    link(&mut m, try_head, arm_a);
+    link(&mut m, try_head, arm_b);
+    link(&mut m, arm_a, join1);
+    link(&mut m, arm_a, join2);
+    link(&mut m, arm_b, join1);
+    link(&mut m, arm_b, join2);
+    link(&mut m, join1, join2);
+    link(&mut m, handler, h_rethrow);
+    link(&mut m, handler, h_retry);
+    link(&mut m, h_retry, try_head);
+    add_try(
+        &mut m,
+        f,
+        vec![try_head, arm_a, arm_b, join1, join2],
+        handler,
+        exc,
+    );
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let d = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        d.stats.structure.try_splits, 0,
+        "uniform try sub-sequence with Alternates must stay in a single try wrapper: {:?}",
+        d.stats.structure
+    );
+    assert_eq!(
+        d.stats.structure.try_catches, 1,
+        "expected exactly one try/catch wrapper inside T$0: {:?}",
+        d.stats.structure
+    );
+    assert!(
+        d.text.contains("T$0: while (true)") && d.text.contains("continue T$0;"),
+        "expected single retry loop T$0 enclosing the entire try + Alternates:\n{}",
+        d.text
+    );
+}

@@ -100,6 +100,19 @@ pub struct DecompileIndex {
     descendant_bare_globals: Vec<BTreeSet<String>>,
     /// True when any live instruction in `module` is `Op::LoadGlobalObject`.
     has_load_global_object: bool,
+    /// `func.index()` → outward chain of enclosing `DefineSendableClass`
+    /// demangled/sanitized class identifiers (`level 0` = immediately enclosing
+    /// sendable class, `level 1` = next outer sendable class).
+    sendable_class_chains: Vec<Vec<String>>,
+    /// `func.index()` → expected JS `.length` (`Function::expected_arg_count` /
+    /// method affiliate / `DefineClassData::count`) when unambiguous across
+    /// definition sites.
+    func_expected_lengths: Vec<Option<u16>>,
+    /// Functions defined via `Op::DefineMethod` or `Const::MethodRef` (concise
+    /// methods / accessors carrying `[[HomeObject]]`).
+    pub(crate) concise_method_funcs: HashSet<FuncId>,
+    /// Private method functions materialized via `Op::CreatePrivateNames`.
+    pub(crate) private_method_funcs: HashSet<FuncId>,
     /// Pre-analyzed `Dialect::StaticArkTS` synthesized closure-carrier classes (`#68`).
     pub(crate) static_lambdas: crate::static_folds::StaticLambdaRegistry,
 }
@@ -133,6 +146,7 @@ impl DecompileIndex {
         let mut defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
         let mut own_bare_globals: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n_funcs];
         let mut class_ctors = HashSet::new();
+        let mut private_method_funcs = HashSet::new();
         let mut has_load_global_object = false;
         let mut lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>> = HashMap::new();
         for (fi, f) in module.functions.iter().enumerate() {
@@ -154,6 +168,11 @@ impl DecompileIndex {
                         }
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             class_ctors.insert(cls.ctor);
+                        }
+                        Op::CreatePrivateNames { names, .. } => {
+                            for_each_private_method_in_const(module, *names, |mf| {
+                                private_method_funcs.insert(mf);
+                            });
                         }
                         Op::LoadGlobalObject => {
                             has_load_global_object = true;
@@ -223,6 +242,8 @@ impl DecompileIndex {
         }
 
         let seed_chains = precompute_seed_chains(module, &parents, &const_method_refs);
+        let (sendable_class_chains, func_expected_lengths, concise_method_funcs) =
+            precompute_method_and_sendable_metadata(module, &defined_parents);
 
         let has_esm = !module.imports.is_empty()
             || !module.exports.is_empty()
@@ -242,6 +263,10 @@ impl DecompileIndex {
             const_method_refs,
             descendant_bare_globals,
             has_load_global_object,
+            sendable_class_chains,
+            func_expected_lengths,
+            concise_method_funcs,
+            private_method_funcs,
             static_lambdas: crate::static_folds::StaticLambdaRegistry::build(module),
         }
     }
@@ -286,6 +311,242 @@ impl DecompileIndex {
     pub(crate) fn has_load_global_object(&self) -> bool {
         self.has_load_global_object
     }
+
+    /// Resolve `callruntime.ldsendableclass <level>` for `func` (`O(1)` lookup).
+    #[inline]
+    pub(crate) fn sendable_class_at(&self, func: FuncId, level: u32) -> Option<&str> {
+        self.sendable_class_chains
+            .get(func.index())
+            .and_then(|chain| chain.get(level as usize))
+            .map(String::as_str)
+    }
+
+    /// Expected JS `.length` of `func` from `DefineFunc`/`DefineMethod`/`DefineClass`/shape affiliate (`O(1)` lookup).
+    #[inline]
+    pub(crate) fn expected_length_of(&self, func: FuncId) -> Option<u16> {
+        self.func_expected_lengths
+            .get(func.index())
+            .copied()
+            .flatten()
+    }
+}
+
+fn record_expected_len(slots: &mut [Option<Option<u16>>], fid: FuncId, len: u16) {
+    let Some(slot) = slots.get_mut(fid.index()) else {
+        return;
+    };
+    match slot {
+        None => *slot = Some(Some(len)),
+        Some(Some(prev)) if *prev == len => {}
+        Some(_) => *slot = Some(None),
+    }
+}
+
+fn scan_shape_buffer_affiliates(
+    module: &Module,
+    buf_cid: erek_ir::ConstId,
+    expected_lens: &mut [Option<Option<u16>>],
+    concise: &mut HashSet<FuncId>,
+    mut on_method: impl FnMut(FuncId),
+) {
+    let Some(Const::ArrayLiteral(items)) = module.consts.get(buf_cid) else {
+        return;
+    };
+    let mut i = 0usize;
+    while i < items.len() {
+        if let Some(Const::MethodRef { func: fid, .. }) = module.consts.get(items[i]) {
+            concise.insert(*fid);
+            on_method(*fid);
+            if let Some(next_cid) = items.get(i + 1) {
+                let aff = match module.consts.get(*next_cid) {
+                    Some(Const::MethodAffiliate(len)) => Some(*len),
+                    Some(Const::Int32(n)) => u16::try_from(*n).ok(),
+                    Some(Const::Number(bits)) => {
+                        let v = f64::from_bits(*bits);
+                        (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= u16::MAX as f64)
+                            .then_some(v as u16)
+                    }
+                    _ => None,
+                };
+                if let Some(len) = aff {
+                    record_expected_len(expected_lens, *fid, len);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn sendable_class_ident(module: &Module, ctor: FuncId) -> Option<String> {
+    let raw = sym_str(module, module.func(ctor)?.name);
+    let clean = match crate::legalize::unmangle_es2abc_name(&raw) {
+        Some("") => return None,
+        Some(s) => sanitize(s),
+        None => sanitize(&raw),
+    };
+    (!clean.is_empty() && clean != "_").then_some(clean)
+}
+
+fn precompute_method_and_sendable_metadata(
+    module: &Module,
+    defined_parents: &[Vec<FuncId>],
+) -> (Vec<Vec<String>>, Vec<Option<u16>>, HashSet<FuncId>) {
+    let n = module.functions.len();
+    let mut direct_sendable: Vec<Option<String>> = vec![None; n];
+    // `None` = unseen, `Some(Some(len))` = consistent, `Some(None)` = poisoned.
+    let mut expected_raw: Vec<Option<Option<u16>>> = vec![None; n];
+    let mut concise_method_funcs: HashSet<FuncId> = HashSet::new();
+
+    for (fi, fd) in module.functions.iter().enumerate() {
+        let _owner = FuncId::new(fi as u32);
+        for &bid in &fd.blocks {
+            let Some(block) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::DefineFunc { body, length, .. } => {
+                        record_expected_len(&mut expected_raw, *body, *length);
+                    }
+                    Op::DefineMethod {
+                        object,
+                        func,
+                        length,
+                        ..
+                    } => {
+                        if let Some(body) = crate::classfold::peel_closure_body(module, *func) {
+                            concise_method_funcs.insert(body);
+                            record_expected_len(&mut expected_raw, body, *length);
+                            // Static initializer `definemethod` targeting a `DefineSendableClass`
+                            // result belongs to that sendable class's direct scope.
+                            if let Some(cls_inst) = def_inst(module, *object)
+                                && let Op::DefineSendableClass(cls) = &cls_inst.op
+                                && let Some(cname) = sendable_class_ident(module, cls.ctor)
+                                && let Some(slot) = direct_sendable.get_mut(body.index())
+                            {
+                                slot.get_or_insert(cname);
+                            }
+                        }
+                    }
+                    Op::DefineClass(cls) => {
+                        record_expected_len(&mut expected_raw, cls.ctor, cls.count);
+                        scan_shape_buffer_affiliates(
+                            module,
+                            cls.members,
+                            &mut expected_raw,
+                            &mut concise_method_funcs,
+                            |_| {},
+                        );
+                    }
+                    Op::DefineSendableClass(cls) => {
+                        record_expected_len(&mut expected_raw, cls.ctor, cls.count);
+                        let cname = sendable_class_ident(module, cls.ctor);
+                        if let Some(ref c) = cname
+                            && let Some(slot) = direct_sendable.get_mut(cls.ctor.index())
+                        {
+                            slot.get_or_insert_with(|| c.clone());
+                        }
+                        scan_shape_buffer_affiliates(
+                            module,
+                            cls.members,
+                            &mut expected_raw,
+                            &mut concise_method_funcs,
+                            |mfid| {
+                                if let Some(ref c) = cname
+                                    && let Some(slot) = direct_sendable.get_mut(mfid.index())
+                                {
+                                    slot.get_or_insert_with(|| c.clone());
+                                }
+                            },
+                        );
+                    }
+                    Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. } => {
+                        scan_shape_buffer_affiliates(
+                            module,
+                            *shape,
+                            &mut expected_raw,
+                            &mut concise_method_funcs,
+                            |_| {},
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut sendable_chains = vec![Vec::new(); n];
+    let has_any_sendable = direct_sendable.iter().any(Option::is_some);
+    if has_any_sendable {
+        let mut visited = HashSet::new();
+        for (fi, slot_chain) in sendable_chains.iter_mut().enumerate() {
+            visited.clear();
+            let mut chain = Vec::new();
+            let mut cur = FuncId::new(fi as u32);
+            while visited.insert(cur) {
+                if let Some(Some(cname)) = direct_sendable.get(cur.index()) {
+                    chain.push(cname.clone());
+                }
+                match defined_parents.get(cur.index()).and_then(|ps| ps.first()) {
+                    Some(&p) => cur = p,
+                    None => break,
+                }
+            }
+            *slot_chain = chain;
+        }
+    }
+
+    let expected_lengths = expected_raw.into_iter().map(Option::flatten).collect();
+    (sendable_chains, expected_lengths, concise_method_funcs)
+}
+
+/// Unindexed fallback for resolving `callruntime.ldsendableclass <level>` when
+/// `recover_func` is invoked without a prebuilt [`DecompileIndex`].
+pub(crate) fn resolve_sendable_class_unindexed(
+    module: &Module,
+    func: FuncId,
+    level: u32,
+) -> Option<String> {
+    let method_refs = ConstMethodRefCache::build(module);
+    let n = module.functions.len();
+    let mut defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n];
+    for (fi, f) in module.functions.iter().enumerate() {
+        let p = FuncId::new(fi as u32);
+        for &b in &f.blocks {
+            let Some(block) = module.block(b) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                for_each_defined_child(&method_refs, &inst.op, |child| {
+                    if child != p
+                        && let Some(plist) = defined_parents.get_mut(child.index())
+                        && !plist.contains(&p)
+                    {
+                        plist.push(p);
+                    }
+                });
+                if let Op::DefineMethod { func: mf, .. } = &inst.op
+                    && let Some(body) = crate::classfold::peel_closure_body(module, *mf)
+                    && body != p
+                    && let Some(plist) = defined_parents.get_mut(body.index())
+                    && !plist.contains(&p)
+                {
+                    plist.push(p);
+                }
+            }
+        }
+    }
+    let (chains, _, _) = precompute_method_and_sendable_metadata(module, &defined_parents);
+    chains
+        .get(func.index())
+        .and_then(|c| c.get(level as usize))
+        .cloned()
 }
 
 /// Precompute inherited lexical-environment chains for every child function in
@@ -387,6 +648,9 @@ pub struct NameScopes {
     /// Effective lexical hop count (`level + GetEnv hops`) for `GetLexVar` /
     /// `PutLexVar` instructions.
     effective_levels: HashMap<InstId, u16>,
+    /// `(CreatePrivateNames inst, slot)` → `(resolved_name, level, own)` for
+    /// private method closures installed into the current lexical environment.
+    priv_method_slots: BTreeMap<(InstId, u16), (String, u16, bool)>,
     /// Child function → the env chain captured at its definition site
     /// (first site in augmented-RPO wins — deterministic). Populated only
     /// when `record_defines` is enabled, sharing a single [`Arc`] across
@@ -410,6 +674,16 @@ impl NameScopes {
     /// [`EnvBase::Value`] / [`Op::GetEnv`] chain) for `inst`.
     pub(crate) fn effective_level_of(&self, inst: InstId) -> Option<u16> {
         self.effective_levels.get(&inst).copied()
+    }
+
+    /// Resolved `(name, level, own)` for a private method lexenv `slot`
+    /// populated by `Op::CreatePrivateNames` at `inst`.
+    pub(crate) fn create_private_slot(
+        &self,
+        inst: InstId,
+        slot: u16,
+    ) -> Option<&(String, u16, bool)> {
+        self.priv_method_slots.get(&(inst, slot))
     }
 
     /// Whether any resolved raw name in this scope table sanitizes to the
@@ -488,6 +762,7 @@ impl NameScopes {
             resolved: BTreeMap::new(),
             own_lex: HashSet::new(),
             effective_levels: HashMap::new(),
+            priv_method_slots: BTreeMap::new(),
             defines: BTreeMap::new(),
         };
         let Some(func) = module.func(func_id) else {
@@ -638,12 +913,37 @@ pub(crate) fn for_each_defined_child(
                 f(m);
             }
         }
-        Op::AllocObject { shape } => {
+        Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. } => {
             for &m in method_refs.get(*shape) {
                 f(m);
             }
         }
         _ => {}
+    }
+}
+
+/// Visit every non-accessor private method [`FuncId`] (`Method`,
+/// `GeneratorMethod`, `AsyncGeneratorMethod`) inside a `CreatePrivateNames`
+/// literal-array [`erek_ir::ConstId`].
+pub(crate) fn for_each_private_method_in_const(
+    module: &Module,
+    cid: erek_ir::ConstId,
+    mut f: impl FnMut(FuncId),
+) {
+    let Some(Const::ArrayLiteral(elems)) = module.consts.get(cid) else {
+        return;
+    };
+    for &ecid in elems {
+        if let Some(Const::MethodRef { func, kind }) = module.consts.get(ecid)
+            && matches!(
+                kind,
+                erek_ir::consts::LitMethodKind::Method
+                    | erek_ir::consts::LitMethodKind::GeneratorMethod
+                    | erek_ir::consts::LitMethodKind::AsyncGeneratorMethod
+            )
+        {
+            f(*func);
+        }
     }
 }
 
@@ -714,6 +1014,7 @@ fn step_inst(
                 | Op::DefineClass(_)
                 | Op::DefineSendableClass(_)
                 | Op::AllocObject { .. }
+                | Op::CreatePrivateNames { .. }
         )
     {
         if let Op::DefineFunc {
@@ -913,12 +1214,26 @@ fn step_inst(
             *cached_arc = None;
             stack.pop();
         }
-        Op::CreatePrivateNames { names, .. } => {
+        Op::CreatePrivateNames { count, names } => {
             if let Some(top) = stack.last_mut() {
                 *cached_arc = None;
                 let top_mut = Arc::make_mut(top);
                 for n in string_array(module, *names).unwrap_or_default() {
                     top_mut.priv_names.push(Some(n));
+                }
+            }
+            if let Some(Const::ArrayLiteral(elems)) = module.consts.get(*names) {
+                let own = stack.len() > seed_len;
+                let mut cur_slot = *count;
+                for &ecid in elems {
+                    if matches!(module.consts.get(ecid), Some(Const::MethodRef { .. })) {
+                        let slot_name = resolve_slot_usize(stack.as_slice(), 0, cur_slot)
+                            .unwrap_or_else(|| lex_fallback_usize(stack.len(), 0, cur_slot));
+                        scopes
+                            .priv_method_slots
+                            .insert((iid, cur_slot), (slot_name, 0, own));
+                        cur_slot = cur_slot.saturating_add(1);
+                    }
                 }
             }
         }
@@ -1138,7 +1453,14 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
                 let s = sym_str(module, fd.name);
                 s.strip_prefix("%%property-").unwrap_or(&s).to_string()
             }),
-        Op::DefineFunc { body, .. } => module.func(*body).map(|f| sym_str(module, f.name)),
+        Op::DefineFunc { body, .. } => module.func(*body).and_then(|f| {
+            let s = sym_str(module, f.name);
+            match crate::legalize::unmangle_es2abc_name(&s) {
+                Some("") => None,
+                Some(clean) => Some(clean.to_string()),
+                None => Some(s),
+            }
+        }),
         Op::CallStatic { callee: body, .. } | Op::CallVirt { callee: body, .. } => {
             module.func(*body).and_then(|f| {
                 let s = sym_str(module, f.name);
@@ -1157,7 +1479,14 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
             })
         }
         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-            module.func(cls.ctor).map(|f| sym_str(module, f.name))
+            module.func(cls.ctor).and_then(|f| {
+                let s = sym_str(module, f.name);
+                match crate::legalize::unmangle_es2abc_name(&s) {
+                    Some("") => None,
+                    Some(clean) => Some(clean.to_string()),
+                    None => Some(s),
+                }
+            })
         }
         _ => None,
     }
@@ -1277,7 +1606,10 @@ fn def_inst(module: &Module, v: ValueId) -> Option<&erek_ir::function::Inst> {
 /// [`Op::LoadModuleVar`].
 fn load_module_slot(module: &Module, v: ValueId) -> Option<u32> {
     match &def_inst(module, v)?.op {
-        Op::LoadModuleVar { index, .. } => Some(*index),
+        Op::LoadModuleVar {
+            index,
+            kind: ModuleVarKind::Local | ModuleVarKind::SendableLocal,
+        } => Some(*index),
         _ => None,
     }
 }
@@ -1327,8 +1659,13 @@ fn defined_value_name(module: &Module, v: ValueId) -> Option<String> {
 /// through verbatim. Applied ONLY to the module-slot evidence channel —
 /// display names elsewhere keep the file's verbatim bytes.
 fn demangle_internal_name(raw: String) -> String {
+    if let Some(unmangled) = crate::legalize::unmangle_es2abc_name(&raw)
+        && !unmangled.is_empty()
+    {
+        return unmangled.to_string();
+    }
     match raw.rfind('#') {
-        Some(i) if i + 1 < raw.len() => raw[i + 1..].to_string(),
+        Some(i) if i + 1 < raw.len() && !raw[i + 1..].starts_with('^') => raw[i + 1..].to_string(),
         _ => raw,
     }
 }
@@ -1537,7 +1874,7 @@ fn load_local_module_slot(module: &Module, v: ValueId) -> Option<u32> {
     match &def_inst(module, v)?.op {
         Op::LoadModuleVar {
             index,
-            kind: ModuleVarKind::Local | ModuleVarKind::SendableLocal | ModuleVarKind::SendableClass,
+            kind: ModuleVarKind::Local | ModuleVarKind::SendableLocal,
         } => Some(*index),
         _ => None,
     }

@@ -115,7 +115,14 @@ pub(in crate::emit) enum PrintTask<'b> {
         ctor: FuncId,
         members: erek_ir::ConstId,
         member_attrs: &'b [erek_ir::op::MemberAttrs],
+        sendable: bool,
+        has_heritage: bool,
         decorators: Option<&'b crate::decorators::ClassDecorators>,
+    },
+    ClassTailItems {
+        pad: String,
+        indent: usize,
+        items: &'b [super::decl::ClassTailItem],
     },
     ClassMethods {
         pad: String,
@@ -854,6 +861,23 @@ impl<'m> Emitter<'m> {
             PrintRoot::Expr(e, _) => scan_expr_inline_funcs(method_refs, e, &mut queue),
             PrintRoot::ClassMethod { func, .. } => queue.push(*func),
         }
+        for items in self.active_class_tails.values() {
+            for item in items {
+                match item {
+                    super::decl::ClassTailItem::Method { key, func, .. } => {
+                        if let super::decl::TailMethodKey::Computed(kexpr) = key {
+                            scan_expr_inline_funcs(method_refs, kexpr, &mut queue);
+                        }
+                        queue.push(*func);
+                    }
+                    super::decl::ClassTailItem::StaticBlock(init_fid)
+                    | super::decl::ClassTailItem::InstanceInit { func: init_fid, .. }
+                    | super::decl::ClassTailItem::PrivateMethodBind { func: init_fid, .. } => {
+                        queue.push(*init_fid);
+                    }
+                }
+            }
+        }
 
         let mut inline_pool: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
         while let Some(fid) = queue.pop() {
@@ -882,6 +906,64 @@ impl<'m> Emitter<'m> {
             }
         }
 
+        let mut all_class_tails = std::mem::take(&mut self.active_class_tails);
+        if self.current_dialect != erek_ir::Dialect::StaticArkTS && !self.opts.has_sugar_extension()
+        {
+            for pre in inline_pool.values_mut() {
+                let sub = super::decl::extract_class_tails(self.module, self.index, &mut pre.body);
+                all_class_tails.extend(sub);
+            }
+            for (&ctor, items) in &all_class_tails {
+                for item in items {
+                    let super::decl::ClassTailItem::InstanceInit {
+                        ctor_callee_name,
+                        func: init_fid,
+                    } = item
+                    else {
+                        continue;
+                    };
+                    let Some((init_body, wrap_iife, init_struct, init_folds)) =
+                        inline_pool.get(init_fid).map(|p| {
+                            let (b, w) = super::decl::prepare_static_block_body(&p.body);
+                            (b, w, p.struct_stats.clone(), p.fold_stats.clone())
+                        })
+                    else {
+                        continue;
+                    };
+                    if wrap_iife {
+                        continue;
+                    }
+                    if let Some(ctor_pre) = inline_pool.get_mut(&ctor)
+                        && super::decl::inline_instance_init_in_ctor(
+                            &mut ctor_pre.body,
+                            ctor_callee_name,
+                            &init_body,
+                        )
+                    {
+                        self.stats.function_bodies += 1;
+                        self.stats.structure = merge_struct_stats(
+                            std::mem::take(&mut self.stats.structure),
+                            &init_struct,
+                        );
+                        self.stats.folds =
+                            merge_fold_stats(std::mem::take(&mut self.stats.folds), &init_folds);
+                    }
+                }
+            }
+        }
+        let mut static_block_bodies: HashMap<FuncId, (Box<[SNode]>, bool)> = HashMap::new();
+        for items in all_class_tails.values() {
+            for item in items {
+                if let super::decl::ClassTailItem::StaticBlock(init_fid) = item
+                    && !static_block_bodies.contains_key(init_fid)
+                    && let Some(pre) = inline_pool.get(init_fid)
+                {
+                    static_block_bodies
+                        .insert(*init_fid, super::decl::prepare_static_block_body(&pre.body));
+                }
+            }
+        }
+
         let top_decorators = std::mem::take(&mut self.active_ts_decorators);
         let mut dec_scope = TsDecoratorScope::from_root(
             (!top_decorators.is_empty()).then_some(&top_decorators),
@@ -899,6 +981,9 @@ impl<'m> Emitter<'m> {
         }
         for pre in inline_pool.values() {
             collect_negated_ifs_in_nodes(&pre.body, &mut negated_ifs);
+        }
+        for (boxed_body, _) in static_block_bodies.values() {
+            collect_negated_ifs_in_nodes(boxed_body, &mut negated_ifs);
         }
 
         // Pre-substitute captured expressions (`this.<field>` / `param$<i>`) for
@@ -1304,6 +1389,7 @@ impl<'m> Emitter<'m> {
                     closing,
                 } => {
                     self.emitting_funcs.remove(&func);
+                    self.sendable_directive_ctors.remove(&func);
                     self.current_kind = prev_kind;
                     self.hoisted = prev_hoisted;
                     dec_scope = prev_dec_scope;
@@ -1315,6 +1401,8 @@ impl<'m> Emitter<'m> {
                     ctor,
                     members,
                     member_attrs,
+                    sendable,
+                    has_heritage,
                     decorators,
                 } => {
                     self.step_start_class_body(
@@ -1323,10 +1411,36 @@ impl<'m> Emitter<'m> {
                         ctor,
                         members,
                         member_attrs,
+                        sendable,
+                        has_heritage,
                         decorators,
+                        all_class_tails.get(&ctor).map(Vec::as_slice),
+                        &inline_pool,
                         &mut tasks,
                         out,
                     );
+                }
+                PrintTask::ClassTailItems { pad, indent, items } => {
+                    if let Some((first_item, rest_items)) = items.split_first() {
+                        if !rest_items.is_empty() {
+                            tasks.push(PrintTask::ClassTailItems {
+                                pad: pad.clone(),
+                                indent,
+                                items: rest_items,
+                            });
+                        }
+                        self.step_emit_class_tail_item(
+                            &pad,
+                            indent,
+                            first_item,
+                            &inline_pool,
+                            &static_block_bodies,
+                            &inline_decorators,
+                            &mut dec_scope,
+                            &mut tasks,
+                            out,
+                        );
+                    }
                 }
                 PrintTask::ClassMethods {
                     pad,
@@ -1857,6 +1971,7 @@ impl<'m> Emitter<'m> {
                             &pad,
                             indent,
                             name,
+                            false,
                             *ctor,
                             heritage.as_deref(),
                             *members,
@@ -1874,6 +1989,10 @@ impl<'m> Emitter<'m> {
                     Some(v) => {
                         out.push_str(&format!("{pad}{kw} {name} = "));
                         tasks.push(PrintTask::Raw(";\n"));
+                        if self.is_es2abc_anon_fn_or_class(v) {
+                            out.push_str("(0, ");
+                            tasks.push(PrintTask::Raw(")"));
+                        }
                         tasks.push(PrintTask::Expr { expr: v, prec: 0 });
                     }
                     None => out.push_str(&format!("{pad}{kw} {name};\n")),
@@ -1911,6 +2030,10 @@ impl<'m> Emitter<'m> {
                 }
                 out.push_str(&format!("{pad}{target} = "));
                 tasks.push(PrintTask::Raw(";\n"));
+                if self.is_es2abc_anon_fn_or_class(value) {
+                    out.push_str("(0, ");
+                    tasks.push(PrintTask::Raw(")"));
+                }
                 tasks.push(PrintTask::Expr {
                     expr: value,
                     prec: 0,
@@ -1947,6 +2070,7 @@ impl<'m> Emitter<'m> {
             pad,
             indent,
             &local_name,
+            false,
             ctor,
             heritage,
             members,
@@ -1988,11 +2112,11 @@ impl<'m> Emitter<'m> {
                 let hoisted = self.hoisted.contains(name);
                 if let Expr::Class {
                     ctor,
+                    name: cls_name,
                     heritage,
                     members,
                     member_attrs,
                     sendable,
-                    ..
                 } = value
                 {
                     let cls_decs = if self.opts.ts && !self.opts.has_sugar_extension() {
@@ -2000,37 +2124,44 @@ impl<'m> Emitter<'m> {
                     } else {
                         None
                     };
-                    if hoisted && let Some(decs) = cls_decs {
-                        self.step_start_assigned_decorated_class(
-                            &pad,
-                            indent,
-                            name,
-                            *ctor,
-                            heritage.as_deref(),
-                            *members,
-                            member_attrs,
-                            *sendable,
-                            decs,
-                            dec_scope,
-                            tasks,
-                            out,
-                        );
-                    } else {
-                        self.step_start_class(
-                            &pad,
-                            indent,
-                            name,
-                            *ctor,
-                            heritage.as_deref(),
-                            *members,
-                            member_attrs,
-                            *sendable,
-                            cls_decs,
-                            tasks,
-                            out,
-                        );
+                    let has_sugar = !*sendable
+                        && self.opts.has_sugar_extension()
+                        && self.sugar_components.contains_key(&(*ctor, name.clone()));
+                    let same_display = !cls_name.is_empty() && &sanitize(cls_name) == name;
+                    if cls_decs.is_some() || has_sugar || same_display {
+                        if hoisted && let Some(decs) = cls_decs {
+                            self.step_start_assigned_decorated_class(
+                                &pad,
+                                indent,
+                                name,
+                                *ctor,
+                                heritage.as_deref(),
+                                *members,
+                                member_attrs,
+                                *sendable,
+                                decs,
+                                dec_scope,
+                                tasks,
+                                out,
+                            );
+                        } else {
+                            self.step_start_class(
+                                &pad,
+                                indent,
+                                name,
+                                false,
+                                *ctor,
+                                heritage.as_deref(),
+                                *members,
+                                member_attrs,
+                                *sendable,
+                                cls_decs,
+                                tasks,
+                                out,
+                            );
+                        }
+                        return;
                     }
-                    return;
                 }
                 if hoisted {
                     out.push_str(&format!("{pad}{name} = "));
@@ -2038,6 +2169,10 @@ impl<'m> Emitter<'m> {
                     out.push_str(&format!("{pad}{kw} {name} = "));
                 }
                 tasks.push(PrintTask::Raw(";\n"));
+                if self.is_es2abc_anon_fn_or_class(value) {
+                    out.push_str("(0, ");
+                    tasks.push(PrintTask::Raw(")"));
+                }
                 tasks.push(PrintTask::Expr {
                     expr: value,
                     prec: 0,
@@ -2095,23 +2230,64 @@ impl<'m> Emitter<'m> {
                 value,
                 own,
             } => {
-                let member = if *dot_legal {
-                    format!(".{name}")
+                if *own
+                    && self.current_dialect != erek_ir::Dialect::StaticArkTS
+                    && !self.opts.has_sugar_extension()
+                {
+                    if name == "length" {
+                        out.push_str(&format!(
+                            "{pad}((_o, _v) => Array.isArray(_o) ? (_o.length = _v) : Object.defineProperty(_o, \"length\", {{ value: _v, writable: true, enumerable: true, configurable: true }}))("
+                        ));
+                        tasks.push(PrintTask::Raw("); /*own*/\n"));
+                        tasks.push(PrintTask::Expr {
+                            expr: value,
+                            prec: 0,
+                        });
+                        tasks.push(PrintTask::Raw(", "));
+                        tasks.push(PrintTask::Expr {
+                            expr: object,
+                            prec: 0,
+                        });
+                    } else {
+                        let enum_lit = if is_class_prototype_receiver(self.module, object) {
+                            "false"
+                        } else {
+                            "true"
+                        };
+                        let key_lit = render_pool_string(self.module, name);
+                        out.push_str(&format!("{pad}Object.defineProperty("));
+                        tasks.push(PrintTask::RawOwned(format!(
+                            ", writable: true, enumerable: {enum_lit}, configurable: true }}); /*own*/\n"
+                        )));
+                        tasks.push(PrintTask::Expr {
+                            expr: value,
+                            prec: 0,
+                        });
+                        tasks.push(PrintTask::RawOwned(format!(", {key_lit}, {{ value: ")));
+                        tasks.push(PrintTask::Expr {
+                            expr: object,
+                            prec: 0,
+                        });
+                    }
                 } else {
-                    format!("[{}]", render_pool_string(self.module, name))
-                };
-                let tag = if *own { " /*own*/" } else { "" };
-                out.push_str(&pad);
-                tasks.push(PrintTask::RawOwned(format!(";{tag}\n")));
-                tasks.push(PrintTask::Expr {
-                    expr: value,
-                    prec: 0,
-                });
-                tasks.push(PrintTask::RawOwned(format!("{member} = ")));
-                tasks.push(PrintTask::Expr {
-                    expr: object,
-                    prec: 19,
-                });
+                    let member = if *dot_legal {
+                        format!(".{name}")
+                    } else {
+                        format!("[{}]", render_pool_string(self.module, name))
+                    };
+                    let tag = if *own { " /*own*/" } else { "" };
+                    out.push_str(&pad);
+                    tasks.push(PrintTask::RawOwned(format!(";{tag}\n")));
+                    tasks.push(PrintTask::Expr {
+                        expr: value,
+                        prec: 0,
+                    });
+                    tasks.push(PrintTask::RawOwned(format!("{member} = ")));
+                    tasks.push(PrintTask::Expr {
+                        expr: object,
+                        prec: 19,
+                    });
+                }
             }
             Stmt::StoreIndex {
                 object,
@@ -2125,23 +2301,68 @@ impl<'m> Emitter<'m> {
                 value,
                 own,
             } => {
-                let tag = if *own { " /*own*/" } else { "" };
-                out.push_str(&pad);
-                tasks.push(PrintTask::RawOwned(format!(";{tag}\n")));
-                tasks.push(PrintTask::Expr {
-                    expr: value,
-                    prec: 0,
-                });
-                tasks.push(PrintTask::Raw("] = "));
-                tasks.push(PrintTask::Expr {
-                    expr: index,
-                    prec: 0,
-                });
-                tasks.push(PrintTask::Raw("["));
-                tasks.push(PrintTask::Expr {
-                    expr: object,
-                    prec: 19,
-                });
+                if *own
+                    && self.current_dialect != erek_ir::Dialect::StaticArkTS
+                    && !self.opts.has_sugar_extension()
+                {
+                    if matches!(index, Expr::Lit(Lit::String(s)) if s == "length") {
+                        out.push_str(&format!(
+                            "{pad}((_o, _v) => Array.isArray(_o) ? (_o.length = _v) : Object.defineProperty(_o, \"length\", {{ value: _v, writable: true, enumerable: true, configurable: true }}))("
+                        ));
+                        tasks.push(PrintTask::Raw("); /*own*/\n"));
+                        tasks.push(PrintTask::Expr {
+                            expr: value,
+                            prec: 0,
+                        });
+                        tasks.push(PrintTask::Raw(", "));
+                        tasks.push(PrintTask::Expr {
+                            expr: object,
+                            prec: 0,
+                        });
+                    } else {
+                        let enum_lit = if is_class_prototype_receiver(self.module, object) {
+                            "false"
+                        } else {
+                            "true"
+                        };
+                        out.push_str(&format!("{pad}Object.defineProperty("));
+                        tasks.push(PrintTask::RawOwned(format!(
+                            ", writable: true, enumerable: {enum_lit}, configurable: true }}); /*own*/\n"
+                        )));
+                        tasks.push(PrintTask::Expr {
+                            expr: value,
+                            prec: 0,
+                        });
+                        tasks.push(PrintTask::Raw(", { value: "));
+                        tasks.push(PrintTask::Expr {
+                            expr: index,
+                            prec: 0,
+                        });
+                        tasks.push(PrintTask::Raw(", "));
+                        tasks.push(PrintTask::Expr {
+                            expr: object,
+                            prec: 0,
+                        });
+                    }
+                } else {
+                    let tag = if *own { " /*own*/" } else { "" };
+                    out.push_str(&pad);
+                    tasks.push(PrintTask::RawOwned(format!(";{tag}\n")));
+                    tasks.push(PrintTask::Expr {
+                        expr: value,
+                        prec: 0,
+                    });
+                    tasks.push(PrintTask::Raw("] = "));
+                    tasks.push(PrintTask::Expr {
+                        expr: index,
+                        prec: 0,
+                    });
+                    tasks.push(PrintTask::Raw("["));
+                    tasks.push(PrintTask::Expr {
+                        expr: object,
+                        prec: 19,
+                    });
+                }
             }
             Stmt::DefineMethod {
                 object,
@@ -2273,6 +2494,10 @@ impl<'m> Emitter<'m> {
                 }
                 out.push_str(&format!("{pad}{clean} = "));
                 tasks.push(PrintTask::Raw(";\n"));
+                if self.is_es2abc_anon_fn_or_class(value) {
+                    out.push_str("(0, ");
+                    tasks.push(PrintTask::Raw(")"));
+                }
                 tasks.push(PrintTask::Expr {
                     expr: value,
                     prec: 0,
@@ -2315,6 +2540,10 @@ impl<'m> Emitter<'m> {
                 };
                 out.push_str(&format!("{pad}{target} = "));
                 tasks.push(PrintTask::Raw(";\n"));
+                if self.is_es2abc_anon_fn_or_class(value) {
+                    out.push_str("(0, ");
+                    tasks.push(PrintTask::Raw(")"));
+                }
                 tasks.push(PrintTask::Expr {
                     expr: value,
                     prec: 0,
@@ -2352,6 +2581,10 @@ impl<'m> Emitter<'m> {
                 }
                 out.push_str(&format!("{pad}{name} = "));
                 tasks.push(PrintTask::Raw(";\n"));
+                if self.is_es2abc_anon_fn_or_class(value) {
+                    out.push_str("(0, ");
+                    tasks.push(PrintTask::Raw(")"));
+                }
                 tasks.push(PrintTask::Expr {
                     expr: value,
                     prec: 0,
@@ -2490,6 +2723,45 @@ impl<'m> Emitter<'m> {
             return None;
         }
         Some(format!("// line {}", loc.line))
+    }
+}
+
+fn is_defined_class_value(module: &Module, v: erek_ir::ValueId) -> bool {
+    let Some(val) = module.value(v) else {
+        return false;
+    };
+    let ValueDef::Inst(iid) = val.def else {
+        return false;
+    };
+    module
+        .inst(iid)
+        .is_some_and(|inst| matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_)))
+}
+
+fn is_class_prototype_receiver(module: &Module, e: &Expr) -> bool {
+    match e {
+        Expr::PropName { object, name, .. } if name == "prototype" => match object.as_ref() {
+            Expr::Temp { value, .. } => is_defined_class_value(module, *value),
+            _ => false,
+        },
+        Expr::Temp { value, .. } => {
+            let Some(val) = module.value(*value) else {
+                return false;
+            };
+            let ValueDef::Inst(iid) = val.def else {
+                return false;
+            };
+            let Some(inst) = module.inst(iid) else {
+                return false;
+            };
+            match &inst.op {
+                Op::LoadProp { object, name } => {
+                    sym_str(module, *name) == "prototype" && is_defined_class_value(module, *object)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 

@@ -244,6 +244,7 @@ impl<'m> Ctx<'m> {
                 *idx += 1;
                 continue;
             }
+            let mut deferred_try_end: Option<usize> = None;
             if let Cov::Uniform(Some(p)) = self.f_mut().cov(children[i])
                 && Some(p) != active
             {
@@ -288,12 +289,18 @@ impl<'m> Ctx<'m> {
                         j += rejoin;
                     }
                 }
+                // Only defer `WrapTryRun(i..j)` when a block inside the try run
+                // `children[i..j]` itself jumps into a later `Alternates`
+                // (`if/S12.5_A3`); unrelated earlier try runs wrap immediately
+                // while keeping `children[j..]` intact for subsequent children.
                 let cross_try_alt = self.f().cut_defer.is_none()
                     && (j..children.len()).any(|alt_j| {
                         matches!(self.f().node(children[alt_j]), RegionNode::Alternates(_))
-                            && self.prefix_targets_alternates(&children[i..alt_j], children[alt_j])
+                            && self.prefix_targets_alternates(&children[i..j], children[alt_j])
                     });
-                if !cross_try_alt {
+                if cross_try_alt {
+                    deferred_try_end = Some(j);
+                } else {
                     if !self.is_suppressed(p) {
                         if j < children.len() && self.f_mut().cov(children[j]) == Cov::Mixed {
                             let after_fl = if j + 1 < children.len() {
@@ -302,6 +309,15 @@ impl<'m> Ctx<'m> {
                                 follow
                             };
                             if (i > 0 || j + 1 < children.len())
+                                && !(j + 1..children.len()).any(|alt_j| {
+                                    matches!(
+                                        self.f().node(children[alt_j]),
+                                        RegionNode::Alternates(_)
+                                    ) && self.prefix_targets_alternates(
+                                        &children[i..=j],
+                                        children[alt_j],
+                                    )
+                                })
                                 && let Some(plan) =
                                     self.plan_cut_try_slice(&children[i..=j], p, active)
                             {
@@ -352,6 +368,55 @@ impl<'m> Ctx<'m> {
                             });
                             return;
                         }
+                        if let Some((rel_off, tgt)) = self.find_try_handler_ramsey_merge(
+                            &children[i..],
+                            j - i,
+                            p,
+                            active,
+                            follow,
+                        ) {
+                            let d_max = i + rel_off;
+                            let cuts_later_alt = self.f().cut_defer.is_none()
+                                && (d_max..children.len()).any(|alt_j| {
+                                    matches!(
+                                        self.f().node(children[alt_j]),
+                                        RegionNode::Alternates(_)
+                                    ) && self.prefix_targets_alternates(
+                                        &children[j..d_max],
+                                        children[alt_j],
+                                    )
+                                });
+                            if !cuts_later_alt {
+                                let fl = self.entry_of(children[j]);
+                                let run_ids = children[i..j].to_vec();
+                                let tail_slice = children[j..d_max].to_vec();
+                                let (label, inner_fl, is_irr) = self.open_ramsey_scope(tgt);
+                                ts.sinks.push(Vec::new());
+                                if d_max < children.len() {
+                                    ts.tasks.push(StructTask::SeqStep {
+                                        children: children[d_max..].to_vec(),
+                                        idx: 0,
+                                        active,
+                                        follow,
+                                    });
+                                }
+                                ts.tasks
+                                    .push(StructTask::FinishRamseyScope { label, is_irr });
+                                ts.tasks.push(StructTask::SeqStep {
+                                    children: tail_slice,
+                                    idx: 0,
+                                    active,
+                                    follow: inner_fl,
+                                });
+                                ts.tasks.push(StructTask::WrapTryRun {
+                                    ids: run_ids,
+                                    p,
+                                    prologues: Vec::new(),
+                                    follow: fl,
+                                });
+                                return;
+                            }
+                        }
                     }
                     let fl = if j < children.len() {
                         self.entry_of(children[j])
@@ -374,13 +439,67 @@ impl<'m> Ctx<'m> {
                     return;
                 }
             }
-            let next_alt = (i..children.len()).find(|&j| {
+            // Invariant for non-`Cov::Uniform(active)` (`Cov::Mixed` / cross-try)
+            // `RegionNode::Alternates` pre-registration (`if/S12.5_A3`):
+            // 1. Do NOT eagerly pull unrelated leading children `i` into a distant
+            //    mixed-coverage `Alternates` when `children[i]` neither targets it
+            //    nor belongs to a deferred `cross_try_alt` span (`span_end`): single
+            //    children emit in place and `SeqStep` advances `idx` to `i + 1` with
+            //    `children[i + 1..]` (including the `Alternates`) preserved intact.
+            // 2. Conversely, NEVER slice off or consume a multi-child prefix
+            //    (`prefix_slice = children[i..j]`, `try_run_fold`, or
+            //    `find_ramsey_forward_merge`) if any child inside that multi-child
+            //    span jumps into a later `Alternates` outside the slice: widen `j`
+            //    (or open that `Alternates` first) so no child's jump into an
+            //    alternate arm can ever be swallowed without its `ArmScope` active.
+            let span_end = deferred_try_end.unwrap_or(i + 1);
+            let mut next_alt = (i..children.len()).find(|&j| {
                 matches!(self.f().node(children[j]), RegionNode::Alternates(_))
                     && (self.f_mut().cov(children[j]) == Cov::Uniform(active)
-                        || (j > i
+                        || (j >= span_end
                             && self.f().cut_defer.is_none()
-                            && self.prefix_targets_alternates(&children[i..j], children[j])))
+                            && self.prefix_targets_alternates(&children[i..span_end], children[j])))
             });
+            if let Some(mut j) = next_alt
+                && j > i
+                && self.f().cut_defer.is_none()
+            {
+                while let Some(later_j) = (j + 1..children.len()).find(|&m| {
+                    matches!(self.f().node(children[m]), RegionNode::Alternates(_))
+                        && self.prefix_targets_alternates(&children[i..=j], children[m])
+                }) {
+                    j = later_j;
+                }
+                next_alt = Some(j);
+            }
+            if next_alt.is_none() && self.f().cut_defer.is_none() {
+                // Before `try_run_fold` or `find_ramsey_forward_merge` can consume
+                // or slice a multi-child prefix `children[i..end]` (`end > i + 1`),
+                // check if any child in a prospective multi-child span jumps into a
+                // later `Alternates` `alt_j >= end`; if so, open `alt_j` first so
+                // its `ArmScope`s are active during `try_run_fold` / Ramsey emission.
+                let ramsey_end = self
+                    .find_ramsey_forward_merge(&children[i..], active, follow)
+                    .map(|(off, _)| i + off)
+                    .unwrap_or(i + 1);
+                // `try_run_fold` consumes at most `1 + MAX_ARM` (`9`) plain blocks
+                // starting at `i` when `children[i]` is a conditional `Block`.
+                let max_fold_end = if matches!(self.f().node(children[i]), RegionNode::Block(_)) {
+                    (i + 9).min(children.len())
+                } else {
+                    i + 1
+                };
+                let probe_end = ramsey_end.max(max_fold_end);
+                if probe_end > i + 1 {
+                    next_alt = (i + 1..children.len()).find(|&alt_j| {
+                        let slice_end = alt_j.min(probe_end);
+                        slice_end > i + 1
+                            && matches!(self.f().node(children[alt_j]), RegionNode::Alternates(_))
+                            && self
+                                .prefix_targets_alternates(&children[i..slice_end], children[alt_j])
+                    });
+                }
+            }
             let Some(j) = next_alt else {
                 let consumed = if let Some(mut sink) = ts.sinks.pop() {
                     let c = self.try_run_fold(&children, i, active, follow, &mut sink);
@@ -939,6 +1058,26 @@ impl<'m> Ctx<'m> {
             return;
         }
 
+        if let Follow::Entry(join_b) = follow
+            && !self.f().loop_headers.contains(&join_b)
+            && !self.f().if_join_scopes.iter().any(|(b, _)| *b == join_b)
+            && !(self.f().shim_of.is_some()
+                && self.frame_shim_set().is_some_and(|s| !s.contains(&join_b))
+                && !self.verified_fallout.contains(&join_b)
+                && !self.hoist_rejoins.contains(&join_b))
+            && self
+                .f()
+                .arm_bodies
+                .last()
+                .is_none_or(|ab| ab.slice.contains(&join_b))
+            && self.if_arms_have_nested_cross_edge(head, then_r, else_r)
+        {
+            let label = format!("J${}", join_b.index());
+            self.f_mut().if_join_scopes.push((join_b, label.clone()));
+            ts.sinks.push(Vec::new());
+            ts.tasks.push(StructTask::FinishIfJoinScope { label });
+        }
+
         let act_t = if then_r.is_none() {
             self.edge_action_with_follow(head, t, follow)
         } else {
@@ -1027,10 +1166,7 @@ impl<'m> Ctx<'m> {
                                 && body_blocks.contains(&from)
                                 && matches!(
                                     class,
-                                    EdgeClass::Break {
-                                        labeled: false,
-                                        header: h
-                                    } if *h == header
+                                    EdgeClass::Break { header: h, .. } if *h == header
                                 )
                         });
                     if exit_is_break

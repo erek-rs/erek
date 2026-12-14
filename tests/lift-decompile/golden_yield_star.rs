@@ -90,21 +90,21 @@ fn golden_yield_star_delegate_gen() {
 var outer;
 let log;
 function func_main_0() {
-  inner = function* ___inner() {
+  inner = function* inner() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
   yield 1.0;
   yield 2.0;
   return "inner-done";
 };
-  outer = function* ___outer() {
+  outer = function* outer() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v39 = /*CreateGenerator plumbing*/ undefined /*fallback Param(funcobj): the hidden function-object slot has no JS surface form*/;
+  const v39 = /*CreateGenerator plumbing*/ outer;
   const inner$1 = inner;
   const value$1 = yield* inner$1();
   yield value$1;
   return undefined;
 };
-  let log = [];
+  const log = [];
   /* rethrow-only try/catch dissolved (semantic no-op) */
   const v127 = outer();
   for (const value of v127) {
@@ -131,15 +131,15 @@ fn golden_yield_star_delegate_array() {
     let expected = r#"var outer;
 let log;
 function func_main_0() {
-  outer = function* ___outer() {
+  outer = function* outer() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v5 = /*CreateGenerator plumbing*/ undefined /*fallback Param(funcobj): the hidden function-object slot has no JS surface form*/;
+  const v5 = /*CreateGenerator plumbing*/ outer;
   yield 0.0;
   yield* [10.0, 20.0, 30.0];
   yield 99.0;
   return undefined;
 };
-  let log = [];
+  const log = [];
   /* rethrow-only try/catch dissolved (semantic no-op) */
   const v101 = outer();
   for (const value of v101) {
@@ -173,25 +173,24 @@ var outer;
 let it;
 let log;
 function func_main_0() {
-  boom = function* ___boom() {
+  boom = function* boom() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
   yield "before";
   const Error$1 = Error;
   throw new Error$1("delegated-boom");
   /* unreachable */
 };
-  outer = function* ___outer() {
+  outer = function* outer() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v33 = /*CreateGenerator plumbing*/ undefined /*fallback Param(funcobj): the hidden function-object slot has no JS surface form*/;
+  const v33 = /*CreateGenerator plumbing*/ outer;
   const boom$1 = boom;
   yield* boom$1();
   yield "after";
   return undefined;
 };
-  let it = outer();
-  let log = [];
+  const it = outer();
+  const log = [];
   try {
-    /* try region 0: the handler continuation (the try's join) is nested below the protected run in the region tree — the unprotected tail is hoisted out of the try body to after the try/catch (the VM's PC-range dispatch rejoins there) */
     const v124 = it.next();
     v125 = v124;
     while (true) {
@@ -237,13 +236,13 @@ fn golden_yield_star_delegate_async() {
     // text is long (main's for-await driver); pin the outer body and
     // the absence of YieldStar machinery residues inside it.
     let outer = text
-        .split("outer = async function* ___outer() {")
+        .split("outer = async function* outer() {")
         .nth(1)
         .expect("outer present");
     let outer = outer.split("};").next().expect("outer body end");
     let expected = r#"
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v131 = /*CreateGenerator plumbing*/ undefined /*fallback Param(funcobj): the hidden function-object slot has no JS surface form*/;
+  const v131 = /*CreateGenerator plumbing*/ outer;
   const inner$1 = inner;
   /* rethrow-only try/catch dissolved (semantic no-op) */
   /* try region 1: protected statements are not contiguous in the structured output — this is wrapper #2 for the same region (catch body duplicated, finally-style) */
@@ -268,7 +267,7 @@ fn golden_yield_star_delegate_async() {
 fn golden_yield_star_delegate_async_main_folded() {
     let text = decompiled("delegate-async");
     let main = text
-        .split("main = async function ___main() {")
+        .split("main = async function main() {")
         .nth(1)
         .expect("main present");
     let main = main.split("\n};").next().expect("main body end");
@@ -308,7 +307,7 @@ fn golden_yield_star_delegate_async_main_folded() {
 fn golden_yield_star_delegate_async_main_for_await() {
     let text = decompiled("delegate-async");
     let main = text
-        .split("main = async function ___main() {")
+        .split("main = async function main() {")
         .nth(1)
         .expect("main present");
     let main = main.split("\n};").next().expect("main body end");

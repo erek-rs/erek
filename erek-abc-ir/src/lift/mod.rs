@@ -67,7 +67,7 @@ mod cfg;
 mod metadata;
 mod parallel;
 mod resolve;
-mod static_lift;
+pub(crate) mod static_lift;
 mod translate;
 
 use std::collections::{BTreeSet, HashMap};

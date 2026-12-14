@@ -907,6 +907,7 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
     // tails) so loop breaks emitted inside a `switch` (where JS unlabeled
     // `break;` exits the `switch`, not the loop) receive `labeled: true`.
     let mut enclosing_switch_head: Vec<Option<u32>> = vec![None; u_len];
+    let mut enclosing_irr: Vec<Option<RegionId>> = vec![None; u_len];
     let mut region_loops: Vec<(BlockId, BitSet)> = Vec::new();
     if let Some(r0) = root {
         enum SwWalk {
@@ -1000,6 +1001,7 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
                     RegionNode::Irreducible { blocks, .. } => {
                         for b in blocks {
                             if let Some(&bi) = builder.u_idx.get(b) {
+                                enclosing_irr[bi as usize] = Some(rid);
                                 mark_block(
                                     bi,
                                     cur_sw,
@@ -1181,6 +1183,16 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
                                 labeled: true,
                             };
                         }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(irr_rid) = enclosing_irr[ui as usize]
+                && enclosing_irr[vi as usize] != Some(irr_rid)
+            {
+                match &mut class {
+                    EdgeClass::Break { labeled, .. } | EdgeClass::Continue { labeled, .. } => {
+                        *labeled = true;
                     }
                     _ => {}
                 }

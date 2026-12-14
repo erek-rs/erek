@@ -181,14 +181,18 @@ fn format_leaf_class_descriptor_mode(desc: &str, heritage_clause: bool) -> Strin
         "std/core/Float" => return "Float".to_string(),
         "std/core/Double" => return "Double".to_string(),
         "std/core/Array" | "escompat/Array" => return "Array<Any>".to_string(),
+        "std/core/ReadonlyArray" | "escompat/ReadonlyArray" => {
+            return "ReadonlyArray<Any>".to_string();
+        }
         "std/core/Promise" | "escompat/Promise" => return "Promise<Any>".to_string(),
         "std/core/ArrayLike" => return "ArrayLike<Any>".to_string(),
         "std/core/Iterable" => return "Iterable<Any>".to_string(),
         "std/core/IterableIterator" => return "IterableIterator<Any>".to_string(),
         "std/core/Iterator" => return "Iterator<Any>".to_string(),
+        "std/core/IteratorResult" => return "IteratorResult<Any>".to_string(),
         "std/core/Set" | "escompat/Set" => return "Set<Any>".to_string(),
         "std/core/Map" | "escompat/Map" => return "Map<Any, Any>".to_string(),
-        "std/core/Record" | "escompat/Record" => return "Record<Any, Any>".to_string(),
+        "std/core/Record" | "escompat/Record" => return "Record<PropertyKey, Any>".to_string(),
         "std/core/WeakSet" | "escompat/WeakSet" => return "WeakSet<Object>".to_string(),
         "std/core/WeakMap" | "escompat/WeakMap" => return "WeakMap<Object, Any>".to_string(),
         _ => {}
@@ -359,6 +363,7 @@ pub fn is_internal_compiler_annotation_desc(desc: &str) -> bool {
     is_internal_async_annotation_desc(desc)
         || desc.starts_with("Larkruntime/annotation/")
         || desc.starts_with("L_ES")
+        || desc == "Lstd/annotations/InterfaceObjectLiteral;"
 }
 
 /// Format a [`ClassId`] in `module.classes` as its ArkTS 1.2 type spelling.
@@ -399,13 +404,16 @@ fn is_erased_fixed_array_elem_ty(rendered_elem_ty: &str) -> bool {
     let t = rendered_elem_ty.trim();
     t.contains(" => ")
         || (t.starts_with('[') && t.ends_with(']'))
+        || (t.contains(" | ") && t.contains('<'))
         || matches!(
             t,
             "Array<Any>"
+                | "ReadonlyArray<Any>"
                 | "Promise<Any>"
                 | "Set<Any>"
                 | "Map<Any, Any>"
                 | "Record<Any, Any>"
+                | "Record<PropertyKey, Any>"
                 | "ArrayLike<Any>"
                 | "Iterable<Any>"
                 | "IterableIterator<Any>"
@@ -1976,24 +1984,62 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
             continue;
         }
         let fid = FuncId::new(fi as u32);
-        let val_nullability = |v: ValueId| -> (bool, bool) {
-            let (mut u, mut n) = classify_static_null_undef(module, v);
-            if let Some(p) = chase_param_through_casts(module, v) {
+        let val_nullability = |reg: &StaticLambdaRegistry, v: ValueId| -> (bool, bool) {
+            let mut cur = crate::recover::chase_mov(module, v);
+            for _ in 0..=module.values.len() {
+                if let Some(val) = module.value(cur)
+                    && let ValueDef::Inst(ciid) = val.def
+                    && let Some(cinst) = module.inst(ciid)
+                    && let Op::CheckCast {
+                        val: inner,
+                        non_null: false,
+                        ..
+                    } = cinst.op
+                {
+                    cur = crate::recover::chase_mov(module, inner);
+                    continue;
+                }
+                break;
+            }
+            let (mut u, mut n) = classify_static_null_undef(module, cur);
+            if let Some(p) = chase_param_through_casts(module, cur) {
                 u |= reg.optional_undef_params.contains(&(fid, p as usize));
                 n |= reg.nullable_params.contains(&(fid, p as usize));
-            } else if let Some(val) = module.value(crate::recover::chase_mov(module, v))
+            } else if let Some(val) = module.value(cur)
                 && let ValueDef::Inst(piid) = val.def
                 && let Some(pinst) = module.inst(piid)
-                && let Op::Phi { entries } = &pinst.op
             {
-                for (_, iv) in entries {
-                    let (iu, inull) = classify_static_null_undef(module, *iv);
-                    u |= iu;
-                    n |= inull;
-                    if let Some(p) = chase_param_through_casts(module, *iv) {
-                        u |= reg.optional_undef_params.contains(&(fid, p as usize));
-                        n |= reg.nullable_params.contains(&(fid, p as usize));
+                match &pinst.op {
+                    Op::Phi { entries } => {
+                        for (_, iv) in entries {
+                            let (iu, inull) = classify_static_null_undef(module, *iv);
+                            u |= iu;
+                            n |= inull;
+                            if let Some(p) = chase_param_through_casts(module, *iv) {
+                                u |= reg.optional_undef_params.contains(&(fid, p as usize));
+                                n |= reg.nullable_params.contains(&(fid, p as usize));
+                            }
+                        }
                     }
+                    Op::CallStatic { callee, .. } => {
+                        u |= reg.optional_undef_returns.contains(callee);
+                        n |= reg.nullable_returns.contains(callee);
+                    }
+                    Op::CallVirt {
+                        callee, receiver, ..
+                    } => {
+                        u |= reg.optional_undef_returns.contains(callee);
+                        n |= reg.nullable_returns.contains(callee);
+                        let rc = crate::recover::chase_mov(module, *receiver);
+                        if let Some(Ty::Static(StaticTy::Reference(rcid))) =
+                            module.value(rc).map(|rv| &rv.ty)
+                            && let Some(plan) = reg.plans.get(rcid)
+                        {
+                            u |= reg.optional_undef_returns.contains(&plan.body_func);
+                            n |= reg.nullable_returns.contains(&plan.body_func);
+                        }
+                    }
+                    _ => {}
                 }
             }
             (u, n)
@@ -2010,14 +2056,27 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                 match &inst.op {
                     Op::StoreField {
                         class, field, val, ..
-                    }
-                    | Op::StoreStaticField { class, field, val } => {
-                        if val_nullability(*val).1 {
+                    } => {
+                        if val_nullability(reg, *val).1 {
                             reg.nullable_fields.insert((*class, *field));
                         }
                     }
+                    Op::StoreStaticField { class, field, val } => {
+                        let (is_u, is_n) = val_nullability(reg, *val);
+                        if is_n {
+                            reg.nullable_fields.insert((*class, *field));
+                        }
+                        if is_u
+                            && module
+                                .class(*class)
+                                .and_then(|c| c.fields.get(field.index()))
+                                .is_some_and(|fld| fld.initial_value.is_none())
+                        {
+                            reg.optional_undef_fields.insert((*class, *field));
+                        }
+                    }
                     Op::Return { value: Some(v) } => {
-                        let (u, n) = val_nullability(*v);
+                        let (u, n) = val_nullability(reg, *v);
                         if u {
                             reg.optional_undef_returns.insert(fid);
                         }
@@ -2988,7 +3047,7 @@ pub(crate) fn fold_static_func(
     fold_static_async(module, func_id, body, stats);
     fold_static_array_literals(body, stats);
     fold_static_boolean_conditions(module, func_id, params, body);
-    crate::folds::fold_with_params(body, params, stats);
+    crate::folds::fold_with_params_for_static(body, params, stats);
     fold_static_inline_arrows(body);
     propagate_static_checkcasts(module, func_id, params, body);
     crate::folds::unnest_deep_abrupt_else_chains(body);
@@ -3413,6 +3472,13 @@ fn fold_static_array_literals(body: &mut [SNode], stats: &mut FoldStats) {
                     // distinct from `decl_name`.
                     let safe_intervening = match leaf {
                         Leaf::Raw(Stmt::Elided { .. }) => true,
+                        Leaf::Raw(Stmt::Expr(
+                            check_e @ (Expr::NonNull { .. } | Expr::TypeAs { .. }),
+                        )) => {
+                            is_safe_intervening_array_builder_expr(check_e)
+                                && !expr_mentions_array(check_e, arr_vid, &arr_name)
+                                && elem_exprs.iter().all(is_pure_atom_expr)
+                        }
                         Leaf::Raw(Stmt::Declare {
                             name: decl_name,
                             mutable: false,
@@ -3484,7 +3550,16 @@ fn const_nonneg_usize(expr: &Expr) -> Option<usize> {
 }
 
 fn is_pure_atom_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::Lit(_) | Expr::Ident(_) | Expr::Temp { .. })
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Lit(_) | Expr::Ident(_) | Expr::Temp { .. } => return true,
+            Expr::NonNull { expr: inner }
+            | Expr::TypeAs { expr: inner, .. }
+            | Expr::PropName { object: inner, .. } => cur = inner,
+            _ => return false,
+        }
+    }
 }
 
 fn is_safe_intervening_array_builder_expr(root: &Expr) -> bool {
@@ -4464,6 +4539,20 @@ fn propagate_static_checkcasts(
                                 active_casts.insert(vname.clone(), ty.clone());
                                 continue;
                             }
+                            if let Leaf::Raw(Stmt::Expr(Expr::NonNull { expr })) = leaf
+                                && let Expr::Ident(vname) | Expr::Temp { name: vname, .. } =
+                                    expr.as_ref()
+                                && vname != "this"
+                                && vname != "super"
+                                && var_base_tys.get(vname).is_some_and(|bty| {
+                                    bty.split(" | ")
+                                        .map(str::trim)
+                                        .any(|m| m == "null" || m == "undefined")
+                                })
+                            {
+                                active_casts.insert(vname.clone(), "!".to_string());
+                                continue;
+                            }
                             if !active_casts.is_empty() {
                                 subst_leaf_exprs_mut(leaf, &mut |e| {
                                     rewrite_expr_with_active_casts(e, &active_casts);
@@ -4640,6 +4729,9 @@ fn rewrite_expr_with_active_casts(root: &mut Expr, active_casts: &HashMap<String
             && let Expr::Ident(n) | Expr::Temp { name: n, .. } = expr.as_ref()
             && let Some(ty) = active_casts.get(n)
         {
+            if ty == "!" {
+                continue;
+            }
             let inner = (**expr).clone();
             *cur = Expr::TypeAs {
                 expr: Box::new(inner),
@@ -4653,10 +4745,16 @@ fn rewrite_expr_with_active_casts(root: &mut Expr, active_casts: &HashMap<String
         };
         if let Some(ty) = narrowed_ty {
             let inner = std::mem::replace(cur, Expr::SuperMarker);
-            *cur = Expr::TypeAs {
-                expr: Box::new(inner),
-                ty,
-            };
+            if ty == "!" {
+                *cur = Expr::NonNull {
+                    expr: Box::new(inner),
+                };
+            } else {
+                *cur = Expr::TypeAs {
+                    expr: Box::new(inner),
+                    ty,
+                };
+            }
             continue;
         }
         stack.extend(expr_children_mut(cur));

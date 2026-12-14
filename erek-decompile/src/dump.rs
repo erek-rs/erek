@@ -1007,6 +1007,7 @@ mod tests {
                 value: Expr::Lit(Lit::Null),
                 tolerant: true,
                 lexical_record: false,
+                is_const: false,
             },
         );
         assert_eq!(out, "    globalThis[\"1x\"] = null /*try*/\n");

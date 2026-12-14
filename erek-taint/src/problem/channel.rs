@@ -31,7 +31,7 @@ use super::sparse::{
     CALL_GAP, CALL_REACTIVE, CALL_SOURCE_CB, CALL_SPREAD, CALL_VARIADIC, REACTIVE_DECLARE_WATCH,
     REACTIVE_FOREACH_UPDATE, REACTIVE_LAZY_CREATE,
 };
-use super::{DetHashMap, DetHashSet, FuncBitSet, SiteClass, TaintProblem};
+use super::{DetHashMap, DetHashSet, FuncBitSet, InteropPropAccess, SiteClass, TaintProblem};
 
 pub(super) const HARNESS_PUB_TAG: u32 = 1 << 31;
 pub(super) const LEX_CLASS_PUB_TAG: u32 = 1 << 30;
@@ -578,53 +578,73 @@ impl<'m> TaintProblem<'m> {
                             continue;
                         }
                         op if is_call_op(op) => {
-                            if let Some(ctor_site) = self.ctor_call_alloc_site(iid) {
-                                indirect_sites.insert(ctor_site);
-                            }
-                            if let Some(view) = CallSiteView::from_inst(self.module, inst)
-                                && let SiteClass::Summary { name, .. } =
-                                    self.compute_class(iid, true).0
-                                && let Some(sum) =
-                                    self.registry.peek(&name, view.explicit_args.len())
-                            {
-                                let args = view.explicit_args;
-                                let mut mark_val = |v: ValueId| {
-                                    let known = self.oracle.borrow().known_sites_at(v, iid);
-                                    for s in known.iter() {
-                                        indirect_sites.insert(s);
+                            if let Some(interop_access) = self.interop_prop_access(iid) {
+                                match interop_access {
+                                    InteropPropAccess::Store {
+                                        key: FieldKey::Named(_),
+                                        ..
+                                    } => {}
+                                    InteropPropAccess::Store { object, .. } => {
+                                        let known =
+                                            self.oracle.borrow().known_sites_at(object, iid);
+                                        for s in known.iter() {
+                                            indirect_sites.insert(s);
+                                        }
+                                        continue;
                                     }
-                                };
-                                for fl in &sum.flows {
-                                    match &fl.to {
-                                        Endpoint::Field(_) | Endpoint::Base => {
-                                            if let Some(base) = view.base_value(self.module, inst) {
-                                                mark_val(base);
-                                            }
-                                            if let Some(t) = view.this_arg {
-                                                mark_val(t);
-                                            }
+                                    InteropPropAccess::Load { .. } => continue,
+                                }
+                            } else {
+                                if let Some(ctor_site) = self.ctor_call_alloc_site(iid) {
+                                    indirect_sites.insert(ctor_site);
+                                }
+                                if let Some(view) = CallSiteView::from_inst(self.module, inst)
+                                    && let SiteClass::Summary { name, .. } =
+                                        self.compute_class(iid, true).0
+                                    && let Some(sum) =
+                                        self.registry.peek(&name, view.explicit_args.len())
+                                {
+                                    let args = view.explicit_args;
+                                    let mut mark_val = |v: ValueId| {
+                                        let known = self.oracle.borrow().known_sites_at(v, iid);
+                                        for s in known.iter() {
+                                            indirect_sites.insert(s);
                                         }
-                                        Endpoint::Param(idx) => {
-                                            if let Some(&av) = args.get(*idx as usize) {
-                                                mark_val(av);
+                                    };
+                                    for fl in &sum.flows {
+                                        match &fl.to {
+                                            Endpoint::Field(_) | Endpoint::Base => {
+                                                if let Some(base) =
+                                                    view.base_value(self.module, inst)
+                                                {
+                                                    mark_val(base);
+                                                }
+                                                if let Some(t) = view.this_arg {
+                                                    mark_val(t);
+                                                }
                                             }
-                                        }
-                                        Endpoint::AnyParamFrom(start) => {
-                                            if let Some(slice) = args.get(*start as usize..) {
-                                                for &av in slice {
+                                            Endpoint::Param(idx) => {
+                                                if let Some(&av) = args.get(*idx as usize) {
                                                     mark_val(av);
                                                 }
                                             }
-                                        }
-                                        Endpoint::Return | Endpoint::ReturnField(_) => {
-                                            if let Some(res) = inst.result {
-                                                mark_val(res);
+                                            Endpoint::AnyParamFrom(start) => {
+                                                if let Some(slice) = args.get(*start as usize..) {
+                                                    for &av in slice {
+                                                        mark_val(av);
+                                                    }
+                                                }
+                                            }
+                                            Endpoint::Return | Endpoint::ReturnField(_) => {
+                                                if let Some(res) = inst.result {
+                                                    mark_val(res);
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                continue;
                             }
-                            continue;
                         }
                         _ => {}
                     }
@@ -655,6 +675,14 @@ impl<'m> TaintProblem<'m> {
                             obj, class, field, ..
                         } => (*obj, resolve_static_field_sym(self.module, *class, *field)),
                         Op::EtsStoreByName { obj, field, .. } => (*obj, Some(*field)),
+                        op if is_call_op(op) => match self.interop_prop_access(iid) {
+                            Some(InteropPropAccess::Store {
+                                object,
+                                key: FieldKey::Named(prop),
+                                ..
+                            }) => (object, Some(prop)),
+                            _ => continue,
+                        },
                         _ => continue,
                     };
                     let Some(prop) = prop_opt else {

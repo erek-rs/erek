@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(crate) enum TailMethodKey {
+    Name(String),
+    Computed(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ClassTailItem {
+    Method {
+        is_static: bool,
+        key: TailMethodKey,
+        kind_override: Option<FunctionKind>,
+        func: FuncId,
+    },
+    StaticBlock(FuncId),
+    InstanceInit {
+        ctor_callee_name: String,
+        func: FuncId,
+    },
+    PrivateMethodBind {
+        var_name: String,
+        closure: Expr,
+        func: FuncId,
+    },
+}
+
 impl<'m> Emitter<'m> {
     fn should_emit_use_strict(&self, func: FuncId, rf: &RecoveredFunc) -> bool {
         self.module
@@ -10,6 +36,41 @@ impl<'m> Emitter<'m> {
             && rf.params[rf.hidden_params.min(rf.params.len())..]
                 .iter()
                 .all(|p| !p.starts_with("..."))
+            && self.default_param_split_index(rf).is_none()
+    }
+
+    fn should_emit_use_concurrent(&self, func: FuncId) -> bool {
+        self.current_dialect != erek_ir::Dialect::StaticArkTS
+            && self
+                .module
+                .func(func)
+                .is_some_and(|fd| fd.modifiers.contains(erek_ir::Modifiers::CONCURRENT))
+            && func_has_no_outer_lex_captures(self.module, func)
+    }
+
+    fn default_param_split_index(&self, rf: &RecoveredFunc) -> Option<usize> {
+        if self.current_dialect == erek_ir::Dialect::StaticArkTS
+            || self
+                .module
+                .func(rf.func)
+                .is_some_and(|f| self.module.func_dialect(f) == erek_ir::Dialect::StaticArkTS)
+        {
+            return None;
+        }
+        let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
+        let expected = match self.index {
+            Some(idx) => idx.expected_length_of(rf.func),
+            None => lookup_expected_length_unindexed(self.module, rf.func),
+        }? as usize;
+        if expected < visible.len()
+            && !visible[expected].starts_with("...")
+            && !func_uses_arguments(self.module, rf.func)
+            && func_has_default_guard_for_param(self.module, rf.func, rf.hidden_params + expected)
+        {
+            Some(expected)
+        } else {
+            None
+        }
     }
 
     /// Returns the (legalized, minted) emitted name and the raw name.
@@ -49,19 +110,39 @@ impl<'m> Emitter<'m> {
                 &self.ts_enums,
             ));
         }
+        let class_tails = if self.current_dialect != erek_ir::Dialect::StaticArkTS
+            && !self.opts.has_sugar_extension()
+        {
+            extract_class_tails(self.module, self.index, &mut body)
+        } else {
+            BTreeMap::new()
+        };
         self.stats.functions += 1;
         self.current_fn_has_fallback = false;
         self.current_kind = rf.kind;
         let raw = rf.name.clone();
-        let name = self.fn_names.mint(&raw);
+        let mint_base = match crate::legalize::unmangle_es2abc_name(&raw) {
+            Some("") => "anon",
+            Some(s) => s,
+            None => &raw,
+        };
+        let name = self.fn_names.mint(mint_base);
         let (params, ret) = self.params_ret(&rf);
         let keyword = fn_decl_keyword(rf.kind);
         if rf.kind == FunctionKind::Constructor {
             out.push_str("/* constructor outside a class context (data shape) */\n");
         }
         self.hoisted = escaped_temps(&body);
-        out.push_str(&format!("{keyword} {name}({params}){ret} {{\n"));
-        if self.should_emit_use_strict(func, &rf) {
+        let as_const_expr =
+            self.opts.call_entry && is_module_init && !self.opts.has_sugar_extension();
+        if as_const_expr {
+            out.push_str(&format!("const {name} = {keyword}({params}){ret} {{\n"));
+        } else {
+            out.push_str(&format!("{keyword} {name}({params}){ret} {{\n"));
+        }
+        if self.should_emit_use_concurrent(func) {
+            out.push_str("  \"use concurrent\";\n");
+        } else if self.should_emit_use_strict(func, &rf) {
             out.push_str("  \"use strict\";\n");
         }
         let ldecls = lex_decls(&body, &rf.params);
@@ -86,11 +167,17 @@ impl<'m> Emitter<'m> {
             ));
         }
         let prev_decorators = std::mem::replace(&mut self.active_ts_decorators, dec_plan.classes);
+        let prev_tails = std::mem::replace(&mut self.active_class_tails, class_tails);
         self.emitting_funcs.insert(func);
         self.emit_nodes(&body, 1, out);
         self.emitting_funcs.remove(&func);
+        self.active_class_tails = prev_tails;
         self.active_ts_decorators = prev_decorators;
-        out.push_str("}\n");
+        if as_const_expr {
+            out.push_str("};\n");
+        } else {
+            out.push_str("}\n");
+        }
         if self.current_fn_has_fallback {
             self.stats.functions_with_fallbacks += 1;
         }
@@ -205,7 +292,11 @@ impl<'m> Emitter<'m> {
         out.push(')');
         out.push_str(&ret);
         out.push_str(if style.arrow { " => {\n" } else { " {\n" });
-        if self.class_depth == 0 && self.should_emit_use_strict(func, &p.rf) {
+        if self.sendable_directive_ctors.contains(&func) {
+            out.push_str(&format!("{body_pad}\"use sendable\";\n"));
+        } else if self.should_emit_use_concurrent(func) {
+            out.push_str(&format!("{body_pad}\"use concurrent\";\n"));
+        } else if self.class_depth == 0 && self.should_emit_use_strict(func, &p.rf) {
             out.push_str(&format!("{body_pad}\"use strict\";\n"));
         }
 
@@ -373,6 +464,7 @@ impl<'m> Emitter<'m> {
         pad: &str,
         indent: usize,
         name: &str,
+        in_expr: bool,
         ctor: FuncId,
         heritage: Option<&'b Expr>,
         members: erek_ir::ConstId,
@@ -397,7 +489,9 @@ impl<'m> Emitter<'m> {
                 if line.is_empty() {
                     out.push('\n');
                 } else {
-                    out.push_str(pad);
+                    if !in_expr {
+                        out.push_str(pad);
+                    }
                     out.push_str(line);
                     out.push('\n');
                 }
@@ -406,17 +500,24 @@ impl<'m> Emitter<'m> {
         }
         self.stats.classes += 1;
         if sendable {
-            out.push_str(&format!(
-                "{pad}/* sendable class (DefineSendableClass — no JS surface syntax) */\n"
-            ));
+            if in_expr {
+                out.push_str("/* sendable class (DefineSendableClass — no JS surface syntax) */ ");
+            } else {
+                out.push_str(&format!(
+                    "{pad}/* sendable class (DefineSendableClass — no JS surface syntax) */\n"
+                ));
+            }
         }
         let has_any_decs = cls_decs.is_some_and(|d| !d.is_empty());
+        let has_heritage = !matches!(heritage, Some(Expr::Lit(Lit::Hole)) | None);
         tasks.push(PrintTask::StartClassBody {
             pad: pad.to_string(),
             indent,
             ctor,
             members,
             member_attrs,
+            sendable,
+            has_heritage,
             decorators: cls_decs,
         });
         match heritage {
@@ -429,7 +530,15 @@ impl<'m> Emitter<'m> {
                 tasks.push(PrintTask::Raw(" extends "));
             }
         }
-        if self.hoisted.contains(name) && !has_any_decs {
+        if in_expr {
+            if name.is_empty() {
+                tasks.push(PrintTask::Raw("class"));
+            } else {
+                tasks.push(PrintTask::RawOwned(format!("class {name}")));
+            }
+        } else if name.is_empty() {
+            tasks.push(PrintTask::RawOwned(format!("{pad}class")));
+        } else if self.hoisted.contains(name) && !has_any_decs {
             tasks.push(PrintTask::RawOwned(format!("{pad}{name} = class {name}")));
         } else {
             tasks.push(PrintTask::RawOwned(format!("{pad}class {name}")));
@@ -452,19 +561,65 @@ impl<'m> Emitter<'m> {
         ctor: FuncId,
         members: erek_ir::ConstId,
         member_attrs: &'b [erek_ir::op::MemberAttrs],
+        sendable: bool,
+        has_heritage: bool,
         decorators: Option<&'b crate::decorators::ClassDecorators>,
+        tail_items: Option<&'b [ClassTailItem]>,
+        inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
         tasks: &mut Vec<PrintTask<'b>>,
         _out: &mut String,
     ) {
         self.class_depth += 1;
 
+        if sendable && can_emit_sendable_ctor_directive(self.module, ctor, members, tail_items) {
+            self.sendable_directive_ctors.insert(ctor);
+        }
+
         let mut priv_names: BTreeSet<String> = BTreeSet::new();
+        let mut static_defined_privs: BTreeSet<String> = BTreeSet::new();
         collect_private_names_with_index(self.module, self.index, ctor, &mut priv_names);
         let member_items = lit_of(self.module, members).and_then(Lit::into_array);
         if let Some(items) = &member_items {
             for item in items {
                 if let Lit::MethodRef(f) = item {
                     collect_private_names_with_index(self.module, self.index, *f, &mut priv_names);
+                }
+            }
+        }
+        if let Some(titems) = tail_items {
+            for titem in titems {
+                match titem {
+                    ClassTailItem::Method { func: f, .. } => {
+                        collect_private_names_with_index(
+                            self.module,
+                            self.index,
+                            *f,
+                            &mut priv_names,
+                        );
+                    }
+                    ClassTailItem::StaticBlock(f) => {
+                        collect_private_names_with_index(
+                            self.module,
+                            self.index,
+                            *f,
+                            &mut priv_names,
+                        );
+                        collect_defined_private_names_in_func(
+                            self.module,
+                            self.index,
+                            *f,
+                            &mut static_defined_privs,
+                        );
+                    }
+                    ClassTailItem::InstanceInit { func: f, .. }
+                    | ClassTailItem::PrivateMethodBind { func: f, .. } => {
+                        collect_private_names_with_index(
+                            self.module,
+                            self.index,
+                            *f,
+                            &mut priv_names,
+                        );
+                    }
                 }
             }
         }
@@ -478,25 +633,51 @@ impl<'m> Emitter<'m> {
             if folded_names.contains(pname.as_str()) {
                 continue;
             }
+            let static_kw = if static_defined_privs.contains(pname) {
+                "static "
+            } else {
+                ""
+            };
             priv_text.push_str(&format!(
-                "{pad}  #{};\n",
+                "{pad}  {static_kw}#{};\n",
                 super::expr::format_private_ident(pname)
             ));
         }
         if let Some(fold) = &fold {
-            for (fname, cid) in &fold.fields {
-                let value = lit_of(self.module, *cid)
+            for fld in &fold.all_fields {
+                let value = lit_of(self.module, fld.value)
                     .map(|l| self.render_lit_js(&l))
                     .unwrap_or_else(|| "undefined /* non-literal field value */".to_string());
-                priv_text.push_str(&format!(
-                    "{pad}  #{} = {}; /* es2abc instance-initializer fold */\n",
-                    super::expr::format_private_ident(fname),
-                    value
-                ));
+                if fld.is_private {
+                    priv_text.push_str(&format!(
+                        "{pad}  #{} = {}; /* es2abc instance-initializer fold */\n",
+                        super::expr::format_private_ident(&fld.name),
+                        value
+                    ));
+                } else {
+                    let key_s = if crate::legalize::is_ident_name(&fld.name) {
+                        fld.name.clone()
+                    } else {
+                        render_pool_string(self.module, &fld.name)
+                    };
+                    priv_text.push_str(&format!(
+                        "{pad}  {key_s} = {value}; /* es2abc instance-initializer fold */\n"
+                    ));
+                }
             }
         }
 
         tasks.push(PrintTask::CloseClass { pad: pad.clone() });
+
+        if let Some(titems) = tail_items
+            && !titems.is_empty()
+        {
+            tasks.push(PrintTask::ClassTailItems {
+                pad: pad.clone(),
+                indent,
+                items: titems,
+            });
+        }
 
         let mut method_keys: BTreeSet<crate::decorators::DecoratedMemberKey> = BTreeSet::new();
         if let Some(items) = member_items {
@@ -559,18 +740,31 @@ impl<'m> Emitter<'m> {
             tasks.push(PrintTask::RawOwned(priv_text));
         }
 
-        tasks.push(PrintTask::EnterInlineFunc {
-            func: ctor,
-            indent: indent + 2,
-            closure_key: None,
-            style: InlineHeaderStyle {
-                open_paren: false,
-                drop_ret_ty: true,
-                arrow: false,
-                closing: format!("{pad}  }}\n"),
-            },
-        });
-        tasks.push(PrintTask::RawOwned(format!("{pad}  constructor(")));
+        if has_heritage
+            && !sendable
+            && is_default_derived_ctor_prepared(inline_pool.get(&ctor), fold.as_ref())
+        {
+            if let Some(p) = inline_pool.get(&ctor) {
+                self.stats.function_bodies += 1;
+                self.stats.structure =
+                    merge_struct_stats(std::mem::take(&mut self.stats.structure), &p.struct_stats);
+                self.stats.folds =
+                    merge_fold_stats(std::mem::take(&mut self.stats.folds), &p.fold_stats);
+            }
+        } else {
+            tasks.push(PrintTask::EnterInlineFunc {
+                func: ctor,
+                indent: indent + 2,
+                closure_key: None,
+                style: InlineHeaderStyle {
+                    open_paren: false,
+                    drop_ret_ty: true,
+                    arrow: false,
+                    closing: format!("{pad}  }}\n"),
+                },
+            });
+            tasks.push(PrintTask::RawOwned(format!("{pad}  constructor(")));
+        }
 
         if let Some(decs) = decorators {
             for (mkey, fdecs) in decs.field_decorators.iter().rev() {
@@ -843,6 +1037,7 @@ pub(in crate::emit) fn collect_private_names_with_index(
                                 }
                             }
                         }
+                        stack.extend_from_slice(method_refs.get(*names));
                     }
                     Op::DefineFunc { body, .. } => {
                         stack.push(*body);
@@ -982,25 +1177,59 @@ impl<'m> Emitter<'m> {
             return self.format_static_params_ret(rf);
         }
         let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
+        let dflt_idx = self.default_param_split_index(rf);
+        let fmt_plain = |i: usize, p: &String| -> String {
+            if dflt_idx == Some(i) {
+                format!("{p} = undefined")
+            } else {
+                p.clone()
+            }
+        };
         if !self.opts.ts {
-            return (visible.join(", "), String::new());
+            return (
+                visible
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| fmt_plain(i, p))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                String::new(),
+            );
         }
         let sig: Option<&Signature> = self.module.func(rf.func).and_then(|f| f.sig.as_ref());
         let Some(sig) = sig else {
-            return (visible.join(", "), String::new());
+            return (
+                visible
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| fmt_plain(i, p))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                String::new(),
+            );
         };
         if sig.param_tys.len() != rf.params.len() {
             // Misaligned declaration — annotate nothing (honest skip).
-            return (visible.join(", "), String::new());
+            return (
+                visible
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| fmt_plain(i, p))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                String::new(),
+            );
         }
         let params = visible
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                format!(
-                    "{p}: {}",
-                    ty_ts(self.module, &sig.param_tys[rf.hidden_params + i])
-                )
+                let ty_s = ty_ts(self.module, &sig.param_tys[rf.hidden_params + i]);
+                if dflt_idx == Some(i) {
+                    format!("{p}: {ty_s} = undefined")
+                } else {
+                    format!("{p}: {ty_s}")
+                }
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -1305,6 +1534,1778 @@ fn collect_referenced_lex_names_in_nodes(nodes: &[SNode], out: &mut HashSet<Stri
                     }
                 }
                 SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+impl<'m> Emitter<'m> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "tail class member emission threads indentation, item, inline pool, static block cache, dec_scope, and task stack"
+    )]
+    pub(in crate::emit) fn step_emit_class_tail_item<'b>(
+        &mut self,
+        pad: &str,
+        indent: usize,
+        item: &'b ClassTailItem,
+        inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
+        static_block_bodies: &'b HashMap<FuncId, (Box<[SNode]>, bool)>,
+        inline_decorators: &'b BTreeMap<FuncId, crate::decorators::ClassDecoratorPlan>,
+        dec_scope: &mut stmt::TsDecoratorScope<'b>,
+        tasks: &mut Vec<PrintTask<'b>>,
+        out: &mut String,
+    ) {
+        match item {
+            ClassTailItem::Method {
+                is_static,
+                key,
+                kind_override,
+                func,
+            } => {
+                self.stats.class_methods += 1;
+                let base_kind = kind_override
+                    .unwrap_or_else(|| crate::recover::effective_kind(self.module, *func));
+                let kind = if matches!(base_kind, FunctionKind::Function) {
+                    if let Some(p) = inline_pool.get(func)
+                        && matches!(
+                            p.rf.kind,
+                            FunctionKind::Generator
+                                | FunctionKind::AsyncGenerator
+                                | FunctionKind::Async
+                        )
+                    {
+                        p.rf.kind
+                    } else {
+                        match crate::recover::effective_kind(self.module, *func) {
+                            k @ (FunctionKind::Generator
+                            | FunctionKind::AsyncGenerator
+                            | FunctionKind::Async) => k,
+                            _ => base_kind,
+                        }
+                    }
+                } else {
+                    base_kind
+                };
+                let placement = if *is_static { "static " } else { "" };
+                let prefix = method_prefix(kind);
+                tasks.push(PrintTask::EnterInlineFunc {
+                    func: *func,
+                    indent: indent + 2,
+                    closure_key: None,
+                    style: InlineHeaderStyle {
+                        open_paren: false,
+                        drop_ret_ty: false,
+                        arrow: false,
+                        closing: format!("{pad}  }}\n"),
+                    },
+                });
+                match key {
+                    TailMethodKey::Name(name) => {
+                        let fmt_key = if is_legal_ident(name) {
+                            name.clone()
+                        } else {
+                            render_pool_string(self.module, name)
+                        };
+                        tasks.push(PrintTask::RawOwned(format!(
+                            "{pad}  {placement}{prefix}{fmt_key}("
+                        )));
+                    }
+                    TailMethodKey::Computed(kexpr) => {
+                        tasks.push(PrintTask::Raw("]("));
+                        tasks.push(PrintTask::Expr {
+                            expr: kexpr,
+                            prec: 0,
+                        });
+                        tasks.push(PrintTask::RawOwned(format!("{pad}  {placement}{prefix}[")));
+                    }
+                }
+            }
+            ClassTailItem::StaticBlock(init_fid) => {
+                if !self.emitting_funcs.insert(*init_fid) {
+                    return;
+                }
+                let Some(p) = inline_pool.get(init_fid) else {
+                    self.emitting_funcs.remove(init_fid);
+                    return;
+                };
+                let Some((boxed_body, wrap_iife)) = static_block_bodies.get(init_fid) else {
+                    self.emitting_funcs.remove(init_fid);
+                    return;
+                };
+                if *wrap_iife {
+                    self.emitting_funcs.remove(init_fid);
+                    out.push_str(&format!("{pad}  static {{\n{pad}    (function("));
+                    tasks.push(PrintTask::EnterInlineFunc {
+                        func: *init_fid,
+                        indent: indent + 3,
+                        closure_key: None,
+                        style: InlineHeaderStyle {
+                            open_paren: false,
+                            drop_ret_ty: true,
+                            arrow: false,
+                            closing: format!("{pad}    }}).call(this);\n{pad}  }}\n"),
+                        },
+                    });
+                    return;
+                }
+                self.stats.function_bodies += 1;
+                self.stats.structure =
+                    merge_struct_stats(std::mem::take(&mut self.stats.structure), &p.struct_stats);
+                self.stats.folds =
+                    merge_fold_stats(std::mem::take(&mut self.stats.folds), &p.fold_stats);
+
+                let active_body: &'b [SNode] = boxed_body;
+                let body_pad = "  ".repeat(indent + 2);
+                out.push_str(&format!("{pad}  static {{\n"));
+
+                let inline_dec_plan = inline_decorators.get(init_fid);
+                let mut suppressed_fn_lets = inline_dec_plan
+                    .map(|d| d.dead_helpers.clone())
+                    .unwrap_or_default();
+                if self.opts.ts || self.opts.has_sugar_extension() {
+                    suppressed_fn_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                        active_body,
+                        &self.ts_enums,
+                    ));
+                }
+                let next_dec_scope = stmt::TsDecoratorScope::new(
+                    inline_dec_plan.map(|d| &d.classes),
+                    active_body,
+                    &p.rf.params,
+                );
+                let prev_kind = std::mem::replace(&mut self.current_kind, FunctionKind::Function);
+                let next_hoisted = escaped_temps(active_body);
+                let prev_hoisted = std::mem::replace(&mut self.hoisted, next_hoisted);
+                let prev_dec_scope = std::mem::replace(dec_scope, next_dec_scope);
+
+                let ldecls = lex_decls(active_body, &p.rf.params);
+                for d in &ldecls {
+                    if !suppressed_fn_lets.contains(d) {
+                        out.push_str(&format!("{body_pad}let {d};\n"));
+                    }
+                }
+                let extra_lex = self.own_child_only_lex_decls(
+                    *init_fid,
+                    &p.rf.params,
+                    active_body,
+                    &ldecls,
+                    inline_pool,
+                );
+                for d in extra_lex {
+                    if !suppressed_fn_lets.contains(&d) {
+                        out.push_str(&format!("{body_pad}let {d};\n"));
+                    }
+                }
+                for h in &self.hoisted {
+                    if self.is_hoisted_sugar_component(active_body, h) {
+                        continue;
+                    }
+                    out.push_str(&format!(
+                        "{body_pad}var {h}; /* hoisted temp: used outside its def's block */\n"
+                    ));
+                }
+                tasks.push(PrintTask::ExitInlineFunc {
+                    func: *init_fid,
+                    prev_kind,
+                    prev_hoisted,
+                    prev_dec_scope,
+                    closing: format!("{pad}  }}\n"),
+                });
+                tasks.push(PrintTask::Nodes {
+                    slice: active_body,
+                    indent: indent + 2,
+                });
+            }
+            ClassTailItem::InstanceInit { .. } => {}
+            ClassTailItem::PrivateMethodBind {
+                var_name, closure, ..
+            } => {
+                out.push_str(&format!("{pad}  static {{\n{pad}    {var_name} = "));
+                tasks.push(PrintTask::RawOwned(format!(";\n{pad}  }}\n")));
+                tasks.push(PrintTask::Expr {
+                    expr: closure,
+                    prec: 0,
+                });
+            }
+        }
+    }
+}
+
+fn lookup_expected_length_unindexed(module: &Module, target: FuncId) -> Option<u16> {
+    let mut found = None;
+    crate::names::for_each_live_inst(module, |inst| {
+        if found.is_some() {
+            return;
+        }
+        match &inst.op {
+            Op::DefineFunc { body, length, .. } if *body == target => {
+                found = Some(*length);
+            }
+            Op::DefineMethod { func, length, .. }
+                if crate::classfold::peel_closure_body(module, *func) == Some(target) =>
+            {
+                found = Some(*length);
+            }
+            Op::DefineClass(cls) | Op::DefineSendableClass(cls) if cls.ctor == target => {
+                found = Some(cls.count);
+            }
+            _ => {}
+        }
+    });
+    found
+}
+
+fn func_uses_arguments(module: &Module, func: FuncId) -> bool {
+    let Some(fd) = module.func(func) else {
+        return false;
+    };
+    for &bid in &fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            if let Some(inst) = module.inst(iid)
+                && matches!(inst.op, Op::GetUnmappedArgs)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_undefined_ssa_val(module: &Module, v: erek_ir::ValueId) -> bool {
+    let Some(val) = module.value(v) else {
+        return false;
+    };
+    match val.def {
+        ValueDef::Const(cid) => matches!(module.consts.get(cid), Some(erek_ir::Const::Undefined)),
+        ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
+            Some(Op::LoadConst(cid)) => {
+                matches!(module.consts.get(*cid), Some(erek_ir::Const::Undefined))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn func_has_default_guard_for_param(module: &Module, func: FuncId, param_idx: usize) -> bool {
+    let Some(fd) = module.func(func) else {
+        return false;
+    };
+    let Some(&p_vid) = fd.params.get(param_idx) else {
+        return false;
+    };
+    for &bid in &fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if let Op::Compare {
+                op: CmpOp::StrictEq | CmpOp::StrictNotEq,
+                lhs,
+                rhs,
+            } = &inst.op
+                && ((*lhs == p_vid && is_undefined_ssa_val(module, *rhs))
+                    || (*rhs == p_vid && is_undefined_ssa_val(module, *lhs)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn reachable_blocks(module: &Module, fd: &erek_ir::FunctionData) -> HashSet<erek_ir::BlockId> {
+    let mut vis = HashSet::new();
+    let Some(&entry) = fd.blocks.first() else {
+        return vis;
+    };
+    let mut stack = vec![entry];
+    for tr in &fd.try_regions {
+        for c in &tr.catches {
+            stack.push(c.handler);
+        }
+    }
+    while let Some(bid) = stack.pop() {
+        if !vis.insert(bid) {
+            continue;
+        }
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        if let Some(&last_iid) = block.insts.last()
+            && let Some(inst) = module.inst(last_iid)
+        {
+            match &inst.op {
+                Op::Branch { dest } => stack.push(*dest),
+                Op::CondBranch {
+                    true_dest,
+                    false_dest,
+                    ..
+                } => {
+                    stack.push(*false_dest);
+                    stack.push(*true_dest);
+                }
+                Op::Switch(sw) => {
+                    stack.push(sw.default_dest);
+                    for &(_, dest) in &sw.cases {
+                        stack.push(dest);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    vis
+}
+
+fn func_has_no_outer_lex_captures(module: &Module, func: FuncId) -> bool {
+    let Some(fd) = module.func(func) else {
+        return false;
+    };
+    let reach = reachable_blocks(module, fd);
+    let mut own_frames = 0usize;
+    let mut non_tdz_used: HashSet<erek_ir::ValueId> = HashSet::new();
+    for &bid in &fd.blocks {
+        if !reach.contains(&bid) {
+            continue;
+        }
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if matches!(
+                inst.op,
+                Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
+                    ..
+                }
+            ) {
+                own_frames += 1;
+            }
+            if !matches!(
+                inst.op,
+                Op::ThrowUndefinedIfHole { .. } | Op::ThrowUndefinedIfHoleWithName { .. }
+            ) {
+                inst.op.for_each_operand(|v| {
+                    non_tdz_used.insert(v);
+                });
+            }
+        }
+    }
+    for &bid in &fd.blocks {
+        if !reach.contains(&bid) {
+            continue;
+        }
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            match &inst.op {
+                Op::GetLexVar { env, level, .. } => {
+                    if let Some(res) = inst.result
+                        && !non_tdz_used.contains(&res)
+                    {
+                        continue;
+                    }
+                    let eff = crate::names::effective_env_level(module, *env, *level) as usize;
+                    if eff >= own_frames {
+                        return false;
+                    }
+                }
+                Op::PutLexVar { env, level, .. } => {
+                    let eff = crate::names::effective_env_level(module, *env, *level) as usize;
+                    if eff >= own_frames {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn func_stores_to_this(module: &Module, func: FuncId) -> bool {
+    let Some(fd) = module.func(func) else {
+        return false;
+    };
+    let Some(this_idx) = erek_ir::frame::this_param_index(module, fd) else {
+        return false;
+    };
+    let Some(&this_vid) = fd.params.get(this_idx) else {
+        return false;
+    };
+    let reach = reachable_blocks(module, fd);
+    for &bid in &fd.blocks {
+        if !reach.contains(&bid) {
+            continue;
+        }
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            match &inst.op {
+                Op::StoreProp { object, .. }
+                | Op::StoreOwnPropName { object, .. }
+                | Op::StoreOwnPropIdx { object, .. }
+                | Op::StoreOwnPropDyn { object, .. }
+                | Op::DefineGetterSetterByValue { obj: object, .. }
+                    if *object == this_vid =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn can_emit_sendable_ctor_directive(
+    module: &Module,
+    ctor: FuncId,
+    members: erek_ir::ConstId,
+    tail_items: Option<&[ClassTailItem]>,
+) -> bool {
+    let Some(items) = lit_of(module, members).and_then(Lit::into_array) else {
+        return false;
+    };
+    let mut method_fids = Vec::new();
+    for item in &items {
+        match item {
+            Lit::Array(sub) if sub.len() > 1 => return false,
+            Lit::MethodRef(mf) => method_fids.push(*mf),
+            _ => {}
+        }
+    }
+    if func_stores_to_this(module, ctor) || !func_has_no_outer_lex_captures(module, ctor) {
+        return false;
+    }
+    for mf in method_fids {
+        if !func_has_no_outer_lex_captures(module, mf) {
+            return false;
+        }
+    }
+    if let Some(titems) = tail_items {
+        for titem in titems {
+            match titem {
+                ClassTailItem::Method { func: mf, .. } => {
+                    if !func_has_no_outer_lex_captures(module, *mf) {
+                        return false;
+                    }
+                }
+                ClassTailItem::StaticBlock(init_fid)
+                | ClassTailItem::InstanceInit { func: init_fid, .. } => {
+                    if func_stores_to_this(module, *init_fid)
+                        || !func_has_no_outer_lex_captures(module, *init_fid)
+                    {
+                        return false;
+                    }
+                }
+                ClassTailItem::PrivateMethodBind { .. } => return false,
+            }
+        }
+    }
+    true
+}
+
+fn is_default_derived_ctor_prepared(
+    prep: Option<&PreparedFunc>,
+    fold: Option<&crate::classfold::ClassFieldFold>,
+) -> bool {
+    if fold.is_some() {
+        return false;
+    }
+    let Some(prep) = prep else {
+        return false;
+    };
+    let mut kept: Vec<&Leaf> = Vec::new();
+    for node in &prep.body {
+        match node {
+            SNode::Honest(_) => {}
+            SNode::Stmts(leaves) => {
+                for l in leaves {
+                    if !matches!(l, Leaf::Raw(Stmt::Elided { .. })) {
+                        kept.push(l);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    match kept.as_slice() {
+        [
+            Leaf::Raw(Stmt::Declare {
+                name,
+                value:
+                    Expr::Call {
+                        kind: CallKind::SuperForwardAllArgs,
+                        ..
+                    },
+                value_id,
+                ..
+            }),
+            Leaf::Raw(Stmt::Return(Some(ret))),
+        ] => match ret {
+            Expr::Temp { value, name: rname } => *value == *value_id || rname == name,
+            Expr::Ident(rname) => rname == name,
+            _ => false,
+        },
+        [
+            Leaf::Raw(Stmt::Return(Some(Expr::Call {
+                kind: CallKind::SuperForwardAllArgs,
+                ..
+            }))),
+        ] => true,
+        _ => false,
+    }
+}
+
+pub(in crate::emit) fn prepare_static_block_body(body: &[SNode]) -> (Box<[SNode]>, bool) {
+    let mut cloned = body.to_vec();
+    if let Some(SNode::Stmts(leaves)) = cloned.last_mut()
+        && matches!(
+            leaves.last(),
+            Some(Leaf::Raw(
+                Stmt::Return(None) | Stmt::Return(Some(Expr::Lit(Lit::Undefined)))
+            ))
+        )
+    {
+        leaves.pop();
+        if leaves.is_empty() {
+            cloned.pop();
+        }
+    }
+    let mut has_return = false;
+    let mut stack: Vec<&[SNode]> = vec![&cloned];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    if leaves
+                        .iter()
+                        .any(|l| matches!(l, Leaf::Raw(Stmt::Return(_))))
+                    {
+                        has_return = true;
+                        break;
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Block(b)
+                | SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::Labeled { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(b);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+        if has_return {
+            break;
+        }
+    }
+    if has_return {
+        (body.to_vec().into_boxed_slice(), true)
+    } else {
+        (cloned.into_boxed_slice(), false)
+    }
+}
+
+fn is_static_initializer_func(module: &Module, fid: FuncId) -> bool {
+    let Some(fd) = module.func(fid) else {
+        return false;
+    };
+    let name = sym_str(module, fd.name);
+    if !name.ends_with("#static_initializer") {
+        return false;
+    }
+    let hidden = erek_ir::frame::FrameSlots::of(module, fd)
+        .implicit_count()
+        .min(fd.params.len());
+    if fd.params.len() > hidden {
+        return false;
+    }
+    for &bid in &fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if matches!(
+                inst.op,
+                Op::GetUnmappedArgs
+                    | Op::CopyRestArgs { .. }
+                    | Op::LoadNewTarget
+                    | Op::LoadSuper { .. }
+                    | Op::StoreSuper { .. }
+                    | Op::Call {
+                        kind: CallKind::Super
+                            | CallKind::SuperArrow
+                            | CallKind::SuperSpread
+                            | CallKind::SuperForwardAllArgs,
+                        ..
+                    }
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_concise_class_method_func(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    fid: FuncId,
+) -> bool {
+    if index.is_some_and(|idx| idx.concise_method_funcs.contains(&fid)) {
+        return true;
+    }
+    module.func(fid).is_some_and(|fd| {
+        let s = sym_str(module, fd.name);
+        s.starts_with("#~")
+            && (s.contains(">#") || s.contains("<#"))
+            && !s.ends_with("#static_initializer")
+            && !s.ends_with("#instance_initializer")
+    })
+}
+
+fn count_ssa_uses_in_nodes(nodes: &[SNode]) -> BTreeMap<erek_ir::ValueId, usize> {
+    fn count_expr(root: &Expr, out: &mut BTreeMap<erek_ir::ValueId, usize>) {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let Expr::Temp { value, .. } = cur {
+                *out.entry(*value).or_insert(0) += 1;
+            }
+            stack.extend(crate::folds::expr_children(cur));
+        }
+    }
+    let mut out = BTreeMap::new();
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        for e in crate::folds::leaf_exprs(l) {
+                            count_expr(e, &mut out);
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    count_expr(cond, &mut out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        count_expr(c, &mut out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    count_expr(cond, &mut out);
+                    stack.push(body);
+                }
+                SNode::ForOf { iter, body, .. } => {
+                    count_expr(iter, &mut out);
+                    stack.push(body);
+                }
+                SNode::ForIn { obj, body, .. } => {
+                    count_expr(obj, &mut out);
+                    stack.push(body);
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    count_expr(disc, &mut out);
+                    for c in cases {
+                        for t in &c.tests {
+                            count_expr(t, &mut out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+    out
+}
+
+pub(in crate::emit) fn extract_class_tails(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    nodes: &mut Vec<SNode>,
+) -> BTreeMap<FuncId, Vec<ClassTailItem>> {
+    let total_uses = count_ssa_uses_in_nodes(nodes);
+    let mut out: BTreeMap<FuncId, Vec<ClassTailItem>> = BTreeMap::new();
+    let mut stack: Vec<&mut [SNode]> = vec![nodes.as_mut_slice()];
+
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(leaves) => {
+                    extract_class_tails_in_leaves(module, index, leaves, &total_uses, &mut out);
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Block(b)
+                | SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::Labeled { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&mut c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&mut c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+    out
+}
+
+fn extract_class_tails_in_leaves(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    leaves: &mut Vec<Leaf>,
+    total_uses: &BTreeMap<erek_ir::ValueId, usize>,
+    out: &mut BTreeMap<FuncId, Vec<ClassTailItem>>,
+) {
+    let is_cls_ref = |e: &Expr, cls_vid: Option<erek_ir::ValueId>, names: &[String]| -> bool {
+        match e {
+            Expr::Temp { value, name } => {
+                cls_vid == Some(*value) || names.iter().any(|n| n == name)
+            }
+            Expr::Ident(name) => names.iter().any(|n| n == name),
+            _ => false,
+        }
+    };
+    let is_proto_ref = |e: &Expr,
+                        proto: Option<&(usize, erek_ir::ValueId, String)>,
+                        cls_vid: Option<erek_ir::ValueId>,
+                        names: &[String]|
+     -> Option<bool> {
+        if let Some((_, pvid, pname)) = proto {
+            match e {
+                Expr::Temp { value, name } if *value == *pvid || name == pname => {
+                    return Some(true);
+                }
+                Expr::Ident(name) if name == pname => return Some(true),
+                _ => {}
+            }
+        }
+        if let Expr::PropName { object, name, .. } = e
+            && name == "prototype"
+            && is_cls_ref(object, cls_vid, names)
+        {
+            return Some(false);
+        }
+        None
+    };
+
+    let mut i = 0usize;
+    while i < leaves.len() {
+        let head = match &leaves[i] {
+            Leaf::Raw(Stmt::Declare {
+                name,
+                value: Expr::Class { ctor, .. },
+                value_id,
+                ..
+            }) => Some((*ctor, Some(*value_id), name.clone())),
+            Leaf::Decl {
+                name,
+                value: Some(Expr::Class { ctor, .. }),
+                ..
+            } => Some((*ctor, None, name.clone())),
+            Leaf::Raw(
+                Stmt::LexStore {
+                    name,
+                    value: Expr::Class { ctor, .. },
+                    ..
+                }
+                | Stmt::GlobalStore {
+                    name,
+                    value: Expr::Class { ctor, .. },
+                    ..
+                }
+                | Stmt::ModuleStore {
+                    name,
+                    value: Expr::Class { ctor, .. },
+                    ..
+                },
+            )
+            | Leaf::Assign {
+                target: name,
+                value: Expr::Class { ctor, .. },
+            } => Some((*ctor, None, name.clone())),
+            _ => None,
+        };
+        let Some((ctor, cls_vid, cls_var)) = head else {
+            i += 1;
+            continue;
+        };
+        if out.contains_key(&ctor) {
+            i += 1;
+            continue;
+        }
+
+        let mut cls_names = vec![cls_var.clone(), sanitize(&cls_var)];
+        let mut proto_decl: Option<(usize, erek_ir::ValueId, String)> = None;
+        let mut proto_absorbed_uses = 0usize;
+        let mut pending_init: Option<(usize, erek_ir::ValueId, String, FuncId)> = None;
+        let mut pre_class_inserts: Vec<Leaf> = Vec::new();
+        let mut remove_indices: Vec<usize> = Vec::new();
+        let mut items: Vec<ClassTailItem> = Vec::new();
+
+        let mut j = i + 1;
+        while j < leaves.len() {
+            match &leaves[j] {
+                Leaf::Raw(Stmt::Elided { .. } | Stmt::PrivateNames { .. }) => {
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::Expr(Expr::PropName {
+                    object, name: prop, ..
+                })) if prop == "prototype" && is_cls_ref(object, cls_vid, &cls_names) => {
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::LexStore {
+                    name: var_name,
+                    slot: outer_slot,
+                    value:
+                        Expr::Closure {
+                            body: ifid,
+                            captures,
+                            ..
+                        },
+                    ..
+                }) if is_instance_initializer_func(module, *ifid) => {
+                    try_absorb_instance_init(
+                        module,
+                        index,
+                        ctor,
+                        var_name,
+                        Some(*outer_slot),
+                        captures,
+                        *ifid,
+                        j,
+                        &mut items,
+                        &mut remove_indices,
+                    );
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::Declare {
+                    name: var_name,
+                    value:
+                        Expr::Closure {
+                            body: ifid,
+                            captures,
+                            ..
+                        },
+                    ..
+                })
+                | Leaf::Assign {
+                    target: var_name,
+                    value:
+                        Expr::Closure {
+                            body: ifid,
+                            captures,
+                            ..
+                        },
+                }
+                | Leaf::Decl {
+                    name: var_name,
+                    value:
+                        Some(Expr::Closure {
+                            body: ifid,
+                            captures,
+                            ..
+                        }),
+                    ..
+                } if is_instance_initializer_func(module, *ifid) => {
+                    try_absorb_instance_init(
+                        module,
+                        index,
+                        ctor,
+                        var_name,
+                        None,
+                        captures,
+                        *ifid,
+                        j,
+                        &mut items,
+                        &mut remove_indices,
+                    );
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::LexStore {
+                    level,
+                    slot,
+                    own,
+                    name,
+                    value:
+                        closure @ Expr::Closure {
+                            body: pm_fid,
+                            captures,
+                            ..
+                        },
+                }) if captures.is_empty() && is_private_method_func(module, index, *pm_fid) => {
+                    if *own {
+                        pre_class_inserts.push(Leaf::Raw(Stmt::LexStore {
+                            level: *level,
+                            slot: *slot,
+                            own: true,
+                            name: name.clone(),
+                            value: Expr::Lit(Lit::Undefined),
+                        }));
+                    }
+                    items.push(ClassTailItem::PrivateMethodBind {
+                        var_name: sanitize(name),
+                        closure: closure.clone(),
+                        func: *pm_fid,
+                    });
+                    remove_indices.push(j);
+                    j += 1;
+                }
+                Leaf::Assign {
+                    target: name,
+                    value:
+                        closure @ Expr::Closure {
+                            body: pm_fid,
+                            captures,
+                            ..
+                        },
+                } if captures.is_empty() && is_private_method_func(module, index, *pm_fid) => {
+                    items.push(ClassTailItem::PrivateMethodBind {
+                        var_name: sanitize(name),
+                        closure: closure.clone(),
+                        func: *pm_fid,
+                    });
+                    remove_indices.push(j);
+                    j += 1;
+                }
+                Leaf::Decl {
+                    name,
+                    value:
+                        Some(
+                            closure @ Expr::Closure {
+                                body: pm_fid,
+                                captures,
+                                ..
+                            },
+                        ),
+                    ..
+                }
+                | Leaf::Raw(Stmt::Declare {
+                    name,
+                    value:
+                        closure @ Expr::Closure {
+                            body: pm_fid,
+                            captures,
+                            ..
+                        },
+                    ..
+                }) if captures.is_empty() && is_private_method_func(module, index, *pm_fid) => {
+                    pre_class_inserts.push(Leaf::Decl {
+                        name: sanitize(name),
+                        mutable: true,
+                        value: None,
+                    });
+                    items.push(ClassTailItem::PrivateMethodBind {
+                        var_name: sanitize(name),
+                        closure: closure.clone(),
+                        func: *pm_fid,
+                    });
+                    remove_indices.push(j);
+                    j += 1;
+                }
+                Leaf::Raw(
+                    Stmt::LexStore { name, value, .. }
+                    | Stmt::GlobalStore { name, value, .. }
+                    | Stmt::ModuleStore { name, value, .. },
+                )
+                | Leaf::Assign {
+                    target: name,
+                    value,
+                }
+                | Leaf::Decl {
+                    name,
+                    value: Some(value),
+                    ..
+                } if is_cls_ref(value, cls_vid, &cls_names) => {
+                    cls_names.push(name.clone());
+                    cls_names.push(sanitize(name));
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::Declare {
+                    name,
+                    value:
+                        Expr::PropName {
+                            object, name: prop, ..
+                        },
+                    value_id,
+                    ..
+                }) if prop == "prototype"
+                    && is_cls_ref(object, cls_vid, &cls_names)
+                    && proto_decl.is_none() =>
+                {
+                    proto_decl = Some((j, *value_id, name.clone()));
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::Declare {
+                    name,
+                    value:
+                        Expr::Closure {
+                            body: init_fid,
+                            captures,
+                            ..
+                        },
+                    value_id,
+                    ..
+                }) if captures.is_empty()
+                    && is_static_initializer_func(module, *init_fid)
+                    && total_uses.get(value_id).copied() == Some(1) =>
+                {
+                    pending_init = Some((j, *value_id, name.clone(), *init_fid));
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::StoreProp {
+                    object,
+                    name,
+                    value:
+                        Expr::Closure {
+                            body: m_fid,
+                            captures,
+                            ..
+                        },
+                    own: true,
+                    ..
+                }) if captures.is_empty()
+                    && is_concise_class_method_func(module, index, *m_fid) =>
+                {
+                    let is_static = if let Some(used_pvid) =
+                        is_proto_ref(object, proto_decl.as_ref(), cls_vid, &cls_names)
+                    {
+                        if used_pvid {
+                            proto_absorbed_uses += 1;
+                        }
+                        false
+                    } else if is_cls_ref(object, cls_vid, &cls_names) {
+                        true
+                    } else {
+                        break;
+                    };
+                    items.push(ClassTailItem::Method {
+                        is_static,
+                        key: TailMethodKey::Name(name.clone()),
+                        kind_override: None,
+                        func: *m_fid,
+                    });
+                    remove_indices.push(j);
+                    j += 1;
+                }
+                Leaf::Raw(
+                    Stmt::StoreDyn {
+                        object,
+                        key,
+                        value:
+                            Expr::Closure {
+                                body: m_fid,
+                                captures,
+                                ..
+                            },
+                        own: true,
+                    }
+                    | Stmt::StoreIndex {
+                        object,
+                        index: key,
+                        value:
+                            Expr::Closure {
+                                body: m_fid,
+                                captures,
+                                ..
+                            },
+                        own: true,
+                    },
+                ) if captures.is_empty() && is_concise_class_method_func(module, index, *m_fid) => {
+                    let is_static = if let Some(used_pvid) =
+                        is_proto_ref(object, proto_decl.as_ref(), cls_vid, &cls_names)
+                    {
+                        if used_pvid {
+                            proto_absorbed_uses += 1;
+                        }
+                        false
+                    } else if is_cls_ref(object, cls_vid, &cls_names) {
+                        true
+                    } else {
+                        break;
+                    };
+                    let mkey = match key {
+                        Expr::Lit(Lit::String(s)) => TailMethodKey::Name(s.clone()),
+                        _ => TailMethodKey::Computed(key.clone()),
+                    };
+                    items.push(ClassTailItem::Method {
+                        is_static,
+                        key: mkey,
+                        kind_override: None,
+                        func: *m_fid,
+                    });
+                    remove_indices.push(j);
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::Expr(Expr::DefineGetterSetter {
+                    obj,
+                    key,
+                    getter,
+                    setter,
+                })) if matches!(
+                    getter.as_ref(),
+                    Expr::Closure { captures, .. } if captures.is_empty()
+                ) || matches!(getter.as_ref(), Expr::Lit(Lit::Undefined)) =>
+                {
+                    let setter_ok = matches!(
+                        setter.as_ref(),
+                        Expr::Closure { captures, .. } if captures.is_empty()
+                    ) || matches!(setter.as_ref(), Expr::Lit(Lit::Undefined));
+                    if !setter_ok {
+                        break;
+                    }
+                    let is_static = if let Some(used_pvid) =
+                        is_proto_ref(obj, proto_decl.as_ref(), cls_vid, &cls_names)
+                    {
+                        if used_pvid {
+                            proto_absorbed_uses += 1;
+                        }
+                        false
+                    } else if is_cls_ref(obj, cls_vid, &cls_names) {
+                        true
+                    } else {
+                        break;
+                    };
+                    let mkey = match key.as_ref() {
+                        Expr::Lit(Lit::String(s)) => TailMethodKey::Name(s.clone()),
+                        other => TailMethodKey::Computed(other.clone()),
+                    };
+                    let mut pushed = false;
+                    if let Expr::Closure { body: g_fid, .. } = getter.as_ref() {
+                        items.push(ClassTailItem::Method {
+                            is_static,
+                            key: mkey.clone(),
+                            kind_override: Some(FunctionKind::Getter),
+                            func: *g_fid,
+                        });
+                        pushed = true;
+                    }
+                    if let Expr::Closure { body: s_fid, .. } = setter.as_ref() {
+                        items.push(ClassTailItem::Method {
+                            is_static,
+                            key: mkey,
+                            kind_override: Some(FunctionKind::Setter),
+                            func: *s_fid,
+                        });
+                        pushed = true;
+                    }
+                    if !pushed {
+                        break;
+                    }
+                    remove_indices.push(j);
+                    j += 1;
+                }
+                Leaf::Raw(Stmt::Expr(Expr::Call {
+                    callee,
+                    this: Some(recv),
+                    args,
+                    kind: CallKind::Dynamic | CallKind::ClassInit,
+                })) if args.is_empty() && is_cls_ref(recv, cls_vid, &cls_names) => {
+                    if let Expr::Closure {
+                        body: init_fid,
+                        captures,
+                        ..
+                    } = callee.as_ref()
+                        && captures.is_empty()
+                        && is_static_initializer_func(module, *init_fid)
+                    {
+                        items.push(ClassTailItem::StaticBlock(*init_fid));
+                        remove_indices.push(j);
+                        j += 1;
+                    } else if let Some((decl_j, init_vid, ref init_name, init_fid)) = pending_init
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Temp { value, name } if *value == init_vid || name == init_name
+                        )
+                    {
+                        items.push(ClassTailItem::StaticBlock(init_fid));
+                        remove_indices.push(decl_j);
+                        remove_indices.push(j);
+                        pending_init = None;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if !items.is_empty() {
+            if let Some((p_idx, p_vid, _)) = proto_decl
+                && total_uses.get(&p_vid).copied().unwrap_or(0) == proto_absorbed_uses
+            {
+                remove_indices.push(p_idx);
+            }
+            remove_indices.sort_unstable_by(|a, b| b.cmp(a));
+            remove_indices.dedup();
+            for ridx in remove_indices {
+                leaves.remove(ridx);
+            }
+            let ins_count = pre_class_inserts.len();
+            for (k, ins) in pre_class_inserts.into_iter().enumerate() {
+                leaves.insert(i + k, ins);
+            }
+            out.insert(ctor, items);
+            i += ins_count + 1;
+            continue;
+        } else if let Some((p_idx, p_vid, _)) = proto_decl
+            && total_uses.get(&p_vid).copied() == Some(0)
+        {
+            // `es2abc` emits a dead `lda cls; ldobjbyname "prototype"; sta v_proto`
+            // even on classes without post-buffer prototype methods (`fn-name-class`);
+            // leave dead-temp sweeping to `sweep_dead_decls` or drop unused here.
+            let _ = p_idx;
+        }
+        i += 1;
+    }
+}
+
+fn is_instance_initializer_func(module: &Module, fid: FuncId) -> bool {
+    module.func(fid).is_some_and(|fd| {
+        let raw = sym_str(module, fd.name);
+        raw == "instance_initializer" || raw.ends_with("#instance_initializer")
+    })
+}
+
+fn is_private_method_func(module: &Module, index: Option<&DecompileIndex>, fid: FuncId) -> bool {
+    match index {
+        Some(idx) => idx.private_method_funcs.contains(&fid),
+        None => {
+            let mut found = false;
+            crate::names::for_each_live_inst(module, |inst| {
+                if let Op::CreatePrivateNames { names, .. } = &inst.op {
+                    crate::names::for_each_private_method_in_const(module, *names, |mf| {
+                        if mf == fid {
+                            found = true;
+                        }
+                    });
+                }
+            });
+            found
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "instance initializer absorption checks module/index, ctor, outer slot metadata, closure captures, and output vecs"
+)]
+fn try_absorb_instance_init(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    ctor: FuncId,
+    outer_var_name: &str,
+    outer_slot: Option<u16>,
+    captures: &[(String, Expr)],
+    ifid: FuncId,
+    leaf_idx: usize,
+    items: &mut Vec<ClassTailItem>,
+    remove_indices: &mut Vec<usize>,
+) {
+    if !captures.is_empty()
+        || items
+            .iter()
+            .any(|it| matches!(it, ClassTailItem::InstanceInit { .. }))
+        || crate::classfold::plan_with_index(module, ctor, index).is_some()
+        || func_has_value_or_early_return(module, ifid)
+    {
+        return;
+    }
+    let Some((ctor_callee_name, ctor_slot)) = ctor_lex_init_callee_info(module, index, ctor) else {
+        return;
+    };
+    if !outer_slot_matches(outer_var_name, outer_slot, ctor_slot) {
+        return;
+    }
+    items.push(ClassTailItem::InstanceInit {
+        ctor_callee_name,
+        func: ifid,
+    });
+    remove_indices.push(leaf_idx);
+}
+
+fn outer_slot_matches(outer_var_name: &str, outer_slot: Option<u16>, ctor_slot: u16) -> bool {
+    if let Some(s) = outer_slot {
+        return s == ctor_slot;
+    }
+    if super::is_fallback_lexenv_name(outer_var_name)
+        && let Some((_, s_str)) = outer_var_name.split_once('_')
+        && let Ok(s) = s_str.parse::<u16>()
+    {
+        return s == ctor_slot;
+    }
+    true
+}
+
+fn value_is_undefined_const(module: &Module, v: erek_ir::ValueId) -> bool {
+    let chased = crate::recover::chase_mov(module, v);
+    let cid = match module.value(chased).map(|vd| vd.def) {
+        Some(erek_ir::ValueDef::Const(cid)) => Some(cid),
+        Some(erek_ir::ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+            Some(Op::LoadConst(cid)) => Some(*cid),
+            _ => None,
+        },
+        _ => None,
+    };
+    cid.and_then(|c| lit_of(module, c))
+        .is_some_and(|l| matches!(l, Lit::Undefined))
+}
+
+fn func_has_value_or_early_return(module: &Module, fid: FuncId) -> bool {
+    let Some(fd) = module.func(fid) else {
+        return true;
+    };
+    let last_bid = fd.blocks.last().copied();
+    for &bid in &fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if let Op::Return { value } = &inst.op {
+                if Some(bid) != last_bid {
+                    return true;
+                }
+                if let Some(v) = value
+                    && !value_is_undefined_const(module, *v)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ctor_lex_init_callee_info(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    ctor: FuncId,
+) -> Option<(String, u16)> {
+    let ctor_fd = module.func(ctor)?;
+    let mut matched: Option<(erek_ir::InstId, u16, u16)> = None;
+    for &bid in &ctor_fd.blocks {
+        let block = module.block(bid)?;
+        for &iid in &block.insts {
+            let inst = module.inst(iid)?;
+            let Op::Call {
+                callee,
+                this: Some(_),
+                args,
+                kind: CallKind::ClassInit | CallKind::Dynamic,
+            } = &inst.op
+            else {
+                continue;
+            };
+            if !args.is_empty() {
+                continue;
+            }
+            let chased = crate::recover::chase_mov(module, *callee);
+            let erek_ir::ValueDef::Inst(def_iid) = module.value(chased)?.def else {
+                continue;
+            };
+            let Op::GetLexVar {
+                env,
+                level,
+                slot,
+                kind: erek_ir::LexEnvKind::Plain | erek_ir::LexEnvKind::Sendable,
+            } = &module.inst(def_iid)?.op
+            else {
+                continue;
+            };
+            if let Some(res) = inst.result {
+                let mut used = false;
+                for &bb in &ctor_fd.blocks {
+                    for &other in &module.block(bb)?.insts {
+                        if module.inst(other)?.op.operands().contains(&res) {
+                            used = true;
+                            break;
+                        }
+                    }
+                    if used {
+                        break;
+                    }
+                }
+                if used {
+                    continue;
+                }
+            }
+            let eff_level = crate::names::effective_env_level(module, *env, *level);
+            match matched {
+                None => matched = Some((def_iid, eff_level, *slot)),
+                Some((_, ml, ms)) if ml == eff_level && ms == *slot => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let (def_iid, eff_level, slot) = matched?;
+    let scopes = crate::names::NameScopes::build_with_index(module, ctor, index);
+    let callee_name = scopes
+        .name_of(def_iid)
+        .map(sanitize)
+        .unwrap_or_else(|| format!("v{eff_level}_{slot}"));
+    Some((callee_name, slot))
+}
+
+fn leaf_exprs_mut_for_this(leaf: &mut Leaf) -> Vec<&mut Expr> {
+    match leaf {
+        Leaf::Raw(stmt) => match stmt {
+            Stmt::Declare { value, .. }
+            | Stmt::PhiAssign { value, .. }
+            | Stmt::LexStore { value, .. }
+            | Stmt::GlobalStore { value, .. }
+            | Stmt::ModuleStore { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Throw(value)
+            | Stmt::ThrowIfNotObject { value, .. }
+            | Stmt::Return(Some(value))
+            | Stmt::CondBranch { cond: value, .. } => vec![value],
+            Stmt::StoreProp { object, value, .. }
+            | Stmt::StorePrivate { object, value, .. }
+            | Stmt::DefineMethod {
+                object,
+                func: value,
+                ..
+            } => vec![object, value],
+            Stmt::StoreIndex {
+                object,
+                index: key,
+                value,
+                ..
+            }
+            | Stmt::StoreDyn {
+                object, key, value, ..
+            } => vec![object, key, value],
+            Stmt::StoreSuper { key, value, .. } => key.iter_mut().chain([value]).collect(),
+            Stmt::Switch { disc, cases, .. } => [disc]
+                .into_iter()
+                .chain(cases.iter_mut().map(|(e, _)| e))
+                .collect(),
+            _ => Vec::new(),
+        },
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => vec![obj],
+        Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => vec![v],
+        Leaf::Decl { value: None, .. } => Vec::new(),
+    }
+}
+
+fn rewrite_free_this_in_expr(root: &mut Expr, replacement: &Expr) {
+    let mut stack: Vec<&mut Expr> = vec![root];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur, Expr::Ident(s) if s == "this") {
+            *cur = replacement.clone();
+            continue;
+        }
+        stack.extend(crate::folds::expr_children_mut(cur));
+    }
+}
+
+fn rewrite_free_this_in_nodes(nodes: &mut [SNode], replacement: &Expr) {
+    if matches!(replacement, Expr::Ident(s) if s == "this") {
+        return;
+    }
+    let mut stack: Vec<&mut [SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        for e in leaf_exprs_mut_for_this(l) {
+                            rewrite_free_this_in_expr(e, replacement);
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    rewrite_free_this_in_expr(cond, replacement);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        rewrite_free_this_in_expr(c, replacement);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    rewrite_free_this_in_expr(cond, replacement);
+                    stack.push(body);
+                }
+                SNode::ForOf { iter, body, .. } => {
+                    rewrite_free_this_in_expr(iter, replacement);
+                    stack.push(body);
+                }
+                SNode::ForIn { obj, body, .. } => {
+                    rewrite_free_this_in_expr(obj, replacement);
+                    stack.push(body);
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&mut c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    rewrite_free_this_in_expr(disc, replacement);
+                    for c in cases {
+                        for t in &mut c.tests {
+                            rewrite_free_this_in_expr(t, replacement);
+                        }
+                        stack.push(&mut c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+pub(in crate::emit) fn inline_instance_init_in_ctor(
+    ctor_body: &mut Vec<SNode>,
+    callee_name: &str,
+    init_body: &[SNode],
+) -> bool {
+    let mut replaced_any = false;
+    let mut stack: Vec<&mut Vec<SNode>> = vec![ctor_body];
+    while let Some(seq) = stack.pop() {
+        let mut idx = 0usize;
+        while idx < seq.len() {
+            let split_match = if let SNode::Stmts(leaves) = &seq[idx] {
+                let mut aliases: BTreeSet<String> = BTreeSet::from([callee_name.to_string()]);
+                let mut found: Option<(usize, Expr)> = None;
+                for (li, leaf) in leaves.iter().enumerate() {
+                    if let Leaf::Raw(Stmt::Declare {
+                        name,
+                        value: Expr::Ident(n) | Expr::Temp { name: n, .. },
+                        ..
+                    }) = leaf
+                        && (aliases.contains(n) || sanitize(n) == callee_name)
+                    {
+                        aliases.insert(name.clone());
+                    } else if let Leaf::Raw(Stmt::Expr(Expr::Call {
+                        callee,
+                        this: Some(recv),
+                        args,
+                        kind: CallKind::Dynamic | CallKind::ClassInit,
+                    })) = leaf
+                        && args.is_empty()
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Ident(n) | Expr::Temp { name: n, .. }
+                                if aliases.contains(n) || sanitize(n) == callee_name
+                        )
+                    {
+                        found = Some((li, (**recv).clone()));
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            if let Some((li, recv)) = split_match {
+                let mut leaves = match &mut seq[idx] {
+                    SNode::Stmts(inner) => std::mem::take(inner),
+                    _ => unreachable!("checked SNode::Stmts above"),
+                };
+                seq.remove(idx);
+                let after = leaves.split_off(li + 1);
+                leaves.pop();
+                let mut inlined = init_body.to_vec();
+                rewrite_free_this_in_nodes(&mut inlined, &recv);
+                let mut next_idx = idx;
+                if !leaves.is_empty() {
+                    seq.insert(next_idx, SNode::Stmts(leaves));
+                    next_idx += 1;
+                }
+                seq.insert(next_idx, SNode::Block(inlined));
+                next_idx += 1;
+                if !after.is_empty() {
+                    seq.insert(next_idx, SNode::Stmts(after));
+                }
+                replaced_any = true;
+                idx = next_idx;
+                continue;
+            }
+            idx += 1;
+        }
+        for n in seq.iter_mut() {
+            match n {
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Block(b)
+                | SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::Labeled { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&mut c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&mut c.body);
+                    }
+                }
+                SNode::Stmts(_)
+                | SNode::Break { .. }
+                | SNode::Continue { .. }
+                | SNode::Honest(_) => {}
+            }
+        }
+    }
+    replaced_any
+}
+
+fn collect_defined_private_names_in_func(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    func: FuncId,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(f) = module.func(func) else {
+        return;
+    };
+    let scopes = crate::names::NameScopes::build_with_index(module, func, index);
+    for &b in &f.blocks {
+        let Some(block) = module.block(b) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if let Op::DefinePrivate { level, slot, .. } = &inst.op {
+                let name = scopes
+                    .name_of(iid)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("p{level}_{slot}"));
+                out.insert(name);
             }
         }
     }
