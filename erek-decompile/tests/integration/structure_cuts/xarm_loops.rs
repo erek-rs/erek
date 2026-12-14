@@ -2240,3 +2240,438 @@ fn clean_while_body_break_to_terminal() {
         s.stats
     );
 }
+
+/// Rotated `do..while` loop inside an `if` arm sharing a normal exit block with
+/// the `else` arm while keeping an abrupt `throw` inside the loop arm (`hermesc`
+/// rotated loop lowering): the loop latch's internal `EdgeClass::Break` across
+/// arms opens a Ramsey `L$<exit>` scope and emits `break L$<exit>;` rather than
+/// falling into the abrupt `throw` or leaving a cross-arm residual.
+#[test]
+fn xarm_rotated_loop_shared_exit_with_abrupt_sibling() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let p3 = add_param(&mut m, f);
+    let hdr = add_block(&mut m, f);
+    let latch = add_block(&mut m, f);
+    let thr = add_block(&mut m, f);
+    let shared_exit = add_block(&mut m, f);
+
+    let c_guard = istrue(&mut m, b0, p1);
+    cond_on(&mut m, b0, c_guard, hdr, shared_exit);
+
+    call_p1(&mut m, hdr, p1);
+    let c_bad = istrue(&mut m, hdr, p2);
+    cond_on(&mut m, hdr, c_bad, thr, latch);
+
+    emit_void(&mut m, thr, Op::Throw { value: p2 });
+    emit_void(&mut m, thr, Op::Unreachable);
+
+    let c_cont = istrue(&mut m, latch, p3);
+    cond_on(&mut m, latch, c_cont, hdr, shared_exit);
+
+    let ret_val = call_p1(&mut m, shared_exit, p3);
+    emit_void(
+        &mut m,
+        shared_exit,
+        Op::Return {
+            value: Some(ret_val),
+        },
+    );
+
+    link(&mut m, b0, hdr);
+    link(&mut m, b0, shared_exit);
+    link(&mut m, hdr, thr);
+    link(&mut m, hdr, latch);
+    link(&mut m, latch, hdr);
+    link(&mut m, latch, shared_exit);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let s = structure(&m, f);
+    assert_eq!(
+        s.stats.cross_arm_notes, 0,
+        "rotated loop cross-arm exit must fold via Ramsey label: {:?}",
+        s.stats
+    );
+    assert!(
+        s.stats.alternates >= 1,
+        "Ramsey labeled scope opened for shared exit: {:?}",
+        s.stats
+    );
+    let text = decompiled(&m);
+    let exit_lbl = format!("L${}", shared_exit.index());
+    assert!(
+        text.contains(&format!("{exit_lbl}: {{")) && text.contains(&format!("break {exit_lbl};")),
+        "expected labeled Ramsey jump to shared exit:\n{text}"
+    );
+    assert!(
+        text.contains("throw p2;"),
+        "abrupt throw arm inside loop must stay intact:\n{text}"
+    );
+}
+
+/// Catch handler with two out-of-shim Normal continuations in the enclosing
+/// sequence (`decodeURI` hex-loop idiom): one catch arm falls out to the
+/// unprotected post-`try` block (`set_false`), while the other jumps ahead to
+/// `inc` via an enclosing Ramsey `L$<inc>` scope without over-protecting
+/// `set_false` inside `try`.
+#[test]
+fn try_handler_multi_rejoin_ramsey_forward_skip() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let p3 = add_param(&mut m, f);
+    let hdr = add_block(&mut m, f);
+    let try_blk = add_block(&mut m, f);
+    let set_false = add_block(&mut m, f);
+    let inc = add_block(&mut m, f);
+    let exit = add_block(&mut m, f);
+    let handler = add_block(&mut m, f);
+
+    emit_void(&mut m, b0, Op::Branch { dest: hdr });
+
+    let c_loop = istrue(&mut m, hdr, p1);
+    cond_on(&mut m, hdr, c_loop, try_blk, exit);
+
+    call_p1(&mut m, try_blk, p1);
+    emit_void(&mut m, try_blk, Op::Branch { dest: set_false });
+
+    call_p1(&mut m, set_false, p2);
+    emit_void(&mut m, set_false, Op::Branch { dest: inc });
+
+    call_p1(&mut m, inc, p3);
+    emit_void(&mut m, inc, Op::Branch { dest: hdr });
+
+    emit_void(&mut m, exit, Op::Return { value: Some(p3) });
+
+    let exc = add_exception_param(&mut m, handler);
+    let c_uri = istrue(&mut m, handler, exc);
+    cond_on(&mut m, handler, c_uri, inc, set_false);
+
+    link(&mut m, b0, hdr);
+    link(&mut m, hdr, try_blk);
+    link(&mut m, hdr, exit);
+    link(&mut m, try_blk, set_false);
+    link(&mut m, set_false, inc);
+    link(&mut m, inc, hdr);
+    link(&mut m, handler, inc);
+    link(&mut m, handler, set_false);
+    add_try(&mut m, f, vec![try_blk], handler, exc);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let s = structure(&m, f);
+    assert_eq!(
+        s.stats.cross_arm_notes, 0,
+        "catch conditional must not drop either continuation: {:?}",
+        s.stats
+    );
+    let text = decompiled(&m);
+    let inc_lbl = format!("L${}", inc.index());
+    assert!(
+        text.contains(&format!("{inc_lbl}: {{")) && text.contains(&format!("break {inc_lbl};")),
+        "catch URIError arm must break forward to {inc_lbl}:\n{text}"
+    );
+    let catch_pos = text.find("} catch (").expect("catch emitted");
+    let p2_pos = text
+        .find("p2();")
+        .expect("post-try set_false block emitted");
+    let p3_pos = text.find("p3();").expect("inc block emitted");
+    assert!(
+        catch_pos < p2_pos && p2_pos < p3_pos,
+        "set_false (p2()) must remain unprotected after catch and before inc (p3()):\n{text}"
+    );
+}
+
+/// An outer structured loop enclosing a multi-entry local `RegionNode::Irreducible`
+/// (`D$0: while (true)`) must qualify any `Continue` / `Break` edge leaving the
+/// irreducible subgraph for the outer loop with `L$<hdr>` so `D$0` never captures
+/// an unlabeled `continue;` or `break;`.
+#[test]
+fn irreducible_in_loop_qualifies_outer_continue_and_break_labels() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "f");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let p3 = add_param(&mut m, f);
+    let hdr = add_block(&mut m, f);
+    let be = add_block(&mut m, f);
+    let e1 = add_block(&mut m, f);
+    let e2 = add_block(&mut m, f);
+    let u = add_block(&mut m, f);
+    let v = add_block(&mut m, f);
+    let x = add_block(&mut m, f);
+    let y = add_block(&mut m, f);
+    let latch = add_block(&mut m, f);
+    let exit = add_block(&mut m, f);
+
+    emit_void(&mut m, b0, Op::Branch { dest: hdr });
+    let c0 = istrue(&mut m, hdr, p1);
+    cond_on(&mut m, hdr, c0, be, exit);
+    let c1 = istrue(&mut m, be, p2);
+    cond_on(&mut m, be, c1, e1, e2);
+    let c2 = istrue(&mut m, e1, p3);
+    cond_on(&mut m, e1, c2, u, v);
+    let c3 = istrue(&mut m, e2, p3);
+    cond_on(&mut m, e2, c3, u, v);
+    let c4 = istrue(&mut m, u, p1);
+    cond_on(&mut m, u, c4, x, y);
+    let c5 = istrue(&mut m, v, p1);
+    cond_on(&mut m, v, c5, x, y);
+    call_p1(&mut m, x, p1);
+    emit_void(&mut m, x, Op::Branch { dest: exit });
+    call_p1(&mut m, y, p2);
+    emit_void(&mut m, y, Op::Branch { dest: latch });
+    emit_void(&mut m, latch, Op::Branch { dest: hdr });
+    emit_void(&mut m, exit, Op::Return { value: None });
+
+    link(&mut m, b0, hdr);
+    link(&mut m, hdr, be);
+    link(&mut m, hdr, exit);
+    link(&mut m, be, e1);
+    link(&mut m, be, e2);
+    link(&mut m, e1, u);
+    link(&mut m, e1, v);
+    link(&mut m, e2, u);
+    link(&mut m, e2, v);
+    link(&mut m, u, x);
+    link(&mut m, u, y);
+    link(&mut m, v, x);
+    link(&mut m, v, y);
+    link(&mut m, x, exit);
+    link(&mut m, y, latch);
+    link(&mut m, latch, hdr);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let s = structure(&m, f);
+    assert!(
+        s.stats.irreducible_fallbacks >= 1,
+        "local irreducible dispatch emitted: {:?}",
+        s.stats
+    );
+    assert!(
+        s.stats.labeled_exits >= 2,
+        "both outer continue and outer break out of Irreducible must be labeled: {:?}",
+        s.stats
+    );
+    let text = decompiled(&m);
+    let hdr_lbl = format!("L${}", hdr.index());
+    assert!(
+        text.contains(&format!("{hdr_lbl}: while"))
+            && text.contains(&format!("continue {hdr_lbl};"))
+            && text.contains(&format!("break {hdr_lbl};")),
+        "expected outer loop label {hdr_lbl} on continue and break inside D$k:\n{text}"
+    );
+    assert!(
+        !text.contains("continue;"),
+        "D$k dispatch loop must not contain unlabeled continue;:\n{text}"
+    );
+}
+
+#[test]
+fn nested_if_cross_arm_rejoins_outer_if_join_via_labeled_break() {
+    // Models optional-chaining `p1 !== null` -> `Seq([if p1 === undefined goto b_else, b_access])`
+    // -> `b_else (phi = undefined)` -> `b_join (return phi)`: `b_undef`'s local follow is
+    // `b_access` (`!= b_join`), so `try_cross_arm_fold` resolves the follow mismatch via
+    // the enclosing `If`-join scope `break J$<b_join>;` with zero dropped edges.
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "opt_chain_join");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let b_pre = add_block(&mut m, f);
+    let b_undef = add_block(&mut m, f);
+    let b_mid = add_block(&mut m, f);
+    let b_access = add_block(&mut m, f);
+    let b_else = add_block(&mut m, f);
+    let b_join = add_block(&mut m, f);
+    let p3 = add_param(&mut m, f);
+
+    let c_not_null = istrue(&mut m, b0, p1);
+    cond_on(&mut m, b0, c_not_null, b_pre, b_else);
+
+    let c_need_check = istrue(&mut m, b_pre, p3);
+    cond_on(&mut m, b_pre, c_need_check, b_undef, b_mid);
+
+    call_p1(&mut m, b_undef, p1);
+    let c_is_undef = istrue(&mut m, b_undef, p2);
+    cond_on(&mut m, b_undef, c_is_undef, b_else, b_access);
+
+    call_p1(&mut m, b_mid, p3);
+    emit_void(&mut m, b_mid, Op::Branch { dest: b_access });
+
+    let x_sym = intern(&mut m, "x");
+    let loaded = emit(
+        &mut m,
+        b_access,
+        Op::LoadProp {
+            object: p1,
+            name: x_sym,
+        },
+    );
+    emit_void(&mut m, b_access, Op::Branch { dest: b_join });
+
+    let undef_val = load_const(&mut m, b_else, erek_ir::Const::Undefined);
+    emit_void(&mut m, b_else, Op::Branch { dest: b_join });
+
+    let res = emit(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                (
+                    erek_ir::Edge {
+                        from: b_access,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    loaded,
+                ),
+                (
+                    erek_ir::Edge {
+                        from: b_else,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    undef_val,
+                ),
+            ],
+        },
+    );
+    emit_void(&mut m, b_join, Op::Return { value: Some(res) });
+
+    link(&mut m, b0, b_pre);
+    link(&mut m, b0, b_else);
+    link(&mut m, b_pre, b_undef);
+    link(&mut m, b_pre, b_mid);
+    link(&mut m, b_undef, b_else);
+    link(&mut m, b_undef, b_access);
+    link(&mut m, b_mid, b_access);
+    link(&mut m, b_access, b_join);
+    link(&mut m, b_else, b_join);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let s = structure(&m, f);
+    assert_eq!(
+        s.stats.cross_arm_folds, 1,
+        "nested If cross-arm edge must fold via J$<b_join> labeled break: {:?}",
+        s.stats
+    );
+    let join_lbl = format!("J${}", b_join.index());
+    let raw_struct = format!("{:?}", s.body);
+    assert!(
+        raw_struct.contains(&join_lbl),
+        "Stage-A structurer must emit `{join_lbl}` labeled join scope:\n{raw_struct}"
+    );
+    let text = decompiled(&m);
+    assert!(
+        !text.contains("dropped"),
+        "zero dropped conditional edges after Stage-B folds:\n{text}"
+    );
+}
+
+#[test]
+fn multi_child_prefix_before_mixed_coverage_alternates_preserves_arm_jumps() {
+    // Regression pin for `step_seq` `prefix_targets_alternates`:
+    // - `b_try_early` is an unrelated earlier `try/catch` that does NOT target
+    //   the trailing `Cov::Mixed` `Alternates` (`arm_a`, `arm_b`), so it wraps
+    //   cleanly in place via `WrapTryRun`.
+    // - `b_guard` skips `b_mid` to `b_c2` (so `b_guard` itself does NOT directly
+    //   target `arm_a` or `arm_b`), while `b_mid` jumps directly into `arm_b`
+    //   (which contains a `try/catch`, making the `Alternates` `Cov::Mixed`)
+    //   and `b_c2` jumps into `arm_a` / `arm_b`.
+    // No multi-child prefix fold or Ramsey slice may swallow `b_mid`'s jump
+    // into `arm_b` without opening the `Alternates`'s `ArmScope`s first.
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "mixed_alt_prefix");
+    let b_try_early = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let p3 = add_param(&mut m, f);
+
+    let h_early = add_block(&mut m, f);
+    let b_guard = add_block(&mut m, f);
+    let b_mid = add_block(&mut m, f);
+    let b_c2 = add_block(&mut m, f);
+    let arm_a = add_block(&mut m, f);
+    let arm_b = add_block(&mut m, f);
+    let h_arm_b = add_block(&mut m, f);
+
+    // 1. Unrelated earlier `try/catch` rejoining at `b_guard`.
+    call_p1(&mut m, b_try_early, p1);
+    emit_void(&mut m, b_try_early, Op::Branch { dest: b_guard });
+    let exc_early = add_exception_param(&mut m, h_early);
+    call_p1(&mut m, h_early, exc_early);
+    emit_void(&mut m, h_early, Op::Branch { dest: b_guard });
+
+    // 2. Multi-child unprotected prefix before a loop with two disjoint exit
+    //    tails (`arm_a` unprotected, `arm_b` try-protected -> `Cov::Mixed`
+    //    `RegionNode::Alternates`):
+    //    `b_guard` branches `b_mid` / `loop_hdr` (`b_guard` does NOT directly
+    //    target `arm_a` or `arm_b`), while `b_mid` jumps directly into `arm_b`!
+    let loop_hdr = add_block(&mut m, f);
+    let cg = istrue(&mut m, b_guard, p1);
+    cond_on(&mut m, b_guard, cg, b_mid, loop_hdr);
+
+    call_p1(&mut m, b_mid, p2);
+    emit_void(&mut m, b_mid, Op::Branch { dest: arm_b });
+
+    let cl = istrue(&mut m, loop_hdr, p2);
+    cond_on(&mut m, loop_hdr, cl, b_c2, arm_a);
+
+    call_p1(&mut m, b_c2, p1);
+    let cc = istrue(&mut m, b_c2, p3);
+    cond_on(&mut m, b_c2, cc, loop_hdr, arm_b);
+
+    // 3. Disjoint multi-entry continuation (`Alternates`) with `arm_b` try-protected (`Cov::Mixed`).
+    call_p1(&mut m, arm_a, p1);
+    let va = load_number(&mut m, arm_a, 11.0);
+    emit_void(&mut m, arm_a, Op::Return { value: Some(va) });
+
+    call_p1(&mut m, arm_b, p3);
+    let vb = load_number(&mut m, arm_b, 22.0);
+    emit_void(&mut m, arm_b, Op::Return { value: Some(vb) });
+
+    let exc_b = add_exception_param(&mut m, h_arm_b);
+    emit_void(&mut m, h_arm_b, Op::Return { value: Some(exc_b) });
+
+    link(&mut m, b_try_early, b_guard);
+    link(&mut m, h_early, b_guard);
+    link(&mut m, b_guard, b_mid);
+    link(&mut m, b_guard, loop_hdr);
+    link(&mut m, b_mid, arm_b);
+    link(&mut m, loop_hdr, b_c2);
+    link(&mut m, loop_hdr, arm_a);
+    link(&mut m, b_c2, loop_hdr);
+    link(&mut m, b_c2, arm_b);
+    add_try(&mut m, f, vec![b_try_early], h_early, exc_early);
+    add_try(&mut m, f, vec![arm_b], h_arm_b, exc_b);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let s = structure(&m, f);
+    assert!(
+        s.stats.alternates >= 1,
+        "expected labeled Alternates continuation: {:?}",
+        s.stats
+    );
+    assert_eq!(
+        s.stats.cross_arm_notes, 0,
+        "zero dropped conditional edges across multi-child prefix into Cov::Mixed Alternates: {:?}",
+        s.stats
+    );
+    let text = decompiled(&m);
+    assert!(
+        !text.contains("dropped") && text.matches("try {").count() == 2,
+        "both try regions must wrap cleanly and zero edges may be dropped:\n{text}"
+    );
+}

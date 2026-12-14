@@ -211,11 +211,11 @@ function func_main_0() {
   return this + p1;
 };
   answer = 42.0;
-  class Box$1 {
+  const Box$1 = class Box {
     constructor() {
       return this;
     }
-  }
+  };
   Box = Box$1;
   /* elided ThrowUndefinedIfHoleWithName: TDZ guard (compile-time name); emitted source has no TDZ-hole reads (§5 row 60) */
   return answer;
@@ -431,8 +431,8 @@ fn g05_mangled_internal_names_demangle() {
         "slot 1 store uses the demangled name:\n{got}"
     );
     assert!(
-        got.contains("Box = ___0__Box;"),
-        "slot 0 store uses the demangled binding (class keeps its verbatim display name):\n{got}"
+        got.contains("const ___0__Box = class Box {") && got.contains("Box = ___0__Box;"),
+        "slot 0 store uses the demangled binding and preserves class Box display name:\n{got}"
     );
     assert!(
         got.contains("export { Box as default };\nexport { add };\n"),

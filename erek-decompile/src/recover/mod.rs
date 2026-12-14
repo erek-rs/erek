@@ -238,6 +238,9 @@ pub enum Stmt {
         /// Whether this writes to the global declarative record (`Op::StoreGlobalRecord`,
         /// script-level `let`/`const`/`class`) rather than the global object record.
         lexical_record: bool,
+        /// Whether this global declarative-record store declares an immutable `const`
+        /// binding (`Op::StoreGlobalRecord { is_const: true }`).
+        is_const: bool,
     },
     /// A module-local slot store (gap G2: synthetic name).
     ModuleStore {
@@ -756,6 +759,7 @@ pub(crate) fn is_statement_op(op: &Op) -> bool {
             | Op::StoreStaticField { .. }
             | Op::StoreElem { .. }
             | Op::EtsStoreByName { .. }
+            | Op::EtsNullCheck { .. }
             | Op::Branch { .. }
             | Op::CondBranch { .. }
             | Op::Switch(_)
@@ -1007,6 +1011,8 @@ pub(super) struct Recover<'m> {
     pub(super) owned_descendant_globals: BTreeSet<String>,
     /// Fallback static closure-class registry when no [`DecompileIndex`] was supplied.
     pub(super) owned_static_lambdas: Option<crate::static_folds::StaticLambdaRegistry>,
+    /// Lazily-cached `ConstMethodRefCache` when no [`DecompileIndex`] was supplied.
+    pub(super) local_method_refs: std::cell::OnceCell<crate::consts::ConstMethodRefCache>,
     /// Same-block `NewObject` instruction → paired `<ctor>` `CallStatic` instruction (`#68`).
     pub(super) paired_new_objects: HashMap<InstId, InstId>,
     /// Same-block `<ctor>` `CallStatic` instruction → `(new_obj_iid, obj_vid, class_id)` (`#68`).
@@ -1067,6 +1073,7 @@ impl<'m> Recover<'m> {
             owned_descendant_globals: BTreeSet::new(),
             owned_static_lambdas: (index.is_none() && is_static_dialect)
                 .then(|| crate::static_folds::StaticLambdaRegistry::build(module)),
+            local_method_refs: std::cell::OnceCell::new(),
             paired_new_objects: HashMap::new(),
             paired_ctor_calls: HashMap::new(),
             mutated_ident_names: None,
@@ -1085,6 +1092,12 @@ impl<'m> Recover<'m> {
                 && inst
                     .result
                     .is_some_and(|r| !self.chains.all_users(r).is_empty()))
+    }
+
+    #[inline]
+    pub(super) fn is_passthrough_define_method(&self, inst: &erek_ir::function::Inst) -> bool {
+        matches!(inst.op, Op::DefineMethod { .. })
+            && inst.result.is_some_and(|r| self.has_live_users(r))
     }
 
     pub(super) fn live_plain_users_of(&self, v: ValueId) -> Vec<InstId> {
@@ -1133,7 +1146,10 @@ impl<'m> Recover<'m> {
                                     .static_lambdas()
                                     .is_some_and(|reg| reg.is_suppressed_class(*class))
                         );
-                        if self.is_statically_elided(i) || is_pure_lambda_alloc {
+                        if self.is_statically_elided(i)
+                            || is_pure_lambda_alloc
+                            || self.is_passthrough_define_method(i)
+                        {
                             0
                         } else {
                             inline_barrier(&i.op) as u32
@@ -1431,6 +1447,16 @@ impl<'m> Recover<'m> {
     }
 
     pub(super) fn load_module_var_name(&self, index: u32, kind: erek_ir::ModuleVarKind) -> String {
+        if kind == erek_ir::ModuleVarKind::SendableClass
+            && let Some(cname) = self
+                .index
+                .and_then(|idx| idx.sendable_class_at(self.func, index).map(str::to_string))
+                .or_else(|| {
+                    crate::names::resolve_sendable_class_unindexed(self.module, self.func, index)
+                })
+        {
+            return cname;
+        }
         if let Some(env) = self.record_env() {
             return match kind {
                 erek_ir::ModuleVarKind::External
@@ -1454,10 +1480,63 @@ impl<'m> Recover<'m> {
         namespace_fallback(index)
     }
 
+    pub(super) fn resolvable_funcobj_ident(&self) -> Option<String> {
+        let fd = self.module.func(self.func)?;
+        if self.is_static_dialect {
+            return None;
+        }
+        let slots = erek_ir::frame::FrameSlots::of(self.module, fd);
+        if !slots.func || fd.params.is_empty() {
+            return None;
+        }
+        let func_param = fd.params[0];
+        let reads_func_param = !self.chains.users_of(func_param).is_empty()
+            || !self.chains.phi_users(func_param).is_empty();
+        if !reads_func_param {
+            return None;
+        }
+        let fkind = effective_kind(self.module, self.func);
+        if matches!(
+            fkind,
+            FunctionKind::Arrow
+                | FunctionKind::AsyncArrow
+                | FunctionKind::Constructor
+                | FunctionKind::Getter
+                | FunctionKind::Setter
+        ) {
+            return None;
+        }
+        if self.index.is_some_and(|idx| {
+            idx.concise_method_funcs.contains(&self.func) || idx.class_ctors.contains(&self.func)
+        }) {
+            return None;
+        }
+        let raw = sym_str(self.module, fd.name);
+        let unmangled = crate::legalize::unmangle_es2abc_name(&raw).unwrap_or(raw.as_str());
+        if unmangled.is_empty() {
+            return None;
+        }
+        let clean = sanitize(unmangled);
+        if clean.is_empty() || clean == "_" || !is_legal_ident(&clean) {
+            return None;
+        }
+        if self.param_names.len() > self.hidden_params
+            && self.param_names[self.hidden_params..]
+                .iter()
+                .any(|p| p == &clean)
+        {
+            return None;
+        }
+        Some(clean)
+    }
+
     fn collect_referenced_bare_names(&mut self) {
         let Some(f) = self.module.func(self.func) else {
             return;
         };
+        if let Some(self_ident) = self.resolvable_funcobj_ident() {
+            self.referenced_bare_names.insert(self_ident);
+        }
         for &b in &f.blocks {
             let Some(block) = self.module.block(b) else {
                 continue;
@@ -1574,6 +1653,9 @@ impl<'m> Recover<'m> {
         let Some(f) = self.module.func(self.func) else {
             return;
         };
+        if let Some(self_ident) = self.resolvable_funcobj_ident() {
+            self.legal.reserve(&self_ident);
+        }
         for &b in &f.blocks {
             let Some(block) = self.module.block(b) else {
                 continue;
@@ -1742,8 +1824,25 @@ impl<'m> Recover<'m> {
                 if self.is_static_dialect && self.static_const_expr_of_val(result).is_some() {
                     continue;
                 }
-                let plain = self.live_plain_users_of(result);
-                let phi = self.chains.phi_users(result);
+                let mut plain = self.live_plain_users_of(result);
+                let mut phi = self.chains.phi_users(result).to_vec();
+                if plain.len() + phi.len() == 1
+                    && let Some(&dm_iid) = plain.first()
+                    && let Some(dm_inst) = self.module.inst(dm_iid)
+                    && self.is_passthrough_define_method(dm_inst)
+                {
+                    let Op::DefineMethod { func: dm_func, .. } = &dm_inst.op else {
+                        continue;
+                    };
+                    if *dm_func != result {
+                        continue;
+                    }
+                    let Some(dm_res) = dm_inst.result else {
+                        continue;
+                    };
+                    plain = self.live_plain_users_of(dm_res);
+                    phi = self.chains.phi_users(dm_res).to_vec();
+                }
                 if plain.len() + phi.len() != 1 {
                     continue;
                 }
@@ -1934,17 +2033,19 @@ impl<'m> Recover<'m> {
                     continue;
                 }
                 if is_statement_op(&inst.op) || inst.op.is_phi() {
-                    if !matches!(
-                        &inst.op,
-                        Op::Phi { .. }
-                            | Op::NewLexEnv { .. }
-                            | Op::NewLexEnvWithName { .. }
-                            | Op::PopLexEnv
-                            | Op::CreatePrivateNames { .. }
-                    ) {
-                        static_stmt_exec[pos] = true;
-                    } else {
+                    if self.is_passthrough_define_method(inst)
+                        || matches!(
+                            &inst.op,
+                            Op::Phi { .. }
+                                | Op::NewLexEnv { .. }
+                                | Op::NewLexEnvWithName { .. }
+                                | Op::PopLexEnv
+                                | Op::CreatePrivateNames { .. }
+                        )
+                    {
                         static_skip[pos] = true;
+                    } else {
+                        static_stmt_exec[pos] = true;
                     }
                     continue;
                 }
@@ -2060,7 +2161,31 @@ impl<'m> Recover<'m> {
                                 // `upos` — stop here without chasing `uinst.result`
                                 // into an alias cycle.
                                 if is_statement_op(&uinst.op) {
-                                    root_pos = Some(upos);
+                                    if self.is_passthrough_define_method(uinst)
+                                        && let Some(ures) = uinst.result
+                                    {
+                                        if let Some(&real_uid) =
+                                            self.live_plain_users_of(ures).first()
+                                        {
+                                            if let Some(&(rub, rupos)) =
+                                                self.inst_pos.get(&real_uid)
+                                                && rub == b
+                                            {
+                                                root_pos = Some(rupos);
+                                                if let Some(ruinst) = self.module.inst(real_uid)
+                                                    && !is_statement_op(&ruinst.op)
+                                                    && let Some(rures) = ruinst.result
+                                                {
+                                                    cur_val = rures;
+                                                    continue;
+                                                }
+                                            }
+                                        } else if !self.chains.phi_users(ures).is_empty() {
+                                            root_pos = Some(block_len);
+                                        }
+                                    } else {
+                                        root_pos = Some(upos);
+                                    }
                                     break;
                                 }
                                 if upos > pos
@@ -2308,6 +2433,7 @@ fn collect_descendant_bare_globals_unindexed(
                             | Op::DefineClass(_)
                             | Op::DefineSendableClass(_)
                             | Op::AllocObject { .. }
+                            | Op::CreatePrivateNames { .. }
                     )
                 })
             })

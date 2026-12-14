@@ -929,6 +929,8 @@ where
                 sugar_components: HashMap::new(),
                 ts_enums: std::mem::take(&mut batch_ts_enums),
                 active_ts_decorators: BTreeMap::new(),
+                active_class_tails: BTreeMap::new(),
+                sendable_directive_ctors: HashSet::new(),
                 split_rewrite: Some(SplitRequireContext {
                     module,
                     my_idx,
@@ -1161,6 +1163,10 @@ fn emit_single_record(
     }
 
     // 2. Global store hoists scoped strictly to this record's functions.
+    let is_hermes_abi = module
+        .functions
+        .first()
+        .is_some_and(|f| f.frame_abi == erek_ir::FrameAbi::HERMES_DEFAULT);
     let mut globals = BTreeSet::new();
     let mut record_globals = BTreeSet::new();
     let mut local_slots = BTreeSet::new();
@@ -1177,10 +1183,18 @@ fn emit_single_record(
                     continue;
                 };
                 match &inst.op {
-                    Op::StoreGlobal { name, .. } | Op::TryStoreGlobal { name, .. } => {
+                    Op::TryStoreGlobal { name, .. } => {
                         let n = sanitize(&sym_str(module, *name));
-                        if globals.insert(n.clone()) {
-                            em.fn_names.reserve(&n);
+                        em.fn_names.reserve(&n);
+                        if is_hermes_abi {
+                            globals.insert(n);
+                        }
+                    }
+                    Op::StoreGlobal { name, .. } => {
+                        let n = sanitize(&sym_str(module, *name));
+                        em.fn_names.reserve(&n);
+                        if !is_hermes_abi {
+                            globals.insert(n);
                         }
                     }
                     Op::StoreGlobalRecord { name, .. } => {
@@ -1191,10 +1205,7 @@ fn emit_single_record(
                     }
                     Op::LoadModuleVar {
                         index,
-                        kind:
-                            ModuleVarKind::Local
-                            | ModuleVarKind::SendableLocal
-                            | ModuleVarKind::SendableClass,
+                        kind: ModuleVarKind::Local | ModuleVarKind::SendableLocal,
                     }
                     | Op::StoreModuleVar { index, .. } => {
                         local_slots.insert(*index);
@@ -1262,7 +1273,13 @@ fn emit_single_record(
         let top_fn_names: HashSet<String> = top_funcs
             .iter()
             .filter_map(|&f| module.func(f))
-            .map(|fd| sanitize(&sym_str(module, fd.name)))
+            .map(|fd| {
+                let raw = sym_str(module, fd.name);
+                let unmangled = crate::legalize::unmangle_es2abc_name(&raw)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&raw);
+                sanitize(unmangled)
+            })
             .collect();
         for exp in &esm.exports {
             if let ExportDecl::Local { local_name, .. } = exp {

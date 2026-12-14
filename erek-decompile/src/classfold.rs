@@ -43,11 +43,24 @@ use erek_ir::{ConstId, FuncId, InstId, Module, ValueDef};
 
 use crate::names::{DecompileIndex, NameScopes, effective_env_level};
 
+/// A folded constant instance field initializer (`#priv = val;` or `pub = val;`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldedClassField {
+    /// `true` for `#name` (`Op::DefinePrivate`), `false` for public own property (`Op::StoreOwnPropName`).
+    pub is_private: bool,
+    /// Unprefixed field name.
+    pub name: String,
+    /// Constant initializer pool id.
+    pub value: ConstId,
+}
+
 /// One class's folded field initializers plus the elided ctor calls.
 #[derive(Clone, Debug)]
 pub struct ClassFieldFold {
-    /// `#name = value;` initializers, in initializer-body order.
+    /// `#name = value;` private initializers, in initializer-body order.
     pub fields: Vec<(String, ConstId)>,
+    /// All folded instance initializers (interleaved public + private) in body order.
+    pub all_fields: Vec<FoldedClassField>,
     /// The ctor's initializer-call instructions the fold elides.
     pub call_insts: BTreeSet<InstId>,
 }
@@ -200,10 +213,11 @@ pub fn plan_with_index(
     let init_this = this_param_index(module, init_fd)?;
     let scopes = NameScopes::build_with_index(module, init, index);
     let mut fields: Vec<(String, ConstId)> = Vec::new();
+    let mut all_fields: Vec<FoldedClassField> = Vec::new();
     for &iid in &module.block(init_fd.blocks[0])?.insts {
         let inst = module.inst(iid)?;
         match &inst.op {
-            Op::LoadConst(_) => {}
+            Op::LoadConst(_) | Op::Mov { .. } => {}
             Op::DefinePrivate {
                 level,
                 slot,
@@ -221,7 +235,32 @@ pub fn plan_with_index(
                     .name_of(iid)
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("p{level}_{slot}"));
-                fields.push((name, cid));
+                fields.push((name.clone(), cid));
+                all_fields.push(FoldedClassField {
+                    is_private: true,
+                    name,
+                    value: cid,
+                });
+            }
+            Op::StoreOwnPropName {
+                object,
+                name: prop_sym,
+                value,
+                ..
+            } => {
+                let ValueDef::Param(i) = module.value(*object)?.def else {
+                    return None;
+                };
+                if i as usize != init_this {
+                    return None;
+                }
+                let cid = const_of(module, *value)?;
+                let name = crate::consts::sym_str(module, *prop_sym);
+                all_fields.push(FoldedClassField {
+                    is_private: false,
+                    name,
+                    value: cid,
+                });
             }
             Op::Return { .. } => {}
             _ => return None,
@@ -232,6 +271,7 @@ pub fn plan_with_index(
     }
     Some(ClassFieldFold {
         fields,
+        all_fields,
         call_insts: calls.into_iter().map(|(iid, _, _)| iid).collect(),
     })
 }

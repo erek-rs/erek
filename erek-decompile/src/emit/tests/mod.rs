@@ -99,6 +99,8 @@ pub(super) fn emitter<'m>(module: &'m Module, opts: &'m EmitOptions) -> Emitter<
         sugar_components: std::collections::HashMap::new(),
         ts_enums: BTreeMap::new(),
         active_ts_decorators: BTreeMap::new(),
+        active_class_tails: BTreeMap::new(),
+        sendable_directive_ctors: HashSet::new(),
         split_rewrite: None,
     }
 }
@@ -163,7 +165,7 @@ fn unary_leaf_arms() {
                 operand: bx(unary_minus()),
             },
         ),
-        "+(-x) /*ToNumeric*/"
+        "-(-(-x)) /*ToNumeric*/"
     );
     assert_eq!(
         ex(

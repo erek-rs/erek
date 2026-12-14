@@ -542,7 +542,7 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
     while i < leaves.len() {
         let (vid, is_array) = match &leaves[i] {
             Leaf::Raw(Stmt::Declare {
-                value: Expr::ObjectLit { .. },
+                value: Expr::ObjectLit { .. } | Expr::ObjectBuild { .. },
                 value_id,
                 ..
             }) => (*value_id, false),
@@ -754,16 +754,20 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
                 value_id,
             }) => {
                 let folded = match &mut value {
-                    Expr::ObjectLit { entries } => {
-                        let mut out: Vec<ObjEntry> = std::mem::take(entries)
-                            .into_iter()
-                            .map(|(k, v)| match k {
-                                Lit::String(ref s) if s == "__proto__" => {
-                                    ObjEntry::Computed(Expr::Lit(k), Expr::Lit(v))
-                                }
-                                _ => ObjEntry::KeyValue(k, Expr::Lit(v)),
-                            })
-                            .collect();
+                    Expr::ObjectLit { .. } | Expr::ObjectBuild { .. } => {
+                        let mut out: Vec<ObjEntry> = match &mut value {
+                            Expr::ObjectLit { entries } => std::mem::take(entries)
+                                .into_iter()
+                                .map(|(k, v)| match k {
+                                    Lit::String(ref s) if s == "__proto__" => {
+                                        ObjEntry::Computed(Expr::Lit(k), Expr::Lit(v))
+                                    }
+                                    _ => ObjEntry::KeyValue(k, Expr::Lit(v)),
+                                })
+                                .collect(),
+                            Expr::ObjectBuild { entries } => std::mem::take(entries),
+                            _ => unreachable!(),
+                        };
                         for a in absorbed {
                             match a {
                                 Absorb::ObjKV(k, v) => match k {
@@ -775,7 +779,15 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
                                             matches!(en, ObjEntry::KeyValue(pk, Expr::Lit(_)) if pk == &k)
                                         }) && out[prev_idx + 1..]
                                             .iter()
-                                            .all(|en| matches!(en, ObjEntry::KeyValue(_, Expr::Lit(_))))
+                                            .all(|en| {
+                                                matches!(
+                                                    en,
+                                                    ObjEntry::KeyValue(_, Expr::Lit(_))
+                                                        | ObjEntry::Method(_, _)
+                                                        | ObjEntry::Getter(_, _)
+                                                        | ObjEntry::Setter(_, _)
+                                                )
+                                            })
                                         {
                                             out[prev_idx] = ObjEntry::KeyValue(k, v);
                                         } else {
@@ -798,11 +810,34 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
                                         }
                                         _ => crate::expr::ObjKey::Computed(Box::new(key)),
                                     };
+                                    let mut acc_entries = Vec::with_capacity(2);
                                     if let Some(g) = getter {
-                                        out.push(ObjEntry::Getter(k.clone(), g));
+                                        acc_entries.push(ObjEntry::Getter(k.clone(), g));
                                     }
                                     if let Some(st) = setter {
-                                        out.push(ObjEntry::Setter(k, st));
+                                        acc_entries.push(ObjEntry::Setter(k.clone(), st));
+                                    }
+                                    if let crate::expr::ObjKey::Name(ref name_s) = k
+                                        && let Some(prev_idx) = out.iter().rposition(|en| {
+                                            matches!(
+                                                en,
+                                                ObjEntry::KeyValue(Lit::String(pk), Expr::Lit(_))
+                                                    if pk == name_s
+                                            )
+                                        })
+                                        && out[prev_idx + 1..].iter().all(|en| {
+                                            matches!(
+                                                en,
+                                                ObjEntry::KeyValue(_, Expr::Lit(_))
+                                                    | ObjEntry::Method(_, _)
+                                                    | ObjEntry::Getter(_, _)
+                                                    | ObjEntry::Setter(_, _)
+                                            )
+                                        })
+                                    {
+                                        out.splice(prev_idx..=prev_idx, acc_entries);
+                                    } else {
+                                        out.extend(acc_entries);
                                     }
                                 }
                                 Absorb::ArrItem(_) | Absorb::ArrSpread(_) => {

@@ -259,11 +259,18 @@ impl<'m> Emitter<'m> {
                 sendable,
             } => {
                 let start = out.len();
+                let pad = "  ".repeat(self.current_stmt_indent);
+                let disp = if name.is_empty() {
+                    String::new()
+                } else {
+                    sanitize(name)
+                };
                 tasks.push(PrintTask::TrimEndSince(start));
                 self.step_start_class(
-                    "",
-                    0,
-                    &sanitize(name),
+                    &pad,
+                    self.current_stmt_indent,
+                    &disp,
+                    true,
                     *ctor,
                     heritage.as_deref(),
                     *members,
@@ -549,9 +556,24 @@ impl<'m> Emitter<'m> {
                     });
                 }
             }
-            Expr::RestObject { obj, .. } => {
-                out.push_str("/*CreateObjectWithExcludedKeys plumbing*/ ");
-                tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
+            Expr::RestObject { obj, excluded } => {
+                if excluded.is_empty() {
+                    out.push_str("Object.assign({}, ");
+                    tasks.push(PrintTask::Raw(")"));
+                    tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
+                } else {
+                    out.push_str(
+                        "((__o, __k) => { const __r = {}; if (__o != null) { const __s = Object(__o); for (const __p of Reflect.ownKeys(__s)) { if (!__k.includes(__p) && Object.prototype.propertyIsEnumerable.call(__s, __p)) __r[__p] = __s[__p]; } } return __r; })(",
+                    );
+                    tasks.push(PrintTask::Raw("])"));
+                    tasks.push(PrintTask::CallArgs {
+                        args: excluded,
+                        idx: 0,
+                        leading_comma: false,
+                    });
+                    tasks.push(PrintTask::Raw(", ["));
+                    tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
+                }
             }
             Expr::DefineGetterSetter {
                 obj,
@@ -736,15 +758,73 @@ impl<'m> Emitter<'m> {
         }
         match en {
             ObjEntry::KeyValue(k, v) => {
-                out.push_str(&render_lit_key_pub(self.module, k));
-                out.push_str(": ");
-                tasks.push(PrintTask::Expr { expr: v, prec: 0 });
+                if let Expr::Closure {
+                    body,
+                    kind,
+                    captures,
+                    ..
+                } = v
+                    && captures.is_empty()
+                    && self
+                        .index
+                        .is_some_and(|idx| idx.concise_method_funcs.contains(body))
+                {
+                    out.push_str(method_prefix(*kind));
+                    out.push_str(&render_lit_key_pub(self.module, k));
+                    tasks.push(PrintTask::EnterInlineFunc {
+                        func: *body,
+                        indent: 1,
+                        closure_key: None,
+                        style: InlineHeaderStyle {
+                            open_paren: true,
+                            drop_ret_ty: false,
+                            arrow: false,
+                            closing: "}".to_string(),
+                        },
+                    });
+                } else {
+                    out.push_str(&render_lit_key_pub(self.module, k));
+                    out.push_str(": ");
+                    if self.is_es2abc_anon_fn_or_class(v) {
+                        out.push_str("(0, ");
+                        tasks.push(PrintTask::Raw(")"));
+                    }
+                    tasks.push(PrintTask::Expr { expr: v, prec: 0 });
+                }
             }
             ObjEntry::Computed(k, v) => {
-                out.push('[');
-                tasks.push(PrintTask::Expr { expr: v, prec: 0 });
-                tasks.push(PrintTask::Raw("]: "));
-                tasks.push(PrintTask::Expr { expr: k, prec: 0 });
+                if let Expr::Closure {
+                    body,
+                    kind,
+                    captures,
+                    ..
+                } = v
+                    && captures.is_empty()
+                    && self
+                        .index
+                        .is_some_and(|idx| idx.concise_method_funcs.contains(body))
+                {
+                    out.push_str(method_prefix(*kind));
+                    out.push('[');
+                    tasks.push(PrintTask::EnterInlineFunc {
+                        func: *body,
+                        indent: 1,
+                        closure_key: None,
+                        style: InlineHeaderStyle {
+                            open_paren: true,
+                            drop_ret_ty: false,
+                            arrow: false,
+                            closing: "}".to_string(),
+                        },
+                    });
+                    tasks.push(PrintTask::Raw("]"));
+                    tasks.push(PrintTask::Expr { expr: k, prec: 0 });
+                } else {
+                    out.push('[');
+                    tasks.push(PrintTask::Expr { expr: v, prec: 0 });
+                    tasks.push(PrintTask::Raw("]: "));
+                    tasks.push(PrintTask::Expr { expr: k, prec: 0 });
+                }
             }
             ObjEntry::Spread(x) => {
                 out.push_str("...");
@@ -759,6 +839,9 @@ impl<'m> Emitter<'m> {
                     Expr::Closure { body, kind, .. } => {
                         matches!(kind, FunctionKind::Generator | FunctionKind::AsyncGenerator)
                             || fn_uses_super(self.module, *body)
+                            || self
+                                .index
+                                .is_some_and(|idx| idx.concise_method_funcs.contains(body))
                     }
                     _ => false,
                 };
@@ -1111,8 +1194,8 @@ impl<'m> Emitter<'m> {
                         prec: 17,
                     });
                 } else {
-                    out.push('+');
-                    tasks.push(PrintTask::Raw(" /*ToNumeric*/"));
+                    out.push_str("-(-");
+                    tasks.push(PrintTask::Raw(") /*ToNumeric*/"));
                     if needs_unary_pm_parens(operand) {
                         out.push('(');
                         tasks.push(PrintTask::Raw(")"));
@@ -1158,13 +1241,35 @@ impl<'m> Emitter<'m> {
                         expr: operand,
                         prec: 14,
                     });
-                } else {
+                } else if matches!(
+                    operand,
+                    Expr::Lit(
+                        Lit::Number(_)
+                            | Lit::Int64(_)
+                            | Lit::UInt64(_)
+                            | Lit::Bool(_)
+                            | Lit::Null
+                            | Lit::Undefined
+                            | Lit::String(_)
+                    )
+                ) {
                     out.push_str("(+");
                     tasks.push(PrintTask::Raw(if matches!(op, UnOp::Inc) {
                         " + 1)"
                     } else {
                         " - 1)"
                     }));
+                    tasks.push(PrintTask::Expr {
+                        expr: operand,
+                        prec: 17,
+                    });
+                } else {
+                    out.push_str(if matches!(op, UnOp::Inc) {
+                        "((_n => _n + (typeof _n === \"bigint\" ? 1n : 1))(-(-"
+                    } else {
+                        "((_n => _n - (typeof _n === \"bigint\" ? 1n : 1))(-(-"
+                    });
+                    tasks.push(PrintTask::Raw(")))"));
                     if needs_unary_pm_parens(operand) {
                         out.push('(');
                         tasks.push(PrintTask::Raw(")"));
@@ -1188,6 +1293,31 @@ impl<'m> Emitter<'m> {
             crate::consts::render_lit_static(lit)
         } else {
             crate::consts::render_lit_ex(lit, true)
+        }
+    }
+
+    /// True when `e` is an `es2abc`-mangled anonymous function or class
+    /// expression (`#*#`, `#*#^f`, `#~@0=#`), which must be wrapped as
+    /// `(0, ...)` on direct identifier/property initializers so recompilation
+    /// does not assign an inferred `.name`.
+    pub(in crate::emit) fn is_es2abc_anon_fn_or_class(&self, e: &Expr) -> bool {
+        if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+            return false;
+        }
+        match e {
+            Expr::Closure { body, name, .. } if name.is_empty() => {
+                self.module.func(*body).is_some_and(|fd| {
+                    crate::legalize::unmangle_es2abc_name(&sym_str(self.module, fd.name))
+                        == Some("")
+                })
+            }
+            Expr::Class { ctor, name, .. } if name.is_empty() => {
+                self.module.func(*ctor).is_some_and(|fd| {
+                    crate::legalize::unmangle_es2abc_name(&sym_str(self.module, fd.name))
+                        == Some("")
+                })
+            }
+            _ => false,
         }
     }
 }

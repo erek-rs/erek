@@ -67,10 +67,12 @@ impl StaticCfgCtx<'_> {
 pub(crate) struct StaticCfgInsn<'a> {
     pub(crate) bc: &'a StaticBytecode,
     pub(crate) ctx: Option<&'a StaticCfgCtx<'a>>,
+    pub(crate) force_split_after: bool,
+    pub(crate) insns_len: usize,
 }
 
 impl CfgInsn for StaticCfgInsn<'_> {
-    fn control(&self, _pc: usize) -> InsnControl {
+    fn control(&self, pc: usize) -> InsnControl {
         use StaticBytecode::*;
         match self.bc {
             Jmp(l) => InsnControl::Jump {
@@ -97,7 +99,21 @@ impl CfgInsn for StaticCfgInsn<'_> {
                 conditional: true,
             },
             Return | ReturnWide | ReturnObj | ReturnVoid | Throw(_) => InsnControl::Terminal,
-            _ => InsnControl::Fallthrough,
+            _ => {
+                // Force `pc + 1` to be an exact basic-block leader at `try_start`
+                // and `try_end` boundaries even when preceding/trailing instructions
+                // (`lda.str`, `lda.const`, `lda.type`, `isinstance`, `ets.typeof`)
+                // map to non-throwing IR ops while carrying non-`X_NONE` static ISA
+                // exception masks in `ark_verifier`.
+                if self.force_split_after && pc + 1 < self.insns_len {
+                    InsnControl::Jump {
+                        target: pc + 1,
+                        conditional: false,
+                    }
+                } else {
+                    InsnControl::Fallthrough
+                }
+            }
         }
     }
 
@@ -139,6 +155,25 @@ pub(crate) fn build_static_cfg(
     if bytecodes.is_empty() {
         return Err(LiftError::EmptyBytecode);
     }
+    let n = bytecodes.len();
+    let mut split_after = if try_blocks.is_empty() {
+        Vec::new()
+    } else {
+        let mut flags = vec![false; n];
+        for tb in try_blocks {
+            let try_start = tb.start as usize;
+            if 0 < try_start && try_start < n {
+                flags[try_start - 1] = true;
+            }
+            if let Some(try_end) = try_start.checked_add(tb.len as usize)
+                && 0 < try_end
+                && try_end < n
+            {
+                flags[try_end - 1] = true;
+            }
+        }
+        flags
+    };
     let ctx = (!try_blocks.is_empty()).then_some(StaticCfgCtx {
         entities,
         table,
@@ -146,11 +181,15 @@ pub(crate) fn build_static_cfg(
     });
     let cfg_insns: Vec<StaticCfgInsn<'_>> = bytecodes
         .iter()
-        .map(|bc| StaticCfgInsn {
+        .enumerate()
+        .map(|(pc, bc)| StaticCfgInsn {
             bc,
             ctx: ctx.as_ref(),
+            force_split_after: split_after.get(pc).copied().unwrap_or(false),
+            insns_len: n,
         })
         .collect();
+    split_after.clear();
     let raw_tries: Vec<RawTryBlock> = try_blocks
         .iter()
         .map(|tb| RawTryBlock {

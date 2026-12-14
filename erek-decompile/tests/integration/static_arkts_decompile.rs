@@ -1008,8 +1008,8 @@ fn static_arkts_three_way_cmp_casts_arrays_and_array_literal_fold() {
     assert!(dec.text.contains("if (a < b) {"), "{}", dec.text);
     assert!(
         dec.text
-            .contains("[10, 20, (raw! as Box).val.toInt()] as FixedArray<int>"),
-        "expected folded FixedArray<int> literal with .toInt() & non-null:\n{}",
+            .contains("[10, 20, ((raw as Object) as Box).val.toInt()] as FixedArray<int>"),
+        "expected folded FixedArray<int> literal with .toInt() & CheckCast `as Object`:\n{}",
         dec.text
     );
     assert!(dec.text.contains(".length"), "{}", dec.text);
@@ -7367,6 +7367,1227 @@ fn static_arkts_unsigned_float_and_float_unsigned_static_casts() {
     assert!(
         dec.text.contains("f64v.toInt().toChar().toDouble()"),
         "F64 -> U16 must convert via .toInt().toChar():\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_nested_try_rethrow_labeled_loop_exit_phi_and_wave2_surfaces() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_err = add_class(
+        &mut m,
+        "Lstd/core/Error;",
+        "Error",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_nullish_arr = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_console = add_class(
+        &mut m,
+        "Lstd/core/Console;",
+        "Console",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_console_log, _) = add_static_func(
+        &mut m,
+        cls_console,
+        "log",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_console)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::Static(StaticTy::Reference(cls_nullish_arr)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "fmt", "rest"],
+    );
+
+    // `@interface Meta { reviewers: FixedArray<String> = [] }` with unresolved `"%%annotation-..."`
+    // sentinel string degrading cleanly to `[]`.
+    let cls_ann = add_class(
+        &mut m,
+        "LMeta;",
+        "Meta",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION,
+    );
+    add_field(
+        &mut m,
+        cls_ann,
+        "reviewers",
+        Ty::Static(StaticTy::Reference(cls_nullish_arr)),
+        Modifiers::PUBLIC,
+        None,
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "LETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+    );
+    let rev_sym = m.sym.intern("reviewers");
+    let sentinel_sym = m.sym.intern("ETSGLOBAL%%annotation-Meta-reviewers-0");
+    let sentinel_cid = m.consts.intern(Const::String(sentinel_sym));
+    let cls_tagged = add_class(
+        &mut m,
+        "LTaggedService;",
+        "TaggedService",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_tagged.index()].super_class = Some(cls_obj);
+    m.classes[cls_tagged.index()].annotations.push(Annotation {
+        class: cls_ann,
+        elements: vec![(rev_sym, AnnValue::Const(sentinel_cid))],
+    });
+
+    // 1. Ref strict equality + boolean BitXor `!flag` + Console varargs spread:
+    let (fn_helpers, hp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "checkNullishAndLog",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_console)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_nullish_arr)),
+        ],
+        Ty::Static(StaticTy::U1),
+        &["con", "val", "flag", "items"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_helpers);
+        let b_then = add_block(&mut m, fn_helpers);
+        let b_else = add_block(&mut m, fn_helpers);
+        let undef_cid = m.consts.intern(Const::Undefined);
+        let undef_v = push_val(&mut m, b0, Ty::Any, Op::LoadConst(undef_cid));
+        let is_undef = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Eq,
+                ty: StaticCmpTy::Ref,
+                lhs: hp[1],
+                rhs: undef_v,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: is_undef,
+                true_dest: b_then,
+                false_dest: b_else,
+            },
+        );
+        add_normal_edge(&mut m, b0, b_then);
+        add_normal_edge(&mut m, b0, b_else);
+
+        let fmt_v = const_str(&mut m, b_then, cls_str, "empty");
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallVirt {
+                callee: fn_console_log,
+                receiver: hp[0],
+                args: Box::new([fmt_v, hp[3]]),
+            },
+        );
+        let true_cid = m.consts.intern(Const::Int64(1));
+        let true_v = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::U1),
+            Op::LoadConst(true_cid),
+        );
+        let neg_flag = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::U1),
+            Op::StaticBinary {
+                op: StaticBinOp::BitXor,
+                ty: StaticScalarTy::U1,
+                lhs: hp[2],
+                rhs: true_v,
+            },
+        );
+        push_void(
+            &mut m,
+            b_then,
+            Op::Return {
+                value: Some(neg_flag),
+            },
+        );
+        push_void(&mut m, b_else, Op::Return { value: Some(hp[2]) });
+    }
+
+    // 2. Nested `while` loop with header exit-phi bypassed by an in-body `break` (`c17`):
+    let (fn_grid, gp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "countGrid",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &["limit"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_grid);
+        let b_hdr = add_block(&mut m, fn_grid);
+        let b_body = add_block(&mut m, fn_grid);
+        let b_step = add_block(&mut m, fn_grid);
+        let b_exit = add_block(&mut m, fn_grid);
+
+        let zero = const_i32(&mut m, b_entry, 0);
+        let ten = const_i32(&mut m, b_entry, 10);
+        push_void(&mut m, b_entry, Op::Branch { dest: b_hdr });
+        add_normal_edge(&mut m, b_entry, b_hdr);
+
+        let i_phi_iid = InstId::new(m.insts.len() as u32);
+        let i_phi = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Phi {
+                entries: Vec::new(),
+            },
+            result: Some(i_phi),
+            block: b_hdr,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(i_phi_iid),
+            ty: Ty::Static(StaticTy::I32),
+        });
+        m.block_mut(b_hdr).unwrap().insts.push(i_phi_iid);
+
+        let cond = push_val(
+            &mut m,
+            b_hdr,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Lt,
+                ty: StaticCmpTy::I32,
+                lhs: i_phi,
+                rhs: gp[0],
+            },
+        );
+        push_void(
+            &mut m,
+            b_hdr,
+            Op::CondBranch {
+                cond,
+                true_dest: b_body,
+                false_dest: b_exit,
+            },
+        );
+        add_normal_edge(&mut m, b_hdr, b_body);
+        add_normal_edge(&mut m, b_hdr, b_exit);
+
+        let hit_cap = push_val(
+            &mut m,
+            b_body,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ge,
+                ty: StaticCmpTy::I32,
+                lhs: i_phi,
+                rhs: ten,
+            },
+        );
+        push_void(
+            &mut m,
+            b_body,
+            Op::CondBranch {
+                cond: hit_cap,
+                true_dest: b_exit,
+                false_dest: b_step,
+            },
+        );
+        add_normal_edge(&mut m, b_body, b_exit);
+        add_normal_edge(&mut m, b_body, b_step);
+
+        let one = const_i32(&mut m, b_step, 1);
+        let next_i = push_val(
+            &mut m,
+            b_step,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: i_phi,
+                rhs: one,
+            },
+        );
+        push_void(&mut m, b_step, Op::Branch { dest: b_hdr });
+        add_normal_edge(&mut m, b_step, b_hdr);
+
+        m.inst_mut(i_phi_iid).unwrap().op = Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_entry,
+                        kind: EdgeKind::Normal,
+                    },
+                    zero,
+                ),
+                (
+                    Edge {
+                        from: b_step,
+                        kind: EdgeKind::Normal,
+                    },
+                    next_i,
+                ),
+            ],
+        };
+
+        let out_phi = push_val(
+            &mut m,
+            b_exit,
+            Ty::Static(StaticTy::I32),
+            Op::Phi {
+                entries: vec![
+                    (
+                        Edge {
+                            from: b_hdr,
+                            kind: EdgeKind::Normal,
+                        },
+                        i_phi,
+                    ),
+                    (
+                        Edge {
+                            from: b_body,
+                            kind: EdgeKind::Normal,
+                        },
+                        ten,
+                    ),
+                ],
+            },
+        );
+        push_void(
+            &mut m,
+            b_exit,
+            Op::Return {
+                value: Some(out_phi),
+            },
+        );
+    }
+
+    // 3. Multi-level `CutTryPlan` nested `try` with intermediate outer continuation (`c16`):
+    let (fn_try, tp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "nestedTryStep",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_err)),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["fail", "err"],
+    );
+    {
+        let b_head = add_block(&mut m, fn_try);
+        let b_throw = add_block(&mut m, fn_try);
+        let b_ok = add_block(&mut m, fn_try);
+        let b_inner_h = add_block(&mut m, fn_try);
+        let b_mid = add_block(&mut m, fn_try);
+        let b_outer_h = add_block(&mut m, fn_try);
+        let b_join = add_block(&mut m, fn_try);
+
+        push_void(
+            &mut m,
+            b_head,
+            Op::CondBranch {
+                cond: tp[0],
+                true_dest: b_throw,
+                false_dest: b_ok,
+            },
+        );
+        add_normal_edge(&mut m, b_head, b_throw);
+        add_normal_edge(&mut m, b_head, b_ok);
+
+        push_void(&mut m, b_throw, Op::Throw { value: tp[1] });
+        push_void(&mut m, b_throw, Op::Unreachable);
+        let v_one = const_i32(&mut m, b_ok, 1);
+        push_void(&mut m, b_ok, Op::Branch { dest: b_mid });
+        add_normal_edge(&mut m, b_ok, b_mid);
+
+        let exc_in = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_inner_h),
+            ty: Ty::Static(StaticTy::Reference(cls_err)),
+        });
+        let v_two = const_i32(&mut m, b_inner_h, 2);
+        push_void(&mut m, b_inner_h, Op::Branch { dest: b_mid });
+        add_normal_edge(&mut m, b_inner_h, b_mid);
+
+        // `b_mid` is protected ONLY by the outer try (`b_outer_h`), NOT the inner try!
+        let mid_phi = push_val(
+            &mut m,
+            b_mid,
+            Ty::Static(StaticTy::I32),
+            Op::Phi {
+                entries: vec![
+                    (
+                        Edge {
+                            from: b_ok,
+                            kind: EdgeKind::Normal,
+                        },
+                        v_one,
+                    ),
+                    (
+                        Edge {
+                            from: b_inner_h,
+                            kind: EdgeKind::Normal,
+                        },
+                        v_two,
+                    ),
+                ],
+            },
+        );
+        let ten = const_i32(&mut m, b_mid, 10);
+        let mid_add = push_val(
+            &mut m,
+            b_mid,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: mid_phi,
+                rhs: ten,
+            },
+        );
+        push_void(&mut m, b_mid, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_mid, b_join);
+
+        let exc_out = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_outer_h),
+            ty: Ty::Static(StaticTy::Reference(cls_err)),
+        });
+        let v_neg = const_i32(&mut m, b_outer_h, -1);
+        push_void(&mut m, b_outer_h, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_outer_h, b_join);
+
+        let res_phi = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::I32),
+            Op::Phi {
+                entries: vec![
+                    (
+                        Edge {
+                            from: b_mid,
+                            kind: EdgeKind::Normal,
+                        },
+                        mid_add,
+                    ),
+                    (
+                        Edge {
+                            from: b_outer_h,
+                            kind: EdgeKind::Normal,
+                        },
+                        v_neg,
+                    ),
+                ],
+            },
+        );
+        push_void(
+            &mut m,
+            b_join,
+            Op::Return {
+                value: Some(res_phi),
+            },
+        );
+
+        for &pb in &[b_head, b_throw] {
+            add_exc_edge(&mut m, pb, b_inner_h);
+        }
+        for &pb in &[b_head, b_throw, b_ok, b_inner_h, b_mid] {
+            add_exc_edge(&mut m, pb, b_outer_h);
+        }
+        m.func_mut(fn_try).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_head, b_throw],
+            catches: vec![Catch {
+                handler: b_inner_h,
+                exception: exc_in,
+                type_class: Some(cls_err),
+            }],
+        });
+        m.func_mut(fn_try).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_head, b_throw, b_ok, b_inner_h, b_mid],
+            catches: vec![Catch {
+                handler: b_outer_h,
+                exception: exc_out,
+                type_class: Some(cls_err),
+            }],
+        });
+    }
+
+    assert_verified(&m);
+    let d1 = decompile_module(&m, &EmitOptions::default());
+    let d2 = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(d1.text, d2.text);
+    assert!(
+        d1.stats.fallback_comments.is_empty(),
+        "expected zero fallbacks:\n{}",
+        d1.text
+    );
+    assert!(
+        d1.text.contains("@Meta({ reviewers: [] })"),
+        "unresolved %%annotation-* array sentinel must degrade cleanly to `[]`:\n{}",
+        d1.text
+    );
+    assert!(
+        (d1.text.contains("val === undefined") || d1.text.contains("val !== undefined"))
+            && !d1.text.contains("switch (val)"),
+        "StaticCompare(Ref) must emit strict `===`/`!==` without collapsing into `switch`:\n{}",
+        d1.text
+    );
+    assert!(
+        d1.text.contains("!flag"),
+        "boolean BitXor with true must fold to `!flag`:\n{}",
+        d1.text
+    );
+    assert!(
+        d1.text.contains("con.log(\"empty\", ...items)"),
+        "Console.log FixedArray varargs must spread `...items`:\n{}",
+        d1.text
+    );
+    // `countGrid` must assign both `i_phi` and `10` to `out_phi` without overwriting `10` after the loop!
+    let grid_fn = d1
+        .text
+        .split("function countGrid")
+        .nth(1)
+        .expect("countGrid emitted");
+    let grid_fn = grid_fn
+        .split("export function nestedTryStep")
+        .next()
+        .unwrap_or(grid_fn);
+    assert!(
+        grid_fn.contains("= 10;"),
+        "in-body break branch must preserve `= 10` exit-phi assignment:\n{grid_fn}"
+    );
+    // `nestedTryStep` must keep `+ 10` (`b_mid`) inside the outer `try` and after the inner `try/catch`!
+    let try_fn = d1
+        .text
+        .split("function nestedTryStep")
+        .nth(1)
+        .expect("nestedTryStep emitted");
+    assert!(
+        try_fn.matches("try {").count() >= 2 && try_fn.contains("+ 10"),
+        "nested try blocks and intermediate outer-try continuation `+ 10` must be preserved:\n{try_fn}"
+    );
+}
+
+#[test]
+fn static_arkts_bool_array_narrowing_single_field_value_anno_and_enum_anno_values() {
+    use erek_ir::consts::TypedArrayTag;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_base_enum = add_class(
+        &mut m,
+        "Lstd/core/BaseEnum;",
+        "BaseEnum",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_boxed_bool = add_class(
+        &mut m,
+        "Lstd/core/Boolean;",
+        "Boolean",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_bool_ctor, _) = add_static_func(
+        &mut m,
+        cls_boxed_bool,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+            Ty::Static(StaticTy::U1),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let cls_bool_arr = add_class(
+        &mut m,
+        "[Z",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    // `enum Color { RED = 0, GREEN = 1, BLUE = 2 }`
+    let cls_color = add_class(
+        &mut m,
+        "LColor;",
+        "Color",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_color.index()].super_class = Some(cls_base_enum);
+    for variant in ["RED", "GREEN", "BLUE"] {
+        add_field(
+            &mut m,
+            cls_color,
+            variant,
+            Ty::Static(StaticTy::Reference(cls_color)),
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+            None,
+        );
+    }
+    let cls_color_arr = add_class(
+        &mut m,
+        "[LColor;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    // 1. `@interface MySize { size: int = 10 }` — sole field named `size` (NOT `value`),
+    //    invoked via `@MySize(42)` where `.abc` stores element key `"value"`.
+    let cls_my_size = add_class(
+        &mut m,
+        "LMySize;",
+        "MySize",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION,
+    );
+    let c_ten = m.consts.intern(Const::Int32(10));
+    add_field(
+        &mut m,
+        cls_my_size,
+        "size",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        Some(c_ten),
+    );
+
+    // 2. `@interface PickColor { %%property-value: Color = Color.GREEN }`
+    let cls_pick_color = add_class(
+        &mut m,
+        "LPickColor;",
+        "PickColor",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION,
+    );
+    let c_one = m.consts.intern(Const::Int32(1));
+    add_field(
+        &mut m,
+        cls_pick_color,
+        "%%property-value",
+        Ty::Static(StaticTy::Reference(cls_color)),
+        Modifiers::PUBLIC,
+        Some(c_one),
+    );
+
+    // 3. `@interface Palette { primary: Color = Color.BLUE; stops: FixedArray<Color> = [Color.RED, Color.BLUE] }`
+    let cls_palette = add_class(
+        &mut m,
+        "LPalette;",
+        "Palette",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION,
+    );
+    let c_zero = m.consts.intern(Const::Int32(0));
+    let c_two = m.consts.intern(Const::Int32(2));
+    let c_red_blue = m.consts.intern(Const::ArrayLiteral(vec![c_zero, c_two]));
+    let c_green_blue = m.consts.intern(Const::ArrayLiteral(vec![c_one, c_two]));
+    add_field(
+        &mut m,
+        cls_palette,
+        "primary",
+        Ty::Static(StaticTy::Reference(cls_color)),
+        Modifiers::PUBLIC,
+        Some(c_two),
+    );
+    add_field(
+        &mut m,
+        cls_palette,
+        "stops",
+        Ty::Static(StaticTy::Reference(cls_color_arr)),
+        Modifiers::PUBLIC,
+        Some(c_red_blue),
+    );
+
+    let sym_val = m.sym.intern("value");
+    let sym_primary = m.sym.intern("primary");
+    let sym_stops = m.sym.intern("stops");
+    let c_forty_two_f64 = m.consts.intern(Const::Number(42.0_f64.to_bits()));
+
+    let cls_widget = add_class(
+        &mut m,
+        "LWidget;",
+        "Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_widget.index()].super_class = Some(cls_obj);
+    m.classes[cls_widget.index()].annotations.push(Annotation {
+        class: cls_my_size,
+        elements: vec![(sym_val, AnnValue::Const(c_forty_two_f64))],
+    });
+    m.classes[cls_widget.index()].annotations.push(Annotation {
+        class: cls_pick_color,
+        elements: vec![(sym_val, AnnValue::Const(c_two))],
+    });
+    m.classes[cls_widget.index()].annotations.push(Annotation {
+        class: cls_palette,
+        elements: vec![
+            (sym_primary, AnnValue::Const(c_zero)),
+            (sym_stops, AnnValue::Const(c_green_blue)),
+        ],
+    });
+
+    let cls_glob = add_class(
+        &mut m,
+        "LETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+    );
+    let (fn_box, bp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "boxBooleans",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_bool_arr)),
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::U1),
+        ],
+        Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+        &["flags", "a", "b"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_box);
+        let b_then = add_block(&mut m, fn_box);
+        let b_else = add_block(&mut m, fn_box);
+
+        // `(a | b) != 0` on two `u1` booleans must fold without `!= 0`.
+        let bor = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::BitOr,
+                ty: StaticScalarTy::I32,
+                lhs: bp[1],
+                rhs: bp[2],
+            },
+        );
+        let z0 = const_i32(&mut m, b0, 0);
+        let cond_or = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ne,
+                ty: StaticCmpTy::I32,
+                lhs: bor,
+                rhs: z0,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: cond_or,
+                true_dest: b_then,
+                false_dest: b_else,
+            },
+        );
+        add_normal_edge(&mut m, b0, b_then);
+        add_normal_edge(&mut m, b0, b_else);
+
+        // `b_then`: `LoadElem` (`StaticElemTy::I8`, i.e. `ldarr.8`) from `[Z` (`FixedArray<boolean>`)
+        // passed to `Boolean.<ctor>(this, u1)` must NOT emit `!= 0`.
+        let i0 = const_i32(&mut m, b_then, 0);
+        let elem_z = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::I32),
+            Op::LoadElem {
+                arr: bp[0],
+                idx: i0,
+                elem_ty: StaticElemTy::I8,
+            },
+        );
+        let boxed_z = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+            Op::NewObject {
+                class: cls_boxed_bool,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_bool_ctor,
+                args: Box::new([boxed_z, elem_z]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_then,
+            Op::Return {
+                value: Some(boxed_z),
+            },
+        );
+
+        // `b_else`: `LoadElem` (`StaticElemTy::I8`) from `Op::AllocArray` (`TypedArrayTag::U1`)
+        // passed to `Boolean.<ctor>(this, u1)` must also NOT emit `!= 0`.
+        let c_true = m.consts.intern(Const::Int8(1));
+        let c_false = m.consts.intern(Const::Int8(0));
+        let c_u1_arr = m.consts.intern(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U1,
+            items: vec![c_true, c_false],
+        });
+        let lit_arr = push_val(
+            &mut m,
+            b_else,
+            Ty::Any,
+            Op::AllocArray {
+                shape: Some(c_u1_arr),
+            },
+        );
+        let j1 = const_i32(&mut m, b_else, 1);
+        let elem_lit = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::I32),
+            Op::LoadElem {
+                arr: lit_arr,
+                idx: j1,
+                elem_ty: StaticElemTy::I8,
+            },
+        );
+        let boxed_lit = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+            Op::NewObject {
+                class: cls_boxed_bool,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_bool_ctor,
+                args: Box::new([boxed_lit, elem_lit]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_else,
+            Op::Return {
+                value: Some(boxed_lit),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let d1 = decompile_module(&m, &EmitOptions::default());
+    let d2 = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(d1.text, d2.text);
+    assert!(
+        d1.stats.fallback_comments.is_empty(),
+        "expected zero fallbacks:\n{}",
+        d1.text
+    );
+    assert!(
+        !d1.text.contains("!= 0") && !d1.text.contains("== 0"),
+        "boolean array loads and `u1 | u1` must never emit `!= 0` / `== 0` against int `0`:\n{}",
+        d1.text
+    );
+    assert!(
+        d1.text.contains("@MySize(42)"),
+        "single-field `@interface MySize {{ size: int }}` must format `\"value\"` element against sole `int` field (42, not 42.0):\n{}",
+        d1.text
+    );
+    assert!(
+        d1.text.contains("value: Color = Color.GREEN")
+            && d1.text.contains("@PickColor(Color.BLUE)"),
+        "`%%property-value` enum `@interface` must resolve both default initializer and `@PickColor(Color.BLUE)`:\n{}",
+        d1.text
+    );
+    assert!(
+        d1.text.contains("primary: Color = Color.BLUE")
+            && d1
+                .text
+                .contains("stops: FixedArray<Color> = [Color.RED, Color.BLUE]")
+            && d1
+                .text
+                .contains("@Palette({ primary: Color.RED, stops: [Color.GREEN, Color.BLUE] })"),
+        "enum and FixedArray<Color> `@interface` defaults and `@Palette(...)` values must format as `Color.*`:\n{}",
+        d1.text
+    );
+}
+
+#[test]
+fn static_arkts_checkcast_object_vs_nullcheck_string_fixed_array_u8_and_supertype_bool_byname() {
+    use erek_ir::consts::TypedArrayTag;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_u8_arr = add_class(
+        &mut m,
+        "[H",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str_arr = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_boxed_bool = add_class(
+        &mut m,
+        "Lstd/core/Boolean;",
+        "Boolean",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_bool_ctor, _) = add_static_func(
+        &mut m,
+        cls_boxed_bool,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+            Ty::Static(StaticTy::U1),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+
+    let cls_base = add_class(
+        &mut m,
+        "LBaseToggle;",
+        "BaseToggle",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_base.index()].super_class = Some(cls_obj);
+    add_field(
+        &mut m,
+        cls_base,
+        "active",
+        Ty::Static(StaticTy::U1),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let cls_derived = add_class(
+        &mut m,
+        "LDerivedToggle;",
+        "DerivedToggle",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_derived.index()].super_class = Some(cls_base);
+
+    let cls_conf_a = add_class(
+        &mut m,
+        "LConflictA;",
+        "ConflictA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_conf_a.index()].super_class = Some(cls_obj);
+    add_field(
+        &mut m,
+        cls_conf_a,
+        "status",
+        Ty::Static(StaticTy::U1),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let cls_conf_b = add_class(
+        &mut m,
+        "LConflictB;",
+        "ConflictB",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_conf_b.index()].super_class = Some(cls_obj);
+    add_field(
+        &mut m,
+        cls_conf_b,
+        "status",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "LETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+    );
+
+    let (fn_probe, pp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "probeStaticSemantics",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_derived)),
+            Ty::Static(StaticTy::Reference(cls_u8_arr)),
+        ],
+        Ty::Static(StaticTy::U1),
+        &["anyVal", "derived", "ubytes"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_probe);
+
+        let _cast_obj = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CheckCast {
+                val: pp[0],
+                target: cls_obj,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b0, Op::EtsNullCheck { val: pp[1] });
+
+        let s1 = m.sym.intern("one");
+        let s2 = m.sym.intern("two");
+        let cs1 = m.consts.intern(Const::String(s1));
+        let cs2 = m.consts.intern(Const::String(s2));
+        let c_str_arr = m.consts.intern(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::String,
+            items: vec![cs1, cs2],
+        });
+        let str_arr = push_val(
+            &mut m,
+            b0,
+            Ty::Any,
+            Op::AllocArray {
+                shape: Some(c_str_arr),
+            },
+        );
+        let is_str_fixed = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticInstanceOf {
+                val: str_arr,
+                target: cls_str_arr,
+            },
+        );
+
+        let i0 = const_i32(&mut m, b0, 0);
+        let u8_elem = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::I32),
+            Op::LoadElem {
+                arr: pp[2],
+                idx: i0,
+                elem_ty: StaticElemTy::U8,
+            },
+        );
+        let c200 = const_i32(&mut m, b0, 200);
+        let u8_lt = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Lt,
+                ty: StaticCmpTy::U32,
+                lhs: u8_elem,
+                rhs: c200,
+            },
+        );
+
+        let sym_active = m.sym.intern("active");
+        let inherited_active = push_val(
+            &mut m,
+            b0,
+            Ty::Any,
+            Op::EtsLoadByName {
+                obj: pp[1],
+                field: sym_active,
+            },
+        );
+        let box1 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+            Op::NewObject {
+                class: cls_boxed_bool,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_bool_ctor,
+                args: Box::new([box1, inherited_active]),
+            },
+        );
+
+        let sym_status = m.sym.intern("status");
+        let ambig_status = push_val(
+            &mut m,
+            b0,
+            Ty::Any,
+            Op::EtsLoadByName {
+                obj: pp[0],
+                field: sym_status,
+            },
+        );
+        let box2 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_boxed_bool)),
+            Op::NewObject {
+                class: cls_boxed_bool,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_bool_ctor,
+                args: Box::new([box2, ambig_status]),
+            },
+        );
+
+        let _ = cls_str;
+        let combined = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::BitAnd,
+                ty: StaticScalarTy::I32,
+                lhs: is_str_fixed,
+                rhs: u8_lt,
+            },
+        );
+        let z0 = const_i32(&mut m, b0, 0);
+        let ret_b = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ne,
+                ty: StaticCmpTy::I32,
+                lhs: combined,
+                rhs: z0,
+            },
+        );
+        push_void(&mut m, b0, Op::Return { value: Some(ret_b) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("anyVal as Object;"),
+        "`CheckCast(non_null: true, Object)` must emit `anyVal as Object;`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("derived!;"),
+        "`Op::EtsNullCheck` must emit `derived!;`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("[\"one\", \"two\"] as FixedArray<string>"),
+        "`TypedArrayTag::String` must emit `as FixedArray<string>`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("new Boolean(derived.active)")
+            || dec.text.contains("new Boolean(active)"),
+        "inherited supertype boolean field via `EtsLoadByName` must pass without `!= 0`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("status != 0"),
+        "ambiguous `status` (`boolean` vs `int` across classes) on `Object` must keep `!= 0`:\n{}",
         dec.text
     );
 }

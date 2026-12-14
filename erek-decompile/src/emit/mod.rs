@@ -528,6 +528,8 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
         sugar_components: HashMap::new(),
         ts_enums: BTreeMap::new(),
         active_ts_decorators: BTreeMap::new(),
+        active_class_tails: BTreeMap::new(),
+        sendable_directive_ctors: HashSet::new(),
         split_rewrite: None,
     };
     out.write_all("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n".as_bytes())?;
@@ -604,8 +606,9 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     crate::names::for_each_live_inst(module, |inst| match &inst.op {
         Op::TryStoreGlobal { name, .. } => {
             let n = sanitize(&sym_str(module, *name));
-            if globals.insert(n.clone()) {
-                em.fn_names.reserve(&n);
+            em.fn_names.reserve(&n);
+            if is_hermes_abi {
+                globals.insert(n);
             }
         }
         Op::StoreGlobal { name, .. } => {
@@ -660,10 +663,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
     crate::names::for_each_live_inst(module, |inst| match &inst.op {
         Op::LoadModuleVar {
             index: sidx,
-            kind:
-                erek_ir::ModuleVarKind::Local
-                | erek_ir::ModuleVarKind::SendableLocal
-                | erek_ir::ModuleVarKind::SendableClass,
+            kind: erek_ir::ModuleVarKind::Local | erek_ir::ModuleVarKind::SendableLocal,
         }
         | Op::StoreModuleVar { index: sidx, .. } => {
             local_slots.insert(*sidx);
@@ -1191,6 +1191,11 @@ pub(crate) fn consumed_functions_cached(
                             record_target(own, target);
                         }
                     }
+                    Op::CreatePrivateNames { names, .. } => {
+                        crate::names::for_each_private_method_in_const(module, *names, |target| {
+                            record_target(own, target);
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -1416,6 +1421,16 @@ pub(crate) fn try_extend_batch_funcs_split_cached(
                             }
                         }
                     }
+                    Op::CreatePrivateNames { names, .. } => {
+                        crate::names::for_each_private_method_in_const(module, *names, |m| {
+                            if visited.insert(m) {
+                                added.push(m);
+                                stack.push(m);
+                                added_weight = added_weight
+                                    .saturating_add(cached_inst_weight(inst_weights, m));
+                            }
+                        });
+                    }
                     _ => {}
                 }
                 let cur_weight = orig_weight.saturating_add(added_weight);
@@ -1606,6 +1621,12 @@ pub struct Emitter<'m> {
     /// Active function-scope TypeScript `@Decorator` attachments keyed by class
     /// name (populated only when `opts.ts && !opts.has_sugar_extension()`).
     pub(crate) active_ts_decorators: BTreeMap<String, crate::decorators::ClassDecorators>,
+    /// Active post-`DefineClass` computed/prototype methods and `static { ... }`
+    /// blocks keyed by class constructor [`FuncId`].
+    pub(crate) active_class_tails: BTreeMap<FuncId, Vec<decl::ClassTailItem>>,
+    /// Constructor [`FuncId`]s of zero-field, capture-free sendable classes that
+    /// emit `"use sendable";` as their prologue directive.
+    pub(crate) sendable_directive_ctors: HashSet<FuncId>,
     /// Optional per-record `require(...)` specifier rewrite context active
     /// during `--split-modules` emission (`None` in single-file mode).
     pub(crate) split_rewrite: Option<crate::split_records::SplitRequireContext<'m>>,
@@ -1857,6 +1878,7 @@ fn finish_prepare(
             &mut structured.body,
             &mut fstats,
         );
+        folds::disambiguate_block_decls(&mut structured.body, &rf.params, rf.hidden_params, true);
         return PreparedFunc {
             top_level,
             rf,
@@ -1902,6 +1924,7 @@ fn finish_prepare(
         &mut fstats,
     );
     folds::unnest_deep_abrupt_else_chains(&mut structured.body);
+    folds::disambiguate_block_decls(&mut structured.body, &rf.params, rf.hidden_params, false);
     PreparedFunc {
         top_level,
         rf,

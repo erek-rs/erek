@@ -248,7 +248,7 @@ fn static_rewrite_gate() {
         "static-corpus/index.jsonl must not be empty"
     );
 
-    // 1. Sweep all 72/72 corpus fixtures in both unoptimized and optimized modes
+    // 1. Sweep all 324/324 corpus fixtures in both unoptimized and optimized modes
     //    through `erek::pipeline::rewrite` + `ark_verifier` + `ark` VM.
     let failures: Vec<(String, String)> = rows
         .par_iter()

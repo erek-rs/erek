@@ -264,7 +264,7 @@ fn throw_const_assignment_materializes_type_error_never_elided() {
     assert!(
         decompiled
             .text
-            .contains("throw new TypeError(\"Assignment to constant variable 'C'.\");"),
+            .contains("throw new TypeError(\"Assignment to const variable C\");"),
         "ThrowConstAssignment must materialize as a real TypeError throw:\n{}",
         decompiled.text
     );
@@ -609,5 +609,532 @@ fn define_method_and_getter_setter_statement_consumers_evict_across_coercion() {
     assert!(
         saved_temp_pos < coerce_pos,
         "`saved` temp must materialize before `+p1` coercion runs:\n{text}"
+    );
+}
+
+#[test]
+fn es2abc_name_unmangling_inferred_name_and_default_param_length() {
+    let mut m = mk_module();
+
+    // `#*#alpha` with `length: 1` and 2 visible params (`p2 === undefined` default guard).
+    let alpha = add_func_named(&mut m, "#*#alpha");
+    m.func_mut(alpha).unwrap().modifiers = erek_ir::Modifiers::STATIC;
+    {
+        let b0 = entry_of(&m, alpha);
+        let b_dflt = add_block(&mut m, alpha);
+        let b_join = add_block(&mut m, alpha);
+        add_param(&mut m, alpha); // func
+        add_param(&mut m, alpha); // new.target
+        add_param(&mut m, alpha); // this
+        let p_a = add_param(&mut m, alpha);
+        let p_b = add_param(&mut m, alpha);
+        let undef = load_const(&mut m, b0, Const::Undefined);
+        let is_undef = emit(
+            &mut m,
+            b0,
+            Op::Compare {
+                op: erek_ir::op::CmpOp::StrictEq,
+                lhs: p_b,
+                rhs: undef,
+            },
+        );
+        emit_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: is_undef,
+                true_dest: b_dflt,
+                false_dest: b_join,
+            },
+        );
+        let five = load_number(&mut m, b_dflt, 5.0);
+        emit_void(&mut m, b_dflt, Op::Branch { dest: b_join });
+        let merged = emit(
+            &mut m,
+            b_join,
+            Op::Phi {
+                entries: vec![
+                    (
+                        erek_ir::Edge {
+                            from: b0,
+                            kind: erek_ir::EdgeKind::Normal,
+                        },
+                        p_b,
+                    ),
+                    (
+                        erek_ir::Edge {
+                            from: b_dflt,
+                            kind: erek_ir::EdgeKind::Normal,
+                        },
+                        five,
+                    ),
+                ],
+            },
+        );
+        let sum = emit(
+            &mut m,
+            b_join,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: p_a,
+                rhs: merged,
+            },
+        );
+        emit_void(&mut m, b_join, Op::Return { value: Some(sum) });
+        link(&mut m, b0, b_dflt);
+        link(&mut m, b0, b_join);
+        link(&mut m, b_dflt, b_join);
+    }
+
+    // `#*#` anonymous closure — emits without fabricated `#*#` / `___` identifier so JS infers `.name`.
+    let anon = add_func_named(&mut m, "#*#");
+    m.func_mut(anon).unwrap().modifiers = erek_ir::Modifiers::STATIC;
+    {
+        let b = entry_of(&m, anon);
+        add_param(&mut m, anon);
+        add_param(&mut m, anon);
+        add_param(&mut m, anon);
+        let one = load_number(&mut m, b, 1.0);
+        emit_void(&mut m, b, Op::Return { value: Some(one) });
+    }
+
+    // `#*#^1` anonymous object-property closure — emits bare `function ()` inside `{ prop: function () {} }`
+    // so JS assigns inferred `.name === "prop"`, while `#*#` assigned to `coverFn` gets `(0, function () {})`
+    // so `coverFn.name === ""` (`fn-name-cover`).
+    let obj_anon = add_func_named(&mut m, "#*#^1");
+    m.func_mut(obj_anon).unwrap().modifiers = erek_ir::Modifiers::STATIC;
+    {
+        let b = entry_of(&m, obj_anon);
+        add_param(&mut m, obj_anon);
+        add_param(&mut m, obj_anon);
+        add_param(&mut m, obj_anon);
+        let two = load_number(&mut m, b, 2.0);
+        emit_void(&mut m, b, Op::Return { value: Some(two) });
+    }
+
+    let main = add_func_named(&mut m, "func_main_0");
+    {
+        let b = entry_of(&m, main);
+        add_param(&mut m, main);
+        let c_cover = emit(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                body: anon,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let c_alpha = emit(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                body: alpha,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let g1 = intern(&mut m, "namedFn");
+        let g2 = intern(&mut m, "holder");
+        let g3 = intern(&mut m, "coverFn");
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreGlobalRecord {
+                name: g1,
+                value: c_alpha,
+                is_const: true,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreGlobalRecord {
+                name: g3,
+                value: c_cover,
+                is_const: false,
+            },
+        );
+        let empty_shape = const_object(&mut m, Vec::new(), Vec::new());
+        let obj = emit(&mut m, b, Op::AllocObject { shape: empty_shape });
+        let c_prop = emit(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                body: obj_anon,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let prop_sym = intern(&mut m, "dynKey");
+        let prop_key = emit(
+            &mut m,
+            b,
+            Op::TryGetGlobal {
+                name: prop_sym,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreOwnPropDyn {
+                object: obj,
+                key: prop_key,
+                value: c_prop,
+                kind: erek_ir::op::OwnStoreKind::OwnPropWithNameSet,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreGlobalRecord {
+                name: g2,
+                value: obj,
+                is_const: false,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let text = assert_verified_and_deterministic(
+        &m,
+        &EmitOptions {
+            call_entry: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(
+        text.contains("const namedFn;") || text.contains("let namedFn;"),
+        "expected global declarative binding:\n{text}"
+    );
+    assert!(
+        text.contains("function alpha(p3, p4 = undefined)"),
+        "expected unmangled `alpha` with `= undefined` default split for `.length === 1`:\n{text}"
+    );
+    assert!(
+        !text.contains("___alpha"),
+        "must not emit mangled `___alpha`:\n{text}"
+    );
+    assert!(
+        (text.contains("[dynKey]: function ()") || text.contains("[dynKey$1]: function ()"))
+            && text.contains("(0, function ()"),
+        "expected computed `[dynKey]: function ()` name-set AND `(0, function ()` cover guard:\n{text}"
+    );
+    assert!(
+        text.contains("const func_main_0 = function()"),
+        "script `call_entry` must bind `const func_main_0` rather than polluting `Object.keys(globalThis)`:\n{text}"
+    );
+}
+
+#[test]
+fn dwarf_duplicate_local_names_disambiguated_within_same_lexical_block() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "dup_dwarf_locals");
+    let _this = add_param(&mut m, f);
+    let p_in = add_param(&mut m, f);
+    let b = entry_of(&m, f);
+
+    let call1 = emit(
+        &mut m,
+        b,
+        Op::UnaryOp {
+            op: UnOp::ToNumber,
+            operand: p_in,
+        },
+    );
+    let i1 = match m.values[call1.index()].def {
+        erek_ir::ValueDef::Inst(iid) => iid,
+        other => panic!("expected inst def: {other:?}"),
+    };
+    let call2 = emit(
+        &mut m,
+        b,
+        Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: call1,
+            rhs: p_in,
+        },
+    );
+    let i2 = match m.values[call2.index()].def {
+        erek_ir::ValueDef::Inst(iid) => iid,
+        other => panic!("expected inst def: {other:?}"),
+    };
+    let doubled = emit(
+        &mut m,
+        b,
+        Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: call2,
+            rhs: call2,
+        },
+    );
+    let sum = emit(
+        &mut m,
+        b,
+        Op::BinaryOp {
+            op: BinOp::Mul,
+            lhs: call1,
+            rhs: doubled,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: Some(sum) });
+
+    let dup_sym = m.sym.intern("array1");
+    m.func_mut(f).unwrap().debug = Some(erek_ir::function::DebugData {
+        local_names: vec![
+            erek_ir::function::LocalName {
+                name: dup_sym,
+                ty: None,
+                scope: Some(erek_ir::function::LocalScope { start: i1, end: i1 }),
+            },
+            erek_ir::function::LocalName {
+                name: dup_sym,
+                ty: None,
+                scope: Some(erek_ir::function::LocalScope { start: i2, end: i2 }),
+            },
+        ],
+        ..Default::default()
+    });
+
+    let text = assert_verified_and_deterministic(&m, &EmitOptions::default());
+    assert_eq!(
+        text.matches("const array1 =").count(),
+        1,
+        "must not emit duplicate `const array1` in the same JS block:\n{text}"
+    );
+    assert!(
+        text.contains("const array1$1 ="),
+        "second colliding DWARF local in same block must disambiguate to `array1$1`:\n{text}"
+    );
+}
+
+#[test]
+fn unfolded_store_own_prop_uses_define_property_and_array_safe_length_and_accessor_replace() {
+    let mut m = mk_module();
+    let getter = add_func_kind(&mut m, "#*#^g", FunctionKind::Getter);
+    m.func_mut(getter).unwrap().modifiers = erek_ir::Modifiers::STATIC;
+    {
+        let bg = entry_of(&m, getter);
+        add_param(&mut m, getter);
+        add_param(&mut m, getter);
+        add_param(&mut m, getter);
+        let three = load_number(&mut m, bg, 3.0);
+        emit_void(&mut m, bg, Op::Return { value: Some(three) });
+    }
+
+    let f = add_func_named(&mut m, "own_prop_semantics");
+    let _this = add_param(&mut m, f);
+    let target_obj = add_param(&mut m, f);
+    let b = entry_of(&m, f);
+
+    // 1. Unfolded `StoreOwnPropName` on non-"length" uses `Object.defineProperty`.
+    let k_ro = intern(&mut m, "readonlySlot");
+    let v42 = load_number(&mut m, b, 42.0);
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreOwnPropName {
+            object: target_obj,
+            name: k_ro,
+            value: v42,
+            kind: erek_ir::op::OwnStoreKind::DefineProperty,
+        },
+    );
+    // 2. Unfolded `StoreOwnPropName` on `"length"` guards `Array.isArray` vs `Object.defineProperty`.
+    let k_len = intern(&mut m, "length");
+    let v0 = load_number(&mut m, b, 0.0);
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreOwnPropName {
+            object: target_obj,
+            name: k_len,
+            value: v0,
+            kind: erek_ir::op::OwnStoreKind::DefineProperty,
+        },
+    );
+
+    // 3. Object literal with `Const::Accessor` placeholder replaced by `DefineGetterSetterByValue`
+    //    must fold without leaking an extra `#*#...` data key.
+    let k_a = intern(&mut m, "a");
+    let k_acc = intern(&mut m, "b");
+    let c_ka = m.consts.push(Const::String(k_a));
+    let c_kacc = m.consts.push(Const::String(k_acc));
+    let c_v1 = m.consts.push(Const::number(1.0));
+    let c_acc = m.consts.push(Const::Accessor(0));
+    let shape = m.consts.push(Const::ObjectLiteral {
+        keys: vec![c_ka, c_kacc],
+        values: vec![c_v1, c_acc],
+    });
+    let lit_obj = emit(&mut m, b, Op::AllocObject { shape });
+    let g_clos = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            body: getter,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    let key_b = load_const(&mut m, b, Const::String(k_acc));
+    let undef = load_const(&mut m, b, Const::Undefined);
+    let set_name_false = load_const(&mut m, b, Const::Bool(false));
+    let _ = emit(
+        &mut m,
+        b,
+        Op::DefineGetterSetterByValue {
+            obj: lit_obj,
+            key: key_b,
+            getter: g_clos,
+            setter: undef,
+            set_name: set_name_false,
+        },
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::Return {
+            value: Some(lit_obj),
+        },
+    );
+
+    let text = assert_verified_and_deterministic(&m, &EmitOptions::default());
+    assert!(
+        text.contains(
+            "Object.defineProperty(p1, \"readonlySlot\", { value: 42.0, writable: true, enumerable: true, configurable: true }); /*own*/"
+        ),
+        "expected [[DefineOwnProperty]] emission for unfolded StoreOwnPropName:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "Array.isArray(_o) ? (_o.length = _v) : Object.defineProperty(_o, \"length\""
+        ),
+        "expected Array-vs-Function safe own-`length` emission:\n{text}"
+    );
+    assert!(
+        text.contains("get b()") && !text.contains("b: undefined"),
+        "Const::Accessor placeholder must fold cleanly into `get b()` without residual `b: undefined`:\n{text}"
+    );
+}
+
+#[test]
+fn zero_user_define_func_preserved_as_parenthesized_closure_statement() {
+    let mut m = mk_module();
+
+    // `generateId` captures `lexenv(0, 0)` (`__generate__Id`) from `func_main_0`,
+    // matching `ets_loader`'s uncalled `generateId` pattern in wild `.hap` bundles.
+    let gen_id = add_func_named(&mut m, "generateId");
+    m.func_mut(gen_id).unwrap().modifiers = erek_ir::Modifiers::STATIC;
+    {
+        let bg = entry_of(&m, gen_id);
+        add_param(&mut m, gen_id);
+        add_param(&mut m, gen_id);
+        add_param(&mut m, gen_id);
+        let cur = emit(
+            &mut m,
+            bg,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: erek_ir::op::LexEnvKind::Plain,
+            },
+        );
+        let one = load_number(&mut m, bg, 1.0);
+        let next = add(&mut m, bg, cur, one);
+        emit_void(
+            &mut m,
+            bg,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: next,
+                kind: erek_ir::op::LexEnvKind::Plain,
+            },
+        );
+        emit_void(&mut m, bg, Op::Return { value: Some(next) });
+    }
+
+    // `unusedHelper` has a `DefineFunc -> Mov` 0-user chain.
+    let helper = add_func_named(&mut m, "#*#unusedHelper");
+    m.func_mut(helper).unwrap().modifiers = erek_ir::Modifiers::STATIC;
+    {
+        let bh = entry_of(&m, helper);
+        add_param(&mut m, helper);
+        add_param(&mut m, helper);
+        add_param(&mut m, helper);
+        let seven = load_number(&mut m, bh, 7.0);
+        emit_void(&mut m, bh, Op::Return { value: Some(seven) });
+    }
+
+    let main = add_func_named(&mut m, "func_main_0");
+    {
+        let b = entry_of(&m, main);
+        add_param(&mut m, main);
+        let _env = emit(
+            &mut m,
+            b,
+            Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
+                num_vars: 1,
+                kind: erek_ir::op::LexEnvKind::Plain,
+            },
+        );
+        let zero = load_number(&mut m, b, 0.0);
+        emit_void(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: zero,
+                kind: erek_ir::op::LexEnvKind::Plain,
+            },
+        );
+        // Zero-user `Op::DefineFunc` (`acc` immediately overwritten in original bytecode).
+        let _dead_gen = emit(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                body: gen_id,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let raw_helper = emit(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                body: helper,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let _dead_mov = emit(&mut m, b, Op::Mov { src: raw_helper });
+        emit_void(&mut m, b, Op::Return { value: Some(zero) });
+    }
+
+    let text = assert_verified_and_deterministic(&m, &EmitOptions::default());
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec.stats.fallback_comments.is_empty(),
+        "preserved zero-user closures must emit zero fallbacks:\n{text}"
+    );
+    assert!(
+        text.contains("(function generateId()") && text.contains("v0_0 + 1.0"),
+        "zero-user `Op::DefineFunc` must be preserved at its lexical site as a parenthesized closure expression statement:\n{text}"
+    );
+    assert!(
+        text.contains("(function unusedHelper()"),
+        "zero-user `DefineFunc -> Mov` chain must also be preserved:\n{text}"
     );
 }

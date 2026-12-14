@@ -4062,3 +4062,2774 @@ fn json_parse_dynamic_reviver_and_static_type_overload_propagate_cleanly() {
         }
     }
 }
+
+// ── 10. Field-Sensitive Cross-Dialect ESValue / JSRuntime Property Projection (#142) ──
+
+#[derive(Debug)]
+struct CoarseInteropPlatform {
+    base_to_ret: erek_taint::Summary,
+    base_to_ret_prim: erek_taint::Summary,
+    param0_to_ret: erek_taint::Summary,
+    param0_to_ret_prim: erek_taint::Summary,
+    param1_to_base: erek_taint::Summary,
+    param2_to_param0: erek_taint::Summary,
+}
+
+impl CoarseInteropPlatform {
+    fn new() -> Self {
+        use erek_taint::{Endpoint, Summary};
+        Self {
+            base_to_ret: Summary::new("coarse platform Base -> Return")
+                .flow(Endpoint::Base, Endpoint::Return),
+            base_to_ret_prim: Summary::new("coarse platform Base -> Return (prim)")
+                .flow(Endpoint::Base, Endpoint::Return)
+                .with_returns_primitive(),
+            param0_to_ret: Summary::new("coarse platform Param(0) -> Return")
+                .flow(Endpoint::Param(0), Endpoint::Return),
+            param0_to_ret_prim: Summary::new("coarse platform Param(0) -> Return (prim)")
+                .flow(Endpoint::Param(0), Endpoint::Return)
+                .with_returns_primitive(),
+            param1_to_base: Summary::new("coarse platform Param(1) -> Base")
+                .flow(Endpoint::Param(1), Endpoint::Base),
+            param2_to_param0: Summary::new("coarse platform Param(2) -> Param(0)")
+                .flow(Endpoint::Param(2), Endpoint::Param(0)),
+        }
+    }
+}
+
+impl AnalysisPlatform for CoarseInteropPlatform {}
+
+impl TaintPlatformModel for CoarseInteropPlatform {
+    fn lookup_framework_summary(&self, name: &str, _argc: usize) -> Option<&erek_taint::Summary> {
+        match name {
+            "std.interop.ESValue.getProperty"
+            | "std.interop.ESValue.getPropertySafe"
+            | "std.interop.ESValue.getIndex"
+            | "std.interop.ESValue.unwrap" => Some(&self.base_to_ret),
+            "std.interop.ESValue.toString" => Some(&self.base_to_ret_prim),
+            "std.interop.ESValue.wrapString" => Some(&self.param0_to_ret),
+            "std.interop.ESValue.setProperty" | "std.interop.ESValue.setIndex" => {
+                Some(&self.param1_to_base)
+            }
+            "std.interop.js.JSRuntime.getPropertyString"
+            | "std.interop.js.JSRuntime.getElementString" => Some(&self.param0_to_ret_prim),
+            "std.interop.js.JSRuntime.setPropertyString" => Some(&self.param2_to_param0),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn cross_dialect_esvalue_and_jsruntime_field_sensitive_property_projection() {
+    use erek_taint::Summary;
+
+    // 1. Dynamic 1.1 module (`dyn_prop_box`) WITH `func_main_0` (`ModuleInit`), so merging with
+    //    `static_prop_reader` (which also has `_cctor_` `ModuleInit`) synthesizes `LifecycleHarness`
+    //    and leaves uncalled `ETSGLOBAL.pullDynamicProperty` unscanned in Rung-2 PTA (mirroring
+    //    `exports/static-corpus/hybrid/dyn_prop_to_static_sink.hap`).
+    let mut m_dyn = Module::with_dialect(Dialect::DynamicEcma);
+    let dyn_desc = m_dyn.sym.intern("Ldyn_prop_box;");
+    let dyn_name = m_dyn.sym.intern("dyn_prop_box");
+    let mut dyn_cls = ClassData::new(dyn_desc, dyn_name);
+    dyn_cls.role = ClassRole::ModuleRecord;
+    m_dyn.classes.push(dyn_cls);
+
+    let add_dyn_fn =
+        |m: &mut Module, name: &str, role: FuncRole, n_params: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+            fd.role = role;
+            fd.frame_abi = FrameAbi::from_call_type_bits(0xF);
+            for idx in 0..n_params {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(idx),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let fid = FuncId::new(m.functions.len() as u32);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            let bb = alloc_block(m, fid);
+            (fid, bb)
+        };
+
+    // f0: `func_main_0` (`ModuleInit`)
+    let (_, b_dyn_main) = add_dyn_fn(&mut m_dyn, "func_main_0", FuncRole::ModuleInit, 3);
+    emit_no_res(&mut m_dyn, b_dyn_main, Op::Return { value: None });
+
+    // f1: `buildSecretObject()` -> `{ token: globalThis.__erek_dyn_prop_source__(), safe: "ok" }`
+    let (_, b_build_obj) = add_dyn_fn(&mut m_dyn, "buildSecretObject", FuncRole::Normal, 3);
+    let empty_obj_shape = m_dyn.consts.push(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+    let (_, v_obj) = emit_typed(
+        &mut m_dyn,
+        b_build_obj,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        Ty::Any,
+    );
+    let (_, v_g) = emit_typed(&mut m_dyn, b_build_obj, Op::LoadGlobalObject, Ty::Any);
+    let src_fn_sym = m_dyn.sym.intern("__erek_dyn_prop_source__");
+    let (_, v_src_fn) = emit_typed(
+        &mut m_dyn,
+        b_build_obj,
+        Op::LoadProp {
+            object: v_g,
+            name: src_fn_sym,
+        },
+        Ty::Any,
+    );
+    let (_, v_secret) = emit_typed(
+        &mut m_dyn,
+        b_build_obj,
+        Op::Call {
+            callee: v_src_fn,
+            this: Some(v_g),
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let tok_sym = m_dyn.sym.intern("token");
+    emit_no_res(
+        &mut m_dyn,
+        b_build_obj,
+        Op::StoreProp {
+            object: v_obj,
+            name: tok_sym,
+            value: v_secret,
+        },
+    );
+    let safe_sym = m_dyn.sym.intern("safe");
+    let ok_sym = m_dyn.sym.intern("ok");
+    let ok_cid = m_dyn.consts.push(Const::String(ok_sym));
+    let (_, v_ok) = emit_typed(&mut m_dyn, b_build_obj, Op::LoadConst(ok_cid), Ty::Any);
+    emit_no_res(
+        &mut m_dyn,
+        b_build_obj,
+        Op::StoreProp {
+            object: v_obj,
+            name: safe_sym,
+            value: v_ok,
+        },
+    );
+    emit_no_res(&mut m_dyn, b_build_obj, Op::Return { value: Some(v_obj) });
+
+    // f2: `buildNestedObject()` -> `{ outer: { inner: globalThis.__erek_dyn_prop_source__() } }`
+    let (_, b_build_nested) = add_dyn_fn(&mut m_dyn, "buildNestedObject", FuncRole::Normal, 3);
+    let empty_nested_shape = m_dyn.consts.push(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+    let (_, v_inner) = emit_typed(
+        &mut m_dyn,
+        b_build_nested,
+        Op::AllocObject {
+            shape: empty_nested_shape,
+        },
+        Ty::Any,
+    );
+    let (_, v_g2) = emit_typed(&mut m_dyn, b_build_nested, Op::LoadGlobalObject, Ty::Any);
+    let (_, v_src_fn2) = emit_typed(
+        &mut m_dyn,
+        b_build_nested,
+        Op::LoadProp {
+            object: v_g2,
+            name: src_fn_sym,
+        },
+        Ty::Any,
+    );
+    let (_, v_secret2) = emit_typed(
+        &mut m_dyn,
+        b_build_nested,
+        Op::Call {
+            callee: v_src_fn2,
+            this: Some(v_g2),
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let inner_sym = m_dyn.sym.intern("inner");
+    emit_no_res(
+        &mut m_dyn,
+        b_build_nested,
+        Op::StoreProp {
+            object: v_inner,
+            name: inner_sym,
+            value: v_secret2,
+        },
+    );
+    let (_, v_outer) = emit_typed(
+        &mut m_dyn,
+        b_build_nested,
+        Op::AllocObject {
+            shape: empty_nested_shape,
+        },
+        Ty::Any,
+    );
+    let outer_sym = m_dyn.sym.intern("outer");
+    emit_no_res(
+        &mut m_dyn,
+        b_build_nested,
+        Op::StoreProp {
+            object: v_outer,
+            name: outer_sym,
+            value: v_inner,
+        },
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_build_nested,
+        Op::Return {
+            value: Some(v_outer),
+        },
+    );
+
+    // f3: `buildSecretArray()` -> `[globalThis.__erek_dyn_prop_source__()]`
+    let (_, b_build_arr) = add_dyn_fn(&mut m_dyn, "buildSecretArray", FuncRole::Normal, 3);
+    let (_, v_arr) = emit_typed(
+        &mut m_dyn,
+        b_build_arr,
+        Op::AllocArray { shape: None },
+        Ty::Any,
+    );
+    let (_, v_g3) = emit_typed(&mut m_dyn, b_build_arr, Op::LoadGlobalObject, Ty::Any);
+    let (_, v_src_fn3) = emit_typed(
+        &mut m_dyn,
+        b_build_arr,
+        Op::LoadProp {
+            object: v_g3,
+            name: src_fn_sym,
+        },
+        Ty::Any,
+    );
+    let (_, v_secret3) = emit_typed(
+        &mut m_dyn,
+        b_build_arr,
+        Op::Call {
+            callee: v_src_fn3,
+            this: Some(v_g3),
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let c_zero_arr = m_dyn.consts.push(Const::Int32(0));
+    let (_, v_zero_arr) = emit_typed(&mut m_dyn, b_build_arr, Op::LoadConst(c_zero_arr), Ty::Any);
+    emit_no_res(
+        &mut m_dyn,
+        b_build_arr,
+        Op::StorePropIdx {
+            object: v_arr,
+            index: v_zero_arr,
+            value: v_secret3,
+        },
+    );
+    emit_no_res(&mut m_dyn, b_build_arr, Op::Return { value: Some(v_arr) });
+
+    // f4: `buildCleanSingletonBox()` -> `{}` (allocated once when called from `_cctor_`)
+    let (_, b_build_sbox) = add_dyn_fn(&mut m_dyn, "buildCleanSingletonBox", FuncRole::Normal, 3);
+    let (_, v_sbox) = emit_typed(
+        &mut m_dyn,
+        b_build_sbox,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        Ty::Any,
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_build_sbox,
+        Op::Return {
+            value: Some(v_sbox),
+        },
+    );
+
+    // f5: `consumeStaticMutatedObj(func, newTarget, this, obj)` ->
+    //     `dynMutatedSecretSink(obj.secretField)` + `dynMutatedOtherCleanSink(obj.otherField)`
+    let (f_consume_local, b_consume) =
+        add_dyn_fn(&mut m_dyn, "consumeStaticMutatedObj", FuncRole::Normal, 4);
+    let p_mut_obj = m_dyn.func(f_consume_local).expect("consume").params[3];
+    let secret_field_sym = m_dyn.sym.intern("secretField");
+    let other_field_sym = m_dyn.sym.intern("otherField");
+    let (_, v_read_sec) = emit_typed(
+        &mut m_dyn,
+        b_consume,
+        Op::LoadProp {
+            object: p_mut_obj,
+            name: secret_field_sym,
+        },
+        Ty::Any,
+    );
+    let dyn_hit_sym = m_dyn.sym.intern("dynMutatedSecretSink");
+    let (_, v_dyn_hit_fn) = emit_typed(
+        &mut m_dyn,
+        b_consume,
+        Op::TryGetGlobal {
+            name: dyn_hit_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_consume,
+        Op::Call {
+            callee: v_dyn_hit_fn,
+            this: None,
+            args: vec![v_read_sec],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, v_read_oth) = emit_typed(
+        &mut m_dyn,
+        b_consume,
+        Op::LoadProp {
+            object: p_mut_obj,
+            name: other_field_sym,
+        },
+        Ty::Any,
+    );
+    let dyn_clean_sym = m_dyn.sym.intern("dynMutatedOtherCleanSink");
+    let (_, v_dyn_clean_fn) = emit_typed(
+        &mut m_dyn,
+        b_consume,
+        Op::TryGetGlobal {
+            name: dyn_clean_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_consume,
+        Op::Call {
+            callee: v_dyn_clean_fn,
+            this: None,
+            args: vec![v_read_oth],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut m_dyn, b_consume, Op::Return { value: None });
+    assert_valid_ir(&m_dyn, "dyn_prop_box standalone module");
+
+    // 2. Static 1.2 module (`static_prop_reader`):
+    //    - `_cctor_` (`ModuleInit`, scanned in Rung 2)
+    //    - `pullDynamicProperty` (`Normal`, uncalled 0-caller exported static function,
+    //      unscanned in Rung 2 when `LifecycleHarness` is active)
+    let mut m_stat = new_static_module();
+    let stat_glob_local = add_static_class(
+        &mut m_stat,
+        "Lstatic_prop_reader/ETSGLOBAL;",
+        "static_prop_reader.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let void_local = Ty::Static(StaticTy::Void);
+    let (_, _, b_cctor_local) = add_static_method(
+        &mut m_stat,
+        stat_glob_local,
+        "<cctor>",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_local.clone()),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_cctor_local.expect("cctor bb"),
+        Op::Return { value: None },
+    );
+    let (_, _, b_pull_local) = add_static_method(
+        &mut m_stat,
+        stat_glob_local,
+        "pullDynamicProperty",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_local),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_pull_local.expect("pull bb"),
+        Op::Return { value: None },
+    );
+    assert_valid_ir(&m_stat, "static_prop_reader standalone module");
+
+    let mut merged = merge_ir_modules(&[("dyn_prop_box", &m_dyn), ("static_prop_reader", &m_stat)]);
+    let f_build_secret_obj = FuncId::new(1);
+    let f_build_nested_obj = FuncId::new(2);
+    let f_build_secret_arr = FuncId::new(3);
+    let f_build_singleton_box = FuncId::new(4);
+    let f_consume_mut_obj = FuncId::new(5);
+    let f_stat_cctor = FuncId::new(6);
+    let f_pull_dyn_prop = FuncId::new(7);
+
+    let str_cid = add_static_class(
+        &mut merged,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let obj_cid = add_static_class(
+        &mut merged,
+        "Lstd/core/Object;",
+        "std.core.Object",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let esval_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/ESValue;",
+        "std.interop.ESValue",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        Some(obj_cid),
+        Vec::new(),
+    );
+    let jsval_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/js/JSValue;",
+        "std.interop.js.JSValue",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let jsr_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/js/JSRuntime;",
+        "std.interop.js.JSRuntime",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        Some(obj_cid),
+        Vec::new(),
+    );
+
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let obj_ty = Ty::Static(StaticTy::Reference(obj_cid));
+    let esval_ty = Ty::Static(StaticTy::Reference(esval_cid));
+    let jsval_ty = Ty::Static(StaticTy::Reference(jsval_cid));
+    let i32_ty = Ty::Static(StaticTy::I32);
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    let ext_inst = Modifiers::PUBLIC.union(Modifiers::EXTERNAL);
+    let ext_stat = Modifiers::PUBLIC
+        .union(Modifiers::STATIC)
+        .union(Modifiers::EXTERNAL);
+
+    let (esval_get_prop, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "getProperty",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_get_prop_esv, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "getProperty",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        vec![esval_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_get_index, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "getIndex",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        vec![i32_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_set_prop, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "setProperty",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        vec![str_ty.clone(), esval_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (esval_to_string, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "toString",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let (esval_wrap_str, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "wrapString",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_unwrap, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "unwrap",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(obj_ty.clone()),
+    );
+    let (esval_inst_empty, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "instantiateEmptyObject",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(esval_ty.clone()),
+    );
+
+    let (jsr_create_obj, _, _) = add_static_method(
+        &mut merged,
+        jsr_cid,
+        "createObject",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(jsval_ty.clone()),
+    );
+    let (jsr_get_prop_str, _, _) = add_static_method(
+        &mut merged,
+        jsr_cid,
+        "getPropertyString",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        vec![jsval_ty.clone(), str_ty.clone()],
+        Some(str_ty.clone()),
+    );
+    let (jsr_set_prop_str, _, _) = add_static_method(
+        &mut merged,
+        jsr_cid,
+        "setPropertyString",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        vec![jsval_ty.clone(), str_ty.clone(), str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let stat_src_cid = add_static_class(
+        &mut merged,
+        "Lstatic_prop_reader/StaticPropSource;",
+        "static_prop_reader.StaticPropSource",
+        ext_inst,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (stat_read_secret, _, _) = add_static_method(
+        &mut merged,
+        stat_src_cid,
+        "readSecret",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let stat_sink_cid = add_static_class(
+        &mut merged,
+        "Lstatic_prop_reader/StaticPropSink;",
+        "static_prop_reader.StaticPropSink",
+        ext_inst,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let mut add_sink_fn = |name: &str| -> FuncId {
+        add_static_method(
+            &mut merged,
+            stat_sink_cid,
+            name,
+            FunctionKind::Function,
+            ext_stat,
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+            Some(void_ty.clone()),
+        )
+        .0
+    };
+    let sink_prop_leak = add_sink_fn("auditPropertyLeak");
+    let sink_clean_unrelated = add_sink_fn("cleanUnrelatedSink");
+    let sink_clean_safe = add_sink_fn("cleanSafePropSink");
+    let sink_nested_leak = add_sink_fn("auditNestedLeak");
+    let sink_clean_nested_wrong = add_sink_fn("cleanNestedWrongSink");
+    let sink_wrapped_key_leak = add_sink_fn("auditWrappedKeyLeak");
+    let sink_clean_wrapped_key = add_sink_fn("cleanWrappedKeySink");
+    let sink_jsr_prop_leak = add_sink_fn("auditJsRuntimePropLeak");
+    let sink_clean_jsr_unrelated = add_sink_fn("cleanJsRuntimeUnrelatedSink");
+    let sink_indexed_leak = add_sink_fn("auditIndexedLeak");
+    let sink_set_prop_readback = add_sink_fn("auditSetPropReadback");
+    let sink_clean_set_other = add_sink_fn("cleanSetPropOtherField");
+    let sink_clean_sep_box = add_sink_fn("cleanSeparateEmptyBox");
+    let sink_jsr_set_get_leak = add_sink_fn("auditJsrSetGetLeak");
+    let sink_clean_jsr_set_other = add_sink_fn("cleanJsrSetGetOther");
+    let sink_scanned_cctor_leak = add_sink_fn("auditScannedCctorLeak");
+    let sink_clean_scanned_unrelated = add_sink_fn("cleanScannedUnrelatedSink");
+    let sink_clean_singleton_overwritten = add_sink_fn("cleanSingletonOverwritten");
+
+    // Populate `pullDynamicProperty` (uncalled exported StaticArkTS function — unscanned in Rung 2):
+    let b_pull = merged.func(f_pull_dyn_prop).expect("pull").blocks[0];
+    merged.block_mut(b_pull).expect("pull bb").insts.clear();
+
+    let (_, v_dyn_obj) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: f_build_secret_obj,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let k_tok = emit_string_const(&mut merged, b_pull, "token", str_cid);
+    let k_unrel = emit_string_const(&mut merged, b_pull, "unrelated", str_cid);
+    let k_safe = emit_string_const(&mut merged, b_pull, "safe", str_cid);
+
+    // Positive: `objVal.getProperty("token").toString()` -> `auditPropertyLeak`
+    let (_, v_tok_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_dyn_obj, k_tok]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_tok_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_tok_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_prop_leak,
+            args: Box::new([v_tok_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // Negative 1: `objVal.getProperty("unrelated").toString()` -> `cleanUnrelatedSink`
+    let (_, v_unrel_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_dyn_obj, k_unrel]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_unrel_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_unrel_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_unrelated,
+            args: Box::new([v_unrel_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // Negative 2: `objVal.getProperty("safe").toString()` -> `cleanSafePropSink`
+    let (_, v_safe_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_dyn_obj, k_safe]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_safe_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_safe_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_safe,
+            args: Box::new([v_safe_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // Chained nested object: `nested.getProperty("outer").getProperty("inner" / "wrong")`
+    let (_, v_nested_obj) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: f_build_nested_obj,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let k_outer = emit_string_const(&mut merged, b_pull, "outer", str_cid);
+    let k_inner = emit_string_const(&mut merged, b_pull, "inner", str_cid);
+    let k_wrong = emit_string_const(&mut merged, b_pull, "wrong", str_cid);
+    let (_, v_outer_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_nested_obj, k_outer]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_inner_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_outer_esv, k_inner]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_inner_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_inner_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_nested_leak,
+            args: Box::new([v_inner_str]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_wrong_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_outer_esv, k_wrong]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_wrong_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_wrong_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_nested_wrong,
+            args: Box::new([v_wrong_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // Boxed `ESValue.wrapString` key overload: `objVal.getProperty(ESValue.wrapString("token" / "unrelated"))`
+    let (_, v_wrapped_tok_k) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_wrap_str,
+            args: Box::new([k_tok]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_wtok_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop_esv,
+            args: Box::new([v_dyn_obj, v_wrapped_tok_k]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_wtok_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_wtok_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_wrapped_key_leak,
+            args: Box::new([v_wtok_str]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_wrapped_unrel_k) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_wrap_str,
+            args: Box::new([k_unrel]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_wunrel_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop_esv,
+            args: Box::new([v_dyn_obj, v_wrapped_unrel_k]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_wunrel_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_wunrel_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_wrapped_key,
+            args: Box::new([v_wunrel_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // `JSRuntime.getPropertyString(obj, "token" / "unrelated")`
+    let (_, v_jsr_obj) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: f_build_secret_obj,
+            args: Box::new([]),
+        },
+        jsval_ty.clone(),
+    );
+    let (_, v_jsr_tok) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_obj, k_tok]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_jsr_prop_leak,
+            args: Box::new([v_jsr_tok]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr_unrel) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_obj, k_unrel]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_jsr_unrelated,
+            args: Box::new([v_jsr_unrel]),
+        },
+        void_ty.clone(),
+    );
+
+    // Indexed array `arrVal.getIndex(0).toString()`
+    let (_, v_dyn_arr) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: f_build_secret_arr,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let idx_zero = emit_i32_const(&mut merged, b_pull, 0);
+    let (_, v_idx0_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_index,
+            args: Box::new([v_dyn_arr, idx_zero]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_idx0_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_idx0_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_indexed_leak,
+            args: Box::new([v_idx0_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // `ESValue.instantiateEmptyObject()` + `ESValue.setProperty` field-sensitive write + cross-box isolation
+    let (_, v_stat_sec) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: stat_read_secret,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let (_, v_stat_sec_esv) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_wrap_str,
+            args: Box::new([v_stat_sec]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_box_a) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_inst_empty,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_box_b) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_inst_empty,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let k_sec_field = emit_string_const(&mut merged, b_pull, "secretField", str_cid);
+    let k_oth_field = emit_string_const(&mut merged, b_pull, "otherField", str_cid);
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_set_prop,
+            args: Box::new([v_box_a, k_sec_field, v_stat_sec_esv]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_box_a_sec) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_box_a, k_sec_field]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_box_a_sec_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_box_a_sec]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_set_prop_readback,
+            args: Box::new([v_box_a_sec_str]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_box_a_oth) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_box_a, k_oth_field]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_box_a_oth_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_box_a_oth]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_set_other,
+            args: Box::new([v_box_a_oth_str]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_box_b_sec) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_box_b, k_sec_field]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_box_b_sec_str) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_box_b_sec]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_sep_box,
+            args: Box::new([v_box_b_sec_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // Unwrap `boxA` and pass into DynamicEcma `consumeStaticMutatedObj(unwrapped)`
+    let (_, v_unwrapped_a) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: esval_unwrap,
+            args: Box::new([v_box_a]),
+        },
+        obj_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: f_consume_mut_obj,
+            args: Box::new([v_unwrapped_a]),
+        },
+        Ty::Any,
+    );
+
+    // `JSRuntime.createObject()` + `JSRuntime.setPropertyString` + `JSRuntime.getPropertyString`
+    let (_, v_jsr_box) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: jsr_create_obj,
+            args: Box::new([]),
+        },
+        jsval_ty.clone(),
+    );
+    let k_jsr_sec = emit_string_const(&mut merged, b_pull, "jsrSecret", str_cid);
+    let k_jsr_oth = emit_string_const(&mut merged, b_pull, "jsrOther", str_cid);
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: jsr_set_prop_str,
+            args: Box::new([v_jsr_box, k_jsr_sec, v_stat_sec]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr_got_sec) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_box, k_jsr_sec]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_jsr_set_get_leak,
+            args: Box::new([v_jsr_got_sec]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr_got_oth) = emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_box, k_jsr_oth]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_pull,
+        Op::CallStatic {
+            callee: sink_clean_jsr_set_other,
+            args: Box::new([v_jsr_got_oth]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut merged, b_pull, Op::Return { value: None });
+
+    // Populate `_cctor_` (`ModuleInit` — scanned in Rung 2 PTA & `D5` concrete singleton scope!):
+    let b_cctor = merged.func(f_stat_cctor).expect("cctor").blocks[0];
+    merged.block_mut(b_cctor).expect("cctor bb").insts.clear();
+
+    let (_, v_scanned_obj) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: f_build_secret_obj,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let c_k_tok = emit_string_const(&mut merged, b_cctor, "token", str_cid);
+    let c_k_unrel = emit_string_const(&mut merged, b_cctor, "unrelated", str_cid);
+    let (_, v_sc_tok_esv) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_scanned_obj, c_k_tok]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_sc_tok_str) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_sc_tok_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: sink_scanned_cctor_leak,
+            args: Box::new([v_sc_tok_str]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_sc_unrel_esv) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_scanned_obj, c_k_unrel]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_sc_unrel_str) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_sc_unrel_esv]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: sink_clean_scanned_unrelated,
+            args: Box::new([v_sc_unrel_str]),
+        },
+        void_ty.clone(),
+    );
+
+    // `D5` concrete-singleton overwrite sanitization via `ESValue.setProperty`
+    // (allocated directly inside `_cctor_` `ModuleInit`, which executes at most once):
+    let _ = f_build_singleton_box;
+    let (_, v_sbox_esv) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::NewObject { class: esval_cid },
+        esval_ty.clone(),
+    );
+    let (_, v_c_sec) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: stat_read_secret,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let (_, v_c_sec_esv) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_wrap_str,
+            args: Box::new([v_c_sec]),
+        },
+        esval_ty.clone(),
+    );
+    let c_k_sec = emit_string_const(&mut merged, b_cctor, "secretField", str_cid);
+    emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_set_prop,
+            args: Box::new([v_sbox_esv, c_k_sec, v_c_sec_esv]),
+        },
+        void_ty.clone(),
+    );
+    let c_clean_str = emit_string_const(&mut merged, b_cctor, "sanitized", str_cid);
+    let (_, v_c_clean_esv) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_wrap_str,
+            args: Box::new([c_clean_str]),
+        },
+        esval_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_set_prop,
+            args: Box::new([v_sbox_esv, c_k_sec, v_c_clean_esv]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_sbox_after) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_sbox_esv, c_k_sec]),
+        },
+        esval_ty,
+    );
+    let (_, v_sbox_after_str) = emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_sbox_after]),
+        },
+        str_ty,
+    );
+    emit_typed(
+        &mut merged,
+        b_cctor,
+        Op::CallStatic {
+            callee: sink_clean_singleton_overwritten,
+            args: Box::new([v_sbox_after_str]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut merged, b_cctor, Op::Return { value: None });
+    assert_valid_ir(
+        &merged,
+        "merged cross-dialect ESValue/JSRuntime property projection module",
+    );
+
+    let sources = vec![
+        SourceSpec::CallReturn {
+            name: "__erek_dyn_prop_source__".to_owned(),
+        },
+        SourceSpec::CallReturn {
+            name: "static_prop_reader.StaticPropSource.readSecret".to_owned(),
+        },
+    ];
+    let all_sinks = vec![
+        "static_prop_reader.StaticPropSink.auditPropertyLeak",
+        "static_prop_reader.StaticPropSink.cleanUnrelatedSink",
+        "static_prop_reader.StaticPropSink.cleanSafePropSink",
+        "static_prop_reader.StaticPropSink.auditNestedLeak",
+        "static_prop_reader.StaticPropSink.cleanNestedWrongSink",
+        "static_prop_reader.StaticPropSink.auditWrappedKeyLeak",
+        "static_prop_reader.StaticPropSink.cleanWrappedKeySink",
+        "static_prop_reader.StaticPropSink.auditJsRuntimePropLeak",
+        "static_prop_reader.StaticPropSink.cleanJsRuntimeUnrelatedSink",
+        "static_prop_reader.StaticPropSink.auditIndexedLeak",
+        "static_prop_reader.StaticPropSink.auditSetPropReadback",
+        "static_prop_reader.StaticPropSink.cleanSetPropOtherField",
+        "static_prop_reader.StaticPropSink.cleanSeparateEmptyBox",
+        "static_prop_reader.StaticPropSink.auditJsrSetGetLeak",
+        "static_prop_reader.StaticPropSink.cleanJsrSetGetOther",
+        "static_prop_reader.StaticPropSink.auditScannedCctorLeak",
+        "static_prop_reader.StaticPropSink.cleanScannedUnrelatedSink",
+        "static_prop_reader.StaticPropSink.cleanSingletonOverwritten",
+        "dynMutatedSecretSink",
+        "dynMutatedOtherCleanSink",
+    ];
+    let sinks: Vec<SinkSpec> = all_sinks
+        .iter()
+        .map(|s| SinkSpec::Call {
+            name: (*s).to_owned(),
+        })
+        .collect();
+
+    let expected_positive = [
+        "static_prop_reader.StaticPropSink.auditPropertyLeak",
+        "static_prop_reader.StaticPropSink.auditNestedLeak",
+        "static_prop_reader.StaticPropSink.auditWrappedKeyLeak",
+        "static_prop_reader.StaticPropSink.auditJsRuntimePropLeak",
+        "static_prop_reader.StaticPropSink.auditIndexedLeak",
+        "static_prop_reader.StaticPropSink.auditSetPropReadback",
+        "static_prop_reader.StaticPropSink.auditJsrSetGetLeak",
+        "static_prop_reader.StaticPropSink.auditScannedCctorLeak",
+        "dynMutatedSecretSink",
+    ];
+    let expected_negative = [
+        "static_prop_reader.StaticPropSink.cleanUnrelatedSink",
+        "static_prop_reader.StaticPropSink.cleanSafePropSink",
+        "static_prop_reader.StaticPropSink.cleanNestedWrongSink",
+        "static_prop_reader.StaticPropSink.cleanWrappedKeySink",
+        "static_prop_reader.StaticPropSink.cleanJsRuntimeUnrelatedSink",
+        "static_prop_reader.StaticPropSink.cleanSetPropOtherField",
+        "static_prop_reader.StaticPropSink.cleanSeparateEmptyBox",
+        "static_prop_reader.StaticPropSink.cleanJsrSetGetOther",
+        "static_prop_reader.StaticPropSink.cleanScannedUnrelatedSink",
+        "static_prop_reader.StaticPropSink.cleanSingletonOverwritten",
+        "dynMutatedOtherCleanSink",
+    ];
+
+    let platform: Arc<dyn TaintPlatformModel> = Arc::new(CoarseInteropPlatform::new());
+
+    for with_platform in [false, true] {
+        for rung in [0u8, 1u8, 2u8] {
+            let cfg = TaintConfig {
+                sources: sources.clone(),
+                sinks: sinks.clone(),
+                alias_rung: rung,
+                native_identity: false,
+                platform_model: with_platform.then(|| Arc::clone(&platform)),
+                ..TaintConfig::default()
+            };
+            let report = run_taint(&merged, &cfg);
+            let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+
+            for pos in expected_positive {
+                let matching: Vec<_> = report.hits.iter().filter(|h| h.sink == pos).collect();
+                assert!(
+                    !matching.is_empty(),
+                    "with_platform={with_platform}, rung={rung}: expected hit on {pos}, got {hit_sinks:?}"
+                );
+                for h in matching {
+                    assert!(
+                        h.path.len() >= 3,
+                        "with_platform={with_platform}, rung={rung}: expected non-trivial witness path on {pos}, got {:?}",
+                        h.path
+                    );
+                }
+            }
+            for neg in expected_negative {
+                assert!(
+                    !hit_sinks.contains(&neg),
+                    "with_platform={with_platform}, rung={rung}: unexpected false positive on {neg} (hits: {hit_sinks:?})"
+                );
+            }
+        }
+    }
+
+    // Tier-1 user override precedence: registering a pure sanitizer user summary on
+    // `std.interop.ESValue.getProperty` must override builtin field projection!
+    let cfg_override = TaintConfig {
+        sources,
+        sinks,
+        alias_rung: 2,
+        native_identity: false,
+        platform_model: Some(platform),
+        extra_summaries: vec![(
+            "std.interop.ESValue.getProperty".to_owned(),
+            None,
+            Summary::new("user-override-block-getProperty").exclusive(),
+        )],
+        ..TaintConfig::default()
+    };
+    let override_report = run_taint(&merged, &cfg_override);
+    let override_sinks: Vec<&str> = override_report
+        .hits
+        .iter()
+        .map(|h| h.sink.as_str())
+        .collect();
+    assert!(
+        !override_sinks.contains(&"static_prop_reader.StaticPropSink.auditPropertyLeak"),
+        "Tier-1 user summary on ESValue.getProperty must override builtin projection, got {override_sinks:?}"
+    );
+    assert!(
+        override_sinks.contains(&"static_prop_reader.StaticPropSink.auditJsRuntimePropLeak"),
+        "Non-overridden JSRuntime.getPropertyString must still fire, got {override_sinks:?}"
+    );
+}
+
+/// Issue `#142` blind-review regression:
+/// (a) Soundness: general `fresh_result_site` objects (`CreateObjectWithExcludedKeys`,
+///     `CopyRestArgs`, `GetIterator`, and Rung-2 0-flow summary-fresh call results) passed to
+///     an unresolved/unknown-target callee that performs a tainted property store to an unknown
+///     receiver (`HeapKey::Unknown.[Named("token")]`) still taint a subsequent property load
+///     (`fresh.token`) in the caller across Rungs `0`/`1`/`2` (while an unescaped Rung-2
+///     summary-fresh call result still prunes `HeapKey::Unknown` on Rung `2`).
+/// (b) Precision: in the exact same module while `HeapKey::Unknown.[Named("token")]` is live,
+///     `ESValue.instantiateEmptyObject` and `JSRuntime.createObject` field-sensitive
+///     `InteropPropAccess` across Rungs `0`/`1`/`2` still isolate `Named("safe")` vs
+///     `Named("token")` with zero false positives.
+#[test]
+fn fresh_container_wildcard_guard_scoped_to_interop_containers() {
+    use erek_taint::Summary;
+
+    let mut m_dyn = Module::with_dialect(Dialect::DynamicEcma);
+    let dyn_desc = m_dyn.sym.intern("Ldyn_fresh_wildcard;");
+    let dyn_name = m_dyn.sym.intern("dyn_fresh_wildcard");
+    let mut dyn_cls = ClassData::new(dyn_desc, dyn_name);
+    dyn_cls.role = ClassRole::ModuleRecord;
+    m_dyn.classes.push(dyn_cls);
+
+    let add_dyn_fn =
+        |m: &mut Module, name: &str, role: FuncRole, n_params: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+            fd.role = role;
+            fd.frame_abi = FrameAbi::from_call_type_bits(0xF);
+            for idx in 0..n_params {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(idx),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let fid = FuncId::new(m.functions.len() as u32);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            let bb = alloc_block(m, fid);
+            (fid, bb)
+        };
+
+    // f0: `func_main_0` (`ModuleInit`)
+    let (_, b_dyn_main) = add_dyn_fn(&mut m_dyn, "func_main_0", FuncRole::ModuleInit, 3);
+
+    // f1: `opaqueUnknownWriter(func, newTarget, this, arg)` — resolves an unknown store target
+    // via an unmodeled external helper `__opaque_unwrap__(arg)` and writes `target.token = source()`,
+    // producing `TaintBase::Heap(HeapKey::Unknown).[Named("token")]`.
+    let (f_opaque_writer, b_writer) =
+        add_dyn_fn(&mut m_dyn, "opaqueUnknownWriter", FuncRole::Normal, 4);
+    let p_writer_arg = m_dyn.func(f_opaque_writer).expect("writer").params[3];
+    let unwrap_sym = m_dyn.sym.intern("__opaque_unwrap__");
+    let (_, v_unwrap_fn) = emit_typed(
+        &mut m_dyn,
+        b_writer,
+        Op::TryGetGlobal {
+            name: unwrap_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_unk_target) = emit_typed(
+        &mut m_dyn,
+        b_writer,
+        Op::Call {
+            callee: v_unwrap_fn,
+            this: None,
+            args: vec![p_writer_arg],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let src_sym = m_dyn.sym.intern("__erek_dyn_prop_source__");
+    let (_, v_src_fn) = emit_typed(
+        &mut m_dyn,
+        b_writer,
+        Op::TryGetGlobal {
+            name: src_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_secret) = emit_typed(
+        &mut m_dyn,
+        b_writer,
+        Op::Call {
+            callee: v_src_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let tok_sym = m_dyn.sym.intern("token");
+    emit_no_res(
+        &mut m_dyn,
+        b_writer,
+        Op::StoreProp {
+            object: v_unk_target,
+            name: tok_sym,
+            value: v_secret,
+        },
+    );
+    emit_no_res(&mut m_dyn, b_writer, Op::Return { value: None });
+
+    // f2: `benignNoop(func, newTarget, this, arg)` — second branch target for indirect `fnPtr`
+    // so `fnPtr(fresh)` is an unresolved/polymorphic indirect call site.
+    let (f_benign_noop, b_noop) = add_dyn_fn(&mut m_dyn, "benignNoop", FuncRole::Normal, 4);
+    emit_no_res(&mut m_dyn, b_noop, Op::Return { value: None });
+
+    // f3: `unknownStoreOnly()` — writes `globalThis.__opaque_box__().token = source()` so
+    // `Heap(HeapKey::Unknown).[Named("token")]` is also live across unresolved external
+    // registration calls (`__unresolved_register__(freshRest)`) and inside StaticArkTS callers.
+    let (f_unk_store_only, b_unk_only) =
+        add_dyn_fn(&mut m_dyn, "unknownStoreOnly", FuncRole::Normal, 3);
+    let opaque_box_sym = m_dyn.sym.intern("__opaque_box__");
+    let (_, v_box_fn) = emit_typed(
+        &mut m_dyn,
+        b_unk_only,
+        Op::TryGetGlobal {
+            name: opaque_box_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_unk_box) = emit_typed(
+        &mut m_dyn,
+        b_unk_only,
+        Op::Call {
+            callee: v_box_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, v_src_fn2) = emit_typed(
+        &mut m_dyn,
+        b_unk_only,
+        Op::TryGetGlobal {
+            name: src_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_secret2) = emit_typed(
+        &mut m_dyn,
+        b_unk_only,
+        Op::Call {
+            callee: v_src_fn2,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_unk_only,
+        Op::StoreProp {
+            object: v_unk_box,
+            name: tok_sym,
+            value: v_secret2,
+        },
+    );
+    emit_no_res(&mut m_dyn, b_unk_only, Op::Return { value: None });
+
+    // f4: `exerciseUncalledSpreadAndRest(...freshRest)` — uncalled exported JS entrypoint
+    // (unscanned by `LifecycleHarness`-rooted Rung-2 PTA, so `site_info_at` falls back to
+    // `has_unknown == true` even at Rung 2): tests BOTH `CopyRestArgs` and
+    // `CreateObjectWithExcludedKeys` passed to unresolved/unknown-target callees across Rungs 0/1/2!
+    let (_, b_rest) = add_dyn_fn(
+        &mut m_dyn,
+        "exerciseUncalledSpreadAndRest",
+        FuncRole::Normal,
+        3,
+    );
+    let (_, v_fresh_rest) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::CopyRestArgs { start_index: 0 },
+        Ty::Any,
+    );
+    let empty_rest_shape = m_dyn.consts.push(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+    let (_, v_rest_seed) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::AllocObject {
+            shape: empty_rest_shape,
+        },
+        Ty::Any,
+    );
+    let (_, v_uncalled_spread) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::CreateObjectWithExcludedKeys {
+            obj: v_rest_seed,
+            keys: Vec::new(),
+        },
+        Ty::Any,
+    );
+    let unres_reg_sym = m_dyn.sym.intern("__unresolved_register__");
+    let (_, v_unres_reg) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::TryGetGlobal {
+            name: unres_reg_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::Call {
+            callee: v_unres_reg,
+            this: None,
+            args: vec![v_fresh_rest],
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::Call {
+            callee: v_unres_reg,
+            this: None,
+            args: vec![v_uncalled_spread],
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    let (_, v_unk_only_ref) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::DefineFunc {
+            body: f_unk_store_only,
+            length: 0,
+            env: erek_ir::op::EnvBase::Current,
+            captures: Vec::new(),
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::Call {
+            callee: v_unk_only_ref,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, v_rest_tok) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::LoadProp {
+            object: v_fresh_rest,
+            name: tok_sym,
+        },
+        Ty::Any,
+    );
+    let s_rest_sink = m_dyn.sym.intern("dynRestFreshHitSink");
+    let (_, v_rest_sink) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::TryGetGlobal {
+            name: s_rest_sink,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::Call {
+            callee: v_rest_sink,
+            this: None,
+            args: vec![v_rest_tok],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    let (_, v_uncalled_spread_tok) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::LoadProp {
+            object: v_uncalled_spread,
+            name: tok_sym,
+        },
+        Ty::Any,
+    );
+    let s_uncalled_spread_sink = m_dyn.sym.intern("dynUncalledSpreadFreshHitSink");
+    let (_, v_uncalled_spread_sink) = emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::TryGetGlobal {
+            name: s_uncalled_spread_sink,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_rest,
+        Op::Call {
+            callee: v_uncalled_spread_sink,
+            this: None,
+            args: vec![v_uncalled_spread_tok],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut m_dyn, b_rest, Op::Return { value: None });
+
+    // Populate `func_main_0`:
+    // Build indirect `fnPtr = cond ? opaqueUnknownWriter : benignNoop`, then test:
+    //   1) `freshSpread = CreateObjectWithExcludedKeys(seed, [])` -> `fnPtr(freshSpread)` -> `dynSpreadFreshHitSink(freshSpread.token)`
+    //   2) `freshIter = GetIterator(seed)` -> `fnPtr(freshIter)` -> `dynIterFreshHitSink(freshIter.token)`
+    //   3) `freshCustom = customEmptyBox()` (Rung-2 0-flow summary) -> `fnPtr(freshCustom)` -> `dynSummaryFreshEscapedHitSink(freshCustom.token)`
+    //   4) `unescapedCustom = customEmptyBox()` (NOT passed to any call) -> `dynUnescapedSummaryFreshCleanSink(unescapedCustom.token)`
+    //   5) call `exerciseRestFresh()`
+    let b_t = alloc_block(&mut m_dyn, FuncId::new(0));
+    let b_f = alloc_block(&mut m_dyn, FuncId::new(0));
+    let b_join = alloc_block(&mut m_dyn, FuncId::new(0));
+    let cond_sym = m_dyn.sym.intern("__dyn_cond__");
+    let (_, v_cond) = emit_typed(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::TryGetGlobal {
+            name: cond_sym,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_no_res(
+        &mut m_dyn,
+        b_dyn_main,
+        Op::CondBranch {
+            cond: v_cond,
+            true_dest: b_t,
+            false_dest: b_f,
+        },
+    );
+    m_dyn.block_mut(b_t).expect("b_t").preds.push(Edge {
+        from: b_dyn_main,
+        kind: EdgeKind::Normal,
+    });
+    m_dyn.block_mut(b_f).expect("b_f").preds.push(Edge {
+        from: b_dyn_main,
+        kind: EdgeKind::Normal,
+    });
+    let (_, v_writer_ref) = emit_typed(
+        &mut m_dyn,
+        b_t,
+        Op::DefineFunc {
+            body: f_opaque_writer,
+            length: 1,
+            env: erek_ir::op::EnvBase::Current,
+            captures: Vec::new(),
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut m_dyn, b_t, Op::Branch { dest: b_join });
+    let (_, v_noop_ref) = emit_typed(
+        &mut m_dyn,
+        b_f,
+        Op::DefineFunc {
+            body: f_benign_noop,
+            length: 1,
+            env: erek_ir::op::EnvBase::Current,
+            captures: Vec::new(),
+        },
+        Ty::Any,
+    );
+    emit_no_res(&mut m_dyn, b_f, Op::Branch { dest: b_join });
+    m_dyn.block_mut(b_join).expect("b_join").preds.extend([
+        Edge {
+            from: b_t,
+            kind: EdgeKind::Normal,
+        },
+        Edge {
+            from: b_f,
+            kind: EdgeKind::Normal,
+        },
+    ]);
+    let (_, v_fn_ptr) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                (
+                    Edge {
+                        from: b_t,
+                        kind: EdgeKind::Normal,
+                    },
+                    v_writer_ref,
+                ),
+                (
+                    Edge {
+                        from: b_f,
+                        kind: EdgeKind::Normal,
+                    },
+                    v_noop_ref,
+                ),
+            ],
+        },
+        Ty::Any,
+    );
+
+    let empty_shape = m_dyn.consts.push(Const::ObjectLiteral {
+        keys: Vec::new(),
+        values: Vec::new(),
+    });
+    let (_, v_seed) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::AllocObject { shape: empty_shape },
+        Ty::Any,
+    );
+
+    // 1) `CreateObjectWithExcludedKeys`
+    let (_, v_fresh_spread) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::CreateObjectWithExcludedKeys {
+            obj: v_seed,
+            keys: Vec::new(),
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_fn_ptr,
+            this: None,
+            args: vec![v_fresh_spread],
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    let (_, v_spread_tok) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::LoadProp {
+            object: v_fresh_spread,
+            name: tok_sym,
+        },
+        Ty::Any,
+    );
+    let s_spread_sink = m_dyn.sym.intern("dynSpreadFreshHitSink");
+    let (_, v_spread_sink) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::TryGetGlobal {
+            name: s_spread_sink,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_spread_sink,
+            this: None,
+            args: vec![v_spread_tok],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+
+    // 2) `GetIterator`
+    let (_, v_fresh_iter) =
+        emit_typed(&mut m_dyn, b_join, Op::GetIterator { obj: v_seed }, Ty::Any);
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_fn_ptr,
+            this: None,
+            args: vec![v_fresh_iter],
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    let (_, v_iter_tok) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::LoadProp {
+            object: v_fresh_iter,
+            name: tok_sym,
+        },
+        Ty::Any,
+    );
+    let s_iter_sink = m_dyn.sym.intern("dynIterFreshHitSink");
+    let (_, v_iter_sink) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::TryGetGlobal {
+            name: s_iter_sink,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_iter_sink,
+            this: None,
+            args: vec![v_iter_tok],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+
+    // 3) Escaped Rung-2 0-flow summary-fresh call (`customEmptyBox()`)
+    let s_custom_box = m_dyn.sym.intern("customEmptyBox");
+    let (_, v_custom_fn) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::TryGetGlobal {
+            name: s_custom_box,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let (_, v_fresh_custom) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_custom_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_fn_ptr,
+            this: None,
+            args: vec![v_fresh_custom],
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    let (_, v_custom_tok) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::LoadProp {
+            object: v_fresh_custom,
+            name: tok_sym,
+        },
+        Ty::Any,
+    );
+    let s_custom_hit = m_dyn.sym.intern("dynSummaryFreshEscapedHitSink");
+    let (_, v_custom_hit) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::TryGetGlobal {
+            name: s_custom_hit,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_custom_hit,
+            this: None,
+            args: vec![v_custom_tok],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+
+    // 4) Unescaped Rung-2 0-flow summary-fresh call (`customEmptyBox()`): never passed to any
+    //    callee, so Rung 2 still prunes `Heap(HeapKey::Unknown)` (`e13` invariant).
+    let (_, v_unesc_custom) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_custom_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+        Ty::Any,
+    );
+    let (_, v_unesc_tok) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::LoadProp {
+            object: v_unesc_custom,
+            name: tok_sym,
+        },
+        Ty::Any,
+    );
+    let s_unesc_clean = m_dyn.sym.intern("dynUnescapedSummaryFreshCleanSink");
+    let (_, v_unesc_clean) = emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::TryGetGlobal {
+            name: s_unesc_clean,
+            default: None,
+        },
+        Ty::Any,
+    );
+    emit_typed(
+        &mut m_dyn,
+        b_join,
+        Op::Call {
+            callee: v_unesc_clean,
+            this: None,
+            args: vec![v_unesc_tok],
+            kind: CallKind::Direct,
+        },
+        Ty::Any,
+    );
+
+    emit_no_res(&mut m_dyn, b_join, Op::Return { value: None });
+    assert_valid_ir(&m_dyn, "dyn_fresh_wildcard standalone module");
+
+    // Static 1.2 module (`static_interop_box_isolation`):
+    // Calls `unknownStoreOnly()` so `Heap(HeapKey::Unknown).[Named("token")]` is live right inside
+    // `verifyInteropIsolation`, then verifies `ESValue.instantiateEmptyObject` and
+    // `JSRuntime.createObject` still isolate `Named("safe")` vs `Named("token")` across Rungs 0/1/2!
+    let mut m_stat = new_static_module();
+    let stat_glob_local = add_static_class(
+        &mut m_stat,
+        "Lstatic_interop_box/ETSGLOBAL;",
+        "static_interop_box.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let void_local = Ty::Static(StaticTy::Void);
+    let (_, _, b_cctor_local) = add_static_method(
+        &mut m_stat,
+        stat_glob_local,
+        "<cctor>",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_local.clone()),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_cctor_local.expect("cctor bb"),
+        Op::Return { value: None },
+    );
+    let (_, _, b_iso_local) = add_static_method(
+        &mut m_stat,
+        stat_glob_local,
+        "verifyInteropIsolation",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_local),
+    );
+    emit_no_res(
+        &mut m_stat,
+        b_iso_local.expect("iso bb"),
+        Op::Return { value: None },
+    );
+    assert_valid_ir(&m_stat, "static_interop_box standalone module");
+
+    let mut merged = merge_ir_modules(&[
+        ("dyn_fresh_wildcard", &m_dyn),
+        ("static_interop_box", &m_stat),
+    ]);
+    let f_merged_unk_store = FuncId::new(3);
+    let f_verify_iso = FuncId::new(6);
+
+    let str_cid = add_static_class(
+        &mut merged,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let obj_cid = add_static_class(
+        &mut merged,
+        "Lstd/core/Object;",
+        "std.core.Object",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let esval_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/ESValue;",
+        "std.interop.ESValue",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        Some(obj_cid),
+        Vec::new(),
+    );
+    let jsval_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/js/JSValue;",
+        "std.interop.js.JSValue",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let jsr_cid = add_static_class(
+        &mut merged,
+        "Lstd/interop/js/JSRuntime;",
+        "std.interop.js.JSRuntime",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        Some(obj_cid),
+        Vec::new(),
+    );
+
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let esval_ty = Ty::Static(StaticTy::Reference(esval_cid));
+    let jsval_ty = Ty::Static(StaticTy::Reference(jsval_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+    let ext_inst = Modifiers::PUBLIC.union(Modifiers::EXTERNAL);
+    let ext_stat = Modifiers::PUBLIC
+        .union(Modifiers::STATIC)
+        .union(Modifiers::EXTERNAL);
+
+    let (esval_inst_empty, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "instantiateEmptyObject",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(esval_ty.clone()),
+    );
+    let (esval_set_prop, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "setProperty",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        vec![str_ty.clone(), esval_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (esval_get_prop, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "getProperty",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_wrap_str, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "wrapString",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(esval_ty.clone()),
+    );
+    let (esval_to_string, _, _) = add_static_method(
+        &mut merged,
+        esval_cid,
+        "toString",
+        FunctionKind::Function,
+        ext_inst,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let (jsr_create_obj, _, _) = add_static_method(
+        &mut merged,
+        jsr_cid,
+        "createObject",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(jsval_ty.clone()),
+    );
+    let (jsr_set_prop_str, _, _) = add_static_method(
+        &mut merged,
+        jsr_cid,
+        "setPropertyString",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        vec![jsval_ty.clone(), str_ty.clone(), str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let (jsr_get_prop_str, _, _) = add_static_method(
+        &mut merged,
+        jsr_cid,
+        "getPropertyString",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        vec![jsval_ty.clone(), str_ty.clone()],
+        Some(str_ty.clone()),
+    );
+
+    let stat_src_cid = add_static_class(
+        &mut merged,
+        "Lstatic_interop_box/StaticSource;",
+        "static_interop_box.StaticSource",
+        ext_inst,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (stat_read_secret, _, _) = add_static_method(
+        &mut merged,
+        stat_src_cid,
+        "readSecret",
+        FunctionKind::Function,
+        ext_stat,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let stat_sink_cid = add_static_class(
+        &mut merged,
+        "Lstatic_interop_box/StaticSink;",
+        "static_interop_box.StaticSink",
+        ext_inst,
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let mut add_sink_fn = |name: &str| -> FuncId {
+        add_static_method(
+            &mut merged,
+            stat_sink_cid,
+            name,
+            FunctionKind::Function,
+            ext_stat,
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+            Some(void_ty.clone()),
+        )
+        .0
+    };
+    let sink_es_safe_hit = add_sink_fn("auditEsBoxSafeHit");
+    let sink_es_tok_clean = add_sink_fn("cleanEsBoxTokenIsolated");
+    let sink_es_tok_hit = add_sink_fn("auditEsBoxTokenHit");
+    let sink_es_safe_clean = add_sink_fn("cleanEsBoxSafeIsolated");
+    let sink_jsr_safe_hit = add_sink_fn("auditJsrBoxSafeHit");
+    let sink_jsr_tok_clean = add_sink_fn("cleanJsrBoxTokenIsolated");
+    let sink_jsr_tok_hit = add_sink_fn("auditJsrBoxTokenHit");
+    let sink_jsr_safe_clean = add_sink_fn("cleanJsrBoxSafeIsolated");
+
+    let b_iso = merged.func(f_verify_iso).expect("verify_iso").blocks[0];
+    merged.block_mut(b_iso).expect("iso bb").insts.clear();
+
+    // Bring `Heap(HeapKey::Unknown).[Named("token")]` live into `verifyInteropIsolation`!
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: f_merged_unk_store,
+            args: Box::new([]),
+        },
+        void_ty.clone(),
+    );
+
+    let k_tok = emit_string_const(&mut merged, b_iso, "token", str_cid);
+    let k_safe = emit_string_const(&mut merged, b_iso, "safe", str_cid);
+    let (_, v_stat_sec) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: stat_read_secret,
+            args: Box::new([]),
+        },
+        str_ty.clone(),
+    );
+    let (_, v_stat_sec_esv) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_wrap_str,
+            args: Box::new([v_stat_sec]),
+        },
+        esval_ty.clone(),
+    );
+
+    // ESValue Box 1: taint `"safe"` only -> `"safe"` hits, `"token"` stays clean (despite live `HeapKey::Unknown.token`)!
+    let (_, v_es_box1_raw) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_inst_empty,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_es_box1) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::Mov { src: v_es_box1_raw },
+        esval_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_set_prop,
+            args: Box::new([v_es_box1, k_safe, v_stat_sec_esv]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_es1_safe) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_es_box1_raw, k_safe]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_es1_safe_s) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_es1_safe]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_es_safe_hit,
+            args: Box::new([v_es1_safe_s]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_es1_tok) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_es_box1, k_tok]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_es1_tok_s) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_es1_tok]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_es_tok_clean,
+            args: Box::new([v_es1_tok_s]),
+        },
+        void_ty.clone(),
+    );
+
+    // ESValue Box 2: taint `"token"` only -> `"token"` hits, `"safe"` stays clean!
+    let (_, v_es_box2) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_inst_empty,
+            args: Box::new([]),
+        },
+        esval_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_set_prop,
+            args: Box::new([v_es_box2, k_tok, v_stat_sec_esv]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_es2_tok) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_es_box2, k_tok]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_es2_tok_s) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_es2_tok]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_es_tok_hit,
+            args: Box::new([v_es2_tok_s]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_es2_safe) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_get_prop,
+            args: Box::new([v_es_box2, k_safe]),
+        },
+        esval_ty.clone(),
+    );
+    let (_, v_es2_safe_s) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: esval_to_string,
+            args: Box::new([v_es2_safe]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_es_safe_clean,
+            args: Box::new([v_es2_safe_s]),
+        },
+        void_ty.clone(),
+    );
+
+    // JSRuntime Box 1: taint `"safe"` only -> `"safe"` hits, `"token"` stays clean!
+    let (_, v_jsr_box1) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_create_obj,
+            args: Box::new([]),
+        },
+        jsval_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_set_prop_str,
+            args: Box::new([v_jsr_box1, k_safe, v_stat_sec]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr1_safe) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_box1, k_safe]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_jsr_safe_hit,
+            args: Box::new([v_jsr1_safe]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr1_tok) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_box1, k_tok]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_jsr_tok_clean,
+            args: Box::new([v_jsr1_tok]),
+        },
+        void_ty.clone(),
+    );
+
+    // JSRuntime Box 2: taint `"token"` only -> `"token"` hits, `"safe"` stays clean!
+    let (_, v_jsr_box2) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_create_obj,
+            args: Box::new([]),
+        },
+        jsval_ty,
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_set_prop_str,
+            args: Box::new([v_jsr_box2, k_tok, v_stat_sec]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr2_tok) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_box2, k_tok]),
+        },
+        str_ty.clone(),
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_jsr_tok_hit,
+            args: Box::new([v_jsr2_tok]),
+        },
+        void_ty.clone(),
+    );
+    let (_, v_jsr2_safe) = emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: jsr_get_prop_str,
+            args: Box::new([v_jsr_box2, k_safe]),
+        },
+        str_ty,
+    );
+    emit_typed(
+        &mut merged,
+        b_iso,
+        Op::CallStatic {
+            callee: sink_jsr_safe_clean,
+            args: Box::new([v_jsr2_safe]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut merged, b_iso, Op::Return { value: None });
+    assert_valid_ir(
+        &merged,
+        "merged general-fresh soundness vs interop-fresh precision module",
+    );
+
+    let sources = vec![
+        SourceSpec::CallReturn {
+            name: "__erek_dyn_prop_source__".to_owned(),
+        },
+        SourceSpec::CallReturn {
+            name: "static_interop_box.StaticSource.readSecret".to_owned(),
+        },
+    ];
+    let all_sinks = [
+        "dynSpreadFreshHitSink",
+        "dynUncalledSpreadFreshHitSink",
+        "dynIterFreshHitSink",
+        "dynRestFreshHitSink",
+        "dynSummaryFreshEscapedHitSink",
+        "dynUnescapedSummaryFreshCleanSink",
+        "static_interop_box.StaticSink.auditEsBoxSafeHit",
+        "static_interop_box.StaticSink.cleanEsBoxTokenIsolated",
+        "static_interop_box.StaticSink.auditEsBoxTokenHit",
+        "static_interop_box.StaticSink.cleanEsBoxSafeIsolated",
+        "static_interop_box.StaticSink.auditJsrBoxSafeHit",
+        "static_interop_box.StaticSink.cleanJsrBoxTokenIsolated",
+        "static_interop_box.StaticSink.auditJsrBoxTokenHit",
+        "static_interop_box.StaticSink.cleanJsrBoxSafeIsolated",
+    ];
+    let sinks: Vec<SinkSpec> = all_sinks
+        .iter()
+        .map(|s| SinkSpec::Call {
+            name: (*s).to_owned(),
+        })
+        .collect();
+
+    let expected_positive_all_rungs = [
+        "dynUncalledSpreadFreshHitSink",
+        "dynIterFreshHitSink",
+        "dynRestFreshHitSink",
+        "dynSummaryFreshEscapedHitSink",
+        "static_interop_box.StaticSink.auditEsBoxSafeHit",
+        "static_interop_box.StaticSink.auditEsBoxTokenHit",
+        "static_interop_box.StaticSink.auditJsrBoxSafeHit",
+        "static_interop_box.StaticSink.auditJsrBoxTokenHit",
+    ];
+    let expected_negative_all_rungs = [
+        "static_interop_box.StaticSink.cleanEsBoxTokenIsolated",
+        "static_interop_box.StaticSink.cleanEsBoxSafeIsolated",
+        "static_interop_box.StaticSink.cleanJsrBoxTokenIsolated",
+        "static_interop_box.StaticSink.cleanJsrBoxSafeIsolated",
+    ];
+
+    let platform: Arc<dyn TaintPlatformModel> = Arc::new(CoarseInteropPlatform::new());
+    for with_platform in [false, true] {
+        for rung in [0u8, 1u8, 2u8] {
+            let cfg = TaintConfig {
+                sources: sources.clone(),
+                sinks: sinks.clone(),
+                alias_rung: rung,
+                native_identity: false,
+                platform_model: with_platform.then(|| Arc::clone(&platform)),
+                extra_summaries: vec![(
+                    "customEmptyBox".to_owned(),
+                    Some(0),
+                    Summary::new("custom 0-flow fresh container"),
+                )],
+                ..TaintConfig::default()
+            };
+            let report = run_taint(&merged, &cfg);
+            let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+
+            for pos in expected_positive_all_rungs {
+                let matching: Vec<_> = report.hits.iter().filter(|h| h.sink == pos).collect();
+                assert!(
+                    !matching.is_empty(),
+                    "with_platform={with_platform}, rung={rung}: expected hit on {pos}, got {hit_sinks:?}"
+                );
+                for h in matching {
+                    assert!(
+                        h.path.len() >= 3,
+                        "with_platform={with_platform}, rung={rung}: expected witness path on {pos}, got {:?}",
+                        h.path
+                    );
+                }
+            }
+            if rung < 2 {
+                assert!(
+                    hit_sinks.contains(&"dynSpreadFreshHitSink"),
+                    "with_platform={with_platform}, rung={rung}: expected hit on dynSpreadFreshHitSink, got {hit_sinks:?}"
+                );
+            }
+            for neg in expected_negative_all_rungs {
+                assert!(
+                    !hit_sinks.contains(&neg),
+                    "with_platform={with_platform}, rung={rung}: unexpected false positive on {neg} (hits: {hit_sinks:?})"
+                );
+            }
+            if rung == 2 {
+                assert!(
+                    !hit_sinks.contains(&"dynUnescapedSummaryFreshCleanSink"),
+                    "with_platform={with_platform}, rung=2: unescaped summary-fresh container must still prune HeapKey::Unknown (hits: {hit_sinks:?})"
+                );
+            }
+        }
+    }
+}

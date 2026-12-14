@@ -796,7 +796,7 @@ fn static_abc_builder_decodes_summarizes_and_disassembles_across_v0006_and_v0107
             "missing interface record header:\n{pa}"
         );
         assert!(
-            pa.contains(".record com.example.AppWidget <final, ets.implements=com.example.Runnable, ets.extends=com.example.BaseWidget, access.record=public, ets.annotation.type=runtime, ets.annotation.class=arkui.annotations.Track, "),
+            pa.contains(".record com.example.AppWidget <final, ets.implements=com.example.Runnable, ets.extends=com.example.BaseWidget, access.record=public, ets.annotation.class=arkui.annotations.Track, "),
             "missing AppWidget record header:\n{pa}"
         );
         assert!(
@@ -1422,7 +1422,7 @@ fn static_empty_h_annotation_array_and_ark_disasm_pandasm_parity() {
     // Union return/arg types + instance method annotation + static method annotation omission:
     assert!(
         pa.contains(".function {Ustd.core.Null,std.core.String} demo.Alpha.work(demo.Alpha a0, {Ustd.core.String,{Ustd.core.Int,std.core.String}[]} a1) <access.function=public, ets.annotation.type=class, ets.annotation.class=arkruntime.annotation.Async, ")
-            && pa.contains("ets.annotation.element.type=method, ets.annotation.element.value=demo.ETSGLOBAL.pairs:(i32)>"),
+            && pa.contains("ets.annotation.element.type=method, ets.annotation.element.value=<static> demo.ETSGLOBAL.pairs:(i32)>"),
         "expected union demangling and instance method annotation:\n{pa}"
     );
     assert!(

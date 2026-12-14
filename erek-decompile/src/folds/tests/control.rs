@@ -73,6 +73,7 @@ fn canon_stmt_covers_every_statement_kind() {
             value: e,
             tolerant: false,
             lexical_record: false,
+            is_const: false,
         },
         |e| Stmt::ModuleStore {
             index: 0,
@@ -754,6 +755,7 @@ fn finally_template() -> Vec<Leaf> {
             value: ident("v"),
             tolerant: false,
             lexical_record: false,
+            is_const: false,
         }),
         Leaf::Raw(Stmt::ModuleStore {
             index: 0,

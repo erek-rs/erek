@@ -15,7 +15,9 @@ use crate::oracle::Oracle;
 use crate::reactive::{ReactiveTaintIndex, is_context_sym, is_scoped_param_sym};
 
 use super::indexes::{ctor_this_of_module, is_global_object};
-use super::{DetHashMap, ParamBinding, ProxyBridgePropIndex, param_binding};
+use super::{
+    DetHashMap, ParamBinding, ProxyBridgePropIndex, param_binding, quick_interop_load_receiver,
+};
 
 const UNUSED_BLOCK: u32 = u32::MAX;
 const MULTI_USE_BLOCK: u32 = u32::MAX - 1;
@@ -1063,6 +1065,9 @@ impl FuncAliasLoads {
                         record_obj_use(b_local, pos, iid, *obj);
                     }
                     op if is_call_op(op) => {
+                        if let Some(recv) = quick_interop_load_receiver(module, inst) {
+                            record_obj_use(b_local, pos, iid, recv);
+                        }
                         if let Some(ot) = reactive.sdk_super_ctor_this(iid) {
                             disqualified.insert(ot);
                         }

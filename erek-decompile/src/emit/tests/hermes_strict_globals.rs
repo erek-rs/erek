@@ -430,7 +430,9 @@ fn hermes_abi_skips_var_hoist_on_strict_store_global_while_keeping_try_store_glo
     );
     let panda_text = decompile_module(&m, &EmitOptions::default()).text;
     assert!(
-        panda_text.contains("var undeclaredStrict;") && panda_text.contains("var declaredGlobal;"),
-        "non-Hermes ABI must preserve `var` hoist for Op::StoreGlobal:\n{panda_text}"
+        panda_text.contains("var undeclaredStrict;")
+            && !panda_text.contains("var declaredGlobal;")
+            && panda_text.contains("function undeclaredStrict$1()"),
+        "non-Hermes ABI hoists `var` for Op::StoreGlobal (`stglobalvar`) while reserving fn_names without hoisting strict Op::TryStoreGlobal (`trystglobalbyname`):\n{panda_text}"
     );
 }

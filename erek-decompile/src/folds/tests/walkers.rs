@@ -76,6 +76,7 @@ fn stmts_with_x() -> Vec<Stmt> {
             value: x(),
             tolerant: false,
             lexical_record: false,
+            is_const: false,
         },
         Stmt::ModuleStore {
             index: 0,
@@ -586,6 +587,7 @@ fn all_leaves() -> Vec<(Leaf, usize)> {
                 value: ident("v"),
                 tolerant: false,
                 lexical_record: false,
+                is_const: false,
             }),
             1,
         ),

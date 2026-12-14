@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::annotation::AnnotationValue;
+use crate::annotation::{AnnotationValue, MethodHandleType};
 use crate::error::Error;
 use crate::isa::{STATIC_MIN_VERSION_BYTES, STATIC_VERSION_BYTES, StaticEntityKind, Version};
 use crate::model::{
@@ -38,7 +38,20 @@ struct StaticEntityHandles {
     methods_by_name: HashMap<StringId, StaticMethodId>,
     fields_by_idx: Vec<StaticFieldId>,
     fields_by_offset: HashMap<u32, StaticFieldId>,
-    fields_by_name: HashMap<StringId, StaticFieldId>,
+    fields_by_owner_name_static: HashMap<(StringId, StringId, bool), Option<StaticFieldId>>,
+    fields_by_owner_name: HashMap<(StringId, StringId), Option<StaticFieldId>>,
+    unique_fields_by_name_static: HashMap<(StringId, bool), Option<StaticFieldId>>,
+    unique_fields_by_name: HashMap<StringId, Option<StaticFieldId>>,
+}
+
+fn insert_unambiguous<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, Option<StaticFieldId>>,
+    key: K,
+    id: StaticFieldId,
+) {
+    map.entry(key)
+        .and_modify(|slot| *slot = None)
+        .or_insert(Some(id));
 }
 
 impl StaticEntityHandles {
@@ -50,9 +63,21 @@ impl StaticEntityHandles {
         }
     }
 
-    fn insert_field(&mut self, f: &Field, id: StaticFieldId) {
+    fn insert_field(&mut self, owner_class: StringId, f: &Field, id: StaticFieldId) {
+        let is_static = f.access_flags.contains(AccessFlags::STATIC);
         self.fields_by_idx.push(id);
-        self.fields_by_name.insert(f.name, id);
+        insert_unambiguous(
+            &mut self.fields_by_owner_name_static,
+            (owner_class, f.name, is_static),
+            id,
+        );
+        insert_unambiguous(&mut self.fields_by_owner_name, (owner_class, f.name), id);
+        insert_unambiguous(
+            &mut self.unique_fields_by_name_static,
+            (f.name, is_static),
+            id,
+        );
+        insert_unambiguous(&mut self.unique_fields_by_name, f.name, id);
         if f.offset != 0 {
             self.fields_by_offset.insert(f.offset, id);
         }
@@ -75,9 +100,11 @@ impl StaticEntityHandles {
 
     fn resolve_field(
         &self,
+        owner_class: Option<StringId>,
         name: StringId,
         field: Option<FieldIdx>,
         offset: u32,
+        is_static: Option<bool>,
     ) -> Option<StaticFieldId> {
         if let Some(idx) = field {
             return self.fields_by_idx.get(idx.index()).copied();
@@ -85,7 +112,23 @@ impl StaticEntityHandles {
         if offset != 0 {
             return self.fields_by_offset.get(&offset).copied();
         }
-        self.fields_by_name.get(&name).copied()
+        if let Some(owner) = owner_class {
+            if let Some(st) = is_static {
+                if let Some(&opt) = self.fields_by_owner_name_static.get(&(owner, name, st)) {
+                    return opt;
+                }
+            } else if let Some(&opt) = self.fields_by_owner_name.get(&(owner, name)) {
+                return opt;
+            }
+        }
+        if let Some(st) = is_static {
+            return self
+                .unique_fields_by_name_static
+                .get(&(name, st))
+                .copied()
+                .flatten();
+        }
+        self.unique_fields_by_name.get(&name).copied().flatten()
     }
 }
 
@@ -375,7 +418,7 @@ pub(super) fn encode_static_file(file: &File, options: EncodeOptions) -> Result<
                 ctx.b
                     .add_field_with_name_id(owner_cid, name_id, field_sty, fld.access_flags, init)
             };
-            ctx.entities.insert_field(fld, fid);
+            ctx.entities.insert_field(desc_sid, fld, fid);
         }
     }
 
@@ -385,18 +428,18 @@ pub(super) fn encode_static_file(file: &File, options: EncodeOptions) -> Result<
     let mut flat_field_idx = 0usize;
     for (&desc_sid, cls) in &file.classes {
         let cid = ctx.class_map[&desc_sid];
-        attach_class_annotations(&mut ctx, cid, &cls.annotations, top_lit_count)?;
+        attach_class_annotations(&mut ctx, desc_sid, cid, &cls.annotations, top_lit_count)?;
 
         for fld in &cls.fields {
             let fid = ctx.entities.fields_by_idx[flat_field_idx];
             flat_field_idx += 1;
-            attach_field_annotations(&mut ctx, fid, &fld.annotations, top_lit_count)?;
+            attach_field_annotations(&mut ctx, desc_sid, fid, &fld.annotations, top_lit_count)?;
         }
 
         for mth in &cls.methods {
             let mid = ctx.entities.methods_by_idx[flat_method_idx];
             flat_method_idx += 1;
-            attach_method_annotations(&mut ctx, mid, mth, top_lit_count)?;
+            attach_method_annotations(&mut ctx, desc_sid, mid, mth, top_lit_count)?;
 
             if mth.is_external {
                 continue;
@@ -912,24 +955,25 @@ fn lower_static_method_debug(
 
 fn attach_class_annotations(
     ctx: &mut StaticEncodeCtx<'_>,
+    owner_desc: StringId,
     cid: StaticClassId,
     anns: &Annotations,
     top_lit_count: usize,
 ) -> Result<(), Error> {
     for ann in &anns.compile_time {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.class_add_annotation(cid, aid);
     }
     for ann in &anns.runtime {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.class_add_runtime_annotation(cid, aid);
     }
     for ann in &anns.compile_time_type {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.class_add_type_annotation(cid, aid);
     }
     for ann in &anns.runtime_type {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.class_add_runtime_type_annotation(cid, aid);
     }
     Ok(())
@@ -937,16 +981,17 @@ fn attach_class_annotations(
 
 fn attach_field_annotations(
     ctx: &mut StaticEncodeCtx<'_>,
+    owner_desc: StringId,
     fid: StaticFieldId,
     anns: &Annotations,
     top_lit_count: usize,
 ) -> Result<(), Error> {
     for ann in &anns.compile_time {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.field_add_annotation(fid, aid);
     }
     for ann in &anns.runtime {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.field_add_runtime_annotation(fid, aid);
     }
     Ok(())
@@ -954,24 +999,25 @@ fn attach_field_annotations(
 
 fn attach_method_annotations(
     ctx: &mut StaticEncodeCtx<'_>,
+    owner_desc: StringId,
     mid: StaticMethodId,
     mth: &Method,
     top_lit_count: usize,
 ) -> Result<(), Error> {
     for ann in &mth.annotations.compile_time {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.method_add_annotation(mid, aid);
     }
     for ann in &mth.annotations.runtime {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.method_add_runtime_annotation(mid, aid);
     }
     for ann in &mth.annotations.compile_time_type {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.method_add_type_annotation(mid, aid);
     }
     for ann in &mth.annotations.runtime_type {
-        let aid = lower_static_annotation_tree(ctx, ann, top_lit_count)?;
+        let aid = lower_static_annotation_tree(ctx, owner_desc, ann, top_lit_count)?;
         ctx.b.method_add_runtime_type_annotation(mid, aid);
     }
     if !mth.param_annotations.compile_time.is_empty() {
@@ -979,7 +1025,12 @@ fn attach_method_annotations(
         for slot in &mth.param_annotations.compile_time {
             let mut slot_ids = Vec::with_capacity(slot.len());
             for ann in slot {
-                slot_ids.push(lower_static_annotation_tree(ctx, ann, top_lit_count)?);
+                slot_ids.push(lower_static_annotation_tree(
+                    ctx,
+                    owner_desc,
+                    ann,
+                    top_lit_count,
+                )?);
             }
             per_param.push(slot_ids);
         }
@@ -990,7 +1041,12 @@ fn attach_method_annotations(
         for slot in &mth.param_annotations.runtime {
             let mut slot_ids = Vec::with_capacity(slot.len());
             for ann in slot {
-                slot_ids.push(lower_static_annotation_tree(ctx, ann, top_lit_count)?);
+                slot_ids.push(lower_static_annotation_tree(
+                    ctx,
+                    owner_desc,
+                    ann,
+                    top_lit_count,
+                )?);
             }
             per_param.push(slot_ids);
         }
@@ -1003,6 +1059,7 @@ fn attach_method_annotations(
 /// call-stack recursion, emitting leaf/child `AnnotationItem`s before parents.
 fn lower_static_annotation_tree(
     ctx: &mut StaticEncodeCtx<'_>,
+    owner_desc: StringId,
     root: &Annotation,
     top_lit_count: usize,
 ) -> Result<StaticAnnotationId, Error> {
@@ -1055,6 +1112,7 @@ fn lower_static_annotation_tree(
             let name_id = ctx.intern_sid(elem.name)?;
             let value = lower_static_ann_elem_value(
                 ctx,
+                owner_desc,
                 &elem.value,
                 &child_links,
                 &mut link_cur,
@@ -1077,12 +1135,24 @@ fn lower_static_annotation_tree(
 
 fn resolve_mh_target(
     ctx: &StaticEncodeCtx<'_>,
+    owner_desc: StringId,
     mh: &crate::annotation::ResolvedMethodHandle,
 ) -> Result<StaticMethodHandleTarget, Error> {
     if mh.handle_type.is_field_op() {
+        let is_static = match mh.handle_type {
+            MethodHandleType::PutStatic | MethodHandleType::GetStatic => Some(true),
+            MethodHandleType::PutInstance | MethodHandleType::GetInstance => Some(false),
+            _ => None,
+        };
         let fid = ctx
             .entities
-            .resolve_field(mh.entity, mh.target_field, mh.entity_offset)
+            .resolve_field(
+                Some(owner_desc),
+                mh.entity,
+                mh.target_field,
+                mh.entity_offset,
+                is_static,
+            )
             .ok_or_else(|| {
                 Error::CodeRelocation(format!(
                     "unresolved annotation MethodHandle field {:?}",
@@ -1106,6 +1176,7 @@ fn resolve_mh_target(
 
 fn lower_static_ann_elem_value(
     ctx: &mut StaticEncodeCtx<'_>,
+    owner_desc: StringId,
     val: &AnnotationValue,
     child_links: &[usize],
     link_cur: &mut usize,
@@ -1149,7 +1220,7 @@ fn lower_static_ann_elem_value(
         } => {
             let fid = ctx
                 .entities
-                .resolve_field(*name, *field, *offset)
+                .resolve_field(Some(owner_desc), *name, *field, *offset, Some(true))
                 .ok_or_else(|| {
                     Error::CodeRelocation(format!(
                         "unresolved annotation enum field reference {:?}",
@@ -1169,7 +1240,7 @@ fn lower_static_ann_elem_value(
         }
         AnnotationValue::MethodHandle(mh) => Ok(StaticAnnotationValue::MethodHandle {
             handle_type: mh.handle_type as u8,
-            target: resolve_mh_target(ctx, mh)?,
+            target: resolve_mh_target(ctx, owner_desc, mh)?,
         }),
         AnnotationValue::LiteralArray(values) => {
             let lid = lower_static_literal_array(ctx, values, false, top_lit_count)?;
@@ -1361,7 +1432,13 @@ fn lower_static_ann_elem_value(
                             } => {
                                 let fid = ctx
                                     .entities
-                                    .resolve_field(*name, *field, *offset)
+                                    .resolve_field(
+                                        Some(owner_desc),
+                                        *name,
+                                        *field,
+                                        *offset,
+                                        Some(true),
+                                    )
                                     .ok_or_else(|| {
                                         Error::CodeRelocation(format!(
                                             "unresolved annotation array enum field {:?}",
@@ -1394,7 +1471,10 @@ fn lower_static_ann_elem_value(
                     for item in values {
                         match item {
                             AnnotationValue::MethodHandle(mh) => {
-                                out.push((mh.handle_type as u8, resolve_mh_target(ctx, mh)?));
+                                out.push((
+                                    mh.handle_type as u8,
+                                    resolve_mh_target(ctx, owner_desc, mh)?,
+                                ));
                             }
                             _ => return Err(array_elem_type_err(avt)),
                         }
@@ -1421,4 +1501,103 @@ fn array_elem_type_err(avt: AVT) -> Error {
 #[inline]
 const fn static_lit_id_from_raw(raw: u32) -> StaticLiteralArrayId {
     StaticLiteralArrayId::from_raw_internal(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_field(name: StringId, is_static: bool, offset: u32) -> Field {
+        Field {
+            name,
+            offset,
+            field_type: Type::I32,
+            access_flags: if is_static {
+                AccessFlags::PUBLIC | AccessFlags::STATIC
+            } else {
+                AccessFlags::PUBLIC
+            },
+            is_external: false,
+            initial_value: None,
+            annotations: Annotations::default(),
+        }
+    }
+
+    #[test]
+    fn static_entity_handles_scope_fields_by_owner_and_staticness() {
+        let mut pool = StringPool::new();
+        let cls_a = pool.get_or_intern("Lpkg/A;");
+        let cls_b = pool.get_or_intern("Lpkg/B;");
+        let cls_c = pool.get_or_intern("Lpkg/C;");
+        let name_x = pool.get_or_intern("x");
+        let name_only_b = pool.get_or_intern("only_b");
+
+        let mut b = StaticAbcBuilder::new();
+        let cid_a = b.add_class("Lpkg/A;", AccessFlags::PUBLIC);
+        let cid_b = b.add_class("Lpkg/B;", AccessFlags::PUBLIC);
+        let fid_a_static = b.add_field(
+            cid_a,
+            "x",
+            StaticType::I32,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+            None,
+        );
+        let fid_a_inst = b.add_field(cid_a, "x", StaticType::F64, AccessFlags::PUBLIC, None);
+        let fid_b_static = b.add_field(
+            cid_b,
+            "x",
+            StaticType::I32,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+            None,
+        );
+        let fid_b_only = b.add_field(cid_b, "only_b", StaticType::I32, AccessFlags::PUBLIC, None);
+
+        let mut handles = StaticEntityHandles::default();
+        handles.insert_field(cls_a, &mk_field(name_x, true, 100), fid_a_static);
+        handles.insert_field(cls_a, &mk_field(name_x, false, 104), fid_a_inst);
+        handles.insert_field(cls_b, &mk_field(name_x, true, 200), fid_b_static);
+        handles.insert_field(cls_b, &mk_field(name_only_b, false, 204), fid_b_only);
+
+        // Exact `(owner, name, is_static)` resolves cleanly even when both static
+        // and instance `x` exist on `A` and static `x` also exists on `B`.
+        assert_eq!(
+            handles.resolve_field(Some(cls_a), name_x, None, 0, Some(true)),
+            Some(fid_a_static)
+        );
+        assert_eq!(
+            handles.resolve_field(Some(cls_a), name_x, None, 0, Some(false)),
+            Some(fid_a_inst)
+        );
+        assert_eq!(
+            handles.resolve_field(Some(cls_b), name_x, None, 0, Some(true)),
+            Some(fid_b_static)
+        );
+
+        // `(owner, name)` fallback without `is_static` succeeds ONLY when unambiguous
+        // on `owner` (`cls_b` has only one `x`), and rejects ambiguous `cls_a` (`2` `x`s).
+        assert_eq!(
+            handles.resolve_field(Some(cls_b), name_x, None, 0, None),
+            Some(fid_b_static)
+        );
+        assert_eq!(
+            handles.resolve_field(Some(cls_a), name_x, None, 0, None),
+            None
+        );
+
+        // Cross-class fallback from unrelated `cls_c` rejects ambiguous static `x`
+        // (present on both `A` and `B`), while resolving globally unique `only_b`
+        // and globally unique instance `x` (`(name_x, false)` exists only on `A`).
+        assert_eq!(
+            handles.resolve_field(Some(cls_c), name_x, None, 0, Some(true)),
+            None
+        );
+        assert_eq!(
+            handles.resolve_field(Some(cls_c), name_x, None, 0, Some(false)),
+            Some(fid_a_inst)
+        );
+        assert_eq!(
+            handles.resolve_field(Some(cls_c), name_only_b, None, 0, None),
+            Some(fid_b_only)
+        );
+    }
 }

@@ -14,7 +14,7 @@ use crate::oracle::Oracle;
 
 use super::indexes::is_any_index_compatible_prop_str;
 use super::lex_env::is_synthetic_slot_sym;
-use super::{FuncBitSet, ParamBinding, SiteClass, TaintProblem, param_binding};
+use super::{FuncBitSet, InteropPropAccess, ParamBinding, SiteClass, TaintProblem, param_binding};
 
 pub(super) const MAX_FORMALS: usize = 15;
 
@@ -512,7 +512,6 @@ impl<'m> TaintProblem<'m> {
         if self.prop_touch_index.borrow().is_some() {
             return;
         }
-        let is_rung0 = matches!(*self.oracle.borrow(), Oracle::Rung0(_));
         let is_rung2 = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
         let mut by_prop: HashMap<Sym, Vec<FuncId>> = HashMap::new();
         let mut readers_by_prop: HashMap<Sym, Vec<FuncId>> = HashMap::new();
@@ -533,11 +532,7 @@ impl<'m> TaintProblem<'m> {
             }
         };
         let recv_has_unknown = |recv: ValueId, iid: InstId| -> bool {
-            is_rung0
-                || (self.oracle.borrow().site_info_at(recv, iid).has_unknown
-                    && !self.cannot_be_user_heap_site(recv)
-                    && self.fresh_result_site(recv).is_none()
-                    && !self.has_closed_non_unknown_param_sites(recv))
+            self.heap_may_reach(crate::fact::HeapKey::Unknown, recv, iid)
         };
         for (fi, f) in self.module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
@@ -759,6 +754,45 @@ impl<'m> TaintProblem<'m> {
                             );
                             if self.call_matches_sink_leaf(fid, iid, inst) {
                                 has_dyn = true;
+                            } else if let Some(interop_access) = self.interop_prop_access(iid) {
+                                match interop_access {
+                                    InteropPropAccess::Load {
+                                        object: recv, key, ..
+                                    } => match key {
+                                        FieldKey::Named(name) => {
+                                            push_prop_fn(&mut by_prop, name, fid);
+                                            push_prop_fn(&mut readers_by_prop, name, fid);
+                                            if recv_has_unknown(recv, iid) {
+                                                push_prop_fn(&mut unk_readers_by_prop, name, fid);
+                                            }
+                                        }
+                                        FieldKey::AnyIndex => {
+                                            has_idx = true;
+                                            has_idx_read = true;
+                                            if !has_unk_idx && recv_has_unknown(recv, iid) {
+                                                has_unk_idx = true;
+                                            }
+                                        }
+                                        FieldKey::AnyDynamic => {
+                                            has_dyn = true;
+                                            has_dyn_read = true;
+                                            if !has_unk_named_wild && recv_has_unknown(recv, iid) {
+                                                has_unk_named_wild = true;
+                                            }
+                                        }
+                                    },
+                                    InteropPropAccess::Store { key, .. } => {
+                                        has_indirect_param_write = true;
+                                        match key {
+                                            FieldKey::Named(name) => {
+                                                push_prop_fn(&mut by_prop, name, fid);
+                                                push_prop_fn(&mut writers_by_prop, name, fid);
+                                            }
+                                            FieldKey::AnyIndex => has_idx = true,
+                                            FieldKey::AnyDynamic => has_dyn = true,
+                                        }
+                                    }
+                                }
                             } else if let SiteClass::Summary { name, .. } =
                                 self.compute_class(iid, true).0
                                 && let Some(sum) = self.registry.peek(&name, args.len())
@@ -1338,6 +1372,37 @@ impl<'m> TaintProblem<'m> {
                             site_wild.extend(touches_target(*value));
                         }
                         op if is_call_op(op) => {
+                            if !self.call_matches_sink_leaf(ufid, uiid, uinst)
+                                && let Some(interop_access) = self.interop_prop_access(uiid)
+                            {
+                                match interop_access {
+                                    InteropPropAccess::Load { object, key, .. } => {
+                                        let hit = touches_target(object);
+                                        if !hit.is_empty() {
+                                            match key {
+                                                FieldKey::Named(name) => {
+                                                    for s in hit {
+                                                        site_named_reads
+                                                            .entry(s)
+                                                            .or_default()
+                                                            .insert(name);
+                                                    }
+                                                }
+                                                FieldKey::AnyIndex => {
+                                                    site_idx_read.extend(hit);
+                                                }
+                                                FieldKey::AnyDynamic => {
+                                                    site_wild.extend(hit);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    InteropPropAccess::Store { value, .. } => {
+                                        site_wild.extend(touches_target(value));
+                                    }
+                                }
+                                continue;
+                            }
                             let Some(view) = CallSiteView::from_inst(self.module, uinst) else {
                                 continue;
                             };

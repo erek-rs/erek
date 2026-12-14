@@ -887,6 +887,38 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// Flatten nested [`RegionNode::Seq`] children iteratively unless a child is
+    /// registered in `Frame::cut_defer` or forms a self-contained uniform `try`
+    /// sub-sequence (`Cov::Uniform(Some(p))` with `Some(p) != active`).
+    pub(in crate::structure) fn flat_seq_children(
+        &mut self,
+        children: &[RegionId],
+        active: Option<usize>,
+    ) -> Vec<RegionId> {
+        let mut out = Vec::with_capacity(children.len());
+        let mut stack: Vec<RegionId> = children.iter().copied().rev().collect();
+        while let Some(cid) = stack.pop() {
+            let is_deferred = self
+                .f()
+                .cut_defer
+                .as_ref()
+                .is_some_and(|cd| cd.ids.contains(&cid));
+            if is_deferred || !matches!(self.f().node(cid), RegionNode::Seq(_)) {
+                out.push(cid);
+                continue;
+            }
+            let cov = self.f_mut().cov(cid);
+            if (cov == Cov::Mixed || cov == Cov::Uniform(active))
+                && let RegionNode::Seq(nested) = self.f().node(cid)
+            {
+                stack.extend(nested.iter().copied().rev());
+            } else {
+                out.push(cid);
+            }
+        }
+        out
+    }
+
     // ── Emission (iterative heap workstack) ─────────────────────────
 
     pub(in crate::structure) fn emit_node(
@@ -937,6 +969,9 @@ pub(in crate::structure) enum StructTask {
     FinishRamseyScope {
         label: String,
         is_irr: bool,
+    },
+    FinishIfJoinScope {
+        label: String,
     },
     RamseyIfAfterSrc {
         head: BlockId,
@@ -1142,17 +1177,31 @@ pub(in crate::structure) enum StructTask {
         qcatches: Vec<CatchClause>,
     },
     CutTryAfterSkel {
+        plan: Box<try_project::CutTryPlan>,
         region: usize,
-        hoisted: Vec<RegionId>,
-        handlers: Vec<BlockId>,
+        pending_mark: usize,
+        suppress_mark: usize,
         active: Option<usize>,
         follow: Follow,
     },
     CutTryAfterCatches {
-        region: usize,
-        body: Vec<SNode>,
+        plan: Box<try_project::CutTryPlan>,
+        step_idx: usize,
+        cur_region: usize,
+        cur_body: Vec<SNode>,
         rejoin_pushed: bool,
-        hoisted: Vec<RegionId>,
+        pending_mark: usize,
+        suppress_mark: usize,
+        active: Option<usize>,
+        follow: Follow,
+    },
+    CutTryOuterAfterTail {
+        plan: Box<try_project::CutTryPlan>,
+        step_idx: usize,
+        qregion: usize,
+        qhandlers: Vec<BlockId>,
+        new_suppress_mark: usize,
+        pending_mark: usize,
         active: Option<usize>,
         follow: Follow,
     },
@@ -1183,6 +1232,8 @@ pub(in crate::structure) enum StructTask {
     LoopCutFinish {
         kept_main: Vec<Stmt>,
         while_cond: Expr,
+        phi_exit: Vec<Stmt>,
+        exit_break_label: Option<String>,
     },
 }
 
@@ -1269,6 +1320,17 @@ impl<'m> Ctx<'m> {
                     if let Some(sink) = ts.sinks.last_mut() {
                         if nodes_use_label(&inner, &label) {
                             self.stats.alternates += 1;
+                            sink.push(SNode::Labeled { label, body: inner });
+                        } else {
+                            sink.extend(inner);
+                        }
+                    }
+                }
+                StructTask::FinishIfJoinScope { label } => {
+                    self.f_mut().if_join_scopes.pop();
+                    let inner = ts.sinks.pop().unwrap_or_default();
+                    if let Some(sink) = ts.sinks.last_mut() {
+                        if nodes_use_label(&inner, &label) {
                             sink.push(SNode::Labeled { label, body: inner });
                         } else {
                             sink.extend(inner);
@@ -1407,6 +1469,7 @@ impl<'m> Ctx<'m> {
                             }
                         }
                         RegionNode::Seq(children) => {
+                            let children = self.flat_seq_children(&children, active);
                             ts.tasks.push(StructTask::SeqStep {
                                 children,
                                 idx: 0,
@@ -1952,6 +2015,28 @@ impl<'m> Ctx<'m> {
                     let mut frame = Frame::new(tree, plans);
                     frame.shim_of = Some(h);
                     frame.shim_uniq = uniq;
+                    if self.pending_wraps.is_empty()
+                        && let Some(parent) = self.frames.last()
+                    {
+                        let shim_set = if uniq {
+                            self.uniq_sets.get(&h)
+                        } else {
+                            self.shim_sets.get(&h)
+                        };
+                        for sc in &parent.arm_scopes {
+                            if shim_set.is_none_or(|set| !set.contains(&sc.entry))
+                                && !self.verified_fallout.contains(&sc.entry)
+                                && !self.hoist_rejoins.contains(&sc.entry)
+                            {
+                                frame.arm_scopes.push(ArmScope {
+                                    entry: sc.entry,
+                                    label: sc.label.clone(),
+                                    fallthrough_ok: false,
+                                    ramsey: false,
+                                });
+                            }
+                        }
+                    }
                     let init_decls = self.init_frame_irreducibles(&mut frame, Some(h));
                     self.frames.push(frame);
                     ts.sinks.push(init_decls);

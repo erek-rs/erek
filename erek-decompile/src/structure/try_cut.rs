@@ -1,6 +1,6 @@
 //! Cut-try join hoisting (`d-P5`) and loop-cut `do..while` projection (`N78`).
 
-use super::try_project::{CutTryPlan, LoopCutState, schedule_dedup_handlers};
+use super::try_project::{CutTryOuterStep, CutTryPlan, LoopCutState, schedule_dedup_handlers};
 use super::*;
 
 impl<'m> Ctx<'m> {
@@ -40,15 +40,15 @@ impl<'m> Ctx<'m> {
 
     /// Phase 1: classify a Mixed node into protected skeleton +
     /// deferred tail for plan `p`, where the deferred tail exits `p`
-    /// back to the enclosing `defer_plan` (`None` at top level, `Some(aq)`
-    /// when `p` sits inside an already-open outer `try` `aq`).
-    pub(in crate::structure) fn cut_classify_with_defer(
+    /// through an ordered non-empty list of enclosing coverage levels
+    /// `allowed_defer_covs` (ending in `active`).
+    pub(in crate::structure) fn cut_classify_multi(
         &mut self,
         root_id: RegionId,
         p: usize,
-        defer_plan: Option<usize>,
+        allowed_defer_covs: &[Option<usize>],
     ) -> Option<CutSplit> {
-        if defer_plan == Some(p) {
+        if allowed_defer_covs.is_empty() || allowed_defer_covs.contains(&Some(p)) {
             return None;
         }
         enum CutSpine {
@@ -65,7 +65,7 @@ impl<'m> Ctx<'m> {
         let mut acc = loop {
             match self.f_mut().cov(cur) {
                 Cov::Uniform(Some(q)) if q == p => break CutSplit::Prot,
-                Cov::Uniform(d) if d == defer_plan => break CutSplit::Defer,
+                Cov::Uniform(d) if allowed_defer_covs.contains(&d) => break CutSplit::Defer,
                 Cov::Uniform(_) => return None,
                 Cov::Mixed => {
                     let node = self.f().node(cur).clone();
@@ -85,7 +85,10 @@ impl<'m> Ctx<'m> {
                                 }
                             }
                             for &c in &children[i..] {
-                                if self.f_mut().cov(c) != Cov::Uniform(defer_plan) {
+                                let Cov::Uniform(d) = self.f_mut().cov(c) else {
+                                    return None;
+                                };
+                                if !allowed_defer_covs.contains(&d) {
                                     return None;
                                 }
                             }
@@ -341,12 +344,13 @@ impl<'m> Ctx<'m> {
     /// still needs to wrap `p`'s handlers, returning `active` as the target
     /// deferred-tail plan (`None` at top level, `Some(aq)` inside an open
     /// enclosing `try` `aq`).
-    pub(in crate::structure) fn cut_defer_plan(
+    pub(in crate::structure) fn cut_outer_chain(
         &mut self,
         p: usize,
         active: Option<usize>,
-    ) -> Option<Option<usize>> {
-        let handlers = self.f().plans[p].handlers.clone();
+    ) -> Option<Vec<usize>> {
+        let cur_frame_idx = self.frames.len().checked_sub(1)?;
+        let mut protected_handlers = self.f().plans[p].handlers.clone();
         let mut visited: HashSet<BTreeSet<BlockId>> =
             [self.f().plans[p].protected.clone()].into_iter().collect();
         if let Some(aq) = active {
@@ -362,23 +366,154 @@ impl<'m> Ctx<'m> {
                 }
             }
         }
-        self.outer_wrap_plan(&visited, &handlers)
-            .is_none()
-            .then_some(active)
+        let mut chain = Vec::new();
+        let limit = self.frames[0].plans.len() + self.f().plans.len() + 1;
+        for _ in 0..limit {
+            let Some((fq, q)) = self.outer_wrap_plan(&visited, &protected_handlers) else {
+                break;
+            };
+            if fq != cur_frame_idx {
+                return None;
+            }
+            let plan = &self.frames[fq].plans[q];
+            visited.insert(plan.protected.clone());
+            protected_handlers = plan.handlers.clone();
+            chain.push(q);
+        }
+        if !chain.is_empty() && cur_frame_idx != 0 {
+            return None;
+        }
+        Some(chain)
     }
 
-    /// Pure pre-check for [`Ctx::emit_cut_try`]: whether `id` satisfies
-    /// every join-hoist analysis guard for plan `p`.
+    fn handler_rejoin_or_abrupt(&self, w: usize, defers: &[RegionId]) -> Result<Option<usize>, ()> {
+        let mut index: Option<usize> = None;
+        for &h in &self.f().plans[w].handlers {
+            let Some(set) = self.shim_sets.get(&h) else {
+                return Err(());
+            };
+            if !set.contains(&h) {
+                return Err(());
+            }
+            for &b in set {
+                for s in block_succs(self.module, b) {
+                    if !set.contains(&s) {
+                        let k = defers
+                            .iter()
+                            .position(|&d| self.entry_of(d) == Follow::Entry(s))
+                            .ok_or(())?;
+                        if index.is_some_and(|i| i != k) {
+                            return Err(());
+                        }
+                        index = Some(k);
+                    }
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    fn build_cut_try_plan(
+        &mut self,
+        p: usize,
+        outer_chain: Vec<usize>,
+        active: Option<usize>,
+        defers: Vec<RegionId>,
+    ) -> Option<CutTryPlan> {
+        let &first = defers.first()?;
+        if !matches!(self.entry_of(first), Follow::Entry(_)) {
+            return None;
+        }
+        let mut allowed_defer_covs: Vec<Option<usize>> =
+            outer_chain.iter().copied().map(Some).collect();
+        allowed_defer_covs.push(active);
+
+        let mut prev_lvl = 0usize;
+        let mut def_lvls = Vec::with_capacity(defers.len());
+        for &d in &defers {
+            let Cov::Uniform(c) = self.f_mut().cov(d) else {
+                return None;
+            };
+            let lvl = allowed_defer_covs.iter().position(|&ac| ac == c)?;
+            if lvl < prev_lvl {
+                return None;
+            }
+            prev_lvl = lvl;
+            def_lvls.push(lvl);
+        }
+
+        let rejoin_0 = self.handler_rejoin_index(p, &defers)?;
+        if rejoin_0 > 0 && !self.defer_prefix_phi_only(&defers[..rejoin_0]) {
+            return None;
+        }
+        let Follow::Entry(p_rejoin_entry) = self.entry_of(defers[rejoin_0]) else {
+            return None;
+        };
+
+        let mut cursor = rejoin_0;
+        let mut outer_steps = Vec::with_capacity(outer_chain.len());
+        for (k, &q) in outer_chain.iter().enumerate() {
+            let mut end_k = cursor;
+            while end_k < defers.len() && def_lvls[end_k] == k {
+                end_k += 1;
+            }
+            let (inline_end, rejoin_entry) = match self.handler_rejoin_or_abrupt(q, &defers) {
+                Ok(Some(r)) => {
+                    if r < end_k {
+                        return None;
+                    }
+                    if r > end_k && !self.defer_prefix_phi_only(&defers[end_k..r]) {
+                        return None;
+                    }
+                    let Follow::Entry(rb) = self.entry_of(defers[r]) else {
+                        return None;
+                    };
+                    (r, Some(rb))
+                }
+                Ok(None) => (end_k, None),
+                Err(()) => return None,
+            };
+            outer_steps.push(CutTryOuterStep {
+                q,
+                body_tail: defers[cursor..inline_end].to_vec(),
+                rejoin_entry,
+            });
+            cursor = inline_end;
+        }
+
+        let final_lvl = outer_chain.len();
+        if def_lvls[cursor..].iter().any(|&l| l != final_lvl) {
+            return None;
+        }
+        if !outer_chain.is_empty() && outer_steps.iter().all(|s| s.body_tail.is_empty()) {
+            return None;
+        }
+        let all_deferred = defers[rejoin_0..].to_vec();
+        let after_tail = defers[cursor..].to_vec();
+        let handlers = self.f().plans[p].handlers.clone();
+        Some(CutTryPlan {
+            rejoin: rejoin_0,
+            p_rejoin_entry,
+            all_deferred,
+            handlers,
+            outer_steps,
+            after_tail,
+        })
+    }
+
     pub(in crate::structure) fn can_cut_try(
         &mut self,
         id: RegionId,
         p: usize,
         active: Option<usize>,
     ) -> bool {
-        let Some(defer_plan) = self.cut_defer_plan(p, active) else {
+        let Some(outer_chain) = self.cut_outer_chain(p, active) else {
             return false;
         };
-        let Some(split) = self.cut_classify_with_defer(id, p, defer_plan) else {
+        let mut allowed_defer_covs: Vec<Option<usize>> =
+            outer_chain.iter().copied().map(Some).collect();
+        allowed_defer_covs.push(active);
+        let Some(split) = self.cut_classify_multi(id, p, &allowed_defer_covs) else {
             return false;
         };
         if matches!(split, CutSplit::Prot | CutSplit::Defer) {
@@ -386,16 +521,8 @@ impl<'m> Ctx<'m> {
         }
         let mut defers = Vec::new();
         self.collect_defers(id, &split, &mut defers);
-        let Some(&first) = defers.first() else {
-            return false;
-        };
-        if !matches!(self.entry_of(first), Follow::Entry(_)) {
-            return false;
-        }
-        let Some(rejoin) = self.handler_rejoin_index(p, &defers) else {
-            return false;
-        };
-        rejoin == 0 || self.defer_prefix_phi_only(&defers[..rejoin])
+        self.build_cut_try_plan(p, outer_chain, active, defers)
+            .is_some()
     }
 
     /// Whether every Normal exit edge out of `slice` targets the entry of
@@ -449,28 +576,17 @@ impl<'m> Ctx<'m> {
         if !self.slice_falls_cleanly(prefix_slice, last) {
             return None;
         }
-        let defer_plan = self.cut_defer_plan(p, active)?;
-        let split = self.cut_classify_with_defer(last, p, defer_plan)?;
+        let outer_chain = self.cut_outer_chain(p, active)?;
+        let mut allowed_defer_covs: Vec<Option<usize>> =
+            outer_chain.iter().copied().map(Some).collect();
+        allowed_defer_covs.push(active);
+        let split = self.cut_classify_multi(last, p, &allowed_defer_covs)?;
         if matches!(split, CutSplit::Prot | CutSplit::Defer) {
             return None;
         }
         let mut defers = Vec::new();
         self.collect_defers(last, &split, &mut defers);
-        let &first = defers.first()?;
-        if !matches!(self.entry_of(first), Follow::Entry(_)) {
-            return None;
-        }
-        let rejoin = self.handler_rejoin_index(p, &defers)?;
-        if rejoin > 0 && !self.defer_prefix_phi_only(&defers[..rejoin]) {
-            return None;
-        }
-        let hoisted = defers[rejoin..].to_vec();
-        let handlers = self.f().plans[p].handlers.clone();
-        Some(CutTryPlan {
-            rejoin,
-            hoisted,
-            handlers,
-        })
+        self.build_cut_try_plan(p, outer_chain, active, defers)
     }
 
     /// Single-node join hoist pre-analysis.
@@ -480,28 +596,30 @@ impl<'m> Ctx<'m> {
         p: usize,
         active: Option<usize>,
     ) -> Option<CutTryPlan> {
-        let defer_plan = self.cut_defer_plan(p, active)?;
-        let split = self.cut_classify_with_defer(id, p, defer_plan)?;
+        self.plan_cut_try_mode(id, p, active, false)
+    }
+
+    pub(in crate::structure) fn plan_cut_try_mode(
+        &mut self,
+        id: RegionId,
+        p: usize,
+        active: Option<usize>,
+        require_seq_inner: bool,
+    ) -> Option<CutTryPlan> {
+        let outer_chain = self.cut_outer_chain(p, active)?;
+        let mut allowed_defer_covs: Vec<Option<usize>> =
+            outer_chain.iter().copied().map(Some).collect();
+        allowed_defer_covs.push(active);
+        let split = self.cut_classify_multi(id, p, &allowed_defer_covs)?;
         if matches!(split, CutSplit::Prot) {
+            return None;
+        }
+        if require_seq_inner && !matches!(split, CutSplit::Seq { inner: Some(_), .. }) {
             return None;
         }
         let mut defers = Vec::new();
         self.collect_defers(id, &split, &mut defers);
-        let &first = defers.first()?;
-        if !matches!(self.entry_of(first), Follow::Entry(_)) {
-            return None;
-        }
-        let rejoin = self.handler_rejoin_index(p, &defers)?;
-        if rejoin > 0 && !self.defer_prefix_phi_only(&defers[..rejoin]) {
-            return None;
-        }
-        let hoisted = defers[rejoin..].to_vec();
-        let handlers = self.f().plans[p].handlers.clone();
-        Some(CutTryPlan {
-            rejoin,
-            hoisted,
-            handlers,
-        })
+        self.build_cut_try_plan(p, outer_chain, active, defers)
     }
 
     /// Schedule emission of a verified `CutTryPlan` (node or slice).
@@ -558,17 +676,25 @@ impl<'m> Ctx<'m> {
                 "try region {region}: the handler continuation (the try's join) is {buried} — the unprotected tail is hoisted out of the try body to after the try/catch (the VM's PC-range dispatch rejoins there)"
             )));
         }
-        let defer_ids: HashSet<RegionId> = plan.hoisted.iter().copied().collect();
+        let pending_mark = self.pending_wraps.len();
+        let suppress_mark = self.suppress_wraps.len();
+        for ostep in &plan.outer_steps {
+            let prot = self.f().plans[ostep.q].protected.clone();
+            self.pending_wraps.push(prot.clone());
+            self.suppress_wraps.push(prot);
+        }
+        let defer_ids: HashSet<RegionId> = plan.all_deferred.iter().copied().collect();
         self.f_mut().cut_defer = Some(CutDefer { ids: defer_ids });
         let skel_fl = match &input {
-            CutTryInput::Slice(_) => self.entry_of(plan.hoisted[0]),
+            CutTryInput::Slice(_) => Follow::Entry(plan.p_rejoin_entry),
             CutTryInput::Node(_) => follow,
         };
         ts.sinks.push(body);
         ts.tasks.push(StructTask::CutTryAfterSkel {
+            plan: Box::new(plan),
             region,
-            hoisted: plan.hoisted,
-            handlers: plan.handlers,
+            pending_mark,
+            suppress_mark,
             active,
             follow,
         });
@@ -740,14 +866,18 @@ impl<'m> Ctx<'m> {
             // fall-out is already correct.
             bail!("rejoin B{} is outside the loop", test.index());
         }
-        // The chain plan's handlers rejoin at ONE block r1 inside the
-        // body (the finally-dispatch fall-out), distinct from T.
+        // The chain plan's handlers either all rejoin at ONE distinct
+        // in-loop block r1 (es2abc's unified finally-dispatcher fall-out)
+        // or never leave their acyclic shims because every path rethrows
+        // or returns (hermesc's duplicated-finally rethrow handler).
         let mut rejoin1: Option<BlockId> = None;
         if let Some(q1) = p1 {
             let handlers1 = self.f().plans[q1].handlers.clone();
             if handlers1.is_empty() {
                 bail!("chain plan without handlers");
             }
+            let mut saw_cut = false;
+            let mut saw_no_cut = false;
             for &h in &handlers1 {
                 let Some(set) = self.shim_sets.get(&h) else {
                     bail!("chain handler B{} has no shim", h.index());
@@ -755,25 +885,64 @@ impl<'m> Ctx<'m> {
                 if !set.contains(&h) {
                     bail!("chain handler B{} entry outside its shim", h.index());
                 }
+                let mut h_has_cut = false;
                 for &b in set {
                     for s in block_succs(self.module, b) {
                         if set.contains(&s) {
                             continue;
                         }
+                        h_has_cut = true;
                         if rejoin1.is_some_and(|r| r != s) {
                             bail!("chain handlers rejoin at more than one block");
                         }
                         rejoin1 = Some(s);
                     }
                 }
+                if h_has_cut {
+                    saw_cut = true;
+                } else {
+                    saw_no_cut = true;
+                    let Some(htree) = self.shim_trees.get(&h) else {
+                        bail!("chain handler B{} has no shim tree", h.index());
+                    };
+                    let has_cycle = !htree.loops.is_empty()
+                        || !htree.irreducible.is_empty()
+                        || htree
+                            .escape_hatches
+                            .iter()
+                            .any(|e| matches!(e, EscapeHatch::CrossEdge { .. }));
+                    if has_cycle {
+                        bail!("chain handler B{} has a cycle without rejoin", h.index());
+                    }
+                    for &b in set {
+                        let parts = self.block_parts(b);
+                        if matches!(parts.term, Term::None) {
+                            let last = parts
+                                .main
+                                .iter()
+                                .rposition(|s| !matches!(s, Stmt::Unreachable));
+                            let is_abrupt = last.is_some_and(|idx| {
+                                matches!(parts.main[idx], Stmt::Throw(_) | Stmt::Return(_))
+                            });
+                            if !is_abrupt {
+                                bail!(
+                                    "chain handler B{} leaf B{} is not abrupt",
+                                    h.index(),
+                                    b.index()
+                                );
+                            }
+                        }
+                    }
+                }
             }
-            let Some(r1) = rejoin1 else {
-                bail!("chain handlers do not rejoin");
-            };
-            if r1 == test || !body_blocks.contains(&r1) {
+            if saw_cut && saw_no_cut {
+                bail!("chain handlers mix rejoining and non-rejoining paths");
+            }
+            if let Some(r1) = rejoin1
+                && (r1 == test || !body_blocks.contains(&r1))
+            {
                 bail!("chain rejoin B{} not a distinct in-loop block", r1.index());
             }
-            rejoin1 = Some(r1);
         }
         // No FOREIGN handler cuts into the loop body (its fall-out
         // position is not this driver's to place).
@@ -795,15 +964,13 @@ impl<'m> Ctx<'m> {
         }
         // T is the do-while test: a conditional whose one edge reaches
         // the header through pure trampolines (the latch) and whose
-        // other is the loop exit at the structural continuation. No phi
-        // wiring on the test/latch edges (v1).
+        // other is the loop exit at the structural continuation (or an
+        // enclosing cross-arm Ramsey target when the loop sits in tail
+        // position with no other loop exits).
         let tparts = self.block_parts(test);
         let Term::Cond(cond, tb, fb) = tparts.term.clone() else {
             bail!("rejoin B{} is not a conditional", test.index());
         };
-        if !tparts.phi.is_empty() {
-            bail!("the test block carries phi wiring");
-        }
         let latch_chain = |ctx: &Self, start: BlockId| -> Option<Vec<BlockId>> {
             let mut chain = Vec::new();
             let mut cur = start;
@@ -836,9 +1003,45 @@ impl<'m> Ctx<'m> {
         ) {
             bail!("the exit edge is not a plain break");
         }
-        if !self.plain_break_ok(exit, follow) {
-            bail!("the exit is not the structural continuation");
+        let has_other_loop_break = self.f().eclass.iter().any(|(&(from, to), class)| {
+            from != test
+                && body_blocks.contains(&from)
+                && (!body_blocks.contains(&to)
+                    || matches!(class, EdgeClass::Break { header: h2, .. } if *h2 == header))
+        });
+        let cont_dest = if cond_true_continues { tb } else { fb };
+        let (phi_cont, phi_exit, phi_rest) = Self::partition_phi(&tparts.phi, cont_dest, exit);
+        if !phi_cont.is_empty() || !phi_rest.is_empty() {
+            bail!("the test block carries continue/exceptional phi wiring");
         }
+        if !phi_exit.is_empty() && has_other_loop_break {
+            bail!("the test block carries exit phi wiring bypassed by another loop exit");
+        }
+        let exit_break_label = if self.plain_break_ok(exit, follow) {
+            None
+        } else if !has_other_loop_break
+            && follow == Follow::Tail
+            && self
+                .f()
+                .arm_bodies
+                .last()
+                .is_none_or(|ab| ab.slice.contains(&exit))
+            && !self.f().irr_of_block.contains_key(&exit)
+        {
+            let Some(scope) = self
+                .f()
+                .arm_scopes
+                .iter()
+                .rev()
+                .find(|s| s.entry == exit)
+                .cloned()
+            else {
+                bail!("the exit is not the structural continuation");
+            };
+            Some(scope.label)
+        } else {
+            bail!("the exit is not the structural continuation");
+        };
         let latch_from = tramps.last().copied().unwrap_or(test);
         if !matches!(
             self.f().eclass.get(&(latch_from, header)),
@@ -876,9 +1079,10 @@ impl<'m> Ctx<'m> {
         // spine).
         let (pre_try, p0_roots): (Vec<RegionId>, Vec<RegionId>) =
             if self.f_mut().plan_of(header).is_none() {
-                let RegionNode::Seq(top_children) = self.f().node(body_r).clone() else {
+                let RegionNode::Seq(raw_children) = self.f().node(body_r).clone() else {
                     bail!("unprotected header without a sequence body");
                 };
+                let top_children = self.flat_seq_children(&raw_children, active);
                 let mut pre_end = 0;
                 while pre_end < top_children.len()
                     && self.f_mut().cov(top_children[pre_end]) == Cov::Uniform(None)
@@ -1047,7 +1251,18 @@ impl<'m> Ctx<'m> {
                 }
                 k
             }
-            None => 0,
+            None => match p1 {
+                Some(q1) => items
+                    .iter()
+                    .rposition(|&item| {
+                        self.f_mut()
+                            .node_blocks(item)
+                            .iter()
+                            .any(|b| self.f().plans[q1].protected.contains(b))
+                    })
+                    .map_or(0, |last_idx| last_idx + 1),
+                None => 0,
+            },
         };
         let (prefix, midtail) = (&items[..split], &items[split..]);
         for &item in prefix {
@@ -1079,11 +1294,14 @@ impl<'m> Ctx<'m> {
         }
         // The do-while condition cannot see body-scoped `const`/`let`
         // temporaries (the block scope ends before `while (…)`): inline
-        // the test block's pure-atom temporaries into the condition;
+        // the test block's pure-atom temporaries and single-use
+        // `globalThis` / property-read temporaries into the condition;
         // anything else keeps the legacy whole-wrap.
         let mut cond = cond;
         let mut kept_main: Vec<Stmt> = Vec::new();
-        for s in &tparts.main {
+        let mut saw_inlined_prop = false;
+        let mut last_prop_pos = 0usize;
+        for (idx, s) in tparts.main.iter().enumerate() {
             match s {
                 Stmt::Declare {
                     name,
@@ -1093,7 +1311,40 @@ impl<'m> Ctx<'m> {
                 } if matches!(value, Expr::Lit(_) | Expr::Ident(_) | Expr::Temp { .. }) => {
                     subst_expr(&mut cond, name, value);
                 }
-                _ => kept_main.push(s.clone()),
+                Stmt::Declare {
+                    name,
+                    mutable: false,
+                    value,
+                    value_id,
+                } if is_inlinable_test_prop_expr(value) => {
+                    let can_inline = count_expr_name_uses(&cond, name) == 1
+                        && unconditional_simple_cond_pos(&cond, name)
+                            .is_some_and(|pos| !saw_inlined_prop || pos >= last_prop_pos)
+                        && self.test_temp_only_used_in_cond(
+                            test,
+                            name,
+                            *value_id,
+                            &tparts.main[idx + 1..],
+                            &tparts.phi,
+                        );
+                    if can_inline && let Some(pos) = unconditional_simple_cond_pos(&cond, name) {
+                        last_prop_pos = pos;
+                        saw_inlined_prop = true;
+                        subst_expr(&mut cond, name, value);
+                    } else {
+                        if saw_inlined_prop {
+                            bail!("statement after inlined property read in test block");
+                        }
+                        kept_main.push(s.clone());
+                    }
+                }
+                _ => {
+                    if saw_inlined_prop && !matches!(s, Stmt::PhiDecl { .. } | Stmt::Elided { .. })
+                    {
+                        bail!("statement after inlined property read in test block");
+                    }
+                    kept_main.push(s.clone());
+                }
             }
         }
         if !cond_avoids_main_decls(&kept_main, &cond) {
@@ -1145,6 +1396,9 @@ impl<'m> Ctx<'m> {
         } else {
             negate(&cond)
         };
+        if exit_break_label.is_some() && self.f().cross_arm.contains(&(test, exit)) {
+            self.folded_xarms.insert((test, exit));
+        }
         let p0_first = p0_roots[0];
         let st = Box::new(LoopCutState {
             fallback,
@@ -1159,6 +1413,8 @@ impl<'m> Ctx<'m> {
             test,
             kept_main,
             while_cond,
+            phi_exit,
+            exit_break_label,
         });
         ts.sinks.push(skel);
         ts.tasks.push(StructTask::LoopCutAfterSkel(st));
@@ -1190,9 +1446,10 @@ impl<'m> Ctx<'m> {
         body: RegionId,
         active: Option<usize>,
     ) -> Option<usize> {
-        let RegionNode::Seq(children) = self.f().node(body).clone() else {
+        let RegionNode::Seq(raw_children) = self.f().node(body).clone() else {
             return None;
         };
+        let children = self.flat_seq_children(&raw_children, active);
         let mut pre_end = 0;
         while pre_end < children.len() && self.f_mut().cov(children[pre_end]) == Cov::Uniform(None)
         {
@@ -1223,9 +1480,10 @@ impl<'m> Ctx<'m> {
     pub(in crate::structure) fn step_cut_try_task(&mut self, task: StructTask, ts: &mut TaskState) {
         match task {
             StructTask::CutTryAfterSkel {
+                plan,
                 region,
-                hoisted,
-                handlers,
+                pending_mark,
+                suppress_mark,
                 active,
                 follow,
             } => {
@@ -1239,57 +1497,160 @@ impl<'m> Ctx<'m> {
                         "try region {region}: join-hoist analysis/emission mismatch — part of the tail stayed inline (phase-3 tail remains authoritative)"
                     )));
                 }
-                let rejoin_entry = hoisted.first().and_then(|&d| match self.entry_of(d) {
-                    Follow::Entry(b) => Some(b),
-                    _ => None,
-                });
-                if let Some(b) = rejoin_entry {
-                    self.hoist_rejoins.push(b);
-                }
+                self.hoist_rejoins.push(plan.p_rejoin_entry);
+                let handlers = plan.handlers.clone();
                 ts.catch_lists.push(Vec::new());
                 ts.tasks.push(StructTask::CutTryAfterCatches {
-                    region,
-                    body,
-                    rejoin_pushed: rejoin_entry.is_some(),
-                    hoisted,
+                    plan,
+                    step_idx: 0,
+                    cur_region: region,
+                    cur_body: body,
+                    rejoin_pushed: true,
+                    pending_mark,
+                    suppress_mark,
                     active,
                     follow,
                 });
                 schedule_dedup_handlers(region, &handlers, false, false, &mut ts.tasks);
             }
             StructTask::CutTryAfterCatches {
-                region,
-                body,
+                plan,
+                step_idx,
+                cur_region,
+                cur_body,
                 rejoin_pushed,
-                hoisted,
+                pending_mark,
+                suppress_mark,
                 active,
                 follow,
             } => {
                 if rejoin_pushed {
                     self.hoist_rejoins.pop();
                 }
+                self.suppress_wraps.truncate(suppress_mark);
                 let catches = ts.catch_lists.pop().unwrap_or_default();
-                let note = self.multi_catch_note(region, catches.len());
-                if let Some(sink) = ts.sinks.last_mut() {
-                    sink.push(SNode::Try {
-                        body,
-                        catches,
-                        note,
-                        finally: None,
-                    });
-                }
-                for (i, &d) in hoisted.iter().enumerate().rev() {
-                    let fl = if i + 1 < hoisted.len() {
-                        self.entry_of(hoisted[i + 1])
-                    } else {
-                        follow
+                let note = self.multi_catch_note(cur_region, catches.len());
+                let try_node = SNode::Try {
+                    body: cur_body,
+                    catches,
+                    note,
+                    finally: None,
+                };
+                if step_idx < plan.outer_steps.len() {
+                    let q = plan.outer_steps[step_idx].q;
+                    let (qregion, qcuts, qhandlers) = {
+                        let pl = &self.f().plans[q];
+                        (pl.region, pl.cuts, pl.handlers.clone())
                     };
-                    ts.tasks.push(StructTask::EmitNode {
-                        id: d,
+                    let wraps = {
+                        let f = self.f_mut();
+                        let n = f.wrap_counts.entry(q).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if wraps > 1 {
+                        self.stats.try_splits += 1;
+                    }
+                    if qcuts {
+                        self.stats.try_cuts += 1;
+                    }
+                    self.stats.try_catches += 1;
+                    let mut qbody = Vec::new();
+                    if qcuts {
+                        qbody.push(SNode::Honest(format!(
+                            "try region {qregion}: the protected range cuts a structured region (es2abc ranges are bytecode-contiguous, not structure-aligned) — the try body is placed at the cut boundary"
+                        )));
+                    }
+                    qbody.push(SNode::Honest(format!(
+                        "try region {qregion}: handler-protecting outer try (finally idiom) — wrapped around region {cur_region}'s try/catch (wrapper #{wraps})"
+                    )));
+                    qbody.push(try_node);
+
+                    let new_suppress_mark = self.suppress_wraps.len();
+                    for rem in &plan.outer_steps[step_idx + 1..] {
+                        let prot = self.f().plans[rem.q].protected.clone();
+                        self.suppress_wraps.push(prot);
+                    }
+
+                    let next_after_fl = plan.outer_steps[step_idx + 1..]
+                        .iter()
+                        .find_map(|s| s.body_tail.first().copied())
+                        .or_else(|| plan.after_tail.first().copied())
+                        .map(|d| self.entry_of(d))
+                        .unwrap_or(follow);
+
+                    let body_tail = plan.outer_steps[step_idx].body_tail.clone();
+                    ts.sinks.push(qbody);
+                    ts.tasks.push(StructTask::CutTryOuterAfterTail {
+                        plan,
+                        step_idx,
+                        qregion,
+                        qhandlers,
+                        new_suppress_mark,
+                        pending_mark,
                         active,
-                        follow: fl,
+                        follow,
                     });
+                    for (i, &d) in body_tail.iter().enumerate().rev() {
+                        let fl = if i + 1 < body_tail.len() {
+                            self.entry_of(body_tail[i + 1])
+                        } else {
+                            next_after_fl
+                        };
+                        ts.tasks.push(StructTask::EmitNode {
+                            id: d,
+                            active: Some(q),
+                            follow: fl,
+                        });
+                    }
+                } else {
+                    self.pending_wraps.truncate(pending_mark);
+                    if let Some(sink) = ts.sinks.last_mut() {
+                        sink.push(try_node);
+                    }
+                    let after_tail = plan.after_tail.clone();
+                    for (i, &d) in after_tail.iter().enumerate().rev() {
+                        let fl = if i + 1 < after_tail.len() {
+                            self.entry_of(after_tail[i + 1])
+                        } else {
+                            follow
+                        };
+                        ts.tasks.push(StructTask::EmitNode {
+                            id: d,
+                            active,
+                            follow: fl,
+                        });
+                    }
                 }
+            }
+            StructTask::CutTryOuterAfterTail {
+                plan,
+                step_idx,
+                qregion,
+                qhandlers,
+                new_suppress_mark,
+                pending_mark,
+                active,
+                follow,
+            } => {
+                let qbody = ts.sinks.pop().unwrap_or_default();
+                let rejoin_entry = plan.outer_steps[step_idx].rejoin_entry;
+                if let Some(b) = rejoin_entry {
+                    self.hoist_rejoins.push(b);
+                }
+                ts.catch_lists.push(Vec::new());
+                ts.tasks.push(StructTask::CutTryAfterCatches {
+                    plan,
+                    step_idx: step_idx + 1,
+                    cur_region: qregion,
+                    cur_body: qbody,
+                    rejoin_pushed: rejoin_entry.is_some(),
+                    pending_mark,
+                    suppress_mark: new_suppress_mark,
+                    active,
+                    follow,
+                });
+                schedule_dedup_handlers(qregion, &qhandlers, false, false, &mut ts.tasks);
             }
             StructTask::LoopCutAfterSkel(st) => {
                 let skel = ts.sinks.pop().unwrap_or_default();
@@ -1414,7 +1775,11 @@ impl<'m> Ctx<'m> {
                     )));
                     p1_body.push(node0);
                     let prefix = st.prefix.clone();
-                    let mid0 = st.midtail[0];
+                    let after_prefix_fl = st
+                        .midtail
+                        .first()
+                        .map(|&m| self.entry_of(m))
+                        .unwrap_or(Follow::Entry(st.test));
                     ts.sinks.push(p1_body);
                     ts.tasks.push(StructTask::LoopCutAfterPrefix {
                         st,
@@ -1426,7 +1791,7 @@ impl<'m> Ctx<'m> {
                         let fl = if i + 1 < prefix.len() {
                             self.entry_of(prefix[i + 1])
                         } else {
-                            self.entry_of(mid0)
+                            after_prefix_fl
                         };
                         ts.tasks.push(StructTask::EmitNode {
                             id: item,
@@ -1444,6 +1809,8 @@ impl<'m> Ctx<'m> {
                     ts.tasks.push(StructTask::LoopCutFinish {
                         kept_main: st.kept_main,
                         while_cond: st.while_cond,
+                        phi_exit: st.phi_exit,
+                        exit_break_label: st.exit_break_label,
                     });
                     for (i, &item) in midtail.iter().enumerate().rev() {
                         let fl = if i + 1 < midtail.len() {
@@ -1504,6 +1871,8 @@ impl<'m> Ctx<'m> {
                 ts.tasks.push(StructTask::LoopCutFinish {
                     kept_main: st.kept_main,
                     while_cond: st.while_cond,
+                    phi_exit: st.phi_exit,
+                    exit_break_label: st.exit_break_label,
                 });
                 for (i, &item) in midtail.iter().enumerate().rev() {
                     let fl = if i + 1 < midtail.len() {
@@ -1521,6 +1890,8 @@ impl<'m> Ctx<'m> {
             StructTask::LoopCutFinish {
                 kept_main,
                 while_cond,
+                phi_exit,
+                exit_break_label,
             } => {
                 let mut loop_body = ts.sinks.pop().unwrap_or_default();
                 Self::push_stmts(&mut loop_body, Self::stmts_leaves(&kept_main));
@@ -1532,9 +1903,120 @@ impl<'m> Ctx<'m> {
                         body: loop_body,
                         cond: while_cond,
                     });
+                    if !phi_exit.is_empty() {
+                        self.stats.exit_phi_after_loop += 1;
+                        Self::push_stmts(sink, Self::stmts_leaves(&phi_exit));
+                    }
+                    if let Some(lbl) = exit_break_label {
+                        sink.push(SNode::Break { label: Some(lbl) });
+                    }
                 }
             }
             _ => {}
         }
     }
+
+    fn test_temp_only_used_in_cond(
+        &mut self,
+        test: BlockId,
+        name: &str,
+        value_id: erek_ir::ValueId,
+        later_main: &[Stmt],
+        phi: &[Stmt],
+    ) -> bool {
+        let names = HashSet::from([name]);
+        if later_main.iter().any(|s| stmt_reads_any_name(s, &names))
+            || phi.iter().any(|s| stmt_reads_any_name(s, &names))
+        {
+            return false;
+        }
+        for blk in &self.rf.blocks {
+            if blk.block == test {
+                continue;
+            }
+            if blk.stmts.iter().any(|s| stmt_reads_any_name(s, &names)) {
+                return false;
+            }
+        }
+        let module = self.module;
+        let func = self.rf.func;
+        let chains = self
+            .chains
+            .get_or_insert_with(|| erek_ir::UseDefChains::build(module, func));
+        if !chains.phi_users(value_id).is_empty() {
+            return false;
+        }
+        chains
+            .users_of(value_id)
+            .iter()
+            .all(|&use_iid| module.inst(use_iid).is_some_and(|u| u.block == test))
+    }
+}
+
+fn is_inlinable_test_prop_expr(e: &Expr) -> bool {
+    match e {
+        Expr::GlobalThis => true,
+        Expr::PropName { object, .. } => matches!(
+            object.as_ref(),
+            Expr::GlobalThis | Expr::Ident(_) | Expr::Temp { .. }
+        ),
+        _ => false,
+    }
+}
+
+fn count_expr_name_uses(e: &Expr, target: &str) -> usize {
+    let mut count = 0;
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Ident(n) | Expr::Temp { name: n, .. } if n == target => {
+                count += 1;
+            }
+            _ => stack.extend(crate::folds::expr_children(cur)),
+        }
+    }
+    count
+}
+
+fn unconditional_simple_cond_pos(e: &Expr, target: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Ident(n) | Expr::Temp { name: n, .. } => {
+                pos += 1;
+                if n == target {
+                    return Some(pos);
+                }
+            }
+            Expr::Lit(_)
+            | Expr::GlobalThis
+            | Expr::Arguments
+            | Expr::NewTarget
+            | Expr::SelfFunction(_)
+            | Expr::SuperMarker
+            | Expr::ModuleNamespace { .. } => {}
+            Expr::Unary { operand: inner, .. }
+            | Expr::PropName { object: inner, .. }
+            | Expr::TypeAs { expr: inner, .. }
+            | Expr::NonNull { expr: inner } => {
+                stack.push(inner);
+            }
+            Expr::Binary { left, right, .. }
+            | Expr::Compare { left, right, .. }
+            | Expr::PropIndex {
+                object: left,
+                index: right,
+            }
+            | Expr::PropDyn {
+                object: left,
+                key: right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            _ => return None,
+        }
+    }
+    None
 }

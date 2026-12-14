@@ -9,6 +9,7 @@
 #   ./scripts/fetch-corpus.sh corpus      # 7,435 compiled ABC + 128 PA fixtures -> exports/corpus/
 #   ./scripts/fetch-corpus.sh wild        # 156 Apache-2.0 OHOS rk3568 HAPs -> exports/corpus/wild/
 #   ./scripts/fetch-corpus.sh both        # both public ABC datasets (default)
+#   ./scripts/fetch-corpus.sh abc-cli     # Linux x64 dynamic ArkCompiler CLI (es2abc, ark_js_vm, ark_disasm) -> exports/abc-cli/
 #   ./scripts/fetch-corpus.sh hbc         # compiled HBC (v84..v99) + RN APK/IPA fixtures -> exports/hbc-corpus/
 #   ./scripts/fetch-corpus.sh hermes-cli  # Linux x64 Hermes v84/v89/v96/v98/v99 CLI binaries -> exports/hermes-cli/
 #   ./scripts/fetch-corpus.sh hbc-all     # hbc + hermes-cli
@@ -70,6 +71,12 @@ print(f"CORPUS_URL='{abc_base}/{abc['corpus_archive']}'")
 print(f"CORPUS_SHA='{abc['corpus_sha256']}'")
 print(f"WILD_URL='{abc_base}/{abc['wild_archive']}'")
 print(f"WILD_SHA='{abc['wild_sha256']}'")
+if "toolchain_archive" in abc and "toolchain_sha256" in abc:
+    print(f"ABC_CLI_URL='https://github.com/{abc['repo']}/releases/download/{abc['toolchain_release']}/{abc['toolchain_archive']}'")
+    print(f"ABC_CLI_SHA='{abc['toolchain_sha256']}'")
+else:
+    print("ABC_CLI_URL=''")
+    print("ABC_CLI_SHA=''")
 
 hbc = doc["hbc"]
 hbc_repo = hbc["repo"]
@@ -121,10 +128,10 @@ cleanup() {
 trap cleanup EXIT
 
 case "${MODE}" in
-  corpus|wild|both|hbc|hermes-cli|hbc-all|static|static-cli|static-all)
+  corpus|wild|both|abc-cli|hbc|hermes-cli|hbc-all|static|static-cli|static-all)
     ;;
   *)
-    echo "unknown mode '${MODE}' (expected: corpus | wild | both | hbc | hermes-cli | hbc-all | static | static-cli | static-all | private)" >&2
+    echo "unknown mode '${MODE}' (expected: corpus | wild | both | abc-cli | hbc | hermes-cli | hbc-all | static | static-cli | static-all | private)" >&2
     exit 1
     ;;
 esac
@@ -171,6 +178,25 @@ if [ "${MODE}" = "wild" ] || [ "${MODE}" = "both" ]; then
     rm -f "${TMP}/wild.tar.zst"
   else
     echo "==> exports/corpus/wild/wild-haps/manifest.json (${WILD_SHA}) already present; skipping wild download."
+  fi
+fi
+
+if [ "${MODE}" = "abc-cli" ]; then
+  if [ -z "${ABC_CLI_SHA}" ]; then
+    echo "FATAL: [abc] toolchain_sha256 missing in oracles.lock.toml" >&2
+    exit 1
+  fi
+  if ! is_hydrated_with_sha "exports/abc-cli/.sha256" "exports/abc-cli/bin/es2abc" "${ABC_CLI_SHA}"; then
+    echo "==> Downloading ${ABC_CLI_URL}..."
+    curl -fsSL --retry 3 -o "${TMP}/abc-cli.tar.zst" "${ABC_CLI_URL}"
+    verify_sha256 "${TMP}/abc-cli.tar.zst" "${ABC_CLI_SHA}"
+    rm -rf exports/abc-cli
+    mkdir -p exports/abc-cli
+    tar --zstd -xf "${TMP}/abc-cli.tar.zst" -C exports/abc-cli
+    printf '%s\n' "${ABC_CLI_SHA}" > exports/abc-cli/.sha256
+    rm -f "${TMP}/abc-cli.tar.zst"
+  else
+    echo "==> exports/abc-cli/bin/es2abc (${ABC_CLI_SHA}) already present; skipping abc-cli download."
   fi
 fi
 

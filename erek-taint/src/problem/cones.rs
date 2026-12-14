@@ -26,7 +26,7 @@ use super::indexes::{
     is_plain_shallow_src, propagate_shallow_copy_store_edges,
 };
 use super::lex_env::DYN_GLOBAL_ANY_SYM;
-use super::{FuncBitSet, ParamBinding, SiteClass, TaintProblem, param_binding};
+use super::{FuncBitSet, InteropPropAccess, ParamBinding, SiteClass, TaintProblem, param_binding};
 
 pub(super) use super::cones_prop::PropTouchIndex;
 
@@ -800,7 +800,8 @@ impl<'m> TaintProblem<'m> {
                                         ..
                                     }
                                     | Op::CreateObjectWithExcludedKeys { .. }
-                            ))
+                            )
+                            || self.is_interop_fresh_container_call(iid, inst))
                         && !self.reactive.is_scoped_handle_new_call(iid)
                         && !self.reactive.handle_new_inits.contains_key(&iid)
                         && !self.oracle.borrow().is_analyzed_alloc_site(iid, res_v)
@@ -832,6 +833,11 @@ impl<'m> TaintProblem<'m> {
                             if info.has_unknown && !self.cannot_be_user_heap_site(v) {
                                 if let Some(fs) = self.fresh_result_site(v) {
                                     push_fn(by_site, fs, fid);
+                                    if self.interop_fresh_container_site(v).is_none()
+                                        && self.non_interop_fresh_site_escaped(fs)
+                                    {
+                                        *unk = true;
+                                    }
                                 } else if let Some(closed) = self.closed_param_sites(v) {
                                     for cs in closed.iter() {
                                         push_fn(by_site, cs, fid);
@@ -1237,6 +1243,58 @@ impl<'m> TaintProblem<'m> {
                                 if u {
                                     has_unknown_deref = true;
                                     has_unknown_index_deref = true;
+                                }
+                            }
+                            if let Some(interop_access) = self.interop_prop_access(iid) {
+                                match interop_access {
+                                    InteropPropAccess::Load { object, key, .. } => {
+                                        let is_idx = match key {
+                                            FieldKey::Named(name) => self
+                                                .module
+                                                .sym
+                                                .resolve(name)
+                                                .is_none_or(is_any_index_compatible_prop_str),
+                                            FieldKey::AnyIndex | FieldKey::AnyDynamic => true,
+                                        };
+                                        let mut u = false;
+                                        record_deref(object, &mut by_site, is_idx, &mut u);
+                                        if u {
+                                            has_unknown_deref = true;
+                                            if is_idx {
+                                                has_unknown_index_deref = true;
+                                            }
+                                        }
+                                        if self.call_matches_sink_leaf(fid, iid, inst) {
+                                            record_val_sites(object, &mut sink_or_sum_by_site);
+                                            for &a in args {
+                                                record_val_sites(a, &mut sink_or_sum_by_site);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    InteropPropAccess::Store { object, value, .. } => {
+                                        record_container_write(
+                                            object,
+                                            value,
+                                            iid,
+                                            &mut by_site,
+                                            fid,
+                                            f.class_id,
+                                            f_is_main,
+                                            this_param,
+                                            static_cls_sites,
+                                            &mut escaped_sites,
+                                            &mut esc_queue,
+                                            &mut store_edges,
+                                        );
+                                        if self.call_matches_sink_leaf(fid, iid, inst) {
+                                            record_val_sites(object, &mut sink_or_sum_by_site);
+                                            for &a in args {
+                                                record_val_sites(a, &mut sink_or_sum_by_site);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
                             let (

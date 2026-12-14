@@ -30,12 +30,34 @@ use super::*;
 // Where the shape is unprovable the `/* scope-push […] */` comment and
 // the plain assignments stay, unchanged.
 
-/// One LexStore occurrence: which `Stmts` run (walk order) and leaf.
+/// One LexStore or Ident/Temp read occurrence: its enclosing JS block path,
+/// node index within that block, walk-order `Stmts` run id, and leaf index.
+#[derive(Clone)]
 pub(in crate::folds) struct LexStoreSite {
-    /// The run's walk-order id.
+    /// Path of `(node_index, branch_slot)` from the function root block.
+    pub(in crate::folds) path: Vec<(usize, usize)>,
+    /// Index of the `SNode` within the innermost `path` block.
+    pub(in crate::folds) node_idx: usize,
+    /// The run's walk-order id (`usize::MAX` for non-leaf header expressions).
     pub(in crate::folds) run: usize,
-    /// The leaf index within the run.
+    /// The leaf index within the run (`usize::MAX` for non-leaf header expressions).
     pub(in crate::folds) index: usize,
+}
+
+fn site_visible_from_push(
+    use_site: &LexStoreSite,
+    decl_path: &[(usize, usize)],
+    decl_node: usize,
+    push_leaf: usize,
+) -> bool {
+    if !use_site.path.starts_with(decl_path) {
+        return false;
+    }
+    if use_site.path.len() == decl_path.len() {
+        (use_site.node_idx, use_site.index) > (decl_node, push_leaf)
+    } else {
+        use_site.path[decl_path.len()].0 > decl_node
+    }
 }
 
 /// Reconstruct block-scoped declarations at provable lexenv push
@@ -44,63 +66,204 @@ pub(in crate::folds) struct LexStoreSite {
 pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldStats) {
     wrap_lexical_scope_blocks(nodes, params, stats);
 
-    // Pass 1: census of every LexStore name → its sites.
+    // Pass 1: census of every LexStore name and every Ident/Temp read → its sites.
     let mut runs = 0usize;
     let mut stores: std::collections::HashMap<String, Vec<LexStoreSite>> =
         std::collections::HashMap::new();
-    let mut cstack: Vec<&[SNode]> = vec![nodes.as_slice()];
-    while let Some(seq) = cstack.pop() {
-        let Some((first, rest)) = seq.split_first() else {
-            continue;
-        };
-        if !rest.is_empty() {
-            cstack.push(rest);
+    let mut reads: std::collections::HashMap<String, Vec<LexStoreSite>> =
+        std::collections::HashMap::new();
+
+    fn record_expr_reads(
+        root: &Expr,
+        site: &LexStoreSite,
+        reads: &mut std::collections::HashMap<String, Vec<LexStoreSite>>,
+    ) {
+        let mut estack = vec![root];
+        while let Some(cur) = estack.pop() {
+            match cur {
+                Expr::Ident(n) | Expr::Temp { name: n, .. } => {
+                    reads
+                        .entry(crate::legalize::sanitize(n))
+                        .or_default()
+                        .push(site.clone());
+                }
+                _ => {}
+            }
+            estack.extend(expr_children(cur));
         }
-        match first {
-            SNode::Stmts(leaves) => {
-                let run = runs;
-                runs += 1;
-                for (index, l) in leaves.iter().enumerate() {
-                    if let Leaf::Raw(Stmt::LexStore { name, .. }) = l {
-                        stores
-                            .entry(name.clone())
-                            .or_default()
-                            .push(LexStoreSite { run, index });
+    }
+
+    enum CensusTask<'a> {
+        Seq { slice: &'a [SNode], node_idx: usize },
+        PushPath((usize, usize)),
+        PopPath,
+    }
+
+    let mut cur_path: Vec<(usize, usize)> = Vec::new();
+    let mut cstack: Vec<CensusTask<'_>> = vec![CensusTask::Seq {
+        slice: nodes.as_slice(),
+        node_idx: 0,
+    }];
+    while let Some(task) = cstack.pop() {
+        match task {
+            CensusTask::PushPath(step) => cur_path.push(step),
+            CensusTask::PopPath => {
+                cur_path.pop();
+            }
+            CensusTask::Seq { slice, node_idx } => {
+                let Some((first, rest)) = slice.split_first() else {
+                    continue;
+                };
+                if !rest.is_empty() {
+                    cstack.push(CensusTask::Seq {
+                        slice: rest,
+                        node_idx: node_idx + 1,
+                    });
+                }
+                let hdr_site = LexStoreSite {
+                    path: cur_path.clone(),
+                    node_idx,
+                    run: usize::MAX,
+                    index: usize::MAX,
+                };
+                match first {
+                    SNode::Stmts(leaves) => {
+                        let run = runs;
+                        runs += 1;
+                        for (index, l) in leaves.iter().enumerate() {
+                            let lsite = LexStoreSite {
+                                path: cur_path.clone(),
+                                node_idx,
+                                run,
+                                index,
+                            };
+                            if let Leaf::Raw(Stmt::LexStore { name, .. }) = l {
+                                stores.entry(name.clone()).or_default().push(lsite.clone());
+                            }
+                            for e in leaf_exprs(l) {
+                                record_expr_reads(e, &lsite, &mut reads);
+                            }
+                        }
                     }
+                    SNode::If {
+                        cond,
+                        then,
+                        otherwise,
+                    } => {
+                        record_expr_reads(cond, &hdr_site, &mut reads);
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: otherwise,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 1)));
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: then,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::While { cond, body, .. } => {
+                        if let Some(c) = cond {
+                            record_expr_reads(c, &hdr_site, &mut reads);
+                        }
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::DoWhile { body, cond, .. } => {
+                        let mut cond_path = cur_path.clone();
+                        cond_path.push((node_idx, 0));
+                        let cond_site = LexStoreSite {
+                            path: cond_path,
+                            node_idx: body.len(),
+                            run: usize::MAX,
+                            index: usize::MAX,
+                        };
+                        record_expr_reads(cond, &cond_site, &mut reads);
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::ForOf { iter, body, .. } => {
+                        record_expr_reads(iter, &hdr_site, &mut reads);
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::ForIn { obj, body, .. } => {
+                        record_expr_reads(obj, &hdr_site, &mut reads);
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::Block(body) | SNode::Labeled { body, .. } => {
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::Try {
+                        body,
+                        catches,
+                        finally,
+                        ..
+                    } => {
+                        if let Some(f) = finally {
+                            cstack.push(CensusTask::PopPath);
+                            cstack.push(CensusTask::Seq {
+                                slice: f,
+                                node_idx: 0,
+                            });
+                            cstack.push(CensusTask::PushPath((node_idx, catches.len() + 1)));
+                        }
+                        for (ci, c) in catches.iter().enumerate().rev() {
+                            cstack.push(CensusTask::PopPath);
+                            cstack.push(CensusTask::Seq {
+                                slice: &c.body,
+                                node_idx: 0,
+                            });
+                            cstack.push(CensusTask::PushPath((node_idx, ci + 1)));
+                        }
+                        cstack.push(CensusTask::PopPath);
+                        cstack.push(CensusTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::Switch { disc, cases } => {
+                        record_expr_reads(disc, &hdr_site, &mut reads);
+                        for (ci, c) in cases.iter().enumerate().rev() {
+                            for t in &c.tests {
+                                record_expr_reads(t, &hdr_site, &mut reads);
+                            }
+                            cstack.push(CensusTask::PopPath);
+                            cstack.push(CensusTask::Seq {
+                                slice: &c.body,
+                                node_idx: 0,
+                            });
+                            cstack.push(CensusTask::PushPath((node_idx, ci)));
+                        }
+                    }
+                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
                 }
             }
-            SNode::If {
-                then, otherwise, ..
-            } => {
-                cstack.push(otherwise);
-                cstack.push(then);
-            }
-            SNode::Block(body)
-            | SNode::While { body, .. }
-            | SNode::DoWhile { body, .. }
-            | SNode::Labeled { body, .. }
-            | SNode::ForOf { body, .. }
-            | SNode::ForIn { body, .. } => cstack.push(body),
-            SNode::Try {
-                body,
-                catches,
-                finally,
-                ..
-            } => {
-                if let Some(f) = finally {
-                    cstack.push(f);
-                }
-                for c in catches.iter().rev() {
-                    cstack.push(&c.body);
-                }
-                cstack.push(body);
-            }
-            SNode::Switch { cases, .. } => {
-                for c in cases.iter().rev() {
-                    cstack.push(&c.body);
-                }
-            }
-            SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
         }
     }
 
@@ -108,12 +271,15 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
     let mut converted: std::collections::HashSet<String> = std::collections::HashSet::new();
     #[allow(
         clippy::too_many_arguments,
-        reason = "per-run scope conversion threads run id, store table, params, converted set, and stats"
+        reason = "per-run scope conversion threads run id, block path, store/read tables, params, converted set, and stats"
     )]
     fn convert_run(
         leaves: &mut Vec<Leaf>,
         run: usize,
+        decl_path: &[(usize, usize)],
+        decl_node: usize,
         stores: &std::collections::HashMap<String, Vec<LexStoreSite>>,
+        reads: &std::collections::HashMap<String, Vec<LexStoreSite>>,
         params: &[String],
         converted: &mut std::collections::HashSet<String>,
         stats: &mut FoldStats,
@@ -180,15 +346,22 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
                     continue;
                 }
                 // Every store to this name must live in THIS run after
-                // the push (else the block declaration would not cover
-                // it — strict-mode ReferenceError, or a shadowed
-                // binding).
-                let ok = stores
+                // the push, and every read of this name must lie inside
+                // the JS block-visibility scope of this declaration
+                // (else the block declaration would not cover an outer
+                // read, leaving it reading `undefined` — `arrayEvery`).
+                let clean = crate::legalize::sanitize(&name);
+                let stores_ok = stores
                     .get(&name)
                     .into_iter()
                     .flatten()
                     .all(|s| s.run == run && s.index > p);
-                if !ok {
+                let reads_ok = reads
+                    .get(&clean)
+                    .into_iter()
+                    .flatten()
+                    .all(|r| site_visible_from_push(r, decl_path, decl_node, p));
+                if !stores_ok || !reads_ok {
                     continue;
                 }
                 let Leaf::Raw(Stmt::LexStore { value, .. }) = &leaves[idx] else {
@@ -256,12 +429,127 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
             }
         }
     }
+    enum MutTask<'a> {
+        Seq {
+            slice: &'a mut [SNode],
+            node_idx: usize,
+        },
+        PushPath((usize, usize)),
+        PopPath,
+    }
+
     let mut runs = 0usize;
-    walk_stmts_runs_mut(nodes, |leaves| {
-        let run = runs;
-        runs += 1;
-        convert_run(leaves, run, &stores, params, &mut converted, stats);
-    });
+    let mut cur_path: Vec<(usize, usize)> = Vec::new();
+    let mut mstack: Vec<MutTask<'_>> = vec![MutTask::Seq {
+        slice: nodes.as_mut_slice(),
+        node_idx: 0,
+    }];
+    while let Some(task) = mstack.pop() {
+        match task {
+            MutTask::PushPath(step) => cur_path.push(step),
+            MutTask::PopPath => {
+                cur_path.pop();
+            }
+            MutTask::Seq { slice, node_idx } => {
+                let Some((first, rest)) = slice.split_first_mut() else {
+                    continue;
+                };
+                if !rest.is_empty() {
+                    mstack.push(MutTask::Seq {
+                        slice: rest,
+                        node_idx: node_idx + 1,
+                    });
+                }
+                match first {
+                    SNode::Stmts(leaves) => {
+                        let run = runs;
+                        runs += 1;
+                        convert_run(
+                            leaves,
+                            run,
+                            &cur_path,
+                            node_idx,
+                            &stores,
+                            &reads,
+                            params,
+                            &mut converted,
+                            stats,
+                        );
+                    }
+                    SNode::If {
+                        then, otherwise, ..
+                    } => {
+                        mstack.push(MutTask::PopPath);
+                        mstack.push(MutTask::Seq {
+                            slice: otherwise,
+                            node_idx: 0,
+                        });
+                        mstack.push(MutTask::PushPath((node_idx, 1)));
+                        mstack.push(MutTask::PopPath);
+                        mstack.push(MutTask::Seq {
+                            slice: then,
+                            node_idx: 0,
+                        });
+                        mstack.push(MutTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::Block(body)
+                    | SNode::While { body, .. }
+                    | SNode::DoWhile { body, .. }
+                    | SNode::Labeled { body, .. }
+                    | SNode::ForOf { body, .. }
+                    | SNode::ForIn { body, .. } => {
+                        mstack.push(MutTask::PopPath);
+                        mstack.push(MutTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        mstack.push(MutTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::Try {
+                        body,
+                        catches,
+                        finally,
+                        ..
+                    } => {
+                        let n_catches = catches.len();
+                        if let Some(f) = finally {
+                            mstack.push(MutTask::PopPath);
+                            mstack.push(MutTask::Seq {
+                                slice: f,
+                                node_idx: 0,
+                            });
+                            mstack.push(MutTask::PushPath((node_idx, n_catches + 1)));
+                        }
+                        for (ci, c) in catches.iter_mut().enumerate().rev() {
+                            mstack.push(MutTask::PopPath);
+                            mstack.push(MutTask::Seq {
+                                slice: &mut c.body,
+                                node_idx: 0,
+                            });
+                            mstack.push(MutTask::PushPath((node_idx, ci + 1)));
+                        }
+                        mstack.push(MutTask::PopPath);
+                        mstack.push(MutTask::Seq {
+                            slice: body,
+                            node_idx: 0,
+                        });
+                        mstack.push(MutTask::PushPath((node_idx, 0)));
+                    }
+                    SNode::Switch { cases, .. } => {
+                        for (ci, c) in cases.iter_mut().enumerate().rev() {
+                            mstack.push(MutTask::PopPath);
+                            mstack.push(MutTask::Seq {
+                                slice: &mut c.body,
+                                node_idx: 0,
+                            });
+                            mstack.push(MutTask::PushPath((node_idx, ci)));
+                        }
+                    }
+                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Wrap balanced `ScopePush` .. `ScopePop` spans into `SNode::Block` scopes
@@ -906,6 +1194,9 @@ pub(in crate::folds) fn collect_ident_uses(e: &Expr, try_stack: &[usize], cx: &m
                 }
                 cx.uses.push((name.clone(), try_stack.to_vec()));
             }
+            Expr::Temp { name, .. } => {
+                cx.uses.push((name.clone(), try_stack.to_vec()));
+            }
             _ => {}
         }
         for c in expr_children(cur).into_iter().rev() {
@@ -1040,6 +1331,7 @@ pub(in crate::folds) fn late_decl_census(
                                     value,
                                     tolerant,
                                     lexical_record,
+                                    ..
                                 }) => {
                                     let name = crate::legalize::sanitize(name);
                                     collect_ident_uses(value, region_stack, cx);
@@ -1308,7 +1600,10 @@ pub fn late_decl_fold_with_var_global(
                 if has_var_store || !sites[0].lexical_record || !allow_lex_global_let {
                     continue;
                 }
-            } else if !allow_var_global_let || cx.saw_global_receiver {
+            } else if sites.iter().all(|s| s.tolerant)
+                || !allow_var_global_let
+                || cx.saw_global_receiver
+            {
                 continue;
             }
         }
@@ -1470,9 +1765,14 @@ pub fn late_decl_fold_with_var_global(
                             let Some((name, regions)) = name_regions else {
                                 continue;
                             };
-                            let value = match l {
-                                Leaf::Raw(Stmt::LexStore { value, .. })
-                                | Leaf::Raw(Stmt::GlobalStore { value, .. }) => value.clone(),
+                            let (value, is_const_decl) = match l {
+                                Leaf::Raw(Stmt::LexStore { value, .. }) => (value.clone(), false),
+                                Leaf::Raw(Stmt::GlobalStore {
+                                    value,
+                                    lexical_record,
+                                    is_const,
+                                    ..
+                                }) => (value.clone(), *lexical_record && *is_const),
                                 _ => unreachable!(),
                             };
                             let key = region.map(|r| (name.clone(), r));
@@ -1483,7 +1783,7 @@ pub fn late_decl_fold_with_var_global(
                                 declared_now.insert(key);
                                 *l = Leaf::Decl {
                                     name,
-                                    mutable: true,
+                                    mutable: !is_const_decl,
                                     value: Some(value),
                                 };
                                 stats.late_decl += 1;
@@ -1810,4 +2110,553 @@ pub fn rest_param_fold(
     params.truncate(hidden + k);
     params.push(format!("...{rest}"));
     stats.rest_param += 1;
+}
+
+/// Ensure every emitted JS / ArkTS lexical block contour declares each binding
+/// name at most once (`Part I.2` DWARF `debug-info` duplicate `let`
+/// disambiguation + `StaticArkTS` `ESE0351`).
+pub(crate) fn disambiguate_block_decls(
+    nodes: &mut Vec<SNode>,
+    params: &[String],
+    hidden_params: usize,
+    is_static: bool,
+) {
+    let hoisted = crate::emit::escaped_temps(nodes);
+    let ldecls = if is_static {
+        Vec::new()
+    } else {
+        crate::emit::lex_decls(nodes, params)
+    };
+
+    let mut all_used: BTreeSet<String> = BTreeSet::new();
+    for p in params {
+        let clean = p.strip_prefix("...").unwrap_or(p);
+        all_used.insert(clean.to_string());
+    }
+    all_used.extend(hoisted.iter().cloned());
+    all_used.extend(ldecls.iter().cloned());
+    crate::folds::loops::collect_all_names_in_nodes(nodes, &mut all_used);
+
+    let mut root_seeds: Vec<String> = Vec::new();
+    for p in &params[hidden_params.min(params.len())..] {
+        let clean = p.strip_prefix("...").unwrap_or(p);
+        root_seeds.push(clean.to_string());
+    }
+    root_seeds.extend(ldecls);
+    root_seeds.extend(hoisted.iter().cloned());
+
+    let mut stack: Vec<(&mut Vec<SNode>, Vec<String>)> = vec![(nodes, root_seeds)];
+    while let Some((seq, seeded)) = stack.pop() {
+        disambiguate_single_contour(seq, &seeded, &hoisted, &mut all_used, is_static);
+
+        // Push child block contours iteratively (wrapping `for-of` / `for-in` /
+        // `catch` bodies in an inner `{ ... }` block if their direct leaves
+        // redeclare the header's own binding!).
+        for n in seq.iter_mut().rev() {
+            match n {
+                SNode::Stmts(_)
+                | SNode::Break { .. }
+                | SNode::Continue { .. }
+                | SNode::Honest(_) => {}
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push((otherwise, Vec::new()));
+                    stack.push((then, Vec::new()));
+                }
+                SNode::Block(body)
+                | SNode::While { body, .. }
+                | SNode::DoWhile { body, .. }
+                | SNode::Labeled { body, .. } => {
+                    stack.push((body, Vec::new()));
+                }
+                SNode::ForOf { binding, body, .. } | SNode::ForIn { binding, body, .. } => {
+                    if direct_leaves_declare_non_ssa(body, binding) {
+                        let inner = std::mem::take(body);
+                        *body = vec![SNode::Block(inner)];
+                    }
+                    stack.push((body, vec![binding.clone()]));
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push((f, Vec::new()));
+                    }
+                    for c in catches.iter_mut().rev() {
+                        let cseed = if let Some(cb) = &c.binding {
+                            let clean_cb = crate::legalize::sanitize(cb);
+                            if direct_leaves_declare_non_ssa(&c.body, &clean_cb) {
+                                let inner = std::mem::take(&mut c.body);
+                                c.body = vec![SNode::Block(inner)];
+                            }
+                            vec![clean_cb]
+                        } else {
+                            Vec::new()
+                        };
+                        stack.push((&mut c.body, cseed));
+                    }
+                    stack.push((body, Vec::new()));
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases.iter_mut().rev() {
+                        stack.push((&mut c.body, Vec::new()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn direct_leaves_declare_non_ssa(seq: &[SNode], target: &str) -> bool {
+    for n in seq {
+        if let SNode::Stmts(leaves) = n {
+            for l in leaves {
+                match l {
+                    Leaf::Decl { name, .. } if name == target => return true,
+                    Leaf::Destructure { keys, rest, .. }
+                        if rest == target || keys.iter().any(|(_, t)| t == target) =>
+                    {
+                        return true;
+                    }
+                    Leaf::ObjDestructure { keys, .. } if keys.iter().any(|(_, t)| t == target) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_phi_var_names_in_subtree(seq: &[SNode], out: &mut std::collections::HashSet<String>) {
+    let mut stack: Vec<&[SNode]> = vec![seq];
+    while let Some(cur) = stack.pop() {
+        for n in cur {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        if let Leaf::Raw(Stmt::PhiDecl { name, .. }) = l {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Block(b)
+                | SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::Labeled { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn mint_disambiguated_name(base: &str, all_used: &mut BTreeSet<String>) -> String {
+    let clean = crate::legalize::sanitize(base);
+    let mut k = 1usize;
+    loop {
+        let cand = format!("{clean}${k}");
+        if all_used.insert(cand.clone()) {
+            return cand;
+        }
+        k += 1;
+    }
+}
+
+fn rename_temp_in_expr(root: &mut Expr, vid: ValueId, old_ident: Option<&str>, new_name: &str) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Temp { value, name } if *value == vid => {
+                *name = new_name.to_string();
+            }
+            Expr::Ident(name) if old_ident.is_some_and(|old| name == old) => {
+                *name = new_name.to_string();
+            }
+            _ => {}
+        }
+        stack.extend(expr_children_mut(cur));
+    }
+}
+
+fn leaf_exprs_mut(leaf: &mut Leaf) -> Vec<&mut Expr> {
+    match leaf {
+        Leaf::Raw(s) => match s {
+            Stmt::Declare { value, .. }
+            | Stmt::PhiAssign { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::LexStore { value, .. }
+            | Stmt::GlobalStore { value, .. }
+            | Stmt::ModuleStore { value, .. }
+            | Stmt::Throw(value)
+            | Stmt::ThrowIfNotObject { value, .. }
+            | Stmt::Return(Some(value))
+            | Stmt::CondBranch { cond: value, .. } => vec![value],
+            Stmt::StoreProp { object, value, .. }
+            | Stmt::DefineMethod {
+                object,
+                func: value,
+                ..
+            }
+            | Stmt::StorePrivate { object, value, .. } => vec![object, value],
+            Stmt::StoreIndex {
+                object,
+                index: key,
+                value,
+                ..
+            }
+            | Stmt::StoreDyn {
+                object, key, value, ..
+            } => vec![object, key, value],
+            Stmt::StoreSuper { key, value, .. } => match key {
+                Some(k) => vec![k, value],
+                None => vec![value],
+            },
+            Stmt::Switch { disc, cases, .. } => {
+                let mut v = Vec::with_capacity(1 + cases.len());
+                v.push(disc);
+                for (e, _) in cases {
+                    v.push(e);
+                }
+                v
+            }
+            _ => Vec::new(),
+        },
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => vec![obj],
+        Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => vec![v],
+        Leaf::Decl { value: None, .. } => Vec::new(),
+    }
+}
+
+fn rename_temp_in_leaf(leaf: &mut Leaf, vid: ValueId, old_ident: Option<&str>, new_name: &str) {
+    if let Some(old) = old_ident {
+        match leaf {
+            Leaf::Assign { target, .. } | Leaf::Raw(Stmt::PhiAssign { target, .. })
+                if target == old =>
+            {
+                *target = new_name.to_string();
+            }
+            _ => {}
+        }
+    }
+    for e in leaf_exprs_mut(leaf) {
+        rename_temp_in_expr(e, vid, old_ident, new_name);
+    }
+}
+
+fn leaf_declares_lexical_name(
+    leaf: &Leaf,
+    hoisted: &BTreeSet<String>,
+    is_static: bool,
+    target: &str,
+) -> bool {
+    match leaf {
+        Leaf::Raw(Stmt::Declare { name, .. }) if !hoisted.contains(name) && name == target => true,
+        Leaf::Raw(Stmt::PhiDecl { name, .. })
+            if is_static && !hoisted.contains(name) && name == target =>
+        {
+            true
+        }
+        Leaf::Decl { name, .. } if name == target => true,
+        Leaf::Destructure { keys, rest, .. }
+            if rest == target || keys.iter().any(|(_, t)| t == target) =>
+        {
+            true
+        }
+        Leaf::ObjDestructure { keys, .. } if keys.iter().any(|(_, t)| t == target) => true,
+        _ => false,
+    }
+}
+
+fn contour_directly_declares(
+    seq: &[SNode],
+    hoisted: &BTreeSet<String>,
+    is_static: bool,
+    target: &str,
+) -> bool {
+    for n in seq {
+        if let SNode::Stmts(leaves) = n
+            && leaves
+                .iter()
+                .any(|l| leaf_declares_lexical_name(l, hoisted, is_static, target))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn rename_temp_in_nodes_slice<'a>(
+    seq: &mut [SNode],
+    vid: ValueId,
+    old_ident: Option<&'a str>,
+    new_name: &str,
+    hoisted: &BTreeSet<String>,
+    is_static: bool,
+) {
+    let mut stack: Vec<(&mut [SNode], Option<&'a str>)> = vec![(seq, old_ident)];
+    while let Some((cur, mut active_old)) = stack.pop() {
+        for n in cur {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        rename_temp_in_leaf(l, vid, active_old, new_name);
+                        if active_old.is_some_and(|old| {
+                            leaf_declares_lexical_name(l, hoisted, is_static, old)
+                        }) {
+                            active_old = None;
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    rename_temp_in_expr(cond, vid, active_old, new_name);
+                    let then_old = active_old
+                        .filter(|old| !contour_directly_declares(then, hoisted, is_static, old));
+                    let else_old = active_old.filter(|old| {
+                        !contour_directly_declares(otherwise, hoisted, is_static, old)
+                    });
+                    stack.push((otherwise, else_old));
+                    stack.push((then, then_old));
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        rename_temp_in_expr(c, vid, active_old, new_name);
+                    }
+                    let body_old = active_old
+                        .filter(|old| !contour_directly_declares(body, hoisted, is_static, old));
+                    stack.push((body, body_old));
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    rename_temp_in_expr(cond, vid, active_old, new_name);
+                    let body_old = active_old
+                        .filter(|old| !contour_directly_declares(body, hoisted, is_static, old));
+                    stack.push((body, body_old));
+                }
+                SNode::ForOf {
+                    binding,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    rename_temp_in_expr(iter, vid, active_old, new_name);
+                    let body_old = active_old.filter(|old| {
+                        binding != *old && !contour_directly_declares(body, hoisted, is_static, old)
+                    });
+                    stack.push((body, body_old));
+                }
+                SNode::ForIn {
+                    binding, obj, body, ..
+                } => {
+                    rename_temp_in_expr(obj, vid, active_old, new_name);
+                    let body_old = active_old.filter(|old| {
+                        binding != *old && !contour_directly_declares(body, hoisted, is_static, old)
+                    });
+                    stack.push((body, body_old));
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => {
+                    let body_old = active_old
+                        .filter(|old| !contour_directly_declares(b, hoisted, is_static, old));
+                    stack.push((b, body_old));
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        let f_old = active_old
+                            .filter(|old| !contour_directly_declares(f, hoisted, is_static, old));
+                        stack.push((f, f_old));
+                    }
+                    for c in catches {
+                        let c_old = active_old.filter(|old| {
+                            !c.binding.as_deref().is_some_and(|cb| {
+                                cb == *old || crate::legalize::sanitize(cb) == *old
+                            }) && !contour_directly_declares(&c.body, hoisted, is_static, old)
+                        });
+                        stack.push((&mut c.body, c_old));
+                    }
+                    let b_old = active_old
+                        .filter(|old| !contour_directly_declares(body, hoisted, is_static, old));
+                    stack.push((body, b_old));
+                }
+                SNode::Switch { disc, cases } => {
+                    rename_temp_in_expr(disc, vid, active_old, new_name);
+                    for c in cases {
+                        for t in &mut c.tests {
+                            rename_temp_in_expr(t, vid, active_old, new_name);
+                        }
+                        let c_old = active_old.filter(|old| {
+                            !contour_directly_declares(&c.body, hoisted, is_static, old)
+                        });
+                        stack.push((&mut c.body, c_old));
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn disambiguate_single_contour(
+    seq: &mut [SNode],
+    seeded: &[String],
+    hoisted: &BTreeSet<String>,
+    all_used: &mut BTreeSet<String>,
+    is_static: bool,
+) {
+    let mut non_ssa_names: std::collections::HashSet<String> = seeded.iter().cloned().collect();
+    if !is_static {
+        // ECMA-262 §14.2.1: any `var` (`PhiDecl`) anywhere inside `seq` or its
+        // nested sub-blocks hoists to function scope and collides with a `let`
+        // or `const` of the same name in `seq`.
+        collect_phi_var_names_in_subtree(seq, &mut non_ssa_names);
+    }
+
+    // 1. Deduplicate direct `Leaf::Decl` / `PhiDecl` (in `StaticArkTS`) in `seq`.
+    let mut upgraded_to_let: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for n in seq.iter_mut() {
+        let SNode::Stmts(leaves) = n else {
+            continue;
+        };
+        let mut idx = 0usize;
+        while idx < leaves.len() {
+            match &mut leaves[idx] {
+                Leaf::Raw(Stmt::PhiDecl { name, .. }) if is_static && !hoisted.contains(name) => {
+                    if !non_ssa_names.insert(name.clone()) {
+                        leaves.remove(idx);
+                        continue;
+                    }
+                }
+                Leaf::Destructure { keys, rest, .. } => {
+                    non_ssa_names.insert(rest.clone());
+                    for (_, t) in keys {
+                        non_ssa_names.insert(t.clone());
+                    }
+                }
+                Leaf::ObjDestructure { keys, .. } => {
+                    for (_, t) in keys {
+                        non_ssa_names.insert(t.clone());
+                    }
+                }
+                Leaf::Decl { name, value, .. } if !non_ssa_names.insert(name.clone()) => {
+                    let target = name.clone();
+                    upgraded_to_let.insert(target.clone());
+                    if let Some(val) = value.take() {
+                        leaves[idx] = Leaf::Assign { target, value: val };
+                    } else {
+                        leaves.remove(idx);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+    if !upgraded_to_let.is_empty() {
+        for n in seq.iter_mut() {
+            if let SNode::Stmts(leaves) = n {
+                for l in leaves.iter_mut() {
+                    if let Leaf::Decl { name, mutable, .. } = l
+                        && upgraded_to_let.contains(name)
+                    {
+                        *mutable = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Disambiguate direct `Stmt::Declare` SSA temp declarations in `seq`
+    //    against `non_ssa_names` and earlier `Stmt::Declare`s in `seq`.
+    let non_ssa_snapshot = non_ssa_names.clone();
+    let mut taken_in_block = non_ssa_names;
+    let seq_len = seq.len();
+    for node_idx in 0..seq_len {
+        let num_leaves = match &seq[node_idx] {
+            SNode::Stmts(ls) => ls.len(),
+            _ => continue,
+        };
+        for leaf_idx in 0..num_leaves {
+            let collision = match &seq[node_idx] {
+                SNode::Stmts(ls) => match &ls[leaf_idx] {
+                    Leaf::Raw(Stmt::Declare {
+                        name,
+                        mutable,
+                        value_id,
+                        ..
+                    }) if !hoisted.contains(name) => {
+                        if taken_in_block.insert(name.clone()) {
+                            None
+                        } else {
+                            Some((name.clone(), *mutable, *value_id))
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((old_name, is_mut, vid)) = collision else {
+                continue;
+            };
+            let fresh = mint_disambiguated_name(&old_name, all_used);
+            taken_in_block.insert(fresh.clone());
+            all_used.insert(fresh.clone());
+            let mut cur_old_ident =
+                (is_mut && !non_ssa_snapshot.contains(&old_name)).then_some(old_name.as_str());
+
+            let (up_to_cur, after_cur) = seq.split_at_mut(node_idx + 1);
+            if let SNode::Stmts(ls) = &mut up_to_cur[node_idx] {
+                if let Leaf::Raw(Stmt::Declare { name, .. }) = &mut ls[leaf_idx] {
+                    *name = fresh.clone();
+                }
+                for later_leaf in &mut ls[leaf_idx + 1..] {
+                    rename_temp_in_leaf(later_leaf, vid, cur_old_ident, &fresh);
+                    if cur_old_ident.is_some_and(|old| {
+                        leaf_declares_lexical_name(later_leaf, hoisted, is_static, old)
+                    }) {
+                        cur_old_ident = None;
+                    }
+                }
+            }
+            rename_temp_in_nodes_slice(after_cur, vid, cur_old_ident, &fresh, hoisted, is_static);
+        }
+    }
 }

@@ -14,7 +14,7 @@ use super::indexes::{const_string_sym, is_global_object};
 use super::lex_env::{
     LEX_ENV_WILDCARD_ID, is_synthetic_slot_sym, lex_slot_sym, normalize_lex_env_id,
 };
-use super::{ParamBinding, SiteClass, TaintProblem, param_binding};
+use super::{InteropPropAccess, ParamBinding, SiteClass, TaintProblem, param_binding};
 
 impl IfdsProblem for TaintProblem<'_> {
     type Fact = Fact;
@@ -2137,83 +2137,133 @@ impl IfdsProblem for TaintProblem<'_> {
                             .clears
                             .iter()
                             .any(|c| self.match_endpoint(c, fact, args, base).is_some());
-                    if !cleared {
-                        for flow in &summary.flows {
-                            if is_iter_step
-                                && matches!(flow.from, Endpoint::Base)
-                                && !fact.fields.is_empty()
-                            {
-                                continue;
-                            }
-                            if let Some((leftover, from_heap)) =
-                                self.match_flow_endpoint(&flow.from, fact, args, base, call, false)
-                            {
-                                let wrapped_iter_leftover;
-                                let eff_leftover = if is_iter_step
-                                    && matches!(flow.from, Endpoint::Field(_))
-                                    && matches!(flow.to, Endpoint::Return)
-                                    && !leftover.is_empty()
-                                    && let Some(val_sym) = self.iter_value_sym
-                                {
-                                    let mut w = FieldChain::new()
-                                        .pushed(FieldKey::Named(val_sym), self.cap());
-                                    for &k in leftover.elements() {
-                                        w = w.pushed(k, self.cap());
+                    if let Some(interop_access) = self.interop_prop_access(call) {
+                        if !cleared {
+                            match interop_access {
+                                InteropPropAccess::Load {
+                                    object,
+                                    key,
+                                    returns_primitive: load_prim,
+                                } => {
+                                    if !is_handler_site {
+                                        self.interop_load_rule(
+                                            fact,
+                                            object,
+                                            key,
+                                            prim_return || load_prim,
+                                            call,
+                                            Some(return_site),
+                                            out,
+                                        );
+                                        self.apply_reactive_call_to_return(call, result, fact, out);
                                     }
-                                    wrapped_iter_leftover = w;
-                                    &wrapped_iter_leftover
-                                } else {
-                                    &leftover
-                                };
-                                self.substitute(
-                                    &flow.to,
-                                    eff_leftover,
-                                    args,
-                                    base,
-                                    this,
-                                    result,
-                                    is_handler_site,
-                                    from_heap,
-                                    prim_return,
-                                    call,
-                                    out,
-                                );
+                                    self.pass_through_at_sink(source, return_site, out);
+                                }
+                                InteropPropAccess::Store { object, key, value } => {
+                                    let allow_strong =
+                                        !is_handler_site && matches!(key, FieldKey::Named(_));
+                                    if self.store_rule(
+                                        fact,
+                                        object,
+                                        key,
+                                        value,
+                                        call,
+                                        is_handler_site,
+                                        allow_strong,
+                                        out,
+                                    ) {
+                                        if !is_handler_site {
+                                            self.apply_reactive_call_to_return(
+                                                call, result, fact, out,
+                                            );
+                                        }
+                                        self.pass_through_at_sink(source, return_site, out);
+                                    }
+                                }
                             }
                         }
-                        if let Some(cb_gap) = &summary.callback
-                            && !self.reactive.has_custom_call_flow(call)
-                            && self
-                                .match_endpoint(&Endpoint::Base, fact, args, base)
-                                .is_some()
-                            && let Some(&cbv) = args.get(cb_gap.param as usize)
-                        {
-                            out.emit(Fact::of(
-                                TaintFact::local(cbv).pushed(FieldKey::AnyIndex, self.cap()),
-                            ));
+                        if self.applied_seen.borrow_mut().insert(call) {
+                            self.applied.borrow_mut().push((call, name.to_string()));
                         }
-                        if !exclusive
-                            && has_body
-                            && self.call_resolution_incomplete(call)
-                            && self.config.native_identity
-                            && !suppress_native_identity
-                            && on_operand
-                            && !is_handler_site
-                            && let Some(res) = result
-                        {
-                            out.emit(Fact::of(TaintFact::local(res)));
+                    } else {
+                        if !cleared {
+                            for flow in &summary.flows {
+                                if is_iter_step
+                                    && matches!(flow.from, Endpoint::Base)
+                                    && !fact.fields.is_empty()
+                                {
+                                    continue;
+                                }
+                                if let Some((leftover, from_heap)) = self
+                                    .match_flow_endpoint(&flow.from, fact, args, base, call, false)
+                                {
+                                    let wrapped_iter_leftover;
+                                    let eff_leftover = if is_iter_step
+                                        && matches!(flow.from, Endpoint::Field(_))
+                                        && matches!(flow.to, Endpoint::Return)
+                                        && !leftover.is_empty()
+                                        && let Some(val_sym) = self.iter_value_sym
+                                    {
+                                        let mut w = FieldChain::new()
+                                            .pushed(FieldKey::Named(val_sym), self.cap());
+                                        for &k in leftover.elements() {
+                                            w = w.pushed(k, self.cap());
+                                        }
+                                        wrapped_iter_leftover = w;
+                                        &wrapped_iter_leftover
+                                    } else {
+                                        &leftover
+                                    };
+                                    self.substitute(
+                                        &flow.to,
+                                        eff_leftover,
+                                        args,
+                                        base,
+                                        this,
+                                        result,
+                                        is_handler_site,
+                                        from_heap,
+                                        prim_return,
+                                        call,
+                                        out,
+                                    );
+                                }
+                            }
+                            if let Some(cb_gap) = &summary.callback
+                                && !self.reactive.has_custom_call_flow(call)
+                                && self
+                                    .match_endpoint(&Endpoint::Base, fact, args, base)
+                                    .is_some()
+                                && let Some(&cbv) = args.get(cb_gap.param as usize)
+                            {
+                                out.emit(Fact::of(
+                                    TaintFact::local(cbv).pushed(FieldKey::AnyIndex, self.cap()),
+                                ));
+                            }
+                            if !exclusive
+                                && has_body
+                                && self.call_resolution_incomplete(call)
+                                && self.config.native_identity
+                                && !suppress_native_identity
+                                && on_operand
+                                && !is_handler_site
+                                && let Some(res) = result
+                            {
+                                out.emit(Fact::of(TaintFact::local(res)));
+                            }
                         }
-                    }
-                    // `exclusive` kills only the call edge into the callee body (plus
-                    // explicit `summary.clears`), never dropping caller facts on
-                    // read-only / excess / field-bearing operands unless cleared.
-                    if !cleared {
-                        if !is_handler_site {
-                            self.apply_reactive_call_to_return(call, result, fact, out);
+                        // `exclusive` kills only the call edge into the callee body (plus
+                        // explicit `summary.clears`), never dropping caller facts on
+                        // read-only / excess / field-bearing operands unless cleared.
+                        if !cleared {
+                            if !is_handler_site {
+                                self.apply_reactive_call_to_return(call, result, fact, out);
+                            }
+                            self.pass_through_at_sink(source, return_site, out);
                         }
-                        self.pass_through_at_sink(source, return_site, out);
-                    }
-                    if self.applied_seen.borrow_mut().insert(call) {
-                        self.applied.borrow_mut().push((call, name.to_string()));
+                        if self.applied_seen.borrow_mut().insert(call) {
+                            self.applied.borrow_mut().push((call, name.to_string()));
+                        }
                     }
                 } else {
                     if !is_handler_site {

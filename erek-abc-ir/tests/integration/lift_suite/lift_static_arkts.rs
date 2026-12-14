@@ -2863,3 +2863,92 @@ fn fast_and_critical_native_without_acc_native_lift_as_bodyless_native_and_rejec
         Err(LiftError::BodylessMethodHasBody)
     ));
 }
+
+#[test]
+fn try_boundary_splits_isolate_surrounding_verifier_throwing_non_ir_ops() {
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let err_cls = b.add_external_class("Lstd/core/Error;");
+    let glob = b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+
+    let p_step = b.add_proto(StaticType::Reference(str_cls), &[StaticType::I32]);
+    let p_risky = b.add_proto(
+        StaticType::Reference(str_cls),
+        &[StaticType::Reference(str_cls)],
+    );
+    let m_risky = b.add_external_method(
+        glob,
+        "risky",
+        p_risky,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    let m_step = b.add_method(
+        glob,
+        "decodeStep",
+        p_step,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+
+    let s_begin = b.intern_string("begin");
+    let s_after = b.intern_string("after");
+
+    // `pc 0..2` (`LdaStr("begin"); StaObj(v0)`) precedes `try_start = 2`, and
+    // `pc 7..9` (`LdaStr("after"); ReturnObj`) follows `try_end = 7` via fallthrough.
+    // Neither `LdaStr` must be absorbed into `try_regions[0].protected`.
+    b.method_set_body(
+        m_step,
+        2, // v0, v1; a0 = v2
+        1,
+        &[
+            S::LdaStr(s_begin.entity_id()), // pc 0 (outside try)
+            S::StaObj(Reg(0)),              // pc 1 (outside try)
+            S::Lda(Reg(2)),                 // pc 2 (try_start)
+            S::Jgez(Label(6)),              // pc 3
+            S::CallShort(m_risky.entity_id(), Reg(0), Reg(0)), // pc 4
+            S::StaObj(Reg(0)),              // pc 5
+            S::CallShort(m_risky.entity_id(), Reg(0), Reg(0)), // pc 6 (last in try)
+            S::LdaStr(s_after.entity_id()), // pc 7 (try_end, outside try)
+            S::ReturnObj,                   // pc 8
+            S::StaObj(Reg(1)),              // pc 9 (handler)
+            S::LdaObj(Reg(0)),              // pc 10
+            S::ReturnObj,                   // pc 11
+        ],
+    )
+    .unwrap();
+    b.method_add_try_block(
+        m_step,
+        StaticTryDef {
+            start_insn: 2,
+            end_insn: 7,
+            catches: vec![StaticCatchDef {
+                type_class: Some(err_cls),
+                handler_insn: 9,
+                end_insn: 9,
+            }],
+        },
+    );
+
+    let decoded = decode(&b.finalize().unwrap()).unwrap();
+    let ir = lift_static_file(&decoded).expect("lift try boundary with surrounding LdaStr");
+    let report = verify_module(&ir);
+    assert!(report.is_ok(), "verify errors: {:?}", report.errors);
+
+    let (_, fd) = find_func(&ir, "Lcom/example/ETSGLOBAL;", "decodeStep");
+    assert_eq!(fd.try_regions.len(), 1);
+    let protected = &fd.try_regions[0].protected;
+    assert!(!protected.is_empty());
+
+    for &prot_bb in protected {
+        for &iid in &ir.blocks[prot_bb.index()].insts {
+            if let Op::LoadConst(cid) = ir.insts[iid.index()].op
+                && let Some(Const::String(sym)) = ir.consts.get(cid)
+            {
+                let text = ir.sym.resolve(*sym);
+                assert!(
+                    text != Some("begin") && text != Some("after"),
+                    "outside-try string literal {text:?} must not be absorbed into TryRegion::protected"
+                );
+            }
+        }
+    }
+}

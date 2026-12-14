@@ -91,6 +91,8 @@ use crate::prototype::FamilyAnswer;
 use crate::reactive::ReactiveTaintIndex;
 use crate::summary::SummaryRegistry;
 
+pub(crate) use self::classify::quick_is_interop_prop_store;
+use self::classify::{InteropPropAccess, quick_interop_load_receiver};
 use self::cones::{GlobalReaderIndex, HeapSiteIndex, PropTouchIndex};
 use self::corridor::CorridorState;
 use self::dyn_key::DynKeyWriteIndex;
@@ -246,6 +248,8 @@ pub struct TaintProblem<'m> {
     gap_call_sites: DetHashSet<InstId>,
     /// Fresh-result memo ([`TaintProblem::fresh_result_site`]).
     fresh_memo: RefCell<DetHashMap<ValueId, Option<InstId>>>,
+    /// Intraprocedural escape memo for non-interop `fresh_result_site` containers (`#142`).
+    pub(super) fresh_site_escaped_memo: RefCell<DetHashMap<InstId, bool>>,
     /// Callback-gap counters: call
     /// sites whose callback summary applied AND the callback value
     /// resolved to at least one user body.
@@ -964,6 +968,7 @@ fn alloc_raw_boxed_problem<'m>(
         gap_edges: BTreeMap::new(),
         gap_call_sites: DetHashSet::default(),
         fresh_memo: RefCell::default(),
+        fresh_site_escaped_memo: RefCell::default(),
         gap_resolved: 0,
         gap_unresolved: 0,
         direct_zero_sources: FuncBitSet::default(),
@@ -1540,6 +1545,7 @@ impl<'m> TaintProblem<'m> {
         *self.peek_site_class.borrow_mut() = DetHashMap::default();
         *self.proto_memo.borrow_mut() = HashMap::new();
         *self.fresh_memo.borrow_mut() = DetHashMap::default();
+        *self.fresh_site_escaped_memo.borrow_mut() = DetHashMap::default();
         *self.counted.borrow_mut() = HashSet::new();
         *self.applied.borrow_mut() = Vec::new();
         *self.applied_seen.borrow_mut() = HashSet::new();

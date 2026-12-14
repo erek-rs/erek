@@ -709,6 +709,8 @@ fn can_inst_mint_fact(
                         || crate::names::CallSiteView::from_inst(module, p_inst)
                             .and_then(|vw| vw.base_value(module, p_inst))
                             == Some(*v)
+                        || (!tf.fields.is_empty()
+                            && crate::problem::quick_is_interop_prop_store(module, p_inst))
                 }
                 Op::StoreProp { .. }
                 | Op::StoreOwnPropName { .. }

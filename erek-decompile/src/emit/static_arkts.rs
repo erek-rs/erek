@@ -265,6 +265,8 @@ fn new_static_emitter<'m>(
         sugar_components: HashMap::new(),
         ts_enums: BTreeMap::new(),
         active_ts_decorators: BTreeMap::new(),
+        active_class_tails: BTreeMap::new(),
+        sendable_directive_ctors: HashSet::new(),
         split_rewrite: None,
     }
 }
@@ -900,12 +902,17 @@ fn emit_static_annotations(
         if ann.elements.is_empty() {
             out.push_str(&format!("{pad}@{name}\n"));
         } else if ann.elements.len() == 1 && sym_str(module, ann.elements[0].0) == "value" {
-            let expected_ty = acls
-                .fields
+            let non_ext_fields: Vec<&FieldData> =
+                acls.fields.iter().filter(|f| !f.is_external()).collect();
+            let expected_fld = non_ext_fields
                 .iter()
-                .find(|f| sym_str(module, f.name) == "value")
-                .map(|f| &f.ty);
-            let v = format_ann_value(module, &ann.elements[0].1, expected_ty);
+                .copied()
+                .find(|f| {
+                    let fnm = sym_str(module, f.name);
+                    fnm.strip_prefix("%%property-").unwrap_or(&fnm) == "value"
+                })
+                .or_else(|| (non_ext_fields.len() == 1).then(|| non_ext_fields[0]));
+            let v = format_ann_value(module, &ann.elements[0].1, expected_fld);
             out.push_str(&format!("{pad}@{name}({v})\n"));
         } else {
             let elems: Vec<String> = ann
@@ -913,20 +920,16 @@ fn emit_static_annotations(
                 .iter()
                 .map(|(k, v)| {
                     let ks = sym_str(module, *k);
-                    let expected_ty = acls
-                        .fields
-                        .iter()
-                        .find(|f| {
-                            let fnm = sym_str(module, f.name);
-                            fnm.strip_prefix("%%property-").unwrap_or(&fnm) == ks
-                        })
-                        .map(|f| &f.ty);
+                    let expected_fld = acls.fields.iter().find(|f| {
+                        let fnm = sym_str(module, f.name);
+                        fnm.strip_prefix("%%property-").unwrap_or(&fnm) == ks
+                    });
                     let key = if is_legal_ident(&ks) {
                         ks
                     } else {
                         render_pool_string(module, &ks)
                     };
-                    format!("{key}: {}", format_ann_value(module, v, expected_ty))
+                    format!("{key}: {}", format_ann_value(module, v, expected_fld))
                 })
                 .collect();
             out.push_str(&format!("{pad}@{name}({{ {} }})\n", elems.join(", ")));
@@ -934,9 +937,25 @@ fn emit_static_annotations(
     }
 }
 
-fn format_ann_value(module: &Module, av: &AnnValue, expected_ty: Option<&Ty>) -> String {
+fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldData>) -> String {
+    let expected_ty = expected_fld.map(|f| &f.ty);
     match av {
         AnnValue::Const(cid) => {
+            if let Some(fld) = expected_fld
+                && let Ty::Static(StaticTy::Reference(rcid)) = &fld.ty
+                && module
+                    .class(*rcid)
+                    .is_some_and(|rc| sym_str(module, rc.descriptor).starts_with('['))
+                && let Some(erek_ir::Const::String(sym)) = module.consts.get(*cid)
+                && sym_str(module, *sym).contains("%%annotation-")
+            {
+                return format_field_const_init(module, fld).unwrap_or_else(|| "[]".to_string());
+            }
+            if let Some(ty) = expected_ty
+                && let Some(enum_formatted) = format_expected_static_enum_const(module, ty, *cid)
+            {
+                return enum_formatted;
+            }
             if let Some(Ty::Static(st)) = expected_ty
                 && let Some(c) = module.consts.get(*cid)
             {
@@ -1108,6 +1127,8 @@ fn emit_static_normal_class(
             member_fids.push(fid);
         }
     }
+    sort_static_overload_fids(module, &mut ctor_fids, forensic);
+    sort_static_overload_fids(module, &mut member_fids, forensic);
 
     let static_field_names: HashSet<String> = cls
         .fields
@@ -1182,6 +1203,7 @@ fn emit_static_normal_class(
     }
 
     // 3. Emit typed fields.
+    let mut emitted_instance_fields: HashSet<String> = HashSet::new();
     for (fi, fld) in cls.fields.iter().enumerate() {
         if fld.is_external() {
             continue;
@@ -1193,6 +1215,9 @@ fn emit_static_normal_class(
             && !direct_fields.contains(&(cid, field_id))
         {
             continue;
+        }
+        if !fld.modifiers.contains(Modifiers::STATIC) {
+            emitted_instance_fields.insert(sanitize_static_field_name(&raw_fname));
         }
         emit_static_class_field(
             module,
@@ -1258,16 +1283,30 @@ fn emit_static_normal_class(
         let vis_override = (!forensic)
             .then(|| async_vis_overrides.get(&fid).copied())
             .flatten();
-        em.stats.functions += 1;
-        em.stats.class_methods += 1;
         if fd.is_bodyless()
             || fd
                 .modifiers
                 .intersects(Modifiers::ABSTRACT.union(Modifiers::NATIVE))
         {
+            em.stats.functions += 1;
+            em.stats.class_methods += 1;
             emit_static_bodyless_member(em, fd, fid, vis_override, "  ", false, out);
         } else {
             let (rf, mut body) = em.func_nodes(fid, false);
+            if !forensic
+                && !fd.modifiers.contains(Modifiers::STATIC)
+                && is_synthetic_field_accessor_bridge(
+                    module,
+                    fd,
+                    &rf,
+                    &body,
+                    &emitted_instance_fields,
+                )
+            {
+                continue;
+            }
+            em.stats.functions += 1;
+            em.stats.class_methods += 1;
             if is_void_static_func(module, fid) {
                 strip_trailing_void_return(&mut body);
             }
@@ -1336,7 +1375,31 @@ fn emit_static_interface(
         }
     }
 
+    // Synthesize `<prop>?: <Ty>;` / `readonly <prop>?: <Ty>;` for non-bodyless
+    // interface `%%get-<prop>` / `%%set-<prop>` default methods generated by
+    // `ets2panda` for optional interface properties (ArkTS 1.2 forbids `{ ... }`
+    // bodies on interface getters/setters: `ESY0031`).
+    let mut optional_prop_setters: HashSet<String> = HashSet::new();
+    let mut suppressed_opt_accessors: HashSet<FuncId> = HashSet::new();
+    if !forensic {
+        for &fid in &cls.methods {
+            if let Some(fd) = module.func(fid)
+                && !fd.is_external()
+                && !fd.is_bodyless()
+                && !fd.modifiers.contains(Modifiers::ABSTRACT)
+                && let Some(prop) = sym_str(module, fd.name).strip_prefix("%%set-")
+                && !prop.is_empty()
+            {
+                optional_prop_setters.insert(prop.to_string());
+                suppressed_opt_accessors.insert(fid);
+            }
+        }
+    }
+
     for &fid in &cls.methods {
+        if suppressed_opt_accessors.contains(&fid) {
+            continue;
+        }
         let Some(fd) = module.func(fid) else {
             continue;
         };
@@ -1347,9 +1410,44 @@ fn emit_static_interface(
         if matches!(mname.as_str(), "<ctor>" | "<cctor>") {
             continue;
         }
+        if !forensic
+            && !fd.is_bodyless()
+            && !fd.modifiers.contains(Modifiers::ABSTRACT)
+            && let Some(prop) = mname.strip_prefix("%%get-")
+            && !prop.is_empty()
+        {
+            let p = sanitize_static_field_name(prop);
+            let ro = if optional_prop_setters.contains(prop) {
+                ""
+            } else {
+                "readonly "
+            };
+            let ret_ty = fd
+                .sig
+                .as_ref()
+                .and_then(|s| s.return_ty.as_ref())
+                .map(|t| format_static_ty(module, t))
+                .unwrap_or_else(|| "Any".to_string());
+            let clean_ty = ret_ty
+                .split(" | ")
+                .map(str::trim)
+                .filter(|&m| m != "undefined")
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let final_ty = if clean_ty.is_empty() {
+                "Any"
+            } else {
+                clean_ty.as_str()
+            };
+            out.push_str(&format!("  {ro}{p}?: {final_ty};\n"));
+            continue;
+        }
         em.stats.functions += 1;
         em.stats.class_methods += 1;
-        if fd.is_bodyless() || fd.modifiers.contains(Modifiers::ABSTRACT) {
+        let is_iface_accessor = mname.starts_with("%%get-")
+            || mname.starts_with("%%set-")
+            || matches!(fd.kind, FunctionKind::Getter | FunctionKind::Setter);
+        if is_iface_accessor || fd.is_bodyless() || fd.modifiers.contains(Modifiers::ABSTRACT) {
             emit_static_bodyless_member(em, fd, fid, None, "  ", true, out);
         } else {
             let (rf, mut body) = em.func_nodes(fid, false);
@@ -1443,6 +1541,9 @@ fn emit_static_class_field(
 
 fn format_field_const_init(module: &Module, fld: &FieldData) -> Option<String> {
     let cid = fld.initial_value?;
+    if let Some(enum_formatted) = format_expected_static_enum_const(module, &fld.ty, cid) {
+        return Some(enum_formatted);
+    }
     if matches!(fld.ty, Ty::Static(StaticTy::U1))
         && let Some(lit) = lit_of_static(module, cid)
     {
@@ -1637,6 +1738,7 @@ fn emit_static_global_class(
             fn_fids.push(fid);
         }
     }
+    sort_static_overload_fids(module, &mut fn_fids, forensic);
 
     let global_field_names: HashSet<String> = cls
         .fields
@@ -1686,17 +1788,25 @@ fn emit_static_global_class(
             "let"
         };
         let fname = sanitize_static_field_name(&sym_str(module, fld.name));
-        let init_opt = format_field_const_init(module, fld)
+        let mut init_opt = format_field_const_init(module, fld)
             .or_else(|| hoisted_global_inits.get(&fname).cloned());
+        let opt_undef_global = index
+            .static_lambdas
+            .optional_undef_fields
+            .contains(&(cid, field_id));
+        let is_ref = matches!(fld.ty, Ty::Static(StaticTy::Reference(_)));
+        if init_opt.is_none() && opt_undef_global && is_ref {
+            init_opt = Some("undefined".to_string());
+        }
         let add_null = index
             .static_lambdas
             .nullable_fields
             .contains(&(cid, field_id))
             || init_opt.as_deref() == Some("null");
-        let add_undef = init_opt.as_deref() == Some("undefined");
+        let add_undef = opt_undef_global || init_opt.as_deref() == Some("undefined");
         let ty_s = widen_static_ty_nullability(
             format_static_ty(module, &fld.ty),
-            matches!(fld.ty, Ty::Static(StaticTy::Reference(_))),
+            is_ref,
             add_undef,
             add_null,
         );
@@ -1790,6 +1900,105 @@ fn emit_static_global_class(
 }
 
 // ── Field Initializer Hoisting & Constructor Helpers ─────────────────────────
+
+fn sort_static_overload_fids(module: &Module, fids: &mut [FuncId], forensic: bool) {
+    if forensic || fids.len() < 2 {
+        return;
+    }
+    // Within any overload set sharing `(is_static, surface_name)`, place
+    // non-`VARARGS` overloads before `VARARGS` (`...rest`) overloads while
+    // preserving original relative order within each bucket (`W2323`).
+    let mut keys: HashMap<FuncId, (bool, String, bool)> = HashMap::with_capacity(fids.len());
+    let mut group_buckets: HashMap<(bool, String), (Vec<FuncId>, Vec<FuncId>)> = HashMap::new();
+    for &fid in fids.iter() {
+        let Some(fd) = module.func(fid) else {
+            continue;
+        };
+        let is_static = fd.modifiers.contains(Modifiers::STATIC);
+        let raw = sym_str(module, fd.name);
+        let unmangled = raw.strip_prefix("%%async-").unwrap_or(&raw).to_string();
+        let is_varargs = fd.modifiers.contains(Modifiers::VARARGS);
+        keys.insert(fid, (is_static, unmangled.clone(), is_varargs));
+        let entry = group_buckets.entry((is_static, unmangled)).or_default();
+        if is_varargs {
+            entry.1.push(fid);
+        } else {
+            entry.0.push(fid);
+        }
+    }
+    let mut group_iters: HashMap<(bool, String), std::vec::IntoIter<FuncId>> = group_buckets
+        .into_iter()
+        .filter(|(_, (non_var, var))| !non_var.is_empty() && !var.is_empty())
+        .map(|(k, (mut non_var, var))| {
+            non_var.extend(var);
+            (k, non_var.into_iter())
+        })
+        .collect();
+    if group_iters.is_empty() {
+        return;
+    }
+    for slot in fids.iter_mut() {
+        if let Some((is_static, name, _)) = keys.get(slot)
+            && let Some(it) = group_iters.get_mut(&(*is_static, name.clone()))
+            && let Some(next_fid) = it.next()
+        {
+            *slot = next_fid;
+        }
+    }
+}
+
+fn is_synthetic_field_accessor_bridge(
+    module: &Module,
+    fd: &FunctionData,
+    rf: &RecoveredFunc,
+    body: &[SNode],
+    emitted_instance_fields: &HashSet<String>,
+) -> bool {
+    let raw = sym_str(module, fd.name);
+    if let Some(prop) = raw.strip_prefix("%%get-")
+        && !prop.is_empty()
+    {
+        let fname = sanitize_static_field_name(prop);
+        if !emitted_instance_fields.contains(&fname) {
+            return false;
+        }
+        return matches!(
+            body,
+            [SNode::Stmts(leaves)]
+                if matches!(
+                    leaves.as_slice(),
+                    [Leaf::Raw(Stmt::Return(Some(Expr::PropName { object, name, .. })))]
+                        if matches!(object.as_ref(), Expr::Ident(id) if id == "this")
+                            && name == &fname
+                )
+        );
+    }
+    if let Some(prop) = raw.strip_prefix("%%set-")
+        && !prop.is_empty()
+    {
+        let fname = sanitize_static_field_name(prop);
+        if !emitted_instance_fields.contains(&fname) {
+            return false;
+        }
+        let param_name = rf.params.get(rf.hidden_params).map(String::as_str);
+        return matches!(
+            body,
+            [SNode::Stmts(leaves)]
+                if matches!(
+                    leaves.as_slice(),
+                    [
+                        Leaf::Raw(Stmt::StoreProp { object, name, value, .. }),
+                        Leaf::Raw(Stmt::Return(None)),
+                    ]
+                    | [Leaf::Raw(Stmt::StoreProp { object, name, value, .. })]
+                        if matches!(object, Expr::Ident(id) if id == "this")
+                            && name == &fname
+                            && matches!(value, Expr::Ident(v) if param_name == Some(v.as_str()))
+                )
+        );
+    }
+    false
+}
 
 fn is_void_static_func(module: &Module, func_id: FuncId) -> bool {
     let Some(fd) = module.func(func_id) else {
@@ -2248,7 +2457,8 @@ impl<'m> Emitter<'m> {
                         && i + 1 == slice.len()
                         && (ty_s.starts_with("FixedArray<")
                             || ty_s.starts_with("Array<")
-                            || ty_s.ends_with("[]"))
+                            || ty_s.ends_with("[]")
+                            || (ty_s.starts_with('[') && ty_s.ends_with(']')))
                     {
                         format!("...{pname}: {ty_s}")
                     } else {
@@ -2297,7 +2507,8 @@ impl<'m> Emitter<'m> {
                         && i + 1 == visible.len()
                         && (ty_s.starts_with("FixedArray<")
                             || ty_s.starts_with("Array<")
-                            || ty_s.ends_with("[]"))
+                            || ty_s.ends_with("[]")
+                            || (ty_s.starts_with('[') && ty_s.ends_with(']')))
                     {
                         format!("...{p}: {ty_s}")
                     } else {
@@ -3673,20 +3884,17 @@ fn snode_seq_syntactically_terminates(root: &[SNode]) -> bool {
     vals.pop().unwrap_or(false)
 }
 
-fn try_emit_static_base_enum(
+fn resolve_static_base_enum_members(
     module: &Module,
     cid: ClassId,
-    cls: &ClassData,
-    class_name: &str,
-    export_kw: &str,
-    out: &mut String,
-) -> bool {
+) -> Option<Vec<(FieldId, String, String)>> {
+    let cls = module.class(cid)?;
     let is_base_enum = cls
         .super_class
         .and_then(|scid| module.class(scid))
         .is_some_and(|scls| sym_str(module, scls.descriptor) == "Lstd/core/BaseEnum;");
     if !is_base_enum {
-        return false;
+        return None;
     }
 
     let mut member_fields: Vec<(FieldId, String)> = Vec::new();
@@ -3706,7 +3914,7 @@ fn try_emit_static_base_enum(
         }
     }
     if member_fields.is_empty() {
-        return false;
+        return None;
     }
 
     let mut obj_inits: HashMap<erek_ir::ValueId, String> = HashMap::new();
@@ -3763,18 +3971,115 @@ fn try_emit_static_base_enum(
         }
     }
 
-    out.push_str(&format!("{export_kw}enum {class_name} {{\n"));
-    for (idx, (fid, mname)) in member_fields.iter().enumerate() {
-        let comma = if idx + 1 < member_fields.len() {
-            ","
-        } else {
-            ""
-        };
-        if let Some(init_s) = field_inits.get(fid) {
-            out.push_str(&format!("  {mname} = {init_s}{comma}\n"));
-        } else {
-            out.push_str(&format!("  {mname} = {idx}{comma}\n"));
+    Some(
+        member_fields
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (fid, mname))| {
+                let init_s = field_inits.remove(&fid).unwrap_or_else(|| idx.to_string());
+                (fid, mname, init_s)
+            })
+            .collect(),
+    )
+}
+
+fn format_single_static_enum_const(
+    module: &Module,
+    enum_name: &str,
+    members: &[(FieldId, String, String)],
+    const_id: erek_ir::ConstId,
+) -> Option<String> {
+    let c = module.consts.get(const_id)?;
+    let (cand_str, cand_int): (String, Option<i64>) = match c {
+        erek_ir::Const::Int8(n) => (n.to_string(), Some(i64::from(*n))),
+        erek_ir::Const::Int32(n) => {
+            let v = *n as i32;
+            (v.to_string(), Some(i64::from(v)))
         }
+        erek_ir::Const::Int64(n) => (n.to_string(), Some(*n)),
+        erek_ir::Const::UInt64(n) => (n.to_string(), i64::try_from(*n).ok()),
+        erek_ir::Const::Number(bits) => {
+            let f = f64::from_bits(*bits);
+            if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64)
+            {
+                let iv = f as i64;
+                (iv.to_string(), Some(iv))
+            } else {
+                (crate::consts::render_const_static(module, const_id)?, None)
+            }
+        }
+        erek_ir::Const::String(sym) => (render_pool_string(module, &sym_str(module, *sym)), None),
+        _ => return None,
+    };
+    if let Some((_, mname, _)) = members.iter().find(|(_, _, init_s)| init_s == &cand_str) {
+        return Some(format!("{enum_name}.{mname}"));
+    }
+    if let Some(idx) = cand_int.and_then(|v| usize::try_from(v).ok())
+        && let Some((_, mname, _)) = members.get(idx)
+    {
+        return Some(format!("{enum_name}.{mname}"));
+    }
+    None
+}
+
+fn format_expected_static_enum_const(
+    module: &Module,
+    expected_ty: &Ty,
+    const_id: erek_ir::ConstId,
+) -> Option<String> {
+    let Ty::Static(StaticTy::Reference(rcid)) = expected_ty else {
+        return None;
+    };
+    if let Some(members) = resolve_static_base_enum_members(module, *rcid) {
+        let enum_name = format_static_class_ty(module, *rcid);
+        return format_single_static_enum_const(module, &enum_name, &members, const_id);
+    }
+    let rcls = module.class(*rcid)?;
+    let rdesc = sym_str(module, rcls.descriptor);
+    if let Some(elem_desc) = rdesc.strip_prefix('[')
+        && elem_desc.starts_with('L')
+    {
+        let enum_cid = (0..module.classes.len())
+            .map(|i| ClassId::new(i as u32))
+            .find(|&cid| {
+                module
+                    .class(cid)
+                    .is_some_and(|c| sym_str(module, c.descriptor) == elem_desc)
+            })?;
+        let members = resolve_static_base_enum_members(module, enum_cid)?;
+        let enum_name = format_static_class_ty(module, enum_cid);
+        match module.consts.get(const_id)? {
+            erek_ir::Const::ArrayLiteral(items)
+            | erek_ir::Const::TypedArrayLiteral { items, .. } => {
+                let mut parts = Vec::with_capacity(items.len());
+                for &ecid in items {
+                    let s = format_single_static_enum_const(module, &enum_name, &members, ecid)
+                        .or_else(|| crate::consts::render_const_static(module, ecid))?;
+                    parts.push(s);
+                }
+                return Some(format!("[{}]", parts.join(", ")));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn try_emit_static_base_enum(
+    module: &Module,
+    cid: ClassId,
+    _cls: &ClassData,
+    class_name: &str,
+    export_kw: &str,
+    out: &mut String,
+) -> bool {
+    let Some(members) = resolve_static_base_enum_members(module, cid) else {
+        return false;
+    };
+    out.push_str(&format!("{export_kw}enum {class_name} {{\n"));
+    for (idx, (_, mname, init_s)) in members.iter().enumerate() {
+        let comma = if idx + 1 < members.len() { "," } else { "" };
+        out.push_str(&format!("  {mname} = {init_s}{comma}\n"));
     }
     out.push_str("}\n");
     true

@@ -327,6 +327,7 @@ pub(in crate::folds) fn match_dispatch(
 ) -> Option<Vec<SNode>> {
     let mut seen_return = false;
     let mut seen_throw = false;
+    let mut carried_decls: Vec<Leaf> = Vec::new();
     let mut cur = n;
     loop {
         let SNode::If {
@@ -355,12 +356,23 @@ pub(in crate::folds) fn match_dispatch(
             _ => return None,
         }
         if seen_return && seen_throw {
-            return Some(cont.clone());
+            carried_decls.retain(|l| match l {
+                Leaf::Raw(Stmt::Declare { value_id, .. }) => nodes_use_temp(cont, *value_id),
+                _ => false,
+            });
+            let mut out_cont =
+                Vec::with_capacity(cont.len() + usize::from(!carried_decls.is_empty()));
+            if !carried_decls.is_empty() {
+                out_cont.push(SNode::Stmts(carried_decls));
+            }
+            out_cont.extend_from_slice(cont);
+            return Some(out_cont);
         }
         // Descend the chain: the continuation of a not-yet-complete
         // dispatch is exactly the next test, optionally preceded by
         // plumbing/honest runs or pure number-const decls (the optimized
-        // profile materializes the second immediate there).
+        // profile materializes the second immediate — or CSE'd numeric
+        // constants used later in the continuation — there).
         let mut k = 0;
         while k < cont.len()
             && (matches!(&cont[k], SNode::Honest(_))
@@ -379,6 +391,19 @@ pub(in crate::folds) fn match_dispatch(
                         })
                 ))
         {
+            if let SNode::Stmts(run) = &cont[k] {
+                for l in run {
+                    if matches!(
+                        l,
+                        Leaf::Raw(Stmt::Declare {
+                            value: Expr::Lit(Lit::Number(_)),
+                            ..
+                        })
+                    ) {
+                        carried_decls.push(l.clone());
+                    }
+                }
+            }
             k += 1;
         }
         cur = match &cont[k..] {

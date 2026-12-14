@@ -386,3 +386,645 @@ fn b04_private_brand_bare_declaration_without_fold() {
         "the brand test in class context:\n{got}"
     );
 }
+
+#[test]
+fn sendable_class_directive_static_block_ldsendableclass_and_concurrent() {
+    let mut m = mk_module();
+    let ctor = add_func_kind(&mut m, "#~@0=#SendWorker", FunctionKind::Constructor);
+    m.func_mut(ctor).unwrap().modifiers = Modifiers::STATIC | Modifiers::SENDABLE;
+    {
+        let b = entry_of(&m, ctor);
+        add_param(&mut m, ctor); // func
+        add_param(&mut m, ctor); // new.target
+        let this = add_param(&mut m, ctor); // this
+        emit_void(&mut m, b, Op::Return { value: Some(this) });
+    }
+
+    let run_fn = add_func_kind(&mut m, "#~@0>#run", FunctionKind::Function);
+    m.func_mut(run_fn).unwrap().modifiers = Modifiers::STATIC | Modifiers::SENDABLE;
+    {
+        let b = entry_of(&m, run_fn);
+        add_param(&mut m, run_fn);
+        add_param(&mut m, run_fn);
+        add_param(&mut m, run_fn);
+        let cls_ref = emit(
+            &mut m,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: erek_ir::op::ModuleVarKind::SendableClass,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(cls_ref),
+            },
+        );
+    }
+
+    let static_init = add_func_kind(&mut m, "#~@0>#static_initializer", FunctionKind::Function);
+    m.func_mut(static_init).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, static_init);
+        add_param(&mut m, static_init);
+        add_param(&mut m, static_init);
+        let _this = add_param(&mut m, static_init);
+        let tag_sym = intern(&mut m, "SENDABLE_READY");
+        let seven = load_number(&mut m, b, 7.0);
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreGlobal {
+                name: tag_sym,
+                value: seven,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let conc_fn = add_func_named(&mut m, "#*#workerTask");
+    m.func_mut(conc_fn).unwrap().modifiers = Modifiers::STATIC | Modifiers::CONCURRENT;
+    {
+        let b = entry_of(&m, conc_fn);
+        add_param(&mut m, conc_fn);
+        add_param(&mut m, conc_fn);
+        add_param(&mut m, conc_fn);
+        let nine = load_number(&mut m, b, 9.0);
+        emit_void(&mut m, b, Op::Return { value: Some(nine) });
+    }
+
+    let f = add_func_named(&mut m, "f");
+    let b = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let run_sym = intern(&mut m, "run");
+    let members = const_array(
+        &mut m,
+        vec![
+            Const::String(run_sym),
+            Const::method_ref(run_fn),
+            Const::MethodAffiliate(0),
+            Const::Int32(1),
+        ],
+    );
+    let cls = emit(
+        &mut m,
+        b,
+        Op::DefineSendableClass(Box::new(erek_ir::DefineClassData {
+            ctor,
+            heritage: None,
+            members,
+            member_attrs: vec![MemberAttrs {
+                is_static: false,
+                kind: FunctionKind::Function,
+            }],
+            count: 0,
+        })),
+    );
+    let sinit_clos = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            body: static_init,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b,
+        Op::Call {
+            callee: sinit_clos,
+            this: Some(cls),
+            args: Vec::new(),
+            kind: erek_ir::op::CallKind::Dynamic,
+        },
+    );
+    let conc_clos = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            body: conc_fn,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    let g_conc = intern(&mut m, "task");
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreGlobal {
+            name: g_conc,
+            value: conc_clos,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: Some(cls) });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let res = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        res.stats.fallback_comments.is_empty(),
+        "sendable class must emit zero fallbacks: {:?}\n{}",
+        res.stats.fallback_comments,
+        res.text
+    );
+    assert!(
+        res.text.contains("class SendWorker")
+            && res.text.contains("\"use sendable\";")
+            && res.text.contains("return SendWorker;")
+            && res
+                .text
+                .contains("static {\n      SENDABLE_READY = 7.0;\n    }")
+            && res.text.contains("function workerTask()")
+            && res.text.contains("\"use concurrent\";"),
+        "expected sendable class, static block, LoadSendableClass, and concurrent directive:\n{}",
+        res.text
+    );
+}
+
+#[test]
+fn default_derived_ctor_elision_shared_slot_instance_init_and_private_methods() {
+    let mut m = mk_module();
+
+    // 1. Default derived ctor (`SuperForwardAllArgs` + `ThrowIfSuperNotCalled`) elides `constructor`.
+    let derived_ctor = add_func_kind(&mut m, "#~@0=#Derived", FunctionKind::Constructor);
+    m.func_mut(derived_ctor).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, derived_ctor);
+        let fn_obj = add_param(&mut m, derived_ctor);
+        add_param(&mut m, derived_ctor);
+        add_param(&mut m, derived_ctor);
+        let dummy_arg = add_param(&mut m, derived_ctor);
+        let sup = emit(
+            &mut m,
+            b,
+            Op::Call {
+                callee: fn_obj,
+                this: None,
+                args: vec![dummy_arg],
+                kind: erek_ir::op::CallKind::SuperForwardAllArgs,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::ThrowIfSuperNotCalled {
+                value: sup,
+                kind: erek_ir::op::SuperCheck::NotCalled,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: Some(sup) });
+    }
+
+    // 2. Two classes sharing lexenv slot `(0, 1)` for `#instance_initializer`
+    //    (second class also has a non-const initializer + `CreatePrivateNames` private method).
+    let init1 = add_func_kind(&mut m, "#~@1>#instance_initializer", FunctionKind::Function);
+    m.func_mut(init1).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, init1);
+        add_param(&mut m, init1);
+        add_param(&mut m, init1);
+        let this = add_param(&mut m, init1);
+        let ten = load_number(&mut m, b, 10.0);
+        emit_void(
+            &mut m,
+            b,
+            Op::DefinePrivate {
+                level: 0,
+                slot: 0,
+                obj: this,
+                value: ten,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let ctor1 = add_func_kind(&mut m, "#~@1=#FirstBox", FunctionKind::Constructor);
+    m.func_mut(ctor1).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, ctor1);
+        add_param(&mut m, ctor1);
+        add_param(&mut m, ctor1);
+        let this = add_param(&mut m, ctor1);
+        let callee = emit(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b,
+            Op::Call {
+                callee,
+                this: Some(this),
+                args: Vec::new(),
+                kind: erek_ir::op::CallKind::ClassInit,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: Some(this) });
+    }
+
+    let init2 = add_func_kind(&mut m, "#~@2>#instance_initializer", FunctionKind::Function);
+    m.func_mut(init2).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, init2);
+        add_param(&mut m, init2);
+        add_param(&mut m, init2);
+        let this = add_param(&mut m, init2);
+        let dyn_sym = intern(&mut m, "seed");
+        let dyn_val = emit(
+            &mut m,
+            b,
+            Op::TryGetGlobal {
+                name: dyn_sym,
+                default: None,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::DefinePrivate {
+                level: 0,
+                slot: 0,
+                obj: this,
+                value: dyn_val,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let priv_method = add_func_kind(&mut m, "#~@2>#", FunctionKind::Function);
+    m.func_mut(priv_method).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, priv_method);
+        add_param(&mut m, priv_method);
+        add_param(&mut m, priv_method);
+        let this = add_param(&mut m, priv_method);
+        let v = emit(
+            &mut m,
+            b,
+            Op::LoadPrivate {
+                level: 0,
+                slot: 0,
+                obj: this,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: Some(v) });
+    }
+    let pub_reader = add_func_kind(&mut m, "#~@2>#read", FunctionKind::Function);
+    m.func_mut(pub_reader).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, pub_reader);
+        add_param(&mut m, pub_reader);
+        add_param(&mut m, pub_reader);
+        let this = add_param(&mut m, pub_reader);
+        let pm = emit(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 2,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let res = emit(
+            &mut m,
+            b,
+            Op::Call {
+                callee: pm,
+                this: Some(this),
+                args: Vec::new(),
+                kind: erek_ir::op::CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+    let ctor2 = add_func_kind(&mut m, "#~@2=#SecondBox", FunctionKind::Constructor);
+    m.func_mut(ctor2).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, ctor2);
+        add_param(&mut m, ctor2);
+        add_param(&mut m, ctor2);
+        let this = add_param(&mut m, ctor2);
+        let callee = emit(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b,
+            Op::Call {
+                callee,
+                this: Some(this),
+                args: Vec::new(),
+                kind: erek_ir::op::CallKind::ClassInit,
+            },
+        );
+        emit_void(&mut m, b, Op::Return { value: Some(this) });
+    }
+
+    let f = add_func_named(&mut m, "f");
+    let b = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let obj_sym = intern(&mut m, "Object");
+    let base_cls = emit(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: obj_sym,
+            default: None,
+        },
+    );
+    let empty_members = const_array(&mut m, vec![Const::Int32(0)]);
+    let derived = emit(
+        &mut m,
+        b,
+        Op::DefineClass(Box::new(erek_ir::DefineClassData {
+            ctor: derived_ctor,
+            heritage: Some(base_cls),
+            members: empty_members,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+    );
+    let g_d = intern(&mut m, "D");
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreGlobal {
+            name: g_d,
+            value: derived,
+        },
+    );
+
+    let _env1 = emit(
+        &mut m,
+        b,
+        Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
+            num_vars: 2,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let cls1 = emit(
+        &mut m,
+        b,
+        Op::DefineClass(Box::new(erek_ir::DefineClassData {
+            ctor: ctor1,
+            heritage: None,
+            members: empty_members,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+    );
+    let ic1 = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            body: init1,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 1,
+            value: ic1,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    emit_void(&mut m, b, Op::PopLexEnv);
+
+    let _env2 = emit(
+        &mut m,
+        b,
+        Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
+            num_vars: 3,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let read_sym = intern(&mut m, "read");
+    let members2 = const_array(
+        &mut m,
+        vec![
+            Const::String(read_sym),
+            Const::method_ref(pub_reader),
+            Const::MethodAffiliate(0),
+            Const::Int32(1),
+        ],
+    );
+    let cls2 = emit(
+        &mut m,
+        b,
+        Op::DefineClass(Box::new(erek_ir::DefineClassData {
+            ctor: ctor2,
+            heritage: None,
+            members: members2,
+            member_attrs: vec![MemberAttrs {
+                is_static: false,
+                kind: FunctionKind::Function,
+            }],
+            count: 0,
+        })),
+    );
+    let ic2 = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            body: init2,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::PutLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 1,
+            value: ic2,
+            kind: erek_ir::LexEnvKind::Plain,
+        },
+    );
+    let priv_arr = const_array(
+        &mut m,
+        vec![
+            Const::method_ref(priv_method),
+            Const::MethodAffiliate(0),
+            Const::Int32(1),
+        ],
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::CreatePrivateNames {
+            count: 2,
+            names: priv_arr,
+        },
+    );
+    emit_void(&mut m, b, Op::PopLexEnv);
+    let g_c1 = intern(&mut m, "B1");
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreGlobal {
+            name: g_c1,
+            value: cls1,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: Some(cls2) });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let res = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        res.stats.fallback_comments.is_empty(),
+        "expected zero fallbacks (no out-of-class private store/load): {:?}\n{}",
+        res.stats.fallback_comments,
+        res.text
+    );
+    assert!(
+        !res.text.contains("super(...arguments)"),
+        "default derived constructor must be elided:\n{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("this.#p0_0 = 10.0;")
+            && res
+                .text
+                .contains("const seed$1 = seed;\n        this.#p0_0 = seed$1;")
+            && res.text.contains("return this.#p0_0;"),
+        "both shared-slot instance initializers and CreatePrivateNames method must emit inside class bodies:\n{}",
+        res.text
+    );
+}
+
+#[test]
+fn class_tail_computed_methods_and_accessors_fold_into_class_body() {
+    let mut m = mk_module();
+    let ctor = add_es2abc_fn(&mut m, "#~@0=#Widget", FunctionKind::Constructor);
+    let comp_m = add_func_kind(&mut m, "#~@0>#^1", FunctionKind::Function);
+    m.func_mut(comp_m).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, comp_m);
+        add_param(&mut m, comp_m);
+        add_param(&mut m, comp_m);
+        add_param(&mut m, comp_m);
+        let v = load_number(&mut m, b, 11.0);
+        emit_void(&mut m, b, Op::Return { value: Some(v) });
+    }
+    let get_m = add_func_kind(&mut m, "#~@0<#label", FunctionKind::Getter);
+    m.func_mut(get_m).unwrap().modifiers = Modifiers::STATIC;
+    {
+        let b = entry_of(&m, get_m);
+        add_param(&mut m, get_m);
+        add_param(&mut m, get_m);
+        add_param(&mut m, get_m);
+        let s = intern(&mut m, "ok");
+        let v = load_const(&mut m, b, Const::String(s));
+        emit_void(&mut m, b, Op::Return { value: Some(v) });
+    }
+
+    let f = add_func_named(&mut m, "f");
+    let b = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let dyn_key = add_param(&mut m, f);
+    let empty_members = const_array(&mut m, vec![Const::Int32(0)]);
+    let cls = emit(
+        &mut m,
+        b,
+        Op::DefineClass(Box::new(erek_ir::DefineClassData {
+            ctor,
+            heritage: None,
+            members: empty_members,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+    );
+    let proto_sym = intern(&mut m, "prototype");
+    let proto = emit(
+        &mut m,
+        b,
+        Op::LoadProp {
+            object: cls,
+            name: proto_sym,
+        },
+    );
+    let comp_clos = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            body: comp_m,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreOwnPropDyn {
+            object: proto,
+            key: dyn_key,
+            value: comp_clos,
+            kind: erek_ir::op::OwnStoreKind::OwnPropWithNameSet,
+        },
+    );
+    let get_clos = emit(
+        &mut m,
+        b,
+        Op::DefineFunc {
+            env: erek_ir::EnvBase::Current,
+            body: get_m,
+            captures: Vec::new(),
+            length: 0,
+        },
+    );
+    let label_sym = intern(&mut m, "label");
+    let label_key = load_const(&mut m, b, Const::String(label_sym));
+    let undef = load_const(&mut m, b, Const::Undefined);
+    let set_name_false = load_const(&mut m, b, Const::Bool(false));
+    let _ = emit(
+        &mut m,
+        b,
+        Op::DefineGetterSetterByValue {
+            obj: cls,
+            key: label_key,
+            getter: get_clos,
+            setter: undef,
+            set_name: set_name_false,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: Some(cls) });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let got = decompiled(&m);
+    assert!(
+        got.contains("[p1]()") && got.contains("static get label()"),
+        "computed prototype method and static getter must fold into non-enumerable class syntax:\n{got}"
+    );
+    assert!(
+        !got.contains(".prototype["),
+        "must not emit enumerable `Widget.prototype[p1] = ...`:\n{got}"
+    );
+}

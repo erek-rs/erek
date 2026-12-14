@@ -16,7 +16,7 @@ use erek_ir::{FuncId, InstId, Op};
 
 use super::indexes::const_string_sym;
 use super::lex_env::is_synthetic_slot_sym;
-use super::{DetHashMap, TaintProblem};
+use super::{DetHashMap, InteropPropAccess, TaintProblem};
 
 struct CandidateStore {
     iid: InstId,
@@ -242,6 +242,11 @@ impl<'m> TaintProblem<'m> {
                             }
                             if let Some(ps) = self.reactive.param_sync_call(iid) {
                                 push_obj_val_store(&mut stores, ps.recv_this, ps.val);
+                            }
+                            if let Some(InteropPropAccess::Store { object, value, .. }) =
+                                self.interop_prop_access(iid)
+                            {
+                                push_obj_val_store(&mut stores, object, value);
                             }
                         }
                         _ => {}

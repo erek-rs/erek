@@ -71,6 +71,7 @@ impl<'m> Ctx<'m> {
                 return None;
             }
             let cur_plan = self.f_mut().plan_of(cur);
+            let parts = self.block_parts(cur);
             // Try-plan crossing: protectedness is a property of the
             // executed instruction (the PC range), not of the path — a
             // segment whose plan differs from the site's must be
@@ -78,7 +79,10 @@ impl<'m> Ctx<'m> {
             // possible when the segment IS protected (unprotecting is
             // impossible) and, when the site is itself protected, the
             // segment's plan is nested inside the site's (laminar
-            // subset) so the physical nesting matches reality.
+            // subset) so the physical nesting matches reality — OR when
+            // an unprotected segment duplicated into a protected site
+            // contains exclusively non-throwing phi/literal/elided ops
+            // (where over-protection is impossible, matching `d-P5`).
             if cur_plan != site_plan {
                 if self.frames.len() > 16 {
                     return None;
@@ -89,13 +93,38 @@ impl<'m> Ctx<'m> {
                         let (pp, qq) = (&self.f().plans[p].protected, &self.f().plans[q].protected);
                         pp.is_subset(qq)
                     }
+                    (Some(_), None) => {
+                        matches!(parts.term, Term::None | Term::Branch(_))
+                            && parts.main.iter().all(|s| {
+                                matches!(
+                                    s,
+                                    Stmt::PhiDecl { .. }
+                                        | Stmt::PhiAssign {
+                                            value: Expr::Lit(_)
+                                                | Expr::Ident(_)
+                                                | Expr::Temp { .. },
+                                            ..
+                                        }
+                                        | Stmt::Elided { .. }
+                                        | Stmt::Declare {
+                                            value: Expr::Lit(_),
+                                            ..
+                                        }
+                                ) && !matches!(
+                                    s,
+                                    Stmt::PhiAssign {
+                                        value: Expr::Ident(id),
+                                        ..
+                                    } if !self.safe_idents.contains(id)
+                                )
+                            })
+                    }
                     _ => false,
                 };
                 if !ok {
                     return None;
                 }
             }
-            let parts = self.block_parts(cur);
             stmts += parts.main.len() + parts.phi.len();
             if stmts > MAX_STMTS {
                 return None;
@@ -587,18 +616,59 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    pub(in crate::structure) fn if_arms_have_nested_cross_edge(
+        &mut self,
+        head: BlockId,
+        then_r: Option<RegionId>,
+        else_r: Option<RegionId>,
+    ) -> bool {
+        for r in [then_r, else_r].into_iter().flatten() {
+            let blocks = self.f_mut().node_blocks(r);
+            if self
+                .f()
+                .cross_arm
+                .iter()
+                .any(|&(u, _)| u != head && blocks.contains(&u))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Fold attempt at one dropped edge `site → target` for a context
     /// whose continuation is `follow`: duplicate the shared tail when
-    /// the walk succeeds AND its rejoin matches the continuation.
+    /// the walk succeeds AND its rejoin matches the continuation (or an
+    /// active enclosing `If`-join scope reachable via labeled `break`).
     pub(in crate::structure) fn try_cross_arm_fold(
         &mut self,
         site: BlockId,
         target: BlockId,
         follow: Follow,
     ) -> Option<Vec<SNode>> {
-        let (nodes, stop, nblocks) = self.cross_arm_dup(site, target)?;
+        let (mut nodes, stop, nblocks) = self.cross_arm_dup(site, target)?;
         if !Self::dup_ok_for_follow(stop, follow) {
-            return None;
+            let DupStop::Rejoin(dest) = stop else {
+                return None;
+            };
+            if self
+                .f()
+                .arm_bodies
+                .last()
+                .is_some_and(|ab| !ab.slice.contains(&dest))
+            {
+                return None;
+            }
+            let (_, label) = self
+                .f()
+                .if_join_scopes
+                .iter()
+                .rev()
+                .find(|(b, _)| *b == dest)
+                .cloned()?;
+            if !nodes.last().is_some_and(is_terminal_node) {
+                nodes.push(SNode::Break { label: Some(label) });
+            }
         }
         self.stats.cross_arm_folds += 1;
         self.stats.cross_arm_dup_blocks += nblocks;
@@ -628,6 +698,25 @@ impl<'m> Ctx<'m> {
         &mut self,
         target: BlockId,
     ) -> Option<(Vec<SNode>, usize)> {
+        let h = self.f().shim_of?;
+        let shim_uniq = self.f().shim_uniq;
+        let set = if shim_uniq {
+            self.uniq_sets.get(&h).cloned()
+        } else {
+            self.shim_sets.get(&h).cloned()
+        }?;
+        if self.hoist_rejoins.contains(&target) || self.verified_fallout.contains(&target) {
+            return None;
+        }
+        self.shim_tail_dup_for_set(&set, target, false)
+    }
+
+    fn shim_tail_dup_for_set(
+        &mut self,
+        set: &BTreeSet<BlockId>,
+        target: BlockId,
+        dry_run: bool,
+    ) -> Option<(Vec<SNode>, usize)> {
         const MAX_BLOCKS: usize = 8;
         const MAX_STMTS: usize = 64;
         macro_rules! bail {
@@ -636,23 +725,8 @@ impl<'m> Ctx<'m> {
                 return None;
             }};
         }
-        let h = self.f().shim_of?;
-        let shim_uniq = self.f().shim_uniq;
-        let set = if shim_uniq {
-            self.uniq_sets.get(&h).cloned()
-        } else {
-            self.shim_sets.get(&h).cloned()
-        }?;
         if set.contains(&target) {
             bail!("target in set");
-        }
-        // A cut edge to an in-flight join hoist's rejoin entry is a
-        // SAFE fall-out (the hoisted tail is emitted right after the
-        // try/catch being built) — duplicating it would emit the tail
-        // twice. The same holds when the enclosing try/catch's physical
-        // continuation is verified to be the target.
-        if self.hoist_rejoins.contains(&target) || self.verified_fallout.contains(&target) {
-            return None;
         }
         let mut out: Vec<SNode> = Vec::new();
         let mut cur = target;
@@ -672,9 +746,7 @@ impl<'m> Ctx<'m> {
             if self
                 .frames
                 .first_mut()
-                .expect("root frame")
-                .plan_of(cur)
-                .is_some()
+                .is_some_and(|rf| rf.plan_of(cur).is_some())
             {
                 bail!("protected in main frame");
             }
@@ -696,16 +768,20 @@ impl<'m> Ctx<'m> {
                         Some(i) if matches!(parts.main[i], Stmt::Return(_) | Stmt::Throw(_)) => {}
                         _ => bail!("not terminal"),
                     }
-                    self.push_main_phi(&mut out, &parts.main, &parts.phi);
-                    self.stats.handler_tail_dups += 1;
-                    self.stats.handler_tail_dup_blocks += visited.len();
+                    if !dry_run {
+                        self.push_main_phi(&mut out, &parts.main, &parts.phi);
+                        self.stats.handler_tail_dups += 1;
+                        self.stats.handler_tail_dup_blocks += visited.len();
+                    }
                     return Some((out, visited.len()));
                 }
                 Term::Branch(d) => {
                     if set.contains(d) {
                         bail!("re-enters handler set");
                     }
-                    self.push_main_phi(&mut out, &parts.main, &parts.phi);
+                    if !dry_run {
+                        self.push_main_phi(&mut out, &parts.main, &parts.phi);
+                    }
                     cur = *d;
                 }
                 // A conditional or switch mid-tail is beyond this fold (the same
@@ -755,6 +831,43 @@ impl<'m> Ctx<'m> {
                 self.f().eclass.get(&(from, to)),
                 Some(EdgeClass::Break { .. } | EdgeClass::Continue { .. })
             )
+    }
+
+    /// Whether `from → to` already carries a structural transfer that leaves
+    /// `internal_blocks` to `to` (excluding `EdgeClass::Break` edges whose
+    /// target loop header lies inside `internal_blocks`, since breaking an
+    /// internal loop lands inside or right after that loop rather than
+    /// routing to a sibling arm or forward sequence target).
+    pub(in crate::structure) fn edge_has_external_action(
+        &self,
+        from: BlockId,
+        to: BlockId,
+        internal_blocks: &BTreeSet<BlockId>,
+    ) -> bool {
+        self.edge_enters_irreducible(from, to).is_some()
+            || self.f().arm_scopes.iter().any(|s| s.entry == to)
+            || self
+                .f()
+                .arm_bodies
+                .last()
+                .is_some_and(|ab| !ab.slice.contains(&to))
+            || match self.f().eclass.get(&(from, to)) {
+                Some(EdgeClass::Continue { .. }) => true,
+                Some(EdgeClass::Break { header, .. }) => !internal_blocks.contains(header),
+                _ => false,
+            }
+    }
+
+    fn edge_is_internal_loop_break(
+        &self,
+        from: BlockId,
+        to: BlockId,
+        internal_blocks: &BTreeSet<BlockId>,
+    ) -> bool {
+        matches!(
+            self.f().eclass.get(&(from, to)),
+            Some(EdgeClass::Break { header, .. }) if internal_blocks.contains(header)
+        )
     }
 
     /// Push a speculative Ramsey scope for `tgt` onto the active [`Frame`] and
@@ -865,7 +978,7 @@ impl<'m> Ctx<'m> {
         match tgt {
             RamseyTarget::Block(m) => {
                 for &u in src_blocks {
-                    if self.edge_has_action(u, m) {
+                    if self.edge_has_external_action(u, m, src_blocks) {
                         continue;
                     }
                     let parts = self.block_parts(u);
@@ -882,7 +995,8 @@ impl<'m> Ctx<'m> {
                     if !hits_m {
                         continue;
                     }
-                    if self.f().cross_arm.contains(&(u, m))
+                    if !self.edge_is_internal_loop_break(u, m, src_blocks)
+                        && self.f().cross_arm.contains(&(u, m))
                         && self
                             .cross_arm_dup_inner(u, m, true)
                             .is_some_and(|(_, stop, _)| {
@@ -979,6 +1093,122 @@ impl<'m> Ctx<'m> {
         Some((reach_off, reach_tgt))
     }
 
+    /// Find the furthest forward Ramsey merge `tgt` (`off > try_len`, skipping
+    /// at least `slice[try_len]`) needed by out-of-shim Normal cut edges from
+    /// plan `p`'s catch handlers that neither fall out directly at
+    /// `slice[try_len]` nor inline-duplicate as a small terminal tail.
+    pub(in crate::structure) fn find_try_handler_ramsey_merge(
+        &mut self,
+        slice: &[RegionId],
+        try_len: usize,
+        p: usize,
+        active: Option<usize>,
+        follow: Follow,
+    ) -> Option<(usize, RamseyTarget)> {
+        if try_len == 0 || try_len >= slice.len() {
+            return None;
+        }
+        let handlers = self.f().plans[p].handlers.clone();
+        if handlers.is_empty() || !self.select_wrap_chain(p, &handlers).is_empty() {
+            return None;
+        }
+        let fallout_fl = self.entry_of(slice[try_len]);
+        let mut fallout_chain: Vec<BlockId> = Vec::new();
+        if let Follow::Entry(fb) = fallout_fl {
+            let mut cur = fb;
+            loop {
+                if !fallout_chain.contains(&cur) {
+                    fallout_chain.push(cur);
+                }
+                let parts = self.block_parts(cur);
+                if !parts.main.is_empty() || !parts.phi.is_empty() {
+                    break;
+                }
+                match parts.term {
+                    Term::Branch(d) if !fallout_chain.contains(&d) => cur = d,
+                    _ => break,
+                }
+                if fallout_chain.len() > 16 {
+                    break;
+                }
+            }
+        }
+        let try_entry = match self.entry_of(slice[0]) {
+            Follow::Entry(te) if !self.f().loop_headers.contains(&te) => Some(te),
+            _ => None,
+        };
+        let mut forward_cuts: BTreeSet<BlockId> = BTreeSet::new();
+        for h in handlers {
+            let Some(set) = self.shim_sets.get(&h).cloned() else {
+                continue;
+            };
+            if !set.contains(&h) {
+                continue;
+            }
+            for &b in &set {
+                for s in block_succs(self.module, b) {
+                    if set.contains(&s)
+                        || Some(s) == try_entry
+                        || fallout_chain.contains(&s)
+                        || self.verified_fallout.contains(&s)
+                        || self.hoist_rejoins.contains(&s)
+                        || self.f().arm_scopes.iter().any(|sc| sc.entry == s)
+                    {
+                        continue;
+                    }
+                    if self.shim_tail_dup_for_set(&set, s, true).is_some() {
+                        continue;
+                    }
+                    forward_cuts.insert(s);
+                }
+            }
+        }
+        if forward_cuts.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(usize, RamseyTarget)> = None;
+        for off in (try_len + 1..=slice.len()).rev() {
+            let Some(tgt) = self.ramsey_target_at(slice, off, active, follow) else {
+                continue;
+            };
+            if let RamseyTarget::Block(m) = tgt
+                && forward_cuts.contains(&m)
+            {
+                best = Some((off, tgt));
+                break;
+            }
+        }
+        let (mut reach_off, mut reach_tgt) = best?;
+
+        let mut scan = 0usize;
+        while scan < reach_off {
+            let mid_blocks = self.f_mut().node_blocks(slice[scan]);
+            for off2 in (reach_off + 1..=slice.len()).rev() {
+                let Some(tgt2) = self.ramsey_target_at(slice, off2, active, follow) else {
+                    continue;
+                };
+                if self.blocks_jump_to_ramsey_target(&mid_blocks, tgt2) {
+                    reach_off = off2;
+                    reach_tgt = tgt2;
+                    break;
+                }
+            }
+            scan += 1;
+        }
+
+        if self
+            .f()
+            .cut_defer
+            .as_ref()
+            .is_some_and(|cd| slice[..reach_off].iter().any(|id| cd.ids.contains(id)))
+        {
+            return None;
+        }
+
+        Some((reach_off, reach_tgt))
+    }
+
     /// Whether the arm `arm_r` (or bare `head -> branch_dest` when `arm_r` is
     /// `None`) contains a `cross_arm` edge to `target_entry` that
     /// `try_cross_arm_fold` cannot inline-duplicate.
@@ -1013,10 +1243,13 @@ impl<'m> Ctx<'m> {
                     .copied()
                     .filter(|&u| {
                         self.f().cross_arm.contains(&(u, target_entry))
-                            && !self.edge_has_action(u, target_entry)
+                            && !self.edge_has_external_action(u, target_entry, &ar_blocks)
                     })
                     .collect();
                 for u in candidates {
+                    if self.edge_is_internal_loop_break(u, target_entry, &ar_blocks) {
+                        return true;
+                    }
                     let fails = match self.cross_arm_dup_inner(u, target_entry, true) {
                         None => true,
                         Some((_, stop, _)) => match stop {

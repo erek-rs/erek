@@ -148,6 +148,35 @@ fn is_ident_part(c: char) -> bool {
     is_ident_start(c) || c.is_ascii_digit() || (c as u32) > 0x7F && c.is_alphanumeric()
 }
 
+/// Strip an `es2abc` / `es2panda` internal scope prefix (`#*#foo`,
+/// `#*1a*#curried`, `#~@0=#View`, `#~C>#m`, `#~C<#s`, `#*#`, `#*#^f`)
+/// (`es2panda/util/helpers.h`: `FUNC_NAME_SEPARATOR` `#`, `FUNCTION_TAG` `*`,
+/// `CLASS_SCOPE_TAG` `~`).
+///
+/// Returns:
+/// - `Some("")` when `raw` is an `es2abc`-mangled anonymous function, method,
+///   or class (`#*#`, `#*@0*#`, `#*#^f`, `#~@0=#`, `#~C>#^1`);
+/// - `Some(suffix)` when `raw` is an `es2abc`-mangled named function, method,
+///   or class (`#*#foo` → `"foo"`, `#~@0=#View` → `"View"`);
+/// - `None` when `raw` does not carry an `es2abc` `#*...#` / `#~...#` prefix.
+#[must_use]
+pub fn unmangle_es2abc_name(raw: &str) -> Option<&str> {
+    if !raw.starts_with('#') {
+        return None;
+    }
+    let rest = &raw[1..];
+    if !(rest.starts_with('*') || rest.starts_with('~')) {
+        return None;
+    }
+    let rel_last = rest.rfind('#')?;
+    let suffix = &rest[rel_last + 1..];
+    if suffix.is_empty() || suffix.starts_with('^') {
+        Some("")
+    } else {
+        Some(suffix)
+    }
+}
+
 /// Sanitize `raw` into a valid, non-reserved identifier shape (rule 1+2,
 /// WITHOUT collision handling): invalid characters become `_`, an empty
 /// result becomes `"_"`, a reserved word or non-writable global
@@ -232,6 +261,13 @@ impl Legalizer {
     /// handed out as a temp name).
     pub fn reserve(&mut self, name: &str) {
         self.used.insert(name.to_string());
+    }
+
+    /// True if `name` has already been minted or reserved in this scope.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_taken(&self, name: &str) -> bool {
+        self.used.contains(name)
     }
 }
 

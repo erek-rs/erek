@@ -4283,3 +4283,558 @@ fn switch_acc_invalidation_unused_cmp_phi_splice_readonly_synth_call_and_any_cal
     let rw_bytes = encode(&rw_file).expect("encode rewritten file with synthetic callee");
     let _ = roundtrip_rewrite_and_verify(&rw_bytes);
 }
+
+#[test]
+fn handler_fallthrough_elision_guard_and_zero_catch_code_size() {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let glob_sym = m.sym.intern("Lcom/example/ETSGLOBAL;");
+    let mut glob_cls = ClassData::new(glob_sym, glob_sym);
+    glob_cls.modifiers = Modifiers::PUBLIC;
+    glob_cls.source_lang = SourceLang::ArkTS;
+    glob_cls.role = ClassRole::Global;
+    let glob_cid = ClassId::new(0);
+    m.classes.push(glob_cls);
+
+    let err_sym = m.sym.intern("Lstd/core/Error;");
+    let mut err_cls = ClassData::new(err_sym, err_sym);
+    err_cls.modifiers = Modifiers::EXTERNAL;
+    err_cls.source_lang = SourceLang::ArkTS;
+    let err_cid = ClassId::new(1);
+    m.classes.push(err_cls);
+
+    let risky_sym = m.sym.intern("mayFail");
+    let mut risky_fd = FunctionData::with_dialect_and_modifiers(
+        glob_cid,
+        risky_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+    );
+    risky_fd.frame_abi = FrameAbi::for_static_arkts(true);
+    risky_fd.sig = Some(Signature {
+        return_ty: Some(Ty::Static(StaticTy::Void)),
+        param_tys: Vec::new(),
+    });
+    let risky_fid = FuncId::new(0);
+    m.functions.push(risky_fd);
+    m.classes[0].methods.push(risky_fid);
+
+    // 1. Unconditional `Branch` into a shared empty-catch continuation handler
+    //    (`ExceptionParam` unused -> `handler_prologue_len == 0`, as in `Enum4`/`Enum5`).
+    let fn1_sym = m.sym.intern("branchIntoSharedEmptyCatch");
+    let mut fb = FuncBuilder::in_class(
+        &mut m,
+        glob_cid,
+        fn1_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        FrameAbi::for_static_arkts(true),
+        &[],
+    );
+    let entry = fb.entry_block();
+    let handler_ret = fb.new_block();
+    let _ = fb.emit_val(
+        Op::CallStatic {
+            callee: risky_fid,
+            args: Box::new([]),
+        },
+        Ty::Static(StaticTy::Void),
+    );
+    fb.branch(handler_ret);
+
+    fb.switch_to_block(handler_ret);
+    let exc1 = fb.exception_param(Ty::Static(StaticTy::Reference(err_cid)));
+    fb.add_try_region(TryRegion {
+        protected: vec![entry],
+        catches: vec![Catch {
+            handler: handler_ret,
+            exception: exc1,
+            type_class: Some(err_cid),
+        }],
+    });
+    fb.ret(None);
+    let fn1_fid = fb.finish();
+    m.functions[fn1_fid.index()].modifiers = Modifiers::PUBLIC | Modifiers::STATIC;
+    m.functions[fn1_fid.index()].sig = Some(Signature {
+        return_ty: Some(Ty::Static(StaticTy::Void)),
+        param_tys: Vec::new(),
+    });
+
+    // 2. `CondBranch` whose adjacent RPO successor is a shared empty-catch handler
+    //    (must emit explicit jump rather than falling through into `handler_pc`).
+    let fn2_sym = m.sym.intern("condBranchIntoSharedEmptyCatch");
+    let ptys = [Ty::Static(StaticTy::I32)];
+    let mut fb2 = FuncBuilder::in_class(
+        &mut m,
+        glob_cid,
+        fn2_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        FrameAbi::for_static_arkts(true),
+        &ptys,
+    );
+    let entry2 = fb2.entry_block();
+    let handler_ret2 = fb2.new_block();
+    let alt_ret2 = fb2.new_block();
+    let p0 = fb2.param(0).unwrap();
+    let zero = fb2.const_i32(0);
+    let _ = fb2.emit_val(
+        Op::CallStatic {
+            callee: risky_fid,
+            args: Box::new([]),
+        },
+        Ty::Static(StaticTy::Void),
+    );
+    let cond = fb2.emit_val(
+        Op::StaticCompare {
+            op: StaticCmpOp::Eq,
+            ty: StaticCmpTy::I32,
+            lhs: p0,
+            rhs: zero,
+        },
+        Ty::Static(StaticTy::U1),
+    );
+    fb2.cond_branch(cond, handler_ret2, alt_ret2);
+
+    fb2.switch_to_block(handler_ret2);
+    let exc2 = fb2.exception_param(Ty::Static(StaticTy::Reference(err_cid)));
+    fb2.add_try_region(TryRegion {
+        protected: vec![entry2],
+        catches: vec![Catch {
+            handler: handler_ret2,
+            exception: exc2,
+            type_class: Some(err_cid),
+        }],
+    });
+    fb2.ret(None);
+
+    fb2.switch_to_block(alt_ret2);
+    fb2.ret(None);
+    let fn2_fid = fb2.finish();
+    m.functions[fn2_fid.index()].modifiers = Modifiers::PUBLIC | Modifiers::STATIC;
+    m.functions[fn2_fid.index()].sig = Some(Signature {
+        return_ty: Some(Ty::Static(StaticTy::Void)),
+        param_tys: ptys.to_vec(),
+    });
+
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify errors: {:?}", vr.errors);
+
+    for fid in [fn1_fid, fn2_fid] {
+        let layout = lower_static_function(&m, fid).expect("lower shared empty-catch handler");
+        assert_eq!(layout.try_blocks.len(), 1);
+        let catch = &layout.try_blocks[0].catches[0];
+        assert_eq!(
+            catch.len, 0,
+            "static CatchBlock code_size must be 0 so jumps to shared handlers never trigger ark_verifier 1003"
+        );
+        let h_pc = catch.handler as usize;
+        assert!(h_pc > 0, "handler cannot sit at pc 0");
+        let prev_bc = &layout.bytecodes[h_pc - 1];
+        assert!(
+            matches!(
+                prev_bc,
+                S::Jmp(_) | S::Return | S::ReturnWide | S::ReturnObj | S::ReturnVoid | S::Throw(_)
+            ),
+            "instruction at pc {} immediately preceding handler_pc {h_pc} must be an unconditional terminator (never fallthrough!), got {prev_bc:?}",
+            h_pc - 1
+        );
+    }
+
+    let file = lower_module(&m, Version::new(0, 1, 0, 7)).unwrap();
+    let bytes = encode(&file).unwrap();
+    let (redecoded, _) = roundtrip_rewrite_and_verify(&bytes);
+    for cls in redecoded.classes.values() {
+        for method in &cls.methods {
+            if let Some(body) = &method.body {
+                for tb in &body.try_blocks {
+                    for cb in &tb.catches {
+                        assert_eq!(cb.len, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn try_range_reconstruction_excludes_pre_store_ldastr_and_non_throwing_isinstance_blocks() {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let glob_sym = m.sym.intern("Lcom/example/ETSGLOBAL;");
+    let mut glob_cls = ClassData::new(glob_sym, glob_sym);
+    glob_cls.modifiers = Modifiers::PUBLIC;
+    glob_cls.source_lang = SourceLang::ArkTS;
+    glob_cls.role = ClassRole::Global;
+    let glob_cid = ClassId::new(0);
+    m.classes.push(glob_cls);
+
+    let str_sym = m.sym.intern("Lstd/core/String;");
+    let mut str_cls = ClassData::new(str_sym, str_sym);
+    str_cls.modifiers = Modifiers::EXTERNAL;
+    str_cls.source_lang = SourceLang::ArkTS;
+    let str_cid = ClassId::new(1);
+    m.classes.push(str_cls);
+
+    let err_sym = m.sym.intern("Lstd/core/Error;");
+    let mut err_cls = ClassData::new(err_sym, err_sym);
+    err_cls.modifiers = Modifiers::EXTERNAL;
+    err_cls.source_lang = SourceLang::ArkTS;
+    let err_cid = ClassId::new(2);
+    m.classes.push(err_cls);
+
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let err_ty = Ty::Static(StaticTy::Reference(err_cid));
+
+    let concat_sym = m.sym.intern("concat");
+    let mut concat_fd = FunctionData::with_dialect_and_modifiers(
+        glob_cid,
+        concat_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+    );
+    concat_fd.frame_abi = FrameAbi::for_static_arkts(true);
+    concat_fd.sig = Some(Signature {
+        return_ty: Some(str_ty.clone()),
+        param_tys: vec![str_ty.clone(), str_ty.clone()],
+    });
+    let concat_fid = FuncId::new(0);
+    m.functions.push(concat_fd);
+    m.classes[0].methods.push(concat_fid);
+
+    let sym_init = m.sym.intern("init");
+    let cid_init = m.consts.intern(Const::String(sym_init));
+    let sym_re = m.sym.intern("reassigned");
+    let cid_re = m.consts.intern(Const::String(sym_re));
+
+    let fn_sym = m.sym.intern("nestedTryPreStoreLdaStr");
+    let ptys = [Ty::Static(StaticTy::I32)];
+    let mut fb = FuncBuilder::in_class(
+        &mut m,
+        glob_cid,
+        fn_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        FrameAbi::for_static_arkts(true),
+        &ptys,
+    );
+    let entry = fb.entry_block();
+    let prot_non_throw_isinstance = fb.new_block();
+    let prot_pre_store_str = fb.new_block();
+    let prot_other_throw = fb.new_block();
+    let catch_blk = fb.new_block();
+
+    let p0 = fb.param(0).unwrap();
+    let s_init = fb.emit_val(Op::LoadConst(cid_init), str_ty.clone());
+    fb.branch(prot_non_throw_isinstance);
+
+    // Block in `region.protected` containing ONLY `StaticInstanceOf` + `CondBranch`
+    // (`may_throw == false` in IR, `X_CLASSDEF` in `ark_verifier`): must NOT be
+    // covered by lowered `TryBlock` spans.
+    fb.switch_to_block(prot_non_throw_isinstance);
+    let is_err = fb.emit_val(
+        Op::StaticInstanceOf {
+            val: s_init,
+            target: err_cid,
+        },
+        Ty::Static(StaticTy::U1),
+    );
+    let zero_u1 = fb.const_bool(false);
+    let cmp_is = fb.emit_val(
+        Op::StaticCompare {
+            op: StaticCmpOp::Ne,
+            ty: StaticCmpTy::I32,
+            lhs: is_err,
+            rhs: zero_u1,
+        },
+        Ty::Static(StaticTy::U1),
+    );
+    let _ = p0;
+    fb.cond_branch(cmp_is, prot_pre_store_str, prot_other_throw);
+
+    // Protected throwing block starting with `Op::LoadConst("reassigned")` (`LdaStr`)
+    // that feeds an `N21` `after_inst` write-through store into `catch_blk`'s `Phi`
+    // BEFORE `CallStatic(concat)`!
+    fb.switch_to_block(prot_pre_store_str);
+    let s_re = fb.emit_val(Op::LoadConst(cid_re), str_ty.clone());
+    let r1 = fb.emit_val(
+        Op::CallStatic {
+            callee: concat_fid,
+            args: Box::new([s_init, s_re]),
+        },
+        str_ty.clone(),
+    );
+    fb.ret(Some(r1));
+
+    fb.switch_to_block(prot_other_throw);
+    let r2 = fb.emit_val(
+        Op::CallStatic {
+            callee: concat_fid,
+            args: Box::new([s_init, s_init]),
+        },
+        str_ty.clone(),
+    );
+    fb.ret(Some(r2));
+
+    fb.switch_to_block(catch_blk);
+    let exc = fb.exception_param(err_ty);
+    fb.add_try_region(TryRegion {
+        protected: vec![prot_pre_store_str, prot_other_throw],
+        catches: vec![Catch {
+            handler: catch_blk,
+            exception: exc,
+            type_class: Some(err_cid),
+        }],
+    });
+    let e_pre = Edge {
+        from: prot_pre_store_str,
+        kind: EdgeKind::Exceptional,
+    };
+    let e_other = Edge {
+        from: prot_other_throw,
+        kind: EdgeKind::Exceptional,
+    };
+    let phi_log = fb.emit_phi_edges(vec![(e_pre, s_re), (e_other, s_init)], str_ty.clone());
+    let out = fb.emit_val(
+        Op::CallStatic {
+            callee: concat_fid,
+            args: Box::new([phi_log, s_init]),
+        },
+        str_ty.clone(),
+    );
+    let _ = entry;
+    fb.ret(Some(out));
+    let fn_fid = fb.finish();
+    // Include `prot_non_throw_isinstance` in `TryRegion::protected` without an
+    // `EdgeKind::Exceptional` edge (`verify_module` `X3`: non-throwing protected block).
+    m.functions[fn_fid.index()].try_regions[0]
+        .protected
+        .insert(0, prot_non_throw_isinstance);
+    m.functions[fn_fid.index()].modifiers = Modifiers::PUBLIC | Modifiers::STATIC;
+    m.functions[fn_fid.index()].sig = Some(Signature {
+        return_ty: Some(str_ty),
+        param_tys: ptys.to_vec(),
+    });
+
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify errors: {:?}", vr.errors);
+
+    let layout = lower_static_function(&m, fn_fid).expect("lower pre-store LdaStr try function");
+    assert!(!layout.try_blocks.is_empty());
+
+    let pc_covered = |pc: usize| -> bool {
+        layout.try_blocks.iter().any(|tb| {
+            let s = tb.start as usize;
+            let e = s + tb.len as usize;
+            (s..e).contains(&pc)
+        })
+    };
+
+    for (pc, bc) in layout.bytecodes.iter().enumerate() {
+        if matches!(bc, S::LdaStr(_) | S::Isinstance(_)) {
+            assert!(
+                !pc_covered(pc),
+                "pre-store/non-throwing verifier-sensitive op {bc:?} at pc {pc} must lie outside TryBlock ranges"
+            );
+        }
+    }
+
+    // Both protected `CallStatic` instructions (not the handler's `CallStatic`) must be covered.
+    let handler_pc = layout.block_offsets[catch_blk.index()].unwrap() as usize;
+    let protected_calls: Vec<usize> = layout
+        .bytecodes
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, bc)| (pc < handler_pc && matches!(bc, S::CallShort(..))).then_some(pc))
+        .collect();
+    assert_eq!(protected_calls.len(), 2);
+    for call_pc in protected_calls {
+        assert!(
+            pc_covered(call_pc),
+            "protected CallShort at pc {call_pc} must remain covered by TryBlock"
+        );
+    }
+
+    let file = lower_module(&m, Version::new(0, 1, 0, 7)).unwrap();
+    let bytes = encode(&file).unwrap();
+    let _ = roundtrip_rewrite_and_verify(&bytes);
+}
+
+#[test]
+fn checkcast_reloads_acc_across_join_branch_when_source_value_remains_live() {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let glob_sym = m.sym.intern("Lcom/example/ETSGLOBAL;");
+    let mut glob_cls = ClassData::new(glob_sym, glob_sym);
+    glob_cls.modifiers = Modifiers::PUBLIC;
+    glob_cls.source_lang = SourceLang::ArkTS;
+    glob_cls.role = ClassRole::Global;
+    let glob_cid = ClassId::new(0);
+    m.classes.push(glob_cls);
+
+    let my_sym = m.sym.intern("Lcom/example/MyType;");
+    let mut my_cls = ClassData::new(my_sym, my_sym);
+    my_cls.modifiers = Modifiers::PUBLIC;
+    my_cls.source_lang = SourceLang::ArkTS;
+    let x_sym = m.sym.intern("x");
+    my_cls.fields.push(FieldData {
+        name: x_sym,
+        modifiers: Modifiers::PUBLIC,
+        ty: Ty::Static(StaticTy::I32),
+        initial_value: None,
+        annotations: Vec::new(),
+    });
+    let my_cid = ClassId::new(1);
+    let x_fid = FieldId::new(0);
+    m.classes.push(my_cls);
+
+    let union_sym = m.sym.intern("{ULcom/example/MyType;,Lstd/core/Null;}");
+    let mut union_cls = ClassData::new(union_sym, union_sym);
+    union_cls.modifiers = Modifiers::EXTERNAL;
+    union_cls.source_lang = SourceLang::ArkTS;
+    let union_cid = ClassId::new(2);
+    m.classes.push(union_cls);
+
+    let union_ty = Ty::Static(StaticTy::Reference(union_cid));
+    let my_ty = Ty::Static(StaticTy::Reference(my_cid));
+
+    // `<ctor>(MyType)`
+    let ctor_sym = m.sym.intern("<ctor>");
+    let mut cb = FuncBuilder::in_class(
+        &mut m,
+        my_cid,
+        ctor_sym,
+        FunctionKind::Constructor,
+        Dialect::StaticArkTS,
+        FrameAbi::for_static_arkts(false),
+        std::slice::from_ref(&my_ty),
+    );
+    cb.ret(None);
+    let ctor_fid = cb.finish();
+    m.functions[ctor_fid.index()].modifiers = Modifiers::PUBLIC;
+    m.functions[ctor_fid.index()].sig = Some(Signature {
+        return_ty: Some(Ty::Static(StaticTy::Void)),
+        param_tys: vec![my_ty.clone()],
+    });
+
+    // `foo1(a0: {UMyType, Null}): i32` mirroring `DefaultParam_3::foo1`:
+    // join(`NewObject(MyType)`, `a0`) -> `jne.obj ets.nullvalue` ->
+    // `CheckCast(val: phi, MyType, non_null: true)` (result unused) -> `LoadField(obj: phi, MyType.x)`!
+    let fn_sym = m.sym.intern("foo1");
+    let ptys = [union_ty.clone()];
+    let mut fb = FuncBuilder::in_class(
+        &mut m,
+        glob_cid,
+        fn_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        FrameAbi::for_static_arkts(true),
+        &ptys,
+    );
+    let entry = fb.entry_block();
+    let default_blk = fb.new_block();
+    let pass_blk = fb.new_block();
+    let join_blk = fb.new_block();
+    let ret_neg_blk = fb.new_block();
+    let cast_blk = fb.new_block();
+
+    let a0 = fb.param(0).unwrap();
+    let null_c = fb.const_null();
+    let is_present = fb.emit_val(
+        Op::StaticCompare {
+            op: StaticCmpOp::Ne,
+            ty: StaticCmpTy::Ref,
+            lhs: a0,
+            rhs: null_c,
+        },
+        Ty::Static(StaticTy::U1),
+    );
+    fb.cond_branch(is_present, pass_blk, default_blk);
+
+    fb.switch_to_block(default_blk);
+    let fresh = fb.emit_val(Op::NewObject { class: my_cid }, my_ty.clone());
+    let _ = fb.emit_val(
+        Op::CallStatic {
+            callee: ctor_fid,
+            args: Box::new([fresh]),
+        },
+        Ty::Static(StaticTy::Void),
+    );
+    fb.branch(join_blk);
+
+    fb.switch_to_block(pass_blk);
+    fb.branch(join_blk);
+
+    fb.switch_to_block(join_blk);
+    let phi_val = fb.emit_phi(vec![(default_blk, fresh), (pass_blk, a0)], union_ty);
+    let ets_null = fb.emit_val(Op::EtsNullValue, Ty::Any);
+    let not_ets_null = fb.emit_val(
+        Op::StaticCompare {
+            op: StaticCmpOp::Ne,
+            ty: StaticCmpTy::Ref,
+            lhs: phi_val,
+            rhs: ets_null,
+        },
+        Ty::Static(StaticTy::U1),
+    );
+    fb.cond_branch(not_ets_null, cast_blk, ret_neg_blk);
+
+    fb.switch_to_block(ret_neg_blk);
+    let neg1 = fb.const_i32(-1);
+    fb.ret(Some(neg1));
+
+    fb.switch_to_block(cast_blk);
+    let _unused_cast = fb.emit_val(
+        Op::CheckCast {
+            val: phi_val,
+            target: my_cid,
+            non_null: true,
+        },
+        my_ty,
+    );
+    let field_x = fb.emit_val(
+        Op::LoadField {
+            obj: phi_val,
+            class: my_cid,
+            field: x_fid,
+        },
+        Ty::Static(StaticTy::I32),
+    );
+    let _ = entry;
+    fb.ret(Some(field_x));
+    let foo1_fid = fb.finish();
+    m.functions[foo1_fid.index()].modifiers = Modifiers::PUBLIC | Modifiers::STATIC;
+    m.functions[foo1_fid.index()].sig = Some(Signature {
+        return_ty: Some(Ty::Static(StaticTy::I32)),
+        param_tys: ptys.to_vec(),
+    });
+
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify errors: {:?}", vr.errors);
+
+    let layout = lower_static_function(&m, foo1_fid).expect("lower foo1 union checkcast");
+    let cast_start = layout.block_offsets[cast_blk.index()].expect("cast_blk offset") as usize;
+    assert!(
+        matches!(layout.bytecodes[cast_start], S::LdaObj(_))
+            && matches!(layout.bytecodes[cast_start + 1], S::CheckcastNonnull(_)),
+        "cast_blk must reload phi register via LdaObj immediately before CheckcastNonnull so ark_verifier narrows the register Origin, got {:?}",
+        &layout.bytecodes[cast_start..=cast_start + 1]
+    );
+    if let (S::LdaObj(r_lda), S::Ldobj(r_ldobj, _)) = (
+        &layout.bytecodes[cast_start],
+        &layout.bytecodes[cast_start + 2],
+    ) {
+        assert_eq!(
+            r_lda, r_ldobj,
+            "LdaObj before CheckcastNonnull must target the exact register read by Ldobj"
+        );
+    } else {
+        panic!(
+            "expected [LdaObj, CheckcastNonnull, Ldobj], got {:?}",
+            &layout.bytecodes[cast_start..=cast_start + 2]
+        );
+    }
+
+    let file = lower_module(&m, Version::new(0, 1, 0, 7)).unwrap();
+    let bytes = encode(&file).unwrap();
+    let _ = roundtrip_rewrite_and_verify(&bytes);
+}
