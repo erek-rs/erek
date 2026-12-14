@@ -56,7 +56,7 @@
 //!   (`#100`), followed by dead-island pruning of unreachable blocks and
 //!   completely unreachable try regions (`N18`).
 //! - **Opcode coverage** — every modern (`9.0.0.0`..`24.0.0.0`) and legacy
-//!   (`0.0.0.2`) bytecode opcode maps into the 97-op IR taxonomy (normalizing
+//!   (`0.0.0.2`) bytecode opcode maps into the 125-op IR taxonomy (normalizing
 //!   Panda `vreg OP acc` to canonical `lhs OP rhs` and attaching
 //!   [`erek_ir::EnvBase::Current`] to lexical-scope ops; see `translate.rs`).
 //!

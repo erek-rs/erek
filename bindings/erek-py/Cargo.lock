@@ -21,6 +21,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "cc"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -65,7 +75,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erek"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-abc",
  "erek-abc-ir",
@@ -87,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "erek-abc"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "bitflags",
  "hashbrown",
@@ -96,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "erek-abc-ir"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-abc",
  "erek-ir",
@@ -107,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "erek-analysis"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-ir",
  "hashbrown",
@@ -115,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "erek-decompile"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-ir",
  "rayon",
@@ -123,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "erek-hbc"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "bitflags",
  "thiserror",
@@ -131,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "erek-hbc-ir"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-hbc",
  "erek-ir",
@@ -141,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "erek-ir"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "hashbrown",
  "thiserror",
@@ -149,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "erek-model-ohos"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-analysis",
  "erek-decompile",
@@ -160,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "erek-model-rn"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-analysis",
  "erek-decompile",
@@ -170,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "erek-opt"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-ir",
  "libm",
@@ -178,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "erek-pkg"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "thiserror",
@@ -186,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "erek-py"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek",
  "pyo3",
@@ -194,11 +204,17 @@ dependencies = [
 
 [[package]]
 name = "erek-taint"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "erek-analysis",
  "erek-ir",
 ]
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "hashbrown"
@@ -319,6 +335,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99636d423fa2ca130fa5acde3059308006d46f98caac629418e53f7ebb1e9999"
 dependencies = [
  "once_cell",
+ "python3-dll-a",
  "target-lexicon",
 ]
 
@@ -355,6 +372,15 @@ dependencies = [
  "pyo3-build-config",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "python3-dll-a"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d80ba7540edb18890d444c5aa8e1f1f99b1bdf26fb26ae383135325f4a36042b"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -443,6 +469,12 @@ checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
 ]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "syn"

@@ -1,7 +1,7 @@
 [package]
 name = "erek-py"
 description = "Python (PyO3 abi3) bindings for EREK"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ name = "erek"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39", "generate-import-lib"] }
 erek = { path = "../../erek" }
 
 [lints.rust]

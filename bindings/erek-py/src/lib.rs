@@ -833,7 +833,11 @@ fn rewrite_bytes<'py>(
 /// Native Rust extension module for `erek`.
 #[pymodule]
 fn erek(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", "0.1.0a1")?;
+    let pep440_version = env!("CARGO_PKG_VERSION")
+        .replace("-alpha.", "a")
+        .replace("-beta.", "b")
+        .replace("-rc.", "rc");
+    m.add("__version__", pep440_version)?;
     m.add_function(wrap_pyfunction!(classify_payload, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_zip_entries, m)?)?;
     m.add_function(wrap_pyfunction!(extract_abc_modules, m)?)?;

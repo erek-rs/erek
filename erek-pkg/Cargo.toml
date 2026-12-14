@@ -1,11 +1,11 @@
 [package]
 name = "erek-pkg"
 description = "In-memory multi-platform application container unpacker and bytecode magic sniffer (HAP/APP/APK/AAB/IPA)"
-edition = "2024"
-rust-version = "1.88"
-version = "0.1.0-alpha.1"
-license = "Apache-2.0"
-repository = "https://github.com/erek-rs/erek"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["harmonyos", "hermes", "apk", "abc", "hbc"]
 categories = ["parser-implementations"]

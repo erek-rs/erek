@@ -16,7 +16,7 @@ Local and cloud developer machines **never** require or invoke Docker / OrbStack
 | **Full (L1)** | `./scripts/test-local.sh full` | `fmt`, `clippy --all-targets`, `--no-default-features`, `cargo doc -D warnings`, `vendor-gen.py verify` (incl. Hermes ISA codegen check, pure Python, zero Ruby), and all synthetic L1 workspace tests (`< 10s`) |
 | **Oracle (`.abc`)** | `./scripts/test-local.sh oracle` | Optional C++17 differential reader/writer/ISA oracle workspace (`oracles/abc-cpp`) + `7,435`-fixture corpus-wide C++ validation |
 | **Oracle (`.hbc`)** | `./scripts/test-local.sh hbc-oracle` | Unified `tests/hbc-pipeline` against host-native Hermes CLI (`v84`/`v89`/`v96`/`v98`/`v99` `hermesc`, `hermes`, `hbcdump`): `hermes_file_oracle`, `hermes_lift_oracle`, `hermes_lower_oracle`, `6,833`-row `hbc_dream_gate`, and `hbc_v99_rewrite_vm_gate` (`7,706` `.hbc` fixtures, zero Docker) |
-| **Oracle (`static_core`)** | `./scripts/test-local.sh static-oracle` | Isolated `tests/static-pipeline` against host-native OpenHarmony `static_core` `0.1.0.7` CLI (`ets2panda`, `ark`, `ark_disasm`, `ark_verifier` + `etsstdlib.abc`): `static_corpus_offline_gate`, `static_dream_gate`, and `static_hybrid_hap_taint_gate` (`#69`, zero Docker; `.github/workflows/static-core-oracle.yml`) |
+| **Oracle (`static_core`)** | `./scripts/test-local.sh static-oracle` | Isolated `tests/static-pipeline` against host-native OpenHarmony `static_core` `0.1.0.7` CLI (`ets2panda`, `ark`, `ark_disasm`, `ark_verifier` + `etsstdlib.abc`): `static_corpus_offline_gate`, `static_dream_gate`, `static_asm_gate`, `static_rewrite_gate` (incl. `11,470`-fn `etsstdlib.abc` rewrite & VM boot), and `static_hybrid_hap_taint_gate` (`#69`, `#137`, zero Docker; `.github/workflows/static-core-oracle.yml`) |
 | **Corpus (L2)** | `./scripts/test-local.sh corpus` | Host-native `#[ignore]` corpus suites (`file-isa`, `hap-file`, fused `lift-analysis`, `lift-taint`, `merge-abc`, `lift-lower`, `lift-decompile` incl. `wild_gate_offline`, and `hbc-pipeline` offline gates) |
 | **All** | `./scripts/test-local.sh all` | `full` + `corpus` |
 
@@ -66,3 +66,13 @@ All CI triggers are 100% automatic (`pull_request`, `push` to `main`, daily `sch
 ## 4. Self-Cleaning Divergence Ledgers
 
 The JSON ledgers in `scripts/` (`pandasm-dis-divergences.json`, `pandasm-asm-divergences.json`, `test262-vm-divergences.json`, `dream-gate-divergences.json`, `test262-dream-divergences.json`, `wild-dream-divergences.json`, `hbc-dream-divergences.json`, `static-dream-divergences.json`) fail CI in **both** directions: regressions fail as undocumented divergences, and fixed entries fail as stale rows until deleted.
+
+---
+
+## 5. Automated Cross-Platform Release Pipeline (`.github/workflows/release.yml`)
+
+Tag pushes matching `v*` (plus manual dry-run `workflow_dispatch`) trigger `.github/workflows/release.yml`:
+1. **`verify-version`**: Enforces exact version agreement across the Git tag (`vX.Y.Z`), `[workspace.package].version` + `[workspace.dependencies]` in `Cargo.toml`, `bindings/erek-py/Cargo.toml`, `bindings/erek-py/pyproject.toml`, and `oracles/abc-cpp/Cargo.toml`, verifies `vendor-gen.py verify`, and checks `cargo package --locked --no-verify` across all 13 publishable library crates.
+2. **`cli-dist`**: Builds native `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`, `mimalloc`) `erek` binaries across 6 targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), smoke-tests `erek --version`, and packages `.tar.gz` / `.zip` distribution archives bundling `LICENSE` and `README.md`.
+3. **`python-wheels`**: Builds and smoke-tests `bindings/erek-py` PyO3 `abi3-py39` wheels across Linux (`manylinux` `x86_64` & `aarch64`), macOS (`x86_64` & `aarch64`), and Windows (`x64` & `arm64`).
+4. **`github-release`**: Computes `SHA256SUMS.txt` over all CLI archives and Python wheels, uploads the consolidated release bundle, and on `refs/tags/v*` publishes the GitHub Release with generated release notes (`prerelease` auto-detected for `-*` pre-release tags; `permissions: contents: write` scoped strictly to the final release job; `crates.io` and `PyPI` registry uploads remain explicit maintainer-gated actions outside this workflow).

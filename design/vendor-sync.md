@@ -50,4 +50,4 @@ python3 scripts/vendor-gen.py verify
 2. Compile and run `./scripts/test-local.sh all`:
    - Any upstream C++ enum discriminant or `AccessFlags` bit shift fails at compile time via `vendor/generated/file_bridge_enum_checks.h`.
    - Any new `isa.yaml` opcode surfaces as a compile-time non-exhaustive `Bytecode` match in `erek-abc` / `erek-abc-ir`—audit its runtime semantics in `arkcompiler_ets_runtime` before mapping it into `erek-ir` (`ADR-06`, `ADR-07`).
-3. Push and verify all `23` CI jobs (including cross-OS, 32-bit, ASan, `pandasm` byte-identity, `hbc-oracle`, and VM oracles).
+3. Push and verify all `24` CI jobs + `Static Core Oracle` (including cross-OS, 32-bit, ASan/TSan, `pandasm` byte-identity, `hbc-oracle`, `static-core-oracle`, and VM oracles).

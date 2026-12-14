@@ -12,7 +12,7 @@ Pure-Rust, in-memory unpacker and magic-byte payload sniffer for multi-platform 
 `erek-pkg` sits at the container ingress edge of the `erek` workspace (`ADR-26` §3), turning raw application package bytes (`&[u8]`) into magic-verified `.abc` / `.hbc` payloads and manifest summaries without touching the filesystem or invoking C/C++ code.
 
 - **Zero-C, zero-`serde`, pure-Rust footprint**: runtime dependencies are strictly [`miniz_oxide`](https://crates.io/crates/miniz_oxide) (raw DEFLATE inflation) and [`thiserror`](https://crates.io/crates/thiserror), with `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `clippy::unwrap_used` denied in library code.
-- **Strict upward-free layering**: `erek-pkg` has zero workspace dependencies across both runtime and test targets (`erek-abc-*`, `erek-hbc-*`, `erek-ir`, and all analysis crates are strictly above it).
+- **Strict upward-free layering**: `erek-pkg` has zero workspace dependencies across both runtime and test targets (`erek-abc`, `erek-hbc`, `erek-ir`, and all analysis crates are strictly above it).
 - **Magic-byte truth (`ADR-26` §3)**: `detect_bytecode_kind`, `classify_payload`, and `pkg_modules` classify ArkCompiler `.abc` (`PANDA\0\0\0`) and Meta Hermes `.hbc` (`0x1F1903C103BC1FC6` / `~MAGIC` delta) strictly from header magic bytes rather than trusting `.bundle`, `.jsbundle`, `.js`, `.hbc`, or `.abc` suffixes, skipping plain UTF-8 JavaScript source bundles cleanly.
 - **Unpack-only in-memory boundary**: callers pass `&[u8]` and receive `PkgModule<'_>` (or OpenHarmony-only `AbcModule<'_>`) payloads with `EntryData::Borrowed(&[u8])` for top-level `STORED` entries and `EntryData::Owned(Arc<[u8]>)` for `DEFLATE` or nested `.app` entries, sharing container-level manifests in `O(1)` across multi-module containers.
 
@@ -89,7 +89,7 @@ Run the crate unit, synthetic multi-platform container, magic, manifest, and adv
 ./scripts/run-capped.sh bash -c 'RUSTDOCFLAGS="-D warnings" cargo doc -p erek-pkg --no-deps'
 ```
 
-To run the 156-package wild `.hap` corpus gate end-to-end (`erek-pkg` unpack + `erek-abc-file` decode + rewrite in root `tests/hap-file`):
+To run the 156-package wild `.hap` corpus gate end-to-end (`erek-pkg` unpack + `erek-abc` decode + rewrite in root `tests/hap-file`):
 
 ```sh
 ./scripts/run-capped.sh cargo test -p erek-workspace --test hap-file --release -- --ignored --nocapture
