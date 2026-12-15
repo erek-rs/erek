@@ -2709,14 +2709,19 @@ impl StaticPaParser {
         // 5a. Ensure any undeclared method/field referenced in bytecode, `.array`,
         //     or annotations is auto-registered on its external (or declared) owner
         //     class BEFORE freezing dense `MethodIdx` and `FieldIdx` tables!
-        let mut all_method_refs: Vec<(Vec<u8>, bool, bool, bool, usize)> = Vec::new();
-        let mut all_field_refs: Vec<(StringId, StringId, StaticBytecodeFieldWidth, bool, usize)> =
-            Vec::new();
+        let mut all_method_refs: Vec<PendingMethodRef> = Vec::new();
+        let mut all_field_refs: Vec<PendingFieldRef> = Vec::new();
 
         for la in &self.literal_arrays {
             for item in &la.items {
                 if let StagedLitItem::MethodRef { sig, line, .. } = item {
-                    all_method_refs.push((sig.clone(), false, false, false, *line));
+                    all_method_refs.push(PendingMethodRef {
+                        sig: sig.clone(),
+                        has_static_mod: false,
+                        is_initobj: false,
+                        is_virt: false,
+                        line: *line,
+                    });
                 }
             }
         }
@@ -2750,13 +2755,13 @@ impl StaticPaParser {
                                     line,
                                 },
                             ) => {
-                                all_method_refs.push((
-                                    sig.clone(),
-                                    *has_static_mod,
-                                    *is_initobj,
-                                    *is_virt,
-                                    *line,
-                                ));
+                                all_method_refs.push(PendingMethodRef {
+                                    sig: sig.clone(),
+                                    has_static_mod: *has_static_mod,
+                                    is_initobj: *is_initobj,
+                                    is_virt: *is_virt,
+                                    line: *line,
+                                });
                             }
                             (
                                 StaticEntityKind::FieldId,
@@ -2768,13 +2773,13 @@ impl StaticPaParser {
                                 },
                             ) => {
                                 let (width, _) = classify_field_opcode(insn_bc);
-                                all_field_refs.push((
-                                    *owner_desc,
-                                    *field_name,
+                                all_field_refs.push(PendingFieldRef {
+                                    owner_desc: *owner_desc,
+                                    field_name: *field_name,
                                     width,
-                                    *is_static_op,
-                                    *line,
-                                ));
+                                    is_static_op: *is_static_op,
+                                    line: *line,
+                                });
                             }
                             _ => {}
                         }
@@ -2783,21 +2788,21 @@ impl StaticPaParser {
             }
             for (full_enum, line) in enum_refs {
                 let (owner_desc, fname) = self.split_field_operand(&full_enum, line)?;
-                all_field_refs.push((
+                all_field_refs.push(PendingFieldRef {
                     owner_desc,
-                    fname,
-                    StaticBytecodeFieldWidth::Obj(owner_desc),
-                    true,
+                    field_name: fname,
+                    width: StaticBytecodeFieldWidth::Obj(owner_desc),
+                    is_static_op: true,
                     line,
-                ));
+                });
             }
         }
 
-        for (owner_desc, field_name, width, is_static_op, line) in all_field_refs {
-            self.ensure_field_exists(owner_desc, field_name, width, is_static_op, line)?;
+        for r in all_field_refs {
+            self.ensure_field_exists(r.owner_desc, r.field_name, r.width, r.is_static_op, r.line)?;
         }
-        for (sig, has_static_mod, is_initobj, is_virt, line) in all_method_refs {
-            self.ensure_method_exists(&sig, has_static_mod, is_initobj, is_virt, line)?;
+        for r in all_method_refs {
+            self.ensure_method_exists(&r.sig, r.has_static_mod, r.is_initobj, r.is_virt, r.line)?;
         }
 
         // 5b. Assign dense `LiteralArrayIdx` slots preserving explicit `array_<idx>` numbers!
@@ -2874,7 +2879,7 @@ impl StaticPaParser {
             .map_or(0, |m| (m as usize) + 1);
         let mut out_lits = vec![LiteralArray::new(Vec::new()); total_lits];
         let mut inline_slots: Vec<u32> = Vec::new();
-        let mut pending_hex_lit_refs: Vec<(usize, usize, u32, usize)> = Vec::new();
+        let mut pending_hex_lit_refs: Vec<PendingHexLitRef> = Vec::new();
         let staged_lits = std::mem::take(&mut self.literal_arrays);
         for (la, slot_u32) in staged_lits.into_iter().zip(assigned_indices) {
             if la.key.starts_with(b"__inline_field_arr_") {
@@ -2890,7 +2895,12 @@ impl StaticPaParser {
                         } else if let Some(hex_off) = parse_hex_u32_lit_offset(&key) {
                             let val_pos = vals.len();
                             vals.push(LiteralValue::Integer(0));
-                            pending_hex_lit_refs.push((slot_u32 as usize, val_pos, hex_off, line));
+                            pending_hex_lit_refs.push(PendingHexLitRef {
+                                parent_slot: slot_u32 as usize,
+                                value_pos: val_pos,
+                                hex_offset: hex_off,
+                                line,
+                            });
                         } else {
                             return Err(ParseError {
                                 line,
@@ -3406,16 +3416,16 @@ impl StaticPaParser {
         out_lits: &mut [LiteralArray],
         explicit_bound: usize,
         inline_slots: &[u32],
-        pending_hex_lit_refs: &[(usize, usize, u32, usize)],
+        pending_hex_lit_refs: &[PendingHexLitRef],
         lit_key_to_idx: &mut HashMap<Vec<u8>, LiteralArrayIdx>,
         async_ann_pair: Option<(StringId, StringId)>,
     ) -> Result<(), ParseError> {
         let bound = explicit_bound.min(out_lits.len());
         if bound == 0 {
-            let &(_, _, hex_off, line) = &pending_hex_lit_refs[0];
+            let first = pending_hex_lit_refs[0];
             return Err(ParseError {
-                line,
-                message: format!("undefined literal array `0x{hex_off:x}`"),
+                line: first.line,
+                message: format!("undefined literal array `0x{:x}`", first.hex_offset),
             });
         }
 
@@ -3436,12 +3446,13 @@ impl StaticPaParser {
             async_ann_pair,
         ) && pending_hex_lit_refs
             .iter()
-            .all(|&(_, _, hex_off, _)| builder_map.contains_key(&hex_off))
+            .all(|r| builder_map.contains_key(&r.hex_offset))
         {
-            for &(p_slot, val_pos, hex_off, _) in pending_hex_lit_refs {
-                let target_idx = builder_map[&hex_off];
-                out_lits[p_slot].values[val_pos] = LiteralValue::LiteralArray(target_idx);
-                lit_key_to_idx.insert(format!("0x{hex_off:x}").into_bytes(), target_idx);
+            for &r in pending_hex_lit_refs {
+                let target_idx = builder_map[&r.hex_offset];
+                out_lits[r.parent_slot].values[r.value_pos] =
+                    LiteralValue::LiteralArray(target_idx);
+                lit_key_to_idx.insert(format!("0x{:x}", r.hex_offset).into_bytes(), target_idx);
             }
             return Ok(());
         }
@@ -3452,11 +3463,12 @@ impl StaticPaParser {
         //    distinct child offsets and every child offset matches the exact
         //    contiguous post-order unaligned `wire_lens` delta from `p_slot - 1`.
         let mut refs_by_parent: BTreeMap<usize, Vec<(usize, u32, usize)>> = BTreeMap::new();
-        for &(p_slot, val_pos, hex_off, line) in pending_hex_lit_refs {
-            refs_by_parent
-                .entry(p_slot)
-                .or_default()
-                .push((val_pos, hex_off, line));
+        for &r in pending_hex_lit_refs {
+            refs_by_parent.entry(r.parent_slot).or_default().push((
+                r.value_pos,
+                r.hex_offset,
+                r.line,
+            ));
         }
 
         // `subtree_start[j]` records the earliest literal-array index in `array_j`'s
@@ -3817,7 +3829,9 @@ impl StaticPaParser {
                 let Some(sbody) = &mth.body else {
                     continue;
                 };
-                let (code_bytes, insn_offsets) = crate::isa::encode_static(&sbody.insns).ok()?;
+                let encoded = crate::isa::encode_static(&sbody.insns).ok()?;
+                let code_bytes = encoded.code;
+                let insn_offsets = encoded.inst_offsets;
                 let code_len = code_bytes.len() as u32;
                 let hdr_bytes = uleb128_wire_len(sbody.num_vregs)
                     + uleb128_wire_len(sbody.num_args)
@@ -4946,9 +4960,33 @@ fn find_entity_insns<'a>(
     out
 }
 
+struct PendingMethodRef {
+    sig: Vec<u8>,
+    has_static_mod: bool,
+    is_initobj: bool,
+    is_virt: bool,
+    line: usize,
+}
+
+struct PendingFieldRef {
+    owner_desc: StringId,
+    field_name: StringId,
+    width: StaticBytecodeFieldWidth,
+    is_static_op: bool,
+    line: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PendingHexLitRef {
+    parent_slot: usize,
+    value_pos: usize,
+    hex_offset: u32,
+    line: usize,
+}
+
 fn collect_ann_refs(
     group: &StagedAnnGroup,
-    method_refs: &mut Vec<(Vec<u8>, bool, bool, bool, usize)>,
+    method_refs: &mut Vec<PendingMethodRef>,
     enum_refs: &mut Vec<(Vec<u8>, usize)>,
 ) {
     for node in &group.nodes {
@@ -4959,7 +4997,13 @@ fn collect_ann_refs(
                     has_static_mod,
                     line,
                 }) => {
-                    method_refs.push((sig.clone(), *has_static_mod, false, false, *line));
+                    method_refs.push(PendingMethodRef {
+                        sig: sig.clone(),
+                        has_static_mod: *has_static_mod,
+                        is_initobj: false,
+                        is_virt: false,
+                        line: *line,
+                    });
                 }
                 StagedAnnVal::Scalar(StagedAnnScalar::EnumField { full_field, line }) => {
                     enum_refs.push((full_field.clone(), *line));
@@ -4972,13 +5016,13 @@ fn collect_ann_refs(
                                 has_static_mod,
                                 line,
                             } => {
-                                method_refs.push((
-                                    sig.clone(),
-                                    *has_static_mod,
-                                    false,
-                                    false,
-                                    *line,
-                                ));
+                                method_refs.push(PendingMethodRef {
+                                    sig: sig.clone(),
+                                    has_static_mod: *has_static_mod,
+                                    is_initobj: false,
+                                    is_virt: false,
+                                    line: *line,
+                                });
                             }
                             StagedAnnScalar::EnumField { full_field, line } => {
                                 enum_refs.push((full_field.clone(), *line));

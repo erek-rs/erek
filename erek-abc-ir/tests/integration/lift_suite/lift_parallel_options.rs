@@ -10,10 +10,9 @@
 
 use std::sync::Arc;
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
-use erek_abc::{
-    AccessFlags, Builder, CatchBlockDef, CodeEntity, MethodCode, Type, decode, decode_lazy,
-};
+use erek_abc::builder::{CatchBlockDef, CodeEntity};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, MethodCode, Type, decode, decode_lazy};
 use erek_abc_ir::lift::{LiftError, LiftOptions, lift_file, lift_file_with_options};
 use erek_ir::{modules_structurally_eq, verify_module};
 
@@ -69,7 +68,10 @@ fn build_large_multiclass_abc() -> Vec<u8> {
             body_insns.push(Bytecode::Lda(Reg(2)));
             body_insns.push(Bytecode::Return);
 
-            let (encoded, offsets) = encode_bytecodes(&body_insns).unwrap();
+            let EncodedCode {
+                code: encoded,
+                inst_offsets: offsets,
+            } = encode_bytecodes(&body_insns).unwrap();
             let code_h = b.create_code(&encoded, 4, 5);
             let catch_type = if (cls_idx + m_idx) % 2 == 0 {
                 Some(foreign_err_a)

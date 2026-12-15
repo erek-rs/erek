@@ -8,10 +8,15 @@
 
 use erek_abc::isa::{Bytecode, EntityId, Imm};
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, CatchBlock, CatchBlockDef,
-    CodeEntity, ColumnEntry, Dialect, EncodeOptions, Error, FileType, LineEntry, LiteralArray,
-    LiteralValue, LocalVarInfo, MethodDebugInfo, SourceLang, Type, Version, decode, encode,
-    encode_with_options, inspect_summary, pandasm,
+    AccessFlags, Builder, CatchBlock, Dialect, EncodeOptions, Error, FileType, LiteralArray,
+    LiteralValue, SourceLang, Type, Version,
+    builder::{CatchBlockDef, CodeEntity},
+    decode, encode, encode_with_options, inspect_summary,
+    model::{
+        Annotation, AnnotationElem, AnnotationValue, ColumnEntry, LineEntry, LocalVarInfo,
+        MethodDebugInfo,
+    },
+    pandasm,
 };
 
 // ---------------------------------------------------------------------------
@@ -29,7 +34,10 @@ fn r1_h1_debug_line_column_and_local_tables_roundtrip_exact() {
     // 300 1-byte `nop` instructions + `returnundefined` so PC deltas > 255 are exercised.
     let mut insns = vec![Bytecode::Nop; 300];
     insns.push(Bytecode::Returnundefined);
-    let (code, _) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let m = b.class_add_method(
         cls,
         "func_main_0",
@@ -188,8 +196,10 @@ fn d3_astral_emoji_cesu8_wire_format_and_roundtrip_across_all_surfaces() {
     b.literal_array_add_string(la, str_norm);
     b.literal_array_add_string(la, str_lone);
 
-    let (code, offsets) =
-        erek_abc::isa::encode(&[Bytecode::LdaStr(EntityId(0)), Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[Bytecode::LdaStr(EntityId(0)), Bytecode::Returnundefined]).unwrap();
     let proto = b.create_proto(Type::Tagged, &[]);
     let m = b.class_add_method(
         cls,
@@ -254,9 +264,11 @@ fn d3_astral_emoji_cesu8_wire_format_and_roundtrip_across_all_surfaces() {
 #[test]
 fn r1_h6_mid_instruction_and_oob_try_catch_spans_rejected() {
     // `ldai 0x12345678` is 5 bytes (offsets 0..5), `returnundefined` is 1 byte (offset 5..6).
-    let (code, _) =
-        erek_abc::isa::encode(&[Bytecode::Ldai(Imm(0x1234_5678)), Bytecode::Returnundefined])
-            .unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[Bytecode::Ldai(Imm(0x1234_5678)), Bytecode::Returnundefined])
+        .unwrap();
     assert_eq!(code.len(), 6);
 
     // 1. Mid-instruction `start_pc = 2` in binary `.abc` must fail both `decode` and `inspect_summary`.
@@ -579,9 +591,9 @@ fn d4_and_d6_encode_options_and_dialect_gating() {
 fn r3_d2_offsetless_semantic_handles_disambiguate_same_named_entities() {
     use erek_abc::isa::{EntityId, EntityKind, Imm, insn};
     use erek_abc::{
-        Annotations, Class, EntityRef, Field, FieldIdx, FieldValue, File, LiteralArrayIdx, Method,
-        MethodBody, MethodHandleType, MethodIdx, ParamAnnotations, ResolvedMethodHandle,
-        StringPool,
+        Class, EntityRef, Field, FieldIdx, FieldValue, File, LiteralArrayIdx, Method, MethodBody,
+        MethodIdx, StringPool,
+        model::{Annotations, MethodHandleType, ParamAnnotations, ResolvedMethodHandle},
     };
     use std::collections::BTreeMap;
 
@@ -591,7 +603,7 @@ fn r3_d2_offsetless_semantic_handles_disambiguate_same_named_entities() {
     let err_desc = strings.get_or_intern("LError;");
     let dup_method_name = strings.get_or_intern("dup");
     let dup_field_name = strings.get_or_intern("val");
-    let scope_field_name = strings.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
+    let scope_field_name = strings.get_or_intern(erek_abc::model::SCOPE_NAMES_FIELD);
     let hello_sid = strings.get_or_intern("offsetless_hello");
     let scope_sid = strings.get_or_intern("Scope0");
     let ann_desc = strings.get_or_intern("LAnno;");
@@ -789,7 +801,7 @@ fn r3_d2_offsetless_semantic_handles_disambiguate_same_named_entities() {
         panic!("expected EntityRef::Method");
     };
     assert_eq!(
-        decoded.method_by_idx(resolved_midx).unwrap().2.offset,
+        decoded.method_by_idx(resolved_midx).unwrap().method.offset,
         b_dup_off,
         "MethodIdx(1) must bind to LB;::dup, not LA;::dup"
     );

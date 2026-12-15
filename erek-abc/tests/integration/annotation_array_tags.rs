@@ -5,8 +5,10 @@
 //! element is 4 bytes wide.
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, EncodeOptions,
-    Error, SourceLang, Type, decode, decode_lazy, encode, encode_with_options, inspect_summary,
+    AccessFlags, Builder, EncodeOptions, Error, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode, decode_lazy, encode, encode_with_options, inspect_summary,
+    model::AnnotationValue,
 };
 
 fn build_with_array_annotation() -> Vec<u8> {

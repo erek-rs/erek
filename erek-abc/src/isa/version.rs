@@ -1,9 +1,26 @@
 use std::fmt;
+use std::str::FromStr;
 
 use super::generated::{
     API_12, API_12_SUB_QUALIFIERS, API_12_SUB_VERSION, API_VERSION_MAP, CURRENT_VERSION,
     INCOMPATIBLE_VERSIONS, MIN_VERSION,
 };
+
+/// Error returned when parsing a [`Version`] from a `major.minor.patch.build` string.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ParseVersionError {
+    /// Input does not consist of exactly four dot-separated components.
+    #[error("expected four dot-separated numbers, got {0:?}")]
+    InvalidFormat(String),
+    /// A dot-separated component does not consist strictly of ASCII decimal
+    /// digits encoding an unsigned 8-bit integer (`0..=255`; leading `+` signs
+    /// are rejected).
+    #[error("{part:?} is not a number in 0..=255")]
+    InvalidComponent {
+        /// Offending component substring.
+        part: String,
+    },
+}
 
 /// `.abc` file format version (`major.minor.patch.build`).
 ///
@@ -190,9 +207,88 @@ impl From<Version> for [u8; 4] {
     }
 }
 
+/// Parse a `major.minor.patch.build` version tuple where each of the four
+/// dot-separated components consists strictly of ASCII decimal digits (`0..=255`;
+/// leading `+` signs are rejected).
+impl FromStr for Version {
+    type Err = ParseVersionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut iter = s.split('.');
+        let (Some(p0), Some(p1), Some(p2), Some(p3), None) = (
+            iter.next(),
+            iter.next(),
+            iter.next(),
+            iter.next(),
+            iter.next(),
+        ) else {
+            return Err(ParseVersionError::InvalidFormat(s.to_owned()));
+        };
+        let mut bytes = [0u8; 4];
+        for (slot, part) in bytes.iter_mut().zip([p0, p1, p2, p3]) {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseVersionError::InvalidComponent {
+                    part: part.to_owned(),
+                });
+            }
+            *slot = part
+                .parse::<u8>()
+                .map_err(|_| ParseVersionError::InvalidComponent {
+                    part: part.to_owned(),
+                })?;
+        }
+        Ok(Self::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_str_valid_versions() {
+        assert_eq!("24.0.0.0".parse::<Version>(), Ok(Version::new(24, 0, 0, 0)));
+        assert_eq!("0.1.0.7".parse::<Version>(), Ok(Version::new(0, 1, 0, 7)));
+        assert_eq!("12.0.6.0".parse::<Version>(), Ok(Version::new(12, 0, 6, 0)));
+        assert_eq!(
+            "255.255.255.255".parse::<Version>(),
+            Ok(Version::new(255, 255, 255, 255))
+        );
+    }
+
+    #[test]
+    fn from_str_invalid_versions() {
+        assert_eq!(
+            "24.0.0".parse::<Version>(),
+            Err(ParseVersionError::InvalidFormat("24.0.0".into()))
+        );
+        assert_eq!(
+            "1.2.3.4.5".parse::<Version>(),
+            Err(ParseVersionError::InvalidFormat("1.2.3.4.5".into()))
+        );
+        assert_eq!(
+            "".parse::<Version>(),
+            Err(ParseVersionError::InvalidFormat(String::new()))
+        );
+        assert_eq!(
+            "256.0.0.0".parse::<Version>(),
+            Err(ParseVersionError::InvalidComponent { part: "256".into() })
+        );
+        assert_eq!(
+            "-1.0.0.0".parse::<Version>(),
+            Err(ParseVersionError::InvalidComponent { part: "-1".into() })
+        );
+        assert_eq!(
+            "+1.0.0.0".parse::<Version>(),
+            Err(ParseVersionError::InvalidComponent { part: "+1".into() })
+        );
+        assert_eq!(
+            "1..2.3".parse::<Version>(),
+            Err(ParseVersionError::InvalidComponent {
+                part: String::new(),
+            })
+        );
+    }
 
     #[test]
     fn default_sub_api_matches_upstream_beta1() {

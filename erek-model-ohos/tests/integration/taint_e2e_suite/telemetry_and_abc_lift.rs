@@ -505,8 +505,9 @@ mod shallow_copy_hisysevent {
 }
 
 mod abc_lift_ohos_e2e {
+    use erek_abc::builder::{CodeEntity, ModuleRecordDef};
     use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
-    use erek_abc::{AccessFlags, Builder, CodeEntity, ModuleRecordDef, SourceLang, Type};
+    use erek_abc::{AccessFlags, Builder, SourceLang, Type};
     use erek_analysis::module_link::merge_ir_modules_with_policy;
     use erek_ir::verify::verify_module;
     use erek_model_ohos::{OHOS_SPECIFIER_POLICY, ohos_preset};
@@ -543,14 +544,22 @@ mod abc_lift_ohos_e2e {
             .unwrap();
             b.field_set_value_literalarray(es_field, mod_la).unwrap();
             let proto = b.create_proto(Type::Void, &[]);
-            let (code, _) = erek_abc::isa::encode(&[
+            let enc = erek_abc::isa::encode(&[
                 Bytecode::Ldexternalmodulevar(Imm(0)),
                 Bytecode::Callarg0(Imm(0)),
                 Bytecode::Stmodulevar(Imm(0)),
                 Bytecode::Returnundefined,
             ])
             .unwrap();
-            b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
+            b.class_add_method(
+                cls,
+                "func_main_0",
+                proto,
+                AccessFlags::STATIC,
+                &enc.code,
+                2,
+                3,
+            );
             b.deduplicate();
             b.finalize().expect("hsp finalize")
         };
@@ -587,7 +596,7 @@ mod abc_lift_ohos_e2e {
             .unwrap();
             b.field_set_value_literalarray(es_field, mod_la).unwrap();
             let proto = b.create_proto(Type::Void, &[]);
-            let (code, offsets) = erek_abc::isa::encode(&[
+            let enc = erek_abc::isa::encode(&[
                 Bytecode::Ldexternalmodulevar(Imm(0)),
                 Bytecode::Sta(Reg(0)),
                 Bytecode::Ldexternalmodulevar(Imm(1)),
@@ -603,13 +612,20 @@ mod abc_lift_ohos_e2e {
                 Bytecode::Returnundefined,
             ])
             .unwrap();
-            let m_handle =
-                b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 6, 3);
+            let m_handle = b.class_add_method(
+                cls,
+                "func_main_0",
+                proto,
+                AccessFlags::STATIC,
+                &enc.code,
+                6,
+                3,
+            );
             let s_info = b.add_string("info");
-            b.relocate_code_id(m_handle, offsets[4], 0, CodeEntity::String(s_info))
+            b.relocate_code_id(m_handle, enc.inst_offsets[4], 0, CodeEntity::String(s_info))
                 .unwrap();
             let s_tag = b.add_string("T");
-            b.relocate_code_id(m_handle, offsets[8], 0, CodeEntity::String(s_tag))
+            b.relocate_code_id(m_handle, enc.inst_offsets[8], 0, CodeEntity::String(s_tag))
                 .unwrap();
             b.deduplicate();
             b.finalize().expect("hap finalize")

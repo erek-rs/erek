@@ -16,7 +16,7 @@ fn build_module_blob() -> Vec<u8> {
     b.class_set_source_lang(rec_cls, SourceLang::EcmaScript);
     let field = b.class_add_field(rec_cls, "test.js", Type::U32, AccessFlags::PUBLIC);
     let dep = b.add_string("dep1");
-    let records = vec![erek_abc::ModuleRecordDef::RegularImport {
+    let records = vec![erek_abc::builder::ModuleRecordDef::RegularImport {
         local_name: b.add_string("local1"),
         import_name: b.add_string("imp1"),
         module_request_idx: 0,
@@ -97,25 +97,25 @@ fn build_module_blob_all_records() -> Vec<u8> {
     let field = b.class_add_field(rec_cls, "test.js", Type::U32, AccessFlags::PUBLIC);
     let dep = b.add_string("dep1");
     let records = vec![
-        erek_abc::ModuleRecordDef::RegularImport {
+        erek_abc::builder::ModuleRecordDef::RegularImport {
             local_name: b.add_string("ri_local"),
             import_name: b.add_string("ri_imp"),
             module_request_idx: 0,
         },
-        erek_abc::ModuleRecordDef::NamespaceImport {
+        erek_abc::builder::ModuleRecordDef::NamespaceImport {
             local_name: b.add_string("ns_local"),
             module_request_idx: 0,
         },
-        erek_abc::ModuleRecordDef::LocalExport {
+        erek_abc::builder::ModuleRecordDef::LocalExport {
             local_name: b.add_string("le_local"),
             export_name: b.add_string("le_exp"),
         },
-        erek_abc::ModuleRecordDef::IndirectExport {
+        erek_abc::builder::ModuleRecordDef::IndirectExport {
             export_name: b.add_string("ie_exp"),
             import_name: b.add_string("ie_imp"),
             module_request_idx: 0,
         },
-        erek_abc::ModuleRecordDef::StarExport {
+        erek_abc::builder::ModuleRecordDef::StarExport {
             module_request_idx: 0,
         },
     ];

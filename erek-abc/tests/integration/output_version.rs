@@ -4,7 +4,10 @@ use erek_abc::{AccessFlags, Builder, Error, File, Type, Version, decode, encode}
 fn add_method(builder: &mut Builder) {
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Tagged, &[Type::I32]);
-    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &code, 0, 1);
 }
 

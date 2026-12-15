@@ -22,10 +22,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use erek_abc::isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
+use erek_abc::model::{ColumnEntry, LineEntry, LocalVarInfo, MethodDebugInfo};
 use erek_abc::{
-    AccessFlags, CatchBlock, Class, ColumnEntry, EntityRef, File, FileType, FunctionKind,
-    LineEntry, LiteralArray, LiteralArrayIdx, LiteralValue, LocalVarInfo, Method, MethodBody,
-    MethodDebugInfo, MethodIdx, SourceLang, StringPool, TryBlock, Type, Version, decode, encode,
+    AccessFlags, CatchBlock, Class, EntityRef, File, FileType, FunctionKind, LiteralArray,
+    LiteralArrayIdx, LiteralValue, Method, MethodBody, MethodIdx, SourceLang, StringPool, TryBlock,
+    Type, Version, decode, encode,
 };
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::{LowerOptions, rewrite_file};

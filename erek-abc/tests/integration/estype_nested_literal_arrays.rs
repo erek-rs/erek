@@ -5,9 +5,11 @@
 //! dangling-offset loud errors.
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationElemDefEx, AnnotationElemValue,
-    AnnotationValue, Builder, Error, LiteralArray, LiteralArrayIdx, LiteralValue, SourceLang, Type,
-    Version, decode, encode,
+    AccessFlags, Builder, Error, LiteralArray, LiteralArrayIdx, LiteralValue, SourceLang, Type,
+    Version,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode, encode,
+    model::{Annotation, AnnotationElem, AnnotationValue},
 };
 
 /// Canonicalize a literal array iteratively by content (resolving `StringId`s,
@@ -65,7 +67,7 @@ fn canon_lit_values(file: &erek_abc::File, values: &[LiteralValue]) -> String {
                 LiteralValue::Method(midx) => {
                     let mname = file
                         .method_by_idx(*midx)
-                        .and_then(|(_, _, m)| file.strings.resolve(m.name))
+                        .and_then(|entry| file.strings.resolve(entry.method.name))
                         .unwrap_or("<unresolved>");
                     out.push_str(&format!("method({mname})"));
                 }

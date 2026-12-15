@@ -1,7 +1,7 @@
 //! Regression tests for review findings #1 (foreign classes crashed decode)
 //! and #2 (primitive-typed fields failed to decode).
 
-use erek_abc::{AccessFlags, Builder, ClassHandle, SourceLang, Type, decode};
+use erek_abc::{AccessFlags, Builder, SourceLang, Type, builder::ClassHandle, decode};
 
 /// Build a minimal file: a global class with one `returnundefined` method.
 /// `configure` runs after the global class is created and can add fields/classes.

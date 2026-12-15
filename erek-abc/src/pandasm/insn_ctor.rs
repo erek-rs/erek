@@ -78,9 +78,9 @@ mod tests {
                 canonical_operands(mnemonic),
                 "constructed operands for {mnemonic}"
             );
-            let (bytes, _) =
+            let encoded =
                 crate::isa::encode(&[bc]).unwrap_or_else(|e| panic!("{mnemonic} must encode: {e}"));
-            let decoded = crate::isa::decode(&bytes)
+            let decoded = crate::isa::decode(&encoded.code)
                 .unwrap_or_else(|e| panic!("{mnemonic} must decode: {e}"));
             assert_eq!(decoded.len(), 1, "{mnemonic} decodes to one insn");
             assert_eq!(decoded[0].0.mnemonic(), mnemonic);

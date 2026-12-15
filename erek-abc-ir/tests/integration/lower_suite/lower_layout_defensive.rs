@@ -517,7 +517,7 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
     assert_eq!(owned.entity_traces, borrowed.entity_traces);
     assert_eq!(owned.ic_size, borrowed.ic_size);
 
-    let (enc_borrowed, _) = erek_abc::isa::encode(&borrowed.bytecodes).unwrap();
-    let (enc_owned, _) = erek_abc::isa::encode(&owned.bytecodes).unwrap();
+    let enc_borrowed = erek_abc::isa::encode(&borrowed.bytecodes).unwrap().code;
+    let enc_owned = erek_abc::isa::encode(&owned.bytecodes).unwrap().code;
     assert_eq!(enc_owned, enc_borrowed);
 }

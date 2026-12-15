@@ -144,19 +144,7 @@ pub struct AsmArgs {
 
 /// Parse a `major.minor.patch.build` version string.
 fn parse_version(s: &str) -> Result<erek::abc::Version, String> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 4 {
-        return Err(format!("expected four dot-separated numbers, got {s:?}"));
-    }
-    let mut bytes = [0u8; 4];
-    for (slot, part) in bytes.iter_mut().zip(parts) {
-        *slot = part
-            .parse::<u8>()
-            .map_err(|_| format!("{part:?} is not a number in 0..=255"))?;
-    }
-    Ok(erek::abc::Version::new(
-        bytes[0], bytes[1], bytes[2], bytes[3],
-    ))
+    s.parse::<erek::abc::Version>().map_err(|e| e.to_string())
 }
 
 /// `erek rewrite <input> [-o out.abc|out.hbc] [--opt] [--check]`.

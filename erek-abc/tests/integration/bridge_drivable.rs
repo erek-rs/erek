@@ -7,13 +7,15 @@
 //! single-bucket writer output into the other buckets' tag positions).
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, CatchBlockDef,
-    CodeEntity, Error, FileType, MethodHandleType, SourceLang, Type, decode, file_type,
+    AccessFlags, Builder, Error, FileType, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef, CodeEntity},
+    decode, file_type,
+    model::{AnnotationValue, MethodHandleType},
 };
 
 /// Build a file whose global class carries one method with inline code and
 /// returns the builder handles needed by the try-block tests.
-fn base_builder(code: &[u8]) -> (Builder, erek_abc::ClassHandle) {
+fn base_builder(code: &[u8]) -> (Builder, erek_abc::builder::ClassHandle) {
     let mut b = Builder::new();
     b.set_api(12, "beta1");
     let cls = b.add_global_class();
@@ -220,7 +222,10 @@ fn relocate_code_id_foreign_field_entity() {
     let ff = b.add_foreign_field(fcls, "ff", Type::I32);
     let proto = b.create_proto(Type::Tagged, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Returnundefined,
     ])
@@ -453,7 +458,7 @@ fn build_bucket_fixture() -> (Vec<u8>, TagPositions) {
 }
 
 /// The value of the single annotation element found in `bucket`.
-fn bucket_u32s(bucket: &[erek_abc::Annotation]) -> Vec<u32> {
+fn bucket_u32s(bucket: &[erek_abc::model::Annotation]) -> Vec<u32> {
     bucket
         .iter()
         .flat_map(|a| a.elements.iter())

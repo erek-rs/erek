@@ -14,8 +14,9 @@
 use crate::lower_suite::common;
 use std::collections::HashMap;
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CatchBlockDef, CodeEntity, File, Type};
+use erek_abc::builder::{CatchBlockDef, CodeEntity};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
 use erek_abc_ir::lower::{fusion, isel, layout, lower_function};
@@ -51,7 +52,10 @@ fn build_try_file(
     builder.set_api(12, "");
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
-    let (bytes, offsets) = encode_bytecodes(seq).unwrap();
+    let EncodedCode {
+        code: bytes,
+        inst_offsets: offsets,
+    } = encode_bytecodes(seq).unwrap();
     // Try blocks attach via a separate CodeHandle (inline code would
     // orphan); see erek-abc-file's encode path for the same pattern.
     let method =

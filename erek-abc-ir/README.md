@@ -59,13 +59,13 @@ let mut builder = Builder::new();
 builder.set_api(12, "");
 let global = builder.add_global_class();
 let proto = builder.create_proto(Type::Void, &[]);
-let (code, _) = encode_bytecodes(&[
+let encoded = encode_bytecodes(&[
     Bytecode::Lda(Reg(3)),
     Bytecode::Add2(Imm(0), Reg(4)),
     Bytecode::Return,
 ])
 .unwrap();
-builder.class_add_method(global, "add", proto, AccessFlags::STATIC, &code, 0, 5);
+builder.class_add_method(global, "add", proto, AccessFlags::STATIC, &encoded.code, 0, 5);
 
 let file = decode(&builder.finalize().unwrap()).unwrap();
 let module = lift_file(&file).unwrap();

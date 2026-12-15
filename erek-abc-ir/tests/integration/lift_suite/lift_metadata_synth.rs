@@ -19,11 +19,16 @@
 
 use std::collections::HashMap;
 
+use erek_abc::builder::{AnnotationElemDefEx, AnnotationElemValue};
 use erek_abc::isa::{Bytecode, encode as encode_bytecodes};
+use erek_abc::model::{
+    Annotation as FileAnnotation, AnnotationElem, AnnotationValue, Annotations,
+    ES_SCOPE_NAMES_RECORD_DESCRIPTOR, LocalVarInfo, MethodDebugInfo, MethodHandleType, ModuleData,
+    ModuleRecord, ResolvedMethodHandle, SCOPE_NAMES_FIELD, TYPE_SUMMARY_OFFSET_FIELD,
+};
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, Builder, FieldValue, FileType,
-    FunctionKind as FileFunctionKind, MethodDebugInfo, SourceLang as FileSourceLang, Type, Version,
-    decode,
+    AccessFlags, Builder, FieldValue, FileType, FunctionKind as FileFunctionKind,
+    SourceLang as FileSourceLang, Type, Version, decode,
 };
 use erek_abc_ir::lift::{LiftError, lift_file};
 use erek_ir::{AnnValue, Const, FunctionKind, Modifiers, SourceLang, StaticTy, Ty};
@@ -69,7 +74,7 @@ fn class_modifiers_map_all_flag_bits() {
     );
     let g = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     b.class_add_method(g, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let file = decode(&b.finalize().unwrap()).unwrap();
 
@@ -97,7 +102,7 @@ fn source_lang_maps_typescript_and_arkts() {
     b.class_set_source_lang(ark, FileSourceLang::ArkTs);
     let g = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     b.class_add_method(g, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let file = decode(&b.finalize().unwrap()).unwrap();
 
@@ -216,7 +221,7 @@ fn async_nc_function_maps_to_async_arrow() {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let m1 = b.class_add_method(cls, "anc", proto, AccessFlags::STATIC, &code, 0, 0);
     b.method_set_function_kind(m1, FileFunctionKind::AsyncNcFunction);
     let file = decode(&b.finalize().unwrap()).unwrap();
@@ -259,7 +264,7 @@ fn typed_proto_maps_every_static_type() {
         ],
         &[Some(other), None, None, None, None, None, None, None],
     );
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, 8);
     let file = decode(&b.finalize().unwrap()).unwrap();
 
@@ -372,7 +377,7 @@ fn field_initial_values_i64_f32_f64_and_none() {
     let _fd = b.class_add_field(cls, "d", Type::I32, AccessFlags::PUBLIC); // no value
     let g = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     b.class_add_method(g, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let file = decode(&b.finalize().unwrap()).unwrap();
 
@@ -404,8 +409,8 @@ fn type_summary_offset_field_yields_no_initial_value_and_preserves_scope_names()
     // AND must never overwrite `ClassData::scope_names` when both `scopeNames`
     // and `typeSummaryOffset` appear on a `--merge-abc` record class.
     let mut strings = erek_abc::StringPool::default();
-    let scope_field = strings.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
-    let ts_field = strings.get_or_intern(erek_abc::TYPE_SUMMARY_OFFSET_FIELD);
+    let scope_field = strings.get_or_intern(SCOPE_NAMES_FIELD);
+    let ts_field = strings.get_or_intern(TYPE_SUMMARY_OFFSET_FIELD);
     let alpha_sid = strings.get_or_intern("alpha_scope");
     let model_desc = strings.get_or_intern("LModel;");
     let merged_desc = strings.get_or_intern("LMerged;");
@@ -522,7 +527,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     //    `typeSummaryOffset` (`Type::U32`), and standalone `_ESScopeNamesRecord`.
     let mut strings = erek_abc::StringPool::default();
     let cfg_desc = strings.get_or_intern("LConfig;");
-    let scope_rec_desc = strings.get_or_intern(erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let scope_rec_desc = strings.get_or_intern(ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
     let global_desc = strings.get_or_intern("L_GLOBAL;");
 
     let ty_u1_arr = strings.get_or_intern("[Z");
@@ -532,8 +537,8 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     let f_flags = strings.get_or_intern("flags");
     let f_matrix = strings.get_or_intern("matrix");
     let f_tags = strings.get_or_intern("tags");
-    let f_scope = strings.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
-    let f_ts = strings.get_or_intern(erek_abc::TYPE_SUMMARY_OFFSET_FIELD);
+    let f_scope = strings.get_or_intern(SCOPE_NAMES_FIELD);
+    let f_ts = strings.get_or_intern(TYPE_SUMMARY_OFFSET_FIELD);
     let src_app = strings.get_or_intern("app.ts");
 
     let tag_alpha = strings.get_or_intern("alpha");
@@ -776,7 +781,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     );
 
     // U32 `scopeNames` and `typeSummaryOffset` keep `initial_value == None`
-    let f_sc = field_by(erek_abc::SCOPE_NAMES_FIELD);
+    let f_sc = field_by(SCOPE_NAMES_FIELD);
     assert_eq!(f_sc.ty, Ty::Static(StaticTy::U32));
     assert_eq!(f_sc.initial_value, None);
     let cfg_scope_cid = cfg
@@ -787,12 +792,12 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
         Some(&Const::ArrayLiteral(vec![c_cfg_scope]))
     );
 
-    let f_tso = field_by(erek_abc::TYPE_SUMMARY_OFFSET_FIELD);
+    let f_tso = field_by(TYPE_SUMMARY_OFFSET_FIELD);
     assert_eq!(f_tso.ty, Ty::Static(StaticTy::U32));
     assert_eq!(f_tso.initial_value, None);
 
     // Standalone `_ESScopeNamesRecord` keeps `initial_value == None` and routes to `DebugData::scope_names`
-    let st_cls = &m.classes[class_id_of(&m, erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
+    let st_cls = &m.classes[class_id_of(&m, ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
     assert_eq!(st_cls.fields[0].initial_value, None);
     let main_fn = m
         .functions
@@ -903,8 +908,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
         m_pa.consts.get(rec_field_init("scopeNames")),
         Some(&Const::ArrayLiteral(vec![b_t]))
     );
-    let st_rec =
-        &m_pa.classes[class_id_of(&m_pa, erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
+    let st_rec = &m_pa.classes[class_id_of(&m_pa, ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
     let st_arr_cid = st_rec.fields[0]
         .initial_value
         .expect("array-ranked `[Z` field on _ESScopeNamesRecord lifts as field default");
@@ -939,7 +943,7 @@ fn annotation_element_kinds_matrix() {
     b.set_api(12, "");
     let g = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let method = b.class_add_method(g, "m", proto, AccessFlags::STATIC, &code, 0, 0);
     let field = b.class_add_field(g, "fld", Type::I32, AccessFlags::PUBLIC);
     let ann_cls = b.add_class("LAnn;");
@@ -1221,7 +1225,6 @@ fn dangling_sid(pool_len: usize) -> erek_abc::StringId {
 
 #[test]
 fn annotation_degrade_arms_for_dangling_identities() {
-    use erek_abc::{Annotation as FileAnnotation, AnnotationElem, AnnotationValue};
     // metadata.rs:331 (Record miss), :340-343 (Method miss → Name),
     // :349-352 (Enum miss → Name), :361 (nested Annotation miss),
     // :366-370 (MethodHandle → Name), :377 (LiteralArray element failure
@@ -1277,8 +1280,8 @@ fn annotation_degrade_arms_for_dangling_identities() {
         },
         AnnotationElem {
             name: n_mh,
-            value: AnnotationValue::MethodHandle(erek_abc::ResolvedMethodHandle {
-                handle_type: erek_abc::MethodHandleType::InvokeStatic,
+            value: AnnotationValue::MethodHandle(ResolvedMethodHandle {
+                handle_type: MethodHandleType::InvokeStatic,
                 entity: handlee,
                 target_method: None,
                 target_field: None,
@@ -1304,7 +1307,7 @@ fn annotation_degrade_arms_for_dangling_identities() {
         interfaces: Vec::new(),
         methods: Vec::new(),
         fields: Vec::new(),
-        annotations: erek_abc::Annotations {
+        annotations: Annotations {
             compile_time: vec![FileAnnotation {
                 class_descriptor: ann_desc,
                 elements,
@@ -1385,7 +1388,6 @@ fn annotation_degrade_arms_for_dangling_identities() {
 
 #[test]
 fn annotation_value_as_const_exotic_array_elements() {
-    use erek_abc::{Annotation as FileAnnotation, AnnotationElem, AnnotationValue};
     // metadata.rs:401-454 — annotation_value_as_const is only reachable
     // through the Array arm. The Builder cannot express 64-bit arrays
     // (Array(Vec<u32>) truncates) or arrays of void/literal-arrays
@@ -1431,15 +1433,15 @@ fn annotation_value_as_const_exotic_array_elements() {
                     field: None,
                     offset: 0x779,
                 },
-                AnnotationValue::MethodHandle(erek_abc::ResolvedMethodHandle {
-                    handle_type: erek_abc::MethodHandleType::InvokeStatic,
+                AnnotationValue::MethodHandle(ResolvedMethodHandle {
+                    handle_type: MethodHandleType::InvokeStatic,
                     entity: zz_ok, // → String("zz_ok")
                     target_method: None,
                     target_field: None,
                     entity_offset: 0x999,
                 }),
-                AnnotationValue::MethodHandle(erek_abc::ResolvedMethodHandle {
-                    handle_type: erek_abc::MethodHandleType::InvokeStatic,
+                AnnotationValue::MethodHandle(ResolvedMethodHandle {
+                    handle_type: MethodHandleType::InvokeStatic,
                     entity: ghost, // dangling → Null
                     target_method: None,
                     target_field: None,
@@ -1467,7 +1469,7 @@ fn annotation_value_as_const_exotic_array_elements() {
         interfaces: Vec::new(),
         methods: Vec::new(),
         fields: Vec::new(),
-        annotations: erek_abc::Annotations {
+        annotations: Annotations {
             compile_time: vec![FileAnnotation {
                 class_descriptor: ann_desc,
                 elements,
@@ -1529,7 +1531,6 @@ fn annotation_value_as_const_exotic_array_elements() {
 
 #[test]
 fn dangling_annotation_descriptor_and_element_name_are_skipped() {
-    use erek_abc::{Annotation as FileAnnotation, AnnotationElem, AnnotationValue};
     // metadata.rs:277 (dangling class descriptor → the whole annotation
     // is skipped), :282 (dangling element name → the element is
     // skipped).
@@ -1549,7 +1550,7 @@ fn dangling_annotation_descriptor_and_element_name_are_skipped() {
         interfaces: Vec::new(),
         methods: Vec::new(),
         fields: Vec::new(),
-        annotations: erek_abc::Annotations {
+        annotations: Annotations {
             compile_time: vec![
                 FileAnnotation {
                     class_descriptor: ghost, // → skipped entirely
@@ -1757,7 +1758,7 @@ fn debug_local_var_edge_ranges() {
         line_table: Vec::new(),
         column_table: Vec::new(),
         local_vars: vec![
-            erek_abc::LocalVarInfo {
+            LocalVarInfo {
                 name: ghost, // :525 — skipped
                 type_name: i32_sig,
                 type_signature: i32_sig,
@@ -1765,7 +1766,7 @@ fn debug_local_var_edge_ranges() {
                 start: 0,
                 end: 0,
             },
-            erek_abc::LocalVarInfo {
+            LocalVarInfo {
                 name: nosig,
                 type_name: i32_sig,
                 type_signature: empty_sig, // :583 — ty None
@@ -1773,7 +1774,7 @@ fn debug_local_var_edge_ranges() {
                 start: 0,
                 end: 0,
             },
-            erek_abc::LocalVarInfo {
+            LocalVarInfo {
                 name: outofrange,
                 type_name: i32_sig,
                 type_signature: i32_sig,
@@ -1820,7 +1821,7 @@ fn debug_local_var_edge_ranges() {
 // ── Module-record edge guards ────────────────────────────────────────
 
 /// A file carrying one _ESModuleRecord class with the given module data.
-fn module_record_file(md: erek_abc::ModuleData) -> erek_abc::File {
+fn module_record_file(md: ModuleData) -> erek_abc::File {
     let mut strings = erek_abc::StringPool::default();
     let rec_desc = strings.get_or_intern("L_ESModuleRecord;");
     let field_name = strings.get_or_intern("test.js");
@@ -1868,7 +1869,7 @@ fn dangling_module_request_string_returns_error() {
         }
         other.get_or_intern("ghost")
     };
-    let file = module_record_file(erek_abc::ModuleData {
+    let file = module_record_file(ModuleData {
         source_offset: 0,
         requests: vec![ghost],
         records: Vec::new(),
@@ -1904,10 +1905,10 @@ fn out_of_range_module_request_idx_is_malformed() {
             field_type: Type::U32,
             access_flags: AccessFlags::PUBLIC,
             is_external: false,
-            initial_value: Some(FieldValue::ModuleData(erek_abc::ModuleData {
+            initial_value: Some(FieldValue::ModuleData(ModuleData {
                 source_offset: 0,
                 requests: vec![dep],
-                records: vec![erek_abc::ModuleRecord::RegularImport {
+                records: vec![ModuleRecord::RegularImport {
                     local_name: local,
                     import_name: imp,
                     module_request_idx: 7,
@@ -1936,8 +1937,6 @@ fn out_of_range_module_request_idx_is_malformed() {
 
 #[test]
 fn deep_nested_annotation_array_lifts_iteratively() {
-    use erek_abc::{Annotation as FileAnnotation, AnnotationElem, AnnotationValue};
-
     let depth = 512usize;
     let mut nested = AnnotationValue::Bool(true);
     for _ in 0..depth {
@@ -1962,7 +1961,7 @@ fn deep_nested_annotation_array_lifts_iteratively() {
         interfaces: Vec::new(),
         methods: Vec::new(),
         fields: Vec::new(),
-        annotations: erek_abc::Annotations {
+        annotations: Annotations {
             compile_time: vec![FileAnnotation {
                 class_descriptor: ann_desc,
                 elements: vec![AnnotationElem {

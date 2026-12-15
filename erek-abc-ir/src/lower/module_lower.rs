@@ -24,11 +24,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use erek_abc::isa::EntityKind;
+use erek_abc::model::{
+    Annotation, AnnotationElem, AnnotationValue, Annotations, ColumnEntry,
+    ES_MODULE_RECORD_DESCRIPTOR, LineEntry, MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD,
+    MethodDebugInfo, ParamAnnotations, ParamInfo, ResolvedMethodHandle, SCOPE_NAMES_FIELD,
+};
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Annotations, Class, ColumnEntry,
-    EntityRef, Field, FieldIdx, FieldValue, File, FileType, LineEntry, LiteralArrayIdx,
-    MethodDebugInfo, MethodIdx, ParamAnnotations, ParamInfo, SourceLang as FileSourceLang,
-    StringId, StringPool, Type, Version,
+    AccessFlags, Class, EntityRef, Field, FieldIdx, FieldValue, File, FileType, LiteralArrayIdx,
+    MethodIdx, SourceLang as FileSourceLang, StringId, StringPool, Type, Version,
 };
 use erek_ir::{
     ClassId, Const, ConstId, Dialect, ExportDecl, FrameAbi, FuncId, ImportDecl, Module,
@@ -316,7 +319,7 @@ pub fn rewrite_file_owned(
 
         if is_new_cls {
             if let Some(sn_cid) = cls_data.scope_names {
-                let sn_name = out.strings.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
+                let sn_name = out.strings.get_or_intern(SCOPE_NAMES_FIELD);
                 let cls = out.classes.get_mut(&desc_sid).expect("inserted above");
                 let slot_idx = cls.fields.len();
                 cls.fields.push(Field {
@@ -341,11 +344,10 @@ pub fn rewrite_file_owned(
                     &es_mod.exports,
                     &es_mod.module_requests,
                 )?;
-                let mr_name = out.strings.get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
-                let pname_opt = phase_opt.as_ref().map(|_| {
-                    out.strings
-                        .get_or_intern(erek_abc::MODULE_REQUEST_PHASE_FIELD)
-                });
+                let mr_name = out.strings.get_or_intern(MODULE_RECORD_IDX_FIELD);
+                let pname_opt = phase_opt
+                    .as_ref()
+                    .map(|_| out.strings.get_or_intern(MODULE_REQUEST_PHASE_FIELD));
                 let cls = out.classes.get_mut(&desc_sid).expect("inserted above");
                 let mr_idx = cls.fields.len();
                 cls.fields.push(Field {
@@ -403,9 +405,7 @@ pub fn rewrite_file_owned(
                 esm.exports,
                 esm.requests,
             )?;
-            let rec_desc = out
-                .strings
-                .get_or_intern(erek_abc::ES_MODULE_RECORD_DESCRIPTOR);
+            let rec_desc = out.strings.get_or_intern(ES_MODULE_RECORD_DESCRIPTOR);
             let field_name = out.strings.get_or_intern("moduleRecordIdx");
             let mut fields = vec![Field {
                 name: field_name,
@@ -417,9 +417,7 @@ pub fn rewrite_file_owned(
                 annotations: Annotations::default(),
             }];
             if let Some(ph) = phase_opt {
-                let ph_name = out
-                    .strings
-                    .get_or_intern(erek_abc::MODULE_REQUEST_PHASE_FIELD);
+                let ph_name = out.strings.get_or_intern(MODULE_REQUEST_PHASE_FIELD);
                 fields.push(Field {
                     name: ph_name,
                     offset: 0,
@@ -828,7 +826,7 @@ pub fn lower_module_with_options(
         field_slots.push(cls_field_slots);
 
         if let Some(sn_cid) = cls_data.scope_names {
-            let sn_name = file.strings.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
+            let sn_name = file.strings.get_or_intern(SCOPE_NAMES_FIELD);
             let slot_idx = base_field_idx + fields.len();
             fields.push(Field {
                 name: sn_name,
@@ -849,9 +847,7 @@ pub fn lower_module_with_options(
                 &es_mod.exports,
                 &es_mod.module_requests,
             )?;
-            let mr_name = file
-                .strings
-                .get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
+            let mr_name = file.strings.get_or_intern(MODULE_RECORD_IDX_FIELD);
             fields.push(Field {
                 name: mr_name,
                 offset: 0,
@@ -862,9 +858,7 @@ pub fn lower_module_with_options(
                 annotations: Annotations::default(),
             });
             if let Some(ph) = phase_opt {
-                let pname = file
-                    .strings
-                    .get_or_intern(erek_abc::MODULE_REQUEST_PHASE_FIELD);
+                let pname = file.strings.get_or_intern(MODULE_REQUEST_PHASE_FIELD);
                 fields.push(Field {
                     name: pname,
                     offset: 0,
@@ -909,9 +903,7 @@ pub fn lower_module_with_options(
             esm.exports,
             esm.requests,
         )?;
-        let rec_desc = file
-            .strings
-            .get_or_intern(erek_abc::ES_MODULE_RECORD_DESCRIPTOR);
+        let rec_desc = file.strings.get_or_intern(ES_MODULE_RECORD_DESCRIPTOR);
         let field_name = file.strings.get_or_intern("moduleRecordIdx");
         let mut fields = vec![Field {
             name: field_name,
@@ -923,9 +915,7 @@ pub fn lower_module_with_options(
             annotations: Annotations::default(),
         }];
         if let Some(ph) = phase_opt {
-            let ph_name = file
-                .strings
-                .get_or_intern(erek_abc::MODULE_REQUEST_PHASE_FIELD);
+            let ph_name = file.strings.get_or_intern(MODULE_REQUEST_PHASE_FIELD);
             fields.push(Field {
                 name: ph_name,
                 offset: 0,
@@ -1522,7 +1512,7 @@ fn remap_ann_slice_fields(elems: &mut [AnnotationElem], remap: &impl Fn(&mut Fie
             AnnotationValue::Enum {
                 field: Some(fidx), ..
             } => remap(fidx),
-            AnnotationValue::MethodHandle(erek_abc::ResolvedMethodHandle {
+            AnnotationValue::MethodHandle(ResolvedMethodHandle {
                 target_field: Some(fidx),
                 ..
             }) => remap(fidx),
@@ -1557,7 +1547,7 @@ fn remap_ann_slice(elems: &mut [AnnotationElem], remap: &impl Fn(&mut MethodIdx)
             AnnotationValue::Method {
                 method: Some(midx), ..
             } => remap(midx),
-            AnnotationValue::MethodHandle(erek_abc::ResolvedMethodHandle {
+            AnnotationValue::MethodHandle(ResolvedMethodHandle {
                 target_method: Some(midx),
                 ..
             }) => remap(midx),

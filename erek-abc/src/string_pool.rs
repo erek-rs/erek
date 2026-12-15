@@ -1,18 +1,32 @@
-//! Lossless flat-arena string pool for `.abc` MUTF-8 strings (`#30`, `#72`, `#77`).
+//! Lossless flat-arena string pool for `.abc` MUTF-8 strings.
 //!
-//! `.abc` string items are encoded in Modified UTF-8 (MUTF-8: `U+0000` as
-//! `C0 80`, astral scalar values as CESU-8 6-byte surrogate pairs, and
-//! ECMAScript lone surrogates `U+D800..=U+DFFF` as 3-byte `ED A0..BF 80..BF`
-//! sequences).
+//! `.abc` `StringItem` payloads use Modified UTF-8 (MUTF-8: `U+0000` encoded as
+//! `C0 80`, astral scalar values encoded as 6-byte CESU-8 surrogate pairs, and
+//! unpaired ECMAScript lone surrogates `U+D800..=U+DFFF` encoded as 3-byte
+//! `ED A0..BF 80..BF` sequences).
 //!
-//! All display UTF-8 strings (exact UTF-8 for lossless entries and replacement
-//! `U+FFFD` display text for lone-surrogate entries) live in a single
-//! contiguous `String` arena indexed by `len() + 1` `u32` byte offsets inside
-//! `Arc<Arena>` (`O(1)` copy-on-write `clone()`, `O(1)` `resolve()`).
-//! Lone-surrogate / ill-formed MUTF-8 entries additionally record their exact
-//! wire bytes in `Arena::cold` (sorted strictly ascending by `id`), while
-//! deduplication uses SipHash-keyed `hashbrown::HashTable<u32>` indices that
-//! can be dropped via [`StringPool::drop_index`] once construction finishes.
+//! # Flat-Arena Storage & Lossless MUTF-8 Normalization
+//!
+//! - **Single `Arc<Arena>` Allocation**: [`StringPool`] packs all UTF-8 display
+//!   strings (`text: String` + `len() + 1` `u32` byte offsets) together with a
+//!   sorted `cold: Vec<Cold>` side table inside one `Arc<Arena>` (`O(1)`
+//!   [`StringPool::resolve`]; `clone()` is an `O(1)` `Arc` reference-count bump
+//!   once [`StringPool::drop_index`] has released the owned `HashTable` dedup
+//!   indices, and clones those `HashTable` indices while still attached),
+//!   enforcing checked `< u32::MAX` entry and arena-byte capacity bounds
+//!   ([`StringPoolOverflow`]).
+//! - **Canonical Astral & Lone-Surrogate Handling**: both 6-byte CESU-8 and
+//!   4-byte UTF-8 astral sequences (plus `C0 80` NUL) normalize into canonical
+//!   lossless UTF-8 entries, reserving `cold` raw MUTF-8 storage strictly for
+//!   unpaired lone surrogates / ill-formed MUTF-8 (which expose `U+FFFD`
+//!   replacement display text via [`StringPool::resolve`] while preserving exact
+//!   wire bytes via [`StringPool::to_mutf8_bytes`]).
+//! - **Zero-Allocation Wire Emission & Droppable SipHash Index**: wire emission
+//!   (`mutf8_encode_cow`) borrows ASCII/BMP strings without `0x00` directly via
+//!   `Cow::Borrowed` and re-encodes astral characters / NULs into canonical
+//!   `es2abc` 6-byte CESU-8 + `C0 80`. Deduplication uses `RandomState`-seeded
+//!   SipHash `hashbrown::HashTable<u32>` lookup tables that callers can release
+//!   after decoding via [`StringPool::drop_index`].
 
 #![forbid(unsafe_code)]
 

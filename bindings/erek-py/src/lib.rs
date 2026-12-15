@@ -78,19 +78,8 @@ fn load_selected_one(
 }
 
 fn parse_abc_version_str(s: &str) -> Result<abc::Version, ErekError> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 4 {
-        return Err(ErekError::user(format!(
-            "expected four dot-separated numbers for .abc version, got {s:?}"
-        )));
-    }
-    let mut bytes = [0u8; 4];
-    for (slot, part) in bytes.iter_mut().zip(parts) {
-        *slot = part
-            .parse::<u8>()
-            .map_err(|_| ErekError::user(format!("{part:?} is not an integer in 0..=255")))?;
-    }
-    Ok(abc::Version::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+    s.parse::<abc::Version>()
+        .map_err(|e| ErekError::user(format!("invalid .abc version: {e}")))
 }
 
 fn loc_to_py<'py>(py: Python<'py>, loc: Option<LocReport>) -> PyResult<PyObject> {

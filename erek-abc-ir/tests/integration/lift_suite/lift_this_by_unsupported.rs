@@ -7,10 +7,14 @@
 
 use std::collections::HashMap;
 
-use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::builder::{CodeEntity, MethodHandle};
+use erek_abc::isa::{
+    Bytecode, EncodedCode, EntityId, EntityKind, Imm, Reg, encode as encode_bytecodes,
+};
+use erek_abc::model::{Annotation, AnnotationElem, AnnotationValue, Annotations};
 use erek_abc::{
-    AccessFlags, Builder, CodeEntity, File, FileType, FunctionKind as FileFunctionKind, Method,
-    MethodBody, SourceLang as FileSourceLang, StringPool, Type, Version, decode,
+    AccessFlags, Builder, File, FileType, FunctionKind as FileFunctionKind, Method, MethodBody,
+    SourceLang as FileSourceLang, StringPool, Type, Version, decode,
 };
 use erek_abc_ir::lift::lift_file;
 use erek_ir::{Const, Dialect, Op, ValueDef, ValueId};
@@ -25,13 +29,16 @@ fn build_file(
     bytecodes: &[Bytecode],
     num_vregs: u32,
     num_args: u32,
-    wire: impl FnOnce(&mut Builder, erek_abc::MethodHandle, &[u32]),
+    wire: impl FnOnce(&mut Builder, MethodHandle, &[u32]),
 ) -> erek_abc::File {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(bytecodes).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(bytecodes).unwrap();
     let m = b.class_add_method(
         cls,
         "f",
@@ -246,12 +253,12 @@ fn this_by_access_respects_explicit_this_at_param_zero_and_no_this_fallback() {
             try_blocks: Vec::new(),
             ic_size: None,
         }),
-        annotations: erek_abc::Annotations {
-            compile_time: vec![erek_abc::Annotation {
+        annotations: Annotations {
+            compile_time: vec![Annotation {
                 class_descriptor: ct_cls,
-                elements: vec![erek_abc::AnnotationElem {
+                elements: vec![AnnotationElem {
                     name: ct_elem,
-                    value: erek_abc::AnnotationValue::U32(0b0001),
+                    value: AnnotationValue::U32(0b0001),
                 }],
             }],
             ..Default::default()

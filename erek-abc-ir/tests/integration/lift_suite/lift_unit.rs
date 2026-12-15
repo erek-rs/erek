@@ -2,10 +2,14 @@
 //! plus one struct-literal model test). Every test also runs the v0.2
 //! verifier on the lifted module — zero errors required.
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc::{
-    AccessFlags, Builder, CatchBlockDef, FieldValue, ModuleRecordDef, SourceLang, Type, decode,
+use erek_abc::builder::{AnnotationElemDef, CatchBlockDef, CodeEntity, ModuleRecordDef};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::model::{
+    Annotation, AnnotationElem, AnnotationValue, Annotations, JSON_FILE_CONTENT_FIELD,
+    MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, ModuleData, ModuleRecord,
+    ModuleRequestPhase, SCOPE_NAMES_FIELD, StaticMethodCode,
 };
+use erek_abc::{AccessFlags, Builder, FieldValue, SourceLang, Type, decode};
 use erek_abc_ir::lift::{LiftError, SuperKeyForm, lift_file, super_key};
 use erek_ir::{
     self, AnnValue, Const, EdgeKind, ExportDecl, FunctionKind as IrFunctionKind, ImportDecl, Op,
@@ -46,7 +50,9 @@ fn params_seeded_from_code_header_num_args() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[Bytecode::Lda(Reg(1)), Bytecode::Return]).unwrap();
+        let code = encode_bytecodes(&[Bytecode::Lda(Reg(1)), Bytecode::Return])
+            .unwrap()
+            .code;
         b.class_add_method(cls, "identity", proto, AccessFlags::STATIC, &code, 1, 1);
     });
 
@@ -80,7 +86,10 @@ fn handler_gets_exception_param_and_exceptional_edges() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (insns, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Callarg0(Imm(0)),
             Bytecode::Return,
             Bytecode::Sta(Reg(0)),
@@ -145,7 +154,7 @@ fn literal_array_nested_and_method_ref() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (ret, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let ret = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         let target = b.class_add_method(cls, "target", proto, AccessFlags::STATIC, &ret, 0, 0);
 
         let inner = b.add_literal_array("inner");
@@ -156,19 +165,17 @@ fn literal_array_nested_and_method_ref() {
         b.literal_array_add_literalarray(outer, inner);
         b.literal_array_add_method(outer, target);
 
-        let (code, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Createarraywithbuffer(Imm(1), PLACEHOLDER),
             Bytecode::Returnundefined,
         ])
         .unwrap();
         let owner = b.class_add_method(cls, "main", proto, AccessFlags::STATIC, &code, 0, 0);
-        b.relocate_code_id(
-            owner,
-            offsets[0],
-            0,
-            erek_abc::CodeEntity::LiteralArray(outer),
-        )
-        .unwrap();
+        b.relocate_code_id(owner, offsets[0], 0, CodeEntity::LiteralArray(outer))
+            .unwrap();
         b.deduplicate();
     });
 
@@ -240,7 +247,7 @@ fn module_record_becomes_declarations() {
         // Minimal global class so the file is well-formed.
         let global = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         b.class_add_method(global, "main", proto, AccessFlags::STATIC, &code, 0, 0);
     });
 
@@ -279,7 +286,7 @@ fn module_record_becomes_declarations() {
 /// Builder's phase-blob path is under suspicion, see above).
 #[test]
 fn module_request_phase_flags_become_lazy_requests() {
-    use erek_abc::{FileType, ModuleData, ModuleRecord, ModuleRequestPhase, Version};
+    use erek_abc::{FileType, Version};
 
     let mut strings = erek_abc::StringPool::default();
     let rec_desc = strings.get_or_intern("L_ESModuleRecord;");
@@ -374,7 +381,7 @@ fn scope_names_record_attaches_by_source_file() {
 
         let global = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         let m = b.class_add_method(global, "main", proto, AccessFlags::STATIC, &code, 0, 0);
         let lnp = b.create_lnp();
         let debug = b.create_debug_info(lnp, 1);
@@ -405,21 +412,21 @@ fn scope_names_record_attaches_by_source_file() {
 
 #[test]
 fn annotation_buckets_merge_in_documented_order() {
-    use erek_abc::{AnnotationValue, FileType, Version};
+    use erek_abc::{FileType, Version};
 
     let mut strings = erek_abc::StringPool::default();
     let desc = strings.get_or_intern("Lglobal;");
     let ann_desc =
         |strings: &mut erek_abc::StringPool, i: u32| strings.get_or_intern(format!("LAnn{i};"));
     let level = |strings: &mut erek_abc::StringPool| strings.get_or_intern("level");
-    let mk_ann = |strings: &mut erek_abc::StringPool, i: u32| erek_abc::Annotation {
+    let mk_ann = |strings: &mut erek_abc::StringPool, i: u32| Annotation {
         class_descriptor: ann_desc(strings, i),
-        elements: vec![erek_abc::AnnotationElem {
+        elements: vec![AnnotationElem {
             name: level(strings),
             value: AnnotationValue::U32(i),
         }],
     };
-    let annotations = erek_abc::Annotations {
+    let annotations = Annotations {
         compile_time: vec![mk_ann(&mut strings, 1)],
         runtime: vec![mk_ann(&mut strings, 2)],
         compile_time_type: vec![mk_ann(&mut strings, 3)],
@@ -478,12 +485,13 @@ fn debug_locals_lines_and_params() {
         let cls = b.add_global_class();
         b.class_set_source_lang(cls, SourceLang::EcmaScript);
         let proto = b.create_proto(Type::Tagged, &[]);
-        let (code, _) = encode_bytecodes(&[
+        let code = encode_bytecodes(&[
             Bytecode::Ldtrue,  // 0
             Bytecode::Ldfalse, // 1
             Bytecode::Return,  // 2
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         let m = b.class_add_method(cls, "f", proto, AccessFlags::PUBLIC, &code, 2, 0);
 
         let lnp = b.create_lnp();
@@ -563,13 +571,14 @@ fn deprecated_opcodes_fold_to_modern() {
         b.set_api(9, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Tagged, &[]);
-        let (code, _) = encode_bytecodes(&[
+        let code = encode_bytecodes(&[
             Bytecode::DeprecatedTonumber(Reg(0)),
             Bytecode::Sta(Reg(1)),
             Bytecode::DeprecatedDelobjprop(Reg(1), Reg(0)),
             Bytecode::Return,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 2, 0);
     });
 
@@ -630,7 +639,7 @@ fn function_kind_maps_generator_and_async() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         let g = b.class_add_method(cls, "gen", proto, AccessFlags::STATIC, &code, 0, 0);
         b.method_set_function_kind(g, erek_abc::FunctionKind::GeneratorFunction);
         let a = b.class_add_method(cls, "fut", proto, AccessFlags::STATIC, &code, 0, 0);
@@ -668,7 +677,7 @@ fn module_field_wiring_is_as_expected() {
             .expect("wire module field");
         let global = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         b.class_add_method(global, "main", proto, AccessFlags::STATIC, &code, 0, 0);
     });
     let rec = file
@@ -691,12 +700,13 @@ fn delobjprop_operand_roles() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Tagged, &[]);
-        let (code, _) = encode_bytecodes(&[
+        let code = encode_bytecodes(&[
             Bytecode::Ldai(Imm(42)),
             Bytecode::Delobjprop(Reg(1)),
             Bytecode::Return,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 2, 0);
     });
 
@@ -736,8 +746,6 @@ fn delobjprop_operand_roles() {
 
 #[test]
 fn merge_abc_records_pair_phase_and_scope_names_per_class() {
-    use erek_abc::ModuleRecordDef;
-
     let file = build(|b| {
         b.set_api(12, "beta1");
 
@@ -746,16 +754,11 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
         b.class_set_source_lang(cls_a, SourceLang::EcmaScript);
         let mod_a = b.class_add_field(
             cls_a,
-            erek_abc::MODULE_RECORD_IDX_FIELD,
+            MODULE_RECORD_IDX_FIELD,
             Type::U32,
             AccessFlags::PUBLIC,
         );
-        let scope_a = b.class_add_field(
-            cls_a,
-            erek_abc::SCOPE_NAMES_FIELD,
-            Type::U32,
-            AccessFlags::PUBLIC,
-        );
+        let scope_a = b.class_add_field(cls_a, SCOPE_NAMES_FIELD, Type::U32, AccessFlags::PUBLIC);
         let dep_b = b.add_string("./b");
         let mod_a_la = b.add_literal_array("La_mod");
         let recs_a = [ModuleRecordDef::RegularImport {
@@ -773,7 +776,7 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
         b.field_set_value_literalarray(scope_a, scope_a_la)
             .expect("wire La scopeNames");
         let proto = b.create_proto(Type::Tagged, &[]);
-        let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         let ma = b.class_add_method(
             cls_a,
             "func_main_0",
@@ -795,22 +798,17 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
         b.class_set_source_lang(cls_b, SourceLang::EcmaScript);
         let mod_b = b.class_add_field(
             cls_b,
-            erek_abc::MODULE_RECORD_IDX_FIELD,
+            MODULE_RECORD_IDX_FIELD,
             Type::U32,
             AccessFlags::PUBLIC,
         );
         let phase_b = b.class_add_field(
             cls_b,
-            erek_abc::MODULE_REQUEST_PHASE_FIELD,
+            MODULE_REQUEST_PHASE_FIELD,
             Type::U32,
             AccessFlags::PUBLIC,
         );
-        let scope_b = b.class_add_field(
-            cls_b,
-            erek_abc::SCOPE_NAMES_FIELD,
-            Type::U32,
-            AccessFlags::PUBLIC,
-        );
+        let scope_b = b.class_add_field(cls_b, SCOPE_NAMES_FIELD, Type::U32, AccessFlags::PUBLIC);
         let dep_c = b.add_string("./c");
         let dep_lazy = b.add_string("./lazy");
         let mod_b_la = b.add_literal_array("Lb_mod");
@@ -848,7 +846,7 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
         b.class_set_source_lang(cls_json, SourceLang::EcmaScript);
         let json_f = b.class_add_field(
             cls_json,
-            erek_abc::JSON_FILE_CONTENT_FIELD,
+            JSON_FILE_CONTENT_FIELD,
             Type::U32,
             AccessFlags::PUBLIC,
         );
@@ -953,7 +951,10 @@ fn r2_d1_try_splits_before_reg_write_after_throwing_call() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (insns, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Ldfalse,
             Bytecode::Sta(Reg(0)),
             Bytecode::Callarg0(Imm(0)),
@@ -1026,7 +1027,10 @@ fn r2_d1_pre_try_fallthrough_instruction_not_in_protected_region() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (insns, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Callarg0(Imm(0)),
             Bytecode::Callarg0(Imm(1)),
             Bytecode::Returnundefined,
@@ -1122,7 +1126,10 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
 
-        let (insns_m0, off_m0) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns_m0,
+            inst_offsets: off_m0,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(10)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Callarg0(Imm(0)),
@@ -1164,7 +1171,10 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
         );
         b.method_set_code(m0, code_m0);
 
-        let (insns_m1, off_m1) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns_m1,
+            inst_offsets: off_m1,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(7)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Callarg0(Imm(0)),
@@ -1372,7 +1382,10 @@ fn issue_100a_live_non_throwing_try_retains_lexical_region_without_exc_edges_and
         let cls = b.add_global_class();
         let my_err = b.add_foreign_class("LMyError;");
         let proto = b.create_proto(Type::Void, &[]);
-        let (insns, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(42)),
             Bytecode::Jmp(Label(5)),
             Bytecode::Sta(Reg(0)),
@@ -1410,7 +1423,10 @@ fn issue_100a_live_non_throwing_try_retains_lexical_region_without_exc_edges_and
         //   [3] sta v0           ┐ unreferenced catch [3..6)
         //   [4] lda v0           │
         //   [5] return           ┘
-        let (insns_dead, off_dead) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns_dead,
+            inst_offsets: off_dead,
+        } = encode_bytecodes(&[
             Bytecode::Returnundefined,
             Bytecode::Callarg0(Imm(0)),
             Bytecode::Return,
@@ -1601,7 +1617,10 @@ fn issue_100a_normal_only_and_post_pruned_handler_preserves_normal_acc() {
         let proto = b.create_proto(Type::Void, &[]);
 
         // Method 0: dead try body + live `ldai 42; jmp handler`
-        let (insns0, off0) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns0,
+            inst_offsets: off0,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(42)),
             Bytecode::Jmp(Label(3)),
             Bytecode::Throw,
@@ -1633,7 +1652,10 @@ fn issue_100a_normal_only_and_post_pruned_handler_preserves_normal_acc() {
         b.method_set_code(m0, code0);
 
         // Method 1: live non-throwing try + fallthrough into handler carrying `42`
-        let (insns1, off1) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns1,
+            inst_offsets: off1,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(42)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Lda(Reg(0)),
@@ -1846,7 +1868,10 @@ fn issue_100a_mixed_throwing_try_and_normal_jmp_merges_acc_and_exception_param()
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
 
-        let (insns2, off2) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns2,
+            inst_offsets: off2,
+        } = encode_bytecodes(&[
             Bytecode::Lda(Reg(1)),
             Bytecode::Jeqz(Label(4)),
             Bytecode::Callarg0(Imm(0)),
@@ -1954,7 +1979,10 @@ fn issue_100b_inert_inner_catch_preserves_dominating_locals_and_async_funcobj() 
         //   [15] lda v2
         //   [16] asyncfunctionreject v1
         //   [17] return
-        let (insns0, off0) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns0,
+            inst_offsets: off0,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(99)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Asyncfunctionenter,
@@ -2026,7 +2054,10 @@ fn issue_100b_inert_inner_catch_preserves_dominating_locals_and_async_funcobj() 
         //   [15] lda v2
         //   [16] asyncfunctionreject v1
         //   [17] return
-        let (insns1, off1) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns1,
+            inst_offsets: off1,
+        } = encode_bytecodes(&[
             Bytecode::Ldai(Imm(99)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Asyncfunctionenter,
@@ -2324,7 +2355,7 @@ fn stage0_sub2_and_less_normalize_vreg_op_acc_to_lhs_op_rhs_preserving_unsealed_
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[
+        let code = encode_bytecodes(&[
             Bytecode::Lda(Reg(4)),
             Bytecode::Sub2(Imm(0), Reg(3)),
             Bytecode::Sta(Reg(0)),
@@ -2333,7 +2364,8 @@ fn stage0_sub2_and_less_normalize_vreg_op_acc_to_lhs_op_rhs_preserving_unsealed_
             Bytecode::Add2(Imm(0), Reg(0)),
             Bytecode::Return,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(cls, "sub_and_cmp", proto, AccessFlags::STATIC, &code, 1, 5);
     });
     let m = lift_file(&file).expect("lift sub_and_cmp");
@@ -2377,7 +2409,7 @@ fn stage0_sub2_and_less_normalize_vreg_op_acc_to_lhs_op_rhs_preserving_unsealed_
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[
+        let code = encode_bytecodes(&[
             Bytecode::Lda(Reg(3)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Lda(Reg(4)),
@@ -2386,7 +2418,8 @@ fn stage0_sub2_and_less_normalize_vreg_op_acc_to_lhs_op_rhs_preserving_unsealed_
             Bytecode::Jnez(erek_abc::isa::Label(3)),
             Bytecode::Return,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(cls, "loop_sub", proto, AccessFlags::STATIC, &code, 1, 5);
     });
     let lm = lift_file(&loop_file).expect("lift loop_sub");
@@ -2512,7 +2545,7 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
     for cls in dyn_with_static_code.classes.values_mut() {
         for m in &mut cls.methods {
             if let Some(body) = &mut m.body {
-                body.code = erek_abc::MethodCode::Static(erek_abc::StaticMethodCode::default());
+                body.code = erek_abc::MethodCode::Static(StaticMethodCode::default());
             }
         }
     }
@@ -2537,7 +2570,7 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (inner_code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+        let inner_code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
         let inner_m =
             b.class_add_method(cls, "inner", proto, AccessFlags::STATIC, &inner_code, 0, 3);
 
@@ -2546,7 +2579,7 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
         let ct_elem = b.add_string("callType");
         let ann_i32 = b.create_annotation(
             ann_cls,
-            &[erek_abc::AnnotationElemDef {
+            &[AnnotationElemDef {
                 name: ct_elem,
                 tag: b'6', // I32 scalar element (-1 -> all bits 1)
                 value: (-1i32) as u32,
@@ -2558,7 +2591,10 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
         let vname = b.add_string("captured");
         b.literal_array_add_string(scope_la, vname);
 
-        let (outer_code, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code: outer_code,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Newlexenvwithname(Imm(1), PLACEHOLDER),
             Bytecode::Definefunc(Imm(0), PLACEHOLDER, Imm(0)),
             Bytecode::Return,
@@ -2573,20 +2609,10 @@ fn stage0_static_arkts_and_dynamic_frame_abi_roles_modifiers_and_env_base() {
             0,
             3,
         );
-        b.relocate_code_id(
-            outer_m,
-            offsets[0],
-            0,
-            erek_abc::CodeEntity::LiteralArray(scope_la),
-        )
-        .unwrap();
-        b.relocate_code_id(
-            outer_m,
-            offsets[1],
-            0,
-            erek_abc::CodeEntity::Method(inner_m),
-        )
-        .unwrap();
+        b.relocate_code_id(outer_m, offsets[0], 0, CodeEntity::LiteralArray(scope_la))
+            .unwrap();
+        b.relocate_code_id(outer_m, offsets[1], 0, CodeEntity::Method(inner_m))
+            .unwrap();
     });
     let dm = lift_file(&dyn_file).expect("lift dynamic env_base + callType I32");
     verify_clean(&dm);

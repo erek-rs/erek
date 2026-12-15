@@ -25,7 +25,9 @@ fn rewritable_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Return]).unwrap();
+    let code = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Return])
+        .unwrap()
+        .code;
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 3);
     b.deduplicate();
     b.finalize().expect("rewritable fixture must finalize")

@@ -148,10 +148,16 @@ fn roundtrip_idempotent() {
         insn::Sta::new(Reg(0)),
         insn::Jmp::new(Label(0)),
     ];
-    let (bytes1, _) = encode(&program).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: bytes1,
+        inst_offsets: _,
+    } = encode(&program).unwrap();
     let decoded = decode(&bytes1).unwrap();
     let bcs: Vec<Bytecode> = decoded.into_iter().map(|(bc, _)| bc).collect();
-    let (bytes2, _) = encode(&bcs).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: bytes2,
+        inst_offsets: _,
+    } = encode(&bcs).unwrap();
     assert_eq!(bytes1, bytes2, "re-encoded bytes differ");
 }
 

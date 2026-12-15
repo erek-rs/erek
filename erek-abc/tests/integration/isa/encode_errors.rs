@@ -2,7 +2,10 @@ use erek_abc::isa::*;
 
 #[test]
 fn encode_empty_is_ok() {
-    let (bytes, _) = encode(&[]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: bytes,
+        inst_offsets: _,
+    } = encode(&[]).unwrap();
     let decoded = decode(&bytes).unwrap();
     assert!(decoded.is_empty());
 }
@@ -40,7 +43,10 @@ fn encode_label_oob_reg_label() {
 #[test]
 fn encode_label_at_boundary_ok() {
     let program = [insn::Jmp::new(Label(1)), insn::Ldundefined::new()];
-    let (bytes, _) = encode(&program).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: bytes,
+        inst_offsets: _,
+    } = encode(&program).unwrap();
     assert!(!bytes.is_empty(), "encoded bytes should not be empty");
     let decoded = decode(&bytes).unwrap();
     assert_eq!(decoded.len(), 2, "should decode back to 2 instructions");

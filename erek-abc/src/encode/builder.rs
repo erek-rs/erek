@@ -23,7 +23,8 @@ const FOREIGN_HANDLE_BIT: u32 = 0x8000_0000;
 const FOREIGN_HANDLE_MASK: u32 = 0x7fff_ffff;
 
 macro_rules! handle_type {
-    ($name:ident) => {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct $name(pub(super) u32);
 
@@ -36,25 +37,83 @@ macro_rules! handle_type {
     };
 }
 
-handle_type!(StringHandle);
-handle_type!(ClassHandle);
-handle_type!(MethodHandle);
-handle_type!(FieldHandle);
-handle_type!(ProtoHandle);
-handle_type!(CodeHandle);
-handle_type!(LiteralArrayHandle);
-handle_type!(LnpHandle);
-handle_type!(DebugInfoHandle);
-handle_type!(AnnotationHandle);
-handle_type!(ParamHandle);
-handle_type!(MethodHandleItemHandle);
+handle_type!(
+    /// Handle to an interned MUTF-8 `StringItem` in [`Builder`].
+    StringHandle
+);
+handle_type!(
+    /// Handle to a regular or foreign `ClassItem` in [`Builder`].
+    ClassHandle
+);
+handle_type!(
+    /// Handle to a regular or foreign `MethodItem` in [`Builder`].
+    MethodHandle
+);
+handle_type!(
+    /// Handle to a regular or foreign `FieldItem` in [`Builder`].
+    FieldHandle
+);
+handle_type!(
+    /// Handle to a `ProtoItem` signature in [`Builder`].
+    ProtoHandle
+);
+handle_type!(
+    /// Handle to a `CodeItem` method body in [`Builder`].
+    CodeHandle
+);
+handle_type!(
+    /// Handle to a `LiteralArrayItem` in [`Builder`].
+    LiteralArrayHandle
+);
+handle_type!(
+    /// Handle to a `LineNumberProgramItem` in [`Builder`].
+    LnpHandle
+);
+handle_type!(
+    /// Handle to a `DebugInfoItem` in [`Builder`].
+    DebugInfoHandle
+);
+handle_type!(
+    /// Handle to an `AnnotationItem` in [`Builder`].
+    AnnotationHandle
+);
+handle_type!(
+    /// Handle to a parameter slot on a [`MethodHandle`] in [`Builder`].
+    ParamHandle
+);
+handle_type!(
+    /// Handle to a `MethodHandleItem` in [`Builder`].
+    MethodHandleItemHandle
+);
 
-/// A symbolic builder target for a bytecode entity operand.
+/// Symbolic [`Builder`] target for relocating a dynamic bytecode entity operand
+/// via [`Builder::relocate_code_id`].
+///
+/// In modern dynamic `.abc` containers (`9.0.0.0`–`24.0.0.0`), [`Self::String`],
+/// [`Self::Method`], and [`Self::LiteralArray`] **all** relocate into 16-bit
+/// indices within the enclosing method's `IndexHeader` `method_string_literal`
+/// region subtable, while [`Self::Class`] and [`Self::Field`] relocate into the
+/// enclosing region's 16-bit `class_idx` and `field_idx` subtables (legacy
+/// `0.0.0.2` decode-only raw file-offset and global-literal rules do not apply
+/// to [`Builder`]).
 pub enum CodeEntity {
+    /// Relocate operand to a 16-bit index inside the enclosing method's
+    /// `IndexHeader` `method_string_literal` region subtable targeting a
+    /// `StringItem`.
     String(StringHandle),
+    /// Relocate operand to a 16-bit index inside the enclosing method's
+    /// `IndexHeader` `method_string_literal` region subtable targeting a
+    /// regular or foreign `MethodItem`.
     Method(MethodHandle),
+    /// Relocate operand to a 16-bit index inside the enclosing method's
+    /// `IndexHeader` `method_string_literal` region subtable targeting a
+    /// `LiteralArrayItem`.
     LiteralArray(LiteralArrayHandle),
+    /// Relocate operand to a 16-bit index inside the enclosing method's
+    /// `IndexHeader` `class_idx` region subtable.
     Class(ClassHandle),
+    /// Relocate operand to a 16-bit index inside the enclosing method's
+    /// `IndexHeader` `field_idx` region subtable.
     Field(FieldHandle),
 }
 
@@ -62,34 +121,45 @@ pub enum CodeEntity {
 pub struct CatchBlockDef {
     /// Class handle for the exception type, or `None` for catch-all.
     pub type_class: Option<ClassHandle>,
+    /// Starting byte offset of the catch handler inside the `CodeItem` buffer.
     pub handler_pc: u32,
+    /// Byte length covered by the catch handler inside the `CodeItem` buffer.
     pub code_size: u32,
 }
 
 /// Simple annotation element definition.
 pub struct AnnotationElemDef {
+    /// Interned element key name handle.
     pub name: StringHandle,
+    /// ASCII annotation value-type tag byte (e.g. `b'7'` for `u32`).
     pub tag: u8,
+    /// Raw 32-bit scalar payload.
     pub value: u32,
 }
 
-/// Extended annotation element definition (supports arrays).
+/// Extended annotation element definition (supports arrays and 64-bit scalars).
 pub struct AnnotationElemDefEx {
+    /// Interned element key name handle.
     pub name: StringHandle,
+    /// ASCII annotation value-type tag byte (e.g. `b'8'`, `b'C'`, `b'P'`, `b'V'`).
     pub tag: u8,
+    /// Typed scalar, 64-bit scalar, array, or entity-reference payload.
     pub value: AnnotationElemValue,
 }
 
 /// Value of an extended annotation element.
 pub enum AnnotationElemValue {
+    /// Up to 32-bit scalar bits (`u1`..`u32`, `f32::to_bits()`).
     Scalar(u32),
+    /// 64-bit scalar bits (`i64`/`u64` or `f64::to_bits()`).
     Scalar64(u64),
+    /// Array of up to 32-bit scalar element bits.
     Array(Vec<u32>),
-    /// Array of 64-bit scalar values — I64/U64 raw bits or F64::to_bits().
+    /// Array of 64-bit scalar values — `I64`/`U64` raw bits or `f64::to_bits()`.
     Array64(Vec<u64>),
-    /// Entity reference: handle index resolved by tag.
+    /// Entity reference: raw handle index resolved according to [`AnnotationElemDefEx::tag`].
     EntityRef(u32),
-    /// Array of entity references: handle indices resolved by tag.
+    /// Array of entity references: raw handle indices resolved according to [`AnnotationElemDefEx::tag`].
     EntityArray(Vec<u32>),
 }
 
@@ -98,25 +168,41 @@ pub enum AnnotationElemValue {
 /// Variants correspond to the vendored `panda_file::ModuleTag` kinds.
 #[derive(Clone, Copy, Debug)]
 pub enum ModuleRecordDef {
+    /// Named import (`REGULAR_IMPORT`).
     RegularImport {
+        /// Local binding name inside this module.
         local_name: StringHandle,
+        /// Imported binding name in the target module.
         import_name: StringHandle,
+        /// 0-based index into the module requests slice.
         module_request_idx: u16,
     },
+    /// Namespace import (`NAMESPACE_IMPORT`).
     NamespaceImport {
+        /// Local namespace binding name.
         local_name: StringHandle,
+        /// 0-based index into the module requests slice.
         module_request_idx: u16,
     },
+    /// Local export (`LOCAL_EXPORT`).
     LocalExport {
+        /// Local binding name defined in this module.
         local_name: StringHandle,
+        /// Exported binding name.
         export_name: StringHandle,
     },
+    /// Indirect re-export (`INDIRECT_EXPORT`).
     IndirectExport {
+        /// Publicly exported binding name.
         export_name: StringHandle,
+        /// Imported binding name in the upstream module.
         import_name: StringHandle,
+        /// 0-based index into the module requests slice.
         module_request_idx: u16,
     },
+    /// Wildcard re-export (`STAR_EXPORT`).
     StarExport {
+        /// 0-based index into the module requests slice.
         module_request_idx: u16,
     },
 }
@@ -417,18 +503,21 @@ impl Builder {
         ClassHandle(idx)
     }
 
+    /// Set access flags on a defined class.
     pub fn class_set_access_flags(&mut self, cls: ClassHandle, flags: AccessFlags) {
         if let Some(&cid) = self.classes.get(cls.0 as usize) {
             self.container.class_set_access_flags(cid, flags.bits());
         }
     }
 
+    /// Set the source language tag (`ClassTag::SOURCE_LANG`) on a defined class.
     pub fn class_set_source_lang(&mut self, cls: ClassHandle, lang: SourceLang) {
         if let Some(&cid) = self.classes.get(cls.0 as usize) {
             self.container.class_set_source_lang(cid, lang as u8);
         }
     }
 
+    /// Set the superclass of a defined class.
     pub fn class_set_super_class(&mut self, cls: ClassHandle, super_cls: ClassHandle) {
         let Some(&cid) = self.classes.get(cls.0 as usize) else {
             return;
@@ -439,6 +528,7 @@ impl Builder {
         self.container.class_set_super_class(cid, sup);
     }
 
+    /// Append an implemented interface to a defined class.
     pub fn class_add_interface(&mut self, cls: ClassHandle, iface: ClassHandle) {
         let Some(&cid) = self.classes.get(cls.0 as usize) else {
             return;
@@ -449,6 +539,7 @@ impl Builder {
         self.container.class_add_interface(cid, iface_id);
     }
 
+    /// Set the source file string (`ClassTag::SOURCE_FILE`) on a defined class.
     pub fn class_set_source_file(&mut self, cls: ClassHandle, file: StringHandle) {
         let Some(&cid) = self.classes.get(cls.0 as usize) else {
             return;
@@ -602,12 +693,14 @@ impl Builder {
         MethodHandle(idx | FOREIGN_HANDLE_BIT)
     }
 
+    /// Set the source language tag (`MethodTag::SOURCE_LANG`) on a defined method.
     pub fn method_set_source_lang(&mut self, m: MethodHandle, lang: SourceLang) {
         if let Some(&mid) = self.methods.get(m.0 as usize) {
             self.container.method_set_source_lang(mid, lang as u8);
         }
     }
 
+    /// Set the dynamic [`FunctionKind`] encoded in `access_flags[8..15]` on a defined method.
     pub fn method_set_function_kind(&mut self, m: MethodHandle, kind: FunctionKind) {
         self.method_set_function_kind_raw(m, kind as u8);
     }
@@ -618,6 +711,7 @@ impl Builder {
         }
     }
 
+    /// Attach a [`DebugInfoHandle`] (`MethodTag::DEBUG_INFO`) to a defined method.
     pub fn method_set_debug_info(&mut self, m: MethodHandle, debug: DebugInfoHandle) {
         let Some(&mid) = self.methods.get(m.0 as usize) else {
             return;
@@ -628,6 +722,7 @@ impl Builder {
         self.container.methods[mid.idx()].debug_info = Some(did);
     }
 
+    /// Attach a standalone [`CodeHandle`] (including any staged try/catch blocks) to a defined method.
     pub fn method_set_code(&mut self, m: MethodHandle, code: CodeHandle) {
         let Some(&mid) = self.methods.get(m.0 as usize) else {
             return;
@@ -664,6 +759,7 @@ impl Builder {
         }
     }
 
+    /// Add a primitive/tagged parameter slot to a method for parameter annotations.
     pub fn method_add_param(&mut self, m: MethodHandle, ty: Type) -> ParamHandle {
         let m_idx = m.0 as usize;
         let Some(&mid) = self.methods.get(m_idx) else {
@@ -828,6 +924,7 @@ impl Builder {
         FieldHandle(idx | FOREIGN_HANDLE_BIT)
     }
 
+    /// Set a field's initial value to a 32-bit integer scalar.
     pub fn field_set_value_i32(&mut self, f: FieldHandle, value: i32) {
         if let Some(&fid) = self.fields.get(f.0 as usize) {
             let sid = self
@@ -837,6 +934,7 @@ impl Builder {
         }
     }
 
+    /// Set a field's initial value to a 64-bit integer scalar.
     pub fn field_set_value_i64(&mut self, f: FieldHandle, value: i64) {
         if let Some(&fid) = self.fields.get(f.0 as usize) {
             let sid = self
@@ -846,6 +944,7 @@ impl Builder {
         }
     }
 
+    /// Set a field's initial value to a 32-bit IEEE-754 float scalar.
     pub fn field_set_value_f32(&mut self, f: FieldHandle, value: f32) {
         if let Some(&fid) = self.fields.get(f.0 as usize) {
             let sid = self
@@ -855,6 +954,7 @@ impl Builder {
         }
     }
 
+    /// Set a field's initial value to a 64-bit IEEE-754 float scalar.
     pub fn field_set_value_f64(&mut self, f: FieldHandle, value: f64) {
         if let Some(&fid) = self.fields.get(f.0 as usize) {
             let sid = self
@@ -1275,12 +1375,14 @@ impl Builder {
         LnpHandle(idx)
     }
 
+    /// Emit `END_SEQUENCE` (`0x00`) into `lnp`.
     pub fn lnp_emit_end(&mut self, lnp: LnpHandle) {
         if let Some(&lid) = self.lnps.get(lnp.0 as usize) {
             self.lnp_staging.push(StagedLnpOp::End { lnp: lid });
         }
     }
 
+    /// Emit `ADVANCE_PC` (`0x01`) into `lnp` and append `value` to `debug`'s constant pool.
     pub fn lnp_emit_advance_pc(&mut self, lnp: LnpHandle, debug: DebugInfoHandle, value: u32) {
         let (Some(&lid), Some(&did)) = (
             self.lnps.get(lnp.0 as usize),
@@ -1295,6 +1397,7 @@ impl Builder {
         });
     }
 
+    /// Emit `ADVANCE_LINE` (`0x02`) into `lnp` and append `value` to `debug`'s constant pool.
     pub fn lnp_emit_advance_line(&mut self, lnp: LnpHandle, debug: DebugInfoHandle, value: i32) {
         let (Some(&lid), Some(&did)) = (
             self.lnps.get(lnp.0 as usize),
@@ -1332,6 +1435,7 @@ impl Builder {
         });
     }
 
+    /// Emit `SET_COLUMN` (`0x0b`, advancing PC by `pc_inc` first when non-zero).
     pub fn lnp_emit_column(
         &mut self,
         lnp: LnpHandle,
@@ -1353,6 +1457,7 @@ impl Builder {
         });
     }
 
+    /// Emit `START_LOCAL` (`0x03`) for virtual register `reg`.
     pub fn lnp_emit_start_local(
         &mut self,
         lnp: LnpHandle,
@@ -1379,6 +1484,7 @@ impl Builder {
         });
     }
 
+    /// Emit `START_LOCAL_EXTENDED` (`0x04`) for virtual register `reg` with an explicit type signature.
     pub fn lnp_emit_start_local_extended(
         &mut self,
         lnp: LnpHandle,
@@ -1407,6 +1513,7 @@ impl Builder {
         });
     }
 
+    /// Emit `END_LOCAL` (`0x05`) closing the active scope of virtual register `reg`.
     pub fn lnp_emit_end_local(&mut self, lnp: LnpHandle, reg: i32) {
         if let Some(&lid) = self.lnps.get(lnp.0 as usize) {
             self.lnp_staging
@@ -1414,6 +1521,7 @@ impl Builder {
         }
     }
 
+    /// Emit `SET_FILE` (`0x09`) switching the active debug source file.
     pub fn lnp_emit_set_file(
         &mut self,
         lnp: LnpHandle,
@@ -1434,6 +1542,7 @@ impl Builder {
         });
     }
 
+    /// Emit `SET_SOURCE_CODE` (`0x0a`) attaching inline source text to `debug`.
     pub fn lnp_emit_set_source_code(
         &mut self,
         lnp: LnpHandle,
@@ -1884,6 +1993,8 @@ impl Builder {
         }
     }
 
+    /// Deduplicate identical `CodeItem`s, `DebugInfoItem`s, `LineNumberProgramItem`s,
+    /// and `AnnotationItem`s matching upstream `ItemContainer::DeduplicateItems`.
     pub fn deduplicate(&mut self) {
         if self.deferred_error.is_some() {
             return;
@@ -1900,6 +2011,7 @@ impl Builder {
         }
     }
 
+    /// Deduplicate identical `CodeItem`s and `DebugInfoItem`s without deduplicating annotations.
     pub fn deduplicate_code_and_debug_info(&mut self) {
         if self.deferred_error.is_some() {
             return;
@@ -1915,6 +2027,7 @@ impl Builder {
         }
     }
 
+    /// Deduplicate identical `AnnotationItem`s without deduplicating code or debug items.
     pub fn deduplicate_annotations(&mut self) {
         if self.deferred_error.is_some() {
             return;

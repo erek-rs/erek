@@ -24,10 +24,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use erek_abc::{
-    self, AccessFlags, AnnotationValue, Class, Field, Method, ModuleData,
-    ModuleRecord as FileModuleRecord, ModuleRequestPhase, Type,
+use erek_abc::model::{
+    Annotation as FileAnnotation, AnnotationValue, Annotations, ES_MODULE_RECORD_DESCRIPTOR,
+    ES_SCOPE_NAMES_RECORD_DESCRIPTOR, MethodDebugInfo, ModuleData,
+    ModuleRecord as FileModuleRecord, ModuleRequestPhase, ResolvedMethodHandle, SCOPE_NAMES_FIELD,
 };
+use erek_abc::{self, AccessFlags, Class, Field, Method, Type};
 use erek_ir::{
     AnnValue, Annotation, ClassData, ClassId, ClassRole, Const, ConstId, Dialect, EsModule,
     ExportDecl, FieldData, FrameAbi, FuncRole, FunctionData, FunctionKind, ImportDecl, LineEntry,
@@ -281,12 +283,10 @@ pub(crate) fn classify_class_role(
     }
 }
 
-/// Iterate all four retention buckets of an [`erek_abc::Annotations`] set
+/// Iterate all four retention buckets of an [`erek_abc::model::Annotations`] set
 /// in canonical fold order (`compile_time`, `runtime`, `compile_time_type`,
 /// `runtime_type`).
-fn iter_file_annotations(
-    anns: &erek_abc::Annotations,
-) -> impl Iterator<Item = &erek_abc::Annotation> {
+fn iter_file_annotations(anns: &Annotations) -> impl Iterator<Item = &FileAnnotation> {
     anns.compile_time
         .iter()
         .chain(anns.runtime.iter())
@@ -519,10 +519,9 @@ pub fn lift_class_header<'f>(
     let class_desc_exact = lf.file.strings.as_str(class.descriptor);
     let is_standalone_module_record = matches!(
         class_desc_exact,
-        Some(erek_abc::ES_MODULE_RECORD_DESCRIPTOR | "L_ModuleRequestPhaseRecord;")
+        Some(ES_MODULE_RECORD_DESCRIPTOR | "L_ModuleRequestPhaseRecord;")
     );
-    let is_standalone_scope_record =
-        class_desc_exact == Some(erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let is_standalone_scope_record = class_desc_exact == Some(ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
 
     let mut class_module_data: Option<&'f ModuleData> = None;
     let mut class_module_phase: Option<&'f ModuleRequestPhase> = None;
@@ -644,7 +643,7 @@ fn lift_field<'f>(
             // clobber `class_scope_names` and evaluate to `None`.
             if field.field_type == Type::U32
                 && (is_standalone_scope_record
-                    || lf.file.strings.resolve(field.name) == Some(erek_abc::SCOPE_NAMES_FIELD))
+                    || lf.file.strings.resolve(field.name) == Some(SCOPE_NAMES_FIELD))
             {
                 let konst = resolve::const_for_literal_array(lf, index.0)?;
                 if is_standalone_scope_record {
@@ -687,7 +686,7 @@ fn lift_field<'f>(
 /// Lift one bucket list of file annotations.
 fn lift_annotation_list<'f, B: LiftBackend<'f>>(
     lf: &mut B,
-    list: &[erek_abc::Annotation],
+    list: &[FileAnnotation],
     out: &mut Vec<Annotation>,
 ) {
     for a in list {
@@ -713,7 +712,7 @@ fn lift_annotation_list<'f, B: LiftBackend<'f>>(
 /// `runtime_type`.
 pub(crate) fn lift_annotations<'f, B: LiftBackend<'f>>(
     lf: &mut B,
-    anns: &erek_abc::Annotations,
+    anns: &Annotations,
 ) -> Vec<Annotation> {
     let mut out = Vec::new();
     lift_annotation_list(lf, &anns.compile_time, &mut out);
@@ -928,11 +927,11 @@ fn scalar_annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
     lf.backend_const_shape(c)
 }
 
-/// Resolve the display symbol of a [`erek_abc::ResolvedMethodHandle`] via its
+/// Resolve the display symbol of a [`erek_abc::model::ResolvedMethodHandle`] via its
 /// interned `entity` string or dense `target_method` / `target_field` index (`#50`).
 fn method_handle_sym<'f, B: LiftBackend<'f>>(
     lf: &mut B,
-    rmh: &erek_abc::ResolvedMethodHandle,
+    rmh: &ResolvedMethodHandle,
 ) -> Option<Sym> {
     if let Some(s) = lf.backend_sym_of_file_sid(rmh.entity) {
         return Some(s);
@@ -960,10 +959,7 @@ fn method_handle_sym<'f, B: LiftBackend<'f>>(
 /// content is entirely empty (a degenerate line program) — treated as
 /// "no debug info" at this boundary (empty strings are not content,
 /// 980ec16).
-fn debug_is_empty_invention<'f, B: LiftBackend<'f>>(
-    lf: &B,
-    debug: &erek_abc::MethodDebugInfo,
-) -> bool {
+fn debug_is_empty_invention<'f, B: LiftBackend<'f>>(lf: &B, debug: &MethodDebugInfo) -> bool {
     let empty_source = match debug.source_file {
         None => true,
         Some(sid) => lf.file().strings.resolve(sid).is_some_and(|s| s.is_empty()),

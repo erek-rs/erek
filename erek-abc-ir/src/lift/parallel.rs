@@ -2,7 +2,7 @@
 //!
 //! Pass 1 (dense `ClassId` / `FuncId` / `FieldId` reservation) and Pass 2a
 //! (`ClassData` headers + standalone ES module records) execute sequentially on
-//! [`Lifter`]. Pass 2b then decodes lazy [`erek_abc::MethodSpan`]s, builds
+//! [`Lifter`]. Pass 2b then decodes lazy [`erek_abc::model::MethodSpan`]s, builds
 //! CFGs, translates bytecodes, runs Braun SSA + dead-island sweeping + trivial
 //! phi cascade, and maps debug tables **in parallel** across Rayon workers into
 //! isolated [`MethodFragment`]s.

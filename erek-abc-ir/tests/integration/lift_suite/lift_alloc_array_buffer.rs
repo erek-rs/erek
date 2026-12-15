@@ -11,8 +11,9 @@
 //! pair folds to `AllocArray` (v0.1 lifts BOTH deprecated forms to
 //! `CreateArrayWithBuffer` — erek-ir/src/lift/translate.rs:1822).
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_ir::{Const, Op};
 
@@ -36,8 +37,10 @@ fn build_withbuffer(make: impl FnOnce(EntityId) -> Bytecode) -> erek_abc::File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) =
-        encode_bytecodes(&[make(PLACEHOLDER), Bytecode::Returnundefined]).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[make(PLACEHOLDER), Bytecode::Returnundefined]).unwrap();
     let m = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let la = b.add_literal_array("lit");
     let s = b.add_string("x");
@@ -53,11 +56,12 @@ fn createemptyarray_lifts_to_alloc_array_without_shape() {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[
+    let code = encode_bytecodes(&[
         Bytecode::Createemptyarray(Imm(0)),
         Bytecode::Returnundefined,
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let file = decode(&b.finalize().unwrap()).unwrap();
 
@@ -137,7 +141,9 @@ fn deprecated_buffer_forms_preserve_array_vs_object_tag() {
         b.set_api(9, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = encode_bytecodes(&[make(Imm(0)), Bytecode::Returnundefined]).unwrap();
+        let code = encode_bytecodes(&[make(Imm(0)), Bytecode::Returnundefined])
+            .unwrap()
+            .code;
         b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, 0);
         let la = b.add_literal_array("lit");
         let s = b.add_string("x");

@@ -15,9 +15,11 @@
 //!   per-method entity slot interning, and linear `O(N)` quote scanning.
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationElemDefEx, AnnotationElemValue,
-    AnnotationValue, Builder, CatchBlock, Error, FieldValue, LiteralArray, LiteralArrayIdx,
-    LiteralValue, SourceLang, StringPool, TryBlock, Type, Version, decode, encode, inspect_summary,
+    AccessFlags, Builder, CatchBlock, Error, FieldValue, LiteralArray, LiteralArrayIdx,
+    LiteralValue, SourceLang, StringPool, TryBlock, Type, Version,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode, encode, inspect_summary,
+    model::{Annotation, AnnotationElem, AnnotationValue},
     pandasm,
 };
 

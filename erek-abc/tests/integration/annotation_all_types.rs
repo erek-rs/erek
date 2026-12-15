@@ -3,11 +3,13 @@
 //! string-nullptr.
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationElemDefEx, AnnotationElemValue,
-    AnnotationValue, Builder, LiteralValue, MethodHandleType, SourceLang, Type, decode, encode,
+    AccessFlags, Builder, LiteralValue, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode, encode,
+    model::{Annotation, AnnotationElem, AnnotationValue, MethodHandleType},
 };
 
-fn finish(b: &mut Builder, cls: erek_abc::ClassHandle) -> Vec<u8> {
+fn finish(b: &mut Builder, cls: erek_abc::builder::ClassHandle) -> Vec<u8> {
     let proto = b.create_proto(Type::Tagged, &[]);
     let m = b.class_add_method(
         cls,
@@ -29,7 +31,7 @@ fn finish(b: &mut Builder, cls: erek_abc::ClassHandle) -> Vec<u8> {
 /// Resolve a dense [`erek_abc::MethodIdx`] to its method name.
 fn method_name_by_idx(file: &erek_abc::File, idx: erek_abc::MethodIdx) -> String {
     file.method_by_idx(idx)
-        .and_then(|(_, _, m)| file.strings.resolve(m.name))
+        .and_then(|entry| file.strings.resolve(entry.method.name))
         .unwrap_or("<unresolved>")
         .to_string()
 }
@@ -1037,7 +1039,7 @@ fn annotation_embedded_literal_array_all_kinds_encode_roundtrip() {
     let target_idx = erek_abc::MethodIdx(0);
     assert_eq!(
         file.method_by_idx(target_idx)
-            .and_then(|(_, _, m)| file.strings.resolve(m.name)),
+            .and_then(|entry| file.strings.resolve(entry.method.name)),
         Some("func_main_0")
     );
 
@@ -1196,7 +1198,7 @@ fn annotation_categories_encode_roundtrip() {
         access_flags: AccessFlags::PUBLIC,
         is_external: false,
         initial_value: None,
-        annotations: erek_abc::Annotations {
+        annotations: erek_abc::model::Annotations {
             compile_time: vec![f1],
             runtime: vec![f2],
             compile_time_type: vec![f3],
@@ -1223,7 +1225,7 @@ fn annotation_categories_encode_roundtrip() {
     let file2 = decode(&encoded).expect("decode re-encoded");
 
     /// All U32 annotation values across the four buckets of one target.
-    fn all_u32s(anns: &erek_abc::Annotations) -> Vec<u32> {
+    fn all_u32s(anns: &erek_abc::model::Annotations) -> Vec<u32> {
         let mut v: Vec<u32> = [
             &anns.compile_time,
             &anns.runtime,

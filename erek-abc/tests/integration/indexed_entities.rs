@@ -12,7 +12,10 @@ fn invalid_string_and_method_indices_are_reported_with_context() {
         let class = builder.add_global_class();
         builder.class_set_source_lang(class, SourceLang::EcmaScript);
         let proto = builder.create_proto(Type::Tagged, &[]);
-        let (code, _) = encode(&[instruction, Bytecode::Returnundefined]).unwrap();
+        let erek_abc::isa::EncodedCode {
+            code,
+            inst_offsets: _,
+        } = encode(&[instruction, Bytecode::Returnundefined]).unwrap();
         builder.class_add_method(class, "f", proto, AccessFlags::PUBLIC, &code, 0, 0);
         let data = builder.finalize().unwrap();
         match decode(&data).unwrap_err() {

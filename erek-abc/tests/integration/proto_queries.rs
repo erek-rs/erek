@@ -7,7 +7,10 @@ fn proto_queries_preserve_arguments_in_any_order() {
     let class = builder.add_global_class();
     let args = [Type::I32, Type::F64, Type::Bool, Type::I64, Type::U8];
     let proto = builder.create_proto(Type::Tagged, &args);
-    let (code, _) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
     builder.class_add_method(
         class,
         "f",

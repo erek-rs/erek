@@ -20,9 +20,9 @@
 use std::sync::Arc;
 
 use erek_abc::isa::{Bytecode, BytecodeFlags, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::model::{AnnotationValue, LineEntry, LocalVarInfo, MethodDebugInfo, ParamInfo};
 use erek_abc::{
-    AccessFlags, AnnotationValue, Builder, FileType, LiteralValue, SourceLang as FileSourceLang,
-    Type, Version,
+    AccessFlags, Builder, FileType, LiteralValue, SourceLang as FileSourceLang, Type, Version,
 };
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::regalloc;
@@ -991,7 +991,9 @@ fn rewrite_file_and_lower_module_rebuild_method_debug_and_clear_stale_locals() {
     let cls = b.add_global_class();
     b.class_set_source_lang(cls, FileSourceLang::EcmaScript);
     let proto = b.create_proto(Type::Tagged, &[Type::Tagged]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Lda(Reg(0)), Bytecode::Return]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Lda(Reg(0)), Bytecode::Return])
+        .unwrap()
+        .code;
     let m1 = b.class_add_method(cls, "with_dbg", proto, AccessFlags::STATIC, &code, 0, 1);
     b.method_set_source_lang(m1, FileSourceLang::EcmaScript);
     let m2 = b.class_add_method(cls, "stripped_dbg", proto, AccessFlags::STATIC, &code, 0, 1);
@@ -1012,12 +1014,12 @@ fn rewrite_file_and_lower_module_rebuild_method_debug_and_clear_stale_locals() {
     for cls_item in base_file.classes.values_mut() {
         for m in &mut cls_item.methods {
             if base_file.strings.resolve(m.name) == Some("with_dbg") {
-                m.debug = Some(erek_abc::MethodDebugInfo {
+                m.debug = Some(MethodDebugInfo {
                     source_file: Some(sf_orig),
                     source_code: Some(sc_orig),
-                    line_table: vec![erek_abc::LineEntry { index: 0, line: 10 }],
+                    line_table: vec![LineEntry { index: 0, line: 10 }],
                     column_table: Vec::new(),
-                    local_vars: vec![erek_abc::LocalVarInfo {
+                    local_vars: vec![LocalVarInfo {
                         name: stale_var,
                         type_name: empty_s,
                         type_signature: empty_s,
@@ -1025,16 +1027,16 @@ fn rewrite_file_and_lower_module_rebuild_method_debug_and_clear_stale_locals() {
                         start: 0,
                         end: 1,
                     }],
-                    params: vec![erek_abc::ParamInfo {
+                    params: vec![ParamInfo {
                         name: p_arg0,
                         signature: empty_s,
                     }],
                 });
             } else if base_file.strings.resolve(m.name) == Some("stripped_dbg") {
-                m.debug = Some(erek_abc::MethodDebugInfo {
+                m.debug = Some(MethodDebugInfo {
                     source_file: Some(sf_strip),
                     source_code: None,
-                    line_table: vec![erek_abc::LineEntry { index: 0, line: 20 }],
+                    line_table: vec![LineEntry { index: 0, line: 20 }],
                     column_table: Vec::new(),
                     local_vars: Vec::new(),
                     params: Vec::new(),

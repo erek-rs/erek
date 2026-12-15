@@ -7,7 +7,7 @@
 //! `FieldValue::ModuleData` (see module_record_fields.rs). This group covers
 //! the tagged representation only.
 
-use erek_abc::{AccessFlags, Builder, ModuleRecord, SourceLang, Type, decode};
+use erek_abc::{AccessFlags, Builder, SourceLang, Type, decode, model::ModuleRecord};
 
 fn build_module_array() -> Vec<u8> {
     let mut b = Builder::new();

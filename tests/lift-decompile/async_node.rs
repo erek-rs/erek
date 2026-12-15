@@ -39,7 +39,7 @@ fn build_async(name: &str, bytecodes: &[Bytecode], num_vregs: u32) -> erek_ir::M
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     let m = b.class_add_method(cls, name, proto, AccessFlags::STATIC, &code, num_vregs, 0);
     b.method_set_function_kind(m, FileKind::AsyncFunction);
     let file = decode(&b.finalize().unwrap()).unwrap();
@@ -1126,7 +1126,7 @@ fn case_g() -> erek_ir::Module {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = encode_bytecodes(&[
+    let code = encode_bytecodes(&[
         Bytecode::Asyncfunctionenter,
         Bytecode::Sta(Reg(0)), // v0 = async funcobj (context)
         Bytecode::Ldai(Imm(5)),
@@ -1134,7 +1134,8 @@ fn case_g() -> erek_ir::Module {
         Bytecode::Asyncfunctionresolve(Reg(0)),       // resolves with the awaited value
         Bytecode::Return,
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     // No `method_set_function_kind` — the metadata kind stays `None`
     // (the 3.2-era gap shape; `None` lifts to `FunctionKind::Function`).
     b.class_add_method(cls, "g_gap", proto, AccessFlags::STATIC, &code, 4, 0);

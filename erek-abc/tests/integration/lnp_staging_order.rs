@@ -28,8 +28,8 @@
 //! strings as no content.
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, LineEntry, LiteralValue,
-    MethodDebugInfo, SourceLang, Type, decode, encode,
+    AccessFlags, Builder, LiteralValue, SourceLang, Type, decode, encode,
+    model::{Annotation, AnnotationElem, AnnotationValue, LineEntry, MethodDebugInfo},
 };
 
 /// Build the two-method file and rewrite it. With `with_annotation`, m1

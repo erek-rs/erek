@@ -738,6 +738,9 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
         tname = str(t["name"]).upper()
         tcode = int(t["code"])
         lines.append(
+            f"/// `static_core` `TypeId::{tname}` wire discriminant (`0x{tcode:02x}`)."
+        )
+        lines.append(
             f"pub const STATIC_TYPE_ID_{tname}: u8 = 0x{tcode:02x};"
         )
     lines.append("")
@@ -763,6 +766,7 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
         ]
     )
     for idx, prop in enumerate(isa.properties):
+        lines.append(f"        /// `{prop['tag']}` static instruction property flag.")
         lines.append(f"        const {prop['tag'].upper()} = 0x{1 << idx:x};")
     lines.extend(
         [
@@ -776,6 +780,7 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
         ]
     )
     for idx, exc in enumerate(isa.exceptions):
+        lines.append(f"        /// `{exc['tag']}` static exception classification flag.")
         lines.append(f"        const {exc['tag'].upper()} = 0x{1 << idx:x};")
     lines.extend(
         [
@@ -1236,7 +1241,7 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
             "    /// Returns `(instruction, byte_len, raw_jump_offset)` where jump operands",
             "    /// hold placeholder `Label(0)` and `raw_jump_offset` carries the signed",
             "    /// byte displacement relative to the start of the instruction.",
-            "    pub fn decode_one(bytes: &[u8]) -> Result<(Self, usize, Option<i64>), ModernDecodeFault> {",
+            "    pub(crate) fn decode_one(bytes: &[u8]) -> Result<(Self, usize, Option<i64>), ModernDecodeFault> {",
             "        let opcode = read_static_opcode(bytes)?;",
             "        match opcode {",
         ]
@@ -1285,7 +1290,7 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
             "    /// Pack non-jump static instructions into their narrowest legal ISA format",
             "    /// and classify jump instructions for deterministic branch relaxation.",
             '    #[allow(clippy::too_many_lines, reason = "generated per-mnemonic static encoder")]',
-            "    pub fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {",
+            "    pub(crate) fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {",
             "        match *self {",
         ]
     )
@@ -1549,11 +1554,15 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
             for idx, op in enumerate(ops)
         ]
         args_list = ", ".join(f"a{idx}" for idx in range(len(ops)))
+        lines.append(
+            f"    /// Constructor namespace for `{mnemonic}` ([`StaticBytecode::{vname}`])."
+        )
         lines.append(f"    pub struct {vname};")
         lines.append(f"    impl {vname} {{")
         if not params:
             lines.extend(
                 [
+                    f"        /// Construct [`StaticBytecode::{vname}`] (`{mnemonic}`).",
                     "        #[inline]",
                     "        pub const fn new() -> StaticBytecode {",
                     f"            StaticBytecode::{vname}",
@@ -1563,6 +1572,7 @@ def gen_static_bytecode_rs(isa: StaticIsaModel) -> str:
         else:
             lines.extend(
                 [
+                    f"        /// Construct [`StaticBytecode::{vname}`] (`{mnemonic}`).",
                     "        #[inline]",
                     f"        pub const fn new({', '.join(params)}) -> StaticBytecode {{",
                     f"            StaticBytecode::{vname}({args_list})",

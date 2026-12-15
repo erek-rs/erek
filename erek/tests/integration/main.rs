@@ -5,7 +5,7 @@
 //! terminal writes, and hybrid RNOH `.hap` cross-VM taint pairing.
 
 use erek::abc::{AccessFlags, Builder as AbcBuilder, SourceLang, Type};
-use erek::abc_isa::{Bytecode, EntityId, Imm, Reg as AbcReg};
+use erek::abc_isa::{Bytecode, EncodedCode, EntityId, Imm, Reg as AbcReg};
 use erek::hbc::{FunctionSpec, HbcBuilder};
 use erek::hbc_isa::{HbcOp, HbcVersion, Reg as HbcReg};
 use erek::pipeline::analyze::AnalyzeOptions;
@@ -24,14 +24,15 @@ fn build_foldable_abc() -> Vec<u8> {
     let cls = b.add_global_class();
     b.class_set_source_lang(cls, SourceLang::EcmaScript);
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek::abc_isa::encode(&[
+    let code = erek::abc_isa::encode(&[
         Bytecode::Ldai(Imm(19)),
         Bytecode::Sta(AbcReg(0)),
         Bytecode::Ldai(Imm(23)),
         Bytecode::Add2(Imm(0), AbcReg(0)),
         Bytecode::Return,
     ])
-    .expect("encode abc");
+    .expect("encode abc")
+    .code;
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 3);
     b.deduplicate();
     b.finalize().expect("finalize abc")
@@ -191,7 +192,10 @@ fn taint_bytes_supports_custom_toml_and_hybrid_container_linking() {
     b.class_set_source_lang(cls, SourceLang::EcmaScript);
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek::abc_isa::encode(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek::abc_isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder),
         Bytecode::Sta(AbcReg(0)),
         Bytecode::Tryldglobalbyname(Imm(1), placeholder),
@@ -202,10 +206,20 @@ fn taint_bytes_supports_custom_toml_and_hybrid_container_linking() {
     let mh = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 3);
     let src_str = b.add_string("SRC");
     let sink_str = b.add_string("SINK");
-    b.relocate_code_id(mh, offsets[0], 0, erek::abc::CodeEntity::String(src_str))
-        .unwrap();
-    b.relocate_code_id(mh, offsets[2], 0, erek::abc::CodeEntity::String(sink_str))
-        .unwrap();
+    b.relocate_code_id(
+        mh,
+        offsets[0],
+        0,
+        erek::abc::builder::CodeEntity::String(src_str),
+    )
+    .unwrap();
+    b.relocate_code_id(
+        mh,
+        offsets[2],
+        0,
+        erek::abc::builder::CodeEntity::String(sink_str),
+    )
+    .unwrap();
     b.deduplicate();
     let abc = b.finalize().unwrap();
 
@@ -312,7 +326,10 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
     b.class_set_source_lang(rec, SourceLang::EcmaScript);
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (helper_code, helper_off) = erek::abc_isa::encode(&[
+    let EncodedCode {
+        code: helper_code,
+        inst_offsets: helper_off,
+    } = erek::abc_isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder),
         Bytecode::Sta(AbcReg(0)),
         Bytecode::Createemptyobject,
@@ -335,32 +352,35 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
         helper_mh,
         helper_off[0],
         0,
-        erek::abc::CodeEntity::String(src_s),
+        erek::abc::builder::CodeEntity::String(src_s),
     )
     .unwrap();
     b.relocate_code_id(
         helper_mh,
         helper_off[5],
         0,
-        erek::abc::CodeEntity::String(prop_a),
+        erek::abc::builder::CodeEntity::String(prop_a),
     )
     .unwrap();
     b.relocate_code_id(
         helper_mh,
         helper_off[7],
         0,
-        erek::abc::CodeEntity::String(prop_a),
+        erek::abc::builder::CodeEntity::String(prop_a),
     )
     .unwrap();
     b.relocate_code_id(
         helper_mh,
         helper_off[9],
         0,
-        erek::abc::CodeEntity::String(sink_s),
+        erek::abc::builder::CodeEntity::String(sink_s),
     )
     .unwrap();
 
-    let (main_code, main_off) = erek::abc_isa::encode(&[
+    let EncodedCode {
+        code: main_code,
+        inst_offsets: main_off,
+    } = erek::abc_isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Callarg0(Imm(1)),
         Bytecode::Returnundefined,
@@ -379,7 +399,7 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
         main_mh,
         main_off[0],
         0,
-        erek::abc::CodeEntity::Method(helper_mh),
+        erek::abc::builder::CodeEntity::Method(helper_mh),
     )
     .unwrap();
     b.deduplicate();
@@ -504,7 +524,10 @@ fn build_abc_two_sink_prop_a(record_desc: &str) -> Vec<u8> {
     b.class_set_source_lang(rec, SourceLang::EcmaScript);
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (helper_code, helper_off) = erek::abc_isa::encode(&[
+    let EncodedCode {
+        code: helper_code,
+        inst_offsets: helper_off,
+    } = erek::abc_isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder),
         Bytecode::Sta(AbcReg(0)),
         Bytecode::Createemptyobject,
@@ -526,32 +549,35 @@ fn build_abc_two_sink_prop_a(record_desc: &str) -> Vec<u8> {
         helper_mh,
         helper_off[0],
         0,
-        erek::abc::CodeEntity::String(src_s),
+        erek::abc::builder::CodeEntity::String(src_s),
     )
     .unwrap();
     b.relocate_code_id(
         helper_mh,
         helper_off[5],
         0,
-        erek::abc::CodeEntity::String(prop_a),
+        erek::abc::builder::CodeEntity::String(prop_a),
     )
     .unwrap();
     b.relocate_code_id(
         helper_mh,
         helper_off[6],
         0,
-        erek::abc::CodeEntity::String(sink_s),
+        erek::abc::builder::CodeEntity::String(sink_s),
     )
     .unwrap();
     b.relocate_code_id(
         helper_mh,
         helper_off[8],
         0,
-        erek::abc::CodeEntity::String(sink_s),
+        erek::abc::builder::CodeEntity::String(sink_s),
     )
     .unwrap();
 
-    let (main_code, main_off) = erek::abc_isa::encode(&[
+    let EncodedCode {
+        code: main_code,
+        inst_offsets: main_off,
+    } = erek::abc_isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Callarg0(Imm(1)),
         Bytecode::Returnundefined,
@@ -570,7 +596,7 @@ fn build_abc_two_sink_prop_a(record_desc: &str) -> Vec<u8> {
         main_mh,
         main_off[0],
         0,
-        erek::abc::CodeEntity::Method(helper_mh),
+        erek::abc::builder::CodeEntity::Method(helper_mh),
     )
     .unwrap();
     b.deduplicate();

@@ -1,10 +1,12 @@
-//! Acceptance tests for review finding #9: upstream API-24 writers emit a
-//! single ANNOTATION category, so the four builder attach APIs collapse onto
-//! one vector and decode surfaces everything in the `compile_time` bucket.
-//! This pins the *documented* contract (see design/file-format.md), not byte
-//! equality with legacy four-bucket files.
+//! Acceptance tests for single-bucket `ItemContainer` annotation folding:
+//! upstream API-24 writers emit a single `ANNOTATION` category, so the four
+//! builder attach APIs collapse onto one vector and decode surfaces everything
+//! in the `compile_time` bucket. This pins the documented `erek_abc::builder`
+//! contract rather than byte equality with legacy four-bucket files.
 
-use erek_abc::{AccessFlags, AnnotationElemDef, Builder, SourceLang, Type, decode, encode};
+use erek_abc::{
+    AccessFlags, Builder, SourceLang, Type, builder::AnnotationElemDef, decode, encode,
+};
 
 /// Build a file whose class carries one annotation attached through each of
 /// the four category APIs; the U32 element values make them distinguishable.
@@ -47,11 +49,11 @@ fn build_four_buckets() -> Vec<u8> {
     b.finalize().expect("finalize")
 }
 
-fn u32_values(file: &erek_abc::File, anns: &[erek_abc::Annotation]) -> Vec<u32> {
+fn u32_values(file: &erek_abc::File, anns: &[erek_abc::model::Annotation]) -> Vec<u32> {
     let mut out = Vec::new();
     for ann in anns {
         for e in &ann.elements {
-            if let erek_abc::AnnotationValue::U32(v) = e.value {
+            if let erek_abc::model::AnnotationValue::U32(v) = e.value {
                 out.push(v);
             }
         }

@@ -22,13 +22,16 @@
 
 use std::process::Command;
 
+use erek_abc::builder::ModuleRecordDef;
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_isa, insn};
+use erek_abc::model::{
+    Annotation, AnnotationElem, AnnotationValue, JSON_FILE_CONTENT_FIELD, MODULE_RECORD_IDX_FIELD,
+    MODULE_REQUEST_PHASE_FIELD, SCOPE_NAMES_FIELD,
+};
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, CatchBlock, FieldValue,
-    File, FunctionKind as FileFunctionKind, JSON_FILE_CONTENT_FIELD, LiteralArray, LiteralArrayIdx,
-    LiteralValue, MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, Method, MethodBody,
-    ModuleRecordDef, SCOPE_NAMES_FIELD, SourceLang, TryBlock, Type, Version, decode, encode,
-    pandasm,
+    AccessFlags, Builder, CatchBlock, FieldValue, File, FunctionKind as FileFunctionKind,
+    LiteralArray, LiteralArrayIdx, LiteralValue, Method, MethodBody, SourceLang, TryBlock, Type,
+    Version, decode, encode, pandasm,
 };
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
@@ -113,14 +116,15 @@ fn build_synthetic_merge_abc(version: Version) -> Vec<u8> {
 
     let proto = b.create_proto(Type::Tagged, &[]);
     // Foldable `20 + 22` body with the 3 implicit es2abc frame args (`0xF`).
-    let (main_code, _) = encode_isa(&[
+    let main_code = encode_isa(&[
         insn::Ldai::new(Imm(20)),
         insn::Sta::new(Reg(0)),
         insn::Ldai::new(Imm(22)),
         insn::Add2::new(Imm(0), Reg(0)),
         Bytecode::Return,
     ])
-    .expect("encode main_code");
+    .expect("encode main_code")
+    .code;
     let m_main = b.class_add_method(
         cls_main,
         "func_main_0",
@@ -178,7 +182,7 @@ fn build_synthetic_merge_abc(version: Version) -> Vec<u8> {
     // slot 1 (`callruntime.ldlazymodulevar`), local export store (`stmodulevar`),
     // and local export load (`ldlocalmodulevar`) so `lift → lower` proves all
     // three module-var load flavors survive without collapsing to `ldlocalmodulevar`.
-    let (helper_main_code, _) = encode_isa(&[
+    let helper_main_code = encode_isa(&[
         insn::Ldexternalmodulevar::new(Imm(0)),
         insn::Sta::new(Reg(0)),
         insn::CallruntimeLdlazymodulevar::new(Imm(1)),
@@ -187,7 +191,8 @@ fn build_synthetic_merge_abc(version: Version) -> Vec<u8> {
         insn::Ldlocalmodulevar::new(Imm(0)),
         Bytecode::Return,
     ])
-    .expect("encode helper");
+    .expect("encode helper")
+    .code;
     let m_helper_main = b.class_add_method(
         cls_helper,
         "func_main_0",
@@ -199,8 +204,9 @@ fn build_synthetic_merge_abc(version: Version) -> Vec<u8> {
     );
     b.method_set_source_lang(m_helper_main, SourceLang::EcmaScript);
 
-    let (adder_code, _) =
-        encode_isa(&[insn::Ldai::new(Imm(10)), Bytecode::Return]).expect("encode adder");
+    let adder_code = encode_isa(&[insn::Ldai::new(Imm(10)), Bytecode::Return])
+        .expect("encode adder")
+        .code;
     let m_adder = b.class_add_method(
         cls_helper,
         "makeAdder",

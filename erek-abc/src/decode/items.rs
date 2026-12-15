@@ -10,6 +10,7 @@ use crate::error::Error;
 use crate::file::{
     AbcReader, RawAnnotation, RawField, RawFieldValue, RawMethod, RawModuleRecord, StringItemCache,
 };
+use crate::isa::Bytecode;
 use crate::literal::decode_literal_array_values;
 use crate::model::*;
 use crate::string_pool::{StaticAnnBucket, StaticAnnEntry, StaticAnnKey, StaticAnnOwner};
@@ -17,7 +18,7 @@ use crate::types::{
     AccessFlags, AnnotationValueType, Dialect, FunctionKind, SourceLang, Type, TypeId,
     type_id_from_shorty,
 };
-use crate::{Bytecode, StringId, StringPool};
+use crate::{StringId, StringPool};
 
 use super::{
     ABSENT, DecodeDiagnostic, DecodeDiagnostics, ES_MODULE_RECORD_DESCRIPTOR,
@@ -907,13 +908,13 @@ fn decode_module_data_at(
 fn decode_module_request_phase_at(
     reader: &AbcReader<'_>,
     offset: u32,
-) -> Result<crate::ModuleRequestPhase, Error> {
+) -> Result<crate::model::ModuleRequestPhase, Error> {
     let flags = reader.read_module_request_phase(offset).ok_or_else(|| {
         Error::ModuleData(format!(
             "module-request-phase blob at {offset:#x} is unreadable"
         ))
     })?;
-    Ok(crate::ModuleRequestPhase {
+    Ok(crate::model::ModuleRequestPhase {
         source_offset: offset,
         flags,
     })
@@ -1494,7 +1495,12 @@ fn decode_annotation_at_inner(
             let off = frame.off;
 
             consume_ann_budget(ann_budget, 1, off)?;
-            let Some((name_off, raw_tag, raw_val)) = frame.ar.element(idx) else {
+            let Some(crate::file::RawAnnotationElement {
+                name_off,
+                tag: raw_tag,
+                value_raw: raw_val,
+            }) = frame.ar.element(idx)
+            else {
                 return Err(Error::Malformed {
                     field: "annotation element",
                     context: format!("annotation at offset {off:#x}, element {idx}"),

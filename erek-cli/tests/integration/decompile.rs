@@ -500,8 +500,9 @@ fn cli_decompile_name_cache_errors_exit_one_without_creating_empty_outputs() {
 fn cli_decompile_guard_comments_flag_controls_elided_guard_output() {
     use clap::Parser;
     use erek::abc as erek_abc;
-    use erek_abc::isa::{Bytecode, EntityId, Imm};
-    use erek_abc::{AccessFlags, Builder, CodeEntity, Type};
+    use erek_abc::builder::CodeEntity;
+    use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm};
+    use erek_abc::{AccessFlags, Builder, Type};
     use erek_cli::cli::Cli;
 
     let mut b = Builder::new();
@@ -509,7 +510,10 @@ fn cli_decompile_guard_comments_flag_controls_elided_guard_output() {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc::isa::encode(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         Bytecode::Ldai(Imm(0x2a)),
         Bytecode::ThrowUndefinedifholewithname(placeholder),
         Bytecode::Return,

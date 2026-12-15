@@ -6,7 +6,8 @@
 //! argument count when computing handler-liveness pre-write splits (`R2-C1`).
 
 use erek_abc::isa::{StaticBytecode, StaticBytecodeFlags, StaticEntityKind};
-use erek_abc::{StaticEntityRef, StaticMethodEntities, TryBlock};
+use erek_abc::model::StaticMethodEntities;
+use erek_abc::{StaticEntityRef, TryBlock};
 pub(crate) use erek_ir::ssa_build::RawCfg;
 use erek_ir::ssa_build::{
     CfgError, CfgInsn, InsnControl, RawCatch, RawTryBlock, RegOrAcc, build_raw_cfg,

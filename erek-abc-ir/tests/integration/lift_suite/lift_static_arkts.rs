@@ -32,6 +32,7 @@
 use std::sync::Arc;
 
 use erek_abc::isa::{EntityId, Imm, Label, Reg, StaticBytecode as S, StaticEntityKind, Version};
+use erek_abc::model::{StaticCodeStorage, StaticMethodCode, StaticMethodEntities};
 use erek_abc::static_builder::{
     StaticAbcBuilder, StaticAnnotationElem, StaticAnnotationValue, StaticCatchDef,
     StaticDebugLocalDef, StaticFieldInit, StaticLiteralElem, StaticMethodDebugDef, StaticTryDef,
@@ -39,9 +40,8 @@ use erek_abc::static_builder::{
 };
 use erek_abc::{
     AccessFlags, CatchBlock, Class, Field, File, FileType, LiteralArray, LiteralArrayIdx,
-    LiteralValue, Method, MethodBody, MethodCode, SourceLang as AbcSourceLang, StaticCodeStorage,
-    StaticEntityRef, StaticMethodCode, StaticMethodEntities, StringPool, TryBlock, Type, decode,
-    decode_lazy,
+    LiteralValue, Method, MethodBody, MethodCode, SourceLang as AbcSourceLang, StaticEntityRef,
+    StringPool, TryBlock, Type, decode, decode_lazy,
 };
 use erek_abc_ir::{
     LiftError, LiftOptions, lift_file, lift_file_with_options, lift_static_file,

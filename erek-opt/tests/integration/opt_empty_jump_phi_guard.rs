@@ -17,7 +17,7 @@
 //! the direct P path.
 
 use crate::common;
-use erek_abc::isa::{Bytecode, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::isa::{Bytecode, EncodedCode, Imm, Label, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
@@ -213,7 +213,10 @@ fn build_optional_chain_file() -> File {
         Bytecode::Mov(Reg(0), Reg(1)),
         Bytecode::Jmp(Label(9)),
     ];
-    let (bytes, offsets) = encode_bytecodes(&code_seq).unwrap();
+    let EncodedCode {
+        code: bytes,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&code_seq).unwrap();
     assert_eq!(offsets.len(), 13, "every instruction needs an offset");
     builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &bytes, 3, 1);
     builder.deduplicate();

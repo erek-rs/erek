@@ -138,8 +138,10 @@
 
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm};
 use erek_abc::{
-    AccessFlags, AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue,
-    Builder, CodeEntity, Error, FieldValue, SourceLang, Type, decode,
+    AccessFlags, Builder, Error, FieldValue, SourceLang, Type,
+    builder::{AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, CodeEntity},
+    decode,
+    model::AnnotationValue,
 };
 
 // ---------------------------------------------------------------------------
@@ -467,7 +469,10 @@ fn build_minimal_with_room() -> Vec<u8> {
     let proto = b.create_proto(Type::Void, &[]);
     let mut insns = vec![Bytecode::Returnundefined];
     insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (code, _) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let caller = b.class_add_method(cls, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
     b.method_set_source_lang(caller, SourceLang::EcmaScript);
     let lit = b.add_literal_array("lit");

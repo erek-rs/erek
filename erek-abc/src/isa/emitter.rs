@@ -5,7 +5,17 @@ use super::generated::{
     Bytecode, EncodeInsnKind, JMP_IMM32_OPCODE, JumpEncodeMeta, NOP_OPCODE, WideJumpKind,
 };
 
-/// Errors from [`encode`].
+/// Assembled bytecode buffer and per-instruction starting byte offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedCode {
+    /// Assembled raw instruction stream bytes.
+    pub code: Vec<u8>,
+    /// Starting byte offset of each input instruction inside [`Self::code`]
+    /// (`inst_offsets.len() == instructions.len()`).
+    pub inst_offsets: Vec<u32>,
+}
+
+/// Errors from [`encode`] and [`encode_static`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EncodeError {
     /// An internal invariant of the bytecode encoder was violated.
@@ -145,7 +155,7 @@ fn relax_and_emit(
     mut jumps: Vec<(usize, JumpEncodeMeta, u8)>,
     jmp_imm32_opcode: u8,
     nop_opcode: u8,
-) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
+) -> Result<EncodedCode, EncodeError> {
     let n = kinds.len();
 
     // 2. Deterministic Fenwick-tree monotone branch relaxation (`O(N + P * J log N)`).
@@ -267,7 +277,10 @@ fn relax_and_emit(
     }
 
     debug_assert_eq!(out.len(), total_bytes);
-    Ok((out, offsets))
+    Ok(EncodedCode {
+        code: out,
+        inst_offsets: offsets,
+    })
 }
 
 /// Encode a sequence of instructions into bytecode bytes in pure Safe Rust.
@@ -277,9 +290,9 @@ fn relax_and_emit(
 ///
 /// Uses Szymanski monotone narrow-to-wide span relaxation backed by a Fenwick
 /// prefix-sum tree (`O(N + P * J log N)` where `P <= 3` on typical control flow
-/// and `P <= 2J` worst-case). Returns `(bytes, offsets)` where `offsets[i]` is
-/// the starting byte offset of instruction `i` within `bytes`
-/// (`offsets.len() == instructions.len()` even when a far `> 32 KiB`
+/// and `P <= 2J` worst-case). Returns [`EncodedCode`] where `inst_offsets[i]` is
+/// the starting byte offset of instruction `i` within `code`
+/// (`inst_offsets.len() == instructions.len()` even when a far `> 32 KiB`
 /// conditional jump expands into an inverted-branch + `jmp.32` trampoline).
 ///
 /// ```
@@ -289,15 +302,18 @@ fn relax_and_emit(
 ///     insn::Jmp::new(Label(1)),
 ///     insn::Ldundefined::new(),
 /// ];
-/// let (bytes, offsets) = encode(program)?;
-/// assert_eq!(offsets, vec![0, 2]);
-/// assert_eq!(bytes.len(), 3);
+/// let encoded = encode(program)?;
+/// assert_eq!(encoded.inst_offsets, vec![0, 2]);
+/// assert_eq!(encoded.code.len(), 3);
 /// # Ok::<(), erek_abc::isa::EncodeError>(())
 /// ```
-pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
+pub fn encode(instructions: &[Bytecode]) -> Result<EncodedCode, EncodeError> {
     let n = instructions.len();
     if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(EncodedCode {
+            code: Vec::new(),
+            inst_offsets: Vec::new(),
+        });
     }
     if n > u32::MAX as usize {
         return Err(EncodeError::TooManyInstructions(n));
@@ -333,10 +349,13 @@ pub fn encode(instructions: &[Bytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeEr
 /// Encode a sequence of `static_core` / ArkTS 1.2 [`StaticBytecode`] instructions
 /// into raw bytecode bytes using deterministic Fenwick-tree branch relaxation,
 /// automatic narrowest format selection, and inverted-condition far-jump trampolines.
-pub fn encode_static(program: &[StaticBytecode]) -> Result<(Vec<u8>, Vec<u32>), EncodeError> {
-    let n = program.len();
+pub fn encode_static(instructions: &[StaticBytecode]) -> Result<EncodedCode, EncodeError> {
+    let n = instructions.len();
     if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(EncodedCode {
+            code: Vec::new(),
+            inst_offsets: Vec::new(),
+        });
     }
     if n > u32::MAX as usize {
         return Err(EncodeError::TooManyInstructions(n));
@@ -346,7 +365,7 @@ pub fn encode_static(program: &[StaticBytecode]) -> Result<(Vec<u8>, Vec<u32>), 
     let mut sizes: Vec<u8> = Vec::with_capacity(n);
     let mut jumps: Vec<(usize, JumpEncodeMeta, u8)> = Vec::new();
 
-    for (idx, bc) in program.iter().enumerate() {
+    for (idx, bc) in instructions.iter().enumerate() {
         let kind = bc
             .classify_for_encode()
             .map_err(|()| EncodeError::OperandOutOfRange)?;

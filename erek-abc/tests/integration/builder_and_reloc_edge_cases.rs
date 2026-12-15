@@ -7,9 +7,10 @@
 //! - 64-bit annotation array elements (`I64`, `U64`, `F64`) round-trip cleanly
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationElemDefEx, AnnotationElemValue,
-    AnnotationValue, Annotations, Builder, Error, LiteralArray, LiteralArrayIdx, LiteralValue,
-    SourceLang, Type, decode, encode,
+    AccessFlags, Builder, Error, LiteralArray, LiteralArrayIdx, LiteralValue, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode, encode,
+    model::{Annotation, AnnotationElem, AnnotationValue, Annotations},
 };
 
 /// Build a method carrying debug info with a local variable whose scope

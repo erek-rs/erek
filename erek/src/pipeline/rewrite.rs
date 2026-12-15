@@ -681,23 +681,23 @@ mod tests {
     #[test]
     fn rewrite_opt_rebuilds_line_table_in_bounds_and_clears_stale_local_vars() {
         use erek_abc::isa::{Bytecode, Imm, Reg};
-        use erek_abc::{
-            AccessFlags, Builder, LineEntry, LocalVarInfo, MethodDebugInfo, SourceLang, Type,
-        };
+        use erek_abc::model::{LineEntry, LocalVarInfo, MethodDebugInfo};
+        use erek_abc::{AccessFlags, Builder, SourceLang, Type};
 
         let mut b = Builder::new();
         b.set_api(12, "");
         let cls = b.add_global_class();
         b.class_set_source_lang(cls, SourceLang::EcmaScript);
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _offsets) = erek_abc::isa::encode(&[
+        let code = erek_abc::isa::encode(&[
             Bytecode::Ldai(Imm(1)),
             Bytecode::Sta(Reg(0)),
             Bytecode::Ldai(Imm(2)),
             Bytecode::Add2(Imm(0), Reg(0)),
             Bytecode::Return,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 3);
         b.deduplicate();
         let seed_abc = b.finalize().expect("seed foldable abc must finalize");
@@ -781,9 +781,9 @@ mod tests {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _offsets) =
-            erek_abc::isa::encode(&[Bytecode::Jeqnull(Label(0)), Bytecode::Returnundefined])
-                .unwrap();
+        let code = erek_abc::isa::encode(&[Bytecode::Jeqnull(Label(0)), Bytecode::Returnundefined])
+            .unwrap()
+            .code;
         b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 1, 0);
         b.deduplicate();
         let unliftable_abc = b.finalize().unwrap();
@@ -810,7 +810,9 @@ mod tests {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+            .unwrap()
+            .code;
         b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 1, 3);
         b.deduplicate();
         let body_abc = b.finalize().unwrap();
@@ -891,7 +893,9 @@ mod tests {
         dyn_b.set_api(12, "");
         let dyn_cls = dyn_b.add_global_class();
         let dyn_proto = dyn_b.create_proto(Type::Void, &[]);
-        let (dyn_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let dyn_code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+            .unwrap()
+            .code;
         dyn_b.class_add_method(
             dyn_cls,
             "func_main_0",
@@ -992,7 +996,9 @@ mod tests {
         dyn_b.set_api(12, "");
         let dyn_cls = dyn_b.add_global_class();
         let dyn_proto = dyn_b.create_proto(Type::Void, &[]);
-        let (dyn_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let dyn_code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+            .unwrap()
+            .code;
         dyn_b.class_add_method(
             dyn_cls,
             "func_main_0",

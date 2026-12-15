@@ -25,7 +25,7 @@ fn build(bytecodes: &[Bytecode], num_vregs: u32) -> erek_abc::File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, num_vregs, 0);
     decode(&b.finalize().unwrap()).unwrap()
 }

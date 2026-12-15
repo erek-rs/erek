@@ -1,11 +1,11 @@
 //! Test group B — try/catch blocks: multi-catch, catch-all, nested try
 //! regions, and handler ranges surviving the round-trip.
 
-use erek_abc::{AccessFlags, Builder, CatchBlockDef, SourceLang, Type, decode};
+use erek_abc::{AccessFlags, Builder, SourceLang, Type, builder::CatchBlockDef, decode};
 
 fn build(
     code: &[u8],
-    configure: impl FnOnce(&mut Builder, erek_abc::CodeHandle, erek_abc::ClassHandle),
+    configure: impl FnOnce(&mut Builder, erek_abc::builder::CodeHandle, erek_abc::builder::ClassHandle),
 ) -> Vec<u8> {
     let mut b = Builder::new();
     b.set_api(12, "beta1");

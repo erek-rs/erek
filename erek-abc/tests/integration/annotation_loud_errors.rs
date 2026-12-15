@@ -16,8 +16,10 @@
 //!   requires declared file_size <= buffer length.
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, Error,
-    MethodHandleType, SourceLang, Type, decode,
+    AccessFlags, Builder, Error, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode,
+    model::{AnnotationValue, MethodHandleType},
 };
 
 /// Build a file whose global class carries one runtime annotation with a

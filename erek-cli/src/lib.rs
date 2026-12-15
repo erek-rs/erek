@@ -685,7 +685,9 @@ mod tests {
         b.set_api(12, "");
         let cls = b.add_global_class();
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+            .unwrap()
+            .code;
         b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
         b.deduplicate();
         let abc: Arc<[u8]> = Arc::from(b.finalize().expect("finalize"));

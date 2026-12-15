@@ -4,10 +4,9 @@ use crate::isa::EntityKind;
 
 use super::super::*;
 use super::{doc, one_function};
+use crate::model::{AnnotationValue, ModuleRecord};
 use crate::types::HasAccessFlags as _;
-use crate::{
-    AnnotationValue, EntityRef, FieldValue, LiteralArrayIdx, LiteralValue, ModuleRecord, Type,
-};
+use crate::{EntityRef, FieldValue, LiteralArrayIdx, LiteralValue, Type};
 
 // -- Positive batch: handwritten-only constructs ------------------------
 

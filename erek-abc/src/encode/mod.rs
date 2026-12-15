@@ -255,8 +255,10 @@ pub fn encode_with_options(file: &File, options: EncodeOptions) -> Result<Vec<u8
                 let (code_bytes, byte_offsets, method_entity_ops) =
                     if let Some(ref body) = method.body {
                         let bcs = body.bytecodes();
-                        let (cb, offs) = crate::isa::encode(&bcs)
-                            .map_err(|e| Error::BytecodeEncode(e.to_string()))?;
+                        let crate::isa::EncodedCode {
+                            code: cb,
+                            inst_offsets: offs,
+                        } = crate::isa::encode(&bcs)?;
                         let mut ops_out = Vec::new();
                         for (instruction, &byte_offset) in bcs.iter().zip(&offs) {
                             let (ops, len) = instruction.entity_operands_inline();

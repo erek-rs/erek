@@ -7,8 +7,11 @@ use crate::vendor_enums as sys;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(i8)]
 pub enum FileType {
+    /// Unrecognized, truncated, or structurally invalid container header.
     Invalid = -1,
+    /// Dynamic ECMAScript / ArkTS 1.0–1.1 container (`60`-byte header).
     Dynamic = 0,
+    /// Static ArkTS 1.2 / `static_core` container (`64`-byte or `72`-byte header).
     Static = 1,
 }
 
@@ -124,63 +127,104 @@ bitflags::bitflags! {
     /// Access flags for classes, methods, and fields.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct AccessFlags: u32 {
+        /// `ACC_PUBLIC` (`0x0001`).
         const PUBLIC       = sys::AbcAccessFlags_ABC_ACC_PUBLIC;
+        /// `ACC_PRIVATE` (`0x0002`).
         const PRIVATE      = sys::AbcAccessFlags_ABC_ACC_PRIVATE;
+        /// `ACC_PROTECTED` (`0x0004`).
         const PROTECTED    = sys::AbcAccessFlags_ABC_ACC_PROTECTED;
+        /// `ACC_STATIC` (`0x0008`).
         const STATIC       = sys::AbcAccessFlags_ABC_ACC_STATIC;
+        /// `ACC_FINAL` (`0x0010`).
         const FINAL        = sys::AbcAccessFlags_ABC_ACC_FINAL;
+        /// `ACC_SUPER` (`0x0020`).
         const SUPER        = sys::AbcAccessFlags_ABC_ACC_SUPER;
+        /// `ACC_SYNCHRONIZED` (`0x0020`).
         const SYNCHRONIZED = sys::AbcAccessFlags_ABC_ACC_SYNCHRONIZED;
+        /// `ACC_BRIDGE` (`0x0040`).
         const BRIDGE       = sys::AbcAccessFlags_ABC_ACC_BRIDGE;
+        /// `ACC_VOLATILE` (`0x0040`).
         const VOLATILE     = sys::AbcAccessFlags_ABC_ACC_VOLATILE;
+        /// `ACC_TRANSIENT` (`0x0080`).
         const TRANSIENT    = sys::AbcAccessFlags_ABC_ACC_TRANSIENT;
+        /// `ACC_VARARGS` (`0x0080`).
         const VARARGS      = sys::AbcAccessFlags_ABC_ACC_VARARGS;
+        /// `ACC_NATIVE` (`0x0100`).
         const NATIVE       = sys::AbcAccessFlags_ABC_ACC_NATIVE;
+        /// `ACC_INTERFACE` (`0x0200`).
         const INTERFACE    = sys::AbcAccessFlags_ABC_ACC_INTERFACE;
+        /// `ACC_ABSTRACT` (`0x0400`).
         const ABSTRACT     = sys::AbcAccessFlags_ABC_ACC_ABSTRACT;
+        /// `ACC_STRICT` (`0x0800`).
         const STRICT       = sys::AbcAccessFlags_ABC_ACC_STRICT;
+        /// `ACC_SYNTHETIC` (`0x1000`).
         const SYNTHETIC    = sys::AbcAccessFlags_ABC_ACC_SYNTHETIC;
+        /// `ACC_ANNOTATION` (`0x2000`).
         const ANNOTATION   = sys::AbcAccessFlags_ABC_ACC_ANNOTATION;
+        /// `ACC_ENUM` (`0x4000`).
         const ENUM         = sys::AbcAccessFlags_ABC_ACC_ENUM;
+        /// `ACC_CONSTRUCTOR` (`0x0001_0000`).
         const CONSTRUCTOR            = sys::AbcAccessFlags_ABC_ACC_CONSTRUCTOR;
+        /// `ACC_HAS_DEFAULT_METHODS` (`0x0002_0000`).
         const HAS_DEFAULT_METHODS    = sys::AbcAccessFlags_ABC_ACC_HAS_DEFAULT_METHODS;
+        /// `ACC_DEFAULT_INTERFACE_METHOD` (`0x0004_0000`).
         const DEFAULT_INTERFACE_METHOD = sys::AbcAccessFlags_ABC_ACC_DEFAULT_INTERFACE_METHOD;
+        /// `ACC_SINGLE_IMPL` (`0x0008_0000`).
         const SINGLE_IMPL  = sys::AbcAccessFlags_ABC_ACC_SINGLE_IMPL;
+        /// `ACC_INTRINSIC` (`0x0020_0000`).
         const INTRINSIC    = sys::AbcAccessFlags_ABC_ACC_INTRINSIC;
+        /// `ACC_PROXY` (`0x0002_0000`).
         const PROXY        = sys::AbcAccessFlags_ABC_ACC_PROXY;
+        /// `ACC_FAST_NATIVE` (`0x0008_0000`).
         const FAST_NATIVE  = sys::AbcAccessFlags_ABC_ACC_FAST_NATIVE;
+        /// `ACC_CRITICAL_NATIVE` (`0x0010_0000`).
         const CRITICAL_NATIVE = sys::AbcAccessFlags_ABC_ACC_CRITICAL_NATIVE;
     }
 }
 
 /// Trait for types that carry [`AccessFlags`].
-///
-/// `is_static` is the only convenience accessor with callers (pandasm
-/// emission); the other flag checks were deleted as dead surface.
 pub trait HasAccessFlags {
+    /// Return the item's raw [`AccessFlags`] bitmask.
     fn access_flags(&self) -> AccessFlags;
 
+    /// Whether [`AccessFlags::STATIC`] is set.
     fn is_static(&self) -> bool {
         self.access_flags().contains(AccessFlags::STATIC)
     }
 }
 
-/// Resolved type used in method signatures.
+/// Resolved type used in method signatures and field declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
+    /// `void` return type (`TypeId::VOID`).
     Void,
+    /// 1-bit boolean (`u1`, `TypeId::U1`).
     Bool,
+    /// Signed 8-bit integer (`i8`, `TypeId::I8`).
     I8,
+    /// Unsigned 8-bit integer (`u8`, `TypeId::U8`).
     U8,
+    /// Signed 16-bit integer (`i16`, `TypeId::I16`).
     I16,
+    /// Unsigned 16-bit integer (`u16`, `TypeId::U16`).
     U16,
+    /// Signed 32-bit integer (`i32`, `TypeId::I32`).
     I32,
+    /// Unsigned 32-bit integer (`u32`, `TypeId::U32`).
     U32,
+    /// Signed 64-bit integer (`i64`, `TypeId::I64`).
     I64,
+    /// Unsigned 64-bit integer (`u64`, `TypeId::U64`).
     U64,
+    /// 32-bit IEEE-754 float (`f32`, `TypeId::F32`).
     F32,
+    /// 64-bit IEEE-754 float (`f64`, `TypeId::F64`).
     F64,
+    /// Dynamically tagged value (`any`, `TypeId::TAGGED`; `0x0e` in dynamic `libpandafile`,
+    /// `0x0d` in static `libarkfile`).
     Tagged,
+    /// Class or array reference descriptor (`TypeId::REFERENCE`; `0x0d` in dynamic
+    /// `libpandafile`, `0x0e` in static `libarkfile`).
     Reference(crate::StringId),
 }
 
@@ -298,10 +342,16 @@ impl TryFrom<u8> for TypeId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SourceLang {
+    /// ECMAScript (`.language ECMAScript`, wire `0`).
     EcmaScript = sys::SourceLang_ECMASCRIPT,
+    /// Default untagged PandaAssembly (`.language PandaAssembly`, wire `1`).
     PandaAssembly = sys::SourceLang_PANDA_ASSEMBLY,
+    /// JavaScript (`.language JavaScript`, wire `2`).
     JavaScript = sys::SourceLang_JAVASCRIPT,
+    /// TypeScript (`.language TypeScript`, wire `3`).
     TypeScript = sys::SourceLang_TYPESCRIPT,
+    /// ArkTS (`.language ArkTS` wire `4` in dynamic `.abc`; `.language eTS` wire `5` in
+    /// `static_core` ArkTS 1.2 `.abc`).
     ArkTs = sys::SourceLang_ARKTS,
 }
 
@@ -319,18 +369,28 @@ impl TryFrom<u8> for SourceLang {
     }
 }
 
-/// Function kind (arrow, generator, async, etc.).
+/// Function kind encoded in dynamic `MethodItem::access_flags[8..15]` (always
+/// [`FunctionKind::None`] under [`Dialect::Static`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FunctionKind {
+    /// Untyped or static-VM method (`NONE = 0x0`).
     None = sys::FunctionKind_NONE,
+    /// Ordinary JS/TS function (`FUNCTION = 0x1`).
     Function = sys::FunctionKind_FUNCTION,
+    /// Non-constructor function such as arrow or concise method (`NC_FUNCTION = 0x2`).
     NcFunction = sys::FunctionKind_NC_FUNCTION,
+    /// Generator function `function*` (`GENERATOR_FUNCTION = 0x3`).
     GeneratorFunction = sys::FunctionKind_GENERATOR_FUNCTION,
+    /// Async function `async function` (`ASYNC_FUNCTION = 0x4`).
     AsyncFunction = sys::FunctionKind_ASYNC_FUNCTION,
+    /// Async generator function `async function*` (`ASYNC_GENERATOR_FUNCTION = 0x5`).
     AsyncGeneratorFunction = sys::FunctionKind_ASYNC_GENERATOR_FUNCTION,
+    /// Async arrow / non-constructor function (`ASYNC_NC_FUNCTION = 0x6`).
     AsyncNcFunction = sys::FunctionKind_ASYNC_NC_FUNCTION,
+    /// `@Concurrent` taskpool function (`CONCURRENT_FUNCTION = 0x7`).
     ConcurrentFunction = sys::FunctionKind_CONCURRENT_FUNCTION,
+    /// `@Sendable` class/function (`SENDABLE_FUNCTION = 0x8` bitmask in `access_flags[8..15]`).
     SendableFunction = sys::FunctionKind_SENDABLE_FUNCTION,
 }
 

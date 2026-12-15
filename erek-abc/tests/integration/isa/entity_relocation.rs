@@ -6,7 +6,10 @@ use erek_abc::isa::{
 fn rewrites_the_selected_id_without_changing_other_operands() {
     let instruction =
         Bytecode::Defineclasswithbuffer(Imm(3), EntityId(4), EntityId(5), Imm(6), Reg(7));
-    let (mut bytes, _) = encode(&[instruction, Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: mut bytes,
+        inst_offsets: _,
+    } = encode(&[instruction, Bytecode::Returnundefined]).unwrap();
     let size = bytes.len();
     relocate_entity_id(&mut bytes, 1, EntityId(300)).unwrap();
     let decoded = decode(&bytes).unwrap();
@@ -27,7 +30,10 @@ fn rewrites_the_selected_id_without_changing_other_operands() {
 
 #[test]
 fn failed_relocations_leave_bytes_unchanged() {
-    let (mut bytes, _) = encode(&[Bytecode::LdaStr(EntityId(2))]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: mut bytes,
+        inst_offsets: _,
+    } = encode(&[Bytecode::LdaStr(EntityId(2))]).unwrap();
     let original = bytes.clone();
     assert_eq!(
         relocate_entity_id(&mut bytes, 1, EntityId(0)),

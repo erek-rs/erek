@@ -85,7 +85,9 @@ fn build_tiny_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).expect("encode abc");
+    let code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+        .expect("encode abc")
+        .code;
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
     b.deduplicate();
     b.finalize().expect("finalize abc")

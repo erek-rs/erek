@@ -9,8 +9,8 @@
 //! raw value).
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, LiteralValue, Type, decode,
-    encode,
+    AccessFlags, Builder, LiteralValue, Type, decode, encode,
+    model::{Annotation, AnnotationElem, AnnotationValue},
 };
 
 /// Build a base file with one method, attach a class annotation carrying a
@@ -90,7 +90,7 @@ fn annotation_literal_array_method_ref_relocates() {
         );
     };
     let method_ref = values.iter().find_map(|v| match v {
-        LiteralValue::Method(midx) => Some(file2.method_by_idx(*midx)?.2.offset),
+        LiteralValue::Method(midx) => Some(file2.method_by_idx(*midx)?.method.offset),
         _ => None,
     });
     assert_eq!(

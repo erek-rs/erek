@@ -5,10 +5,13 @@
 use std::collections::HashMap;
 
 use erek_abc::isa::EntityKind;
+use erek_abc::model::{
+    Annotation, AnnotationElem, AnnotationValue, Annotations, JSON_FILE_CONTENT_FIELD, ModuleData,
+    ModuleRecord, ModuleRequestPhase, ParamAnnotations,
+};
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Annotations, Field, FieldIdx,
-    FieldValue, FunctionKind as FileFunctionKind, Method, MethodIdx, ModuleData, ModuleRecord,
-    ModuleRequestPhase, ParamAnnotations, SourceLang as FileSourceLang, StringId, StringPool, Type,
+    AccessFlags, Field, FieldIdx, FieldValue, FunctionKind as FileFunctionKind, Method, MethodIdx,
+    SourceLang as FileSourceLang, StringId, StringPool, Type,
 };
 use erek_ir::{
     AnnValue, ClassData, ClassId, Const, ExportDecl, FieldData, FuncId,
@@ -232,7 +235,7 @@ pub(super) fn build_field_shell(
             }
         }
         Some(Const::String(sym)) => intern_sym(&module.sym, strings, *sym).map(|sid| {
-            if module.sym.as_str(fdata.name) == Some(erek_abc::JSON_FILE_CONTENT_FIELD) {
+            if module.sym.as_str(fdata.name) == Some(JSON_FILE_CONTENT_FIELD) {
                 FieldValue::JsonFileContent {
                     source_offset: 0,
                     content: sid,

@@ -10,8 +10,9 @@
 //! definepropertybyname, callruntime.definefieldbyvalue,
 //! callruntime.definefieldbyindex.
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc::builder::{CodeEntity, MethodHandle};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_ir::{Const, Op, ValueDef};
 
@@ -32,13 +33,16 @@ fn verify_clean(m: &erek_ir::Module) {
 fn build(
     bytecodes: &[Bytecode],
     num_vregs: u32,
-    wire: impl FnOnce(&mut Builder, erek_abc::MethodHandle, &[u32]),
+    wire: impl FnOnce(&mut Builder, MethodHandle, &[u32]),
 ) -> erek_abc::File {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(bytecodes).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(bytecodes).unwrap();
     let m = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, num_vregs, 0);
     wire(&mut b, m, &offsets);
     decode(&b.finalize().unwrap()).unwrap()

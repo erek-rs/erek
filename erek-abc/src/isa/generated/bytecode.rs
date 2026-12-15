@@ -60,35 +60,65 @@ bitflags::bitflags! {
     /// Values match the C++ `BytecodeInstruction::Flags` enum generated from `isa.yaml`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct BytecodeFlags: u32 {
+        /// `type_id` instruction property flag.
         const TYPE_ID = 0x1;
+        /// `method_id` instruction property flag.
         const METHOD_ID = 0x2;
+        /// `string_id` instruction property flag.
         const STRING_ID = 0x4;
+        /// `literalarray_id` instruction property flag.
         const LITERALARRAY_ID = 0x8;
+        /// `field_id` instruction property flag.
         const FIELD_ID = 0x10;
+        /// `call` instruction property flag.
         const CALL = 0x20;
+        /// `call_virt` instruction property flag.
         const CALL_VIRT = 0x40;
+        /// `return` instruction property flag.
         const RETURN = 0x80;
+        /// `suspend` instruction property flag.
         const SUSPEND = 0x100;
+        /// `jump` instruction property flag.
         const JUMP = 0x200;
+        /// `conditional` instruction property flag.
         const CONDITIONAL = 0x400;
+        /// `float` instruction property flag.
         const FLOAT = 0x800;
+        /// `dynamic` instruction property flag.
         const DYNAMIC = 0x1000;
+        /// `maybe_dynamic` instruction property flag.
         const MAYBE_DYNAMIC = 0x2000;
+        /// `language_type` instruction property flag.
         const LANGUAGE_TYPE = 0x4000;
+        /// `initialize_type` instruction property flag.
         const INITIALIZE_TYPE = 0x8000;
+        /// `ic_slot` instruction property flag.
         const IC_SLOT = 0x10000;
+        /// `jit_ic_slot` instruction property flag.
         const JIT_IC_SLOT = 0x20000;
+        /// `one_slot` instruction property flag.
         const ONE_SLOT = 0x40000;
+        /// `two_slot` instruction property flag.
         const TWO_SLOT = 0x80000;
+        /// `eight_bit_ic` instruction property flag.
         const EIGHT_BIT_IC = 0x100000;
+        /// `sixteen_bit_ic` instruction property flag.
         const SIXTEEN_BIT_IC = 0x200000;
+        /// `eight_sixteen_bit_ic` instruction property flag.
         const EIGHT_SIXTEEN_BIT_IC = 0x400000;
+        /// `conditional_throw` instruction property flag.
         const CONDITIONAL_THROW = 0x800000;
+        /// `range_0` instruction property flag.
         const RANGE_0 = 0x1000000;
+        /// `range_1` instruction property flag.
         const RANGE_1 = 0x2000000;
+        /// `no_side_effect` instruction property flag.
         const NO_SIDE_EFFECT = 0x4000000;
+        /// `acc_none` instruction property flag.
         const ACC_NONE = 0x8000000;
+        /// `acc_read` instruction property flag.
         const ACC_READ = 0x10000000;
+        /// `acc_write` instruction property flag.
         const ACC_WRITE = 0x20000000;
     }
 }
@@ -103,19 +133,33 @@ bitflags::bitflags! {
     /// Values match the C++ `Exceptions` enum generated from `isa.yaml`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ExceptionType: u32 {
+        /// `x_none` exception classification flag.
         const X_NONE = 0x1;
+        /// `x_null` exception classification flag.
         const X_NULL = 0x2;
+        /// `x_bounds` exception classification flag.
         const X_BOUNDS = 0x4;
+        /// `x_negsize` exception classification flag.
         const X_NEGSIZE = 0x8;
+        /// `x_store` exception classification flag.
         const X_STORE = 0x10;
+        /// `x_abstract` exception classification flag.
         const X_ABSTRACT = 0x20;
+        /// `x_arith` exception classification flag.
         const X_ARITH = 0x40;
+        /// `x_cast` exception classification flag.
         const X_CAST = 0x80;
+        /// `x_classdef` exception classification flag.
         const X_CLASSDEF = 0x100;
+        /// `x_oom` exception classification flag.
         const X_OOM = 0x200;
+        /// `x_init` exception classification flag.
         const X_INIT = 0x400;
+        /// `x_call` exception classification flag.
         const X_CALL = 0x800;
+        /// `x_throw` exception classification flag.
         const X_THROW = 0x1000;
+        /// `x_link` exception classification flag.
         const X_LINK = 0x2000;
     }
 }
@@ -136,8 +180,11 @@ pub const NOP_OPCODE: u8 = 0xd5;
 /// Role of an entity operand, taken from the vendored ISA signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EntityKind {
+    /// `literalarray_id` entity operand role.
     LiteralarrayId,
+    /// `method_id` entity operand role.
     MethodId,
+    /// `string_id` entity operand role.
     StringId,
 }
 
@@ -178,7 +225,7 @@ pub enum ModernEntitySlotFault {
 
 /// Wide-displacement (`> i16`) encoding strategy for a jump mnemonic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WideJumpKind {
+pub(crate) enum WideJumpKind {
     /// Direct 5-byte `op_imm32 rel32` instruction (`jmp`, `jeqz`, `jnez`).
     NativeImm32(u8),
     /// 7-byte trampoline: `inv_op_imm8 +7; jmp_imm32 (target - (pc + 2))`.
@@ -189,7 +236,7 @@ pub enum WideJumpKind {
 
 /// Pure-Rust jump encoding metadata extracted from a [`Bytecode`] jump variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JumpEncodeMeta {
+pub(crate) struct JumpEncodeMeta {
     /// Target instruction index in the input slice.
     pub target: Label,
     /// Optional 8-bit register operand (`jeq`, `jne`, `jstricteq`, `jnstricteq`).
@@ -204,9 +251,14 @@ pub struct JumpEncodeMeta {
 
 /// Pure-Rust pre-encoded instruction classification for linear branch relaxation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EncodeInsnKind {
+pub(crate) enum EncodeInsnKind {
     /// Non-jump instruction pre-packed in its minimal legal format (`len <= 16`).
-    Fixed { bytes: [u8; 16], len: u8 },
+    Fixed {
+        /// Packed instruction bytes (`bytes[..len as usize]`).
+        bytes: [u8; 16],
+        /// Encoded instruction byte length (`<= 16`).
+        len: u8,
+    },
     /// Jump instruction whose byte width (`2..=8`) is resolved during branch relaxation.
     Jump(JumpEncodeMeta),
 }
@@ -10557,7 +10609,7 @@ impl Bytecode {
     /// instructions into their narrowest legal ISA format, matching upstream
     /// `BytecodeEmitter` format selection bit-for-bit.
     #[allow(clippy::too_many_lines, reason = "generated per-mnemonic dispatch")]
-    pub fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {
+    pub(crate) fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {
         match *self {
             Bytecode::Ldundefined => {
                 let mut bytes = [0u8; 16];
@@ -14478,2144 +14530,2680 @@ impl core::fmt::Debug for Bytecode {
 pub mod insn {
     use super::*;
 
+    /// Constructor namespace for `ldundefined` ([`Bytecode::Ldundefined`]).
     pub struct Ldundefined;
     impl Ldundefined {
+        /// Construct [`Bytecode::Ldundefined`] (`ldundefined`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldundefined
         }
     }
 
+    /// Constructor namespace for `ldnull` ([`Bytecode::Ldnull`]).
     pub struct Ldnull;
     impl Ldnull {
+        /// Construct [`Bytecode::Ldnull`] (`ldnull`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldnull
         }
     }
 
+    /// Constructor namespace for `ldtrue` ([`Bytecode::Ldtrue`]).
     pub struct Ldtrue;
     impl Ldtrue {
+        /// Construct [`Bytecode::Ldtrue`] (`ldtrue`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldtrue
         }
     }
 
+    /// Constructor namespace for `ldfalse` ([`Bytecode::Ldfalse`]).
     pub struct Ldfalse;
     impl Ldfalse {
+        /// Construct [`Bytecode::Ldfalse`] (`ldfalse`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldfalse
         }
     }
 
+    /// Constructor namespace for `createemptyobject` ([`Bytecode::Createemptyobject`]).
     pub struct Createemptyobject;
     impl Createemptyobject {
+        /// Construct [`Bytecode::Createemptyobject`] (`createemptyobject`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Createemptyobject
         }
     }
 
+    /// Constructor namespace for `createemptyarray` ([`Bytecode::Createemptyarray`]).
     pub struct Createemptyarray;
     impl Createemptyarray {
+        /// Construct [`Bytecode::Createemptyarray`] (`createemptyarray`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Createemptyarray(a0)
         }
     }
 
+    /// Constructor namespace for `createarraywithbuffer` ([`Bytecode::Createarraywithbuffer`]).
     pub struct Createarraywithbuffer;
     impl Createarraywithbuffer {
+        /// Construct [`Bytecode::Createarraywithbuffer`] (`createarraywithbuffer`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Createarraywithbuffer(a0, a1)
         }
     }
 
+    /// Constructor namespace for `createobjectwithbuffer` ([`Bytecode::Createobjectwithbuffer`]).
     pub struct Createobjectwithbuffer;
     impl Createobjectwithbuffer {
+        /// Construct [`Bytecode::Createobjectwithbuffer`] (`createobjectwithbuffer`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Createobjectwithbuffer(a0, a1)
         }
     }
 
+    /// Constructor namespace for `newobjrange` ([`Bytecode::Newobjrange`]).
     pub struct Newobjrange;
     impl Newobjrange {
+        /// Construct [`Bytecode::Newobjrange`] (`newobjrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::Newobjrange(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `newlexenv` ([`Bytecode::Newlexenv`]).
     pub struct Newlexenv;
     impl Newlexenv {
+        /// Construct [`Bytecode::Newlexenv`] (`newlexenv`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Newlexenv(a0)
         }
     }
 
+    /// Constructor namespace for `add2` ([`Bytecode::Add2`]).
     pub struct Add2;
     impl Add2 {
+        /// Construct [`Bytecode::Add2`] (`add2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Add2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `sub2` ([`Bytecode::Sub2`]).
     pub struct Sub2;
     impl Sub2 {
+        /// Construct [`Bytecode::Sub2`] (`sub2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Sub2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mul2` ([`Bytecode::Mul2`]).
     pub struct Mul2;
     impl Mul2 {
+        /// Construct [`Bytecode::Mul2`] (`mul2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Mul2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `div2` ([`Bytecode::Div2`]).
     pub struct Div2;
     impl Div2 {
+        /// Construct [`Bytecode::Div2`] (`div2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Div2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mod2` ([`Bytecode::Mod2`]).
     pub struct Mod2;
     impl Mod2 {
+        /// Construct [`Bytecode::Mod2`] (`mod2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Mod2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `eq` ([`Bytecode::Eq`]).
     pub struct Eq;
     impl Eq {
+        /// Construct [`Bytecode::Eq`] (`eq`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Eq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `noteq` ([`Bytecode::Noteq`]).
     pub struct Noteq;
     impl Noteq {
+        /// Construct [`Bytecode::Noteq`] (`noteq`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Noteq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `less` ([`Bytecode::Less`]).
     pub struct Less;
     impl Less {
+        /// Construct [`Bytecode::Less`] (`less`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Less(a0, a1)
         }
     }
 
+    /// Constructor namespace for `lesseq` ([`Bytecode::Lesseq`]).
     pub struct Lesseq;
     impl Lesseq {
+        /// Construct [`Bytecode::Lesseq`] (`lesseq`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Lesseq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `greater` ([`Bytecode::Greater`]).
     pub struct Greater;
     impl Greater {
+        /// Construct [`Bytecode::Greater`] (`greater`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Greater(a0, a1)
         }
     }
 
+    /// Constructor namespace for `greatereq` ([`Bytecode::Greatereq`]).
     pub struct Greatereq;
     impl Greatereq {
+        /// Construct [`Bytecode::Greatereq`] (`greatereq`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Greatereq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shl2` ([`Bytecode::Shl2`]).
     pub struct Shl2;
     impl Shl2 {
+        /// Construct [`Bytecode::Shl2`] (`shl2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Shl2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shr2` ([`Bytecode::Shr2`]).
     pub struct Shr2;
     impl Shr2 {
+        /// Construct [`Bytecode::Shr2`] (`shr2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Shr2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ashr2` ([`Bytecode::Ashr2`]).
     pub struct Ashr2;
     impl Ashr2 {
+        /// Construct [`Bytecode::Ashr2`] (`ashr2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Ashr2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `and2` ([`Bytecode::And2`]).
     pub struct And2;
     impl And2 {
+        /// Construct [`Bytecode::And2`] (`and2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::And2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `or2` ([`Bytecode::Or2`]).
     pub struct Or2;
     impl Or2 {
+        /// Construct [`Bytecode::Or2`] (`or2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Or2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xor2` ([`Bytecode::Xor2`]).
     pub struct Xor2;
     impl Xor2 {
+        /// Construct [`Bytecode::Xor2`] (`xor2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Xor2(a0, a1)
         }
     }
 
+    /// Constructor namespace for `exp` ([`Bytecode::Exp`]).
     pub struct Exp;
     impl Exp {
+        /// Construct [`Bytecode::Exp`] (`exp`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Exp(a0, a1)
         }
     }
 
+    /// Constructor namespace for `typeof` ([`Bytecode::Typeof`]).
     pub struct Typeof;
     impl Typeof {
+        /// Construct [`Bytecode::Typeof`] (`typeof`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Typeof(a0)
         }
     }
 
+    /// Constructor namespace for `tonumber` ([`Bytecode::Tonumber`]).
     pub struct Tonumber;
     impl Tonumber {
+        /// Construct [`Bytecode::Tonumber`] (`tonumber`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Tonumber(a0)
         }
     }
 
+    /// Constructor namespace for `tonumeric` ([`Bytecode::Tonumeric`]).
     pub struct Tonumeric;
     impl Tonumeric {
+        /// Construct [`Bytecode::Tonumeric`] (`tonumeric`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Tonumeric(a0)
         }
     }
 
+    /// Constructor namespace for `neg` ([`Bytecode::Neg`]).
     pub struct Neg;
     impl Neg {
+        /// Construct [`Bytecode::Neg`] (`neg`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Neg(a0)
         }
     }
 
+    /// Constructor namespace for `not` ([`Bytecode::Not`]).
     pub struct Not;
     impl Not {
+        /// Construct [`Bytecode::Not`] (`not`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Not(a0)
         }
     }
 
+    /// Constructor namespace for `inc` ([`Bytecode::Inc`]).
     pub struct Inc;
     impl Inc {
+        /// Construct [`Bytecode::Inc`] (`inc`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Inc(a0)
         }
     }
 
+    /// Constructor namespace for `dec` ([`Bytecode::Dec`]).
     pub struct Dec;
     impl Dec {
+        /// Construct [`Bytecode::Dec`] (`dec`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Dec(a0)
         }
     }
 
+    /// Constructor namespace for `istrue` ([`Bytecode::Istrue`]).
     pub struct Istrue;
     impl Istrue {
+        /// Construct [`Bytecode::Istrue`] (`istrue`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Istrue
         }
     }
 
+    /// Constructor namespace for `isfalse` ([`Bytecode::Isfalse`]).
     pub struct Isfalse;
     impl Isfalse {
+        /// Construct [`Bytecode::Isfalse`] (`isfalse`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Isfalse
         }
     }
 
+    /// Constructor namespace for `isin` ([`Bytecode::Isin`]).
     pub struct Isin;
     impl Isin {
+        /// Construct [`Bytecode::Isin`] (`isin`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Isin(a0, a1)
         }
     }
 
+    /// Constructor namespace for `instanceof` ([`Bytecode::Instanceof`]).
     pub struct Instanceof;
     impl Instanceof {
+        /// Construct [`Bytecode::Instanceof`] (`instanceof`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Instanceof(a0, a1)
         }
     }
 
+    /// Constructor namespace for `strictnoteq` ([`Bytecode::Strictnoteq`]).
     pub struct Strictnoteq;
     impl Strictnoteq {
+        /// Construct [`Bytecode::Strictnoteq`] (`strictnoteq`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Strictnoteq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stricteq` ([`Bytecode::Stricteq`]).
     pub struct Stricteq;
     impl Stricteq {
+        /// Construct [`Bytecode::Stricteq`] (`stricteq`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Stricteq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callarg0` ([`Bytecode::Callarg0`]).
     pub struct Callarg0;
     impl Callarg0 {
+        /// Construct [`Bytecode::Callarg0`] (`callarg0`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Callarg0(a0)
         }
     }
 
+    /// Constructor namespace for `callarg1` ([`Bytecode::Callarg1`]).
     pub struct Callarg1;
     impl Callarg1 {
+        /// Construct [`Bytecode::Callarg1`] (`callarg1`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Callarg1(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callargs2` ([`Bytecode::Callargs2`]).
     pub struct Callargs2;
     impl Callargs2 {
+        /// Construct [`Bytecode::Callargs2`] (`callargs2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Callargs2(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `callargs3` ([`Bytecode::Callargs3`]).
     pub struct Callargs3;
     impl Callargs3 {
+        /// Construct [`Bytecode::Callargs3`] (`callargs3`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg, a3: Reg) -> Bytecode {
             Bytecode::Callargs3(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `callthis0` ([`Bytecode::Callthis0`]).
     pub struct Callthis0;
     impl Callthis0 {
+        /// Construct [`Bytecode::Callthis0`] (`callthis0`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Callthis0(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callthis1` ([`Bytecode::Callthis1`]).
     pub struct Callthis1;
     impl Callthis1 {
+        /// Construct [`Bytecode::Callthis1`] (`callthis1`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Callthis1(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `callthis2` ([`Bytecode::Callthis2`]).
     pub struct Callthis2;
     impl Callthis2 {
+        /// Construct [`Bytecode::Callthis2`] (`callthis2`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg, a3: Reg) -> Bytecode {
             Bytecode::Callthis2(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `callthis3` ([`Bytecode::Callthis3`]).
     pub struct Callthis3;
     impl Callthis3 {
+        /// Construct [`Bytecode::Callthis3`] (`callthis3`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg, a3: Reg, a4: Reg) -> Bytecode {
             Bytecode::Callthis3(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `callthisrange` ([`Bytecode::Callthisrange`]).
     pub struct Callthisrange;
     impl Callthisrange {
+        /// Construct [`Bytecode::Callthisrange`] (`callthisrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::Callthisrange(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `supercallthisrange` ([`Bytecode::Supercallthisrange`]).
     pub struct Supercallthisrange;
     impl Supercallthisrange {
+        /// Construct [`Bytecode::Supercallthisrange`] (`supercallthisrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::Supercallthisrange(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `definefunc` ([`Bytecode::Definefunc`]).
     pub struct Definefunc;
     impl Definefunc {
+        /// Construct [`Bytecode::Definefunc`] (`definefunc`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Imm) -> Bytecode {
             Bytecode::Definefunc(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `definemethod` ([`Bytecode::Definemethod`]).
     pub struct Definemethod;
     impl Definemethod {
+        /// Construct [`Bytecode::Definemethod`] (`definemethod`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Imm) -> Bytecode {
             Bytecode::Definemethod(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `defineclasswithbuffer` ([`Bytecode::Defineclasswithbuffer`]).
     pub struct Defineclasswithbuffer;
     impl Defineclasswithbuffer {
+        /// Construct [`Bytecode::Defineclasswithbuffer`] (`defineclasswithbuffer`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: EntityId, a3: Imm, a4: Reg) -> Bytecode {
             Bytecode::Defineclasswithbuffer(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `getnextpropname` ([`Bytecode::Getnextpropname`]).
     pub struct Getnextpropname;
     impl Getnextpropname {
+        /// Construct [`Bytecode::Getnextpropname`] (`getnextpropname`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Getnextpropname(a0)
         }
     }
 
+    /// Constructor namespace for `ldobjbyvalue` ([`Bytecode::Ldobjbyvalue`]).
     pub struct Ldobjbyvalue;
     impl Ldobjbyvalue {
+        /// Construct [`Bytecode::Ldobjbyvalue`] (`ldobjbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Ldobjbyvalue(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stobjbyvalue` ([`Bytecode::Stobjbyvalue`]).
     pub struct Stobjbyvalue;
     impl Stobjbyvalue {
+        /// Construct [`Bytecode::Stobjbyvalue`] (`stobjbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Stobjbyvalue(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldsuperbyvalue` ([`Bytecode::Ldsuperbyvalue`]).
     pub struct Ldsuperbyvalue;
     impl Ldsuperbyvalue {
+        /// Construct [`Bytecode::Ldsuperbyvalue`] (`ldsuperbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Ldsuperbyvalue(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldobjbyindex` ([`Bytecode::Ldobjbyindex`]).
     pub struct Ldobjbyindex;
     impl Ldobjbyindex {
+        /// Construct [`Bytecode::Ldobjbyindex`] (`ldobjbyindex`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::Ldobjbyindex(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stobjbyindex` ([`Bytecode::Stobjbyindex`]).
     pub struct Stobjbyindex;
     impl Stobjbyindex {
+        /// Construct [`Bytecode::Stobjbyindex`] (`stobjbyindex`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Imm) -> Bytecode {
             Bytecode::Stobjbyindex(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldlexvar` ([`Bytecode::Ldlexvar`]).
     pub struct Ldlexvar;
     impl Ldlexvar {
+        /// Construct [`Bytecode::Ldlexvar`] (`ldlexvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::Ldlexvar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stlexvar` ([`Bytecode::Stlexvar`]).
     pub struct Stlexvar;
     impl Stlexvar {
+        /// Construct [`Bytecode::Stlexvar`] (`stlexvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::Stlexvar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `lda.str` ([`Bytecode::LdaStr`]).
     pub struct LdaStr;
     impl LdaStr {
+        /// Construct [`Bytecode::LdaStr`] (`lda.str`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::LdaStr(a0)
         }
     }
 
+    /// Constructor namespace for `tryldglobalbyname` ([`Bytecode::Tryldglobalbyname`]).
     pub struct Tryldglobalbyname;
     impl Tryldglobalbyname {
+        /// Construct [`Bytecode::Tryldglobalbyname`] (`tryldglobalbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Tryldglobalbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `trystglobalbyname` ([`Bytecode::Trystglobalbyname`]).
     pub struct Trystglobalbyname;
     impl Trystglobalbyname {
+        /// Construct [`Bytecode::Trystglobalbyname`] (`trystglobalbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Trystglobalbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldglobalvar` ([`Bytecode::Ldglobalvar`]).
     pub struct Ldglobalvar;
     impl Ldglobalvar {
+        /// Construct [`Bytecode::Ldglobalvar`] (`ldglobalvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Ldglobalvar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldobjbyname` ([`Bytecode::Ldobjbyname`]).
     pub struct Ldobjbyname;
     impl Ldobjbyname {
+        /// Construct [`Bytecode::Ldobjbyname`] (`ldobjbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Ldobjbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stobjbyname` ([`Bytecode::Stobjbyname`]).
     pub struct Stobjbyname;
     impl Stobjbyname {
+        /// Construct [`Bytecode::Stobjbyname`] (`stobjbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Stobjbyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `mov` ([`Bytecode::Mov`]).
     pub struct Mov;
     impl Mov {
+        /// Construct [`Bytecode::Mov`] (`mov`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::Mov(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldsuperbyname` ([`Bytecode::Ldsuperbyname`]).
     pub struct Ldsuperbyname;
     impl Ldsuperbyname {
+        /// Construct [`Bytecode::Ldsuperbyname`] (`ldsuperbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Ldsuperbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stconsttoglobalrecord` ([`Bytecode::Stconsttoglobalrecord`]).
     pub struct Stconsttoglobalrecord;
     impl Stconsttoglobalrecord {
+        /// Construct [`Bytecode::Stconsttoglobalrecord`] (`stconsttoglobalrecord`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Stconsttoglobalrecord(a0, a1)
         }
     }
 
+    /// Constructor namespace for `sttoglobalrecord` ([`Bytecode::Sttoglobalrecord`]).
     pub struct Sttoglobalrecord;
     impl Sttoglobalrecord {
+        /// Construct [`Bytecode::Sttoglobalrecord`] (`sttoglobalrecord`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Sttoglobalrecord(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldthisbyname` ([`Bytecode::Ldthisbyname`]).
     pub struct Ldthisbyname;
     impl Ldthisbyname {
+        /// Construct [`Bytecode::Ldthisbyname`] (`ldthisbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Ldthisbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stthisbyname` ([`Bytecode::Stthisbyname`]).
     pub struct Stthisbyname;
     impl Stthisbyname {
+        /// Construct [`Bytecode::Stthisbyname`] (`stthisbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Stthisbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldthisbyvalue` ([`Bytecode::Ldthisbyvalue`]).
     pub struct Ldthisbyvalue;
     impl Ldthisbyvalue {
+        /// Construct [`Bytecode::Ldthisbyvalue`] (`ldthisbyvalue`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Ldthisbyvalue(a0)
         }
     }
 
+    /// Constructor namespace for `stthisbyvalue` ([`Bytecode::Stthisbyvalue`]).
     pub struct Stthisbyvalue;
     impl Stthisbyvalue {
+        /// Construct [`Bytecode::Stthisbyvalue`] (`stthisbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Stthisbyvalue(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jmp` ([`Bytecode::Jmp`]).
     pub struct Jmp;
     impl Jmp {
+        /// Construct [`Bytecode::Jmp`] (`jmp`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jmp(a0)
         }
     }
 
+    /// Constructor namespace for `jeqz` ([`Bytecode::Jeqz`]).
     pub struct Jeqz;
     impl Jeqz {
+        /// Construct [`Bytecode::Jeqz`] (`jeqz`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jeqz(a0)
         }
     }
 
+    /// Constructor namespace for `jnez` ([`Bytecode::Jnez`]).
     pub struct Jnez;
     impl Jnez {
+        /// Construct [`Bytecode::Jnez`] (`jnez`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jnez(a0)
         }
     }
 
+    /// Constructor namespace for `jstricteqz` ([`Bytecode::Jstricteqz`]).
     pub struct Jstricteqz;
     impl Jstricteqz {
+        /// Construct [`Bytecode::Jstricteqz`] (`jstricteqz`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jstricteqz(a0)
         }
     }
 
+    /// Constructor namespace for `jnstricteqz` ([`Bytecode::Jnstricteqz`]).
     pub struct Jnstricteqz;
     impl Jnstricteqz {
+        /// Construct [`Bytecode::Jnstricteqz`] (`jnstricteqz`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jnstricteqz(a0)
         }
     }
 
+    /// Constructor namespace for `jeqnull` ([`Bytecode::Jeqnull`]).
     pub struct Jeqnull;
     impl Jeqnull {
+        /// Construct [`Bytecode::Jeqnull`] (`jeqnull`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jeqnull(a0)
         }
     }
 
+    /// Constructor namespace for `jnenull` ([`Bytecode::Jnenull`]).
     pub struct Jnenull;
     impl Jnenull {
+        /// Construct [`Bytecode::Jnenull`] (`jnenull`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jnenull(a0)
         }
     }
 
+    /// Constructor namespace for `jstricteqnull` ([`Bytecode::Jstricteqnull`]).
     pub struct Jstricteqnull;
     impl Jstricteqnull {
+        /// Construct [`Bytecode::Jstricteqnull`] (`jstricteqnull`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jstricteqnull(a0)
         }
     }
 
+    /// Constructor namespace for `jnstricteqnull` ([`Bytecode::Jnstricteqnull`]).
     pub struct Jnstricteqnull;
     impl Jnstricteqnull {
+        /// Construct [`Bytecode::Jnstricteqnull`] (`jnstricteqnull`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jnstricteqnull(a0)
         }
     }
 
+    /// Constructor namespace for `jequndefined` ([`Bytecode::Jequndefined`]).
     pub struct Jequndefined;
     impl Jequndefined {
+        /// Construct [`Bytecode::Jequndefined`] (`jequndefined`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jequndefined(a0)
         }
     }
 
+    /// Constructor namespace for `jneundefined` ([`Bytecode::Jneundefined`]).
     pub struct Jneundefined;
     impl Jneundefined {
+        /// Construct [`Bytecode::Jneundefined`] (`jneundefined`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jneundefined(a0)
         }
     }
 
+    /// Constructor namespace for `jstrictequndefined` ([`Bytecode::Jstrictequndefined`]).
     pub struct Jstrictequndefined;
     impl Jstrictequndefined {
+        /// Construct [`Bytecode::Jstrictequndefined`] (`jstrictequndefined`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jstrictequndefined(a0)
         }
     }
 
+    /// Constructor namespace for `jnstrictequndefined` ([`Bytecode::Jnstrictequndefined`]).
     pub struct Jnstrictequndefined;
     impl Jnstrictequndefined {
+        /// Construct [`Bytecode::Jnstrictequndefined`] (`jnstrictequndefined`).
         #[inline]
         pub const fn new(a0: Label) -> Bytecode {
             Bytecode::Jnstrictequndefined(a0)
         }
     }
 
+    /// Constructor namespace for `jeq` ([`Bytecode::Jeq`]).
     pub struct Jeq;
     impl Jeq {
+        /// Construct [`Bytecode::Jeq`] (`jeq`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> Bytecode {
             Bytecode::Jeq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jne` ([`Bytecode::Jne`]).
     pub struct Jne;
     impl Jne {
+        /// Construct [`Bytecode::Jne`] (`jne`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> Bytecode {
             Bytecode::Jne(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jstricteq` ([`Bytecode::Jstricteq`]).
     pub struct Jstricteq;
     impl Jstricteq {
+        /// Construct [`Bytecode::Jstricteq`] (`jstricteq`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> Bytecode {
             Bytecode::Jstricteq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jnstricteq` ([`Bytecode::Jnstricteq`]).
     pub struct Jnstricteq;
     impl Jnstricteq {
+        /// Construct [`Bytecode::Jnstricteq`] (`jnstricteq`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> Bytecode {
             Bytecode::Jnstricteq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `lda` ([`Bytecode::Lda`]).
     pub struct Lda;
     impl Lda {
+        /// Construct [`Bytecode::Lda`] (`lda`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Lda(a0)
         }
     }
 
+    /// Constructor namespace for `sta` ([`Bytecode::Sta`]).
     pub struct Sta;
     impl Sta {
+        /// Construct [`Bytecode::Sta`] (`sta`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Sta(a0)
         }
     }
 
+    /// Constructor namespace for `ldai` ([`Bytecode::Ldai`]).
     pub struct Ldai;
     impl Ldai {
+        /// Construct [`Bytecode::Ldai`] (`ldai`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Ldai(a0)
         }
     }
 
+    /// Constructor namespace for `fldai` ([`Bytecode::Fldai`]).
     pub struct Fldai;
     impl Fldai {
+        /// Construct [`Bytecode::Fldai`] (`fldai`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Fldai(a0)
         }
     }
 
+    /// Constructor namespace for `return` ([`Bytecode::Return`]).
     pub struct Return;
     impl Return {
+        /// Construct [`Bytecode::Return`] (`return`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Return
         }
     }
 
+    /// Constructor namespace for `returnundefined` ([`Bytecode::Returnundefined`]).
     pub struct Returnundefined;
     impl Returnundefined {
+        /// Construct [`Bytecode::Returnundefined`] (`returnundefined`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Returnundefined
         }
     }
 
+    /// Constructor namespace for `getpropiterator` ([`Bytecode::Getpropiterator`]).
     pub struct Getpropiterator;
     impl Getpropiterator {
+        /// Construct [`Bytecode::Getpropiterator`] (`getpropiterator`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Getpropiterator
         }
     }
 
+    /// Constructor namespace for `getiterator` ([`Bytecode::Getiterator`]).
     pub struct Getiterator;
     impl Getiterator {
+        /// Construct [`Bytecode::Getiterator`] (`getiterator`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Getiterator(a0)
         }
     }
 
+    /// Constructor namespace for `closeiterator` ([`Bytecode::Closeiterator`]).
     pub struct Closeiterator;
     impl Closeiterator {
+        /// Construct [`Bytecode::Closeiterator`] (`closeiterator`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Closeiterator(a0, a1)
         }
     }
 
+    /// Constructor namespace for `poplexenv` ([`Bytecode::Poplexenv`]).
     pub struct Poplexenv;
     impl Poplexenv {
+        /// Construct [`Bytecode::Poplexenv`] (`poplexenv`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Poplexenv
         }
     }
 
+    /// Constructor namespace for `ldnan` ([`Bytecode::Ldnan`]).
     pub struct Ldnan;
     impl Ldnan {
+        /// Construct [`Bytecode::Ldnan`] (`ldnan`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldnan
         }
     }
 
+    /// Constructor namespace for `ldinfinity` ([`Bytecode::Ldinfinity`]).
     pub struct Ldinfinity;
     impl Ldinfinity {
+        /// Construct [`Bytecode::Ldinfinity`] (`ldinfinity`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldinfinity
         }
     }
 
+    /// Constructor namespace for `getunmappedargs` ([`Bytecode::Getunmappedargs`]).
     pub struct Getunmappedargs;
     impl Getunmappedargs {
+        /// Construct [`Bytecode::Getunmappedargs`] (`getunmappedargs`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Getunmappedargs
         }
     }
 
+    /// Constructor namespace for `ldglobal` ([`Bytecode::Ldglobal`]).
     pub struct Ldglobal;
     impl Ldglobal {
+        /// Construct [`Bytecode::Ldglobal`] (`ldglobal`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldglobal
         }
     }
 
+    /// Constructor namespace for `ldnewtarget` ([`Bytecode::Ldnewtarget`]).
     pub struct Ldnewtarget;
     impl Ldnewtarget {
+        /// Construct [`Bytecode::Ldnewtarget`] (`ldnewtarget`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldnewtarget
         }
     }
 
+    /// Constructor namespace for `ldthis` ([`Bytecode::Ldthis`]).
     pub struct Ldthis;
     impl Ldthis {
+        /// Construct [`Bytecode::Ldthis`] (`ldthis`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldthis
         }
     }
 
+    /// Constructor namespace for `ldhole` ([`Bytecode::Ldhole`]).
     pub struct Ldhole;
     impl Ldhole {
+        /// Construct [`Bytecode::Ldhole`] (`ldhole`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldhole
         }
     }
 
+    /// Constructor namespace for `createregexpwithliteral` ([`Bytecode::Createregexpwithliteral`]).
     pub struct Createregexpwithliteral;
     impl Createregexpwithliteral {
+        /// Construct [`Bytecode::Createregexpwithliteral`] (`createregexpwithliteral`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Imm) -> Bytecode {
             Bytecode::Createregexpwithliteral(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `callrange` ([`Bytecode::Callrange`]).
     pub struct Callrange;
     impl Callrange {
+        /// Construct [`Bytecode::Callrange`] (`callrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::Callrange(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `gettemplateobject` ([`Bytecode::Gettemplateobject`]).
     pub struct Gettemplateobject;
     impl Gettemplateobject {
+        /// Construct [`Bytecode::Gettemplateobject`] (`gettemplateobject`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Gettemplateobject(a0)
         }
     }
 
+    /// Constructor namespace for `setobjectwithproto` ([`Bytecode::Setobjectwithproto`]).
     pub struct Setobjectwithproto;
     impl Setobjectwithproto {
+        /// Construct [`Bytecode::Setobjectwithproto`] (`setobjectwithproto`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Setobjectwithproto(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stownbyvalue` ([`Bytecode::Stownbyvalue`]).
     pub struct Stownbyvalue;
     impl Stownbyvalue {
+        /// Construct [`Bytecode::Stownbyvalue`] (`stownbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Stownbyvalue(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `stownbyindex` ([`Bytecode::Stownbyindex`]).
     pub struct Stownbyindex;
     impl Stownbyindex {
+        /// Construct [`Bytecode::Stownbyindex`] (`stownbyindex`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Imm) -> Bytecode {
             Bytecode::Stownbyindex(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `stownbyname` ([`Bytecode::Stownbyname`]).
     pub struct Stownbyname;
     impl Stownbyname {
+        /// Construct [`Bytecode::Stownbyname`] (`stownbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Stownbyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `getmodulenamespace` ([`Bytecode::Getmodulenamespace`]).
     pub struct Getmodulenamespace;
     impl Getmodulenamespace {
+        /// Construct [`Bytecode::Getmodulenamespace`] (`getmodulenamespace`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Getmodulenamespace(a0)
         }
     }
 
+    /// Constructor namespace for `stmodulevar` ([`Bytecode::Stmodulevar`]).
     pub struct Stmodulevar;
     impl Stmodulevar {
+        /// Construct [`Bytecode::Stmodulevar`] (`stmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Stmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `ldlocalmodulevar` ([`Bytecode::Ldlocalmodulevar`]).
     pub struct Ldlocalmodulevar;
     impl Ldlocalmodulevar {
+        /// Construct [`Bytecode::Ldlocalmodulevar`] (`ldlocalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Ldlocalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `ldexternalmodulevar` ([`Bytecode::Ldexternalmodulevar`]).
     pub struct Ldexternalmodulevar;
     impl Ldexternalmodulevar {
+        /// Construct [`Bytecode::Ldexternalmodulevar`] (`ldexternalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Ldexternalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `stglobalvar` ([`Bytecode::Stglobalvar`]).
     pub struct Stglobalvar;
     impl Stglobalvar {
+        /// Construct [`Bytecode::Stglobalvar`] (`stglobalvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Stglobalvar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stownbynamewithnameset` ([`Bytecode::Stownbynamewithnameset`]).
     pub struct Stownbynamewithnameset;
     impl Stownbynamewithnameset {
+        /// Construct [`Bytecode::Stownbynamewithnameset`] (`stownbynamewithnameset`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Stownbynamewithnameset(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `asyncgeneratorreject` ([`Bytecode::Asyncgeneratorreject`]).
     pub struct Asyncgeneratorreject;
     impl Asyncgeneratorreject {
+        /// Construct [`Bytecode::Asyncgeneratorreject`] (`asyncgeneratorreject`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Asyncgeneratorreject(a0)
         }
     }
 
+    /// Constructor namespace for `stownbyvaluewithnameset` ([`Bytecode::Stownbyvaluewithnameset`]).
     pub struct Stownbyvaluewithnameset;
     impl Stownbyvaluewithnameset {
+        /// Construct [`Bytecode::Stownbyvaluewithnameset`] (`stownbyvaluewithnameset`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Stownbyvaluewithnameset(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldsymbol` ([`Bytecode::Ldsymbol`]).
     pub struct Ldsymbol;
     impl Ldsymbol {
+        /// Construct [`Bytecode::Ldsymbol`] (`ldsymbol`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldsymbol
         }
     }
 
+    /// Constructor namespace for `asyncfunctionenter` ([`Bytecode::Asyncfunctionenter`]).
     pub struct Asyncfunctionenter;
     impl Asyncfunctionenter {
+        /// Construct [`Bytecode::Asyncfunctionenter`] (`asyncfunctionenter`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Asyncfunctionenter
         }
     }
 
+    /// Constructor namespace for `ldfunction` ([`Bytecode::Ldfunction`]).
     pub struct Ldfunction;
     impl Ldfunction {
+        /// Construct [`Bytecode::Ldfunction`] (`ldfunction`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Ldfunction
         }
     }
 
+    /// Constructor namespace for `debugger` ([`Bytecode::Debugger`]).
     pub struct Debugger;
     impl Debugger {
+        /// Construct [`Bytecode::Debugger`] (`debugger`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Debugger
         }
     }
 
+    /// Constructor namespace for `creategeneratorobj` ([`Bytecode::Creategeneratorobj`]).
     pub struct Creategeneratorobj;
     impl Creategeneratorobj {
+        /// Construct [`Bytecode::Creategeneratorobj`] (`creategeneratorobj`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Creategeneratorobj(a0)
         }
     }
 
+    /// Constructor namespace for `createiterresultobj` ([`Bytecode::Createiterresultobj`]).
     pub struct Createiterresultobj;
     impl Createiterresultobj {
+        /// Construct [`Bytecode::Createiterresultobj`] (`createiterresultobj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::Createiterresultobj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `createobjectwithexcludedkeys` ([`Bytecode::Createobjectwithexcludedkeys`]).
     pub struct Createobjectwithexcludedkeys;
     impl Createobjectwithexcludedkeys {
+        /// Construct [`Bytecode::Createobjectwithexcludedkeys`] (`createobjectwithexcludedkeys`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Createobjectwithexcludedkeys(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `newobjapply` ([`Bytecode::Newobjapply`]).
     pub struct Newobjapply;
     impl Newobjapply {
+        /// Construct [`Bytecode::Newobjapply`] (`newobjapply`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Newobjapply(a0, a1)
         }
     }
 
+    /// Constructor namespace for `newlexenvwithname` ([`Bytecode::Newlexenvwithname`]).
     pub struct Newlexenvwithname;
     impl Newlexenvwithname {
+        /// Construct [`Bytecode::Newlexenvwithname`] (`newlexenvwithname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::Newlexenvwithname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `createasyncgeneratorobj` ([`Bytecode::Createasyncgeneratorobj`]).
     pub struct Createasyncgeneratorobj;
     impl Createasyncgeneratorobj {
+        /// Construct [`Bytecode::Createasyncgeneratorobj`] (`createasyncgeneratorobj`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Createasyncgeneratorobj(a0)
         }
     }
 
+    /// Constructor namespace for `asyncgeneratorresolve` ([`Bytecode::Asyncgeneratorresolve`]).
     pub struct Asyncgeneratorresolve;
     impl Asyncgeneratorresolve {
+        /// Construct [`Bytecode::Asyncgeneratorresolve`] (`asyncgeneratorresolve`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Asyncgeneratorresolve(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `supercallspread` ([`Bytecode::Supercallspread`]).
     pub struct Supercallspread;
     impl Supercallspread {
+        /// Construct [`Bytecode::Supercallspread`] (`supercallspread`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::Supercallspread(a0, a1)
         }
     }
 
+    /// Constructor namespace for `apply` ([`Bytecode::Apply`]).
     pub struct Apply;
     impl Apply {
+        /// Construct [`Bytecode::Apply`] (`apply`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Apply(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `supercallarrowrange` ([`Bytecode::Supercallarrowrange`]).
     pub struct Supercallarrowrange;
     impl Supercallarrowrange {
+        /// Construct [`Bytecode::Supercallarrowrange`] (`supercallarrowrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::Supercallarrowrange(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `definegettersetterbyvalue` ([`Bytecode::Definegettersetterbyvalue`]).
     pub struct Definegettersetterbyvalue;
     impl Definegettersetterbyvalue {
+        /// Construct [`Bytecode::Definegettersetterbyvalue`] (`definegettersetterbyvalue`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg, a3: Reg) -> Bytecode {
             Bytecode::Definegettersetterbyvalue(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `dynamicimport` ([`Bytecode::Dynamicimport`]).
     pub struct Dynamicimport;
     impl Dynamicimport {
+        /// Construct [`Bytecode::Dynamicimport`] (`dynamicimport`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Dynamicimport
         }
     }
 
+    /// Constructor namespace for `resumegenerator` ([`Bytecode::Resumegenerator`]).
     pub struct Resumegenerator;
     impl Resumegenerator {
+        /// Construct [`Bytecode::Resumegenerator`] (`resumegenerator`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Resumegenerator
         }
     }
 
+    /// Constructor namespace for `getresumemode` ([`Bytecode::Getresumemode`]).
     pub struct Getresumemode;
     impl Getresumemode {
+        /// Construct [`Bytecode::Getresumemode`] (`getresumemode`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Getresumemode
         }
     }
 
+    /// Constructor namespace for `delobjprop` ([`Bytecode::Delobjprop`]).
     pub struct Delobjprop;
     impl Delobjprop {
+        /// Construct [`Bytecode::Delobjprop`] (`delobjprop`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Delobjprop(a0)
         }
     }
 
+    /// Constructor namespace for `suspendgenerator` ([`Bytecode::Suspendgenerator`]).
     pub struct Suspendgenerator;
     impl Suspendgenerator {
+        /// Construct [`Bytecode::Suspendgenerator`] (`suspendgenerator`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Suspendgenerator(a0)
         }
     }
 
+    /// Constructor namespace for `asyncfunctionawaituncaught` ([`Bytecode::Asyncfunctionawaituncaught`]).
     pub struct Asyncfunctionawaituncaught;
     impl Asyncfunctionawaituncaught {
+        /// Construct [`Bytecode::Asyncfunctionawaituncaught`] (`asyncfunctionawaituncaught`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Asyncfunctionawaituncaught(a0)
         }
     }
 
+    /// Constructor namespace for `copydataproperties` ([`Bytecode::Copydataproperties`]).
     pub struct Copydataproperties;
     impl Copydataproperties {
+        /// Construct [`Bytecode::Copydataproperties`] (`copydataproperties`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Copydataproperties(a0)
         }
     }
 
+    /// Constructor namespace for `starrayspread` ([`Bytecode::Starrayspread`]).
     pub struct Starrayspread;
     impl Starrayspread {
+        /// Construct [`Bytecode::Starrayspread`] (`starrayspread`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::Starrayspread(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stsuperbyvalue` ([`Bytecode::Stsuperbyvalue`]).
     pub struct Stsuperbyvalue;
     impl Stsuperbyvalue {
+        /// Construct [`Bytecode::Stsuperbyvalue`] (`stsuperbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::Stsuperbyvalue(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `asyncfunctionresolve` ([`Bytecode::Asyncfunctionresolve`]).
     pub struct Asyncfunctionresolve;
     impl Asyncfunctionresolve {
+        /// Construct [`Bytecode::Asyncfunctionresolve`] (`asyncfunctionresolve`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Asyncfunctionresolve(a0)
         }
     }
 
+    /// Constructor namespace for `asyncfunctionreject` ([`Bytecode::Asyncfunctionreject`]).
     pub struct Asyncfunctionreject;
     impl Asyncfunctionreject {
+        /// Construct [`Bytecode::Asyncfunctionreject`] (`asyncfunctionreject`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::Asyncfunctionreject(a0)
         }
     }
 
+    /// Constructor namespace for `copyrestargs` ([`Bytecode::Copyrestargs`]).
     pub struct Copyrestargs;
     impl Copyrestargs {
+        /// Construct [`Bytecode::Copyrestargs`] (`copyrestargs`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Copyrestargs(a0)
         }
     }
 
+    /// Constructor namespace for `stsuperbyname` ([`Bytecode::Stsuperbyname`]).
     pub struct Stsuperbyname;
     impl Stsuperbyname {
+        /// Construct [`Bytecode::Stsuperbyname`] (`stsuperbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Stsuperbyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldbigint` ([`Bytecode::Ldbigint`]).
     pub struct Ldbigint;
     impl Ldbigint {
+        /// Construct [`Bytecode::Ldbigint`] (`ldbigint`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::Ldbigint(a0)
         }
     }
 
+    /// Constructor namespace for `nop` ([`Bytecode::Nop`]).
     pub struct Nop;
     impl Nop {
+        /// Construct [`Bytecode::Nop`] (`nop`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Nop
         }
     }
 
+    /// Constructor namespace for `setgeneratorstate` ([`Bytecode::Setgeneratorstate`]).
     pub struct Setgeneratorstate;
     impl Setgeneratorstate {
+        /// Construct [`Bytecode::Setgeneratorstate`] (`setgeneratorstate`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Setgeneratorstate(a0)
         }
     }
 
+    /// Constructor namespace for `getasynciterator` ([`Bytecode::Getasynciterator`]).
     pub struct Getasynciterator;
     impl Getasynciterator {
+        /// Construct [`Bytecode::Getasynciterator`] (`getasynciterator`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::Getasynciterator(a0)
         }
     }
 
+    /// Constructor namespace for `ldprivateproperty` ([`Bytecode::Ldprivateproperty`]).
     pub struct Ldprivateproperty;
     impl Ldprivateproperty {
+        /// Construct [`Bytecode::Ldprivateproperty`] (`ldprivateproperty`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Imm) -> Bytecode {
             Bytecode::Ldprivateproperty(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `stprivateproperty` ([`Bytecode::Stprivateproperty`]).
     pub struct Stprivateproperty;
     impl Stprivateproperty {
+        /// Construct [`Bytecode::Stprivateproperty`] (`stprivateproperty`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Imm, a3: Reg) -> Bytecode {
             Bytecode::Stprivateproperty(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `testin` ([`Bytecode::Testin`]).
     pub struct Testin;
     impl Testin {
+        /// Construct [`Bytecode::Testin`] (`testin`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Imm) -> Bytecode {
             Bytecode::Testin(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `definefieldbyname` ([`Bytecode::Definefieldbyname`]).
     pub struct Definefieldbyname;
     impl Definefieldbyname {
+        /// Construct [`Bytecode::Definefieldbyname`] (`definefieldbyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Definefieldbyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `definepropertybyname` ([`Bytecode::Definepropertybyname`]).
     pub struct Definepropertybyname;
     impl Definepropertybyname {
+        /// Construct [`Bytecode::Definepropertybyname`] (`definepropertybyname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Definepropertybyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `callthis0withname` ([`Bytecode::Callthis0withname`]).
     pub struct Callthis0withname;
     impl Callthis0withname {
+        /// Construct [`Bytecode::Callthis0withname`] (`callthis0withname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::Callthis0withname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `callthis1withname` ([`Bytecode::Callthis1withname`]).
     pub struct Callthis1withname;
     impl Callthis1withname {
+        /// Construct [`Bytecode::Callthis1withname`] (`callthis1withname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg, a3: Reg) -> Bytecode {
             Bytecode::Callthis1withname(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `callthis2withname` ([`Bytecode::Callthis2withname`]).
     pub struct Callthis2withname;
     impl Callthis2withname {
+        /// Construct [`Bytecode::Callthis2withname`] (`callthis2withname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg, a3: Reg, a4: Reg) -> Bytecode {
             Bytecode::Callthis2withname(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `callthis3withname` ([`Bytecode::Callthis3withname`]).
     pub struct Callthis3withname;
     impl Callthis3withname {
+        /// Construct [`Bytecode::Callthis3withname`] (`callthis3withname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg, a3: Reg, a4: Reg, a5: Reg) -> Bytecode {
             Bytecode::Callthis3withname(a0, a1, a2, a3, a4, a5)
         }
     }
 
+    /// Constructor namespace for `callthisrangewithname` ([`Bytecode::Callthisrangewithname`]).
     pub struct Callthisrangewithname;
     impl Callthisrangewithname {
+        /// Construct [`Bytecode::Callthisrangewithname`] (`callthisrangewithname`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: EntityId, a3: Reg) -> Bytecode {
             Bytecode::Callthisrangewithname(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `callruntime.notifyconcurrentresult` ([`Bytecode::CallruntimeNotifyconcurrentresult`]).
     pub struct CallruntimeNotifyconcurrentresult;
     impl CallruntimeNotifyconcurrentresult {
+        /// Construct [`Bytecode::CallruntimeNotifyconcurrentresult`] (`callruntime.notifyconcurrentresult`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::CallruntimeNotifyconcurrentresult
         }
     }
 
+    /// Constructor namespace for `deprecated.ldlexenv` ([`Bytecode::DeprecatedLdlexenv`]).
     pub struct DeprecatedLdlexenv;
     impl DeprecatedLdlexenv {
+        /// Construct [`Bytecode::DeprecatedLdlexenv`] (`deprecated.ldlexenv`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::DeprecatedLdlexenv
         }
     }
 
+    /// Constructor namespace for `wide.createobjectwithexcludedkeys` ([`Bytecode::WideCreateobjectwithexcludedkeys`]).
     pub struct WideCreateobjectwithexcludedkeys;
     impl WideCreateobjectwithexcludedkeys {
+        /// Construct [`Bytecode::WideCreateobjectwithexcludedkeys`] (`wide.createobjectwithexcludedkeys`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::WideCreateobjectwithexcludedkeys(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `throw` ([`Bytecode::Throw`]).
     pub struct Throw;
     impl Throw {
+        /// Construct [`Bytecode::Throw`] (`throw`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::Throw
         }
     }
 
+    /// Constructor namespace for `callruntime.definefieldbyvalue` ([`Bytecode::CallruntimeDefinefieldbyvalue`]).
     pub struct CallruntimeDefinefieldbyvalue;
     impl CallruntimeDefinefieldbyvalue {
+        /// Construct [`Bytecode::CallruntimeDefinefieldbyvalue`] (`callruntime.definefieldbyvalue`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::CallruntimeDefinefieldbyvalue(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `deprecated.poplexenv` ([`Bytecode::DeprecatedPoplexenv`]).
     pub struct DeprecatedPoplexenv;
     impl DeprecatedPoplexenv {
+        /// Construct [`Bytecode::DeprecatedPoplexenv`] (`deprecated.poplexenv`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::DeprecatedPoplexenv
         }
     }
 
+    /// Constructor namespace for `wide.newobjrange` ([`Bytecode::WideNewobjrange`]).
     pub struct WideNewobjrange;
     impl WideNewobjrange {
+        /// Construct [`Bytecode::WideNewobjrange`] (`wide.newobjrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::WideNewobjrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.notexists` ([`Bytecode::ThrowNotexists`]).
     pub struct ThrowNotexists;
     impl ThrowNotexists {
+        /// Construct [`Bytecode::ThrowNotexists`] (`throw.notexists`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::ThrowNotexists
         }
     }
 
+    /// Constructor namespace for `callruntime.definefieldbyindex` ([`Bytecode::CallruntimeDefinefieldbyindex`]).
     pub struct CallruntimeDefinefieldbyindex;
     impl CallruntimeDefinefieldbyindex {
+        /// Construct [`Bytecode::CallruntimeDefinefieldbyindex`] (`callruntime.definefieldbyindex`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::CallruntimeDefinefieldbyindex(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `deprecated.getiteratornext` ([`Bytecode::DeprecatedGetiteratornext`]).
     pub struct DeprecatedGetiteratornext;
     impl DeprecatedGetiteratornext {
+        /// Construct [`Bytecode::DeprecatedGetiteratornext`] (`deprecated.getiteratornext`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedGetiteratornext(a0, a1)
         }
     }
 
+    /// Constructor namespace for `wide.newlexenv` ([`Bytecode::WideNewlexenv`]).
     pub struct WideNewlexenv;
     impl WideNewlexenv {
+        /// Construct [`Bytecode::WideNewlexenv`] (`wide.newlexenv`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideNewlexenv(a0)
         }
     }
 
+    /// Constructor namespace for `throw.patternnoncoercible` ([`Bytecode::ThrowPatternnoncoercible`]).
     pub struct ThrowPatternnoncoercible;
     impl ThrowPatternnoncoercible {
+        /// Construct [`Bytecode::ThrowPatternnoncoercible`] (`throw.patternnoncoercible`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::ThrowPatternnoncoercible
         }
     }
 
+    /// Constructor namespace for `callruntime.topropertykey` ([`Bytecode::CallruntimeTopropertykey`]).
     pub struct CallruntimeTopropertykey;
     impl CallruntimeTopropertykey {
+        /// Construct [`Bytecode::CallruntimeTopropertykey`] (`callruntime.topropertykey`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::CallruntimeTopropertykey
         }
     }
 
+    /// Constructor namespace for `deprecated.createarraywithbuffer` ([`Bytecode::DeprecatedCreatearraywithbuffer`]).
     pub struct DeprecatedCreatearraywithbuffer;
     impl DeprecatedCreatearraywithbuffer {
+        /// Construct [`Bytecode::DeprecatedCreatearraywithbuffer`] (`deprecated.createarraywithbuffer`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::DeprecatedCreatearraywithbuffer(a0)
         }
     }
 
+    /// Constructor namespace for `wide.newlexenvwithname` ([`Bytecode::WideNewlexenvwithname`]).
     pub struct WideNewlexenvwithname;
     impl WideNewlexenvwithname {
+        /// Construct [`Bytecode::WideNewlexenvwithname`] (`wide.newlexenvwithname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::WideNewlexenvwithname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.deletesuperproperty` ([`Bytecode::ThrowDeletesuperproperty`]).
     pub struct ThrowDeletesuperproperty;
     impl ThrowDeletesuperproperty {
+        /// Construct [`Bytecode::ThrowDeletesuperproperty`] (`throw.deletesuperproperty`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::ThrowDeletesuperproperty
         }
     }
 
+    /// Constructor namespace for `callruntime.createprivateproperty` ([`Bytecode::CallruntimeCreateprivateproperty`]).
     pub struct CallruntimeCreateprivateproperty;
     impl CallruntimeCreateprivateproperty {
+        /// Construct [`Bytecode::CallruntimeCreateprivateproperty`] (`callruntime.createprivateproperty`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId) -> Bytecode {
             Bytecode::CallruntimeCreateprivateproperty(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.createobjectwithbuffer` ([`Bytecode::DeprecatedCreateobjectwithbuffer`]).
     pub struct DeprecatedCreateobjectwithbuffer;
     impl DeprecatedCreateobjectwithbuffer {
+        /// Construct [`Bytecode::DeprecatedCreateobjectwithbuffer`] (`deprecated.createobjectwithbuffer`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::DeprecatedCreateobjectwithbuffer(a0)
         }
     }
 
+    /// Constructor namespace for `wide.callrange` ([`Bytecode::WideCallrange`]).
     pub struct WideCallrange;
     impl WideCallrange {
+        /// Construct [`Bytecode::WideCallrange`] (`wide.callrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::WideCallrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.constassignment` ([`Bytecode::ThrowConstassignment`]).
     pub struct ThrowConstassignment;
     impl ThrowConstassignment {
+        /// Construct [`Bytecode::ThrowConstassignment`] (`throw.constassignment`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::ThrowConstassignment(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.defineprivateproperty` ([`Bytecode::CallruntimeDefineprivateproperty`]).
     pub struct CallruntimeDefineprivateproperty;
     impl CallruntimeDefineprivateproperty {
+        /// Construct [`Bytecode::CallruntimeDefineprivateproperty`] (`callruntime.defineprivateproperty`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Imm, a3: Reg) -> Bytecode {
             Bytecode::CallruntimeDefineprivateproperty(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `deprecated.tonumber` ([`Bytecode::DeprecatedTonumber`]).
     pub struct DeprecatedTonumber;
     impl DeprecatedTonumber {
+        /// Construct [`Bytecode::DeprecatedTonumber`] (`deprecated.tonumber`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedTonumber(a0)
         }
     }
 
+    /// Constructor namespace for `wide.callthisrange` ([`Bytecode::WideCallthisrange`]).
     pub struct WideCallthisrange;
     impl WideCallthisrange {
+        /// Construct [`Bytecode::WideCallthisrange`] (`wide.callthisrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::WideCallthisrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.ifnotobject` ([`Bytecode::ThrowIfnotobject`]).
     pub struct ThrowIfnotobject;
     impl ThrowIfnotobject {
+        /// Construct [`Bytecode::ThrowIfnotobject`] (`throw.ifnotobject`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::ThrowIfnotobject(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.callinit` ([`Bytecode::CallruntimeCallinit`]).
     pub struct CallruntimeCallinit;
     impl CallruntimeCallinit {
+        /// Construct [`Bytecode::CallruntimeCallinit`] (`callruntime.callinit`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::CallruntimeCallinit(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.tonumeric` ([`Bytecode::DeprecatedTonumeric`]).
     pub struct DeprecatedTonumeric;
     impl DeprecatedTonumeric {
+        /// Construct [`Bytecode::DeprecatedTonumeric`] (`deprecated.tonumeric`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedTonumeric(a0)
         }
     }
 
+    /// Constructor namespace for `wide.supercallthisrange` ([`Bytecode::WideSupercallthisrange`]).
     pub struct WideSupercallthisrange;
     impl WideSupercallthisrange {
+        /// Construct [`Bytecode::WideSupercallthisrange`] (`wide.supercallthisrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::WideSupercallthisrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.undefinedifhole` ([`Bytecode::ThrowUndefinedifhole`]).
     pub struct ThrowUndefinedifhole;
     impl ThrowUndefinedifhole {
+        /// Construct [`Bytecode::ThrowUndefinedifhole`] (`throw.undefinedifhole`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::ThrowUndefinedifhole(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.definesendableclass` ([`Bytecode::CallruntimeDefinesendableclass`]).
     pub struct CallruntimeDefinesendableclass;
     impl CallruntimeDefinesendableclass {
+        /// Construct [`Bytecode::CallruntimeDefinesendableclass`] (`callruntime.definesendableclass`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: EntityId, a3: Imm, a4: Reg) -> Bytecode {
             Bytecode::CallruntimeDefinesendableclass(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `deprecated.neg` ([`Bytecode::DeprecatedNeg`]).
     pub struct DeprecatedNeg;
     impl DeprecatedNeg {
+        /// Construct [`Bytecode::DeprecatedNeg`] (`deprecated.neg`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedNeg(a0)
         }
     }
 
+    /// Constructor namespace for `wide.supercallarrowrange` ([`Bytecode::WideSupercallarrowrange`]).
     pub struct WideSupercallarrowrange;
     impl WideSupercallarrowrange {
+        /// Construct [`Bytecode::WideSupercallarrowrange`] (`wide.supercallarrowrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::WideSupercallarrowrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.ifsupernotcorrectcall` ([`Bytecode::ThrowIfsupernotcorrectcall`]).
     pub struct ThrowIfsupernotcorrectcall;
     impl ThrowIfsupernotcorrectcall {
+        /// Construct [`Bytecode::ThrowIfsupernotcorrectcall`] (`throw.ifsupernotcorrectcall`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::ThrowIfsupernotcorrectcall(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.ldsendableclass` ([`Bytecode::CallruntimeLdsendableclass`]).
     pub struct CallruntimeLdsendableclass;
     impl CallruntimeLdsendableclass {
+        /// Construct [`Bytecode::CallruntimeLdsendableclass`] (`callruntime.ldsendableclass`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeLdsendableclass(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.not` ([`Bytecode::DeprecatedNot`]).
     pub struct DeprecatedNot;
     impl DeprecatedNot {
+        /// Construct [`Bytecode::DeprecatedNot`] (`deprecated.not`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedNot(a0)
         }
     }
 
+    /// Constructor namespace for `wide.ldobjbyindex` ([`Bytecode::WideLdobjbyindex`]).
     pub struct WideLdobjbyindex;
     impl WideLdobjbyindex {
+        /// Construct [`Bytecode::WideLdobjbyindex`] (`wide.ldobjbyindex`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideLdobjbyindex(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.ldsendableexternalmodulevar` ([`Bytecode::CallruntimeLdsendableexternalmodulevar`]).
     pub struct CallruntimeLdsendableexternalmodulevar;
     impl CallruntimeLdsendableexternalmodulevar {
+        /// Construct [`Bytecode::CallruntimeLdsendableexternalmodulevar`] (`callruntime.ldsendableexternalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeLdsendableexternalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.inc` ([`Bytecode::DeprecatedInc`]).
     pub struct DeprecatedInc;
     impl DeprecatedInc {
+        /// Construct [`Bytecode::DeprecatedInc`] (`deprecated.inc`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedInc(a0)
         }
     }
 
+    /// Constructor namespace for `wide.stobjbyindex` ([`Bytecode::WideStobjbyindex`]).
     pub struct WideStobjbyindex;
     impl WideStobjbyindex {
+        /// Construct [`Bytecode::WideStobjbyindex`] (`wide.stobjbyindex`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> Bytecode {
             Bytecode::WideStobjbyindex(a0, a1)
         }
     }
 
+    /// Constructor namespace for `throw.undefinedifholewithname` ([`Bytecode::ThrowUndefinedifholewithname`]).
     pub struct ThrowUndefinedifholewithname;
     impl ThrowUndefinedifholewithname {
+        /// Construct [`Bytecode::ThrowUndefinedifholewithname`] (`throw.undefinedifholewithname`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::ThrowUndefinedifholewithname(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.wideldsendableexternalmodulevar` ([`Bytecode::CallruntimeWideldsendableexternalmodulevar`]).
     pub struct CallruntimeWideldsendableexternalmodulevar;
     impl CallruntimeWideldsendableexternalmodulevar {
+        /// Construct [`Bytecode::CallruntimeWideldsendableexternalmodulevar`] (`callruntime.wideldsendableexternalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeWideldsendableexternalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.dec` ([`Bytecode::DeprecatedDec`]).
     pub struct DeprecatedDec;
     impl DeprecatedDec {
+        /// Construct [`Bytecode::DeprecatedDec`] (`deprecated.dec`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedDec(a0)
         }
     }
 
+    /// Constructor namespace for `wide.stownbyindex` ([`Bytecode::WideStownbyindex`]).
     pub struct WideStownbyindex;
     impl WideStownbyindex {
+        /// Construct [`Bytecode::WideStownbyindex`] (`wide.stownbyindex`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> Bytecode {
             Bytecode::WideStownbyindex(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.newsendableenv` ([`Bytecode::CallruntimeNewsendableenv`]).
     pub struct CallruntimeNewsendableenv;
     impl CallruntimeNewsendableenv {
+        /// Construct [`Bytecode::CallruntimeNewsendableenv`] (`callruntime.newsendableenv`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeNewsendableenv(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.callarg0` ([`Bytecode::DeprecatedCallarg0`]).
     pub struct DeprecatedCallarg0;
     impl DeprecatedCallarg0 {
+        /// Construct [`Bytecode::DeprecatedCallarg0`] (`deprecated.callarg0`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedCallarg0(a0)
         }
     }
 
+    /// Constructor namespace for `wide.copyrestargs` ([`Bytecode::WideCopyrestargs`]).
     pub struct WideCopyrestargs;
     impl WideCopyrestargs {
+        /// Construct [`Bytecode::WideCopyrestargs`] (`wide.copyrestargs`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideCopyrestargs(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.widenewsendableenv` ([`Bytecode::CallruntimeWidenewsendableenv`]).
     pub struct CallruntimeWidenewsendableenv;
     impl CallruntimeWidenewsendableenv {
+        /// Construct [`Bytecode::CallruntimeWidenewsendableenv`] (`callruntime.widenewsendableenv`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeWidenewsendableenv(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.callarg1` ([`Bytecode::DeprecatedCallarg1`]).
     pub struct DeprecatedCallarg1;
     impl DeprecatedCallarg1 {
+        /// Construct [`Bytecode::DeprecatedCallarg1`] (`deprecated.callarg1`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedCallarg1(a0, a1)
         }
     }
 
+    /// Constructor namespace for `wide.ldlexvar` ([`Bytecode::WideLdlexvar`]).
     pub struct WideLdlexvar;
     impl WideLdlexvar {
+        /// Construct [`Bytecode::WideLdlexvar`] (`wide.ldlexvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::WideLdlexvar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.stsendablevar` ([`Bytecode::CallruntimeStsendablevar`]).
     pub struct CallruntimeStsendablevar;
     impl CallruntimeStsendablevar {
+        /// Construct [`Bytecode::CallruntimeStsendablevar`] (`callruntime.stsendablevar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::CallruntimeStsendablevar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.callargs2` ([`Bytecode::DeprecatedCallargs2`]).
     pub struct DeprecatedCallargs2;
     impl DeprecatedCallargs2 {
+        /// Construct [`Bytecode::DeprecatedCallargs2`] (`deprecated.callargs2`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::DeprecatedCallargs2(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `wide.stlexvar` ([`Bytecode::WideStlexvar`]).
     pub struct WideStlexvar;
     impl WideStlexvar {
+        /// Construct [`Bytecode::WideStlexvar`] (`wide.stlexvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::WideStlexvar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.callargs3` ([`Bytecode::DeprecatedCallargs3`]).
     pub struct DeprecatedCallargs3;
     impl DeprecatedCallargs3 {
+        /// Construct [`Bytecode::DeprecatedCallargs3`] (`deprecated.callargs3`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg, a3: Reg) -> Bytecode {
             Bytecode::DeprecatedCallargs3(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `wide.getmodulenamespace` ([`Bytecode::WideGetmodulenamespace`]).
     pub struct WideGetmodulenamespace;
     impl WideGetmodulenamespace {
+        /// Construct [`Bytecode::WideGetmodulenamespace`] (`wide.getmodulenamespace`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideGetmodulenamespace(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.widestsendablevar` ([`Bytecode::CallruntimeWidestsendablevar`]).
     pub struct CallruntimeWidestsendablevar;
     impl CallruntimeWidestsendablevar {
+        /// Construct [`Bytecode::CallruntimeWidestsendablevar`] (`callruntime.widestsendablevar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::CallruntimeWidestsendablevar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.callrange` ([`Bytecode::DeprecatedCallrange`]).
     pub struct DeprecatedCallrange;
     impl DeprecatedCallrange {
+        /// Construct [`Bytecode::DeprecatedCallrange`] (`deprecated.callrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedCallrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `wide.stmodulevar` ([`Bytecode::WideStmodulevar`]).
     pub struct WideStmodulevar;
     impl WideStmodulevar {
+        /// Construct [`Bytecode::WideStmodulevar`] (`wide.stmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideStmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.ldsendablevar` ([`Bytecode::CallruntimeLdsendablevar`]).
     pub struct CallruntimeLdsendablevar;
     impl CallruntimeLdsendablevar {
+        /// Construct [`Bytecode::CallruntimeLdsendablevar`] (`callruntime.ldsendablevar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::CallruntimeLdsendablevar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.callspread` ([`Bytecode::DeprecatedCallspread`]).
     pub struct DeprecatedCallspread;
     impl DeprecatedCallspread {
+        /// Construct [`Bytecode::DeprecatedCallspread`] (`deprecated.callspread`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::DeprecatedCallspread(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `wide.ldlocalmodulevar` ([`Bytecode::WideLdlocalmodulevar`]).
     pub struct WideLdlocalmodulevar;
     impl WideLdlocalmodulevar {
+        /// Construct [`Bytecode::WideLdlocalmodulevar`] (`wide.ldlocalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideLdlocalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.callthisrange` ([`Bytecode::DeprecatedCallthisrange`]).
     pub struct DeprecatedCallthisrange;
     impl DeprecatedCallthisrange {
+        /// Construct [`Bytecode::DeprecatedCallthisrange`] (`deprecated.callthisrange`).
         #[inline]
         pub const fn new(a0: Imm, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedCallthisrange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `wide.ldexternalmodulevar` ([`Bytecode::WideLdexternalmodulevar`]).
     pub struct WideLdexternalmodulevar;
     impl WideLdexternalmodulevar {
+        /// Construct [`Bytecode::WideLdexternalmodulevar`] (`wide.ldexternalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideLdexternalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.wideldsendablevar` ([`Bytecode::CallruntimeWideldsendablevar`]).
     pub struct CallruntimeWideldsendablevar;
     impl CallruntimeWideldsendablevar {
+        /// Construct [`Bytecode::CallruntimeWideldsendablevar`] (`callruntime.wideldsendablevar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm) -> Bytecode {
             Bytecode::CallruntimeWideldsendablevar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.defineclasswithbuffer` ([`Bytecode::DeprecatedDefineclasswithbuffer`]).
     pub struct DeprecatedDefineclasswithbuffer;
     impl DeprecatedDefineclasswithbuffer {
+        /// Construct [`Bytecode::DeprecatedDefineclasswithbuffer`] (`deprecated.defineclasswithbuffer`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Imm, a2: Imm, a3: Reg, a4: Reg) -> Bytecode {
             Bytecode::DeprecatedDefineclasswithbuffer(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `wide.ldpatchvar` ([`Bytecode::WideLdpatchvar`]).
     pub struct WideLdpatchvar;
     impl WideLdpatchvar {
+        /// Construct [`Bytecode::WideLdpatchvar`] (`wide.ldpatchvar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideLdpatchvar(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.istrue` ([`Bytecode::CallruntimeIstrue`]).
     pub struct CallruntimeIstrue;
     impl CallruntimeIstrue {
+        /// Construct [`Bytecode::CallruntimeIstrue`] (`callruntime.istrue`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeIstrue(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.resumegenerator` ([`Bytecode::DeprecatedResumegenerator`]).
     pub struct DeprecatedResumegenerator;
     impl DeprecatedResumegenerator {
+        /// Construct [`Bytecode::DeprecatedResumegenerator`] (`deprecated.resumegenerator`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedResumegenerator(a0)
         }
     }
 
+    /// Constructor namespace for `wide.stpatchvar` ([`Bytecode::WideStpatchvar`]).
     pub struct WideStpatchvar;
     impl WideStpatchvar {
+        /// Construct [`Bytecode::WideStpatchvar`] (`wide.stpatchvar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::WideStpatchvar(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.isfalse` ([`Bytecode::CallruntimeIsfalse`]).
     pub struct CallruntimeIsfalse;
     impl CallruntimeIsfalse {
+        /// Construct [`Bytecode::CallruntimeIsfalse`] (`callruntime.isfalse`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeIsfalse(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.getresumemode` ([`Bytecode::DeprecatedGetresumemode`]).
     pub struct DeprecatedGetresumemode;
     impl DeprecatedGetresumemode {
+        /// Construct [`Bytecode::DeprecatedGetresumemode`] (`deprecated.getresumemode`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedGetresumemode(a0)
         }
     }
 
+    /// Constructor namespace for `wide.callthisrangewithname` ([`Bytecode::WideCallthisrangewithname`]).
     pub struct WideCallthisrangewithname;
     impl WideCallthisrangewithname {
+        /// Construct [`Bytecode::WideCallthisrangewithname`] (`wide.callthisrangewithname`).
         #[inline]
         pub const fn new(a0: Imm, a1: EntityId, a2: Reg) -> Bytecode {
             Bytecode::WideCallthisrangewithname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `callruntime.ldlazymodulevar` ([`Bytecode::CallruntimeLdlazymodulevar`]).
     pub struct CallruntimeLdlazymodulevar;
     impl CallruntimeLdlazymodulevar {
+        /// Construct [`Bytecode::CallruntimeLdlazymodulevar`] (`callruntime.ldlazymodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeLdlazymodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.gettemplateobject` ([`Bytecode::DeprecatedGettemplateobject`]).
     pub struct DeprecatedGettemplateobject;
     impl DeprecatedGettemplateobject {
+        /// Construct [`Bytecode::DeprecatedGettemplateobject`] (`deprecated.gettemplateobject`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedGettemplateobject(a0)
         }
     }
 
+    /// Constructor namespace for `callruntime.wideldlazymodulevar` ([`Bytecode::CallruntimeWideldlazymodulevar`]).
     pub struct CallruntimeWideldlazymodulevar;
     impl CallruntimeWideldlazymodulevar {
+        /// Construct [`Bytecode::CallruntimeWideldlazymodulevar`] (`callruntime.wideldlazymodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeWideldlazymodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.delobjprop` ([`Bytecode::DeprecatedDelobjprop`]).
     pub struct DeprecatedDelobjprop;
     impl DeprecatedDelobjprop {
+        /// Construct [`Bytecode::DeprecatedDelobjprop`] (`deprecated.delobjprop`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedDelobjprop(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.ldlazysendablemodulevar` ([`Bytecode::CallruntimeLdlazysendablemodulevar`]).
     pub struct CallruntimeLdlazysendablemodulevar;
     impl CallruntimeLdlazysendablemodulevar {
+        /// Construct [`Bytecode::CallruntimeLdlazysendablemodulevar`] (`callruntime.ldlazysendablemodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeLdlazysendablemodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.suspendgenerator` ([`Bytecode::DeprecatedSuspendgenerator`]).
     pub struct DeprecatedSuspendgenerator;
     impl DeprecatedSuspendgenerator {
+        /// Construct [`Bytecode::DeprecatedSuspendgenerator`] (`deprecated.suspendgenerator`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedSuspendgenerator(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.wideldlazysendablemodulevar` ([`Bytecode::CallruntimeWideldlazysendablemodulevar`]).
     pub struct CallruntimeWideldlazysendablemodulevar;
     impl CallruntimeWideldlazysendablemodulevar {
+        /// Construct [`Bytecode::CallruntimeWideldlazysendablemodulevar`] (`callruntime.wideldlazysendablemodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeWideldlazysendablemodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.asyncfunctionawaituncaught` ([`Bytecode::DeprecatedAsyncfunctionawaituncaught`]).
     pub struct DeprecatedAsyncfunctionawaituncaught;
     impl DeprecatedAsyncfunctionawaituncaught {
+        /// Construct [`Bytecode::DeprecatedAsyncfunctionawaituncaught`] (`deprecated.asyncfunctionawaituncaught`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedAsyncfunctionawaituncaught(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.supercallforwardallargs` ([`Bytecode::CallruntimeSupercallforwardallargs`]).
     pub struct CallruntimeSupercallforwardallargs;
     impl CallruntimeSupercallforwardallargs {
+        /// Construct [`Bytecode::CallruntimeSupercallforwardallargs`] (`callruntime.supercallforwardallargs`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::CallruntimeSupercallforwardallargs(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.copydataproperties` ([`Bytecode::DeprecatedCopydataproperties`]).
     pub struct DeprecatedCopydataproperties;
     impl DeprecatedCopydataproperties {
+        /// Construct [`Bytecode::DeprecatedCopydataproperties`] (`deprecated.copydataproperties`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedCopydataproperties(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.ldsendablelocalmodulevar` ([`Bytecode::CallruntimeLdsendablelocalmodulevar`]).
     pub struct CallruntimeLdsendablelocalmodulevar;
     impl CallruntimeLdsendablelocalmodulevar {
+        /// Construct [`Bytecode::CallruntimeLdsendablelocalmodulevar`] (`callruntime.ldsendablelocalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeLdsendablelocalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.setobjectwithproto` ([`Bytecode::DeprecatedSetobjectwithproto`]).
     pub struct DeprecatedSetobjectwithproto;
     impl DeprecatedSetobjectwithproto {
+        /// Construct [`Bytecode::DeprecatedSetobjectwithproto`] (`deprecated.setobjectwithproto`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedSetobjectwithproto(a0, a1)
         }
     }
 
+    /// Constructor namespace for `callruntime.wideldsendablelocalmodulevar` ([`Bytecode::CallruntimeWideldsendablelocalmodulevar`]).
     pub struct CallruntimeWideldsendablelocalmodulevar;
     impl CallruntimeWideldsendablelocalmodulevar {
+        /// Construct [`Bytecode::CallruntimeWideldsendablelocalmodulevar`] (`callruntime.wideldsendablelocalmodulevar`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::CallruntimeWideldsendablelocalmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldobjbyvalue` ([`Bytecode::DeprecatedLdobjbyvalue`]).
     pub struct DeprecatedLdobjbyvalue;
     impl DeprecatedLdobjbyvalue {
+        /// Construct [`Bytecode::DeprecatedLdobjbyvalue`] (`deprecated.ldobjbyvalue`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedLdobjbyvalue(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldsuperbyvalue` ([`Bytecode::DeprecatedLdsuperbyvalue`]).
     pub struct DeprecatedLdsuperbyvalue;
     impl DeprecatedLdsuperbyvalue {
+        /// Construct [`Bytecode::DeprecatedLdsuperbyvalue`] (`deprecated.ldsuperbyvalue`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedLdsuperbyvalue(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldobjbyindex` ([`Bytecode::DeprecatedLdobjbyindex`]).
     pub struct DeprecatedLdobjbyindex;
     impl DeprecatedLdobjbyindex {
+        /// Construct [`Bytecode::DeprecatedLdobjbyindex`] (`deprecated.ldobjbyindex`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> Bytecode {
             Bytecode::DeprecatedLdobjbyindex(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.asyncfunctionresolve` ([`Bytecode::DeprecatedAsyncfunctionresolve`]).
     pub struct DeprecatedAsyncfunctionresolve;
     impl DeprecatedAsyncfunctionresolve {
+        /// Construct [`Bytecode::DeprecatedAsyncfunctionresolve`] (`deprecated.asyncfunctionresolve`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::DeprecatedAsyncfunctionresolve(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `deprecated.asyncfunctionreject` ([`Bytecode::DeprecatedAsyncfunctionreject`]).
     pub struct DeprecatedAsyncfunctionreject;
     impl DeprecatedAsyncfunctionreject {
+        /// Construct [`Bytecode::DeprecatedAsyncfunctionreject`] (`deprecated.asyncfunctionreject`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Reg) -> Bytecode {
             Bytecode::DeprecatedAsyncfunctionreject(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `deprecated.stlexvar` ([`Bytecode::DeprecatedStlexvar`]).
     pub struct DeprecatedStlexvar;
     impl DeprecatedStlexvar {
+        /// Construct [`Bytecode::DeprecatedStlexvar`] (`deprecated.stlexvar`).
         #[inline]
         pub const fn new(a0: Imm, a1: Imm, a2: Reg) -> Bytecode {
             Bytecode::DeprecatedStlexvar(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `deprecated.getmodulenamespace` ([`Bytecode::DeprecatedGetmodulenamespace`]).
     pub struct DeprecatedGetmodulenamespace;
     impl DeprecatedGetmodulenamespace {
+        /// Construct [`Bytecode::DeprecatedGetmodulenamespace`] (`deprecated.getmodulenamespace`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::DeprecatedGetmodulenamespace(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.stmodulevar` ([`Bytecode::DeprecatedStmodulevar`]).
     pub struct DeprecatedStmodulevar;
     impl DeprecatedStmodulevar {
+        /// Construct [`Bytecode::DeprecatedStmodulevar`] (`deprecated.stmodulevar`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::DeprecatedStmodulevar(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldobjbyname` ([`Bytecode::DeprecatedLdobjbyname`]).
     pub struct DeprecatedLdobjbyname;
     impl DeprecatedLdobjbyname {
+        /// Construct [`Bytecode::DeprecatedLdobjbyname`] (`deprecated.ldobjbyname`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedLdobjbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldsuperbyname` ([`Bytecode::DeprecatedLdsuperbyname`]).
     pub struct DeprecatedLdsuperbyname;
     impl DeprecatedLdsuperbyname {
+        /// Construct [`Bytecode::DeprecatedLdsuperbyname`] (`deprecated.ldsuperbyname`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedLdsuperbyname(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldmodulevar` ([`Bytecode::DeprecatedLdmodulevar`]).
     pub struct DeprecatedLdmodulevar;
     impl DeprecatedLdmodulevar {
+        /// Construct [`Bytecode::DeprecatedLdmodulevar`] (`deprecated.ldmodulevar`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Imm) -> Bytecode {
             Bytecode::DeprecatedLdmodulevar(a0, a1)
         }
     }
 
+    /// Constructor namespace for `deprecated.stconsttoglobalrecord` ([`Bytecode::DeprecatedStconsttoglobalrecord`]).
     pub struct DeprecatedStconsttoglobalrecord;
     impl DeprecatedStconsttoglobalrecord {
+        /// Construct [`Bytecode::DeprecatedStconsttoglobalrecord`] (`deprecated.stconsttoglobalrecord`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::DeprecatedStconsttoglobalrecord(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.stlettoglobalrecord` ([`Bytecode::DeprecatedStlettoglobalrecord`]).
     pub struct DeprecatedStlettoglobalrecord;
     impl DeprecatedStlettoglobalrecord {
+        /// Construct [`Bytecode::DeprecatedStlettoglobalrecord`] (`deprecated.stlettoglobalrecord`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::DeprecatedStlettoglobalrecord(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.stclasstoglobalrecord` ([`Bytecode::DeprecatedStclasstoglobalrecord`]).
     pub struct DeprecatedStclasstoglobalrecord;
     impl DeprecatedStclasstoglobalrecord {
+        /// Construct [`Bytecode::DeprecatedStclasstoglobalrecord`] (`deprecated.stclasstoglobalrecord`).
         #[inline]
         pub const fn new(a0: EntityId) -> Bytecode {
             Bytecode::DeprecatedStclasstoglobalrecord(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.ldhomeobject` ([`Bytecode::DeprecatedLdhomeobject`]).
     pub struct DeprecatedLdhomeobject;
     impl DeprecatedLdhomeobject {
+        /// Construct [`Bytecode::DeprecatedLdhomeobject`] (`deprecated.ldhomeobject`).
         #[inline]
         pub const fn new() -> Bytecode {
             Bytecode::DeprecatedLdhomeobject
         }
     }
 
+    /// Constructor namespace for `deprecated.createobjecthavingmethod` ([`Bytecode::DeprecatedCreateobjecthavingmethod`]).
     pub struct DeprecatedCreateobjecthavingmethod;
     impl DeprecatedCreateobjecthavingmethod {
+        /// Construct [`Bytecode::DeprecatedCreateobjecthavingmethod`] (`deprecated.createobjecthavingmethod`).
         #[inline]
         pub const fn new(a0: Imm) -> Bytecode {
             Bytecode::DeprecatedCreateobjecthavingmethod(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.dynamicimport` ([`Bytecode::DeprecatedDynamicimport`]).
     pub struct DeprecatedDynamicimport;
     impl DeprecatedDynamicimport {
+        /// Construct [`Bytecode::DeprecatedDynamicimport`] (`deprecated.dynamicimport`).
         #[inline]
         pub const fn new(a0: Reg) -> Bytecode {
             Bytecode::DeprecatedDynamicimport(a0)
         }
     }
 
+    /// Constructor namespace for `deprecated.asyncgeneratorreject` ([`Bytecode::DeprecatedAsyncgeneratorreject`]).
     pub struct DeprecatedAsyncgeneratorreject;
     impl DeprecatedAsyncgeneratorreject {
+        /// Construct [`Bytecode::DeprecatedAsyncgeneratorreject`] (`deprecated.asyncgeneratorreject`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> Bytecode {
             Bytecode::DeprecatedAsyncgeneratorreject(a0, a1)

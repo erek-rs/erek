@@ -3,9 +3,12 @@
 
 use erek_abc::isa::{EntityId, Imm, Label, Reg, insn};
 use erek_abc::{
-    AccessFlags, AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, Builder,
-    CatchBlockDef, CodeEntity, Error, File, FileSummary, ModuleRecordDef, SourceLang, Type,
-    VerifySummary, decode, inspect_summary, pandasm,
+    AccessFlags, Builder, Error, File, FileSummary, SourceLang, Type, VerifySummary,
+    builder::{
+        AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef, CodeEntity,
+        ModuleRecordDef,
+    },
+    decode, inspect_summary, pandasm,
 };
 
 fn summary_from_decoded(file: &File, entity_index_entries: usize, verify: bool) -> FileSummary {
@@ -148,7 +151,10 @@ fn build_rich_fixture() -> Vec<u8> {
     b.method_set_source_lang(helper, SourceLang::EcmaScript);
 
     // Encode main method with StringId, MethodId, LiteralarrayId, and jump.
-    let (code_bytes, offsets) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code: code_bytes,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         insn::LdaStr::new(EntityId(0)),
         insn::Sta::new(Reg(0)),
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
@@ -256,28 +262,28 @@ fn build_rich_fixture() -> Vec<u8> {
     // Module / scope / phase / JSON / typeSummaryOffset fields on global.
     let f_mod = b.class_add_field(
         global,
-        erek_abc::MODULE_RECORD_IDX_FIELD,
+        erek_abc::model::MODULE_RECORD_IDX_FIELD,
         Type::U32,
         AccessFlags::STATIC,
     );
     b.field_set_value_literalarray(f_mod, mod_blob).unwrap();
     let f_scope = b.class_add_field(
         global,
-        erek_abc::SCOPE_NAMES_FIELD,
+        erek_abc::model::SCOPE_NAMES_FIELD,
         Type::U32,
         AccessFlags::STATIC,
     );
     b.field_set_value_literalarray(f_scope, scope_la).unwrap();
     let f_phase = b.class_add_field(
         global,
-        erek_abc::MODULE_REQUEST_PHASE_FIELD,
+        erek_abc::model::MODULE_REQUEST_PHASE_FIELD,
         Type::U32,
         AccessFlags::STATIC,
     );
     b.field_set_value_literalarray(f_phase, phase_blob).unwrap();
     let f_ts = b.class_add_field(
         global,
-        erek_abc::TYPE_SUMMARY_OFFSET_FIELD,
+        erek_abc::model::TYPE_SUMMARY_OFFSET_FIELD,
         Type::U32,
         AccessFlags::STATIC,
     );
@@ -286,7 +292,7 @@ fn build_rich_fixture() -> Vec<u8> {
     let json_s = b.add_string("{\"ok\":true}");
     let f_json = b.class_add_field(
         global,
-        erek_abc::JSON_FILE_CONTENT_FIELD,
+        erek_abc::model::JSON_FILE_CONTENT_FIELD,
         Type::U32,
         AccessFlags::STATIC,
     );
@@ -330,7 +336,10 @@ fn format_v24_summary_recovers_index_and_nested_literal_arrays() {
     let parent_la = b.add_literal_array("v24_parent");
     b.literal_array_add_literalarray(parent_la, child_la);
 
-    let (code, offsets) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
         insn::Returnundefined::new(),
     ])
@@ -438,7 +447,10 @@ fn deep_nested_graphs_complete_within_256_kib_stack() {
         cur_la = next;
     }
 
-    let (code, offsets) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
         insn::Returnundefined::new(),
     ])

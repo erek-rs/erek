@@ -6,8 +6,10 @@
 //! strictly isolated without cross-bucket folding or duplication.
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder,
-    SourceLang, Type, decode, encode,
+    AccessFlags, Builder, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode, encode,
+    model::{Annotation, AnnotationValue},
 };
 
 /// Collect the U32 element values carried by a list of annotations.
@@ -23,7 +25,10 @@ fn u32_values(anns: &[Annotation]) -> Vec<u32> {
 
 fn build_method_with_two_params(
     b: &mut Builder,
-) -> (erek_abc::ClassHandle, erek_abc::MethodHandle) {
+) -> (
+    erek_abc::builder::ClassHandle,
+    erek_abc::builder::MethodHandle,
+) {
     // API 9: the 12.x builder output currently decodes with an empty proto
     // (pre-existing quirk, see proto_queries.rs which pins API 9 for the
     // same reason); param-annotation bucket sizing is based on arg_types.

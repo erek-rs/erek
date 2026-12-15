@@ -1060,8 +1060,8 @@ mod tests {
                 .collect();
             let bc = construct_static_insn(m, &raw).expect(m);
             assert_eq!(bc.mnemonic(), m);
-            let (bytes, _) = encode_static(&[bc]).expect(m);
-            let decoded = decode_static(&bytes).expect(m);
+            let encoded = encode_static(&[bc]).expect(m);
+            let decoded = decode_static(&encoded.code).expect(m);
             assert_eq!(decoded.len(), 1);
             assert_eq!(decoded[0].0.mnemonic(), m);
             assert_eq!(decoded[0].0.operands(), bc.operands());

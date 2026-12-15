@@ -302,8 +302,8 @@ impl StaticFnHeader {
 
 struct StaticEmitter<'f> {
     file: &'f File,
-    methods: Vec<(StringId, &'f Class, &'f Method)>,
-    fields: Vec<(StringId, &'f Class, &'f Field)>,
+    methods: Vec<crate::model::MethodEntry<'f>>,
+    fields: Vec<crate::model::FieldEntry<'f>>,
     string_type_name: String,
     is_ets_lang: bool,
 }
@@ -311,11 +311,7 @@ struct StaticEmitter<'f> {
 impl<'f> StaticEmitter<'f> {
     fn new(file: &'f File) -> Self {
         let methods = file.method_table();
-        let fields: Vec<(StringId, &'f Class, &'f Field)> = file
-            .classes
-            .iter()
-            .flat_map(|(&desc, cls)| cls.fields.iter().map(move |fl| (desc, cls, fl)))
-            .collect();
+        let fields = file.field_table();
         let lang = static_language_directive(file);
         let is_ets_lang = lang == STATIC_ETS_DIRECTIVE_NAME;
         let string_type_name = if is_ets_lang {
@@ -408,20 +404,22 @@ impl<'f> StaticEmitter<'f> {
     }
 
     fn method_signature_by_idx(&self, idx: MethodIdx) -> Vec<u8> {
-        if let Some(&(desc, cls, m)) = self.methods.get(idx.index()) {
-            return self.build_fn_header(desc, cls, m).signature();
+        if let Some(&entry) = self.methods.get(idx.index()) {
+            return self
+                .build_fn_header(entry.class_descriptor, entry.class, entry.method)
+                .signature();
         }
         format!("!invalid:method:{:#x}:()", idx.0).into_bytes()
     }
 
     fn field_name_by_idx(&self, idx: FieldIdx, name_only: bool) -> Vec<u8> {
-        if let Some(&(desc, _, fl)) = self.fields.get(idx.index()) {
-            let raw = self.str_bytes(fl.name);
+        if let Some(&entry) = self.fields.get(idx.index()) {
+            let raw = self.str_bytes(entry.field.name);
             let short = file_name_by_path(&raw);
             if name_only {
                 return short.to_vec();
             }
-            return self.full_member_name(desc, short);
+            return self.full_member_name(entry.class_descriptor, short);
         }
         format!("!invalid:field:{:#x}", idx.0).into_bytes()
     }
@@ -515,11 +513,14 @@ impl<'f> StaticEmitter<'f> {
                     for &(kind, id) in &ops[..len] {
                         if kind == StaticEntityKind::FieldId
                             && let Some(&StaticEntityRef::Field(fidx)) = ents.get(&(kind, id.0))
-                            && let Some(&(f_owner, f_cls, fl)) = self.fields.get(fidx.index())
-                            && f_cls.is_external
+                            && let Some(&fentry) = self.fields.get(fidx.index())
+                            && fentry.class.is_external
                             && ext_field_first_seen.insert(fidx.index())
                         {
-                            ext_fields_by_owner.entry(f_owner).or_default().push(fl);
+                            ext_fields_by_owner
+                                .entry(fentry.class_descriptor)
+                                .or_default()
+                                .push(fentry.field);
                         }
                     }
                 }
@@ -1576,7 +1577,7 @@ impl<'f> StaticEmitter<'f> {
                     if self
                         .methods
                         .get(midx.index())
-                        .is_some_and(|&(_, _, m)| m.is_static())
+                        .is_some_and(|entry| entry.method.is_static())
                     {
                         out.extend_from_slice(b"<static> ");
                     }
@@ -1608,7 +1609,7 @@ impl<'f> StaticEmitter<'f> {
                     if self
                         .methods
                         .get(midx.index())
-                        .is_some_and(|&(_, _, m)| m.is_static())
+                        .is_some_and(|entry| entry.method.is_static())
                     {
                         out.extend_from_slice(b"<static> ");
                     }
@@ -1852,7 +1853,7 @@ impl<'f> StaticEmitter<'f> {
             Some(StaticEntityRef::Method(midx)) => self
                 .methods
                 .get(midx.index())
-                .is_some_and(|&(_, _, m)| m.is_static()),
+                .is_some_and(|entry| entry.method.is_static()),
             _ => false,
         }
     }
@@ -1891,9 +1892,10 @@ impl<'f> StaticEmitter<'f> {
         else {
             return operands.to_vec();
         };
-        let Some(&(_, _, target_m)) = self.methods.get(midx.index()) else {
+        let Some(&entry) = self.methods.get(midx.index()) else {
             return operands.to_vec();
         };
+        let target_m = entry.method;
 
         let is_initobj = bc.is_initobj();
         let is_virt_or_instance = bc.is_call_virt() || (!is_initobj && !target_m.is_static());

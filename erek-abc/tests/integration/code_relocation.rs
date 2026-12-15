@@ -1,5 +1,5 @@
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, encode};
-use erek_abc::{AccessFlags, Builder, CodeEntity, EntityRef, LiteralValue, Type, decode};
+use erek_abc::{AccessFlags, Builder, EntityRef, LiteralValue, Type, builder::CodeEntity, decode};
 
 #[test]
 fn forward_and_same_named_references_relocate_after_layout() {
@@ -10,7 +10,10 @@ fn forward_and_same_named_references_relocate_after_layout() {
     let proto = builder.create_proto(Type::Void, &[]);
     // Invalid placeholder indices must be replaced, not used as handles.
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::LdaStr(placeholder),
         Bytecode::Createarraywithbuffer(Imm(1), placeholder),
@@ -18,7 +21,10 @@ fn forward_and_same_named_references_relocate_after_layout() {
     ])
     .unwrap();
     let owner = builder.class_add_method(class, "caller", proto, AccessFlags::STATIC, &code, 0, 0);
-    let (ret, _) = encode(&[Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: ret,
+        inst_offsets: _,
+    } = encode(&[Bytecode::Returnundefined]).unwrap();
     builder.class_add_method(class, "same", proto, AccessFlags::STATIC, &ret, 0, 0);
     let target =
         builder.class_add_method(other_class, "same", proto, AccessFlags::STATIC, &ret, 0, 0);
@@ -48,7 +54,10 @@ fn forward_and_same_named_references_relocate_after_layout() {
     let EntityRef::Method(target_idx) = body.entities[&(EntityKind::MethodId, method_id.0)] else {
         panic!("expected EntityRef::Method");
     };
-    let (_, _, resolved_target) = file.method_by_idx(target_idx).expect("target method");
+    let resolved_target = file
+        .method_by_idx(target_idx)
+        .expect("target method")
+        .method;
     assert_eq!(resolved_target.offset, target_offset);
 
     let string_id = bcs[1].entity_operands()[0].1;
@@ -79,7 +88,10 @@ fn invalid_id_ordinal_fails_before_output_is_returned() {
     let mut builder = Builder::new();
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
-    let (code, _) = encode(&[Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = encode(&[Bytecode::Returnundefined]).unwrap();
     let owner = builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let text = builder.add_string("unused");
     builder

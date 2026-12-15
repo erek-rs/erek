@@ -30,7 +30,7 @@
 //!    read frame garbage.
 
 use crate::common;
-use erek_abc::isa::{Bytecode, Label, Reg, encode as encode_bytecodes};
+use erek_abc::isa::{Bytecode, EncodedCode, Label, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
@@ -234,7 +234,10 @@ fn build_namespace_file() -> File {
         Bytecode::Lda(Reg(0)),
         Bytecode::Return,
     ];
-    let (bytes, offsets) = encode_bytecodes(&code_seq).unwrap();
+    let EncodedCode {
+        code: bytes,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&code_seq).unwrap();
     assert_eq!(offsets.len(), 8, "every instruction needs an offset");
     builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &bytes, 1, 0);
     builder.deduplicate();

@@ -75,6 +75,7 @@ pub enum DecodeMode {
 /// Configuration for [`decode_with_options`] (`#49`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DecodeOptions {
+    /// Strict vs. forensic recovery mode.
     pub mode: DecodeMode,
     /// When `true`, validates each method's instruction stream, try/catch PCs,
     /// and entity/literal-array operands in a single streaming pass, then drops
@@ -87,8 +88,11 @@ pub struct DecodeOptions {
 /// region is skipped or degraded (`#49`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeDiagnostic {
+    /// Short machine-stable diagnostic category (e.g. `"checksum"`, `"bytecode"`, `"lnp"`).
     pub kind: &'static str,
+    /// Optional container byte offset associated with the degraded item.
     pub offset: Option<u32>,
+    /// Human-readable description of the recovered fault.
     pub message: String,
 }
 

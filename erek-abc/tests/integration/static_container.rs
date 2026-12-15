@@ -15,11 +15,14 @@ use erek_abc::static_builder::{
     StaticType, StaticTypedArray,
 };
 use erek_abc::{
-    AccessFlags, AnnotationValue, DecodeMode, DecodeOptions, Dialect, Error, FieldValue, FileType,
-    FunctionKind, LiteralValue, MethodCode, SourceLang, StaticCodeStorage, StaticEntityRef,
-    StaticMethodEntities, Type, decode, decode_arc, decode_lazy, decode_with_options, encode,
-    file_type, inspect_export_metadata, inspect_exported_classes, inspect_summary, pandasm,
-    validate_checksum,
+    AccessFlags, DecodeMode, DecodeOptions, Dialect, Error, FieldValue, FileType, FunctionKind,
+    LiteralValue, MethodCode, SourceLang, StaticEntityRef, Type, decode, decode_arc, decode_lazy,
+    decode_with_options, encode, file_type, inspect_summary,
+    model::{
+        AnnotationValue, StaticCodeStorage, StaticMethodEntities, inspect_export_metadata,
+        inspect_exported_classes,
+    },
+    pandasm, validate_checksum,
 };
 
 #[derive(Clone, Copy)]

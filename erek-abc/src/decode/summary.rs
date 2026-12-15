@@ -32,7 +32,9 @@ use super::{
 /// Bytecode verification counts produced by [`inspect_summary`] when `verify` is `true`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifySummary {
+    /// Number of non-external method bodies validated against the ISA decoder.
     pub methods_checked: usize,
+    /// Total number of dynamic or static instructions decoded across all methods.
     pub instructions_decoded: usize,
 }
 
@@ -40,20 +42,35 @@ pub struct VerifySummary {
 /// [`inspect_summary`] without materializing an owned [`crate::File`] in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSummary {
+    /// 4-byte `.abc` format version tuple (`M.m.p.b`) from the container header.
     pub version: crate::Version,
+    /// Declared Adler-32 checksum from header offset `+0x08`.
     pub checksum: u32,
+    /// Logical container byte size (`header.file_size`) from header offset `+0x10`.
     pub size: u32,
+    /// Classified container file type (`Dynamic` vs. `Static`).
     pub file_type: crate::FileType,
+    /// Total number of distinct interned strings observed across container items.
     pub strings: usize,
+    /// Subset of [`Self::strings`] carrying lone-surrogate or non-UTF-8 raw MUTF-8 bytes.
     pub lossy_strings: usize,
+    /// Total number of defined and external class records.
     pub classes: usize,
+    /// Number of foreign/external class records inside `foreign_off..foreign_off + foreign_size`.
     pub external_classes: usize,
+    /// Total number of defined and external methods across all classes.
     pub methods: usize,
+    /// Number of methods carrying a `CodeItem` instruction body.
     pub methods_with_body: usize,
+    /// Total number of defined and external fields across all classes.
     pub fields: usize,
+    /// Total number of reachable top-level and nested `LiteralArray` items.
     pub literal_arrays: usize,
+    /// Total number of resolved bytecode entity-operand slots across all methods.
     pub entity_index_entries: usize,
+    /// Number of methods carrying a `DebugInfoItem`.
     pub debug_infos: usize,
+    /// Populated with instruction verification totals when `verify` was `true`.
     pub verify: Option<VerifySummary>,
 }
 
@@ -1839,7 +1856,12 @@ fn inspect_annotation_at_inner(
             frame.next_idx += 1;
             let off = frame.off;
 
-            let Some((name_off, raw_tag, val)) = frame.ar.element(idx) else {
+            let Some(crate::file::RawAnnotationElement {
+                name_off,
+                tag: raw_tag,
+                value_raw: val,
+            }) = frame.ar.element(idx)
+            else {
                 return Err(Error::Malformed {
                     field: "annotation element",
                     context: format!("annotation at offset {off:#x}, element {idx}"),
@@ -2383,7 +2405,7 @@ mod tests {
         b.literal_array_add_module_data(
             mod_la,
             &[req],
-            &[crate::ModuleRecordDef::RegularImport {
+            &[crate::builder::ModuleRecordDef::RegularImport {
                 local_name: loc,
                 import_name: imp,
                 module_request_idx: 0,
