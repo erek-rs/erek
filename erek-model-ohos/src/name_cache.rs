@@ -970,26 +970,6 @@ struct ModuleStructure {
     value_use_counts: BTreeMap<ValueId, usize>,
 }
 
-fn collect_const_method_refs(module: &Module, members_cid: ConstId, out: &mut Vec<FuncId>) {
-    match module.consts.get(members_cid) {
-        Some(Const::ArrayLiteral(items)) => {
-            for &item_cid in items {
-                if let Some(Const::MethodRef { func, .. }) = module.consts.get(item_cid) {
-                    out.push(*func);
-                }
-            }
-        }
-        Some(Const::ObjectLiteral { values, .. }) => {
-            for &val_cid in values {
-                if let Some(Const::MethodRef { func, .. }) = module.consts.get(val_cid) {
-                    out.push(*func);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn esm_for_class(module: &Module, cid: ClassId) -> Option<&EsModule> {
     module.class_es_module(cid)
 }
@@ -1123,7 +1103,9 @@ fn build_module_structure(
                             st.class_ctors.insert(dc.ctor);
                             val_to_ctor.insert(res, dc.ctor);
                             method_buf.clear();
-                            collect_const_method_refs(module, dc.members, &mut method_buf);
+                            module
+                                .consts
+                                .collect_method_refs(dc.members, &mut method_buf);
                             let is_sdk_sub = need_inst_uses
                                 && dc.heritage.is_some_and(|h| st.sdk_values.contains(&h));
                             if is_sdk_sub {

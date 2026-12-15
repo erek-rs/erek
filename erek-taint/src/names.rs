@@ -1303,20 +1303,39 @@ impl ClassPropStores {
 }
 
 fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>) {
-    let mut visited = HashSet::new();
-    let mut stack = vec![root_val];
-    let mut steps = 0usize;
-    let push_fid = |dst: &mut Vec<FuncId>, fid: FuncId| {
-        if fid.index() < module.functions.len() && !dst.contains(&fid) {
-            dst.push(fid);
+    let n_funcs = module.functions.len();
+    let mut seen_out: Option<erek_ir::collections::HybridBitSet> = None;
+    let mut push_fid = |dst: &mut Vec<FuncId>, fid: FuncId| {
+        if fid.index() >= n_funcs {
+            return;
+        }
+        if dst.len() <= 8 {
+            if !dst.contains(&fid) {
+                dst.push(fid);
+            }
+        } else {
+            let set = seen_out.get_or_insert_with(|| {
+                let mut s = erek_ir::collections::HybridBitSet::new();
+                for &existing in dst.iter() {
+                    s.insert(existing.raw());
+                }
+                s
+            });
+            if set.insert(fid.raw()) {
+                dst.push(fid);
+            }
         }
     };
-    while let Some(cur) = stack.pop() {
-        steps += 1;
-        if steps > 32 || !visited.insert(cur) {
-            continue;
-        }
-        let Some(v) = module.value(cur) else {
+    let mut visited_phis = erek_ir::collections::HybridBitSet::new();
+    let mut stack: Vec<ValueId> = Vec::new();
+    let mut next_cur = Some(root_val);
+    while let Some(cur) = next_cur.take().or_else(|| stack.pop()) {
+        let root = erek_ir::query::peel_value(
+            module,
+            cur,
+            erek_ir::query::CarrierPolicy::CLOSURE_CARRIERS,
+        );
+        let Some(v) = module.value(root) else {
             continue;
         };
         match v.def {
@@ -1326,16 +1345,13 @@ fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>
                 }
             }
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src })
-                | Some(Op::AllocClosure { func: src })
-                | Some(Op::CreateGenerator { func: src })
-                | Some(Op::CreateAsyncGenerator { func: src })
-                | Some(Op::DefineMethod { func: src, .. }) => {
-                    stack.push(*src);
-                }
                 Some(Op::Phi { entries }) => {
-                    for (_, inc) in entries.iter().rev() {
-                        stack.push(*inc);
+                    if visited_phis.insert(root.raw()) {
+                        for &(_, inc) in entries.iter().rev() {
+                            if !visited_phis.contains(inc.raw()) {
+                                stack.push(inc);
+                            }
+                        }
                     }
                 }
                 Some(Op::DefineFunc { body, .. }) => {
@@ -1354,33 +1370,18 @@ fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>
 }
 
 fn collect_const_funcs(module: &Module, root_cid: ConstId, out: &mut Vec<FuncId>) {
-    let mut visited = HashSet::new();
-    let mut stack = vec![root_cid];
-    let mut steps = 0usize;
-    while let Some(cid) = stack.pop() {
-        steps += 1;
-        if steps > 64 || !visited.insert(cid) {
-            continue;
+    let start = out.len();
+    module.consts.collect_method_refs(root_cid, out);
+    let n_funcs = module.functions.len();
+    if out[start..].iter().any(|f| f.index() >= n_funcs) {
+        let mut write = start;
+        for read in start..out.len() {
+            if out[read].index() < n_funcs {
+                out[write] = out[read];
+                write += 1;
+            }
         }
-        match module.consts.get(cid) {
-            Some(Const::MethodRef { func, .. }) => {
-                if func.index() < module.functions.len() && !out.contains(func) {
-                    out.push(*func);
-                }
-            }
-            Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
-                for &ch in items.iter().rev() {
-                    stack.push(ch);
-                }
-            }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &ch in keys.iter().chain(values.iter()).rev() {
-                    stack.push(ch);
-                }
-            }
-            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
-            _ => {}
-        }
+        out.truncate(write);
     }
 }
 
@@ -1588,28 +1589,21 @@ fn is_nullish_or_hole_cid(module: &Module, cid: ConstId) -> bool {
     )
 }
 
-fn is_fresh_plain_object(module: &Module, mut object: ValueId) -> bool {
-    for _ in 0..8 {
-        object = peel_movs_fast(module, object);
-        match module.value(object).map(|v| v.def) {
-            Some(ValueDef::Const(cid)) => {
-                return matches!(module.consts.get(cid), Some(Const::ObjectLiteral { .. }));
-            }
-            Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::AllocObject { .. }) => return true,
-                Some(Op::LoadConst(cid)) => {
-                    return matches!(module.consts.get(*cid), Some(Const::ObjectLiteral { .. }));
-                }
-                Some(
-                    Op::ThrowUndefinedIfHole { value: inner, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: inner, .. },
-                ) => object = *inner,
-                _ => return false,
-            },
-            _ => return false,
+fn is_fresh_plain_object(module: &Module, object: ValueId) -> bool {
+    let object = erek_ir::query::peel_movs_and_hole_checks(module, object);
+    match module.value(object).map(|v| v.def) {
+        Some(ValueDef::Const(cid)) => {
+            matches!(module.consts.get(cid), Some(Const::ObjectLiteral { .. }))
         }
+        Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+            Some(Op::AllocObject { .. }) => true,
+            Some(Op::LoadConst(cid)) => {
+                matches!(module.consts.get(*cid), Some(Const::ObjectLiteral { .. }))
+            }
+            _ => false,
+        },
+        _ => false,
     }
-    false
 }
 
 fn collect_complete_module_var_defs(
@@ -2297,79 +2291,68 @@ pub fn quick_callee_leaf_sym_with_rules(
     prop_stores: &ClassPropStores,
     name_rules: Option<&dyn PlatformNameRules>,
     caller: FuncId,
-    mut callee: ValueId,
+    callee: ValueId,
 ) -> Option<Sym> {
-    let mut seen = [ValueId::new(u32::MAX); 8];
-    for step in 0..8 {
-        let val = module.value(callee)?;
-        match val.def {
-            ValueDef::Const(c) => {
-                let Const::MethodRef { func: body, .. } = module.consts.get(c)? else {
+    let callee = peel_movs_fast(module, callee);
+    let val = module.value(callee)?;
+    match val.def {
+        ValueDef::Const(c) => {
+            let Const::MethodRef { func: body, .. } = module.consts.get(c)? else {
+                return None;
+            };
+            Some(module.func(*body)?.name)
+        }
+        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
+            Op::DefineFunc { body, .. } => Some(module.func(*body)?.name),
+            Op::LoadConst(c) => {
+                let Const::MethodRef { func: body, .. } = module.consts.get(*c)? else {
                     return None;
                 };
-                return Some(module.func(*body)?.name);
+                Some(module.func(*body)?.name)
             }
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src } => {
-                    if seen[..step].contains(&callee) {
-                        return None;
-                    }
-                    seen[step] = callee;
-                    callee = *src;
+            Op::TryGetGlobal { name, .. } => {
+                if module
+                    .sym
+                    .resolve(*name)
+                    .is_some_and(|g| name_rules.is_some_and(|r| r.global_alias_cow(g).is_some()))
+                {
+                    return None;
                 }
-                Op::DefineFunc { body, .. } => {
-                    return Some(module.func(*body)?.name);
-                }
-                Op::LoadConst(c) => {
-                    let Const::MethodRef { func: body, .. } = module.consts.get(*c)? else {
-                        return None;
-                    };
-                    return Some(module.func(*body)?.name);
-                }
-                Op::TryGetGlobal { name, .. } => {
-                    if module.sym.resolve(*name).is_some_and(|g| {
-                        name_rules.is_some_and(|r| r.global_alias_cow(g).is_some())
-                    }) {
+                Some(*name)
+            }
+            Op::LoadProp { object, name } => {
+                let leaf = module.sym.resolve(*name)?;
+                if let Some(r) = name_rules {
+                    if r.may_alias_class_prop_leaf(leaf) {
                         return None;
                     }
-                    return Some(*name);
-                }
-                Op::LoadProp { object, name } => {
-                    let leaf = module.sym.resolve(*name)?;
-                    if let Some(r) = name_rules {
-                        if r.may_alias_class_prop_leaf(leaf) {
-                            return None;
-                        }
-                        let peeled_obj = peel_movs_fast(module, *object);
-                        if matches!(
-                            module.value(peeled_obj).and_then(|v| match v.def {
-                                ValueDef::Inst(gi) => module.inst(gi).map(|i| &i.op),
-                                _ => None,
-                            }),
-                            Some(Op::LoadGlobalObject)
-                        ) && r.global_alias_cow(leaf).is_some()
-                        {
-                            return None;
-                        }
-                    }
-                    if may_be_module_namespace_object(module, links, prop_stores, caller, *object) {
-                        return None;
-                    }
-                    if links.func_class(caller).is_none() && module.func(caller).is_none() {
-                        return None;
-                    }
-                    if prop_stores.has_stores_for_load(module, Some(links), caller, *object, *name)
+                    let peeled_obj = peel_movs_fast(module, *object);
+                    if matches!(
+                        module.value(peeled_obj).and_then(|v| match v.def {
+                            ValueDef::Inst(gi) => module.inst(gi).map(|i| &i.op),
+                            _ => None,
+                        }),
+                        Some(Op::LoadGlobalObject)
+                    ) && r.global_alias_cow(leaf).is_some()
                     {
                         return None;
                     }
-                    return Some(*name);
                 }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
+                if may_be_module_namespace_object(module, links, prop_stores, caller, *object) {
+                    return None;
+                }
+                if links.func_class(caller).is_none() && module.func(caller).is_none() {
+                    return None;
+                }
+                if prop_stores.has_stores_for_load(module, Some(links), caller, *object, *name) {
+                    return None;
+                }
+                Some(*name)
+            }
+            _ => None,
+        },
+        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => None,
     }
-    None
 }
 
 enum ResolveStep {
@@ -7561,6 +7544,377 @@ mod tests {
         assert_eq!(
             t70_cands(&m, &links, &ps, f_b_m, v_p0_send),
             vec!["@sdk.ClientA.send", "@sdk.ClientB.send"]
+        );
+    }
+
+    #[test]
+    fn large_class_members_past_index_140_and_deep_mov_hole_chains_do_not_truncate() {
+        let mut m = t70_mod();
+        let (f_ctor, b_ctor) = t70_fn(&mut m, "BigCls_ctor", 0);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        let (f_late_m, b_late_m) = t70_fn(&mut m, "late_method_160", 0);
+        emit_void(&mut m, b_late_m, Op::Return { value: None });
+
+        let (f_main, b_main) = t70_fn(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+
+        let mut items: Vec<ConstId> = (0..160u32)
+            .map(|i| m.consts.intern(Const::Int32(i)))
+            .collect();
+        items.push(m.consts.intern(Const::method_ref(f_late_m)));
+        let members = m.consts.push_array(items);
+        let cls_v = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_ctor,
+                heritage: None,
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let ValueDef::Inst(cls_iid) = m.value(cls_v).expect("cls value").def else {
+            panic!("expected DefineClass ValueDef::Inst");
+        };
+
+        let empty_obj_shape = m.consts.push_object(Vec::new(), Vec::new());
+        let mut obj_cur = emit_val(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+        );
+        let var_sym = m.sym.intern("tmpObj");
+        for _ in 0..20 {
+            emit_void(
+                &mut m,
+                b_main,
+                Op::ThrowUndefinedIfHoleWithName {
+                    name: var_sym,
+                    value: obj_cur,
+                },
+            );
+            obj_cur = emit_val(&mut m, b_main, Op::Mov { src: obj_cur });
+        }
+
+        let sink_sym = m.sym.intern("deepGlobalSink");
+        let mut callee_cur = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: sink_sym,
+                default: None,
+            },
+        );
+        for _ in 0..20 {
+            callee_cur = emit_val(&mut m, b_main, Op::Mov { src: callee_cur });
+        }
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let vrep = erek_ir::verify_module(&m);
+        assert!(
+            vrep.is_ok(),
+            "positive fixture must verify cleanly: {vrep:?}"
+        );
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        assert_eq!(
+            ps.func_class_sites_of(f_late_m),
+            &[cls_iid],
+            "ClassPropStores must discover class member MethodRef past index 140"
+        );
+        assert!(
+            is_fresh_plain_object(&m, obj_cur),
+            "is_fresh_plain_object must peel > 8-hop Mov chains via erek_ir::query"
+        );
+        assert_eq!(
+            quick_callee_leaf_sym_with_rules(&m, &links, &ps, None, f_main, callee_cur),
+            Some(sink_sym),
+            "quick_callee_leaf_sym_with_rules must peel > 8-hop Mov chains via erek_ir::query"
+        );
+
+        // Isolated unverified sub-fixture exercising defensive synthetic ValueId results
+        // on void `Op::ThrowUndefinedIfHoleWithName`:
+        let mut unverified = m.clone();
+        let ret_iid = unverified.blocks[b_main.index()]
+            .insts
+            .pop()
+            .expect("terminator");
+        let mut unverified_obj = obj_cur;
+        for _ in 0..10 {
+            unverified_obj = emit_val(
+                &mut unverified,
+                b_main,
+                Op::ThrowUndefinedIfHoleWithName {
+                    name: var_sym,
+                    value: unverified_obj,
+                },
+            );
+        }
+        unverified.blocks[b_main.index()].insts.push(ret_iid);
+        assert!(
+            !erek_ir::verify_module(&unverified).is_ok(),
+            "synthetic result on void ThrowUndefinedIfHoleWithName is intentionally unverified"
+        );
+        assert!(
+            is_fresh_plain_object(&unverified, unverified_obj),
+            "defensive peel_movs_and_hole_checks must peel unverified hole-guard results"
+        );
+    }
+
+    #[test]
+    fn peel_value_to_funcs_48_hop_phi_closure_chain_and_collect_const_funcs_prefix_preservation() {
+        let mut m = Module::new();
+        let (d0, n0) = (m.sym.intern("Lapp/phi48;"), m.sym.intern("app/phi48"));
+        let mut c0 = ClassData::new(d0, n0);
+        c0.role = ClassRole::ModuleRecord;
+        m.classes.push(c0);
+        let mrid = m.add_module_record(ModuleRecord {
+            name: n0,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let dyn_params = [Ty::Any, Ty::Any, Ty::Any];
+        let mut targets = Vec::with_capacity(48);
+        for i in 0..48usize {
+            let sym = m.sym.intern(&format!("phi_target_{i}"));
+            let mut b = erek_ir::FuncBuilder::new(
+                &mut m,
+                sym,
+                FunctionKind::Function,
+                erek_ir::Dialect::DynamicEcma,
+                erek_ir::FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            b.ret(None);
+            targets.push(b.finish());
+        }
+
+        let emit_wrapped_target = |b: &mut erek_ir::FuncBuilder<'_>,
+                                   proto_obj: ValueId,
+                                   method_sym: Sym,
+                                   idx: usize,
+                                   fid: FuncId|
+         -> ValueId {
+            let base = if idx.is_multiple_of(2) {
+                b.emit_val(
+                    Op::DefineFunc {
+                        body: fid,
+                        length: 0,
+                        env: erek_ir::EnvBase::Current,
+                        captures: Vec::new(),
+                    },
+                    Ty::Any,
+                )
+            } else {
+                b.const_val(Const::method_ref(fid))
+            };
+            let wrapped = match idx % 4 {
+                0 => b.emit_val(Op::AllocClosure { func: base }, Ty::Any),
+                1 => b.emit_val(
+                    Op::DefineMethod {
+                        object: proto_obj,
+                        name: method_sym,
+                        func: base,
+                        length: 0,
+                    },
+                    Ty::Any,
+                ),
+                2 => b.emit_val(Op::CreateGenerator { func: base }, Ty::Any),
+                _ => b.emit_val(Op::CreateAsyncGenerator { func: base }, Ty::Any),
+            };
+            let m1 = b.emit_val(Op::Mov { src: wrapped }, Ty::Any);
+            b.emit_val(Op::Mov { src: m1 }, Ty::Any)
+        };
+
+        let method_sym = m.sym.intern("cb");
+        let main_sym = m.sym.intern("func_main_0");
+        let (f_main, wide_root, chain_root) = {
+            let mut b = erek_ir::FuncBuilder::new(
+                &mut m,
+                main_sym,
+                FunctionKind::Function,
+                erek_ir::Dialect::DynamicEcma,
+                erek_ir::FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            b.set_role(FuncRole::ModuleInit);
+
+            let empty_obj_shape = b.module_mut().consts.push_object(Vec::new(), Vec::new());
+            let proto_obj = b.emit_val(
+                Op::AllocObject {
+                    shape: empty_obj_shape,
+                },
+                Ty::Any,
+            );
+            let discr = b.const_i32(0);
+            let cond = b.const_bool(true);
+
+            // 1) Verifier-valid 48-way `Op::Switch` -> 48 arm blocks -> `b_wide_merge` leading `Op::Phi`:
+            let mut arm_blocks = Vec::with_capacity(48);
+            for _ in 0..48 {
+                arm_blocks.push(b.new_block());
+            }
+            let b_wide_merge = b.new_block();
+            let mut cases = Vec::with_capacity(47);
+            for (idx, &arm_bb) in arm_blocks[..47].iter().enumerate() {
+                let case_cid = b.module_mut().consts.intern(Const::Int32(idx as u32));
+                cases.push((case_cid, arm_bb));
+            }
+            b.emit_void(Op::Switch(Box::new(erek_ir::SwitchData {
+                discriminant: discr,
+                cases,
+                default_dest: arm_blocks[47],
+            })));
+
+            let mut wide_inputs = Vec::with_capacity(48);
+            for (idx, (&arm_bb, &fid)) in arm_blocks.iter().zip(targets.iter()).enumerate() {
+                b.switch_to_block(arm_bb);
+                let val = emit_wrapped_target(&mut b, proto_obj, method_sym, idx, fid);
+                b.emit_void(Op::Branch { dest: b_wide_merge });
+                wide_inputs.push((arm_bb, val));
+            }
+
+            b.switch_to_block(b_wide_merge);
+            let wide_phi = b.emit_phi(wide_inputs, Ty::Any);
+            let wide_root = b.emit_val(Op::Mov { src: wide_phi }, Ty::Any);
+
+            // 2) Verifier-valid 47-diamond chained binary `Op::Phi` ladder feeding a natural
+            //    2-block CFG loop (`b_loop_hdr` <-> `b_loop_latch` -> `b_exit`):
+            let mut chain_cur = emit_wrapped_target(&mut b, proto_obj, method_sym, 47, targets[47]);
+            for idx in (0..47usize).rev() {
+                let b_then = b.new_block();
+                let b_else = b.new_block();
+                let b_join = b.new_block();
+                b.emit_void(Op::CondBranch {
+                    cond,
+                    true_dest: b_then,
+                    false_dest: b_else,
+                });
+
+                b.switch_to_block(b_then);
+                let bv = emit_wrapped_target(&mut b, proto_obj, method_sym, idx, targets[idx]);
+                b.emit_void(Op::Branch { dest: b_join });
+
+                b.switch_to_block(b_else);
+                b.emit_void(Op::Branch { dest: b_join });
+
+                b.switch_to_block(b_join);
+                chain_cur = b.emit_phi(vec![(b_then, bv), (b_else, chain_cur)], Ty::Any);
+            }
+
+            let preheader_bb = b.current_block();
+            let b_loop_hdr = b.new_block();
+            let b_loop_latch = b.new_block();
+            let b_exit = b.new_block();
+            b.emit_void(Op::Branch { dest: b_loop_hdr });
+
+            b.switch_to_block(b_loop_hdr);
+            let (loop_phi_iid, loop_phi) = b.emit_val_with_id(
+                Op::Phi {
+                    entries: vec![
+                        (
+                            erek_ir::Edge {
+                                from: preheader_bb,
+                                kind: erek_ir::EdgeKind::Normal,
+                            },
+                            chain_cur,
+                        ),
+                        (
+                            erek_ir::Edge {
+                                from: b_loop_latch,
+                                kind: erek_ir::EdgeKind::Normal,
+                            },
+                            chain_cur,
+                        ),
+                    ],
+                },
+                Ty::Any,
+            );
+            b.emit_void(Op::CondBranch {
+                cond,
+                true_dest: b_loop_latch,
+                false_dest: b_exit,
+            });
+
+            b.switch_to_block(b_loop_latch);
+            let latch_wrap = b.emit_val(Op::AllocClosure { func: loop_phi }, Ty::Any);
+            let latch_mov = b.emit_val(Op::Mov { src: latch_wrap }, Ty::Any);
+            b.emit_void(Op::Branch { dest: b_loop_hdr });
+            if let Some(Op::Phi { entries }) =
+                b.module_mut().inst_mut(loop_phi_iid).map(|i| &mut i.op)
+            {
+                entries[1].1 = latch_mov;
+            }
+
+            b.switch_to_block(b_exit);
+            let chain_root = b.emit_val(Op::Mov { src: loop_phi }, Ty::Any);
+            b.ret(Some(chain_root));
+            (b.finish(), wide_root, chain_root)
+        };
+        m.module_record_mut(mrid).expect("module record").entry_func = Some(f_main);
+
+        let vrep = erek_ir::verify_module(&m);
+        assert!(
+            vrep.is_ok(),
+            "positive 48-way switch + 48-hop cyclic loop Phi fixture must verify cleanly: {vrep:?}"
+        );
+
+        let mut wide_out = Vec::new();
+        peel_value_to_funcs(&m, wide_root, &mut wide_out);
+        assert_eq!(
+            wide_out, targets,
+            "wide 48-arm Phi + closure chain must preserve all 48 targets in order"
+        );
+
+        let mut chain_out = Vec::new();
+        peel_value_to_funcs(&m, chain_root, &mut chain_out);
+        assert_eq!(
+            chain_out, targets,
+            "48-hop cyclic loop Phi ladder must terminate cleanly and recover all 48 targets"
+        );
+
+        // 3) Isolated unverified sub-fixture exercising defensive `Op::LoadConst(MethodRef)`
+        //    and out-of-range `FuncId` filtering without mutating `out[..start]`:
+        let mut unverified = t70_mod();
+        let (u_fn, u_bb) = t70_fn(&mut unverified, "unv_target", 0);
+        emit_void(&mut unverified, u_bb, Op::Return { value: None });
+        let (u_main, u_main_bb) = t70_fn(&mut unverified, "func_main_0", 0);
+        unverified.functions[u_main.index()].role = FuncRole::ModuleInit;
+        let unv_mref_cid = unverified.consts.intern(Const::method_ref(u_fn));
+        let unv_load = emit_val(&mut unverified, u_main_bb, Op::LoadConst(unv_mref_cid));
+        let unv_mov = emit_val(&mut unverified, u_main_bb, Op::Mov { src: unv_load });
+        emit_void(&mut unverified, u_main_bb, Op::Return { value: None });
+
+        let pre_oob_sentinel = FuncId::new(9_999);
+        let new_oob_ref = unverified
+            .consts
+            .push(Const::method_ref(FuncId::new(8_888)));
+        let mixed_arr = unverified
+            .consts
+            .push_array(vec![unv_mref_cid, new_oob_ref]);
+        assert!(
+            !erek_ir::verify_module(&unverified).is_ok(),
+            "LoadConst(MethodRef) and out-of-range FuncId are intentionally unverified"
+        );
+
+        let mut unv_peel_out = Vec::new();
+        peel_value_to_funcs(&unverified, unv_mov, &mut unv_peel_out);
+        assert_eq!(unv_peel_out, vec![u_fn]);
+
+        let mut const_out = vec![pre_oob_sentinel];
+        collect_const_funcs(&unverified, mixed_arr, &mut const_out);
+        assert_eq!(
+            const_out,
+            vec![pre_oob_sentinel, u_fn],
+            "collect_const_funcs must filter newly pushed out-of-bounds FuncIds without mutating pre-existing prefix"
         );
     }
 }

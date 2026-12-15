@@ -935,28 +935,13 @@ fn is_benign_undef_init(module: &Module, v: ValueId) -> bool {
     }
 }
 
+#[inline]
 fn is_direct_func_def_val(module: &Module, v: ValueId) -> Option<FuncId> {
-    let mut cur = v;
-    for _ in 0..16 {
-        let val = module.value(cur)?;
-        match val.def {
-            ValueDef::Const(cid) => match module.consts.get(cid)? {
-                Const::MethodRef { func, .. } => return Some(*func),
-                _ => return None,
-            },
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src } | Op::AllocClosure { func: src } => cur = *src,
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(cid) => match module.consts.get(*cid)? {
-                    Const::MethodRef { func, .. } => return Some(*func),
-                    _ => return None,
-                },
-                _ => return None,
-            },
-            _ => return None,
-        }
-    }
-    None
+    erek_ir::query::peel_closure_func_with_policy(
+        module,
+        v,
+        erek_ir::query::CarrierPolicy::ALLOC_CLOSURE,
+    )
 }
 
 /// Conservatively classify functions that may be invoked as constructors,
@@ -1385,26 +1370,16 @@ pub(crate) fn mark_const_pool_funcs(
                     *slot = true;
                 }
             }
-            Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
-                for &ch in items {
-                    stack.push(ch);
-                }
-            }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &ch in keys.iter().chain(values.iter()) {
-                    stack.push(ch);
-                }
-            }
-            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
+            Some(c) if c.is_composite() => c.for_each_child(|ch| stack.push(ch)),
             _ => {}
         }
     }
 }
 
-/// Whether `op` allocates one of the rung-0 keyed sites
-/// (`design/ir.md`, `design/analysis.md` — dynamic `Alloc*` and static
-/// `NewObject`/`NewArray`; other allocating ops such as `CreateIterResultObj`
-/// or `GetUnmappedArgs` are *unkeyed* and conservatively count as unknown).
+/// Whether `op` allocates one of the rung-0 keyed sites (dynamic `Alloc*` and
+/// static `NewObject` / `NewArray`; other allocating ops such as
+/// `CreateIterResultObj` or `GetUnmappedArgs` are *unkeyed* and conservatively
+/// count as unknown).
 pub fn is_keyed_alloc(op: &Op) -> bool {
     matches!(
         op,

@@ -16,7 +16,7 @@ use erek_analysis::bridge::{
     find_synthesized_array_elem_load,
 };
 use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelRegistry, ReactiveModelIndex};
-use erek_analysis::dataflow::{StaticLexEnvIndex, peel_movs};
+use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::lifecycle::{
     EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig, LifecycleHookCall,
     plan_module_init_entries,
@@ -25,11 +25,11 @@ use erek_analysis::module_link::{
     ModuleLinkTable, SpecifierPolicy, SpecifierPolicyChain,
     merge_ir_modules_owned_with_policy_chain,
 };
-use erek_ir::consts::Const;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{ClassId, FuncId, InstId, ValueId};
 use erek_ir::module::{FunctionKind, Module};
 use erek_ir::op::{CallKind, LexEnvKind, Op};
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_movs_and_hole_checks};
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::gap::resolve_callback_funcs;
@@ -787,40 +787,17 @@ fn offset_preamble_args(args: &mut [LifecycleArgSpec], offset: usize) {
     }
 }
 
-fn peel_closure_func(module: &Module, mut val: ValueId) -> Option<FuncId> {
-    let mut visited = BTreeSet::new();
-    while visited.insert(val) {
-        match module.value(val)?.def {
-            ValueDef::Const(c) => match module.consts.get(c) {
-                Some(Const::MethodRef { func, .. }) => return Some(*func),
-                _ => return None,
-            },
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src }
-                | Op::AllocClosure { func: src }
-                | Op::DefineMethod { func: src, .. } => val = *src,
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(c) => match module.consts.get(*c) {
-                    Some(Const::MethodRef { func, .. }) => return Some(*func),
-                    _ => return None,
-                },
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
-}
-
 fn resolve_listener_callback_fids(
     module: &Module,
     lex_env: &StaticLexEnvIndex,
     callback: ValueId,
 ) -> Vec<FuncId> {
-    if let Some(fid) = peel_closure_func(module, callback) {
+    if let Some(fid) =
+        peel_closure_func_with_policy(module, callback, CarrierPolicy::CALLABLE_NO_GENERATORS)
+    {
         return vec![fid];
     }
-    let root = peel_movs(module, callback);
+    let root = peel_movs_and_hole_checks(module, callback);
     let Some(ValueDef::Inst(get_iid)) = module.value(root).map(|v| v.def) else {
         return Vec::new();
     };
@@ -852,7 +829,11 @@ fn resolve_listener_callback_fids(
                         .env_ids_at(iid)
                         .iter()
                         .any(|e| target_eids.contains(e))
-                    && let Some(fid) = peel_closure_func(module, *value)
+                    && let Some(fid) = peel_closure_func_with_policy(
+                        module,
+                        *value,
+                        CarrierPolicy::CALLABLE_NO_GENERATORS,
+                    )
                 {
                     out.insert(fid);
                 }
@@ -909,4 +890,636 @@ pub fn compose_taint_configs(
         apply_taint_config(&mut out, cfg);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    use erek_analysis::bridge::{
+        AnalysisPlatform, BridgeEventEmitSite, BridgeEventListenerSite, BridgeEventPayload,
+        BridgeSurface,
+    };
+    use erek_analysis::callgraph::ChannelDomain;
+    use erek_analysis::dataflow::heap::Rung0AliasOracle;
+    use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze_with_links_and_roots};
+    use erek_analysis::dataflow::{Rung1AliasOracle, StaticLexEnvIndex};
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_ir::{
+        BlockId, CallKind, ClassData, ClassRole, Dialect, EnvBase, FrameAbi, FuncBuilder, FuncId,
+        FuncRole, FunctionKind, InstId, LexEnvKind, Module, Op, Sym, Ty, ValueId, verify_module,
+    };
+
+    use super::{CompositePlatform, TaintPlatformModel, resolve_listener_callback_fids};
+    use crate::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
+    use crate::gap::resolve_callback_funcs;
+    use crate::oracle::Oracle;
+
+    #[derive(Debug)]
+    struct EventListenerTestModel {
+        host_fn: FuncId,
+        host_bb: BlockId,
+        emit_cb_iid: InstId,
+        emit_gen_iid: InstId,
+        ev_cb_sym: Sym,
+        ev_gen_sym: Sym,
+        payload_val: ValueId,
+        guest_fn: FuncId,
+        guest_bb: BlockId,
+        listen_cb_iid: InstId,
+        cb_arg: ValueId,
+        listen_gen_iid: InstId,
+        gen_arg: ValueId,
+        listen_async_gen_iid: InstId,
+        async_gen_arg: ValueId,
+        listen_lex_gen_iid: InstId,
+        lex_gen_arg: ValueId,
+        domain: ChannelDomain,
+    }
+
+    impl AnalysisPlatform for EventListenerTestModel {
+        fn extract_bridge_surface_in_range(
+            &self,
+            _module: &Module,
+            _links: &ModuleLinkTable,
+            func_range: Range<usize>,
+        ) -> BridgeSurface {
+            let mut surf = BridgeSurface::default();
+            if func_range.contains(&self.host_fn.index()) {
+                surf.event_emits.push(BridgeEventEmitSite {
+                    func: self.host_fn,
+                    block: self.host_bb,
+                    inst: self.emit_cb_iid,
+                    event_name: Some("evt_cb".to_owned()),
+                    event_sym: Some(self.ev_cb_sym),
+                    payload: BridgeEventPayload::Direct(self.payload_val),
+                    from_host: true,
+                });
+                surf.event_emits.push(BridgeEventEmitSite {
+                    func: self.host_fn,
+                    block: self.host_bb,
+                    inst: self.emit_gen_iid,
+                    event_name: Some("evt_gen".to_owned()),
+                    event_sym: Some(self.ev_gen_sym),
+                    payload: BridgeEventPayload::Direct(self.payload_val),
+                    from_host: true,
+                });
+            }
+            if func_range.contains(&self.guest_fn.index()) {
+                surf.event_listeners.push(BridgeEventListenerSite {
+                    func: self.guest_fn,
+                    block: self.guest_bb,
+                    inst: self.listen_cb_iid,
+                    event_name: Some("evt_cb".to_owned()),
+                    callback: self.cb_arg,
+                    channel_domain: self.domain,
+                    unwired_payload_global: None,
+                });
+                for (iid, arg) in [
+                    (self.listen_gen_iid, self.gen_arg),
+                    (self.listen_async_gen_iid, self.async_gen_arg),
+                    (self.listen_lex_gen_iid, self.lex_gen_arg),
+                ] {
+                    surf.event_listeners.push(BridgeEventListenerSite {
+                        func: self.guest_fn,
+                        block: self.guest_bb,
+                        inst: iid,
+                        event_name: Some("evt_gen".to_owned()),
+                        callback: arg,
+                        channel_domain: self.domain,
+                        unwired_payload_global: None,
+                    });
+                }
+            }
+            surf
+        }
+    }
+
+    impl TaintPlatformModel for EventListenerTestModel {}
+
+    #[test]
+    fn resolve_listener_callback_fids_and_gap_reject_generator_objects_e2e() {
+        let mut module = Module::new();
+        let global_sym = module.sym.intern("L_GLOBAL;");
+        let mut global_cls = ClassData::new(global_sym, global_sym);
+        global_cls.role = ClassRole::Global;
+        module.classes.push(global_cls);
+
+        let dyn_params_0 = [Ty::Any, Ty::Any, Ty::Any];
+        let dyn_params_1 = [Ty::Any, Ty::Any, Ty::Any, Ty::Any];
+        let explicit_abi = FrameAbi {
+            explicit: true,
+            ..FrameAbi::DYNAMIC_DEFAULT
+        };
+
+        let sink_cb_sym = module.sym.intern("sink_cb");
+        let sink_gen_sym = module.sym.intern("sink_gen");
+        let secret_sym = module.sym.intern("HOST_SECRET");
+        let bus_sym = module.sym.intern("EventBus");
+        let emit_sym = module.sym.intern("emit");
+        let on_sym = module.sym.intern("on");
+        let hole_sym = module.sym.intern("cbLet");
+
+        let cb_fn = {
+            let name = module.sym.intern("listener_cb");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params_1,
+            );
+            let p_arg = b.param(3).expect("formal 0");
+            let sink_fn = b.emit_val(
+                Op::TryGetGlobal {
+                    name: sink_cb_sym,
+                    default: None,
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: sink_fn,
+                    this: None,
+                    args: vec![p_arg],
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+
+        let gen_fn = {
+            let name = module.sym.intern("gen_body");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Generator,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params_1,
+            );
+            let p_arg = b.param(3).expect("formal 0");
+            let sink_fn = b.emit_val(
+                Op::TryGetGlobal {
+                    name: sink_gen_sym,
+                    default: None,
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: sink_fn,
+                    this: None,
+                    args: vec![p_arg],
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+
+        let async_gen_fn = {
+            let name = module.sym.intern("async_gen_body");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::AsyncGenerator,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params_1,
+            );
+            let p_arg = b.param(3).expect("formal 0");
+            let sink_fn = b.emit_val(
+                Op::TryGetGlobal {
+                    name: sink_gen_sym,
+                    default: None,
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: sink_fn,
+                    this: None,
+                    args: vec![p_arg],
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+
+        let (host_fn, host_bb, emit_cb_iid, emit_gen_iid, payload_val) = {
+            let name = module.sym.intern("host_emitter");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params_0,
+            );
+            let bb = b.entry_block();
+            let secret = b.emit_val(
+                Op::TryGetGlobal {
+                    name: secret_sym,
+                    default: None,
+                },
+                Ty::Any,
+            );
+            let bus = b.emit_val(
+                Op::TryGetGlobal {
+                    name: bus_sym,
+                    default: None,
+                },
+                Ty::Any,
+            );
+            let emit_callee = b.emit_val(
+                Op::LoadProp {
+                    object: bus,
+                    name: emit_sym,
+                },
+                Ty::Any,
+            );
+            let ev_cb = b.const_str("evt_cb");
+            let (emit_cb_iid, _) = b.emit_val_with_id(
+                Op::Call {
+                    callee: emit_callee,
+                    this: Some(bus),
+                    args: vec![ev_cb, secret],
+                    kind: CallKind::Dynamic,
+                },
+                Ty::Any,
+            );
+            let ev_gen = b.const_str("evt_gen");
+            let (emit_gen_iid, _) = b.emit_val_with_id(
+                Op::Call {
+                    callee: emit_callee,
+                    this: Some(bus),
+                    args: vec![ev_gen, secret],
+                    kind: CallKind::Dynamic,
+                },
+                Ty::Any,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            (b.finish(), bb, emit_cb_iid, emit_gen_iid, secret)
+        };
+
+        let (
+            main_fid,
+            guest_bb,
+            direct_cb,
+            direct_gen,
+            direct_async_gen,
+            lex_cb,
+            lex_gen,
+            listen_cb_iid,
+            listen_gen_iid,
+            listen_async_gen_iid,
+            listen_lex_gen_iid,
+        ) = {
+            let name = module.sym.intern("func_main_0");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params_0,
+            );
+            b.set_role(FuncRole::ModuleInit);
+            let bb = b.entry_block();
+
+            let _ = b.emit_val(
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 2,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let def_cb = b.emit_val(
+                Op::DefineFunc {
+                    body: cb_fn,
+                    length: 1,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let clos_cb = b.emit_val(Op::AllocClosure { func: def_cb }, Ty::Any);
+            let mov_cb = b.emit_val(Op::Mov { src: clos_cb }, Ty::Any);
+
+            let def_gen = b.emit_val(
+                Op::DefineFunc {
+                    body: gen_fn,
+                    length: 1,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let gen_obj = b.emit_val(Op::CreateGenerator { func: def_gen }, Ty::Any);
+
+            let def_async_gen = b.emit_val(
+                Op::DefineFunc {
+                    body: async_gen_fn,
+                    length: 1,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let async_gen_obj = b.emit_val(
+                Op::CreateAsyncGenerator {
+                    func: def_async_gen,
+                },
+                Ty::Any,
+            );
+
+            b.emit_void(Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: clos_cb,
+                kind: LexEnvKind::Plain,
+            });
+            b.emit_void(Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: gen_obj,
+                kind: LexEnvKind::Plain,
+            });
+
+            let get_cb = b.emit_val(
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            b.emit_void(Op::ThrowUndefinedIfHoleWithName {
+                name: hole_sym,
+                value: get_cb,
+            });
+            let lex_cb_mov = b.emit_val(Op::Mov { src: get_cb }, Ty::Any);
+
+            let get_gen = b.emit_val(
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 1,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            b.emit_void(Op::ThrowUndefinedIfHoleWithName {
+                name: hole_sym,
+                value: get_gen,
+            });
+            let lex_gen_mov = b.emit_val(Op::Mov { src: get_gen }, Ty::Any);
+
+            let bus = b.emit_val(
+                Op::TryGetGlobal {
+                    name: bus_sym,
+                    default: None,
+                },
+                Ty::Any,
+            );
+            let on_callee = b.emit_val(
+                Op::LoadProp {
+                    object: bus,
+                    name: on_sym,
+                },
+                Ty::Any,
+            );
+            let ev_cb = b.const_str("evt_cb");
+            let (listen_cb_iid, _) = b.emit_val_with_id(
+                Op::Call {
+                    callee: on_callee,
+                    this: Some(bus),
+                    args: vec![ev_cb, lex_cb_mov],
+                    kind: CallKind::Dynamic,
+                },
+                Ty::Any,
+            );
+            let ev_gen = b.const_str("evt_gen");
+            let (listen_gen_iid, _) = b.emit_val_with_id(
+                Op::Call {
+                    callee: on_callee,
+                    this: Some(bus),
+                    args: vec![ev_gen, gen_obj],
+                    kind: CallKind::Dynamic,
+                },
+                Ty::Any,
+            );
+            let (listen_async_gen_iid, _) = b.emit_val_with_id(
+                Op::Call {
+                    callee: on_callee,
+                    this: Some(bus),
+                    args: vec![ev_gen, async_gen_obj],
+                    kind: CallKind::Dynamic,
+                },
+                Ty::Any,
+            );
+            let (listen_lex_gen_iid, _) = b.emit_val_with_id(
+                Op::Call {
+                    callee: on_callee,
+                    this: Some(bus),
+                    args: vec![ev_gen, lex_gen_mov],
+                    kind: CallKind::Dynamic,
+                },
+                Ty::Any,
+            );
+
+            // Invoke `host_emitter()` after registering listeners so end-to-end taint runs both.
+            let def_host = b.emit_val(
+                Op::DefineFunc {
+                    body: host_fn,
+                    length: 0,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: def_host,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+
+            b.emit_void(Op::PopLexEnv);
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            (
+                b.finish(),
+                bb,
+                mov_cb,
+                gen_obj,
+                async_gen_obj,
+                lex_cb_mov,
+                lex_gen_mov,
+                listen_cb_iid,
+                listen_gen_iid,
+                listen_async_gen_iid,
+                listen_lex_gen_iid,
+            )
+        };
+
+        let vrep = verify_module(&module);
+        assert!(
+            vrep.is_ok(),
+            "positive listener fixture must verify: {vrep:?}"
+        );
+
+        let links = ModuleLinkTable::build(&module);
+        let lex_env = StaticLexEnvIndex::build(&module, &links);
+
+        // 1. Direct `resolve_listener_callback_fids` checks on verifier-valid IR:
+        assert_eq!(
+            resolve_listener_callback_fids(&module, &lex_env, direct_cb),
+            vec![cb_fn]
+        );
+        assert_eq!(
+            resolve_listener_callback_fids(&module, &lex_env, lex_cb),
+            vec![cb_fn]
+        );
+        for non_cb in [direct_gen, direct_async_gen, lex_gen] {
+            assert!(
+                resolve_listener_callback_fids(&module, &lex_env, non_cb).is_empty(),
+                "generator object {non_cb:?} must not resolve via resolve_listener_callback_fids"
+            );
+        }
+
+        // 2. `gap::resolve_callback_funcs` across Rung 0, Rung 1, and Rung 2:
+        let cg = erek_analysis::callgraph::CallGraph::build_with_links(&module, &links);
+        let r0 = Oracle::Rung0(Rung0AliasOracle::new(&module));
+        let r1 = Oracle::rung1(Rung1AliasOracle::with_links(&module, &cg, &links, None));
+        let (_r2_cg, pta_tables, pta_stats) =
+            analyze_with_links_and_roots(&module, &links, &cg, &PtaConfig::default(), None)
+                .into_parts();
+        let r2 = Oracle::rung2(Rung2AliasOracle::new(&module, pta_tables, pta_stats));
+        for oracle in [&r0, &r1, &r2] {
+            assert_eq!(
+                resolve_callback_funcs(&module, oracle, direct_cb, listen_cb_iid),
+                vec![cb_fn]
+            );
+            assert!(
+                resolve_callback_funcs(&module, oracle, direct_gen, listen_gen_iid).is_empty(),
+                "CreateGenerator object must not resolve as a callable callback in gap.rs"
+            );
+            assert!(
+                resolve_callback_funcs(&module, oracle, direct_async_gen, listen_async_gen_iid)
+                    .is_empty(),
+                "CreateAsyncGenerator object must not resolve as a callable callback in gap.rs"
+            );
+            assert!(
+                resolve_callback_funcs(&module, oracle, lex_gen, listen_lex_gen_iid).is_empty(),
+                "lexical CreateGenerator object must not resolve as a callable callback in gap.rs"
+            );
+        }
+
+        // 3. End-to-end `CompositePlatform` listener wiring (`populate_reactive_view_edges` + IFDS):
+        let ev_cb_sym = module.sym.intern("evt_cb");
+        let ev_gen_sym = module.sym.intern("evt_gen");
+        let model = Arc::new(EventListenerTestModel {
+            host_fn,
+            host_bb,
+            emit_cb_iid,
+            emit_gen_iid,
+            ev_cb_sym,
+            ev_gen_sym,
+            payload_val,
+            guest_fn: main_fid,
+            guest_bb,
+            listen_cb_iid,
+            cb_arg: lex_cb,
+            listen_gen_iid,
+            gen_arg: direct_gen,
+            listen_async_gen_iid,
+            async_gen_arg: direct_async_gen,
+            listen_lex_gen_iid,
+            lex_gen_arg: lex_gen,
+            domain: ChannelDomain::new(4).expect("domain 4"),
+        });
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_SECRET".to_owned(),
+            }],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_cb".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_gen".to_owned(),
+                },
+            ],
+            platform_model: Some(CompositePlatform::arc(vec![model])),
+            ..TaintConfig::default()
+        };
+        let report = run_taint(&module, &cfg);
+        assert!(
+            report.hits.iter().any(|h| h.sink == "sink_cb"),
+            "valid AllocClosure listener callback must receive host event taint: {:?}",
+            report.hits
+        );
+        assert!(
+            !report.hits.iter().any(|h| h.sink == "sink_gen"),
+            "CreateGenerator / CreateAsyncGenerator iterator objects must never fire as listener callbacks: {:?}",
+            report.hits
+        );
+
+        // 4. Isolated unverified sub-fixture exercising defensive synthetic ValueId results
+        //    on void `Op::ThrowUndefinedIfHoleWithName`:
+        let mut unverified = module.clone();
+        let unv_bb = unverified.func(main_fid).expect("main").blocks[0];
+        let unv_term = unverified.blocks[unv_bb.index()]
+            .insts
+            .pop()
+            .expect("terminator");
+        let guard_iid = InstId::new(unverified.insts.len() as u32);
+        let guard_vid = ValueId::new(unverified.values.len() as u32);
+        unverified.values.push(erek_ir::Value {
+            def: erek_ir::ValueDef::Inst(guard_iid),
+            ty: Ty::Any,
+        });
+        unverified.insts.push(erek_ir::Inst {
+            op: Op::ThrowUndefinedIfHoleWithName {
+                name: hole_sym,
+                value: lex_cb,
+            },
+            result: Some(guard_vid),
+            block: unv_bb,
+            loc: None,
+        });
+        unverified.blocks[unv_bb.index()].insts.push(guard_iid);
+        unverified.blocks[unv_bb.index()].insts.push(unv_term);
+        assert!(
+            !verify_module(&unverified).is_ok(),
+            "synthetic result on void ThrowUndefinedIfHoleWithName is intentionally unverified"
+        );
+        let unv_links = ModuleLinkTable::build(&unverified);
+        let unv_lex = StaticLexEnvIndex::build(&unverified, &unv_links);
+        assert_eq!(
+            resolve_listener_callback_fids(&unverified, &unv_lex, guard_vid),
+            vec![cb_fn],
+            "defensive peel_movs_and_hole_checks must peel unverified hole-guard results"
+        );
+    }
 }

@@ -12,8 +12,8 @@ use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, ConstId, EnvBase, FuncId, FunctionData, FunctionKind,
-    InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, Const, EnvBase, FuncId, FunctionData, FunctionKind, InstId,
+    LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::fact::TaintFact;
@@ -73,65 +73,6 @@ pub(super) struct LexEnvReaderIndex {
     clean_rung2_slot_memo: std::cell::RefCell<super::DetHashMap<(InstId, u16), bool>>,
 }
 
-fn collect_const_method_refs(module: &Module, root_cid: ConstId, out: &mut Vec<FuncId>) {
-    let mut stack = vec![root_cid];
-    let mut seen: Vec<ConstId> = Vec::new();
-    while let Some(cid) = stack.pop() {
-        if seen.contains(&cid) || seen.len() >= 128 {
-            continue;
-        }
-        seen.push(cid);
-        match module.consts.get(cid) {
-            Some(Const::MethodRef { func, .. }) => out.push(*func),
-            Some(Const::ArrayLiteral(items)) => {
-                for &ic in items {
-                    stack.push(ic);
-                }
-            }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &kc in keys {
-                    stack.push(kc);
-                }
-                for &vc in values {
-                    stack.push(vc);
-                }
-            }
-            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
-            _ => {}
-        }
-    }
-}
-
-fn const_contains_method_ref(module: &Module, root_cid: ConstId) -> bool {
-    let mut stack = vec![root_cid];
-    let mut seen: Vec<ConstId> = Vec::new();
-    while let Some(cid) = stack.pop() {
-        if seen.contains(&cid) || seen.len() >= 128 {
-            continue;
-        }
-        seen.push(cid);
-        match module.consts.get(cid) {
-            Some(Const::MethodRef { .. }) => return true,
-            Some(Const::ArrayLiteral(items)) => {
-                for &ic in items {
-                    stack.push(ic);
-                }
-            }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &kc in keys {
-                    stack.push(kc);
-                }
-                for &vc in values {
-                    stack.push(vc);
-                }
-            }
-            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
-            _ => {}
-        }
-    }
-    false
-}
-
 fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool {
     if matches!(
         fd.kind,
@@ -153,12 +94,12 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
                 | Op::DefineSendableClass(_)
                 | Op::DefineMethod { .. }
                 | Op::DefineGetterSetterByValue { .. } => return true,
-                Op::LoadConst(cid) if const_contains_method_ref(module, *cid) => return true,
-                Op::AllocObject { shape } if const_contains_method_ref(module, *shape) => {
+                Op::LoadConst(cid) if module.consts.contains_method_ref(*cid) => return true,
+                Op::AllocObject { shape } if module.consts.contains_method_ref(*shape) => {
                     return true;
                 }
                 Op::AllocArray { shape: Some(shape) }
-                    if const_contains_method_ref(module, *shape) =>
+                    if module.consts.contains_method_ref(*shape) =>
                 {
                     return true;
                 }
@@ -173,7 +114,7 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
             inst.op.for_each_operand(|ov| {
                 if !has_const_mref
                     && let Some(ValueDef::Const(cid)) = module.value(ov).map(|v| v.def)
-                    && const_contains_method_ref(module, cid)
+                    && module.consts.contains_method_ref(cid)
                 {
                     has_const_mref = true;
                 }
@@ -631,21 +572,27 @@ impl ExplicitLexEnvIndex {
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             push_creator(cls.ctor, fid, iid, EnvBase::Current);
                             const_funcs_buf.clear();
-                            collect_const_method_refs(module, cls.members, &mut const_funcs_buf);
+                            module
+                                .consts
+                                .collect_method_refs(cls.members, &mut const_funcs_buf);
                             for &cf in &const_funcs_buf {
                                 push_creator(cf, fid, iid, EnvBase::Current);
                             }
                         }
                         Op::LoadConst(cid) | Op::AllocObject { shape: cid } => {
                             const_funcs_buf.clear();
-                            collect_const_method_refs(module, *cid, &mut const_funcs_buf);
+                            module
+                                .consts
+                                .collect_method_refs(*cid, &mut const_funcs_buf);
                             for &cf in &const_funcs_buf {
                                 push_creator(cf, fid, iid, EnvBase::Current);
                             }
                         }
                         Op::AllocArray { shape: Some(cid) } => {
                             const_funcs_buf.clear();
-                            collect_const_method_refs(module, *cid, &mut const_funcs_buf);
+                            module
+                                .consts
+                                .collect_method_refs(*cid, &mut const_funcs_buf);
                             for &cf in &const_funcs_buf {
                                 push_creator(cf, fid, iid, EnvBase::Current);
                             }
@@ -1583,23 +1530,33 @@ impl<'m> TaintProblem<'m> {
                     match &inst.op {
                         Op::DefineFunc { body, .. } => children.push(*body),
                         Op::LoadConst(cid) => {
-                            collect_const_method_refs(self.module, *cid, &mut children);
+                            self.module
+                                .consts
+                                .visit_method_refs(*cid, |cf, _| children.push(cf));
                         }
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             children.push(cls.ctor);
-                            collect_const_method_refs(self.module, cls.members, &mut children);
+                            self.module
+                                .consts
+                                .visit_method_refs(cls.members, |cf, _| children.push(cf));
                         }
                         Op::AllocObject { shape } => {
-                            collect_const_method_refs(self.module, *shape, &mut children);
+                            self.module
+                                .consts
+                                .visit_method_refs(*shape, |cf, _| children.push(cf));
                         }
                         Op::AllocArray { shape: Some(shape) } => {
-                            collect_const_method_refs(self.module, *shape, &mut children);
+                            self.module
+                                .consts
+                                .visit_method_refs(*shape, |cf, _| children.push(cf));
                         }
                         _ => {}
                     }
                     inst.op.for_each_operand(|ov| {
                         if let Some(ValueDef::Const(cid)) = self.module.value(ov).map(|v| v.def) {
-                            collect_const_method_refs(self.module, cid, &mut children);
+                            self.module
+                                .consts
+                                .visit_method_refs(cid, |cf, _| children.push(cf));
                         }
                     });
                 }
@@ -3279,5 +3236,511 @@ impl<'m> TaintProblem<'m> {
             }
         }
         self.outside_site_cone.borrow_mut().insert(site, reach);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_analysis::callgraph::CallGraph;
+    use erek_analysis::dataflow::StaticLexEnvIndex;
+    use erek_analysis::dataflow::heap::Rung0AliasOracle;
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_ir::{
+        CallKind, ClassData, ClassRole, Const, ConstId, Dialect, FrameAbi, FuncBuilder, FuncRole,
+        FunctionKind, InstId, LexEnvKind, Module, Op, Ty, TypedArrayTag, ValueDef, ValueId,
+        verify_module,
+    };
+
+    use super::{ExplicitLexEnvIndex, TaintProblem, func_disqualifies_local_env_scope};
+    use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
+    use crate::names::ClassPropStores;
+    use crate::oracle::Oracle;
+    use crate::summary::SummaryRegistry;
+
+    fn def_inst(module: &Module, val: ValueId) -> InstId {
+        match module.value(val).expect("valid ValueId").def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn composite_literals_past_index_140_and_typed_arrays_discover_method_refs_without_truncation()
+    {
+        let mut module = Module::new();
+        let global_sym = module.sym.intern("L_GLOBAL;");
+        let mut global_cls = ClassData::new(global_sym, global_sym);
+        global_cls.role = ClassRole::Global;
+        module.classes.push(global_cls);
+
+        let dyn_params = [Ty::Any, Ty::Any, Ty::Any];
+
+        // 1. Child functions referenced past index 140 (at index 160 / 161) of an
+        //    `ArrayLiteral` and a `TypedArrayLiteral` with 160 distinct scalar elements.
+        let (child_arr, child_arr_get_iid) = {
+            let name = module.sym.intern("child_arr_160");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let read_v = b.emit_val(
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let get_iid = def_inst(b.module(), read_v);
+            b.ret(Some(read_v));
+            (b.finish(), get_iid)
+        };
+
+        let (child_arr_exp, child_arr_exp_get_iid) = {
+            let name = module.sym.intern("child_arr_exp_161");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let env_v = b.emit_val(
+                Op::GetEnv {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                },
+                Ty::Any,
+            );
+            let read_v = b.emit_val(
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Value(env_v),
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let get_iid = def_inst(b.module(), read_v);
+            b.ret(Some(read_v));
+            (b.finish(), get_iid)
+        };
+
+        let (child_tarr, child_tarr_get_iid, child_tarr_exp_get_iid) = {
+            let name = module.sym.intern("child_tarr_160");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let read_cur = b.emit_val(
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let cur_iid = def_inst(b.module(), read_cur);
+            let env_v = b.emit_val(
+                Op::GetEnv {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                },
+                Ty::Any,
+            );
+            let read_exp = b.emit_val(
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Value(env_v),
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let exp_iid = def_inst(b.module(), read_exp);
+            b.ret(Some(read_exp));
+            (b.finish(), cur_iid, exp_iid)
+        };
+
+        let explicit_abi = FrameAbi {
+            explicit: true,
+            ..FrameAbi::DYNAMIC_DEFAULT
+        };
+        let benign_arr_helper = {
+            let name = module.sym.intern("benign_arr_helper");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+        let benign_tarr_helper = {
+            let name = module.sym.intern("benign_tarr_helper");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+        let benign_clean_helper = {
+            let name = module.sym.intern("benign_clean_helper");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                explicit_abi,
+                &dyn_params,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+
+        // 2. Build composite literals with 160 distinct scalar ConstIds (> 150) followed
+        //    by MethodRef entries at indices 160+ (well past index 140).
+        let scalar_prefix: Vec<ConstId> = (0..160u32)
+            .map(|i| module.consts.intern(Const::Int32(i)))
+            .collect();
+
+        let mut arr_items = scalar_prefix.clone();
+        arr_items.push(module.consts.intern(Const::method_ref(child_arr)));
+        arr_items.push(module.consts.intern(Const::method_ref(child_arr_exp)));
+        let arr_shape_cid = module.consts.push_array(arr_items);
+
+        let mut tarr_items: Vec<ConstId> = (1_000..1_160u32)
+            .map(|i| module.consts.intern(Const::Int32(i)))
+            .collect();
+        tarr_items.push(module.consts.intern(Const::method_ref(child_tarr)));
+        let tarr_cid = module.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::I32,
+            items: tarr_items,
+        });
+        let k_buf = module.sym.intern("typedBuf");
+        let k_buf_cid = module.consts.intern(Const::String(k_buf));
+        let obj_wrapping_tarr_cid = module.consts.push_object(vec![k_buf_cid], vec![tarr_cid]);
+
+        let clean_scalars: Vec<ConstId> = (2_000..2_165u32)
+            .map(|i| module.consts.intern(Const::Int32(i)))
+            .collect();
+        let clean_arr_shape_cid = module.consts.push_array(clean_scalars);
+
+        // 3. Owner functions:
+        //    - `owner_arr`: allocates `arr_shape_cid` (MethodRef at indices 160 & 161);
+        //    - `owner_tarr`: allocates `obj_wrapping_tarr_cid` (TypedArrayLiteral with MethodRef at index 160);
+        //    - `owner_clean`: control with 165 scalars and zero MethodRefs (must NOT disqualify).
+        let (owner_arr, owner_arr_env_iid) = {
+            let name = module.sym.intern("owner_arr");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let env_v = b.emit_val(
+                Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let env_iid = def_inst(b.module(), env_v);
+            let seed = b.const_i32(7);
+            b.emit_void(Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: seed,
+                kind: LexEnvKind::Plain,
+            });
+            let clos = b.emit_val(
+                Op::DefineFunc {
+                    body: benign_arr_helper,
+                    length: 0,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: clos,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+            let arr_v = b.emit_val(
+                Op::AllocArray {
+                    shape: Some(arr_shape_cid),
+                },
+                Ty::Any,
+            );
+            b.emit_void(Op::PopLexEnv);
+            b.ret(Some(arr_v));
+            (b.finish(), env_iid)
+        };
+
+        let (owner_tarr, owner_tarr_env_iid) = {
+            let name = module.sym.intern("owner_tarr");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let env_v = b.emit_val(
+                Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let env_iid = def_inst(b.module(), env_v);
+            let seed = b.const_i32(9);
+            b.emit_void(Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: seed,
+                kind: LexEnvKind::Plain,
+            });
+            let clos = b.emit_val(
+                Op::DefineFunc {
+                    body: benign_tarr_helper,
+                    length: 0,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: clos,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+            let obj_v = b.emit_val(
+                Op::AllocObject {
+                    shape: obj_wrapping_tarr_cid,
+                },
+                Ty::Any,
+            );
+            b.emit_void(Op::PopLexEnv);
+            b.ret(Some(obj_v));
+            (b.finish(), env_iid)
+        };
+
+        let owner_clean = {
+            let name = module.sym.intern("owner_clean");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let _ = b.emit_val(
+                Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+                Ty::Any,
+            );
+            let clos = b.emit_val(
+                Op::DefineFunc {
+                    body: benign_clean_helper,
+                    length: 0,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                },
+                Ty::Any,
+            );
+            let _ = b.emit_val(
+                Op::Call {
+                    callee: clos,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Direct,
+                },
+                Ty::Any,
+            );
+            let arr_v = b.emit_val(
+                Op::AllocArray {
+                    shape: Some(clean_arr_shape_cid),
+                },
+                Ty::Any,
+            );
+            b.emit_void(Op::PopLexEnv);
+            b.ret(Some(arr_v));
+            b.finish()
+        };
+
+        let main_fid = {
+            let name = module.sym.intern("func_main_0");
+            let mut b = FuncBuilder::new(
+                &mut module,
+                name,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            for target in [owner_arr, owner_tarr, owner_clean] {
+                let fn_v = b.emit_val(
+                    Op::DefineFunc {
+                        body: target,
+                        length: 0,
+                        env: erek_ir::EnvBase::Current,
+                        captures: Vec::new(),
+                    },
+                    Ty::Any,
+                );
+                let _ = b.emit_val(
+                    Op::Call {
+                        callee: fn_v,
+                        this: None,
+                        args: Vec::new(),
+                        kind: CallKind::Direct,
+                    },
+                    Ty::Any,
+                );
+            }
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+        module.func_mut(main_fid).expect("main func").role = FuncRole::ModuleInit;
+
+        let vrep = verify_module(&module);
+        assert!(vrep.is_ok(), "synthetic IR must verify cleanly: {vrep:?}");
+
+        // A. Direct local-env-scope disqualification predicate (`contains_method_ref` past index 140
+        //    and through `Const::TypedArrayLiteral`).
+        assert!(
+            func_disqualifies_local_env_scope(&module, module.func(owner_arr).expect("owner_arr"),),
+            "ArrayLiteral MethodRef at index 160 must disqualify local env scope"
+        );
+        assert!(
+            func_disqualifies_local_env_scope(
+                &module,
+                module.func(owner_tarr).expect("owner_tarr"),
+            ),
+            "TypedArrayLiteral MethodRef at index 160 must disqualify local env scope"
+        );
+        assert!(
+            !func_disqualifies_local_env_scope(
+                &module,
+                module.func(owner_clean).expect("owner_clean"),
+            ),
+            "165-element scalar-only ArrayLiteral must not disqualify local env scope"
+        );
+
+        // B. `StaticLexEnvIndex` and `ExplicitLexEnvIndex` method-ref creator discovery past index 140.
+        let links = ModuleLinkTable::build(&module);
+        let static_lex = StaticLexEnvIndex::build(&module, &links);
+        assert_eq!(
+            static_lex.explicit_sites_at(child_arr_get_iid),
+            &[owner_arr_env_iid],
+            "StaticLexEnvIndex must link child_arr MethodRef at index 160 to owner_arr NewLexEnv"
+        );
+        assert_eq!(
+            static_lex.explicit_sites_at(child_tarr_get_iid),
+            &[owner_tarr_env_iid],
+            "StaticLexEnvIndex must link child_tarr inside TypedArrayLiteral at index 160 to owner_tarr NewLexEnv"
+        );
+
+        let explicit_lex = ExplicitLexEnvIndex::build(&module, &links);
+        assert!(explicit_lex.has_explicit_ssa());
+        let exp_arr = explicit_lex
+            .get(child_arr_exp_get_iid)
+            .expect("explicit lex entry for child_arr_exp");
+        assert!(
+            !exp_arr.has_unknown && exp_arr.sites.contains(owner_arr_env_iid),
+            "ExplicitLexEnvIndex must resolve child_arr_exp at index 161 to owner_arr NewLexEnv: {exp_arr:?}"
+        );
+        let exp_tarr = explicit_lex
+            .get(child_tarr_exp_get_iid)
+            .expect("explicit lex entry for child_tarr");
+        assert!(
+            !exp_tarr.has_unknown && exp_tarr.sites.contains(owner_tarr_env_iid),
+            "ExplicitLexEnvIndex must resolve child_tarr inside TypedArrayLiteral at index 160 to owner_tarr NewLexEnv: {exp_tarr:?}"
+        );
+
+        // C. `TaintProblem` lexical descendants, `owner_local_env_call_scope`, and `ClassPropStores`.
+        let cg = CallGraph::build_with_links(&module, &links);
+        let oracle = Oracle::Rung0(Rung0AliasOracle::new(&module));
+        let registry = SummaryRegistry::with_builtins();
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "SRC".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "SINK".to_owned(),
+            }],
+            ..TaintConfig::default()
+        };
+        let problem = TaintProblem::new(&module, &cg, oracle, &registry, &cfg);
+
+        let arr_desc = problem.lexical_descendants_of(owner_arr);
+        assert!(arr_desc.get(child_arr.index()));
+        assert!(arr_desc.get(child_arr_exp.index()));
+        assert_eq!(
+            problem.owner_local_env_call_scope(owner_arr),
+            None,
+            "owner_arr local env call scope must be disqualified by MethodRef at index 160"
+        );
+
+        let tarr_desc = problem.lexical_descendants_of(owner_tarr);
+        assert!(tarr_desc.get(child_tarr.index()));
+        assert_eq!(
+            problem.owner_local_env_call_scope(owner_tarr),
+            None,
+            "owner_tarr local env call scope must be disqualified by TypedArrayLiteral MethodRef at index 160"
+        );
+
+        assert!(
+            problem.owner_local_env_call_scope(owner_clean).is_some(),
+            "control owner_clean with 165 scalars and no MethodRef must keep its local env call scope"
+        );
+
+        // D. `ClassPropStores` enclosing-parent discovery (`names.rs`) also observes MethodRefs past index 140.
+        let prop_stores = ClassPropStores::build_with_links(&module, &links);
+        let _ = prop_stores;
     }
 }

@@ -66,13 +66,15 @@ fn push_write_slot(list: &mut Vec<ValueId>, val: ValueId) {
 }
 
 fn record_const_accessors(module: &Module, root_cid: ConstId, out: &mut HashSet<Sym>) {
+    if !module.consts.is_composite(root_cid) {
+        return;
+    }
     let mut stack = vec![root_cid];
-    let mut seen: Vec<ConstId> = Vec::new();
+    let mut seen = erek_ir::collections::HybridBitSet::new();
     while let Some(cid) = stack.pop() {
-        if seen.contains(&cid) || seen.len() >= 64 {
+        if !seen.insert(cid.raw()) {
             continue;
         }
-        seen.push(cid);
         match module.consts.get(cid) {
             Some(Const::ArrayLiteral(items)) => {
                 let mut pending_str: Option<Sym> = None;
@@ -89,10 +91,20 @@ fn record_const_accessors(module: &Module, root_cid: ConstId, out: &mut HashSet<
                             pending_str = None;
                         }
                         Some(Const::MethodRef { .. }) => pending_str = None,
-                        Some(Const::ArrayLiteral(_) | Const::ObjectLiteral { .. }) => {
-                            stack.push(ic);
+                        Some(c) if c.is_composite() => {
+                            pending_str = None;
+                            if !seen.contains(ic.raw()) {
+                                stack.push(ic);
+                            }
                         }
                         _ => {}
+                    }
+                }
+            }
+            Some(Const::TypedArrayLiteral { items, .. }) => {
+                for &ic in items {
+                    if module.consts.is_composite(ic) && !seen.contains(ic.raw()) {
+                        stack.push(ic);
                     }
                 }
             }
@@ -108,10 +120,16 @@ fn record_const_accessors(module: &Module, root_cid: ConstId, out: &mut HashSet<
                     {
                         out.insert(*s);
                     }
-                    stack.push(vc);
+                }
+                for &vc in values {
+                    if module.consts.is_composite(vc) && !seen.contains(vc.raw()) {
+                        stack.push(vc);
+                    }
                 }
             }
-            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
+            Some(Const::LiteralBufferRef(inner)) if !seen.contains(inner.raw()) => {
+                stack.push(*inner);
+            }
             _ => {}
         }
     }
@@ -632,12 +650,11 @@ impl<'m> TaintProblem<'m> {
                                 &mut getter_or_dyn_accessor_props,
                             );
                             let mut lstack = vec![*shape];
-                            let mut lseen = Vec::new();
+                            let mut lseen = erek_ir::collections::HybridBitSet::new();
                             while let Some(lcid) = lstack.pop() {
-                                if lseen.contains(&lcid) || lseen.len() >= 16 {
+                                if !lseen.insert(lcid.raw()) {
                                     continue;
                                 }
-                                lseen.push(lcid);
                                 match module.consts.get(lcid) {
                                     Some(Const::ObjectLiteral { keys, values }) => {
                                         for (&kc, &vc) in keys.iter().zip(values.iter()) {
@@ -2053,5 +2070,116 @@ impl<'m> TaintProblem<'m> {
         };
         self.dyn_key_memo.borrow_mut().insert(key, fk);
         fk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use erek_ir::{
+        ClassData, ClassRole, Const, ConstId, Dialect, FrameAbi, FuncBuilder, FuncRole,
+        FunctionKind, LitMethodKind, Module, Ty, verify_module,
+    };
+
+    use super::record_const_accessors;
+
+    #[test]
+    fn record_const_accessors_traverses_past_64_nodes_and_nested_literal_buffer_refs() {
+        let mut module = Module::new();
+        let global_sym = module.sym.intern("L_GLOBAL;");
+        let mut global_cls = ClassData::new(global_sym, global_sym);
+        global_cls.role = ClassRole::Global;
+        module.classes.push(global_cls);
+
+        let dyn_params = [Ty::Any, Ty::Any, Ty::Any];
+        let mut mk_fn = |name: &str, kind: FunctionKind, role: FuncRole| {
+            let sym = module.sym.intern(name);
+            let mut b = FuncBuilder::new(
+                &mut module,
+                sym,
+                kind,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            b.set_role(role);
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+        let _ = mk_fn("func_main_0", FunctionKind::Function, FuncRole::ModuleInit);
+        let getter_fid = mk_fn("late_getter", FunctionKind::Getter, FuncRole::Normal);
+        let setter_fid = mk_fn("late_setter", FunctionKind::Setter, FuncRole::Normal);
+        let method_fid = mk_fn("plain_method", FunctionKind::Function, FuncRole::Normal);
+
+        let acc_arr_sym = module.sym.intern("lateArrGetter");
+        let acc_obj_sym = module.sym.intern("lateObjSetter");
+        let normal_sym = module.sym.intern("plainMethod");
+
+        let c_acc_arr_key = module.consts.intern(Const::String(acc_arr_sym));
+        let c_acc_obj_key = module.consts.intern(Const::String(acc_obj_sym));
+        let c_normal_key = module.consts.intern(Const::String(normal_sym));
+
+        let c_getter = module.consts.intern(Const::method_ref_with_kind(
+            getter_fid,
+            LitMethodKind::Getter,
+        ));
+        let c_setter = module.consts.intern(Const::method_ref_with_kind(
+            setter_fid,
+            LitMethodKind::Setter,
+        ));
+        let c_plain_method = module.consts.intern(Const::method_ref(method_fid));
+
+        // Nested `ArrayLiteral` behind a `LiteralBufferRef` placed inside an `ArrayLiteral`:
+        let inner_arr =
+            module
+                .consts
+                .push_array(vec![c_normal_key, c_plain_method, c_acc_arr_key, c_getter]);
+        let buf_ref_in_arr = module.consts.push(Const::LiteralBufferRef(inner_arr));
+
+        // Nested `ObjectLiteral` behind a `LiteralBufferRef` placed at index 80 of an
+        // outer `ObjectLiteral` (past the old `seen.len() >= 64` truncation cap):
+        let inner_obj = module
+            .consts
+            .push_object(vec![c_acc_obj_key], vec![c_setter]);
+        let buf_ref_in_obj = module.consts.push(Const::LiteralBufferRef(inner_obj));
+
+        let mut keys: Vec<ConstId> = Vec::with_capacity(82);
+        let mut vals: Vec<ConstId> = Vec::with_capacity(82);
+        for i in 0..80u32 {
+            let ks = module.sym.intern(&format!("k_{i}"));
+            keys.push(module.consts.intern(Const::String(ks)));
+            vals.push(module.consts.intern(Const::Int32(i)));
+        }
+        let k_arr_child = module.sym.intern("nestedArr");
+        let k_obj_child = module.sym.intern("nestedObj");
+        keys.push(module.consts.intern(Const::String(k_arr_child)));
+        vals.push(module.consts.push_array(vec![buf_ref_in_arr]));
+        keys.push(module.consts.intern(Const::String(k_obj_child)));
+        vals.push(buf_ref_in_obj);
+
+        let root = module.consts.push_object(keys, vals);
+
+        let vrep = verify_module(&module);
+        assert!(
+            vrep.is_ok(),
+            "positive fixture must verify cleanly: {vrep:?}"
+        );
+
+        let mut out = HashSet::new();
+        record_const_accessors(&module, root, &mut out);
+        assert!(
+            out.contains(&acc_arr_sym),
+            "must discover getter behind LiteralBufferRef inside ArrayLiteral"
+        );
+        assert!(
+            out.contains(&acc_obj_sym),
+            "must discover setter behind LiteralBufferRef past 80 ObjectLiteral properties"
+        );
+        assert!(
+            !out.contains(&normal_sym),
+            "non-accessor LitMethodKind::Method must not be recorded as an accessor"
+        );
     }
 }

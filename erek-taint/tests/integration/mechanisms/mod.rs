@@ -1,4 +1,4 @@
-//! Mechanism integration tests (`design/analysis.md`, `design/decisions.md`):
+//! Mechanism integration tests:
 //! one test per taint mechanism over a hand-built IR module (using the
 //! builders in `common` that preserve IR verifier invariants).
 

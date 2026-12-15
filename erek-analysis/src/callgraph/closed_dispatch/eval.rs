@@ -205,66 +205,13 @@ pub(super) fn is_fresh_plain_alloc_val(module: &Module, v: ValueId) -> bool {
     )
 }
 
+#[inline]
 pub(super) fn peel_closure_func_val(module: &Module, val: ValueId) -> Option<FuncId> {
-    let mut cur = peel_movs(module, val);
-    for _ in 0..4 {
-        let v = module.value(cur)?;
-        match v.def {
-            ValueDef::Const(cid) => match module.consts.get(cid) {
-                Some(Const::MethodRef { func, .. }) => return Some(*func),
-                _ => return None,
-            },
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src } | Op::AllocClosure { func: src }) => {
-                    cur = peel_movs(module, *src);
-                }
-                Some(Op::DefineFunc { body, .. }) => return Some(*body),
-                Some(Op::LoadConst(cid)) => match module.consts.get(*cid) {
-                    Some(Const::MethodRef { func, .. }) => return Some(*func),
-                    _ => return None,
-                },
-                _ => return None,
-            },
-            _ => return None,
-        }
-    }
-    None
-}
-
-pub(super) fn peel_method_or_closure_func(module: &Module, val: ValueId) -> Option<FuncId> {
-    let mut cur = peel_movs(module, val);
-    for _ in 0..8 {
-        let v = module.value(cur)?;
-        match v.def {
-            ValueDef::Const(cid) => {
-                return match module.consts.get(cid) {
-                    Some(Const::MethodRef { func, .. }) => Some(*func),
-                    _ => None,
-                };
-            }
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(
-                    Op::Mov { src }
-                    | Op::AllocClosure { func: src }
-                    | Op::CreateGenerator { func: src }
-                    | Op::CreateAsyncGenerator { func: src }
-                    | Op::DefineMethod { func: src, .. },
-                ) => {
-                    cur = peel_movs(module, *src);
-                }
-                Some(Op::DefineFunc { body, .. }) => return Some(*body),
-                Some(Op::LoadConst(cid)) => {
-                    return match module.consts.get(*cid) {
-                        Some(Const::MethodRef { func, .. }) => Some(*func),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            },
-            _ => return None,
-        }
-    }
-    None
+    erek_ir::query::peel_closure_func_with_policy(
+        module,
+        val,
+        erek_ir::query::CarrierPolicy::ALLOC_CLOSURE,
+    )
 }
 
 pub(super) fn is_numeric_or_obj_proto_sym(module: &Module, sym: Sym) -> bool {

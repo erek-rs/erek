@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use erek_ir::query::{CarrierPolicy, peel_closure_func, peel_value};
 use erek_ir::{EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId};
 
 use crate::dataflow::heap::AllocSiteSet;
 
-use super::scan::{ConstMethodRefMemo, callable_body, closure_body};
+use super::scan::{ConstMethodRefMemo, closure_body};
 
 /// The rung-2 answer to a lexical-environment query: the environment
 /// objects a `GetLexVar`/`PutLexVar` at `level` may denote.
@@ -172,31 +173,26 @@ fn step_env_inst(op: &Op, iid: InstId, max_depth: usize, state: &mut EnvState) -
     }
 }
 
-/// Whether `val` wraps a `DefineFunc { env: EnvBase::Value(_), .. }` closure
-/// whose captured environment comes from an explicit SSA value rather than
-/// `EnvBase::Current`.
-fn closure_uses_explicit_env_val(module: &Module, mut val: ValueId) -> bool {
-    let mut visiting = BTreeSet::new();
-    while visiting.insert(val) {
-        let Some(ValueDef::Inst(iid)) = module.value(val).map(|v| v.def) else {
-            return false;
-        };
-        match module.inst(iid).map(|i| &i.op) {
-            Some(
-                Op::Mov { src }
-                | Op::AllocClosure { func: src }
-                | Op::CreateGenerator { func: src }
-                | Op::CreateAsyncGenerator { func: src }
-                | Op::DefineMethod { func: src, .. },
-            ) => val = *src,
-            Some(Op::DefineFunc {
-                env: EnvBase::Value(_),
-                ..
-            }) => return true,
-            _ => return false,
-        }
-    }
-    false
+/// Whether `val` (peeled with `policy`) wraps a
+/// `DefineFunc { env: EnvBase::Value(_), .. }` closure whose captured
+/// environment comes from an explicit SSA value rather than `EnvBase::Current`.
+///
+/// Callers must pass the exact [`CarrierPolicy`] used by the paired body
+/// resolver ([`CarrierPolicy::MOVS`] for [`closure_body`],
+/// [`CarrierPolicy::CALLABLE`] for [`peel_closure_func`]) so explicit-env
+/// suppression and `capture_points` body resolution never diverge.
+fn closure_uses_explicit_env_val(module: &Module, val: ValueId, policy: CarrierPolicy) -> bool {
+    let root = peel_value(module, val, policy);
+    let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def) else {
+        return false;
+    };
+    matches!(
+        module.inst(iid).map(|i| &i.op),
+        Some(Op::DefineFunc {
+            env: EnvBase::Value(_),
+            ..
+        })
+    )
 }
 
 /// Precomputed CFG metadata for one function in `env_analysis`.
@@ -350,7 +346,7 @@ pub(super) fn env_analysis(
                     Op::AllocClosure { func }
                     | Op::CreateGenerator { func }
                     | Op::CreateAsyncGenerator { func } => {
-                        if !closure_uses_explicit_env_val(module, *func)
+                        if !closure_uses_explicit_env_val(module, *func, CarrierPolicy::MOVS)
                             && let Some(body) = closure_body(module, *func)
                         {
                             capture_points.entry(body).or_default().insert(iid);
@@ -364,16 +360,19 @@ pub(super) fn env_analysis(
                         }
                     }
                     Op::DefineMethod { func, .. } => {
-                        if !closure_uses_explicit_env_val(module, *func)
-                            && let Some(body) = callable_body(module, *func)
+                        if !closure_uses_explicit_env_val(module, *func, CarrierPolicy::CALLABLE)
+                            && let Some(body) = peel_closure_func(module, *func)
                         {
                             capture_points.entry(body).or_default().insert(iid);
                         }
                     }
                     Op::DefineGetterSetterByValue { getter, setter, .. } => {
                         for &inner in [getter, setter] {
-                            if !closure_uses_explicit_env_val(module, inner)
-                                && let Some(body) = callable_body(module, inner)
+                            if !closure_uses_explicit_env_val(
+                                module,
+                                inner,
+                                CarrierPolicy::CALLABLE,
+                            ) && let Some(body) = peel_closure_func(module, inner)
                             {
                                 capture_points.entry(body).or_default().insert(iid);
                             }
@@ -822,5 +821,318 @@ pub(super) fn join_chains(a: &EnvChain, b: &EnvChain) -> EnvChain {
     EnvChain {
         frames,
         truncated_outer: a.truncated_outer || b.truncated_outer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callgraph::CallGraph;
+    use crate::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze};
+    use crate::testutil::{
+        add_func_named, add_param, alloc_object, emit, emit_void, entry_of, mk_module,
+    };
+    use erek_ir::module::ClassData;
+    use erek_ir::{CallKind, ClassId, Const, FunctionKind, Modifiers, verify_module};
+
+    fn inst_of(m: &Module, v: ValueId) -> InstId {
+        match m.value(v).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    }
+
+    fn add_static_fn(
+        m: &mut Module,
+        name: &str,
+        kind: FunctionKind,
+        formals: u16,
+    ) -> (FuncId, Vec<ValueId>) {
+        let f = add_func_named(m, name);
+        let fd = m.func_mut(f).unwrap();
+        fd.kind = kind;
+        fd.modifiers = Modifiers::STATIC;
+        let mut params = Vec::new();
+        for i in 0..(3 + formals) {
+            params.push(add_param(m, f, i));
+        }
+        (f, params)
+    }
+
+    #[test]
+    fn checkcast_wrapped_explicit_env_define_func_is_not_polluted_at_define_method_or_getter() {
+        let mut m = mk_module();
+        let cls_sym = m.sym.intern("Lpkg/CallableCast;");
+        let cls_id = ClassId::new(m.classes.len() as u32);
+        m.classes.push(ClassData::new(cls_sym, cls_sym));
+
+        let (main, _) = add_static_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+        let (method_body, _) = add_static_fn(&mut m, "explicit_method", FunctionKind::Function, 0);
+        let (getter_body, _) = add_static_fn(&mut m, "explicit_getter", FunctionKind::Getter, 0);
+
+        let b_main = entry_of(&m, main);
+
+        // 1. Explicit lexical environment holding `explicit_obj` in slot 0.
+        let explicit_env = emit(
+            &mut m,
+            b_main,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let explicit_env_iid = inst_of(&m, explicit_env);
+        let explicit_obj = alloc_object(&mut m, b_main);
+        let explicit_obj_iid = inst_of(&m, explicit_obj);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::PutLexVar {
+                env: EnvBase::Value(explicit_env),
+                level: 0,
+                slot: 0,
+                value: explicit_obj,
+                kind: LexEnvKind::Plain,
+            },
+        );
+
+        // 2. Push a distinct current lexical environment onto `EnvBase::Current`
+        //    holding `polluted_obj` in slot 0 before `DefineMethod` / `DefineGetterSetterByValue`.
+        let _outer_cur_env = emit(
+            &mut m,
+            b_main,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let polluted_obj = alloc_object(&mut m, b_main);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: polluted_obj,
+                kind: LexEnvKind::Plain,
+            },
+        );
+
+        let target_obj = alloc_object(&mut m, b_main);
+
+        // 3a. `DefineFunc { env: EnvBase::Value(explicit_env) }` -> `AllocClosure` ->
+        //     `CheckCast` -> `DefineMethod`, then invoke `target_obj.m()`.
+        let def_method_fn = emit(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                env: EnvBase::Value(explicit_env),
+                body: method_body,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let clos_method = emit(
+            &mut m,
+            b_main,
+            Op::AllocClosure {
+                func: def_method_fn,
+            },
+        );
+        let cast_method = emit(
+            &mut m,
+            b_main,
+            Op::CheckCast {
+                val: clos_method,
+                target: cls_id,
+                non_null: false,
+            },
+        );
+        let m_sym = m.sym.intern("m");
+        let _ = emit(
+            &mut m,
+            b_main,
+            Op::DefineMethod {
+                object: target_obj,
+                name: m_sym,
+                func: cast_method,
+                length: 0,
+            },
+        );
+        let loaded_m = emit(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: target_obj,
+                name: m_sym,
+            },
+        );
+        let call_m = emit(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: loaded_m,
+                this: Some(target_obj),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        // 3b. `DefineFunc { env: EnvBase::Value(explicit_env) }` -> `CheckCast` ->
+        //     `DefineGetterSetterByValue`, then read `target_obj.g`.
+        let def_getter_fn = emit(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                env: EnvBase::Value(explicit_env),
+                body: getter_body,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cast_getter = emit(
+            &mut m,
+            b_main,
+            Op::CheckCast {
+                val: def_getter_fn,
+                target: cls_id,
+                non_null: false,
+            },
+        );
+        let g_sym = m.sym.intern("g");
+        let g_cid = m.consts.intern(Const::String(g_sym));
+        let g_key = emit(&mut m, b_main, Op::LoadConst(g_cid));
+        let undef_cid = m.consts.intern(Const::Undefined);
+        let undef_val = emit(&mut m, b_main, Op::LoadConst(undef_cid));
+        let false_cid = m.consts.intern(Const::Bool(false));
+        let false_val = emit(&mut m, b_main, Op::LoadConst(false_cid));
+        let _ = emit(
+            &mut m,
+            b_main,
+            Op::DefineGetterSetterByValue {
+                obj: target_obj,
+                key: g_key,
+                getter: cast_getter,
+                setter: undef_val,
+                set_name: false_val,
+            },
+        );
+        let read_g = emit(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: target_obj,
+                name: g_sym,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Return {
+                value: Some(call_m),
+            },
+        );
+
+        // Bodies read slot 0 from their captured lexical environment.
+        let b_method = entry_of(&m, method_body);
+        let method_lex_read = emit(
+            &mut m,
+            b_method,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let method_lex_iid = inst_of(&m, method_lex_read);
+        emit_void(
+            &mut m,
+            b_method,
+            Op::Return {
+                value: Some(method_lex_read),
+            },
+        );
+
+        let b_getter = entry_of(&m, getter_body);
+        let getter_lex_read = emit(
+            &mut m,
+            b_getter,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let getter_lex_iid = inst_of(&m, getter_lex_read);
+        emit_void(
+            &mut m,
+            b_getter,
+            Op::Return {
+                value: Some(getter_lex_read),
+            },
+        );
+
+        let report = verify_module(&m);
+        assert!(
+            report.is_ok(),
+            "test module must pass verify_module: {:?}",
+            report.errors
+        );
+
+        let base = CallGraph::build(&m);
+        let out = analyze(&m, &base, &PtaConfig::default());
+        let (_, tables, stats) = out.into_parts();
+        let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+        for (label, lex_iid, val, use_iid) in [
+            (
+                "DefineMethod",
+                method_lex_iid,
+                method_lex_read,
+                method_lex_iid,
+            ),
+            (
+                "DefineMethod call return",
+                method_lex_iid,
+                call_m,
+                inst_of(&m, read_g),
+            ),
+            (
+                "DefineGetterSetterByValue",
+                getter_lex_iid,
+                getter_lex_read,
+                getter_lex_iid,
+            ),
+            (
+                "DefineGetterSetterByValue prop load",
+                getter_lex_iid,
+                read_g,
+                inst_of(&m, read_g),
+            ),
+        ] {
+            let env_ans = oracle.lex_env_at(lex_iid, 0);
+            assert!(
+                !env_ans.has_unknown,
+                "{label}: explicit-env closure must not join unequal-depth outer env"
+            );
+            assert_eq!(
+                env_ans.sites,
+                AllocSiteSet::one(explicit_env_iid),
+                "{label}: explicit-env closure must see ONLY explicit_env, never outer_cur_env"
+            );
+
+            let val_ans = oracle.query(val, use_iid);
+            assert!(!val_ans.has_unknown, "{label}: value query must be exact");
+            assert_eq!(
+                val_ans.sites,
+                AllocSiteSet::one(explicit_obj_iid),
+                "{label}: value read must resolve ONLY to explicit_obj, never polluted_obj"
+            );
+        }
     }
 }

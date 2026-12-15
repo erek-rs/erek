@@ -55,25 +55,22 @@ pub fn is_nullish_val(module: &Module, v: ValueId) -> bool {
     })
 }
 
-/// Peel `Op::Mov` and TDZ `Op::ThrowUndefinedIfHole*` guards with an explicit cycle bound.
+/// Peel `Op::Mov`, `Op::CheckCast`, and defensive TDZ `Op::ThrowUndefinedIfHole*`
+/// guards in `O(1)` space via [`erek_ir::query::peel_value`].
+///
+/// Note: unlike [`erek_ir::query::peel_movs_and_hole_checks`] (which peels
+/// [`erek_ir::query::CarrierPolicy::HOLE_GUARDS`] only), this analysis helper
+/// peels `CarrierPolicy::CHECK_CAST | CarrierPolicy::HOLE_GUARDS` so static
+/// reference casts on constant-string carriers are also transparent.
 #[must_use]
-pub fn peel_movs_and_hole_checks(module: &Module, mut cur: ValueId) -> ValueId {
-    let mut visited = HashSet::new();
-    while visited.len() < 16 && visited.insert(cur) {
-        let Some(ValueDef::Inst(iid)) = module.value(cur).map(|v| v.def) else {
-            break;
-        };
-        match module.inst(iid).map(|i| &i.op) {
-            Some(
-                Op::Mov { src }
-                | Op::CheckCast { val: src, .. }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
-            ) => cur = *src,
-            _ => break,
-        }
-    }
-    cur
+#[inline]
+pub fn peel_movs_and_hole_checks(module: &Module, cur: ValueId) -> ValueId {
+    use erek_ir::query::CarrierPolicy;
+    erek_ir::query::peel_value(
+        module,
+        cur,
+        CarrierPolicy::HOLE_GUARDS | CarrierPolicy::CHECK_CAST,
+    )
 }
 
 /// Whole-module constant-string carrier resolution table (`ValueId -> Sym`).
@@ -2332,6 +2329,87 @@ mod tests {
             cs.const_string_sym(&m, loaded),
             None,
             "StorePropDyn with EtsNullValue key overwrites property 'null' and must disqualify folding"
+        );
+    }
+
+    #[test]
+    fn peel_movs_and_hole_checks_handles_deep_chains_beyond_legacy_16_hop_cap() {
+        // 1. Positive 24-hop verifier-valid `Mov` + `CheckCast` carrier chain.
+        let mut m = Module::new();
+        let fn_sym = m.sym.intern("deep_peel");
+        let cls_sym = m.sym.intern("Lpkg/Slot;");
+        let cls = ClassId::new(m.classes.len() as u32);
+        m.classes
+            .push(erek_ir::module::ClassData::new(cls_sym, cls_sym));
+
+        let mut b = erek_ir::FuncBuilder::new(
+            &mut m,
+            fn_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::DynamicEcma,
+            erek_ir::FrameAbi::DYNAMIC_DEFAULT,
+            &[Ty::Any, Ty::Any, Ty::Any],
+        );
+        let root = b.const_str("deep_const");
+        let mut cur = root;
+        for step in 0..24 {
+            cur = if step % 2 == 0 {
+                b.emit_val(Op::Mov { src: cur }, Ty::Any)
+            } else {
+                b.emit_val(
+                    Op::CheckCast {
+                        val: cur,
+                        target: cls,
+                        non_null: false,
+                    },
+                    Ty::Any,
+                )
+            };
+        }
+        b.ret(Some(cur));
+        let _ = b.finish();
+
+        let report = verify_module(&m);
+        assert!(
+            report.is_ok(),
+            "positive deep-peel module must pass verify_module: {:?}",
+            report.errors
+        );
+        assert_eq!(peel_movs_and_hole_checks(&m, cur), root);
+
+        // 2. Separate unverified module exercising defensive void-guard tolerance:
+        //    `ThrowUndefinedIfHoleWithName` is peeled (`HOLE_GUARDS`), whereas
+        //    `EtsNullCheck` stops peeling (`NULL_CHECK` is excluded).
+        let mut unverified = Module::new();
+        let u_fn_sym = unverified.sym.intern("unverified_void_guards");
+        let var_sym = unverified.sym.intern("slot");
+        let mut ub = erek_ir::FuncBuilder::new(
+            &mut unverified,
+            u_fn_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::DynamicEcma,
+            erek_ir::FrameAbi::DYNAMIC_DEFAULT,
+            &[Ty::Any, Ty::Any, Ty::Any],
+        );
+        let u_root = ub.const_str("guarded_const");
+        let hole_guarded = ub.emit_val(
+            Op::ThrowUndefinedIfHoleWithName {
+                name: var_sym,
+                value: u_root,
+            },
+            Ty::Any,
+        );
+        let hole_mov = ub.emit_val(Op::Mov { src: hole_guarded }, Ty::Any);
+        let null_checked = ub.emit_val(Op::EtsNullCheck { val: hole_mov }, Ty::Any);
+        let after_mov = ub.emit_val(Op::Mov { src: null_checked }, Ty::Any);
+        ub.ret(Some(after_mov));
+        let _ = ub.finish();
+
+        assert!(!verify_module(&unverified).is_ok());
+        assert_eq!(peel_movs_and_hole_checks(&unverified, hole_mov), u_root);
+        assert_eq!(
+            peel_movs_and_hole_checks(&unverified, after_mov),
+            null_checked
         );
     }
 }

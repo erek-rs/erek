@@ -1,4 +1,4 @@
-//! The taint fact model (`design/analysis.md`): access-path discipline
+//! The taint fact model: access-path discipline
 //! over `erek-analysis`'s heap and environment keys.
 //!
 //! A taint fact is an **access path**: a *base* plus a k-capped
@@ -22,7 +22,7 @@
 //!   `(level, slot)` only, deliberately NOT by function: closure bodies
 //!   read outer slots through shifted levels, so a per-function key
 //!   would break capture propagation. At rung 2, precise accesses refine
-//!   this to `NewLexEnv` allocation sites (`design/analysis.md`).
+//!   this to `NewLexEnv` allocation sites.
 //!
 //! ## Weak updates
 //!

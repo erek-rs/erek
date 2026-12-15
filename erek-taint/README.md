@@ -110,9 +110,6 @@ Higher-order summaries (`Array.prototype.{forEach,map,filter}`, `String.prototyp
   `TaintReport::hits` are canonically ordered by `(call, position, fact, sink)` with
   deterministic witness-path BFS.
 
-See [`../design/analysis.md`](../design/analysis.md) and
-[`../design/decisions.md`](../design/decisions.md) for full architectural rulings.
-
 ## 4. Quick Start
 
 ```rust,no_run

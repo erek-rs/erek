@@ -8,7 +8,7 @@ use erek_analysis::callgraph::ClosedDispatchIndex;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey, is_keyed_alloc};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::op::{EtsAsyncKind, SuperKey};
-use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
 use crate::names::{
     CallSiteView, canonical_static_field_slot, resolve_namespace_classes_cached,
@@ -1923,28 +1923,9 @@ impl<'m> TaintProblem<'m> {
                 | Op::DefineMethod { func, .. }
                 | Op::CreateGenerator { func }
                 | Op::CreateAsyncGenerator { func } => {
-                    let pf = crate::names::peel_movs_fast(self.module, *func);
-                    let Some(val) = self.module.value(pf) else {
-                        return Vec::new();
-                    };
-                    let f_opt = match val.def {
-                        ValueDef::Const(cid) => match self.module.consts.get(cid) {
-                            Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                            _ => None,
-                        },
-                        ValueDef::Inst(fiid) => {
-                            self.module.inst(fiid).and_then(|fi| match &fi.op {
-                                Op::DefineFunc { body, .. } => Some(*body),
-                                Op::LoadConst(cid) => match self.module.consts.get(*cid) {
-                                    Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                                    _ => None,
-                                },
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    };
-                    f_opt.into_iter().collect()
+                    erek_ir::query::peel_closure_func(self.module, *func)
+                        .into_iter()
+                        .collect()
                 }
                 _ => Vec::new(),
             }

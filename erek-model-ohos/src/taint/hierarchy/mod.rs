@@ -8,16 +8,12 @@ use std::collections::{HashMap, HashSet};
 use erek_analysis::callgraph::ReactiveModelIndex;
 use erek_analysis::dataflow::{StaticLexEnvIndex, peel_movs};
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::{
-    CallKind, ClassId, Const, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
-};
+use erek_ir::query::peel_movs_and_hole_checks;
+use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 use erek_taint::oracle::Oracle;
 use erek_taint::platform::{ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
 
-use super::ohos_sdk::{
-    SdkBaseKind, is_nullish_val, is_sdk_storage_ident, peel_movs_and_hole_checks,
-    resolve_sdk_base_kind,
-};
+use super::ohos_sdk::{SdkBaseKind, is_nullish_val, is_sdk_storage_ident, resolve_sdk_base_kind};
 
 #[inline]
 pub(super) fn is_view_bookkeeping_method_name(name: &str) -> bool {
@@ -37,40 +33,6 @@ pub(super) fn is_modeled_sdk_view_method_name(name: &str) -> bool {
             | "initParam"
             | "updateParam"
     ) || is_view_bookkeeping_method_name(name)
-}
-
-pub(super) fn peel_callable_func(module: &Module, root: ValueId) -> Option<FuncId> {
-    let mut cur = root;
-    for _ in 0..16 {
-        let pv = peel_movs(module, cur);
-        let v = module.value(pv)?;
-        match v.def {
-            ValueDef::Const(cid) => {
-                return match module.consts.get(cid) {
-                    Some(Const::MethodRef { func, .. }) => Some(*func),
-                    _ => None,
-                };
-            }
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::AllocClosure { func }
-                | Op::CreateGenerator { func }
-                | Op::CreateAsyncGenerator { func }
-                | Op::DefineMethod { func, .. } => {
-                    cur = *func;
-                }
-                Op::LoadConst(cid) => {
-                    return match module.consts.get(*cid) {
-                        Some(Const::MethodRef { func, .. }) => Some(*func),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
 }
 
 #[inline]

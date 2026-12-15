@@ -1,5 +1,5 @@
-//! Explicit per-function calling-convention and frame-slot contract
-//! (`design/ir.md`, `design/decisions.md` D6, N66/N67, `ADR-26` `#107`).
+//! Explicit per-function calling-convention and frame-slot contract (`D6`,
+//! `N66`/`N67`, `ADR-26` `#107`).
 //!
 //! A callee's [`FunctionData::params`] are the SSA entry parameter slots in
 //! calling-convention order, described directly on each function by

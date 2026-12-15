@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{AttachedClassAccessor, peel_callable_func};
 use erek_analysis::dataflow::peel_movs;
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{Const, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym, ValueId};
 
 use super::view_methods::classify_view_lifecycle_method_name;
@@ -229,7 +230,11 @@ pub(super) fn collect_prototypes_and_accessors(
                         {
                             own_non_bridge_inst_members.insert((cls_site, *name));
                             if view_class_sites.contains(&cls_site)
-                                && let Some(mfid) = peel_callable_func(module, *mval)
+                                && let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    *mval,
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                )
                             {
                                 view_related_funcs.insert(mfid);
                                 record_view_owner(&mut view_inst_func_owners, mfid, cls_site);
@@ -248,7 +253,11 @@ pub(super) fn collect_prototypes_and_accessors(
                         } else if let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
                             && let [cls_site] = cs.as_slice()
                             && view_class_sites.contains(cls_site)
-                            && let Some(mfid) = peel_callable_func(module, *mval)
+                            && let Some(mfid) = peel_closure_func_with_policy(
+                                module,
+                                *mval,
+                                CarrierPolicy::METHOD_OR_CLOSURE,
+                            )
                         {
                             view_related_funcs.insert(mfid);
                         }
@@ -277,7 +286,11 @@ pub(super) fn collect_prototypes_and_accessors(
                             && view_class_sites.contains(&cls_site)
                         {
                             for &v in [getter, setter] {
-                                if let Some(mfid) = peel_callable_func(module, v) {
+                                if let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    v,
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                ) {
                                     view_related_funcs.insert(mfid);
                                     if proto_cls_opt.is_some() {
                                         record_view_owner(

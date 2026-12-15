@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use erek_ir::op::SuperKey;
+use erek_ir::query::peel_closure_func;
 use erek_ir::{
     CallKind, ClassId, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
@@ -12,7 +13,7 @@ use super::ClosedDispatchOracle;
 use super::eval::{
     ClosedClassInfo, ClosedObjLitInfo, MAX_CLOSED_PROV, edge_is_pruned_exceptional,
     is_definitely_primitive_val, is_fresh_plain_alloc_val, is_nullish_const_val,
-    is_object_or_reflect_global, peel_closure_func_val, peel_method_or_closure_func,
+    is_object_or_reflect_global, peel_closure_func_val,
 };
 use super::harvest::{AccessorAttachCand, ApplyCallSite, ClosedHarvest, MemberAttachCand};
 use super::pta_sealing::{compute_pta_mutated_sites, is_proxy_callee};
@@ -538,7 +539,7 @@ pub(super) fn seal_carriers_and_instances(
                                         module.sym.resolve(*name),
                                         Some("__proto__" | "constructor")
                                     )
-                                    && peel_method_or_closure_func(module, *mv).is_some()
+                                    && peel_closure_func(module, *mv).is_some()
                             }
                             Op::DefineGetterSetterByValue {
                                 obj,
@@ -561,9 +562,9 @@ pub(super) fn seal_carriers_and_instances(
                                             )
                                     )
                                     && (is_nullish_const_val(module, *getter)
-                                        || peel_method_or_closure_func(module, *getter).is_some())
+                                        || peel_closure_func(module, *getter).is_some())
                                     && (is_nullish_const_val(module, *setter)
-                                        || peel_method_or_closure_func(module, *setter).is_some())
+                                        || peel_closure_func(module, *setter).is_some())
                             }
                             _ => false,
                         }
@@ -581,7 +582,7 @@ pub(super) fn seal_carriers_and_instances(
         {
             let po = peel_movs(module, sobj);
             let mut attached: Option<(u32, bool, FuncId)> = None;
-            if let Some(mfid) = peel_method_or_closure_func(module, sval) {
+            if let Some(mfid) = peel_closure_func(module, sval) {
                 if let Some(cidx) = resolve_enclosing_cls(sobj, sfid, &val_cls, &classes) {
                     if !matches!(module.sym.resolve(sname), Some("prototype" | "__proto__")) {
                         attached = Some((cidx, true, mfid));
@@ -678,12 +679,12 @@ pub(super) fn seal_carriers_and_instances(
             let getter_resolved = if is_nullish_const_val(module, agetter) {
                 Some(None)
             } else {
-                peel_method_or_closure_func(module, agetter).map(Some)
+                peel_closure_func(module, agetter).map(Some)
             };
             let setter_resolved = if is_nullish_const_val(module, asetter) {
                 Some(None)
             } else {
-                peel_method_or_closure_func(module, asetter).map(Some)
+                peel_closure_func(module, asetter).map(Some)
             };
             type AttachedAcc = (u32, bool, Sym, Option<FuncId>, Option<FuncId>);
             let mut attached: Option<AttachedAcc> = None;
@@ -1282,7 +1283,7 @@ pub(super) fn seal_carriers_and_instances(
                         | Op::StoreGlobalRecord { value, .. }
                         | Op::TryStoreGlobal { value, .. }
                             if !is_definitely_primitive_val(module, *value)
-                                && peel_method_or_closure_func(module, *value).is_none()
+                                && peel_closure_func(module, *value).is_none()
                                 && !val_cls.contains_key(value) =>
                         {
                             func_writes_shared_nonprim[fi] = true;
@@ -1421,7 +1422,7 @@ pub(super) fn seal_carriers_and_instances(
                 }
             }
             for &(_sfid, _sobj, sname, sval) in &all_named_stores {
-                if let Some(mf) = peel_method_or_closure_func(module, sval)
+                if let Some(mf) = peel_closure_func(module, sval)
                     && inst_mutator_funcs.get(mf.index())
                 {
                     mutator_prop_syms.insert(sname);

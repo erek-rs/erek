@@ -1,6 +1,31 @@
-//! Shared VM-neutral Hack–Grund–Goos dominance-tree SSA register allocator,
-//! Boissinot CSSA `N21` catch-handler phi store planner, coloring soundness
-//! verifier, and `N43` protected `TryRegion` span merger (`N20`).
+//! Shared VM-neutral Hack–Grund–Goos (*CC* 2006) dominance-tree SSA register
+//! allocator, Boissinot (*CGO* 2009) Conventional SSA (CSSA) `N21`
+//! catch-handler phi store planner, coloring soundness verifier, and `N43`
+//! protected [`crate::TryRegion`] span merger (`ADR-03`, `ADR-22`, `ADR-27`,
+//! `N20`).
+//!
+//! Shared across both `erek-abc-ir::lower` (dynamic & static ArkTS 1.2
+//! register-window + accumulator VM) and `erek-hbc-ir::lower` (Hermes V1 `v99`
+//! `SHLocals` register VM):
+//! - **Boissinot CSSA & `[u64]`-bitset exception-augmented liveness**: isolates
+//!   [`crate::Op::Phi`] webs and pinned entry parameters into Conventional SSA
+//!   and computes backward liveness over `[u64]` bitsets with
+//!   [`crate::ExceptionHandlerMap`] (including
+//!   [`crate::ValueDef::ExceptionParam`] in handler kills).
+//! - **Iterative dominance-tree coloring ([`DomColorer`])**: colors live ranges
+//!   in iterative [`crate::cfg::DomTree`] preorder with zero materialized
+//!   `O(V^2)` interference graph, biased move/phi coalescing, low scratch
+//!   registers (`v0..v255` / `r1..=r5`), and contiguous argument windows.
+//! - **Zero-copy exception edges (`N21`, [`HandlerStorePlan`])**: schedules
+//!   normal-edge parallel phi copies via
+//!   [`crate::parallel_copy::resolve_parallel_copies`] (splitting critical
+//!   normal edges via trampolines and breaking cycles through a scratch slot)
+//!   while isolating catch-handler phis into dedicated write-through slots
+//!   ([`partition_handler_phi_stores`]) so exception dispatch never requires
+//!   copies along [`crate::EdgeKind::Exceptional`] edges.
+//! - **Soundness verification & `TryRegion` span merging**: [`verify_coloring`]
+//!   mechanically checks live-range non-interference, and
+//!   [`merge_try_block_ranges`] coalesces adjacent protected spans (`N43`).
 
 pub mod color;
 pub mod types;

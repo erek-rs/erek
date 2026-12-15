@@ -1,5 +1,5 @@
-//! Function graph: SSA bodies, blocks, edges, try regions, debug info
-//! (`design/ir.md`).
+//! Function graph: SSA bodies, basic blocks, CFG edges, structured try regions,
+//! and source-level debug tables.
 
 use crate::frame::FrameAbi;
 use crate::id::{BlockId, ClassId, ConstId, InstId, Sym, ValueId};
@@ -8,7 +8,7 @@ use crate::op::Op;
 use crate::ty::Ty;
 
 /// A source location: line/column only. Instruction *offsets* are a
-/// code-layout detail and are banned from the IR (design/ir.md §2).
+/// code-layout detail and are banned from the IR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Loc {
     /// 1-based source line.
@@ -64,9 +64,8 @@ pub struct Inst {
     pub result: Option<ValueId>,
     /// The owning block.
     pub block: BlockId,
-    /// Source location (T8): present whenever the source had line info.
-    /// Passes propagate or drop it — never fabricate it (`design/ir.md`
-    /// hard contract).
+    /// Source location (`T8`): present whenever the source had line info.
+    /// Passes propagate or drop it — never fabricate it.
     pub loc: Option<Loc>,
 }
 
@@ -136,11 +135,11 @@ pub struct Catch {
     pub type_class: Option<ClassId>,
 }
 
-/// A structured try region (`design/ir.md`): both lexical coverage (for
-/// bytecode try-range lowering) and the source of [`EdgeKind::Exceptional`]
-/// edges — every throwing protected block carries an exceptional edge to every
-/// catch handler of the region, while non-throwing blocks may stay in
-/// `protected` without dead exceptional edges (`#100`).
+/// A structured try region: both lexical coverage (for bytecode try-range
+/// lowering and structured decompilation) and the source of
+/// [`EdgeKind::Exceptional`] edges — every throwing protected block carries an
+/// exceptional edge to every catch handler of the region, while non-throwing
+/// blocks may stay in `protected` without dead exceptional edges (`#100`).
 ///
 /// [`FunctionData::try_regions`] are ordered in **inner-first dispatch
 /// priority** (`R2-M7`): when nested regions protect the same block, earlier
@@ -153,8 +152,8 @@ pub struct TryRegion {
     pub catches: Vec<Catch>,
 }
 
-/// Per-function debug information (`design/ir.md`: program semantics — local
-/// names feed taint readability; line tables replay at lower per `#16`).
+/// Per-function debug information (program semantics — local names feed taint
+/// and decompiler readability; line/column tables replay at lower per `#16`).
 /// Tables key on [`InstId`], never on instruction offsets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DebugData {
@@ -267,8 +266,8 @@ pub struct FunctionData {
     pub frame_init_consts: Vec<ValueId>,
     /// Blocks owned by this function; `blocks[0]` is the entry block.
     pub blocks: Vec<BlockId>,
-    /// Structured try regions (`design/ir.md`); also the source of exceptional
-    /// CFG edges.
+    /// Structured try regions (inner-first dispatch order); also the source of
+    /// exceptional CFG edges.
     pub try_regions: Vec<TryRegion>,
     /// Debug information.
     pub debug: Option<DebugData>,

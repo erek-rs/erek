@@ -30,6 +30,7 @@ use erek_ir::module::{
     ModuleRecordKind, ModuleRequest,
 };
 use erek_ir::op::{CallKind, EnvBase, Op, StaticElemTy};
+use erek_ir::query::{CarrierPolicy, const_str_with_policy, peel_static_carriers};
 use erek_ir::ty::{StaticTy, Ty};
 
 use crate::ohmurl::{OHOS_SPECIFIER_POLICY, OhmUrl};
@@ -426,7 +427,7 @@ fn plan_static_func_rewrites(
                     Op::Mov { src }
                     | Op::CheckCast { val: src, .. }
                     | Op::EtsNullCheck { val: src } => {
-                        let root = peel_static_val(module, *src);
+                        let root = peel_static_carriers(module, *src);
                         if let Some(iv) = vals.get(src).or_else(|| vals.get(&root)).cloned() {
                             vals.insert(res, iv);
                         }
@@ -438,7 +439,7 @@ fn plan_static_func_rewrites(
                             if *v == res {
                                 continue;
                             }
-                            let root = peel_static_val(module, *v);
+                            let root = peel_static_carriers(module, *v);
                             if let Some(iv) = vals.get(v).or_else(|| vals.get(&root)) {
                                 match &joined {
                                     None => joined = Some(iv.clone()),
@@ -499,7 +500,7 @@ fn plan_static_func_rewrites(
                 continue;
             };
             let lookup_val = |v: ValueId| -> Option<&InteropVal> {
-                let root = peel_static_val(module, v);
+                let root = peel_static_carriers(module, v);
                 vals.get(&v).or_else(|| vals.get(&root))
             };
 
@@ -628,7 +629,7 @@ fn eval_static_interop_producer(
     explicit_args: &[ValueId],
 ) -> Option<InteropVal> {
     let lookup_val = |v: ValueId| -> Option<&InteropVal> {
-        let root = peel_static_val(module, v);
+        let root = peel_static_carriers(module, v);
         vals.get(&v).or_else(|| vals.get(&root))
     };
     match (cls_kind, method_name) {
@@ -821,7 +822,7 @@ fn unpack_static_varargs(
         return Some(out);
     }
     if tail.len() == 1 {
-        let arr_root = peel_static_val(module, tail[0]);
+        let arr_root = peel_static_carriers(module, tail[0]);
         if let Some(ValueDef::Inst(alloc_iid)) = module.value(arr_root).map(|v| v.def)
             && let Some(Op::NewArray { array_class, len }) = module.inst(alloc_iid).map(|i| &i.op)
         {
@@ -1243,7 +1244,7 @@ fn is_static_array_carrier_val(module: &Module, start: ValueId) -> bool {
     let mut work = vec![start];
     let mut visited = BTreeSet::new();
     while let Some(v) = work.pop() {
-        let root = peel_static_val(module, v);
+        let root = peel_static_carriers(module, v);
         for cand in [v, root] {
             if !visited.insert(cand) {
                 continue;
@@ -2602,38 +2603,9 @@ fn alloc_detached_void(
 
 // ── Value & Path Normalization Helpers ────────────────────────────────────────
 
-fn peel_static_val(module: &Module, mut v: ValueId) -> ValueId {
-    let mut visited = BTreeSet::new();
-    while visited.insert(v) {
-        let Some(ValueDef::Inst(iid)) = module.value(v).map(|val| val.def) else {
-            return v;
-        };
-        match module.inst(iid).map(|i| &i.op) {
-            Some(
-                Op::Mov { src } | Op::CheckCast { val: src, .. } | Op::EtsNullCheck { val: src },
-            ) if *src != v => {
-                v = *src;
-            }
-            _ => return v,
-        }
-    }
-    v
-}
-
+#[inline]
 fn const_string_of(module: &Module, v: ValueId) -> Option<String> {
-    let root = peel_static_val(module, peel_movs(module, v));
-    let cid = match module.value(root)?.def {
-        ValueDef::Const(c) => c,
-        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-            Op::LoadConst(c) => *c,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    match module.consts.get(cid) {
-        Some(Const::String(sym)) => module.sym.resolve(*sym).map(str::to_owned),
-        _ => None,
-    }
+    const_str_with_policy(module, v, CarrierPolicy::STATIC_PASS_THROUGH).map(str::to_owned)
 }
 
 fn is_global_obj_val(module: &Module, v: ValueId) -> bool {

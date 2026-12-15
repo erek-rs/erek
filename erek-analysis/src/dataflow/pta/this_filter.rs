@@ -30,8 +30,7 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 use super::env::EnvState;
 use super::graph::{DetHashMap, DetHashSet};
 use super::scan::{
-    callable_body, class_named_methods, is_numeric_prop_sym, is_pure_primitive_op,
-    is_super_call_kind,
+    class_named_methods, is_numeric_prop_sym, is_pure_primitive_op, is_super_call_kind,
 };
 use super::solver::{FireStep, Pta};
 use super::{LexKindKey, Obj, ObjLoc, Ptr, Slot};
@@ -785,7 +784,8 @@ impl ThisFilterIndex {
                                     }
                                     continue;
                                 }
-                                if let Some(mfid) = callable_body(module, *mval) {
+                                if let Some(mfid) = erek_ir::query::peel_closure_func(module, *mval)
+                                {
                                     indexed_proto_stores.insert(iid);
                                     if let Some(ValueDef::Inst(viid)) =
                                         module.value(peel_movs(module, *mval)).map(|v| v.def)

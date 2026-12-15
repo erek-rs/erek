@@ -78,7 +78,7 @@ fn access_path_cutoff() {
 }
 
 /// Exclusive semantics: a summary kills the call edge into the callee —
-/// never merged (`design/analysis.md`). A sanitizer summary (exclusive, no
+/// never merged. A sanitizer summary (exclusive, no
 /// flows) over a RESOLVED callee must suppress the body's flow.
 #[test]
 fn exclusive_summary_kills_call_edge() {
@@ -820,8 +820,8 @@ fn call_binding_nonstatic_unannotated_overapprox() {
     );
 }
 
-// ── Rung 1: the on-demand alias engine behind the AliasOracle seam
-// (`design/analysis.md`). Each test pins the rung-0
+// ── Rung 1: the on-demand alias engine behind the AliasOracle seam.
+// Each test pins the rung-0
 // behavior (the A/B control, `alias_rung: 0`) AND the rung-1 behavior —
 // the delta IS the mechanism.
 

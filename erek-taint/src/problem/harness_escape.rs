@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use erek_analysis::dataflow::heap::{FieldKey, is_keyed_alloc};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId};
-use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::oracle::Oracle;
@@ -325,15 +325,10 @@ impl<'m> TaintProblem<'m> {
         }
         self.ensure_heap_site_index();
         let is_non_container_const = |cid: erek_ir::ConstId| -> bool {
-            self.module.consts.get(cid).is_some_and(|c| {
-                !matches!(
-                    c,
-                    Const::ArrayLiteral(_)
-                        | Const::TypedArrayLiteral { .. }
-                        | Const::ObjectLiteral { .. }
-                        | Const::LiteralBufferRef(_)
-                )
-            })
+            self.module
+                .consts
+                .get(cid)
+                .is_some_and(|c| !c.is_composite())
         };
         let is_non_container_export_val = |value: ValueId| -> bool {
             let peeled = crate::names::peel_movs_fast(self.module, value);

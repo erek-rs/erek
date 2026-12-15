@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use erek_ir::cfg::ExceptionHandlerMap;
 use erek_ir::op::{EtsAsyncKind, LexEnvKind, MemberAttrs, ModuleVarKind, SuperKey};
+use erek_ir::query::peel_closure_func;
 use erek_ir::ty::{StaticTy, Ty};
 use erek_ir::{
     BlockId, CallKind, ClassId, Const, ConstId, FieldId, FuncId, FunctionData, FunctionKind,
@@ -4705,42 +4706,6 @@ fn push_unique_func(list: &mut Vec<FuncId>, f: FuncId) {
     if !list.contains(&f) {
         list.push(f);
     }
-}
-
-fn peel_closure_func(module: &Module, mut v: ValueId) -> Option<FuncId> {
-    let mut visited = HashSet::new();
-    while visited.insert(v) {
-        let val = module.value(v)?;
-        match val.def {
-            ValueDef::Const(c) => {
-                return match module.consts.get(c) {
-                    Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                    _ => None,
-                };
-            }
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src } => {
-                    v = peel_movs(module, *src);
-                }
-                Op::AllocClosure { func: src }
-                | Op::CreateGenerator { func: src }
-                | Op::CreateAsyncGenerator { func: src }
-                | Op::DefineMethod { func: src, .. } => {
-                    v = *src;
-                }
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(c) => {
-                    return match module.consts.get(*c) {
-                        Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
 }
 
 fn compute_augmented_rpo(

@@ -24,6 +24,7 @@ use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{ClassRole, Dialect, FunctionKind, Modifiers, Module};
 use erek_ir::op::{CallKind, CmpOp, MemberAttrs, Op};
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 
 use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, plan_ohos_entry_model};
 use crate::ohmurl::OHOS_SPECIFIER_POLICY;
@@ -327,7 +328,11 @@ pub fn extract_ohos_bridge_surface_in_range(
                         {
                             cand.explicit_names.insert(s);
                         } else if let Some(&ctor) = proto_to_ctor.get(&obj_root)
-                            && let Some(mfid) = peel_closure_func(module, *value)
+                            && let Some(mfid) = peel_closure_func_with_policy(
+                                module,
+                                *value,
+                                CarrierPolicy::METHOD_OR_CLOSURE,
+                            )
                             && is_user_method_name(prop)
                             && let Some(cand) = cands_by_ctor.get_mut(&ctor)
                         {
@@ -340,7 +345,11 @@ pub fn extract_ohos_bridge_surface_in_range(
                         let obj_root = peel_movs(module, *object);
                         let prop = sym_str(module, *name);
                         if let Some(&ctor) = proto_to_ctor.get(&obj_root)
-                            && let Some(mfid) = peel_closure_func(module, *func)
+                            && let Some(mfid) = peel_closure_func_with_policy(
+                                module,
+                                *func,
+                                CarrierPolicy::METHOD_OR_CLOSURE,
+                            )
                             && is_user_method_name(prop)
                             && let Some(cand) = cands_by_ctor.get_mut(&ctor)
                         {
@@ -1071,31 +1080,6 @@ fn const_string_of(module: &Module, val: ValueId) -> Option<String> {
     const_string_sym(module, val).map(|sym| sym_str(module, sym).to_owned())
 }
 
-fn peel_closure_func(module: &Module, mut val: ValueId) -> Option<FuncId> {
-    let mut visited = BTreeSet::new();
-    while visited.insert(val) {
-        match module.value(val)?.def {
-            ValueDef::Const(c) => match module.consts.get(c) {
-                Some(Const::MethodRef { func, .. }) => return Some(*func),
-                _ => return None,
-            },
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src }
-                | Op::AllocClosure { func: src }
-                | Op::DefineMethod { func: src, .. } => val = *src,
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(c) => match module.consts.get(*c) {
-                    Some(Const::MethodRef { func, .. }) => return Some(*func),
-                    _ => return None,
-                },
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
-}
-
 fn global_callee_name(module: &Module, callee: ValueId) -> Option<String> {
     let root = peel_movs(module, callee);
     let ValueDef::Inst(iid) = module.value(root)?.def else {
@@ -1178,8 +1162,9 @@ mod tests {
     use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Value};
     use erek_ir::id::InstId;
     use erek_ir::module::{ClassData, FuncRole};
-    use erek_ir::op::{DefineClassData, OwnStoreKind, SwitchData};
+    use erek_ir::op::{DefineClassData, EnvBase, OwnStoreKind, SwitchData};
     use erek_ir::ty::Ty;
+    use erek_ir::verify_module;
 
     use super::*;
 
@@ -1569,5 +1554,183 @@ mod tests {
         );
         assert!(surface.event_emits[1].from_host);
         assert_eq!(model.canary_policy(), OHOS_CHANNEL_CANARY_POLICY);
+    }
+
+    #[test]
+    fn prototype_method_extraction_excludes_generator_objects_and_retains_closures() {
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let (ctor_tm, b_ctor, _) =
+            add_fn(&mut m, cid, "GenBridgeModule", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        let (m_gen, b_gen, _) = add_fn(&mut m, cid, "genBody", FunctionKind::Generator, 3);
+        emit_void(&mut m, b_gen, Op::Return { value: None });
+
+        let (m_agen, b_agen, _) =
+            add_fn(&mut m, cid, "asyncGenBody", FunctionKind::AsyncGenerator, 3);
+        emit_void(&mut m, b_agen, Op::Return { value: None });
+
+        let (m_run, b_run, _) = add_fn(&mut m, cid, "runBody", FunctionKind::Function, 3);
+        emit_void(&mut m, b_run, Op::Return { value: None });
+
+        let (m_def, b_def, _) = add_fn(&mut m, cid, "defBody", FunctionKind::Function, 3);
+        emit_void(&mut m, b_def, Op::Return { value: None });
+
+        let (_, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let s_tb = m.sym.intern("UITurboModule");
+        let tb_base = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_tb,
+                default: None,
+            },
+        );
+        let c_ns = m.consts.push(Const::Int32(0));
+        let members = m.consts.push_array(vec![c_ns]);
+        let cls_val = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_tm,
+                heritage: Some(tb_base),
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let s_proto = m.sym.intern("prototype");
+        let proto = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: cls_val,
+                name: s_proto,
+            },
+        );
+
+        // Storing `CreateGenerator` / `CreateAsyncGenerator` objects onto `Ctor.prototype.*`
+        // (including through `Mov` or `DefineMethod`) must NOT register generator functions
+        // as callable prototype methods.
+        let df_gen = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_gen,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_gen = emit_val(&mut m, b_main, Op::AllocClosure { func: df_gen });
+        let gen_obj = emit_val(&mut m, b_main, Op::CreateGenerator { func: cl_gen });
+        let gen_mov = emit_val(&mut m, b_main, Op::Mov { src: gen_obj });
+        let s_gen = m.sym.intern("gen");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto,
+                name: s_gen,
+                value: gen_mov,
+            },
+        );
+
+        let df_agen = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_agen,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_agen = emit_val(&mut m, b_main, Op::AllocClosure { func: df_agen });
+        let agen_obj = emit_val(&mut m, b_main, Op::CreateAsyncGenerator { func: cl_agen });
+        let s_agen = m.sym.intern("asyncGen");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto,
+                name: s_agen,
+                value: agen_obj,
+            },
+        );
+        let s_def_agen = m.sym.intern("defAsyncGen");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineMethod {
+                object: proto,
+                name: s_def_agen,
+                func: agen_obj,
+                length: 0,
+            },
+        );
+
+        // Normal `AllocClosure` and `DefineMethod` closures on `Ctor.prototype.*` must be retained.
+        let df_run = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_run,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_run = emit_val(&mut m, b_main, Op::AllocClosure { func: df_run });
+        let cl_run_mov = emit_val(&mut m, b_main, Op::Mov { src: cl_run });
+        let s_run = m.sym.intern("run");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto,
+                name: s_run,
+                value: cl_run_mov,
+            },
+        );
+
+        let df_def = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_def,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_def = emit_val(&mut m, b_main, Op::AllocClosure { func: df_def });
+        let s_def_run = m.sym.intern("defRun");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineMethod {
+                object: proto,
+                name: s_def_run,
+                func: cl_def,
+                length: 0,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        let surface = extract_ohos_bridge_surface(&m);
+        assert_eq!(surface.module_exports.len(), 1);
+        let exp = &surface.module_exports[0];
+        assert!(!exp.methods.contains_key("gen"));
+        assert!(!exp.methods.contains_key("asyncGen"));
+        assert!(!exp.methods.contains_key("defAsyncGen"));
+        assert_eq!(exp.methods.get("run"), Some(&vec![m_run]));
+        assert_eq!(exp.methods.get("defRun"), Some(&vec![m_def]));
     }
 }

@@ -1,69 +1,286 @@
-//! # erek-ir — the SSA IR
+//! Format-independent Static Single Assignment (SSA) intermediate
+//! representation, CFG & Semi-NCA dominance infrastructure, on-the-fly Braun
+//! SSA constructor ([`ssa_build`]), dominance-tree CSSA register allocator
+//! ([`regalloc`]), and structural/dominance verifier ([`verify`]).
 //!
-//! Format-independent Static Single Assignment intermediate representation
-//! (`design/ir.md`, `design/static-core.md` §4; design rulings in
-//! `design/decisions.md`): identity tables, module/function arenas, the 125-op
-//! taxonomy, the effects table, the type lattice, per-function calling
-//! conventions ([`FrameAbi`], [`FunctionData::dialect`]), first-class lexical
-//! environments ([`EnvBase`]), standalone [`ModuleRecord`]s, iterative Semi-NCA
-//! dominance, and the structural verifier. Lifting (`erek-abc-lift`, container
-//! → IR), optimization (`erek-opt`, IR → IR), and lowering (`erek-abc-lower`,
-//! IR → container) live in separate crates.
+//! `erek-ir` sits at Layer 2 of the `erek` dependency ring with **zero internal
+//! workspace dependencies** (`Cargo.toml` depends solely on `bitflags`,
+//! `hashbrown`, and `thiserror`, with `#![forbid(unsafe_code)]`,
+//! `#![deny(missing_docs)]`, and zero recursion). Layer 1 container codecs
+//! (`erek-abc`, `erek-hbc`, `erek-pkg`) sit independently at Layer 1 with zero
+//! `erek-ir` dependency and are bridged to Layer 2 `erek-ir` by `erek-abc-ir`
+//! and `erek-hbc-ir`, while IR pass and analysis engines (`erek-opt`,
+//! `erek-analysis`, `erek-taint`, `erek-decompile`) build directly on this
+//! crate.
 //!
-//! ## Format independence (structurally enforced)
+//! # Core Architectural Boundary & Format Independence
 //!
-//! The IR describes a **program** — classes, functions, value flow, types,
-//! annotations, module records, debug info — never a serialized **file**.
-//! This crate's `Cargo.toml` declares **no dependency** on `erek-abc-file`,
-//! `erek-abc-isa`, `erek-abc-file-sys`, or `erek-abc-isa-sys`, and never may
-//! (`design/ir.md`):
+//! The IR describes a **program** — classes, functions, SSA value flow, types,
+//! annotations, module records, and source-level debug info — never a
+//! serialized **file**:
 //!
-//! - file-header identity (`version`, `file_type`) stays outside the IR;
-//! - entity identity uses [`FuncId`], [`ClassId`], and [`SymbolTable`], never
-//!   raw 32-bit file offsets;
-//! - strings intern losslessly as [`Sym`]s (valid UTF-8 or raw MUTF-8 bytes);
-//! - literal shapes live as typed [`Const`] trees in [`ConstPool`], never
-//!   raw literal-array table indices;
-//! - annotations merge into a single ordered [`Annotation`] list per site;
-//! - class/reference types carry a module [`ClassId`] ([`StaticTy::Reference`]);
-//! - register counts and accumulator slots do not exist in SSA ([`frame`] and
-//!   [`Dialect`] model the explicit calling convention: dynamic ECMAScript
-//!   `[func][new.target][this]` hidden leading slots vs static ArkTS `H = 0`
-//!   static / `params[0] = this` instance frames);
-//! - exception handlers are structured [`TryRegion`]s with explicit
-//!   [`EdgeKind::Exceptional`] CFG edges.
+//! - Zero `.abc` or `.hbc` header versions, raw 32-bit byte offsets, entity
+//!   pool indices, ULEB128 widths, literal-array table offsets, or
+//!   register-width opcode variants (`ADR-01`).
+//! - Arena-indexed `u32` newtypes ([`FuncId`], [`BlockId`], [`InstId`],
+//!   [`ValueId`], [`ConstId`], [`ClassId`], [`FieldId`], [`ModuleRecordId`],
+//!   [`Sym`]) backed by contiguous append-only `Vec` tables on [`Module`],
+//!   keeping identifiers `Copy`, hashable, and bit-exact deterministic (`N20`).
+//! - Lossless string interning in [`SymbolTable`] (valid UTF-8 in flat
+//!   `Arc`-shared arenas plus raw MUTF-8 / lone-surrogate side storage) and
+//!   flat [`ConstId`]-linked literal shapes in [`ConstPool`].
+//! - Zero container annotation strings anywhere in `erek-ir` (mechanically
+//!   enforced by `tests/ir_neutrality_gate.rs`): calling-convention slots live
+//!   on [`FunctionData::frame_abi`], execution dialect on
+//!   [`FunctionData::dialect`], semantic entity roles on [`ClassData::role`]
+//!   and [`FunctionData::role`], and module linkage on [`ModuleRecord`].
 //!
-//! ## The taint-analysis contract (T1–T10)
+//! ## `Module` & Arena Layout
 //!
-//! - **T1** — arena ids ([`id`]) are stable across pass pipelines;
-//!   [`SymbolTable`]/[`ConstPool`] are append-only.
-//! - **T2** — named/index/dynamic property access are distinct ops
+//! | Arena / Table | Purpose |
+//! | :--- | :--- |
+//! | [`SymbolTable`] (`module.sym`) | Flat-arena (`Arc`-backed `text` + `offs` + sorted `cold` raw-MUTF-8 side table) string interner ([`Sym`]) with droppable `HashTable<u32>` deduplication index ([`SymbolTable::drop_index`]) and `< u32::MAX` bounds (`ADR-09`, `ADR-23`) |
+//! | [`ConstPool`] (`module.consts`) | `HashTable<u32>`-indexed flat constant arena ([`ConstPool::drop_index`], zero duplicate key clones) covering scalars, `Int64`/`UInt64`, `ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`, `LiteralBufferRef`, and `MethodRef`, paired with cycle-safe iterative `MethodRef` walkers and whole-pool memoized [`consts::ConstMethodIndex`] (`ADR-17`, `ADR-18`, `ADR-23`) |
+//! | `classes: Vec<`[`ClassData`]`>` | Classes, interfaces, enums, array descriptors, and synthetic carriers with [`ClassRole`] (`Normal`, `Global`, `ModuleRecord`, `Metadata`), [`SourceLang`] (`EcmaScript`, `TypeScript`, `ArkTS`), [`Modifiers`], `super_class`, `interfaces`, `fields` ([`FieldData`]), `methods`, `annotations`, optional `module_record`, and `scope_names` |
+//! | `module_records: Vec<`[`ModuleRecord`]`>` | Frontend-neutral module units ([`ModuleRecordKind`]: `Esm(`[`EsModule`]`)`, `Cjs { module_id }`, `Metro { module_id }`) with optional `owner_class: Option<ClassId>` and `entry_func: Option<FuncId>` (`ADR-26`) |
+//! | `functions: Vec<`[`FunctionData`]`>` | Functions with per-function [`Dialect`], frontend-populated [`FrameAbi`] (`slots`, `has_extra_argc`, `explicit`), [`FuncRole`] (`Normal`, `ModuleInit`, `ClassStaticInit`, `SyntheticHarness`), [`FunctionKind`], [`Signature`], `params`, `frame_init_consts`, `blocks`, `try_regions`, `annotations`, and [`DebugData`] |
+//! | `blocks: Vec<`[`Block`]`>` | Basic blocks holding `preds: Vec<`[`Edge`]`>` ([`EdgeKind::Normal`], [`EdgeKind::Exceptional`]) and ordered `insts: Vec<InstId>` (leading [`Op::Phi`] prefix + body + trailing terminator) |
+//! | `insts: Vec<`[`Inst`]`>` | Instructions (`op: Op`, `result: Option<ValueId>`, `block: BlockId`, `loc: Option<`[`Loc`]`>`) |
+//! | `values: Vec<`[`Value`]`>` | SSA values (`def: `[`ValueDef`] — `Inst(InstId)`, `Param(u16)`, `ExceptionParam(BlockId)`, `Const(ConstId)` — and `ty: `[`Ty`]) |
+//!
+//! # `Op` Taxonomy (`125` Variants), Effects & Orthogonal Static Typed IR
+//!
+//! ## Closed `125`-Variant `Op` Enum ([`op`], `size_of::<Op>() <= 40` B)
+//!
+//! [`Op`] collapses register-width and call-arity bytecode encodings into `125`
+//! orthogonal semantic operations:
+//!
+//! 1. **Dynamic ECMAScript (`97` variants)**:
+//!    - Canonical left-to-right arithmetic/bitwise [`Op::BinaryOp`]
+//!      (`{ op, lhs, rhs }`), [`Op::UnaryOp`], [`Op::Compare`]
+//!      (`{ op, lhs, rhs }`), [`Op::Mov`], and [`Op::LoadConst`];
+//!    - Distinct allocation sites ([`Op::AllocObject`], [`Op::AllocArray`],
+//!      [`Op::AllocRegExp`], [`Op::AllocClosure`]);
+//!    - Named, integer-indexed, and computed-key property, own-property
+//!      ([`OwnStoreKind`]), super ([`SuperKey`]), and private-slot accesses,
+//!      plus iterator protocol ops;
+//!    - First-class lexical, global, and module bindings via [`EnvBase`]
+//!      (`Current` or explicit SSA `Value(ValueId)`), [`Op::LoadModuleVar`],
+//!      [`Op::RequireModule`], and [`Op::DynamicImport`];
+//!    - Unified [`Op::Call`] parameterized by [`CallKind`], [`Op::DefineFunc`]
+//!      with explicit captures, and boxed [`DefineClassData`]
+//!      ([`Op::DefineClass`], [`Op::DefineSendableClass`]);
+//!    - Generator/async suspension ops, TDZ/super guards, [`Op::Phi`], void
+//!      throwing [`Op::Throw`] (followed by terminator [`Op::Unreachable`] on
+//!      unconditional throw paths), and the five block terminators
+//!      ([`Op::is_terminator`]: [`Op::Branch`], [`Op::CondBranch`],
+//!      [`Op::Switch`]`(Box<`[`SwitchData`]`>)`, [`Op::Return`], and
+//!      [`Op::Unreachable`]).
+//! 2. **Orthogonal [`Dialect::StaticArkTS`] Typed Operations (`28` variants)**:
+//!    Dynamic JS operators carry `ToPrimitive` / `valueOf` / `Proxy` side
+//!    effects and are **never** overloaded with static fixed-width semantics.
+//!    Under [`Dialect::StaticArkTS`]:
+//!    - **Typed scalar compute & conversions**: [`Op::StaticUnary`]
+//!      ([`StaticUnOp`]: `Neg`, `BitNot`, `FNeg` over [`StaticScalarTy`]),
+//!      [`Op::StaticBinary`] ([`StaticBinOp`]: `Add`, `Sub`, `Mul`, `Div`,
+//!      `UDiv`, `Rem`, `URem`, `Shl`, `Shr`, `Ashr`, `BitAnd`, `BitOr`,
+//!      `BitXor`, `Cmp`, `UCmp`, `FCmpg`, `FCmpl`), [`Op::StaticCompare`]
+//!      ([`StaticCmpOp`]: `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge` over
+//!      [`StaticCmpTy`]), and [`Op::StaticCast`];
+//!    - **OOP type checks & heap allocation**: [`Op::CheckCast`]
+//!      (`{ val, target, non_null }`), [`Op::StaticInstanceOf`],
+//!      [`Op::LoadType`], [`Op::NewObject`] (combined `initobj*` bytecodes
+//!      decompose deterministically at lift into `obj = NewObject { class }`
+//!      followed by `CallStatic { callee: ctor, args: [obj, ...] }`),
+//!      [`Op::NewArray`], and [`Op::ArrayLen`];
+//!    - **Typed field & array memory**: [`Op::LoadField`], [`Op::StoreField`],
+//!      [`Op::LoadStaticField`], [`Op::StoreStaticField`], [`Op::LoadElem`],
+//!      and [`Op::StoreElem`] ([`StaticElemTy`]);
+//!    - **Static/virtual dispatch, `ets.*` dynamic-name & stackless async**:
+//!      [`Op::CallStatic`], [`Op::CallVirt`], [`Op::EtsLoadByName`],
+//!      [`Op::EtsStoreByName`], [`Op::EtsCallByName`], [`Op::EtsNullCheck`],
+//!      [`Op::EtsEquals`], [`Op::EtsTypeOf`], [`Op::EtsIsTrue`],
+//!      [`Op::EtsNullValue`], [`Op::EtsIsNullValue`], and [`Op::EtsAsyncOp`]
+//!      ([`EtsAsyncKind`]: `Await`, `Dispatch`, `Unpack`, `Resolve`, `Reject`).
+//!
+//! All consumers inspect and mutate instructions through exhaustive
+//! single-point visitors and queries on [`Op`] (`for_each_operand[_mut]`,
+//! `for_each_{const_id,func_id,class_id,field_ref,sym,block_target}[_mut]`,
+//! `effects`, `effects_in`, `has_result`, `is_terminator`, `arity`,
+//! `coroutine_object`, `coroutine_payload`, `coroutine_transfer`,
+//! `async_settlement`) and zero-allocation Floyd cycle-safe carrier peeling in
+//! [`query`] ([`query::CarrierPolicy`], [`query::peel_value`], [`peel_movs`]).
+//!
+//! ## Two-Tier Effects & First-Use `<cctor>` Class Initialization Soundness ([`effects`])
+//!
+//! - **Untyped baseline ([`Op::effects`])**: sound over-approximation across
+//!   [`MemClasses`], [`effects::AllocKind`], `may_throw`, and
+//!   [`effects::CallEffect`]. In dynamic JS, only unconditionally coercion-free
+//!   ops (`UnOp::{LogicalNot, IsTrue, IsFalse, JumpEqz, JumpNez, TypeOf, Void}`,
+//!   `CmpOp::{StrictEq, StrictNotEq}`) return [`Effects::PURE`] without type
+//!   knowledge; coercing arithmetic/relational/`in`/`instanceof` ops report
+//!   `HEAP` (+ `PROTOTYPE`), `may_throw: true`, and
+//!   [`effects::CallEffect::UnknownCallee`]. Under [`Dialect::StaticArkTS`],
+//!   integer `Div`/`UDiv`/`Rem`/`URem` carry `may_throw: true`
+//!   (`ArithmeticError` on zero divisor) while all other static scalar/compare/
+//!   cast/`LoadType`/`StaticInstanceOf`/`EtsEquals`/`EtsTypeOf`/`EtsIsTrue`/
+//!   `EtsNullValue`/`EtsIsNullValue` ops are [`Effects::PURE`]; `ArrayLen`,
+//!   `LoadField`, and `LoadElem` read `HEAP` + `may_throw`; `StoreField` and
+//!   `StoreElem` read+write `HEAP` + `may_throw`; `NewArray` allocates
+//!   `AllocKind::Array` + `may_throw`; `CheckCast` and `EtsNullCheck` carry
+//!   `may_throw`.
+//! - **Context-sensitive refinement ([`Op::effects_in`])**: refines dynamic
+//!   `UnaryOp`, `BinaryOp`, and `Compare` (and static integer
+//!   `Div`/`UDiv`/`Rem`/`URem` with proven non-zero constant divisors) back to
+//!   [`Effects::PURE`] whenever operand [`Value::ty`] or [`ConstPool`]
+//!   definitions prove coercion-free, non-throwing execution;
+//!   [`Effects::is_removable_if_unused`] drives dead-code elimination.
+//! - **First-use `<cctor>` class initialization soundness**: in `static_core`,
+//!   `newobj`, `ldstatic*`, and `ststatic*` invoke the target class's `<cctor>`
+//!   static initializer on first use. Both [`Op::effects`] and
+//!   [`Op::effects_in`] model [`Op::NewObject`], [`Op::LoadStaticField`], and
+//!   [`Op::StoreStaticField`] conservatively with
+//!   `may_call: CallEffect::UnknownCallee`, `reads: MemClasses::ALL`,
+//!   `writes: MemClasses::ALL`, and `may_throw: true`
+//!   (`allocs: AllocKind::Object` on `NewObject`, `allocs: AllocKind::Unknown`
+//!   on `LoadStaticField` / `StoreStaticField`), matching lazy
+//!   [`Op::LoadModuleVar`] so optimization passes never reorder across
+//!   potential `<cctor>` side effects.
+//!
+//! # Type Lattice ([`ty`]) & Per-Function Calling Convention ([`frame`])
+//!
+//! - **Binding [`Ty`] lattice**: bridges dynamic ECMAScript ([`Ty::Any`],
+//!   [`Ty::DynPrim`], optional [`Ty::Static`] hints) and [`Dialect::StaticArkTS`],
+//!   where [`Value::ty`] carries **binding execution semantics**
+//!   (`Ty::Static(`[`StaticTy`]`)` for `U1`..`F64`/`Void` and
+//!   [`StaticTy::Reference`]`(ClassId)`, or [`Ty::Any`] for `tagged`/`any`).
+//!   Array descriptors (`[I`, `[Lstd/core/String;`, …) resolve to [`ClassData`]
+//!   entries in [`Module::classes`], keeping [`StaticTy`] `Copy` with zero
+//!   recursive wrappers (`N46`). [`Ty::Union`] normalizes via [`Ty::union`] and
+//!   implements `Clone`, `Drop`, `PartialEq`, `Eq`, `Hash`, and `Debug`
+//!   iteratively over explicit heap workstacks. [`ClassData`], [`FieldData`],
+//!   and [`FunctionData`] record [`Modifiers::EXTERNAL`] (foreign SDK /
+//!   `etsstdlib` declarations), [`Modifiers::SYNTHETIC`], and standard OOP
+//!   visibility/inheritance flags.
+//! - **Per-function [`FrameAbi`]**: [`FunctionData::params`] begins with
+//!   `H = frame_abi.slots.implicit_count()` implicit slots followed by declared
+//!   formals at `params[H..]`:
+//!   - [`FrameAbi::DYNAMIC_DEFAULT`] (`H = 3`): `[func][new.target][this]` at
+//!     `params[0..3]`, `has_extra_argc = true` (explicit call-type bitmasks
+//!     decode via [`FrameAbi::from_call_type_bits`]);
+//!   - [`FrameAbi::HERMES_DEFAULT`] (`H = 1`, [`FrameSlots::THIS_ONLY`]):
+//!     `[this]` at `params[0]`, formals at `params[1..]`;
+//!   - [`FrameAbi::for_static_arkts`] ([`Dialect::StaticArkTS`]): `H = 0`
+//!     ([`FrameSlots::NONE`]) on `static` methods and `H = 1`
+//!     ([`FrameSlots::STATIC_INSTANCE`], `params[0] = this`) on instance
+//!     methods and constructors.
+//!
+//! # CFG, Iterative Semi-NCA Dominance & Structural Verifier ([`mod@cfg`], [`verify`])
+//!
+//! - **Linear-memory Semi-NCA dominance ([`cfg::DomTree`], [`cfg::IndexedDom`])**:
+//!   computes iterative Reverse Post-Order (`N10`) + Georgiadis–Tarjan–Werneck
+//!   Semi-NCA immediate dominators via iterative ancestor walks without
+//!   `O(V^2)` bit-matrix dominance (`O(V + E)` CSR predecessor scratch during
+//!   construction, `O(V)` persistent dominator and Euler `(tin, tout)` interval
+//!   tables for `O(1)` dominance and depth queries) across Normal,
+//!   Post-dominator ([`dom::PostDominators`]), and Exception-Augmented CFGs.
+//! - **Dual lexical / throwing [`ExceptionHandlerMap`] & [`cfg::NormalSuccs`]**:
+//!   `ExceptionHandlerMap` serves both lexical `handlers_of` /
+//!   [`augmented_succs`] (for try-range lowering and decompilation) and
+//!   throwing-only `throwing_handlers_of` / [`block_may_throw`] /
+//!   [`cfg::augmented_succs_throwing`] (for dataflow and optimization), while
+//!   [`cfg::NormalSuccs`] returned by [`normal_succs`] stores `<= 2` successor
+//!   targets inline without heap allocation (whereas convenience wrappers
+//!   [`block_succs`] and [`cfg::inst_succs`] materialize `Vec<BlockId>`).
+//! - **First-class [`verify_module`] & [`verify_func`]**: check arena/symbol/
+//!   entity/`ModuleRecord` bounds and owner bijections, iterative acyclic
+//!   `super_class` chains, iterative 3-color [`ConstPool`] acyclicity
+//!   ([`VerifyErrorKind::ConstCycle`]), `Inst.result` ↔ `Op::has_result()`
+//!   agreement, disjoint block/inst ownership, `CallKind` / `EnvBase` /
+//!   `Op::Switch` invariants, `TryRegion` ↔ throwing [`EdgeKind::Exceptional`]
+//!   consistency (`X1`–`X4`), and `O(1)` pre-throw / post-normal-exit split
+//!   augmented SSA dominance (`cfg::SplitValueDom` backed by
+//!   [`cfg::IndexedDom`]; `R2-D1`, `N45`, `N64`). All findings collect into
+//!   [`VerifyReport`] without panicking on malformed IR.
+//!
+//! # Built-In SSA Construction ([`ssa_build`]) & Register Allocation ([`regalloc`])
+//!
+//! - **On-the-fly Braun SSA ([`ssa_build`])**: two-pass monomorphic leader
+//!   partitioning ([`ssa_build::build_raw_cfg`], splitting at jump/fallthrough
+//!   leaders, throwing-relevant `[try_start, try_end)` boundaries, catch
+//!   entries, and pre-write handler-liveness boundaries after throwing
+//!   instructions inside `try`), iterative Braun–Buchwald–Hack–Leiß–Mallon–Zwinkau
+//!   (*CC* 2013) [`ssa_build::SsaBuilder`] with union-find trivial-phi collapse
+//!   and [`ValueDef::ExceptionParam`] catch seeding, worker-local
+//!   [`ssa_build::LocalArenas`] + [`remap::FragmentRemapper`] deterministic
+//!   parallel replay, and post-lift
+//!   [`ssa_build::prune_non_throwing_exceptional_edges`] +
+//!   [`ssa_build::sweep_dead_blocks`].
+//! - **Dominance-tree CSSA register allocation ([`regalloc`])**: Boissinot
+//!   (*CGO* 2009) Conventional SSA isolation, `[u64]`-bitset
+//!   exception-augmented backward liveness, iterative Hack–Grund–Goos (*CC*
+//!   2006) dominance-tree coloring ([`regalloc::DomColorer`]) with zero
+//!   materialized `O(V^2)` interference graph, normal-edge parallel-copy cycle
+//!   decomposition ([`parallel_copy::resolve_parallel_copies`]), **`N21`
+//!   zero-copy exception edges** ([`regalloc::HandlerStorePlan`]),
+//!   [`regalloc::verify_coloring`], and `N43`
+//!   [`regalloc::merge_try_block_ranges`].
+//!
+//! # Taint-Analysis Contract (`T1`–`T10`)
+//!
+//! - **T1** — Arena IDs ([`id`]) are stable across pass pipelines;
+//!   [`SymbolTable`] and [`ConstPool`] are append-only.
+//! - **T2** — Named, index, and dynamic property accesses remain distinct ops
 //!   ([`Op::LoadProp`], [`Op::LoadPropIdx`], [`Op::LoadPropDyn`]).
-//! - **T3** — [`Op::effects`] is the single, mechanically derived source
-//!   of effect truth ([`Effects`]).
-//! - **T4** — one [`Op::Call`] with [`CallKind`] + the call-binding
-//!   table (`design/ir.md`); [`Op::DefineFunc`] carries explicit [`EnvBase`]
-//!   and captures; `params` follow the callee's [`FrameAbi`] / [`FrameSlots`]
-//!   (see [`frame`]).
-//! - **T5** — [`EdgeKind::Exceptional`] edges are first-class CFG edges;
-//!   [`ValueDef::ExceptionParam`] is a real SSA value defined by the
+//! - **T3** — [`Op::effects`] / [`Op::effects_in`] are the single mechanically
+//!   derived source of effect truth ([`Effects`]).
+//! - **T4** — Unified [`Op::Call`] + [`CallKind`] call-binding table;
+//!   [`Op::DefineFunc`] carries explicit [`EnvBase`] and captures; `params`
+//!   follow [`FunctionData::frame_abi`].
+//! - **T5** — [`EdgeKind::Exceptional`] edges are first-class CFG edges and
+//!   [`ValueDef::ExceptionParam`] is a real SSA value defined by exception
 //!   dispatch.
-//! - **T6** — [`FunctionData::is_external`] + [`Sym`] keys for summary
-//!   attachment.
-//! - **T7** — allocation sites are distinct ops ([`Op::AllocObject`],
+//! - **T6** — [`FunctionData::is_external`] + [`Sym`] keys provide external
+//!   summary attachment points.
+//! - **T7** — Allocation sites are distinct ops ([`Op::AllocObject`],
 //!   [`Op::AllocArray`], [`Op::AllocClosure`], [`Op::AllocRegExp`],
-//!   [`Op::CreateGenerator`]); the instruction id is the site identity.
+//!   [`Op::CreateGenerator`], [`Op::NewObject`], [`Op::NewArray`]); [`InstId`]
+//!   is the allocation-site identity.
 //! - **T8** — [`Inst::loc`] is propagated or dropped, never fabricated.
-//! - **T9** — every name is a [`Sym`]; entities are referenced by id,
+//! - **T9** — Every name is a [`Sym`]; entities are referenced by arena ID,
 //!   never by file offset.
-//! - **T10** — params/return/exception wiring follows the call-binding
-//!   table (`design/ir.md`) per [`CallKind`] and [`FrameAbi`].
+//! - **T10** — Parameter, return, and exception wiring follows the
+//!   [`CallKind`] × [`FrameAbi`] call-binding contract.
 //!
-//! ## Library rule
+//! # Quick Start
 //!
-//! No panics on data: every lookup returns `Option`, every fallible
-//! finding is collected into [`VerifyReport`]; error types derive
-//! `thiserror::Error`.
+//! ```
+//! use erek_ir::regalloc::{ColorConfig, DomColorer, verify_coloring};
+//! use erek_ir::{
+//!     BinOp, Dialect, FrameAbi, FuncBuilder, FunctionKind, Module, Op, Ty, verify_module,
+//! };
+//!
+//! let mut module = Module::new();
+//! let fname = module.sym.intern("add");
+//! let mut b = FuncBuilder::new(
+//!     &mut module,
+//!     fname,
+//!     FunctionKind::Function,
+//!     Dialect::DynamicEcma,
+//!     FrameAbi::DYNAMIC_DEFAULT,
+//!     &[Ty::Any, Ty::Any, Ty::Any, Ty::Any, Ty::Any],
+//! );
+//! let lhs = b.param(3).expect("formal a");
+//! let rhs = b.param(4).expect("formal b");
+//! let sum = b.emit_val(Op::BinaryOp { op: BinOp::Add, lhs, rhs }, Ty::Any);
+//! b.ret(Some(sum));
+//! let fid = b.finish();
+//!
+//! assert!(verify_module(&module).is_ok());
+//! let cfg = ColorConfig::register_vm(0, 65_536);
+//! let colored = DomColorer::allocate(&module, fid, &cfg).expect("register allocation");
+//! assert_eq!(verify_coloring(&module, fid, &colored, &cfg), Ok(()));
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -94,19 +311,9 @@ pub mod verify;
 
 pub use build::FuncBuilder;
 
-pub use cfg::{
-    DomTree, Dominators, ExceptionHandlerMap, IndexedDom, NormalSuccs, PostDominators,
-    augmented_succs, augmented_succs_throwing, augmented_succs_with_map, back_edges,
-    back_edges_in_blocks, block_may_throw, block_succs, compute_rpo, compute_rpo_with, inst_succs,
-    natural_loop, normal_succs, reachable_blocks, reachable_from,
-};
-pub use collections::{
-    BitSet, BitSetOnesIter, DeltaScratch, DetBuildHasher, DetHashMap, DetHashSet, DetIntHasher,
-    HybridBitSet, HybridBitSetIter, WordAcc, det_hash, det_hash_map_with_capacity,
-    det_hash_set_with_capacity,
-};
-pub use consts::{Const, ConstPool, ConstPoolOverflow, LitMethodKind, TypedArrayTag};
-pub use effects::{AllocKind, CallEffect, Effects, MemClasses};
+pub use cfg::{ExceptionHandlerMap, augmented_succs, block_may_throw, block_succs, normal_succs};
+pub use consts::{Const, ConstPool, LitMethodKind, TypedArrayTag};
+pub use effects::{Effects, MemClasses};
 pub use frame::{FrameAbi, FrameSlots, this_param_index};
 pub use function::{
     Block, Catch, ColumnEntry, DebugData, Edge, EdgeKind, FunctionData, Inst, LineEntry, Loc,
@@ -119,22 +326,14 @@ pub use module::{
     Signature, SourceLang,
 };
 pub use op::{
-    Arity, AsyncSettlement, BinOp, CallKind, CmpOp, CoroutinePayloadKind, DefineClassData, EnvBase,
-    EtsAsyncKind, LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode,
-    StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp, SuperCheck,
-    SuperKey, SwitchData, UnOp,
+    BinOp, CallKind, CmpOp, DefineClassData, EnvBase, EtsAsyncKind, LexEnvKind, MemberAttrs,
+    ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode, StaticBinOp, StaticCmpOp, StaticCmpTy,
+    StaticElemTy, StaticScalarTy, StaticUnOp, SuperCheck, SuperKey, SwitchData, UnOp,
 };
-pub use parallel_copy::{CopyResolveError, resolve_parallel_copies};
-pub use query::{
-    const_id_of, const_str, const_string_sym, peel_closure_func, peel_movs,
-    peel_movs_and_check_casts, peel_movs_and_hole_checks,
-};
-pub use remap::{FragmentRemapper, IdRemapper, modules_structurally_eq, remap_module_body};
+pub use query::peel_movs;
+pub use remap::{IdRemapper, modules_structurally_eq};
 pub use scc::tarjan_scc;
-pub use symbol::{SymbolTable, SymbolTableOverflow};
+pub use symbol::SymbolTable;
 pub use ty::{DynPrim, StaticTy, Ty};
 pub use usedef::UseDefChains;
-pub use verify::{
-    VerifyError, VerifyErrorKind, VerifyReport, VerifyWarning, VerifyWarningKind, verify_func,
-    verify_module,
-};
+pub use verify::{VerifyErrorKind, VerifyReport, verify_func, verify_module};

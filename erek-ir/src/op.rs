@@ -1,20 +1,42 @@
-//! The 125-variant semantic op taxonomy (`design/ir.md`, `design/static-core.md` §4,
-//! `ADR-26` `#107`, `#65`).
+//! The closed `125`-variant frontend-neutral semantic op taxonomy (`97` dynamic
+//! ECMAScript ops + `28` orthogonal [`crate::Dialect::StaticArkTS`] typed
+//! compute, OOP, field/array memory, static/virtual call, `ets.*`, and
+//! stackless async ops; `ADR-26` `#107`, `#65`).
 //!
-//! [`Op`] is a *closed* enum of frontend-neutral semantic variants — zero
-//! bytecode width or encoding concepts: width variants, typed/dynamic twins,
-//! stack vs. SSA lexical environments ([`EnvBase`]), module loaders,
-//! [`Op::Switch`], the dynamic call family, and orthogonal static typed
-//! compute/OOP/coroutine operations ([`StaticUnary`](Op::StaticUnary),
-//! [`StaticBinary`](Op::StaticBinary), [`LoadField`](Op::LoadField),
-//! [`CallVirt`](Op::CallVirt), …) all fold into this set at lift; encoding
-//! selection is a lowering concern.
+//! [`Op`] (`size_of::<Op>() <= 40` bytes) contains zero bytecode register-width
+//! or call-arity encoding variants:
+//! - **Dynamic ECMAScript (`97` variants)**: canonical left-to-right
+//!   `BinaryOp { op, lhs, rhs }`, `UnaryOp`, `Compare { op, lhs, rhs }`, `Mov`,
+//!   `LoadConst`, distinct allocation sites (`AllocObject`, `AllocArray`,
+//!   `AllocRegExp`, `AllocClosure`), named/index/dynamic property, own-property,
+//!   super, and private accesses, iterators, first-class lexical/global/module
+//!   bindings via [`EnvBase`] (`Current` or SSA `Value(ValueId)`),
+//!   `LoadModuleVar`, `RequireModule`, `DynamicImport`, [`Op::Call`] with
+//!   [`CallKind`], `DefineFunc`, boxed [`DefineClassData`] (`DefineClass`,
+//!   `DefineSendableClass`), generator/async suspension ops, TDZ/super guards,
+//!   [`Op::Phi`], void throwing [`Op::Throw`] (followed by terminator
+//!   [`Op::Unreachable`] on unconditional throw paths), and the five block
+//!   terminators ([`Op::is_terminator`]: `Branch`, `CondBranch`,
+//!   `Switch(Box<SwitchData>)`, `Return`, and `Unreachable`).
+//! - **Orthogonal [`crate::Dialect::StaticArkTS`] (`28` variants)**: dynamic
+//!   JS operators carry `valueOf` / `Proxy` coercion side effects and are
+//!   **never** overloaded with fixed-width static semantics. Static programs
+//!   use dedicated typed scalar ops (`StaticUnary`, `StaticBinary`,
+//!   `StaticCompare`, `StaticCast`), OOP type/allocation ops (`CheckCast`,
+//!   `StaticInstanceOf`, `LoadType`, `NewObject`, `NewArray`, `ArrayLen`),
+//!   typed field/element memory ops (`LoadField`, `StoreField`,
+//!   `LoadStaticField`, `StoreStaticField`, `LoadElem`, `StoreElem`),
+//!   direct/virtual dispatch (`CallStatic`, `CallVirt`), and `ets.*` runtime /
+//!   stackless async ops (`EtsLoadByName`, `EtsStoreByName`, `EtsCallByName`,
+//!   `EtsNullCheck`, `EtsEquals`, `EtsTypeOf`, `EtsIsTrue`, `EtsNullValue`,
+//!   `EtsIsNullValue`, `EtsAsyncOp`).
 //!
-//! Every consumer (passes, verifier, analyses) compiles against ONLY the
-//! single-point interfaces [`Op::operands`], [`Op::for_each_operand`],
-//! [`Op::has_operand`], [`Op::operands_mut`], [`Op::for_each_block_target`],
-//! [`Op::has_result`], and [`Op::is_terminator`] — never against a
-//! hand-maintained variant list, so variant lists cannot drift.
+//! Every consumer (passes, verifier, analyses, lowerers) compiles against the
+//! exhaustive single-point visitors and queries (`Op::for_each_operand[_mut]`,
+//! `Op::for_each_{const_id,func_id,class_id,field_ref,sym,block_target}[_mut]`,
+//! `Op::effects`, `Op::effects_in`, `Op::has_result`, `Op::is_terminator`,
+//! `Op::arity`, `Op::{coroutine_object, coroutine_payload, coroutine_transfer, async_settlement}`)
+//! rather than hand-maintained opcode subsets.
 
 mod display;
 mod static_ops;
@@ -82,9 +104,10 @@ pub struct DefineClassData {
     pub count: u16,
 }
 
-/// Binary arithmetic/bitwise operator kind. Typed twins
-/// (`add_i32` vs `add_f64`) are `BinaryOp::Add` plus the result value's
-/// [`Ty`], not two ops.
+/// Dynamic ECMAScript binary arithmetic/bitwise operator kind for
+/// [`Op::BinaryOp`]. Fixed-width static arithmetic under
+/// [`crate::Dialect::StaticArkTS`] uses [`Op::StaticBinary`] with
+/// [`StaticBinOp`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     /// `+`.
@@ -326,8 +349,8 @@ pub enum OwnStoreKind {
     DefineProperty,
 }
 
-/// Call kind — the call-binding table (`design/ir.md`,
-/// [`crate::frame::FrameSlots`], where `H = slots.implicit_count()` is the
+/// Call kind — the call-binding table ([`crate::frame::FrameSlots`], where
+/// `H = slots.implicit_count()` is the
 /// callee's leading implicit slot count — `H = 3` under
 /// [`crate::Dialect::DynamicEcma`] `0xF` default, `H = 0` on
 /// [`crate::Dialect::StaticArkTS`] `static` methods, `H = 1` on
@@ -404,7 +427,7 @@ pub enum PropKey {
     /// A statically known property name.
     Name(Sym),
     /// An integer index operand (constant-index detection is a def-chain
-    /// query for the analysis layer — `design/ir.md`).
+    /// query for the analysis layer).
     Index(ValueId),
     /// A computed key operand.
     Dynamic(ValueId),
@@ -549,8 +572,8 @@ pub enum Op {
     /// Allocate an array (T7). `shape: None` is the empty array
     /// (`createemptyarray`); `Some(shape)` is an array with a literal
     /// shape (`createarraywithbuffer` — the literal array as a pooled
-    /// shape). The object/array tag is OPCODE-carried (`design/decisions.md`
-    /// N59): it is not recoverable from the flat literal-buffer content, so
+    /// shape). The object/array tag is OPCODE-carried (`N59`): it is not
+    /// recoverable from the flat literal-buffer content, so
     /// it must come from the op, mirroring [`Op::AllocObject`]'s treatment.
     AllocArray {
         /// The array-literal shape constant, when present.
@@ -584,8 +607,7 @@ pub enum Op {
         /// The stored value.
         value: ValueId,
     },
-    /// Integer-indexed element access: `object[index]` (single op —
-    /// `design/ir.md`).
+    /// Integer-indexed element access: `object[index]` (`T2`).
     LoadPropIdx {
         /// The receiver object.
         object: ValueId,
@@ -621,8 +643,7 @@ pub enum Op {
     /// property (vendor `stownbyname`(+withnameset)/`definefieldbyname`/
     /// `definepropertybyname`) — CreateDataProperty/DefineField
     /// semantics: NO setters, NO prototype-chain walk, unlike
-    /// [`Op::StoreProp`] (`design/decisions.md` N60; lowers to the
-    /// `stownby*` family).
+    /// [`Op::StoreProp`] (`N60`; lowers to the `stownby*` family).
     StoreOwnPropName {
         /// The receiver object.
         object: ValueId,
@@ -634,8 +655,7 @@ pub enum Op {
         kind: OwnStoreKind,
     },
     /// Computed-key own-property store (vendor
-    /// `stownbyvalue`(+withnameset)/`callruntime.definefieldbyvalue`;
-    /// `design/decisions.md` N60).
+    /// `stownbyvalue`(+withnameset)/`callruntime.definefieldbyvalue`; `N60`).
     StoreOwnPropDyn {
         /// The receiver object.
         object: ValueId,
@@ -648,7 +668,7 @@ pub enum Op {
     },
     /// Integer-indexed own-property store (vendor
     /// `stownbyindex`/`wide.stownbyindex`/
-    /// `callruntime.definefieldbyindex`; `design/decisions.md` N60).
+    /// `callruntime.definefieldbyindex`; `N60`).
     StoreOwnPropIdx {
         /// The receiver object.
         object: ValueId,
@@ -866,8 +886,7 @@ pub enum Op {
     /// side-effect-free: the vendored slow paths of both source forms
     /// (`ldglobalvar`, `tryldglobalbyname`) run `GetProperty` on the
     /// global's prototype chain — global getters are called and the
-    /// calls are abrupt-checked (see [`Op::effects`],
-    /// `design/decisions.md` N48/N50).
+    /// calls are abrupt-checked (see [`Op::effects`], `N48`/`N50`).
     TryGetGlobal {
         /// The global's name.
         name: Sym,
@@ -892,7 +911,7 @@ pub enum Op {
     /// (stlet-/stclass-/stconstto-globalrecord, interpreter-inl.cpp
     /// :6260-6345, all `SlowRuntimeStub::StGlobalRecord`) lifts here too:
     /// stconst→`is_const: true`, stlet/stclass→`false`
-    /// (`design/decisions.md` N72: folding this into `StoreGlobal` would
+    /// (`N72`: folding this into `StoreGlobal` would
     /// turn a top-level `let Array` into `globalThis.Array = undefined`,
     /// clobbering the builtin).
     StoreGlobalRecord {
@@ -906,8 +925,7 @@ pub enum Op {
     },
     /// Store a global by name, TOLERANT of absence (vendor
     /// `trystglobalbyname`): no ReferenceError when the global does not
-    /// exist — unlike the throwing [`Op::StoreGlobal`]
-    /// (`design/decisions.md` N61).
+    /// exist — unlike the throwing [`Op::StoreGlobal`] (`N61`).
     TryStoreGlobal {
         /// The global's name.
         name: Sym,
@@ -949,7 +967,7 @@ pub enum Op {
 
     // ── Calls / definitions ────────────────────────────────────────────
     /// A call (`T4`; one semantic op for the whole `callthis`/`callshort`/
-    /// `callrange` family). Binding per [`CallKind`] (`design/ir.md`).
+    /// `callrange` family). Binding per [`CallKind`].
     Call {
         /// The callee.
         callee: ValueId,
@@ -981,7 +999,7 @@ pub enum Op {
     /// `callruntime.definesendableclass imm1:u16, method_id,
     /// literalarray_id, imm2:u16, v:in:top` (`isa.yaml:861-866`).
     ///
-    /// Distinct from [`Op::DefineClass`] (`design/decisions.md` N53): the
+    /// Distinct from [`Op::DefineClass`] (`N53`): the
     /// vendor runtime builds the class through
     /// `SlowRuntimeStub::CreateSharedClass`, NOT `CreateClassWithBuffer`,
     /// so lowering must preserve the sendable opcode identity.
@@ -1222,7 +1240,7 @@ pub enum Op {
     LoadSuper {
         /// The property key.
         key: SuperKey,
-        /// The `thisValue` of the super reference (`design/decisions.md` N74:
+        /// The `thisValue` of the super reference (`N74`:
         /// `ldsuperbyvalue imm, v` carries it in `v` while the key is in `acc`,
         /// and `ldsuperbyname imm, string_id` also supplies an explicit
         /// `this_value` from `acc` per `isa.yaml` `acc: inout:top`).
@@ -1234,7 +1252,7 @@ pub enum Op {
         key: SuperKey,
         /// The `thisValue` of the super reference (vendor
         /// `stsuperbyvalue imm, v1, v2`: `v1 = this`, `v2 = key`, `acc =
-        /// value` — `design/decisions.md` N74).
+        /// value` — `N74`).
         this_value: ValueId,
         /// The stored value.
         value: ValueId,
@@ -1482,9 +1500,8 @@ pub enum Op {
         /// The return value.
         value: Option<ValueId>,
     },
-    /// SSA phi: one entry per incoming edge (`design/ir.md` — entries
-    /// reference `(Edge, ValueId)`; the value flows from the edge's source
-    /// block).
+    /// SSA phi: one entry per incoming edge (entries reference
+    /// `(Edge, ValueId)`; the value flows from the edge's source block).
     Phi {
         /// `(incoming edge, value)` pairs.
         entries: Vec<(Edge, ValueId)>,

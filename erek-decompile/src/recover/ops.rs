@@ -3092,25 +3092,14 @@ impl<'a> Recover<'a> {
 
     /// `AllocClosure`: pair with the `DefineFunc` def (through `Mov`s).
     fn push_closure_of_steps(&self, func: ValueId, steps: &mut Vec<RecStep>, vals: &mut Vec<Expr>) {
-        let mut cur = func;
-        for _ in 0..16 {
-            let Some(value) = self.module.value(cur) else {
-                break;
-            };
-            match value.def {
-                ValueDef::Inst(iid) => match self.module.inst(iid).map(|i| i.op.clone()) {
-                    Some(Op::Mov { src }) => {
-                        cur = src;
-                        continue;
-                    }
-                    Some(Op::DefineFunc { body, captures, .. }) => {
-                        self.push_closure_node_steps(body, &captures, steps, vals);
-                        return;
-                    }
-                    _ => break,
-                },
-                _ => break,
-            }
+        let root = erek_ir::peel_movs(self.module, func);
+        if let Some(value) = self.module.value(root)
+            && let ValueDef::Inst(iid) = value.def
+            && let Some(inst) = self.module.inst(iid)
+            && let Op::DefineFunc { body, captures, .. } = &inst.op
+        {
+            self.push_closure_node_steps(*body, captures, steps, vals);
+            return;
         }
         steps.push(RecStep::BuildFallback {
             op: "AllocClosure",
@@ -5453,27 +5442,10 @@ fn is_static_subtype_of(
     false
 }
 
-/// Chase `Mov` passthroughs to the underlying definition (bounded).
-pub(crate) fn chase_mov(module: &Module, mut v: ValueId) -> ValueId {
-    for _ in 0..16 {
-        let Some(value) = module.value(v) else {
-            break;
-        };
-        match value.def {
-            ValueDef::Inst(iid) => match module.inst(iid) {
-                Some(inst) => match &inst.op {
-                    Op::Mov { src } => {
-                        v = *src;
-                        continue;
-                    }
-                    _ => break,
-                },
-                None => break,
-            },
-            _ => break,
-        }
-    }
-    v
+/// Chase `Mov` passthroughs to the underlying definition (`O(hops)` time, `O(1)` space, cycle-safe).
+#[inline]
+pub(crate) fn chase_mov(module: &Module, v: ValueId) -> ValueId {
+    erek_ir::peel_movs(module, v)
 }
 
 /// Resolve a value to the constant it loads, if any.

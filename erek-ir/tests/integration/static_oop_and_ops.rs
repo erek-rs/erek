@@ -2,13 +2,15 @@
 //! orthogonal static typed `Op`s, static `Effects`, `(ClassId, FieldId)`
 //! entity remapping, `FuncBuilder` static helpers, and OOP hierarchy verification.
 
+use erek_ir::effects::{AllocKind, CallEffect};
+use erek_ir::query::peel_movs_and_check_casts;
+use erek_ir::remap::{FragmentRemapper, remap_module_body};
 use erek_ir::{
-    AllocKind, CallEffect, ClassData, ClassId, Const, Dialect, Effects, EtsAsyncKind, FieldData,
-    FieldId, FrameAbi, FuncBuilder, FuncId, FunctionData, FunctionKind, IdRemapper, Inst,
-    MemClasses, Modifiers, Module, Op, Signature, SourceLang, StaticBinOp, StaticCmpOp,
-    StaticCmpTy, StaticElemTy, StaticScalarTy, StaticTy, StaticUnOp, Sym, Ty, ValueId,
-    VerifyErrorKind, modules_structurally_eq, peel_movs_and_check_casts, remap_module_body,
-    verify_module,
+    ClassData, ClassId, Const, Dialect, Effects, EtsAsyncKind, FieldData, FieldId, FrameAbi,
+    FuncBuilder, FuncId, FunctionData, FunctionKind, IdRemapper, Inst, MemClasses, Modifiers,
+    Module, Op, Signature, SourceLang, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
+    StaticScalarTy, StaticTy, StaticUnOp, Sym, Ty, ValueId, VerifyErrorKind,
+    modules_structurally_eq, verify_module,
 };
 
 #[test]
@@ -841,7 +843,7 @@ fn valid_static_arkts_oop_hierarchy_and_all_28_builders_verify_cleanly() {
 
     // Identity remap + structural equivalence round-trip across all 28 static ops.
     let mut cloned = m.clone();
-    let mut identity = erek_ir::FragmentRemapper::default();
+    let mut identity = FragmentRemapper::default();
     remap_module_body(&mut cloned, &mut identity);
     assert_eq!(modules_structurally_eq(&m, &cloned), Ok(()));
 }

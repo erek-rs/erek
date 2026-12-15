@@ -4,9 +4,9 @@
 use crate::common::IrTestBuilder;
 #[cfg(feature = "analysis")]
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::consts::Const;
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{ClassRole, FuncRole, FunctionKind, ModuleRecordKind};
-#[cfg(feature = "analysis")]
 use erek_ir::op::Op;
 use erek_ir::verify_module;
 #[cfg(feature = "taint")]
@@ -799,4 +799,482 @@ fn metro_babel_interop_require_default_and_wildcard_peeling_reaches_sinks() {
         "got: {sinks:?}"
     );
     assert!(run_taint(&build(false), &rn_preset()).hits.is_empty());
+}
+
+#[test]
+fn metro_large_array_and_object_literal_method_refs_past_64_constant_cap_are_discovered() {
+    const LITERAL_LEN: u32 = 96; // > 80 (well past the legacy 64-constant cap)
+
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_global, b_global, _) = b.add_func(
+        gcid,
+        "global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+    let (f_target_mod, b_target_mod, _) = b.add_func(
+        gcid,
+        "target_mod",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    b.ret(b_target_mod, None);
+
+    let (f_factory, b_factory, p_factory) = b.add_func(
+        gcid,
+        "large_lit_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    let (f_arr_helper, b_arr_helper, _) = b.add_func(
+        gcid,
+        "arr_tail_helper",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    let (f_obj_helper, b_obj_helper, _) = b.add_func(
+        gcid,
+        "obj_tail_helper",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+
+    // Both tail helpers capture `_$$_REQUIRE` + `_dependencyMap` from `f_factory`
+    // so we verify both class re-homing and `_$$_REQUIRE` rewriting across the
+    // discovered closure subtree.
+    for helper_block in [b_arr_helper, b_obj_helper] {
+        let req_fn = b.get_lex(helper_block, 0, 0);
+        let dep_map = b.get_lex(helper_block, 0, 1);
+        let slot0 = b.load_idx(helper_block, dep_map, 0);
+        let undef = b.const_undef(helper_block);
+        let _ = b.call(helper_block, req_fn, Some(undef), vec![slot0]);
+        b.ret(helper_block, None);
+    }
+
+    {
+        let _ = b.new_lex_env(b_factory, 2);
+        b.put_lex(b_factory, 0, 0, p_factory[2]); // _$$_REQUIRE
+        b.put_lex(b_factory, 0, 1, p_factory[7]); // _dependencyMap
+
+        // 96-element ArrayLiteral: 95 distinct Int32 constants followed by `MethodRef(f_arr_helper)`.
+        let mut arr_items = Vec::with_capacity(LITERAL_LEN as usize);
+        for i in 0..(LITERAL_LEN - 1) {
+            arr_items.push(b.module.consts.intern(Const::Int32(10_000 + i)));
+        }
+        arr_items.push(b.module.consts.intern(Const::method_ref(f_arr_helper)));
+        let arr_shape = b.module.consts.push_array(arr_items);
+        let arr_val = b
+            .emit_val(
+                b_factory,
+                Op::AllocArray {
+                    shape: Some(arr_shape),
+                },
+            )
+            .1;
+        b.store_prop(b_factory, p_factory[6], "table", arr_val);
+
+        // 96-property ObjectLiteral: 96 distinct String keys + 95 distinct Int32 values
+        // followed by `MethodRef(f_obj_helper)` at the last slot.
+        let mut obj_keys = Vec::with_capacity(LITERAL_LEN as usize);
+        let mut obj_vals = Vec::with_capacity(LITERAL_LEN as usize);
+        for i in 0..LITERAL_LEN {
+            let k_sym = b.intern(&format!("prop_{i}"));
+            obj_keys.push(b.module.consts.intern(Const::String(k_sym)));
+            if i + 1 < LITERAL_LEN {
+                obj_vals.push(b.module.consts.intern(Const::Int32(20_000 + i)));
+            } else {
+                obj_vals.push(b.module.consts.intern(Const::method_ref(f_obj_helper)));
+            }
+        }
+        let obj_shape = b.module.consts.push_object(obj_keys, obj_vals);
+        let obj_val = b
+            .emit_val(b_factory, Op::AllocObject { shape: obj_shape })
+            .1;
+        b.store_prop(b_factory, p_factory[6], "handlers", obj_val);
+        b.ret(b_factory, None);
+    }
+
+    {
+        let d_fn = b.get_global(b_global, "__d");
+        let undef = b.const_undef(b_global);
+
+        let c0 = b.define_func(b_global, f_factory, 7);
+        let id0 = b.const_i32(b_global, 0);
+        let dm0 = b.const_u32_array(b_global, &[1]);
+        let vn0 = b.const_str(b_global, "src/large_literals.js");
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0, vn0]);
+
+        let c1 = b.define_func(b_global, f_target_mod, 7);
+        let id1 = b.const_i32(b_global, 1);
+        let dm1 = b.const_u32_array(b_global, &[]);
+        let vn1 = b.const_str(b_global, "src/target.js");
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c1, id1, dm1, vn1]);
+
+        let r_fn = b.get_global(b_global, "__r");
+        let z = b.const_i32(b_global, 0);
+        let _ = b.call(b_global, r_fn, Some(undef), vec![z]);
+        b.ret(b_global, None);
+    }
+
+    assert!(
+        verify_module(&b.module).is_ok(),
+        "pre-recovery IR must verify cleanly"
+    );
+
+    let stats = recover_metro_modules(&mut b.module);
+    assert_eq!(stats.modules_recovered, 2);
+    assert_eq!(
+        stats.functions_rehomed, 4,
+        "both factories and both >80-element literal MethodRef helpers must be re-homed"
+    );
+    assert_eq!(
+        stats.factory_requires_rewritten, 2,
+        "_$$_REQUIRE inside both discovered helpers must be rewritten"
+    );
+    assert_eq!(stats.global_requires_rewritten, 1);
+    assert!(verify_module(&b.module).is_ok());
+
+    let mod0_owner = stats.modules[0].owner_class;
+    assert_eq!(b.module.functions[f_factory.index()].class_id, mod0_owner);
+    assert_eq!(
+        b.module.functions[f_arr_helper.index()].class_id,
+        mod0_owner
+    );
+    assert_eq!(
+        b.module.functions[f_obj_helper.index()].class_id,
+        mod0_owner
+    );
+    let owner_methods = &b.module.classes[mod0_owner.index()].methods;
+    assert!(owner_methods.contains(&f_arr_helper));
+    assert!(owner_methods.contains(&f_obj_helper));
+}
+
+#[test]
+fn metro_alloc_closure_in_earlier_block_does_not_clobber_define_func_explicit_env() {
+    use erek_ir::function::{Block, Edge, EdgeKind, Value, ValueDef};
+    use erek_ir::id::{BlockId, ValueId};
+    use erek_ir::op::{EnvBase, LexEnvKind};
+    use erek_ir::ty::Ty;
+
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_global, b_global, _) = b.add_func(
+        gcid,
+        "global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+    let (f_target_mod, b_target_mod, _) = b.add_func(
+        gcid,
+        "target_mod",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    b.ret(b_target_mod, None);
+
+    let (f_factory, b0, p_factory) = b.add_func(
+        gcid,
+        "diamond_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    let (f_define_child, b_define_child, _) = b.add_func(
+        gcid,
+        "define_func_child",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    let (f_mref_child, b_mref_child, _) = b.add_func(
+        gcid,
+        "method_ref_child",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    let (f_direct_method_child, b_direct_method_child, _) = b.add_func(
+        gcid,
+        "direct_define_method_child",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+
+    // `f_define_child` reads `_$$_REQUIRE` + `_dependencyMap` via `GetEnv(Current, 0)` +
+    // `GetLexVar(Value(c_entry), 0, slot)` against `DefineFunc`'s `EnvBase::Value(explicit_env)`.
+    {
+        let c_entry = b
+            .emit_val(
+                b_define_child,
+                Op::GetEnv {
+                    env: EnvBase::Current,
+                    level: 0,
+                },
+            )
+            .1;
+        let req = b
+            .emit_val(
+                b_define_child,
+                Op::GetLexVar {
+                    env: EnvBase::Value(c_entry),
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            )
+            .1;
+        let dm = b
+            .emit_val(
+                b_define_child,
+                Op::GetLexVar {
+                    env: EnvBase::Value(c_entry),
+                    level: 0,
+                    slot: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            )
+            .1;
+        let slot0 = b.load_idx(b_define_child, dm, 0);
+        let undef = b.const_undef(b_define_child);
+        let _ = b.call(b_define_child, req, Some(undef), vec![slot0]);
+        b.ret(b_define_child, None);
+    }
+
+    // `f_mref_child` is materialized via `c = AllocClosure { func: const_val(MethodRef) }` in `b2`
+    // under `b2`'s `EnvBase::Current` lexical environment, and then attached via
+    // `DefineMethod { func: c }` in `b1` (laid out BEFORE `b2` in `fd.blocks` under an empty outer
+    // `current_chain`). `f_direct_method_child` is materialized directly by `DefineMethod` on a
+    // pooled `Const::MethodRef` after `b1` pushes its own lexical environment.
+    for child_block in [b_mref_child, b_direct_method_child] {
+        let req = b.get_lex(child_block, 0, 0);
+        let dm = b.get_lex(child_block, 0, 1);
+        let slot0 = b.load_idx(child_block, dm, 0);
+        let undef = b.const_undef(child_block);
+        let _ = b.call(child_block, req, Some(undef), vec![slot0]);
+        b.ret(child_block, None);
+    }
+
+    // Add `b1` (sink block laid out BEFORE `b2` in `fd.blocks = [b0, b1, b2]`) and `b2`
+    // (dominator of `b1`, CFG `b0 -> b2 -> b1`).
+    let b1 = BlockId::new(b.module.blocks.len() as u32);
+    b.module.blocks.push(Block {
+        preds: Vec::new(),
+        insts: Vec::new(),
+    });
+    let b2 = BlockId::new(b.module.blocks.len() as u32);
+    b.module.blocks.push(Block {
+        preds: vec![Edge {
+            from: b0,
+            kind: EdgeKind::Normal,
+        }],
+        insts: Vec::new(),
+    });
+    b.module.blocks[b1.index()].preds.push(Edge {
+        from: b2,
+        kind: EdgeKind::Normal,
+    });
+    b.module.functions[f_factory.index()].blocks.push(b1);
+    b.module.functions[f_factory.index()].blocks.push(b2);
+
+    // `b0`: allocate `explicit_env` with `parent: EnvBase::Value(entry_env)` so `current_chain`
+    // stays empty, populate `_$$_REQUIRE` & `_dependencyMap`, and jump to `b2`.
+    let explicit_env = {
+        let entry_env = b
+            .emit_val(
+                b0,
+                Op::GetEnv {
+                    env: EnvBase::Current,
+                    level: 0,
+                },
+            )
+            .1;
+        let e0 = b
+            .emit_val(
+                b0,
+                Op::NewLexEnv {
+                    parent: EnvBase::Value(entry_env),
+                    num_vars: 2,
+                    kind: LexEnvKind::Plain,
+                },
+            )
+            .1;
+        b.emit_void(
+            b0,
+            Op::PutLexVar {
+                env: EnvBase::Value(e0),
+                level: 0,
+                slot: 0,
+                value: p_factory[2],
+                kind: LexEnvKind::Plain,
+            },
+        );
+        b.emit_void(
+            b0,
+            Op::PutLexVar {
+                env: EnvBase::Value(e0),
+                level: 0,
+                slot: 1,
+                value: p_factory[7],
+                kind: LexEnvKind::Plain,
+            },
+        );
+        b.emit_void(b0, Op::Branch { dest: b2 });
+        e0
+    };
+
+    // `b2` (visited AFTER `b1` in `fd.blocks` order, but dominates `b1` in CFG `b0 -> b2 -> b1`):
+    // 1. defines `raw_fn` via `Op::DefineFunc { env: EnvBase::Value(explicit_env), .. }`;
+    // 2. pushes a scoped `EnvBase::Current` lexical env, materializes `mref_clos = AllocClosure`
+    //    from pooled `Const::MethodRef(f_mref_child)`, pops the lexical env (`PopLexEnv`), and
+    //    branches to `b1`.
+    let raw_fn = b
+        .emit_val(
+            b2,
+            Op::DefineFunc {
+                body: f_define_child,
+                env: EnvBase::Value(explicit_env),
+                captures: Vec::new(),
+                length: 0,
+            },
+        )
+        .1;
+    let mref_clos = {
+        let _ = b.new_lex_env(b2, 2);
+        b.put_lex(b2, 0, 0, p_factory[2]);
+        b.put_lex(b2, 0, 1, p_factory[7]);
+        let mref_cid = b.module.consts.intern(Const::method_ref(f_mref_child));
+        let mref_val = ValueId::new(b.module.values.len() as u32);
+        b.module.values.push(Value {
+            def: ValueDef::Const(mref_cid),
+            ty: Ty::Any,
+        });
+        let clos = b.emit_val(b2, Op::AllocClosure { func: mref_val }).1;
+        b.emit_void(b2, Op::PopLexEnv);
+        clos
+    };
+    b.emit_void(b2, Op::Branch { dest: b1 });
+
+    // `b1` (visited BEFORE `b2` in `fd.blocks` order while `current_chain` is empty `[]`!):
+    // - consumes `raw_fn` (`Op::DefineFunc` from `b2`) via `Op::AllocClosure` + `Op::DefineMethod`;
+    // - consumes `mref_clos` (`Op::AllocClosure` of `Const::MethodRef` from `b2`) via
+    //   `Op::DefineMethod` while `b1`'s `current_chain` is still empty `[]` (must NOT peel through
+    //   `mref_clos` and clobber `b2`'s lexical chain!);
+    // - then pushes `b1`'s own `EnvBase::Current` lexical env and directly materializes
+    //   `Const::MethodRef(f_direct_method_child)` via `Op::DefineMethod`.
+    {
+        let wrapped = b.emit_val(b1, Op::AllocClosure { func: raw_fn }).1;
+        let run_sym = b.intern("run");
+        let _ = b.emit_val(
+            b1,
+            Op::DefineMethod {
+                object: p_factory[6],
+                name: run_sym,
+                func: wrapped,
+                length: 0,
+            },
+        );
+        let mref_sym = b.intern("runMethodRef");
+        let _ = b.emit_val(
+            b1,
+            Op::DefineMethod {
+                object: p_factory[6],
+                name: mref_sym,
+                func: mref_clos,
+                length: 0,
+            },
+        );
+        let undef = b.const_undef(b1);
+        let _ = b.call(b1, wrapped, Some(undef), Vec::new());
+
+        let _ = b.new_lex_env(b1, 2);
+        b.put_lex(b1, 0, 0, p_factory[2]);
+        b.put_lex(b1, 0, 1, p_factory[7]);
+        let direct_cid = b
+            .module
+            .consts
+            .intern(Const::method_ref(f_direct_method_child));
+        let direct_val = ValueId::new(b.module.values.len() as u32);
+        b.module.values.push(Value {
+            def: ValueDef::Const(direct_cid),
+            ty: Ty::Any,
+        });
+        let direct_sym = b.intern("directMethod");
+        let _ = b.emit_val(
+            b1,
+            Op::DefineMethod {
+                object: p_factory[6],
+                name: direct_sym,
+                func: direct_val,
+                length: 0,
+            },
+        );
+        b.ret(b1, None);
+    }
+
+    {
+        let d_fn = b.get_global(b_global, "__d");
+        let undef = b.const_undef(b_global);
+
+        let c0 = b.define_func(b_global, f_factory, 7);
+        let id0 = b.const_i32(b_global, 0);
+        let dm0 = b.const_u32_array(b_global, &[9]);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0]);
+
+        let c1 = b.define_func(b_global, f_target_mod, 7);
+        let id1 = b.const_i32(b_global, 9);
+        let dm1 = b.const_u32_array(b_global, &[]);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c1, id1, dm1]);
+
+        let r_fn = b.get_global(b_global, "__r");
+        let z = b.const_i32(b_global, 0);
+        let _ = b.call(b_global, r_fn, Some(undef), vec![z]);
+        b.ret(b_global, None);
+    }
+
+    let pre_vr = verify_module(&b.module);
+    assert!(
+        pre_vr.is_ok(),
+        "pre-recovery IR must verify cleanly: {:?}",
+        pre_vr.errors
+    );
+
+    let stats = recover_metro_modules(&mut b.module);
+    assert_eq!(stats.modules_recovered, 2);
+    assert_eq!(stats.functions_rehomed, 5);
+    assert_eq!(
+        stats.factory_requires_rewritten, 3,
+        "DefineFunc(EnvBase::Value), b2 AllocClosure(MethodRef) -> b1 DefineMethod, and direct b1 DefineMethod(MethodRef) must all rewrite _$$_REQUIRE"
+    );
+    assert_eq!(stats.global_requires_rewritten, 1);
+
+    let post_vr = verify_module(&b.module);
+    assert!(
+        post_vr.is_ok(),
+        "post-recovery IR must verify cleanly: {:?}",
+        post_vr.errors
+    );
 }

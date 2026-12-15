@@ -1,5 +1,5 @@
 //! Orthogonal static typed scalar/comparison/element types and operator kinds
-//! for [`crate::Dialect::StaticArkTS`] (`#65`, `design/static-core.md` §4).
+//! for [`crate::Dialect::StaticArkTS`] (`#65`).
 
 use std::fmt;
 

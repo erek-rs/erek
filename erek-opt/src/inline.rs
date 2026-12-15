@@ -26,14 +26,15 @@
 //!   inline-cache capacities as well as [`InlinePolicy`] instruction caps.
 //! - **Linear call-site pre-indexing & batched substitution**: candidate sites
 //!   and caller IC counts are collected in a single pre-pass per caller, callee
-//!   summaries and `ConstPool` `MethodRef` DAGs are memoized across the module
-//!   (evicting modified callers on splice, `#103`), and call-result
+//!   summaries and `ConstPool` `MethodRef` DAGs
+//!   ([`erek_ir::consts::ConstMethodIndex`]) are memoized across the module
+//!   (evicting modified callers on splice, `#103`, `#148`), and call-result
 //!   replacements + `DebugData` pruning apply in one linear pass per modified
 //!   caller.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
 
+use erek_ir::consts::ConstMethodIndex;
 use erek_ir::{
     BlockId, CallKind, Const, ConstId, Dialect, Edge, EdgeKind, FrameSlots, FuncId, FunctionKind,
     Inst, InstId, Modifiers, Module, ModuleRecordId, Op, PropKey, Ty, UnOp, ValueDef, ValueId,
@@ -196,8 +197,7 @@ struct CalleeSummary {
 /// Module-wide caches shared across one [`inline_module`] run.
 struct InlineCtx {
     undef_cid: Option<ConstId>,
-    empty_funcs: Rc<[FuncId]>,
-    const_method_refs_cache: HashMap<ConstId, Rc<[FuncId]>>,
+    const_method_index: Option<ConstMethodIndex>,
     env_reads_cache: HashMap<FuncId, bool>,
     callee_cache: HashMap<FuncId, CalleeSummary>,
 }
@@ -215,8 +215,7 @@ pub fn inline_module(module: &mut Module, policy: &InlinePolicy) -> InlineReport
     let mut report = InlineReport::default();
     let mut ctx = InlineCtx {
         undef_cid: None,
-        empty_funcs: Rc::from([]),
-        const_method_refs_cache: HashMap::new(),
+        const_method_index: None,
         env_reads_cache: HashMap::new(),
         callee_cache: HashMap::new(),
     };
@@ -496,104 +495,51 @@ fn sync_caller_throwing_exc_preds(module: &mut Module, caller: FuncId) {
     }
 }
 
-/// Resolve `callee_val` through bounded `Mov` chains to
+/// Resolve `callee_val` across [`Op::Mov`] chains (`O(hops)`, zero hop cap,
+/// Floyd cycle-safe via [`erek_ir::peel_movs`]) to
 /// `AllocClosure { func: DefineFunc { body } }`.
 fn resolve_callee(module: &Module, callee_val: ValueId) -> Option<FuncId> {
-    let mut current = callee_val;
-    for _ in 0..16 {
-        let ValueDef::Inst(def) = module.value(current)?.def else {
-            return None;
-        };
-        match &module.inst(def)?.op {
-            Op::Mov { src } => {
-                if *src == current {
-                    return None;
-                }
-                current = *src;
-            }
-            Op::AllocClosure { func } => {
-                let ValueDef::Inst(define_inst) = module.value(*func)?.def else {
-                    return None;
-                };
-                let Op::DefineFunc { body, .. } = &module.inst(define_inst)?.op else {
-                    return None;
-                };
-                return Some(*body);
-            }
-            _ => return None,
-        }
-    }
-    None
+    let current = erek_ir::peel_movs(module, callee_val);
+    let ValueDef::Inst(def) = module.value(current)?.def else {
+        return None;
+    };
+    let Op::AllocClosure { func } = &module.inst(def)?.op else {
+        return None;
+    };
+    let ValueDef::Inst(define_inst) = module.value(*func)?.def else {
+        return None;
+    };
+    let Op::DefineFunc { body, .. } = &module.inst(define_inst)?.op else {
+        return None;
+    };
+    Some(*body)
 }
 
 /// Resolve a closure/template operand of `Op::AllocClosure` or `Op::DefineMethod`
-/// to a target [`FuncId`] if statically determinable.
+/// across [`Op::Mov`] and [`Op::AllocClosure`] chains (`O(hops)`, zero hop cap,
+/// Floyd cycle-safe) to a target [`FuncId`] if statically determinable.
 fn resolve_closure_operand_func(module: &Module, start: ValueId) -> Option<FuncId> {
-    let mut cur = start;
-    for _ in 0..16 {
-        let val = module.value(cur)?;
-        match val.def {
-            ValueDef::Const(cid) => {
-                if let Some(Const::MethodRef { func, .. }) = module.consts.get(cid) {
-                    return Some(*func);
-                }
-                return None;
-            }
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src } | Op::AllocClosure { func: src } => {
-                    if *src == cur {
-                        return None;
-                    }
-                    cur = *src;
-                }
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(cid) => {
-                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid) {
-                        return Some(*func);
-                    }
-                    return None;
-                }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
-}
-
-#[inline]
-const fn is_composite_const(konst: &Const) -> bool {
-    matches!(
-        konst,
-        Const::LiteralBufferRef(_)
-            | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
+    erek_ir::query::peel_closure_func_with_policy(
+        module,
+        start,
+        erek_ir::query::CarrierPolicy::ALLOC_CLOSURE,
     )
 }
 
-fn push_composite_const_children(konst: &Const, out: &mut Vec<ConstId>) {
-    match konst {
-        Const::LiteralBufferRef(inner) => out.push(*inner),
-        Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
-            out.extend_from_slice(items);
-        }
-        Const::ObjectLiteral { keys, values } => {
-            out.extend_from_slice(keys);
-            out.extend_from_slice(values);
-        }
-        _ => {}
-    }
-}
-
-/// Iteratively evaluate and memoize every [`Const::MethodRef`] [`FuncId`]
-/// reachable from `root_cid` (`ArrayLiteral`, `TypedArrayLiteral`,
-/// `ObjectLiteral`, `LiteralBufferRef`) across the module (`#103`).
+/// Append every [`Const::MethodRef`] [`FuncId`] reachable from `root_cid`
+/// (`ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`, `LiteralBufferRef`)
+/// into `out_funcs`, memoizing composite `ConstPool` literal DAGs across the
+/// module via [`ConstMethodIndex`] (`#103`, `#148`).
 ///
-/// Scalar constants return in `O(1)` without touching any hash table or heap
-/// allocation; composite literal DAGs are evaluated once in iterative
-/// post-order (`O(|ConstPool|)` total across the module), with a cycle-safe
-/// fallback for malformed cyclic `ConstPool` inputs.
+/// Out-of-bounds, scalar, and direct [`Const::MethodRef`] constants return in
+/// `O(1)` without building [`ConstMethodIndex`]. Composite literal DAGs lazily
+/// build [`ConstMethodIndex`] (and refresh it when `module.consts.len()` grows)
+/// with output-sensitive complexity: `O(V + E)` (`V = |ConstPool|`, `E` =
+/// composite child-reference edges) on scalars and single-contributor /
+/// `Arc`-shared diamond literal DAGs, plus `O(Σ |set| log F)` set merges (and
+/// slice-equality checks when `!Arc::ptr_eq`) across multi-contributor unions
+/// in `O(V + total_materialized_refs)` storage (with iterative Tarjan SCC cycle
+/// safety for forward or cyclic `ConstPool` edges).
 fn collect_method_refs_from_const(
     module: &Module,
     root_cid: ConstId,
@@ -611,183 +557,17 @@ fn collect_method_refs_from_const(
             }
             return;
         }
-        k if is_composite_const(k) => {}
-        _ => return,
+        k if !k.is_composite() => return,
+        _ => {}
     }
     if !local_seen_consts.insert(root_cid) {
         return;
     }
-    if let Some(cached) = ctx.const_method_refs_cache.get(&root_cid) {
-        out_funcs.extend_from_slice(cached);
-        return;
-    }
-
-    let mut stack: Vec<(ConstId, bool)> = vec![(root_cid, false)];
-    let mut in_progress: HashSet<ConstId> = HashSet::new();
-    let mut cycle_tainted: HashSet<ConstId> = HashSet::new();
-    let mut children_buf: Vec<ConstId> = Vec::new();
-
-    while let Some((cid, expanded)) = stack.pop() {
-        if ctx.const_method_refs_cache.contains_key(&cid) {
-            if expanded {
-                in_progress.remove(&cid);
-            }
-            continue;
-        }
-        if !expanded {
-            if !in_progress.insert(cid) {
-                continue;
-            }
-            stack.push((cid, true));
-            let Some(konst) = module.consts.get(cid) else {
-                continue;
-            };
-            children_buf.clear();
-            push_composite_const_children(konst, &mut children_buf);
-            for &child in children_buf.iter().rev() {
-                if ctx.const_method_refs_cache.contains_key(&child) {
-                    continue;
-                }
-                if in_progress.contains(&child) {
-                    cycle_tainted.insert(cid);
-                    continue;
-                }
-                if module.consts.get(child).is_some_and(is_composite_const) {
-                    stack.push((child, false));
-                }
-            }
-        } else {
-            in_progress.remove(&cid);
-            let Some(konst) = module.consts.get(cid) else {
-                ctx.const_method_refs_cache
-                    .insert(cid, Rc::clone(&ctx.empty_funcs));
-                continue;
-            };
-            children_buf.clear();
-            push_composite_const_children(konst, &mut children_buf);
-
-            let mut tainted = cycle_tainted.contains(&cid);
-            let mut direct_count = 0usize;
-            let mut single_child: Option<(ConstId, Rc<[FuncId]>)> = None;
-            let mut multi_child = false;
-
-            for &child in &children_buf {
-                if in_progress.contains(&child) || cycle_tainted.contains(&child) {
-                    tainted = true;
-                    break;
-                }
-                match module.consts.get(child) {
-                    Some(Const::MethodRef { .. }) => {
-                        direct_count += 1;
-                    }
-                    Some(k) if is_composite_const(k) => {
-                        if let Some(rc) = ctx.const_method_refs_cache.get(&child)
-                            && !rc.is_empty()
-                        {
-                            match &single_child {
-                                None if !multi_child => {
-                                    single_child = Some((child, Rc::clone(rc)));
-                                }
-                                Some((prev_cid, _)) if *prev_cid == child => {}
-                                _ => {
-                                    single_child = None;
-                                    multi_child = true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if tainted {
-                cycle_tainted.insert(cid);
-                continue;
-            }
-
-            let resolved: Rc<[FuncId]> = if direct_count == 0 && !multi_child {
-                single_child.map_or_else(|| Rc::clone(&ctx.empty_funcs), |(_, rc)| rc)
-            } else {
-                let mut funcs: Vec<FuncId> = Vec::new();
-                let mut seen: HashSet<FuncId> = HashSet::new();
-                for &child in &children_buf {
-                    match module.consts.get(child) {
-                        Some(Const::MethodRef { func, .. }) => {
-                            if seen.insert(*func) {
-                                funcs.push(*func);
-                            }
-                        }
-                        Some(k) if is_composite_const(k) => {
-                            if let Some(rc) = ctx.const_method_refs_cache.get(&child) {
-                                for &f in rc.iter() {
-                                    if seen.insert(f) {
-                                        funcs.push(f);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if funcs.is_empty() {
-                    Rc::clone(&ctx.empty_funcs)
-                } else {
-                    Rc::from(funcs)
-                }
-            };
-            ctx.const_method_refs_cache.insert(cid, resolved);
-        }
-    }
-
-    if let Some(cached) = ctx.const_method_refs_cache.get(&root_cid) {
-        out_funcs.extend_from_slice(cached);
-        return;
-    }
-
-    // Defensive fallback for malformed cyclic `ConstPool` graphs: collect all
-    // reachable `MethodRef`s from `root_cid` iteratively with a visited guard.
-    let mut visited: HashSet<ConstId> = HashSet::new();
-    let mut seen_funcs: HashSet<FuncId> = HashSet::new();
-    let mut funcs: Vec<FuncId> = Vec::new();
-    let mut worklist: Vec<ConstId> = vec![root_cid];
-    while let Some(cid) = worklist.pop() {
-        if let Some(cached) = ctx.const_method_refs_cache.get(&cid) {
-            for &f in cached.iter() {
-                if seen_funcs.insert(f) {
-                    funcs.push(f);
-                }
-            }
-            continue;
-        }
-        if !visited.insert(cid) {
-            continue;
-        }
-        let Some(konst) = module.consts.get(cid) else {
-            continue;
-        };
-        match konst {
-            Const::MethodRef { func, .. } => {
-                if seen_funcs.insert(*func) {
-                    funcs.push(*func);
-                }
-            }
-            k if is_composite_const(k) => {
-                children_buf.clear();
-                push_composite_const_children(k, &mut children_buf);
-                for &child in children_buf.iter().rev() {
-                    worklist.push(child);
-                }
-            }
-            _ => {}
-        }
-    }
-    let rc: Rc<[FuncId]> = if funcs.is_empty() {
-        Rc::clone(&ctx.empty_funcs)
-    } else {
-        Rc::from(funcs)
+    let index = match &mut ctx.const_method_index {
+        Some(idx) if idx.pool_len() == module.consts.len() => idx,
+        slot => slot.insert(ConstMethodIndex::build(&module.consts)),
     };
-    out_funcs.extend_from_slice(&rc);
-    ctx.const_method_refs_cache.insert(root_cid, rc);
+    out_funcs.extend_from_slice(index.get(root_cid));
 }
 
 /// Collect all nested [`FuncId`]s referenced directly or via `ConstPool`
@@ -2033,31 +1813,40 @@ mod tests {
 
         let mut ctx = InlineCtx {
             undef_cid: None,
-            empty_funcs: Rc::from([]),
-            const_method_refs_cache: HashMap::new(),
+            const_method_index: None,
             env_reads_cache: HashMap::new(),
             callee_cache: HashMap::new(),
         };
 
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        collect_method_refs_from_const(&module, ConstId::new(9999), &mut ctx, &mut seen, &mut out);
         collect_method_refs_from_const(&module, c_num, &mut ctx, &mut seen, &mut out);
         assert!(out.is_empty());
         assert!(
-            ctx.const_method_refs_cache.is_empty(),
-            "scalar consts must bypass HashMap allocation"
+            ctx.const_method_index.is_none(),
+            "out-of-bounds and scalar consts must not build ConstMethodIndex"
+        );
+
+        let mut seen_direct = HashSet::new();
+        let mut out_direct = Vec::new();
+        collect_method_refs_from_const(&module, mr_a, &mut ctx, &mut seen_direct, &mut out_direct);
+        collect_method_refs_from_const(&module, mr_a, &mut ctx, &mut seen_direct, &mut out_direct);
+        assert_eq!(out_direct, vec![f_a]);
+        assert!(
+            ctx.const_method_index.is_none(),
+            "direct MethodRef consts must not build ConstMethodIndex"
         );
 
         collect_method_refs_from_const(&module, root, &mut ctx, &mut seen, &mut out);
+        collect_method_refs_from_const(&module, root, &mut ctx, &mut seen, &mut out);
         assert_eq!(out, vec![f_a, f_b]);
-        assert_eq!(
-            ctx.const_method_refs_cache.get(&mid).map(|r| r.as_ref()),
-            Some([f_a, f_b].as_slice())
-        );
-        assert_eq!(
-            ctx.const_method_refs_cache.get(&root).map(|r| r.as_ref()),
-            Some([f_a, f_b].as_slice())
-        );
+        let index = ctx
+            .const_method_index
+            .as_ref()
+            .expect("composite const lazily builds ConstMethodIndex");
+        assert_eq!(index.get(mid), &[f_a, f_b]);
+        assert_eq!(index.get(root), &[f_a, f_b]);
 
         // Query cyc0 first, then cyc1: neither may cache an incomplete cycle-cut subset.
         let mut seen_cyc0 = HashSet::new();
@@ -2069,5 +1858,242 @@ mod tests {
         let mut out_cyc1 = Vec::new();
         collect_method_refs_from_const(&module, cyc1, &mut ctx, &mut seen_cyc1, &mut out_cyc1);
         assert_eq!(out_cyc1, vec![f_b]);
+    }
+
+    #[test]
+    fn const_method_index_refreshes_on_pool_growth_and_peels_deep_mov_chains() {
+        use erek_ir::{
+            Block, ClassData, ClassId, ClassRole, EnvBase, FrameAbi, FunctionData, LexEnvKind,
+            Value, verify_module,
+        };
+
+        // (a) Appending a new composite constant after `ctx.const_method_index` is
+        // already populated triggers transparent refresh and discovers its MethodRef.
+        let mut module = Module::new();
+        let f1 = FuncId::new(1);
+        let f2 = FuncId::new(2);
+        let mr1 = module.consts.push(Const::method_ref(f1));
+        let arr1 = module.consts.push(Const::ArrayLiteral(vec![mr1]));
+
+        let mut ctx = InlineCtx {
+            undef_cid: None,
+            const_method_index: None,
+            env_reads_cache: HashMap::new(),
+            callee_cache: HashMap::new(),
+        };
+        let mut seen1 = HashSet::new();
+        let mut out1 = Vec::new();
+        collect_method_refs_from_const(&module, arr1, &mut ctx, &mut seen1, &mut out1);
+        assert_eq!(out1, vec![f1]);
+        assert_eq!(
+            ctx.const_method_index
+                .as_ref()
+                .map(ConstMethodIndex::pool_len),
+            Some(module.consts.len())
+        );
+
+        let initial_pool_len = module.consts.len();
+        let k_sym = module.sym.intern("lateMethod");
+        let k_cid = module.consts.push(Const::String(k_sym));
+        let mr2 = module.consts.push(Const::method_ref(f2));
+        let late_obj = module.consts.push(Const::ObjectLiteral {
+            keys: vec![k_cid, k_cid],
+            values: vec![arr1, mr2],
+        });
+        assert_eq!(
+            ctx.const_method_index
+                .as_ref()
+                .map(ConstMethodIndex::pool_len),
+            Some(initial_pool_len),
+            "index snapshot still reflects pre-append pool_len before next composite query"
+        );
+
+        let mut seen2 = HashSet::new();
+        let mut out2 = Vec::new();
+        collect_method_refs_from_const(&module, late_obj, &mut ctx, &mut seen2, &mut out2);
+        assert_eq!(out2, vec![f1, f2]);
+        assert_eq!(
+            ctx.const_method_index
+                .as_ref()
+                .map(ConstMethodIndex::pool_len),
+            Some(module.consts.len()),
+            "ConstMethodIndex transparently refreshed after ConstPool growth"
+        );
+
+        // (b) `resolve_callee` and `resolve_closure_operand_func` resolve across > 20-hop
+        // `Mov` chains (and drive `inline_module` soundly end-to-end).
+        let mut m2 = Module::new();
+        let cls_sym = m2.sym.intern("LDeepMov;");
+        let cls_id = ClassId::new(0);
+        let mut cls = ClassData::new(cls_sym, cls_sym);
+        cls.role = ClassRole::Global;
+        m2.classes.push(cls);
+
+        let mk_func = |m: &mut Module, name: &str| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut f = FunctionData::new(cls_id, sym, FunctionKind::Function);
+            f.modifiers = Modifiers::STATIC;
+            f.frame_abi = FrameAbi::from_call_type_bits(0);
+            let entry = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            f.blocks.push(entry);
+            m.functions.push(f);
+            m.classes[cls_id.index()].methods.push(fid);
+            (fid, entry)
+        };
+        let emit_val = |m: &mut Module, bb: BlockId, op: Op| -> ValueId {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: bb,
+                loc: None,
+            });
+            m.blocks[bb.index()].insts.push(iid);
+            vid
+        };
+        let emit_void = |m: &mut Module, bb: BlockId, op: Op| {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: bb,
+                loc: None,
+            });
+            m.blocks[bb.index()].insts.push(iid);
+        };
+
+        let (leaf_callee, leaf_entry) = mk_func(&mut m2, "leaf_callee");
+        let c42 = m2.consts.intern(Const::number(42.0));
+        let v42 = emit_val(&mut m2, leaf_entry, Op::LoadConst(c42));
+        emit_void(&mut m2, leaf_entry, Op::Return { value: Some(v42) });
+
+        let (lex_reader, lex_entry) = mk_func(&mut m2, "lex_reader");
+        let lex_v = emit_val(
+            &mut m2,
+            lex_entry,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_void(&mut m2, lex_entry, Op::Return { value: Some(lex_v) });
+
+        let (closure_callee, cc_entry) = mk_func(&mut m2, "closure_callee");
+        let empty_obj = m2.consts.push(Const::ObjectLiteral {
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+        let home = emit_val(&mut m2, cc_entry, Op::AllocObject { shape: empty_obj });
+        let df_lex = emit_val(
+            &mut m2,
+            cc_entry,
+            Op::DefineFunc {
+                body: lex_reader,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let mut cur_lex_op = emit_val(&mut m2, cc_entry, Op::AllocClosure { func: df_lex });
+        for _ in 0..25 {
+            cur_lex_op = emit_val(&mut m2, cc_entry, Op::Mov { src: cur_lex_op });
+        }
+        let m_sym = m2.sym.intern("m");
+        let dm = emit_val(
+            &mut m2,
+            cc_entry,
+            Op::DefineMethod {
+                object: home,
+                name: m_sym,
+                func: cur_lex_op,
+                length: 0,
+            },
+        );
+        emit_void(&mut m2, cc_entry, Op::Return { value: Some(dm) });
+
+        let (caller, caller_entry) = mk_func(&mut m2, "caller");
+        let df_leaf = emit_val(
+            &mut m2,
+            caller_entry,
+            Op::DefineFunc {
+                body: leaf_callee,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let mut cur_callee = emit_val(&mut m2, caller_entry, Op::AllocClosure { func: df_leaf });
+        for _ in 0..25 {
+            cur_callee = emit_val(&mut m2, caller_entry, Op::Mov { src: cur_callee });
+        }
+
+        assert_eq!(resolve_callee(&m2, cur_callee), Some(leaf_callee));
+        assert_eq!(
+            resolve_closure_operand_func(&m2, cur_callee),
+            Some(leaf_callee)
+        );
+        assert_eq!(
+            resolve_closure_operand_func(&m2, cur_lex_op),
+            Some(lex_reader)
+        );
+
+        let r1 = emit_val(
+            &mut m2,
+            caller_entry,
+            Op::Call {
+                callee: cur_callee,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        let df_cc = emit_val(
+            &mut m2,
+            caller_entry,
+            Op::DefineFunc {
+                body: closure_callee,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_cc = emit_val(&mut m2, caller_entry, Op::AllocClosure { func: df_cc });
+        let _r2 = emit_val(
+            &mut m2,
+            caller_entry,
+            Op::Call {
+                callee: cl_cc,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m2, caller_entry, Op::Return { value: Some(r1) });
+
+        assert!(verify_module(&m2).is_ok());
+        let report = inline_module(
+            &mut m2,
+            &InlinePolicy {
+                max_callee_insts: 64,
+                max_inlined_insts_per_caller: 512,
+            },
+        );
+        assert_eq!(report.sites_inlined, 1, "{report:?}");
+        assert_eq!(
+            report.skips.get(&SkipReason::CalleeDefinesClosure),
+            Some(&1),
+            "25-hop Mov closure operand must still detect nested lexenv capture: {report:?}"
+        );
+        let _ = caller;
+        assert!(verify_module(&m2).is_ok());
     }
 }

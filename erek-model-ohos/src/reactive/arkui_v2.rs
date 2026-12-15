@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use erek_analysis::callgraph::reactive::{AttachedClassAccessor, peel_callable_func};
+use erek_analysis::callgraph::reactive::AttachedClassAccessor;
 use erek_analysis::dataflow::const_strings::{
     ConstStringAnalysis, is_nullish_val, peel_movs_and_hole_checks,
 };
@@ -14,6 +14,7 @@ use erek_analysis::dataflow::{
 };
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::function::{Inst, Value};
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_value};
 use erek_ir::ty::Ty;
 use erek_ir::{
     BlockId, CallKind, ClassId, Const, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind,
@@ -440,7 +441,11 @@ pub(crate) fn scan_arkui_v2(
                     | Op::StoreGlobalRecord { name, value, .. }
                     | Op::TryStoreGlobal { name, value } => {
                         explicit_global_written.insert(*name);
-                        if let Some(bfid) = peel_callable_func(module, *value) {
+                        if let Some(bfid) = peel_closure_func_with_policy(
+                            module,
+                            *value,
+                            CarrierPolicy::CALLABLE_NO_GENERATORS,
+                        ) {
                             global_func_defs.insert(*name, bfid);
                         }
                     }
@@ -456,7 +461,11 @@ pub(crate) fn scan_arkui_v2(
                         ..
                     } if is_global_obj_val(module, *object) => {
                         explicit_global_written.insert(*name);
-                        if let Some(bfid) = peel_callable_func(module, *value) {
+                        if let Some(bfid) = peel_closure_func_with_policy(
+                            module,
+                            *value,
+                            CarrierPolicy::CALLABLE_NO_GENERATORS,
+                        ) {
                             global_func_defs.insert(*name, bfid);
                         }
                     }
@@ -1728,10 +1737,10 @@ pub(crate) fn scan_arkui_v2(
                                 if is_callable_candidate_val(module, pa1) {
                                     (ExplicitKey::Omitted, Some(a1))
                                 } else if is_nullish_val(module, pa1) {
-                                    let dc = args
-                                        .get(2)
-                                        .copied()
-                                        .filter(|&v| !is_nullish_val(module, v));
+                                    let dc = args.get(2).copied().filter(|&v| {
+                                        !is_nullish_val(module, v)
+                                            && !is_generator_object_val(module, peel_with_lex(v))
+                                    });
                                     (ExplicitKey::Omitted, dc)
                                 } else {
                                     let ek = match resolve_str_sym(a1) {
@@ -1742,10 +1751,10 @@ pub(crate) fn scan_arkui_v2(
                                         }
                                         None => ExplicitKey::Dynamic,
                                     };
-                                    let dc = args
-                                        .get(2)
-                                        .copied()
-                                        .filter(|&v| !is_nullish_val(module, v));
+                                    let dc = args.get(2).copied().filter(|&v| {
+                                        !is_nullish_val(module, v)
+                                            && !is_generator_object_val(module, peel_with_lex(v))
+                                    });
                                     (ek, dc)
                                 }
                             }
@@ -1805,7 +1814,10 @@ pub(crate) fn scan_arkui_v2(
                         };
                         let default_creator_val =
                             extract_object_prop_val(module, &obj_props, pcfg, "defaultCreator")
-                                .filter(|&v| !is_nullish_val(module, v));
+                                .filter(|&v| {
+                                    !is_nullish_val(module, v)
+                                        && !is_generator_object_val(module, peel_with_lex(v))
+                                });
                         let has_literal_default_creator = default_creator_val.is_some()
                             || extract_object_method_func(
                                 module,
@@ -1879,19 +1891,25 @@ fn resolve_store_connect_key(
     }
 }
 
+fn is_generator_object_val(module: &Module, val: ValueId) -> bool {
+    let root = peel_value(module, val, CarrierPolicy::VALUE_GUARDS);
+    matches!(
+        module.value(root).and_then(|v| match v.def {
+            ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+            _ => None,
+        }),
+        Some(Op::CreateGenerator { .. } | Op::CreateAsyncGenerator { .. })
+    )
+}
+
 fn is_callable_candidate_val(module: &Module, pv: ValueId) -> bool {
-    if peel_callable_func(module, pv).is_some() {
+    if peel_closure_func_with_policy(module, pv, CarrierPolicy::CALLABLE_NO_GENERATORS).is_some() {
         return true;
     }
     match module.value(pv).map(|v| v.def) {
         Some(ValueDef::Inst(iid)) => matches!(
             module.inst(iid).map(|i| &i.op),
-            Some(
-                Op::DefineFunc { .. }
-                    | Op::AllocClosure { .. }
-                    | Op::CreateGenerator { .. }
-                    | Op::CreateAsyncGenerator { .. }
-            )
+            Some(Op::DefineFunc { .. } | Op::AllocClosure { .. })
         ),
         Some(ValueDef::Const(cid)) => {
             matches!(module.consts.get(cid), Some(Const::MethodRef { .. }))
@@ -1983,7 +2001,8 @@ fn extract_object_method_func(
     prop_name: &str,
 ) -> Option<FuncId> {
     if let Some(v) = extract_object_prop_val(module, obj_props, pobj, prop_name)
-        && let Some(fid) = peel_callable_func(module, v)
+        && let Some(fid) =
+            peel_closure_func_with_policy(module, v, CarrierPolicy::CALLABLE_NO_GENERATORS)
     {
         return Some(fid);
     }
@@ -2096,7 +2115,11 @@ fn collect_class_instance_methods(
                                 .sym
                                 .resolve(*name)
                                 .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
-                            && let Some(mfid) = peel_callable_func(module, *func)
+                            && let Some(mfid) = peel_closure_func_with_policy(
+                                module,
+                                *func,
+                                CarrierPolicy::METHOD_OR_CLOSURE,
+                            )
                             && !matches!(
                                 module.func(mfid).map(|f| f.kind),
                                 Some(FunctionKind::Getter | FunctionKind::Setter)
@@ -2314,9 +2337,10 @@ pub(crate) fn prepare_ohos_module(module: &mut Module) {
             .is_some_and(|cv| is_alloc_object_val(module, cv));
         if spec.key_name.is_none() && spec.type_cls_site.is_none() {
             let direct_callable = creator_dominates
-                && spec
-                    .default_creator_val
-                    .is_some_and(|v| peel_callable_func(module, v).is_some());
+                && spec.default_creator_val.is_some_and(|v| {
+                    peel_closure_func_with_policy(module, v, CarrierPolicy::CALLABLE_NO_GENERATORS)
+                        .is_some()
+                });
             if !direct_callable && !cfg_is_alloc_obj {
                 continue;
             }
@@ -2500,12 +2524,11 @@ pub(crate) fn is_generic_param_wrapper_connect(
     if spec.key.is_some() || spec.type_cls_site.is_some() {
         return false;
     }
-    let has_concrete_creator = spec
-        .default_creator_val
-        .is_some_and(|v| peel_callable_func(module, v).is_some())
-        || spec
-            .config_obj_val
-            .is_some_and(|cv| is_alloc_object_val(module, cv));
+    let has_concrete_creator = spec.default_creator_val.is_some_and(|v| {
+        peel_closure_func_with_policy(module, v, CarrierPolicy::CALLABLE_NO_GENERATORS).is_some()
+    }) || spec
+        .config_obj_val
+        .is_some_and(|cv| is_alloc_object_val(module, cv));
     if has_concrete_creator {
         return false;
     }
@@ -2531,9 +2554,10 @@ fn store_connect_needs_seed(module: &Module, spec: &V2StoreConnectSpec) -> bool 
         return false;
     }
     if spec.key_name.is_none() {
-        let direct_callable = spec
-            .default_creator_val
-            .is_some_and(|v| peel_callable_func(module, v).is_some());
+        let direct_callable = spec.default_creator_val.is_some_and(|v| {
+            peel_closure_func_with_policy(module, v, CarrierPolicy::CALLABLE_NO_GENERATORS)
+                .is_some()
+        });
         let cfg_is_alloc_obj = spec
             .config_obj_val
             .is_some_and(|cv| is_alloc_object_val(module, cv));
@@ -2702,10 +2726,9 @@ impl ArkUiV2Scan {
             for spec in self.v2_store_connects.values() {
                 if let Some(cs) = spec.type_cls_site {
                     mark_global_cls(cs);
-                } else if let Some(dc_fid) = spec
-                    .default_creator_val
-                    .and_then(|v| peel_callable_func(module, v))
-                    && let Some(dc_fd) = module.func(dc_fid)
+                } else if let Some(dc_fid) = spec.default_creator_val.and_then(|v| {
+                    peel_closure_func_with_policy(module, v, CarrierPolicy::CALLABLE_NO_GENERATORS)
+                }) && let Some(dc_fd) = module.func(dc_fid)
                 {
                     for &b in &dc_fd.blocks {
                         let Some(bb) = module.block(b) else { continue };
@@ -3381,7 +3404,11 @@ impl ArkUiV2Scan {
                                 .proto_to_cls
                                 .get(object)
                                 .or_else(|| self.proto_to_cls.get(&pobj))
-                                && let Some(mfid) = peel_callable_func(module, *func)
+                                && let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    *func,
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                )
                             {
                                 push_owner(&mut func_owners, mfid, owner_cls);
                             }
@@ -3842,4 +3869,602 @@ fn alloc_detached_inst_void(m: &mut Module, b: BlockId, op: Op, out: &mut Vec<In
     });
     out.push(iid);
     iid
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_ir::function::{Block, FunctionData};
+    use erek_ir::module::{ClassData, FuncRole};
+    use erek_ir::op::{DefineClassData, EnvBase};
+    use erek_ir::verify_module;
+
+    use crate::ohmurl::OHOS_SPECIFIER_POLICY;
+    use crate::reactive::build_ohos_reactive_index;
+
+    use super::*;
+
+    fn add_fn(
+        m: &mut Module,
+        cid: ClassId,
+        name: &str,
+        kind: FunctionKind,
+        params: u16,
+    ) -> (FuncId, BlockId) {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, sym, kind);
+        if name == "func_main_0" {
+            fd.role = FuncRole::ModuleInit;
+        }
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        for idx in 0..params {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx),
+                ty: Ty::Any,
+            });
+            fd.params.push(vid);
+        }
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid)
+    }
+
+    fn emit_val(m: &mut Module, b: BlockId, op: Op) -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: b,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.blocks[b.index()].insts.push(iid);
+        (iid, vid)
+    }
+
+    fn emit_void(m: &mut Module, b: BlockId, op: Op) {
+        let iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: None,
+            block: b,
+            loc: None,
+        });
+        m.blocks[b.index()].insts.push(iid);
+    }
+
+    fn load_str(m: &mut Module, b: BlockId, s: &str) -> ValueId {
+        let sym = m.sym.intern(s);
+        let cid = m.consts.push(Const::String(sym));
+        emit_val(m, b, Op::LoadConst(cid)).1
+    }
+
+    fn alloc_closure(m: &mut Module, b: BlockId, body: FuncId) -> ValueId {
+        let df = emit_val(
+            m,
+            b,
+            Op::DefineFunc {
+                body,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        )
+        .1;
+        emit_val(m, b, Op::AllocClosure { func: df }).1
+    }
+
+    #[test]
+    fn define_property_and_getter_setter_exclude_generator_objects_and_retain_closures() {
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let (ctor, b_ctor) = add_fn(&mut m, cid, "MyView", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        let (f_gen, b_gen) = add_fn(&mut m, cid, "genBody", FunctionKind::Generator, 3);
+        emit_void(&mut m, b_gen, Op::Return { value: None });
+        let (f_agen, b_agen) = add_fn(&mut m, cid, "agenBody", FunctionKind::AsyncGenerator, 3);
+        emit_void(&mut m, b_agen, Op::Return { value: None });
+
+        let (f_valid_get, b_vg) = add_fn(&mut m, cid, "validGet", FunctionKind::Getter, 3);
+        emit_void(&mut m, b_vg, Op::Return { value: None });
+        let (f_valid_set, b_vs) = add_fn(&mut m, cid, "validSet", FunctionKind::Setter, 4);
+        emit_void(&mut m, b_vs, Op::Return { value: None });
+        let (f_valid_method, b_vm) = add_fn(&mut m, cid, "validMethod", FunctionKind::Function, 3);
+        emit_void(&mut m, b_vm, Op::Return { value: None });
+        let (f_valid_gs_get, b_vgs) = add_fn(&mut m, cid, "validGsGet", FunctionKind::Getter, 3);
+        emit_void(&mut m, b_vgs, Op::Return { value: None });
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let s_view = m.sym.intern("ViewV2");
+        let view_base = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_view,
+                default: None,
+            },
+        )
+        .1;
+        let c_ns = m.consts.push(Const::Int32(0));
+        let members = m.consts.push_array(vec![c_ns]);
+        let (cls_site, cls_val) = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor,
+                heritage: Some(view_base),
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let s_proto = m.sym.intern("prototype");
+        let proto = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: cls_val,
+                name: s_proto,
+            },
+        )
+        .1;
+
+        let cl_gen = alloc_closure(&mut m, b_main, f_gen);
+        let gen_obj = emit_val(&mut m, b_main, Op::CreateGenerator { func: cl_gen }).1;
+        let gen_mov = emit_val(&mut m, b_main, Op::Mov { src: gen_obj }).1;
+
+        let cl_agen = alloc_closure(&mut m, b_main, f_agen);
+        let agen_obj = emit_val(&mut m, b_main, Op::CreateAsyncGenerator { func: cl_agen }).1;
+
+        let s_obj = m.sym.intern("Object");
+        let obj_glob = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_obj,
+                default: None,
+            },
+        )
+        .1;
+        let s_def_prop = m.sym.intern("defineProperty");
+        let def_prop_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: obj_glob,
+                name: s_def_prop,
+            },
+        )
+        .1;
+
+        let c_empty_obj = m.consts.push(Const::ObjectLiteral {
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+        let s_get = m.sym.intern("get");
+        let s_set = m.sym.intern("set");
+        let s_val = m.sym.intern("value");
+
+        // 1. Negative: `Object.defineProperty(proto, "genComp", { get: genMov, set: agenObj })`
+        let desc_gen_acc = emit_val(&mut m, b_main, Op::AllocObject { shape: c_empty_obj }).1;
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_gen_acc,
+                name: s_get,
+                value: gen_mov,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_gen_acc,
+                name: s_set,
+                value: agen_obj,
+            },
+        );
+        let k_gen_comp = load_str(&mut m, b_main, "genComp");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: def_prop_fn,
+                this: Some(obj_glob),
+                args: vec![proto, k_gen_comp, desc_gen_acc],
+                kind: CallKind::Direct,
+            },
+        );
+
+        // 2. Negative: `Object.defineProperty(proto, "genMethod", { value: genMov })`
+        let desc_gen_m = emit_val(&mut m, b_main, Op::AllocObject { shape: c_empty_obj }).1;
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_gen_m,
+                name: s_val,
+                value: gen_mov,
+            },
+        );
+        let k_gen_m = load_str(&mut m, b_main, "genMethod");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: def_prop_fn,
+                this: Some(obj_glob),
+                args: vec![proto, k_gen_m, desc_gen_m],
+                kind: CallKind::Direct,
+            },
+        );
+
+        // 3. Negative: `DefineGetterSetterByValue { obj: proto, key: "genGs", getter: genMov, setter: agenObj }`
+        let c_true = m.consts.push(Const::Bool(true));
+        let v_true = emit_val(&mut m, b_main, Op::LoadConst(c_true)).1;
+        let k_gen_gs = load_str(&mut m, b_main, "genGs");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineGetterSetterByValue {
+                obj: proto,
+                key: k_gen_gs,
+                getter: gen_mov,
+                setter: agen_obj,
+                set_name: v_true,
+            },
+        );
+
+        // 4. Positive controls: valid `AllocClosure` descriptors
+        let cl_vg = alloc_closure(&mut m, b_main, f_valid_get);
+        let cl_vs = alloc_closure(&mut m, b_main, f_valid_set);
+        let desc_valid_acc = emit_val(&mut m, b_main, Op::AllocObject { shape: c_empty_obj }).1;
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_valid_acc,
+                name: s_get,
+                value: cl_vg,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_valid_acc,
+                name: s_set,
+                value: cl_vs,
+            },
+        );
+        let k_valid_comp = load_str(&mut m, b_main, "validComp");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: def_prop_fn,
+                this: Some(obj_glob),
+                args: vec![proto, k_valid_comp, desc_valid_acc],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let cl_vm = alloc_closure(&mut m, b_main, f_valid_method);
+        let desc_valid_m = emit_val(&mut m, b_main, Op::AllocObject { shape: c_empty_obj }).1;
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_valid_m,
+                name: s_val,
+                value: cl_vm,
+            },
+        );
+        let k_valid_m = load_str(&mut m, b_main, "validMethod");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: def_prop_fn,
+                this: Some(obj_glob),
+                args: vec![proto, k_valid_m, desc_valid_m],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let cl_vgs = alloc_closure(&mut m, b_main, f_valid_gs_get);
+        let c_undef = m.consts.push(Const::Undefined);
+        let v_undef = emit_val(&mut m, b_main, Op::LoadConst(c_undef)).1;
+        let k_valid_gs = load_str(&mut m, b_main, "validGs");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineGetterSetterByValue {
+                obj: proto,
+                key: k_valid_gs,
+                getter: cl_vgs,
+                setter: v_undef,
+                set_name: v_true,
+            },
+        );
+
+        emit_void(&mut m, b_main, Op::Return { value: None });
+        assert!(verify_module(&m).is_ok());
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex = StaticLexEnvIndex::build(&m, &links);
+        let v2 = scan_arkui_v2(&m, &links, &lex);
+
+        let sym_gen_comp = m.sym.get("genComp").unwrap();
+        let sym_gen_m = m.sym.get("genMethod").unwrap();
+        let sym_gen_gs = m.sym.get("genGs").unwrap();
+        let sym_valid_comp = m.sym.get("validComp").unwrap();
+        let sym_valid_m = m.sym.get("validMethod").unwrap();
+        let sym_valid_gs = m.sym.get("validGs").unwrap();
+
+        assert!(
+            !v2.define_property_accessors
+                .iter()
+                .any(|a| a.prop == sym_gen_comp
+                    || a.getter == Some(f_gen)
+                    || a.setter == Some(f_agen))
+        );
+        assert!(
+            !v2.define_property_methods
+                .contains_key(&(cls_site, sym_gen_m))
+        );
+        assert!(v2.define_property_accessors.iter().any(|a| {
+            a.class_site == cls_site
+                && a.prop == sym_valid_comp
+                && a.getter == Some(f_valid_get)
+                && a.setter == Some(f_valid_set)
+        }));
+        assert_eq!(
+            v2.define_property_methods.get(&(cls_site, sym_valid_m)),
+            Some(&vec![f_valid_method])
+        );
+
+        let ridx = build_ohos_reactive_index(&m, &links);
+        assert!(
+            !ridx
+                .class_accessors
+                .iter()
+                .any(|a| a.prop == sym_gen_comp || a.prop == sym_gen_gs)
+        );
+        assert!(
+            ridx.class_accessors
+                .iter()
+                .any(|a| a.prop == sym_valid_comp && a.getter == Some(f_valid_get))
+        );
+        assert!(
+            ridx.class_accessors
+                .iter()
+                .any(|a| a.prop == sym_valid_gs && a.getter == Some(f_valid_gs_get))
+        );
+    }
+
+    #[test]
+    fn storage_connect_creators_exclude_generator_objects_and_retain_closures() {
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let (ctor, b_ctor) = add_fn(&mut m, cid, "StoreModel", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        let (f_gen, b_gen) = add_fn(&mut m, cid, "genCreator", FunctionKind::Generator, 3);
+        emit_void(&mut m, b_gen, Op::Return { value: None });
+        let (f_agen, b_agen) = add_fn(&mut m, cid, "agenCreator", FunctionKind::AsyncGenerator, 3);
+        emit_void(&mut m, b_agen, Op::Return { value: None });
+        let (f_valid, b_valid) = add_fn(&mut m, cid, "validCreator", FunctionKind::Function, 3);
+        emit_void(&mut m, b_valid, Op::Return { value: None });
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let c_ns = m.consts.push(Const::Int32(0));
+        let members = m.consts.push_array(vec![c_ns]);
+        let cls_val = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor,
+                heritage: None,
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        )
+        .1;
+
+        let cl_gen = alloc_closure(&mut m, b_main, f_gen);
+        let gen_obj = emit_val(&mut m, b_main, Op::CreateGenerator { func: cl_gen }).1;
+        let gen_mov = emit_val(&mut m, b_main, Op::Mov { src: gen_obj }).1;
+
+        let cl_agen = alloc_closure(&mut m, b_main, f_agen);
+        let agen_obj = emit_val(&mut m, b_main, Op::CreateAsyncGenerator { func: cl_agen }).1;
+
+        let valid_cl = alloc_closure(&mut m, b_main, f_valid);
+
+        let s_asv2 = m.sym.intern("AppStorageV2");
+        let asv2 = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_asv2,
+                default: None,
+            },
+        )
+        .1;
+        let s_connect = m.sym.intern("connect");
+        let connect_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: asv2,
+                name: s_connect,
+            },
+        )
+        .1;
+
+        let s_pv2 = m.sym.intern("PersistenceV2");
+        let pv2 = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_pv2,
+                default: None,
+            },
+        )
+        .1;
+        let s_gconnect = m.sym.intern("globalConnect");
+        let gconnect_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: pv2,
+                name: s_gconnect,
+            },
+        )
+        .1;
+
+        // Negative 1: 2-arg `AppStorageV2.connect(StoreModel, genMov)`
+        let (iid_gen_2arg, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, gen_mov],
+                kind: CallKind::Direct,
+            },
+        );
+        // Negative 2: 3-arg `AppStorageV2.connect(StoreModel, "genKey", agenObj)`
+        let k_gen = load_str(&mut m, b_main, "genKey");
+        let (iid_gen_3arg, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, k_gen, agen_obj],
+                kind: CallKind::Direct,
+            },
+        );
+        // Negative 3: `PersistenceV2.globalConnect({ type: StoreModel, key: "pGenKey", defaultCreator: genMov })`
+        let c_empty_obj = m.consts.push(Const::ObjectLiteral {
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+        let s_type = m.sym.intern("type");
+        let s_key = m.sym.intern("key");
+        let s_dc = m.sym.intern("defaultCreator");
+        let cfg_gen = emit_val(&mut m, b_main, Op::AllocObject { shape: c_empty_obj }).1;
+        let k_pgen = load_str(&mut m, b_main, "pGenKey");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: cfg_gen,
+                name: s_type,
+                value: cls_val,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: cfg_gen,
+                name: s_key,
+                value: k_pgen,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: cfg_gen,
+                name: s_dc,
+                value: gen_mov,
+            },
+        );
+        let (iid_gen_gconnect, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: gconnect_fn,
+                this: Some(pv2),
+                args: vec![cfg_gen],
+                kind: CallKind::Direct,
+            },
+        );
+
+        // Positive 1: 2-arg `AppStorageV2.connect(StoreModel, validCl)`
+        let (iid_valid_2arg, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, valid_cl],
+                kind: CallKind::Direct,
+            },
+        );
+        // Positive 2: 3-arg `AppStorageV2.connect(StoreModel, "validKey", validCl)`
+        let k_valid = load_str(&mut m, b_main, "validKey");
+        let (iid_valid_3arg, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, k_valid, valid_cl],
+                kind: CallKind::Direct,
+            },
+        );
+
+        emit_void(&mut m, b_main, Op::Return { value: None });
+        assert!(verify_module(&m).is_ok());
+
+        assert!(!is_callable_candidate_val(&m, gen_obj));
+        assert!(!is_callable_candidate_val(&m, agen_obj));
+        assert!(is_callable_candidate_val(&m, valid_cl));
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex = StaticLexEnvIndex::build(&m, &links);
+        let v2 = scan_arkui_v2(&m, &links, &lex);
+
+        assert_eq!(
+            v2.v2_store_connects[&iid_gen_2arg].default_creator_val,
+            None
+        );
+        assert_eq!(
+            v2.v2_store_connects[&iid_gen_3arg].default_creator_val,
+            None
+        );
+        assert_eq!(
+            v2.v2_store_connects[&iid_gen_gconnect].default_creator_val,
+            None
+        );
+        assert_eq!(v2.v2_store_connects[&iid_gen_gconnect].config_obj_val, None);
+        assert_eq!(
+            v2.v2_store_connects[&iid_valid_2arg].default_creator_val,
+            Some(valid_cl)
+        );
+        assert_eq!(
+            v2.v2_store_connects[&iid_valid_3arg].default_creator_val,
+            Some(valid_cl)
+        );
+    }
 }

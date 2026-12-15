@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_ir::consts::Const;
 use erek_ir::function::{FunctionData, Inst, ValueDef};
-use erek_ir::id::{ClassId, ConstId, FuncId, ModuleRecordId, ValueId};
+use erek_ir::id::{ClassId, FuncId, ModuleRecordId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, FuncRole, Module, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{CallKind, Op};
 use erek_ir::query::peel_movs;
@@ -442,22 +442,39 @@ fn collect_closure_subtree(
                     continue;
                 };
                 match &inst.op {
-                    Op::DefineFunc { body, .. } => children.push(*body),
-                    Op::LoadConst(cid) | Op::AllocObject { shape: cid } => {
-                        collect_const_method_refs(module, *cid, &mut children);
+                    Op::DefineFunc { body, .. } => {
+                        if !visited.contains(body) {
+                            children.push(*body);
+                        }
                     }
-                    Op::AllocArray { shape: Some(cid) } => {
-                        collect_const_method_refs(module, *cid, &mut children);
+                    Op::LoadConst(cid)
+                    | Op::AllocObject { shape: cid }
+                    | Op::AllocArray { shape: Some(cid) } => {
+                        module.consts.visit_method_refs(*cid, |child_fid, _| {
+                            if !visited.contains(&child_fid) {
+                                children.push(child_fid);
+                            }
+                        });
                     }
                     Op::DefineClass(dc) | Op::DefineSendableClass(dc) => {
-                        children.push(dc.ctor);
-                        collect_const_method_refs(module, dc.members, &mut children);
+                        if !visited.contains(&dc.ctor) {
+                            children.push(dc.ctor);
+                        }
+                        module.consts.visit_method_refs(dc.members, |child_fid, _| {
+                            if !visited.contains(&child_fid) {
+                                children.push(child_fid);
+                            }
+                        });
                     }
                     _ => {}
                 }
                 inst.op.for_each_operand(|ov| {
                     if let Some(ValueDef::Const(cid)) = module.value(ov).map(|v| v.def) {
-                        collect_const_method_refs(module, cid, &mut children);
+                        module.consts.visit_method_refs(cid, |child_fid, _| {
+                            if !visited.contains(&child_fid) {
+                                children.push(child_fid);
+                            }
+                        });
                     }
                 });
             }
@@ -469,32 +486,4 @@ fn collect_closure_subtree(
         }
     }
     ordered
-}
-
-fn collect_const_method_refs(module: &Module, root_cid: ConstId, out: &mut Vec<FuncId>) {
-    let mut stack = vec![root_cid];
-    let mut seen = BTreeSet::new();
-    while let Some(cid) = stack.pop() {
-        if !seen.insert(cid) || seen.len() > 64 {
-            continue;
-        }
-        match module.consts.get(cid) {
-            Some(Const::MethodRef { func, .. }) => out.push(*func),
-            Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
-            Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
-                for &ic in items.iter().rev() {
-                    stack.push(ic);
-                }
-            }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &vc in values.iter().rev() {
-                    stack.push(vc);
-                }
-                for &kc in keys.iter().rev() {
-                    stack.push(kc);
-                }
-            }
-            _ => {}
-        }
-    }
 }

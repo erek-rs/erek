@@ -3,7 +3,7 @@
 //!
 //! ## Configuration
 //!
-//! Sources and sinks are NAME-keyed (`design/analysis.md`: the
+//! Sources and sinks are NAME-keyed (the
 //! registry and the config key on `Sym`; the driver interns spec strings
 //! per module so one config serves every module — corpus reality is that
 //! ~97% of call sites are `UnknownCallees`, so name matching through
@@ -145,7 +145,7 @@ pub struct TaintConfig {
     pub native_identity: bool,
     /// The access-path k-limit (default [`DEFAULT_MAX_FIELD_CHAIN`] = 5).
     pub max_field_chain: usize,
-    /// The alias-oracle rung (`design/analysis.md`): 0 = local
+    /// The alias-oracle rung: 0 = local
     /// def chains; 1 = the on-demand backward `points_to` engine
     /// (memoized, depth-capped, rung-0 fallback) plus the points_to-fed
     /// call-graph refinement; 2 = the whole-module context-sensitive

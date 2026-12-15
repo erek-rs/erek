@@ -29,12 +29,13 @@ use erek_decompile::sugar::{
     lit_of, render_string, sanitize, sanitize_static_field_name, sym_str,
 };
 use erek_ir::function::FunctionData;
-use erek_ir::id::{ClassId, FieldId, FuncId, ValueId};
+use erek_ir::id::{ClassId, FieldId, FuncId};
 use erek_ir::module::{
     AnnValue, Annotation, ClassData, ClassRole, Dialect, FieldData, FuncRole, FunctionKind,
     Modifiers, Module,
 };
 use erek_ir::op::{CallKind, EtsAsyncKind, Op};
+use erek_ir::query::classify_null_sentinel;
 use erek_ir::ty::{StaticTy, Ty};
 
 use crate::generated::arkui_tables::{
@@ -3270,7 +3271,7 @@ fn format_static_async_ret_ty(
             } = &inst.op
             {
                 saw_resolve = true;
-                if is_null_or_undef_sentinel(module, *v) {
+                if classify_null_sentinel(module, *v).is_some() {
                     continue;
                 }
                 if let Some(val) = module.value(*v) {
@@ -3291,40 +3292,6 @@ fn format_static_async_ret_ty(
     } else {
         format!("Promise<{}>", non_void_tys.join(" | "))
     }
-}
-
-fn is_null_or_undef_sentinel(module: &Module, mut v: ValueId) -> bool {
-    for _ in 0..16 {
-        let Some(val) = module.value(v) else {
-            return false;
-        };
-        match val.def {
-            erek_ir::ValueDef::Const(cid) => {
-                return matches!(
-                    module.consts.get(cid),
-                    Some(erek_ir::Const::Undefined | erek_ir::Const::Null)
-                );
-            }
-            erek_ir::ValueDef::Inst(iid) => {
-                let Some(inst) = module.inst(iid) else {
-                    return false;
-                };
-                match &inst.op {
-                    Op::Mov { src } => v = *src,
-                    Op::EtsNullValue => return true,
-                    Op::LoadConst(cid) => {
-                        return matches!(
-                            module.consts.get(*cid),
-                            Some(erek_ir::Const::Undefined | erek_ir::Const::Null)
-                        );
-                    }
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        }
-    }
-    false
 }
 
 fn infer_unannotated_return_ty(em: &Emitter<'_>, fd: &FunctionData) -> String {
@@ -3810,6 +3777,8 @@ fn rewrite_this_backing_in_nodes(
 
 #[cfg(test)]
 mod tests {
+    use erek_ir::id::ValueId;
+
     use super::*;
 
     #[test]

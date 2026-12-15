@@ -2,12 +2,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{
-    HierarchyBuildInputs, LocalViewHierarchy, is_modeled_sdk_view_method_name, peel_callable_func,
-};
+use super::{HierarchyBuildInputs, LocalViewHierarchy, is_modeled_sdk_view_method_name};
 use erek_analysis::dataflow::{
     ParamBinding, const_string_sym, definitely_not_callable, param_binding, peel_movs,
 };
+use erek_ir::query::{CarrierPolicy, peel_closure_func, peel_closure_func_with_policy};
 use erek_ir::{
     CallKind, Const, ConstId, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind, Op, Sym,
     ValueId,
@@ -279,7 +278,11 @@ impl LocalViewHierarchy {
                                 proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
                             {
                                 own_inst_overrides.insert((cls_site, *name));
-                                if let Some(mfid) = peel_callable_func(module, *mval) {
+                                if let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    *mval,
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                ) {
                                     push_method(&mut inst_methods_by_class, cls_site, *name, mfid);
                                     if view_class_sites.contains(&cls_site) {
                                         view_func_class_site.insert(mfid, cls_site);
@@ -297,7 +300,11 @@ impl LocalViewHierarchy {
                             } else if let Some(cs) =
                                 val_cls.get(object).or_else(|| val_cls.get(&pobj))
                                 && let [cls_site] = cs.as_slice()
-                                && let Some(mfid) = peel_callable_func(module, *mval)
+                                && let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    *mval,
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                )
                             {
                                 if view_class_sites.contains(cls_site) {
                                     view_func_class_site.insert(mfid, *cls_site);
@@ -338,7 +345,11 @@ impl LocalViewHierarchy {
                                     dyn_overridden_classes.insert(cls_site);
                                 }
                                 for &v in [getter, setter] {
-                                    if let Some(mfid) = peel_callable_func(module, v) {
+                                    if let Some(mfid) = peel_closure_func_with_policy(
+                                        module,
+                                        v,
+                                        CarrierPolicy::METHOD_OR_CLOSURE,
+                                    ) {
                                         if view_class_sites.contains(&cls_site) {
                                             view_func_class_site.insert(mfid, cls_site);
                                         }
@@ -405,7 +416,7 @@ impl LocalViewHierarchy {
                         Op::DefineFunc { body, .. } => Some(*body),
                         Op::AllocClosure { func }
                         | Op::CreateGenerator { func }
-                        | Op::CreateAsyncGenerator { func } => peel_callable_func(module, *func),
+                        | Op::CreateAsyncGenerator { func } => peel_closure_func(module, *func),
                         _ => None,
                     };
                     if let Some(nf) = nested {

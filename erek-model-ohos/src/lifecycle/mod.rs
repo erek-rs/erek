@@ -10,10 +10,10 @@ pub use self::manifest::parse_manifest_src_entries;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::Inst;
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers};
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_movs};
 use erek_ir::{
     CallKind, ClassId, Const, ConstId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
@@ -155,7 +155,7 @@ pub(crate) fn discover_components_with_v2_views(
                 };
                 match &inst.op {
                     Op::LoadProp { object, name } if sym_str(module, *name) == "prototype" => {
-                        let root = peel_mov(module, *object);
+                        let root = peel_movs(module, *object);
                         if class_def_vals.contains(&root)
                             && let Some(res) = inst.result
                         {
@@ -173,9 +173,13 @@ pub(crate) fn discover_components_with_v2_views(
                         value,
                         ..
                     } if !proto_to_cls.is_empty() => {
-                        let root_obj = peel_mov(module, *object);
+                        let root_obj = peel_movs(module, *object);
                         if let Some(&cls_val) = proto_to_cls.get(&root_obj)
-                            && let Some(mfid) = peel_closure_func(module, *value)
+                            && let Some(mfid) = peel_closure_func_with_policy(
+                                module,
+                                *value,
+                                CarrierPolicy::METHOD_OR_CLOSURE,
+                            )
                         {
                             let mname = sym_str(module, *name);
                             if !mname.is_empty()
@@ -192,9 +196,13 @@ pub(crate) fn discover_components_with_v2_views(
                     Op::DefineMethod {
                         object, name, func, ..
                     } if !proto_to_cls.is_empty() => {
-                        let root_obj = peel_mov(module, *object);
+                        let root_obj = peel_movs(module, *object);
                         if let Some(&cls_val) = proto_to_cls.get(&root_obj)
-                            && let Some(mfid) = peel_closure_func(module, *func)
+                            && let Some(mfid) = peel_closure_func_with_policy(
+                                module,
+                                *func,
+                                CarrierPolicy::METHOD_OR_CLOSURE,
+                            )
                         {
                             let mname = sym_str(module, *name);
                             if !mname.is_empty()
@@ -214,7 +222,7 @@ pub(crate) fn discover_components_with_v2_views(
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
                     } => {
-                        let croot = peel_mov(module, *callee);
+                        let croot = peel_movs(module, *callee);
                         if let Some(ValueDef::Inst(ciid)) = module.value(croot).map(|v| v.def)
                             && let Some(Op::TryGetGlobal { name, .. }) =
                                 module.inst(ciid).map(|i| &i.op)
@@ -225,7 +233,7 @@ pub(crate) fn discover_components_with_v2_views(
                                 }
                                 "loadDocument" => {
                                     if let Some(&first_arg) = args.first() {
-                                        let new_v = peel_mov(module, first_arg);
+                                        let new_v = peel_movs(module, first_arg);
                                         if let Some(ValueDef::Inst(niid)) =
                                             module.value(new_v).map(|v| v.def)
                                             && let Some(Op::Call {
@@ -234,7 +242,7 @@ pub(crate) fn discover_components_with_v2_views(
                                                 ..
                                             }) = module.inst(niid).map(|i| &i.op)
                                         {
-                                            let cls_root = peel_mov(module, *new_callee);
+                                            let cls_root = peel_movs(module, *new_callee);
                                             if class_def_vals.contains(&cls_root) {
                                                 route_registered_classes.insert(cls_root);
                                             }
@@ -632,7 +640,7 @@ pub fn resolve_heritage_name(
     let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
     let mut class_hops = 0usize;
     let mut acc = loop {
-        let root = peel_mov(module, cur);
+        let root = peel_movs(module, cur);
         if !visited.insert((cur_func, root)) {
             return None;
         }
@@ -663,7 +671,7 @@ pub fn resolve_heritage_name(
                 kind: CallKind::Direct | CallKind::Dynamic,
                 ..
             } => {
-                let pcal = peel_mov(module, *callee);
+                let pcal = peel_movs(module, *callee);
                 let callee_name = match module.value(pcal).map(|v| v.def) {
                     Some(ValueDef::Inst(ci)) => match module.inst(ci).map(|i| &i.op) {
                         Some(Op::TryGetGlobal { name, .. } | Op::LoadProp { name, .. }) => {
@@ -821,37 +829,251 @@ pub(super) fn func_calls_observe(module: &Module, fid: FuncId) -> bool {
     false
 }
 
-fn peel_mov(module: &Module, v: ValueId) -> ValueId {
-    peel_movs(module, v)
-}
-
-fn peel_closure_func(module: &Module, mut v: ValueId) -> Option<FuncId> {
-    let mut visited = HashSet::new();
-    while visited.insert(v) {
-        let ValueDef::Inst(iid) = module.value(v)?.def else {
-            return None;
-        };
-        match &module.inst(iid)?.op {
-            Op::Mov { src }
-            | Op::AllocClosure { func: src }
-            | Op::CreateGenerator { func: src }
-            | Op::CreateAsyncGenerator { func: src }
-            | Op::DefineMethod { func: src, .. } => {
-                v = *src;
-            }
-            Op::DefineFunc { body, .. } => return Some(*body),
-            Op::LoadConst(c) => {
-                return match module.consts.get(*c) {
-                    Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                    _ => None,
-                };
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
 fn sym_str(module: &Module, sym: Sym) -> &str {
     module.sym.resolve(sym).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_ir::function::{Block, FunctionData, Value};
+    use erek_ir::id::BlockId;
+    use erek_ir::module::FuncRole;
+    use erek_ir::op::{DefineClassData, EnvBase};
+    use erek_ir::ty::Ty;
+    use erek_ir::verify_module;
+
+    use crate::ohmurl::OHOS_SPECIFIER_POLICY;
+
+    use super::*;
+
+    fn add_fn(
+        m: &mut Module,
+        cid: ClassId,
+        name: &str,
+        kind: FunctionKind,
+        params: u16,
+    ) -> (FuncId, BlockId) {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, sym, kind);
+        if name == "func_main_0" {
+            fd.role = FuncRole::ModuleInit;
+        }
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        for idx in 0..params {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx),
+                ty: Ty::Any,
+            });
+            fd.params.push(vid);
+        }
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid)
+    }
+
+    fn emit_val(m: &mut Module, b: BlockId, op: Op) -> ValueId {
+        let iid = InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: b,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.blocks[b.index()].insts.push(iid);
+        vid
+    }
+
+    fn emit_void(m: &mut Module, b: BlockId, op: Op) {
+        let iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: None,
+            block: b,
+            loc: None,
+        });
+        m.blocks[b.index()].insts.push(iid);
+    }
+
+    #[test]
+    fn prototype_discovery_excludes_generator_objects_and_retains_closures() {
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let (ctor, b_ctor) = add_fn(&mut m, cid, "EntryAbility", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        let (m_gen, b_gen) = add_fn(&mut m, cid, "genBody", FunctionKind::Generator, 3);
+        emit_void(&mut m, b_gen, Op::Return { value: None });
+
+        let (m_agen, b_agen) = add_fn(&mut m, cid, "asyncGenBody", FunctionKind::AsyncGenerator, 3);
+        emit_void(&mut m, b_agen, Op::Return { value: None });
+
+        let (m_win, b_win) = add_fn(&mut m, cid, "winStageBody", FunctionKind::Function, 4);
+        emit_void(&mut m, b_win, Op::Return { value: None });
+
+        let (m_destroy, b_destroy) = add_fn(&mut m, cid, "destroyBody", FunctionKind::Function, 3);
+        emit_void(&mut m, b_destroy, Op::Return { value: None });
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let s_ui = m.sym.intern("UIAbility");
+        let ui_base = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_ui,
+                default: None,
+            },
+        );
+        let c_ns = m.consts.push(Const::Int32(0));
+        let members = m.consts.push_array(vec![c_ns]);
+        let cls_val = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor,
+                heritage: Some(ui_base),
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let s_proto = m.sym.intern("prototype");
+        let proto = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: cls_val,
+                name: s_proto,
+            },
+        );
+
+        let df_gen = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_gen,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_gen = emit_val(&mut m, b_main, Op::AllocClosure { func: df_gen });
+        let gen_obj = emit_val(&mut m, b_main, Op::CreateGenerator { func: cl_gen });
+        let gen_mov = emit_val(&mut m, b_main, Op::Mov { src: gen_obj });
+        let s_on_create = m.sym.intern("onCreate");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto,
+                name: s_on_create,
+                value: gen_mov,
+            },
+        );
+
+        let df_agen = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_agen,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_agen = emit_val(&mut m, b_main, Op::AllocClosure { func: df_agen });
+        let agen_obj = emit_val(&mut m, b_main, Op::CreateAsyncGenerator { func: cl_agen });
+        let s_on_fg = m.sym.intern("onForeground");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto,
+                name: s_on_fg,
+                value: agen_obj,
+            },
+        );
+        let s_on_bg = m.sym.intern("onBackground");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineMethod {
+                object: proto,
+                name: s_on_bg,
+                func: agen_obj,
+                length: 0,
+            },
+        );
+
+        let df_win = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_win,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let cl_win = emit_val(&mut m, b_main, Op::AllocClosure { func: df_win });
+        let cl_win_mov = emit_val(&mut m, b_main, Op::Mov { src: cl_win });
+        let s_on_win = m.sym.intern("onWindowStageCreate");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto,
+                name: s_on_win,
+                value: cl_win_mov,
+            },
+        );
+
+        let df_destroy = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: m_destroy,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let cl_destroy = emit_val(&mut m, b_main, Op::AllocClosure { func: df_destroy });
+        let s_on_destroy = m.sym.intern("onDestroy");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineMethod {
+                object: proto,
+                name: s_on_destroy,
+                func: cl_destroy,
+                length: 0,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let comps = discover_components(&m, &links, None);
+        assert_eq!(comps.len(), 1);
+        let comp = &comps[0];
+        assert_eq!(comp.kind, OhosComponentKind::Ability);
+        assert!(!comp.methods.contains_key("onCreate"));
+        assert!(!comp.methods.contains_key("onForeground"));
+        assert!(!comp.methods.contains_key("onBackground"));
+        assert_eq!(comp.methods.get("onWindowStageCreate"), Some(&vec![m_win]));
+        assert_eq!(comp.methods.get("onDestroy"), Some(&vec![m_destroy]));
+    }
 }

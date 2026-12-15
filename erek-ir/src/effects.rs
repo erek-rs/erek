@@ -1,12 +1,44 @@
-//! First-class per-op effects (`design/ir.md`, requirement T3;
-//! `design/decisions.md` N48/N50, R2-D2, `#92`).
+//! Two-tier first-class per-op effects (`T3`, `N48`/`N50`, `R2-D2`, `#92`).
 //!
-//! [`Op::effects`] provides the conservative mechanical baseline for untyped
-//! dynamic JS/TS (modeling `ToNumeric`/`ToPrimitive`/`ToPropertyKey` coercion,
-//! Proxy/private-accessor traps, module-binding abrupt completions, and global
-//! accessor setters), while [`Op::effects_in`] refines compute ops (`UnaryOp`,
-//! `BinaryOp`, `Compare`) to [`Effects::PURE`] whenever operands are proven
-//! coercion-free and non-throwing via [`Ty`] or [`crate::ConstPool`].
+//! 1. **Untyped Conservative Baseline ([`Op::effects`])**:
+//!    Models worst-case execution over untyped dynamic ECMAScript and typed
+//!    [`crate::Dialect::StaticArkTS`] operations (`reads` / `writes` over
+//!    [`MemClasses`], [`AllocKind`], `may_throw`, and [`CallEffect`]):
+//!    - In dynamic ECMAScript, only unconditionally pure operations
+//!      (`UnOp::{LogicalNot, IsTrue, IsFalse, JumpEqz, JumpNez, TypeOf, Void}`,
+//!      `CmpOp::{StrictEq, StrictNotEq}`) return [`Effects::PURE`] without type
+//!      knowledge; coercing arithmetic, bitwise, relational, `==`/`!=`, `in`,
+//!      and `instanceof` ops invoke `ToNumeric` / `ToPrimitive` / `valueOf` /
+//!      `Symbol.hasInstance` / `Proxy` traps and therefore report `HEAP` (+
+//!      `PROTOTYPE`), `may_throw: true`, and [`CallEffect::UnknownCallee`].
+//!    - Under [`crate::Dialect::StaticArkTS`], fixed-width integer
+//!      `Div`/`UDiv`/`Rem`/`URem` carry `may_throw: true` (`ArithmeticError` on
+//!      zero divisor), while all other `StaticUnary`, `StaticBinary`,
+//!      `StaticCompare`, `StaticCast`, `LoadType`, `StaticInstanceOf`,
+//!      `EtsEquals`, `EtsTypeOf`, `EtsIsTrue`, `EtsNullValue`, and
+//!      `EtsIsNullValue` ops are [`Effects::PURE`]. `ArrayLen`, `LoadField`,
+//!      and `LoadElem` read `HEAP` + `may_throw` (null/bounds); `StoreField`
+//!      and `StoreElem` read+write `HEAP` + `may_throw`; `NewArray` carries
+//!      `AllocKind::Array` + `may_throw`; `CheckCast` and `EtsNullCheck` carry
+//!      `may_throw`.
+//! 2. **Module-Aware Refinement ([`Op::effects_in`])**:
+//!    Refines dynamic `UnaryOp`, `BinaryOp`, and `Compare` (as well as static
+//!    integer `Div`/`UDiv`/`Rem`/`URem` with proven non-zero constant divisors)
+//!    back to [`Effects::PURE`] whenever operand [`Value::ty`](crate::Value::ty)
+//!    or [`ConstPool`](crate::ConstPool) definitions prove coercion-free,
+//!    non-throwing primitive execution; [`Effects::is_removable_if_unused`]
+//!    drives dead-code elimination (`Adce`).
+//! 3. **Static First-Use `<cctor>` Class Initialization Soundness**:
+//!    In `static_core`, `newobj`, `ldstatic*`, and `ststatic*` trigger the
+//!    target class's `<cctor>` static initializer on first use. Both
+//!    [`Op::effects`] and [`Op::effects_in`] model [`Op::NewObject`],
+//!    [`Op::LoadStaticField`], and [`Op::StoreStaticField`] conservatively with
+//!    `may_call: CallEffect::UnknownCallee`, `reads: MemClasses::ALL`,
+//!    `writes: MemClasses::ALL`, and `may_throw: true`
+//!    (`allocs: AllocKind::Object` on `NewObject`;
+//!    `allocs: AllocKind::Unknown` on `LoadStaticField` / `StoreStaticField`),
+//!    matching lazy [`Op::LoadModuleVar`] so value numbering and instruction
+//!    scheduling never reorder across potential `<cctor>` side effects.
 
 use crate::consts::Const;
 use crate::function::ValueDef;
@@ -101,7 +133,7 @@ pub enum AllocKind {
     Unknown,
 }
 
-/// The effect record of one op (`design/ir.md`).
+/// The effect record of one SSA operation (`T3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Effects {
     /// Memory classes read.

@@ -1006,3 +1006,80 @@ fn single_block_8192_load_store_pairs_and_effect_conflict_eviction() {
         }
     }
 }
+
+#[test]
+fn deep_mov_chain_recovers_alloc_closure_chase_mov_and_null_sentinels() {
+    let mut m = Module::new();
+    let inner_sym = m.sym.intern("inner_cb");
+    let inner = {
+        let mut b = erek_ir::FuncBuilder::new(
+            &mut m,
+            inner_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::DynamicEcma,
+            erek_ir::FrameAbi::DYNAMIC_DEFAULT,
+            &[Ty::Any, Ty::Any, Ty::Any],
+        );
+        b.ret(None);
+        b.finish()
+    };
+
+    let outer_sym = m.sym.intern("outer");
+    let (outer, def_fn, cur_fn, cur_undef, cur_ets_null) = {
+        let mut b = erek_ir::FuncBuilder::new(
+            &mut m,
+            outer_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::DynamicEcma,
+            erek_ir::FrameAbi::DYNAMIC_DEFAULT,
+            &[Ty::Any, Ty::Any, Ty::Any],
+        );
+        let def_fn = b.emit_val(
+            Op::DefineFunc {
+                body: inner,
+                length: 0,
+                env: erek_ir::EnvBase::Current,
+                captures: Vec::new(),
+            },
+            Ty::Any,
+        );
+        let undef = b.const_undefined();
+        let ets_null = b.emit_val(Op::EtsNullValue, Ty::Any);
+
+        let mut cur_fn = def_fn;
+        let mut cur_undef = undef;
+        let mut cur_ets_null = ets_null;
+        for _ in 0..32 {
+            cur_fn = b.emit_val(Op::Mov { src: cur_fn }, Ty::Any);
+            cur_undef = b.emit_val(Op::Mov { src: cur_undef }, Ty::Any);
+            cur_ets_null = b.emit_val(Op::Mov { src: cur_ets_null }, Ty::Any);
+        }
+        let closure = b.emit_val(Op::AllocClosure { func: cur_fn }, Ty::Any);
+        b.ret(Some(closure));
+        (b.finish(), def_fn, cur_fn, cur_undef, cur_ets_null)
+    };
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    assert_eq!(chase_mov(&m, cur_fn), def_fn);
+    assert!(crate::static_folds::is_null_or_undef_sentinel_value(
+        &m, cur_undef
+    ));
+    assert!(crate::static_folds::is_null_or_undef_sentinel_value(
+        &m,
+        cur_ets_null,
+    ));
+    assert!(!crate::static_folds::is_null_or_undef_sentinel_value(
+        &m, cur_fn
+    ));
+
+    let rec = recover_func(&m, outer);
+    assert!(
+        matches!(
+            rec.blocks[0].stmts.as_slice(),
+            [Stmt::Return(Some(Expr::Closure { body, captures, .. }))]
+                if *body == inner && captures.is_empty()
+        ),
+        "expected Return(Closure(inner)), got {:?}",
+        rec.blocks[0].stmts
+    );
+}

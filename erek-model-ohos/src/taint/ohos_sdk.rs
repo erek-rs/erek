@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 
-use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::ImportDecl;
+use erek_ir::query::peel_movs_and_hole_checks;
 use erek_ir::{CallKind, ClassId, Const, Module, Op, Sym, ValueDef, ValueId};
 
 use super::names::normalize_sdk_specifier;
@@ -18,27 +18,6 @@ pub(super) enum SdkBaseKind {
     ArkUiView,
     /// OpenHarmony Stage/FA Ability, `*ExtensionAbility`, or `AbilityStage`.
     OhosLifecycle,
-}
-
-/// Peel `Op::Mov` and TDZ hole-guard pass-through ops iteratively (bounded, zero recursion).
-#[inline]
-pub(super) fn peel_movs_and_hole_checks(module: &Module, mut val: ValueId) -> ValueId {
-    for _ in 0..32 {
-        let pv = peel_movs(module, val);
-        let Some(ValueDef::Inst(iid)) = module.value(pv).map(|v| v.def) else {
-            return pv;
-        };
-        match module.inst(iid).map(|i| &i.op) {
-            Some(
-                Op::ThrowUndefinedIfHole { value, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value, .. },
-            ) if *value != pv => {
-                val = *value;
-            }
-            _ => return pv,
-        }
-    }
-    peel_movs(module, val)
 }
 
 /// Whether `val` evaluates exclusively to nullish (`undefined`, `null`, `hole`) constants
