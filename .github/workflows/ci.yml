@@ -562,6 +562,7 @@ jobs:
             -p erek-workspace \
             --test zero_recursion_gate --test zero_cpp_workspace_gate \
             --test ir_neutrality_gate --test dependency_ring_gate \
+            --test public_api_surface_gate \
             --test lift-analysis --test lift-taint \
             -- --include-ignored --skip modules_abc_ohos_taint_full_ifds_gate
           cargo llvm-cov report --release --lcov --output-path lcov-middle.info
