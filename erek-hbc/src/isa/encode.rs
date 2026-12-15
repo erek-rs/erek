@@ -30,6 +30,22 @@ struct JumpSite {
     wide: bool,
 }
 
+struct JumpMnemonicSpec {
+    short_mnem: RawMnemonic,
+    long_mnem: RawMnemonic,
+    target: Label,
+    tail_bytes: [u8; 2],
+    tail_len: u8,
+}
+
+struct DenseSwitchOperands<'a> {
+    op_name: &'static str,
+    default_target: Label,
+    min: u32,
+    max: u32,
+    cases: &'a [(u32, Label)],
+}
+
 /// Classify a relaxable `Addr8` / `Addr32` jump instruction into a [`JumpSite`], or `Ok(None)`.
 fn classify_jump(
     version: HbcVersion,
@@ -40,32 +56,38 @@ fn classify_jump(
     let name = op.op_name();
     macro_rules! j1 {
         ($s:ident, $l:ident, $t:expr) => {
-            Some((RawMnemonic::$s, RawMnemonic::$l, *$t, [0, 0], 0u8))
+            Some(JumpMnemonicSpec {
+                short_mnem: RawMnemonic::$s,
+                long_mnem: RawMnemonic::$l,
+                target: *$t,
+                tail_bytes: [0, 0],
+                tail_len: 0,
+            })
         };
     }
     macro_rules! j2 {
         ($s:ident, $l:ident, $t:expr, $r1:expr) => {
-            Some((
-                RawMnemonic::$s,
-                RawMnemonic::$l,
-                *$t,
-                [check_reg8(name, "cond", *$r1)?, 0],
-                1u8,
-            ))
+            Some(JumpMnemonicSpec {
+                short_mnem: RawMnemonic::$s,
+                long_mnem: RawMnemonic::$l,
+                target: *$t,
+                tail_bytes: [check_reg8(name, "cond", *$r1)?, 0],
+                tail_len: 1,
+            })
         };
     }
     macro_rules! j3 {
         ($s:ident, $l:ident, $t:expr, $r1:expr, $r2:expr) => {
-            Some((
-                RawMnemonic::$s,
-                RawMnemonic::$l,
-                *$t,
-                [
+            Some(JumpMnemonicSpec {
+                short_mnem: RawMnemonic::$s,
+                long_mnem: RawMnemonic::$l,
+                target: *$t,
+                tail_bytes: [
                     check_reg8(name, "lhs", *$r1)?,
                     check_reg8(name, "rhs", *$r2)?,
                 ],
-                2u8,
-            ))
+                tail_len: 2,
+            })
         };
     }
 
@@ -78,24 +100,24 @@ fn classify_jump(
             target,
             builtin_idx,
             cond,
-        } => Some((
-            RawMnemonic::JmpBuiltinIs,
-            RawMnemonic::JmpBuiltinIsLong,
-            *target,
-            [*builtin_idx, check_reg8(name, "cond", *cond)?],
-            2u8,
-        )),
+        } => Some(JumpMnemonicSpec {
+            short_mnem: RawMnemonic::JmpBuiltinIs,
+            long_mnem: RawMnemonic::JmpBuiltinIsLong,
+            target: *target,
+            tail_bytes: [*builtin_idx, check_reg8(name, "cond", *cond)?],
+            tail_len: 2,
+        }),
         HbcOp::JmpBuiltinIsNot {
             target,
             builtin_idx,
             cond,
-        } => Some((
-            RawMnemonic::JmpBuiltinIsNot,
-            RawMnemonic::JmpBuiltinIsNotLong,
-            *target,
-            [*builtin_idx, check_reg8(name, "cond", *cond)?],
-            2u8,
-        )),
+        } => Some(JumpMnemonicSpec {
+            short_mnem: RawMnemonic::JmpBuiltinIsNot,
+            long_mnem: RawMnemonic::JmpBuiltinIsNotLong,
+            target: *target,
+            tail_bytes: [*builtin_idx, check_reg8(name, "cond", *cond)?],
+            tail_len: 2,
+        }),
         HbcOp::SaveGenerator { target } => j1!(SaveGenerator, SaveGeneratorLong, target),
         HbcOp::JLess { target, lhs, rhs } => j3!(JLess, JLessLong, target, lhs, rhs),
         HbcOp::JNotLess { target, lhs, rhs } => j3!(JNotLess, JNotLessLong, target, lhs, rhs),
@@ -144,14 +166,14 @@ fn classify_jump(
         _ => None,
     };
 
-    let Some((short_mnem, long_mnem, target, tail_bytes, tail_len)) = spec else {
+    let Some(spec) = spec else {
         return Ok(None);
     };
-    let short_op = require_opcode(version, short_mnem, name)?;
-    let long_op = require_opcode(version, long_mnem, name)?;
-    if (target.0 as usize) >= n {
+    let short_op = require_opcode(version, spec.short_mnem, name)?;
+    let long_op = require_opcode(version, spec.long_mnem, name)?;
+    if (spec.target.0 as usize) >= n {
         return Err(IsaError::LabelOutOfBounds {
-            label: target,
+            label: spec.target,
             inst_count: n,
         });
     }
@@ -159,10 +181,10 @@ fn classify_jump(
         inst_idx,
         short_op,
         long_op,
-        long_mnem,
-        target,
-        tail_bytes,
-        tail_len,
+        long_mnem: spec.long_mnem,
+        target: spec.target,
+        tail_bytes: spec.tail_bytes,
+        tail_len: spec.tail_len,
         wide: false,
     }))
 }
@@ -391,27 +413,33 @@ pub fn encode(
                 code.extend_from_slice(&types_mask.to_le_bytes());
             }
             PrepackedKind::DenseSwitch { opcode, val } => {
-                let (op_name, default_target, min, max, cases) = match &ops[idx] {
+                let sw = match &ops[idx] {
                     HbcOp::SwitchImm {
                         default_target,
                         min,
                         max,
                         cases,
                         ..
-                    } => ("SwitchImm", *default_target, *min, *max, cases.as_slice()),
+                    } => DenseSwitchOperands {
+                        op_name: "SwitchImm",
+                        default_target: *default_target,
+                        min: *min,
+                        max: *max,
+                        cases: cases.as_slice(),
+                    },
                     HbcOp::UIntSwitchImm {
                         default_target,
                         min,
                         max,
                         cases,
                         ..
-                    } => (
-                        "UIntSwitchImm",
-                        *default_target,
-                        *min,
-                        *max,
-                        cases.as_slice(),
-                    ),
+                    } => DenseSwitchOperands {
+                        op_name: "UIntSwitchImm",
+                        default_target: *default_target,
+                        min: *min,
+                        max: *max,
+                        cases: cases.as_slice(),
+                    },
                     _ => {
                         return Err(IsaError::OperandOutOfRange {
                             op_name: ops[idx].op_name(),
@@ -425,7 +453,7 @@ pub fn encode(
                 let table_off_u64 = uint_switch_cursor - u64::from(inst_off);
                 let table_off_u32 =
                     u32::try_from(table_off_u64).map_err(|_| IsaError::OperandOutOfRange {
-                        op_name,
+                        op_name: sw.op_name,
                         field: "table_offset",
                         value: table_off_u64,
                         max: u64::from(u32::MAX),
@@ -433,8 +461,8 @@ pub fn encode(
                 let def_disp_i32 = checked_rel32(
                     &inst_offsets,
                     inst_off,
-                    default_target,
-                    op_name,
+                    sw.default_target,
+                    sw.op_name,
                     "default_target",
                 )?;
 
@@ -442,15 +470,20 @@ pub fn encode(
                 code.push(val);
                 code.extend_from_slice(&table_off_u32.to_le_bytes());
                 code.extend_from_slice(&def_disp_i32.to_le_bytes());
-                code.extend_from_slice(&min.to_le_bytes());
-                code.extend_from_slice(&max.to_le_bytes());
+                code.extend_from_slice(&sw.min.to_le_bytes());
+                code.extend_from_slice(&sw.max.to_le_bytes());
 
-                for &(_, case_lbl) in cases {
-                    let case_disp_i32 =
-                        checked_rel32(&inst_offsets, inst_off, case_lbl, op_name, "case_target")?;
+                for &(_, case_lbl) in sw.cases {
+                    let case_disp_i32 = checked_rel32(
+                        &inst_offsets,
+                        inst_off,
+                        case_lbl,
+                        sw.op_name,
+                        "case_target",
+                    )?;
                     jump_tables.extend_from_slice(&case_disp_i32.to_le_bytes());
                 }
-                uint_switch_cursor += (cases.len() as u64) * 4;
+                uint_switch_cursor += (sw.cases.len() as u64) * 4;
             }
             PrepackedKind::StringSwitch { opcode, val } => {
                 let HbcOp::StringSwitchImm {

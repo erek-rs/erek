@@ -1,11 +1,11 @@
 //! Global string table entries, Jenkins identifier hashing (`HashString.h`),
-//! lossless lone-surrogate CESU-8/MUTF-8 preservation (`ADR-09`), and `BigInt` formatting.
+//! lossless lone-surrogate CESU-8/MUTF-8 preservation, and `BigInt` formatting.
 
 use std::borrow::Cow;
 
 /// Classification of an entry in a Hermes bytecode string table (`StringKind.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StringKind {
+pub(crate) enum StringKind {
     /// Ordinary string literal (`bit 31 == 0`).
     String,
     /// Identifier string with a corresponding Jenkins hash in `identifierHashes` (`bit 31 == 1`).
@@ -14,21 +14,21 @@ pub enum StringKind {
 
 /// Run-length encoded `StringKind::Entry` (`4` bytes on disk).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StringKindEntry {
+pub(crate) struct StringKindEntry {
     /// Whether this run consists of `String` or `Identifier` entries.
-    pub kind: StringKind,
+    pub(crate) kind: StringKind,
     /// Number of consecutive string table entries sharing `kind` (`1..=(1 << 31) - 1`).
-    pub count: u32,
+    pub(crate) count: u32,
 }
 
 impl StringKindEntry {
     /// Maximum count representable in a single 31-bit RLE `StringKindEntry`.
-    pub const MAX_COUNT: u32 = (1u32 << 31) - 1;
+    pub(crate) const MAX_COUNT: u32 = (1u32 << 31) - 1;
 
     /// Decode a 4-byte little-endian `StringKind::Entry` word.
     #[must_use]
     #[inline]
-    pub const fn from_u32(datum: u32) -> Self {
+    pub(crate) const fn from_u32(datum: u32) -> Self {
         let kind = if (datum >> 31) != 0 {
             StringKind::Identifier
         } else {
@@ -43,7 +43,7 @@ impl StringKindEntry {
     /// Encode this `StringKindEntry` into its 4-byte wire word.
     #[must_use]
     #[inline]
-    pub const fn to_u32(self) -> u32 {
+    pub(crate) const fn to_u32(self) -> u32 {
         let tag = match self.kind {
             StringKind::String => 0u32,
             StringKind::Identifier => 1u32 << 31,
@@ -54,32 +54,32 @@ impl StringKindEntry {
 
 /// 4-byte `SmallStringTableEntry` (`isUTF16 : 1`, `offset : 23`, `length : 8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SmallStringTableEntry {
+pub(crate) struct SmallStringTableEntry {
     /// `true` if stored as UTF-16LE code units (`2 * length` bytes), `false` for 8-bit Latin-1/ASCII.
-    pub is_utf16: bool,
+    pub(crate) is_utf16: bool,
     /// Byte offset into `stringStorage` (or index into `overflowStringTable` when `length == 0xFF`).
-    pub offset: u32,
+    pub(crate) offset: u32,
     /// Length in code units (`0..=254`), or `0xFF` (`INVALID_LENGTH`) when overflowed.
-    pub length: u8,
+    pub(crate) length: u8,
 }
 
 impl SmallStringTableEntry {
     /// Exclusive upper bound on inline 23-bit `offset`.
-    pub const INVALID_OFFSET: u32 = 1 << 23;
+    pub(crate) const INVALID_OFFSET: u32 = 1 << 23;
     /// Sentinel 8-bit `length` indicating `offset` indexes `overflowStringTable`.
-    pub const INVALID_LENGTH: u8 = 0xFF;
+    pub(crate) const INVALID_LENGTH: u8 = 0xFF;
 
     /// Whether this entry overflows into `overflowStringTable`.
     #[must_use]
     #[inline]
-    pub const fn is_overflowed(self) -> bool {
+    pub(crate) const fn is_overflowed(self) -> bool {
         self.length == Self::INVALID_LENGTH
     }
 
     /// Decode a 4-byte little-endian `SmallStringTableEntry` bitfield.
     #[must_use]
     #[inline]
-    pub const fn from_u32(word: u32) -> Self {
+    pub(crate) const fn from_u32(word: u32) -> Self {
         Self {
             is_utf16: (word & 1) != 0,
             offset: (word >> 1) & ((1 << 23) - 1),
@@ -90,7 +90,7 @@ impl SmallStringTableEntry {
     /// Pack into a 4-byte little-endian `SmallStringTableEntry` word.
     #[must_use]
     #[inline]
-    pub const fn to_u32(self) -> u32 {
+    pub(crate) const fn to_u32(self) -> u32 {
         let b0 = self.is_utf16 as u32;
         let off = (self.offset & ((1 << 23) - 1)) << 1;
         let len = (self.length as u32) << 24;
@@ -100,16 +100,16 @@ impl SmallStringTableEntry {
 
 /// 8-byte `OverflowStringTableEntry` (`offset: u32`, `length: u32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct OverflowStringTableEntry {
+pub(crate) struct OverflowStringTableEntry {
     /// Byte offset into `stringStorage`.
-    pub offset: u32,
+    pub(crate) offset: u32,
     /// Length in code units (`u8` units for Latin-1/ASCII, `u16` units for UTF-16).
-    pub length: u32,
+    pub(crate) length: u32,
 }
 
 /// Compute Hermes's unfinalized Jenkins hash over 8-bit ASCII / Latin-1 code units (`HashString.h`).
 #[must_use]
-pub fn jenkins_hash_ascii(bytes: &[u8]) -> u32 {
+pub(crate) fn jenkins_hash_ascii(bytes: &[u8]) -> u32 {
     let mut hash = 0u32;
     for &b in bytes {
         hash = update_jenkins(hash, u32::from(b));
@@ -119,7 +119,7 @@ pub fn jenkins_hash_ascii(bytes: &[u8]) -> u32 {
 
 /// Compute Hermes's unfinalized Jenkins hash over 16-bit UTF-16 code units (`HashString.h`).
 #[must_use]
-pub fn jenkins_hash_utf16(units: &[u16]) -> u32 {
+pub(crate) fn jenkins_hash_utf16(units: &[u16]) -> u32 {
     let mut hash = 0u32;
     for &u in units {
         hash = update_jenkins(hash, u32::from(u));
@@ -129,7 +129,7 @@ pub fn jenkins_hash_utf16(units: &[u16]) -> u32 {
 
 /// Compute Hermes's Jenkins identifier hash for any Rust `&str`.
 #[must_use]
-pub fn jenkins_hash_str(s: &str) -> u32 {
+pub(crate) fn jenkins_hash_str(s: &str) -> u32 {
     if s.is_ascii() {
         jenkins_hash_ascii(s.as_bytes())
     } else {
@@ -149,7 +149,7 @@ const fn update_jenkins(mut hash: u32, unit: u32) -> u32 {
 }
 
 /// Decoded Hermes string preserving lossless UTF-8 when valid and lossless MUTF-8/CESU-8 + UTF-16
-/// code units when unpaired UTF-16 surrogates (`0xD800..=0xDFFF`) are present (`ADR-09`).
+/// code units when unpaired UTF-16 surrogates (`0xD800..=0xDFFF`) are present.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HbcString {
     /// Exact UTF-8 string when all UTF-16 code units form valid Unicode scalar values;
@@ -427,5 +427,53 @@ impl HbcBigInt {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jenkins_hash_and_wire_string_entries_roundtrip() {
+        assert_eq!(jenkins_hash_str(""), 0x0000_0000);
+        assert_eq!(jenkins_hash_ascii(b""), 0x0000_0000);
+        assert_eq!(jenkins_hash_utf16(&[]), 0x0000_0000);
+
+        // Matches real `hermesc` identifier hash vectors (`HashString.h`).
+        assert_eq!(jenkins_hash_str("f"), 0x0001_9E07);
+        assert_eq!(jenkins_hash_ascii(b"f"), 0x0001_9E07);
+        assert_eq!(jenkins_hash_str("global"), 0x24B4_4487);
+        assert_eq!(jenkins_hash_ascii(b"global"), 0x24B4_4487);
+
+        let u16_prop: Vec<u16> = "键_𠮷".encode_utf16().collect();
+        assert_eq!(u16_prop, vec![0x952E, 0x005F, 0xD842, 0xDFB7]);
+        assert_eq!(jenkins_hash_str("键_𠮷"), 0x8022_CE02);
+        assert_eq!(jenkins_hash_utf16(&u16_prop), 0x8022_CE02);
+
+        let lone = HbcString::from_utf16_units(&[0xD800, 0x0041], true, None);
+        assert_eq!(lone.compute_jenkins_hash(), 0xBA38_B0DF);
+        assert_eq!(jenkins_hash_utf16(&[0xD800, 0x0041]), 0xBA38_B0DF);
+
+        for kind in [StringKind::String, StringKind::Identifier] {
+            let entry = StringKindEntry { kind, count: 1234 };
+            assert_eq!(StringKindEntry::from_u32(entry.to_u32()), entry);
+        }
+
+        let small = SmallStringTableEntry {
+            is_utf16: true,
+            offset: 4096,
+            length: 17,
+        };
+        assert!(!small.is_overflowed());
+        assert_eq!(SmallStringTableEntry::from_u32(small.to_u32()), small);
+
+        let ov = SmallStringTableEntry {
+            is_utf16: false,
+            offset: 3,
+            length: SmallStringTableEntry::INVALID_LENGTH,
+        };
+        assert!(ov.is_overflowed());
+        assert_eq!(SmallStringTableEntry::from_u32(ov.to_u32()), ov);
     }
 }

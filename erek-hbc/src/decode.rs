@@ -19,6 +19,13 @@ struct DecodedStringTables {
     strings: Vec<HbcString>,
 }
 
+struct RawLiteralSections<'a> {
+    array_or_lit_val: &'a [u8],
+    obj_key: &'a [u8],
+    obj_val: &'a [u8],
+    obj_shape_table: &'a [u8],
+}
+
 #[inline]
 fn u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
@@ -161,7 +168,7 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
         "stringStorage",
     )?;
 
-    let (raw_array_buf, raw_obj_key_buf, raw_obj_val_buf, raw_obj_shape_table) = if is_v1 {
+    let raw_lits = if is_v1 {
         let lit_val_buf = take_aligned_section(
             bytes,
             &mut cursor,
@@ -186,7 +193,12 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
             8,
             "objShapeTable",
         )?;
-        (lit_val_buf, obj_key_buf, &[][..], shape_tbl)
+        RawLiteralSections {
+            array_or_lit_val: lit_val_buf,
+            obj_key: obj_key_buf,
+            obj_val: &[],
+            obj_shape_table: shape_tbl,
+        }
     } else {
         let arr_buf = take_aligned_section(
             bytes,
@@ -212,7 +224,12 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
             1,
             "objValueBuffer",
         )?;
-        (arr_buf, obj_key_buf, obj_val_buf, &[][..])
+        RawLiteralSections {
+            array_or_lit_val: arr_buf,
+            obj_key: obj_key_buf,
+            obj_val: obj_val_buf,
+            obj_shape_table: &[],
+        }
     };
 
     let (raw_bigint_table, raw_bigint_storage) = if version.has_bigint_table() {
@@ -272,17 +289,18 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
 
     let mut budget = DecodeBudget::new(bytes.len(), options.max_decoded_bytes);
     budget.charge(
-        raw_array_buf
+        raw_lits
+            .array_or_lit_val
             .len()
-            .saturating_add(raw_obj_key_buf.len())
-            .saturating_add(raw_obj_val_buf.len())
+            .saturating_add(raw_lits.obj_key.len())
+            .saturating_add(raw_lits.obj_val.len())
             .saturating_add(bytes[file_len..].len()),
     )?;
 
     let obj_shape_table = decode_obj_shape_table(
         header.obj_shape_table_count,
-        raw_obj_shape_table,
-        raw_obj_key_buf.len(),
+        raw_lits.obj_shape_table,
+        raw_lits.obj_key.len(),
         strict,
         &mut budget,
         &mut diagnostics,
@@ -386,9 +404,9 @@ pub(crate) fn decode_hbc(bytes: &[u8], options: DecodeOptions) -> Result<HbcFile
         strings: str_tables.strings,
         string_kinds: str_tables.kinds,
         identifier_hashes: str_tables.hashes,
-        array_buffer: raw_array_buf.to_vec(),
-        obj_key_buffer: raw_obj_key_buf.to_vec(),
-        obj_value_buffer: raw_obj_val_buf.to_vec(),
+        array_buffer: raw_lits.array_or_lit_val.to_vec(),
+        obj_key_buffer: raw_lits.obj_key.to_vec(),
+        obj_value_buffer: raw_lits.obj_val.to_vec(),
         obj_shape_table,
         bigints,
         regexps,
@@ -882,4 +900,97 @@ fn decode_function_sources(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::DEFAULT_MIN_DECODE_BUDGET;
+    use crate::header::BytecodeOptions;
+    use crate::isa::HbcVersion;
+
+    #[test]
+    fn rejects_string_aliasing_amplification_bomb_under_strict_and_forensic() {
+        // Craft a ~49 KiB `.hbc` where 4,096 `SmallStringTableEntry` records all alias the same
+        // 32 KiB `overflowStringTable[0]` entry (`4096 * 32 KiB * 3 = 384 MiB` amplification on a
+        // `< 64 KiB` input whose default budget is `DEFAULT_MIN_DECODE_BUDGET = 32 MiB`).
+        let string_count = 4_096u32;
+        let shared_len = 32_768u32;
+
+        let mut body = vec![0u8; HEADER_SIZE];
+        body.extend_from_slice(
+            &StringKindEntry {
+                kind: StringKind::String,
+                count: string_count,
+            }
+            .to_u32()
+            .to_le_bytes(),
+        );
+        let aliased_small = SmallStringTableEntry {
+            is_utf16: false,
+            offset: 0,
+            length: SmallStringTableEntry::INVALID_LENGTH,
+        }
+        .to_u32()
+        .to_le_bytes();
+        for _ in 0..string_count {
+            body.extend_from_slice(&aliased_small);
+        }
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&shared_len.to_le_bytes());
+        body.resize(body.len() + shared_len as usize, b'A');
+
+        let file_length = (body.len() + FOOTER_SIZE) as u32;
+        let hdr = BytecodeFileHeader {
+            version: HbcVersion::V96,
+            source_hash: [0; 20],
+            file_length,
+            global_code_index: 0,
+            function_count: 0,
+            string_kind_count: 1,
+            identifier_count: 0,
+            string_count,
+            overflow_string_count: 1,
+            string_storage_size: shared_len,
+            bigint_count: 0,
+            bigint_storage_size: 0,
+            regexp_count: 0,
+            regexp_storage_size: 0,
+            array_buffer_size: 0,
+            obj_key_buffer_size: 0,
+            obj_value_buffer_size: 0,
+            literal_value_buffer_size: 0,
+            obj_shape_table_count: 0,
+            num_string_switch_imms: 0,
+            segment_id: 0,
+            cjs_module_count: 0,
+            function_source_count: 0,
+            debug_info_offset: 0,
+            options: BytecodeOptions::default(),
+            v98_variant: None,
+        };
+        body[..HEADER_SIZE].copy_from_slice(&hdr.to_bytes());
+        let digest = sha1(&body);
+        body.extend_from_slice(&digest);
+        assert!(body.len() < 64 * 1024);
+
+        let strict_err = HbcFile::decode(&body).unwrap_err();
+        assert!(matches!(
+            strict_err,
+            Error::DecodeBudgetExceeded {
+                limit: DEFAULT_MIN_DECODE_BUDGET,
+                ..
+            }
+        ));
+
+        let forensic_err =
+            HbcFile::decode_with_options(&body, DecodeOptions::forensic()).unwrap_err();
+        assert!(matches!(
+            forensic_err,
+            Error::DecodeBudgetExceeded {
+                limit: DEFAULT_MIN_DECODE_BUDGET,
+                ..
+            }
+        ));
+    }
 }

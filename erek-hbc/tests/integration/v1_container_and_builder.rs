@@ -4,20 +4,24 @@
 //! (including `(ltag & 1) == 0` absent markers), adversarial rejections, `256 KiB` stack budget,
 //! `N20` determinism, and `.hasm` disassembly across all 59 V1 `HbcOp` variants (`#111`).
 
-use erek_hbc::{
+use erek_hbc::debug::{
     DEBUG_NO_OFFSET, DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DebugFileRegion, DebugSourceLocation,
-    DecodeDiagnostic, DecodeOptions, Error, FOOTER_SIZE, FuncKind, FunctionDebugOffsets,
-    FunctionId, FunctionSourceLocations, FunctionSpec, HEADER_SIZE, HbcBuilder, HbcDebugInfo,
-    HbcFile, HbcOp, HbcString, HbcVersion, Label, LabelExceptionHandler, ProhibitInvoke, Reg,
-    ShapeId, SldValue, V1_PROPERTY_CACHING_DISABLED, V98Variant, disassemble_hbc,
-    parse_debug_info_v98, sha1, write_sleb128,
+    FunctionDebugOffsets, FunctionSourceLocations, parse_debug_info_v98,
+};
+use erek_hbc::{
+    DecodeDiagnostic, DecodeOptions, Error, FuncKind, FunctionId, FunctionSpec, HEADER_SIZE,
+    HbcBuilder, HbcDebugInfo, HbcFile, HbcOp, HbcString, HbcVersion, Label, LabelExceptionHandler,
+    ProhibitInvoke, Reg, ShapeId, SldValue, V1_PROPERTY_CACHING_DISABLED, V98Variant,
+    disassemble_hbc, inspect_summary,
 };
 
+const FOOTER_LEN: usize = 20;
+
 fn resign_footer(buf: &mut [u8]) {
-    let file_len = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]) as usize;
-    let body_end = file_len - FOOTER_SIZE;
-    let digest = sha1(&buf[..body_end]);
-    buf[body_end..file_len].copy_from_slice(&digest);
+    let summary = inspect_summary(buf).unwrap();
+    let file_len = summary.header.file_length as usize;
+    let body_end = file_len - FOOTER_LEN;
+    buf[body_end..file_len].copy_from_slice(&summary.computed_hash);
 }
 
 #[test]
@@ -579,20 +583,12 @@ fn v1_debug_info_4_header_sleb128_and_absent_marker_with_256k_stack() {
             let hasm = disassemble_hbc(&file);
             assert!(hasm.contains("env_idx 4"));
 
-            // 2. Direct `(ltag & 1) == 0` absent-location marker in V1 SLEB128 stream!
-            let mut src_data = Vec::new();
-            write_sleb128(&mut src_data, 0); // func_idx = 0
-            write_sleb128(&mut src_data, 10); // line = 10
-            write_sleb128(&mut src_data, 1); // col = 1
-            write_sleb128(&mut src_data, 0); // env_idx = 0
-            // Entry 1: absent marker at bc +3 (`ltag = 0`, no column SLEB128!)
-            write_sleb128(&mut src_data, 3);
-            write_sleb128(&mut src_data, 0);
-            // Entry 2: present location at bc +5 (`address = 8`), `line_delta = +2` -> `(2 << 3) | 1 = 17`, `col_delta = +4`
-            write_sleb128(&mut src_data, 5);
-            write_sleb128(&mut src_data, (2 << 3) | 1);
-            write_sleb128(&mut src_data, 4);
-            write_sleb128(&mut src_data, -1); // end of function block (`cur == src_data.len()`)
+            // 2. Direct `(ltag & 1) == 0` absent-location marker in V1 SLEB128 stream:
+            // Header: func_idx=0, line=10, col=1, env_idx=0 -> [0x00, 0x0A, 0x01, 0x00]
+            // Entry 1: absent marker at bc +3 (`ltag = 0`, no column SLEB128!) -> [0x03, 0x00]
+            // Entry 2: present at bc +5 (`address = 8`), `line_delta = +2` -> `(2 << 3) | 1 = 0x11`, `col_delta = +4` -> [0x05, 0x11, 0x04]
+            // End-of-block sentinel `-1` -> [0x7F]
+            let src_data: &[u8] = &[0x00, 0x0A, 0x01, 0x00, 0x03, 0x00, 0x05, 0x11, 0x04, 0x7F];
 
             let mut raw_dbg = Vec::new();
             let fname_bytes = b"absent.js";
@@ -608,7 +604,7 @@ fn v1_debug_info_4_header_sleb128_and_absent_marker_with_256k_stack() {
             raw_dbg.extend_from_slice(&0u32.to_le_bytes());
             raw_dbg.extend_from_slice(&0u32.to_le_bytes());
             raw_dbg.extend_from_slice(&DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID.to_le_bytes());
-            raw_dbg.extend_from_slice(&src_data);
+            raw_dbg.extend_from_slice(src_data);
 
             let parsed = parse_debug_info_v98(V98Variant::Release, &raw_dbg).unwrap();
             assert_eq!(parsed.function_locations.len(), 1);
@@ -861,33 +857,28 @@ fn v1_adversarial_malformed_container_rejections() {
         Err(Error::ShapeKeyOffsetOutOfBounds { shape_id: 0, .. })
     ));
 
-    // 4. Negative `addressDelta` in V1 `DebugInfo` rejected in Strict, diagnostic in Forensic!
-    let mut neg_src = Vec::new();
-    write_sleb128(&mut neg_src, 0);
-    write_sleb128(&mut neg_src, 1);
-    write_sleb128(&mut neg_src, 1);
-    write_sleb128(&mut neg_src, 0);
-    write_sleb128(&mut neg_src, -4); // negative addressDelta!
+    // 4. Negative `addressDelta` (`-4` = `0x7C` in SLEB128) in V1 `DebugInfo` rejected in Strict, diagnostic in Forensic!
+    let neg_src: &[u8] = &[0x00, 0x01, 0x01, 0x00, 0x7C];
     let mut bad_dbg = Vec::new();
     bad_dbg.extend_from_slice(&0u32.to_le_bytes());
     bad_dbg.extend_from_slice(&0u32.to_le_bytes());
     bad_dbg.extend_from_slice(&0u32.to_le_bytes());
     bad_dbg.extend_from_slice(&(neg_src.len() as u32).to_le_bytes());
-    bad_dbg.extend_from_slice(&neg_src);
+    bad_dbg.extend_from_slice(neg_src);
     assert!(matches!(
         parse_debug_info_v98(V98Variant::Release, &bad_dbg),
         Err(Error::DebugInfoOutOfBounds { .. })
     ));
 
     // Also attach corrupt debug_info to container and verify Forensic recovery!
-    let mut with_bad_dbg = base[..base.len() - FOOTER_SIZE].to_vec();
+    let mut with_bad_dbg = base[..base.len() - FOOTER_LEN].to_vec();
     while (with_bad_dbg.len() & 3) != 0 {
         with_bad_dbg.push(0);
     }
     let dbg_off = with_bad_dbg.len() as u32;
     with_bad_dbg.extend_from_slice(&bad_dbg);
-    let new_len = (with_bad_dbg.len() + FOOTER_SIZE) as u32;
-    with_bad_dbg.extend_from_slice(&[0u8; FOOTER_SIZE]);
+    let new_len = (with_bad_dbg.len() + FOOTER_LEN) as u32;
+    with_bad_dbg.extend_from_slice(&[0u8; FOOTER_LEN]);
     with_bad_dbg[32..36].copy_from_slice(&new_len.to_le_bytes());
     with_bad_dbg[108..112].copy_from_slice(&dbg_off.to_le_bytes());
     resign_footer(&mut with_bad_dbg);

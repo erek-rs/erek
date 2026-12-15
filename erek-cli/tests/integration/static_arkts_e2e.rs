@@ -27,7 +27,7 @@ use erek::abc::static_builder::{
 use erek::abc::{
     AccessFlags, Builder, Bytecode, CodeEntity, ModuleRecordDef, SourceLang, Type, isa,
 };
-use erek::pkg::{MODULE_ABC, MODULE_JSON, MODULE_STATIC_ABC, StoredZipBuilder};
+use erek::pkg::StoredZipBuilder;
 use erek_cli::cli::Cli;
 use erek_cli::decompile::{self, DecompileOptions};
 use erek_cli::input::{self, ModuleSelection};
@@ -108,9 +108,9 @@ fn collect_rel_files_sorted(root: &Path) -> Vec<String> {
 fn static_only_hap(module_name: &str, static_abc: &[u8]) -> Vec<u8> {
     let manifest = common::module_json(module_name);
     let mut zip = StoredZipBuilder::new();
-    zip.add_file(MODULE_JSON, &manifest)
+    zip.add_file("module.json", &manifest)
         .expect("add module.json");
-    zip.add_file(MODULE_STATIC_ABC, static_abc)
+    zip.add_file("ets/modules_static.abc", static_abc)
         .expect("add ets/modules_static.abc");
     zip.finish().expect("finish static .hap")
 }
@@ -120,11 +120,11 @@ fn static_only_hap(module_name: &str, static_abc: &[u8]) -> Vec<u8> {
 fn hybrid_arkts_hap(module_name: &str, dyn_abc: &[u8], static_abc: &[u8]) -> Vec<u8> {
     let manifest = common::module_json(module_name);
     let mut zip = StoredZipBuilder::new();
-    zip.add_file(MODULE_JSON, &manifest)
+    zip.add_file("module.json", &manifest)
         .expect("add module.json");
-    zip.add_file(MODULE_STATIC_ABC, static_abc)
+    zip.add_file("ets/modules_static.abc", static_abc)
         .expect("add ets/modules_static.abc");
-    zip.add_file(MODULE_ABC, dyn_abc)
+    zip.add_file("ets/modules.abc", dyn_abc)
         .expect("add ets/modules.abc");
     zip.finish().expect("finish hybrid .hap")
 }

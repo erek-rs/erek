@@ -20,7 +20,8 @@ use erek_ir::{Module, verify_module};
 use erek_model_ohos::{OHOS_SPECIFIER_POLICY, ohos_bridge_host_platform_model, ohos_preset};
 use erek_model_rn::{RN_SPECIFIER_POLICY, rn_platform_model, rn_preset};
 use erek_pkg::{
-    BytecodeKind, ContainerKind, ModulePartition, StoredZipBuilder, unpack_and_partition,
+    BytecodeKind, ContainerKind, ModulePartition, StoredZipBuilder, UnpackedPackage,
+    unpack_and_partition,
 };
 use erek_taint::driver::{PreparedModule, TaintConfig, TaintReport, run_taint_prepared};
 use erek_taint::platform::{
@@ -142,7 +143,10 @@ pub fn build_and_lift_rnoh_hap(abc_bytes: &[u8], hbc_bytes: &[u8]) -> LiftedRnoh
         ("ets/modules.abc", abc_bytes),
         ("resources/rawfile/bundle.harmony.js", hbc_bytes),
     ]);
-    let (pkg_mods, layout) = unpack_and_partition(&hap).expect("unpack RNOH .hap");
+    let UnpackedPackage {
+        modules: pkg_mods,
+        partition: layout,
+    } = unpack_and_partition(&hap).expect("unpack RNOH .hap");
     assert!(
         layout.is_hybrid_abc_hbc(),
         "expected hybrid .abc + .hbc container layout: {layout:?}"

@@ -2,12 +2,12 @@
 //!
 //! Produces valid `.hbc` containers accepted directly by Meta's upstream `hermes` VM and
 //! `hbcdump` disassembler across both Legacy (`v84`–`v96`) and Hermes V1 (`v98`–`v99`,
-//! with `v99` as the canonical production emit target per `ADR-26` §2.2), including 4-byte
-//! segment alignments, UTF-16 2-byte storage alignment, Jenkins identifier hashes,
-//! `SmallStringTableEntry` + `OverflowStringTableEntry`, version-aware `SLD` buffers +
-//! deduplicated `ShapeTableEntry` records, `12B`/`16B` `SmallFuncHeader` + automatic
-//! `31B`/`37B`/`36B` overflow `FunctionHeader`, `SwitchImm` / `UIntSwitchImm` /
-//! `StringSwitchImm` tables, `HBCExceptionHandlerInfo`, `DebugInfo`, and FIPS 180-4 SHA-1 footers.
+//! with `v99` as the canonical production emit target), including 4-byte segment alignments,
+//! UTF-16 2-byte storage alignment, Jenkins identifier hashes, `SmallStringTableEntry` +
+//! `OverflowStringTableEntry`, version-aware `SLD` buffers + deduplicated `ShapeTableEntry`
+//! records, `12B`/`16B` `SmallFuncHeader` + automatic `31B`/`37B`/`36B` overflow `FunctionHeader`,
+//! `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` tables, `HBCExceptionHandlerInfo`,
+//! `DebugInfo`, and FIPS 180-4 SHA-1 footers.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -131,6 +131,31 @@ struct PendingString {
     payload: RawStringPayload,
     is_identifier: bool,
     hash: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedStringEncoding {
+    Latin1,
+    Utf16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedStringSpan {
+    encoding: PackedStringEncoding,
+    byte_offset: u32,
+    unit_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StorageSlice {
+    offset: u32,
+    length: u32,
+}
+
+struct AssembledFunction {
+    offset: u32,
+    byte_len: u32,
+    handlers: Vec<ExceptionHandlerInfo>,
 }
 
 /// Deterministic pure-Rust `.hbc` container builder (`v84`–`v99`).
@@ -457,17 +482,17 @@ impl HbcBuilder {
     pub fn build(&self) -> Result<Vec<u8>, Error> {
         let is_v1 = self.version.is_v1();
         let (prepared_ops, num_string_switch_imms): (Vec<Cow<'_, [HbcOp]>>, u32) = if is_v1 {
-            let (ops_vec, ssi_cnt) = prepare_v1_function_ops(&self.functions)?;
+            let prepared = prepare_v1_function_ops(&self.functions)?;
             if self.version == HbcVersion::V98
                 && self.v98_variant == Some(V98Variant::Early)
-                && ssi_cnt > 0
+                && prepared.num_string_switch_imms > 0
             {
                 return Err(Error::VersionFeatureUnsupported {
                     version: self.version,
                     feature: "StringSwitchImm in V98Variant::Early",
                 });
             }
-            (ops_vec, ssi_cnt)
+            (prepared.ops, prepared.num_string_switch_imms)
         } else {
             (
                 self.functions
@@ -507,18 +532,29 @@ impl HbcBuilder {
         }
 
         let mut string_storage: Vec<u8> = Vec::new();
-        let mut raw_str_spans: Vec<(bool, u32, u32)> = vec![(false, 0, 0); self.strings.len()];
+        let mut raw_str_spans: Vec<PackedStringSpan> = vec![
+            PackedStringSpan {
+                encoding: PackedStringEncoding::Latin1,
+                byte_offset: 0,
+                unit_count: 0,
+            };
+            self.strings.len()
+        ];
         for (idx, ps) in self.strings.iter().enumerate() {
             if let RawStringPayload::Latin1(b) = &ps.payload {
-                let off =
+                let byte_offset =
                     u32::try_from(string_storage.len()).map_err(|_| Error::BuilderOverflow {
                         context: "stringStorage offset",
                     })?;
-                let len = u32::try_from(b.len()).map_err(|_| Error::BuilderOverflow {
+                let unit_count = u32::try_from(b.len()).map_err(|_| Error::BuilderOverflow {
                     context: "Latin1 string length",
                 })?;
                 string_storage.extend_from_slice(b);
-                raw_str_spans[idx] = (false, off, len);
+                raw_str_spans[idx] = PackedStringSpan {
+                    encoding: PackedStringEncoding::Latin1,
+                    byte_offset,
+                    unit_count,
+                };
             }
         }
         for (idx, ps) in self.strings.iter().enumerate() {
@@ -526,30 +562,36 @@ impl HbcBuilder {
                 if !units.is_empty() && (string_storage.len() & 1) != 0 {
                     string_storage.push(0);
                 }
-                let off =
+                let byte_offset =
                     u32::try_from(string_storage.len()).map_err(|_| Error::BuilderOverflow {
                         context: "stringStorage UTF-16 offset",
                     })?;
-                let len = u32::try_from(units.len()).map_err(|_| Error::BuilderOverflow {
-                    context: "UTF-16 string length",
-                })?;
+                let unit_count =
+                    u32::try_from(units.len()).map_err(|_| Error::BuilderOverflow {
+                        context: "UTF-16 string length",
+                    })?;
                 for &u in units {
                     string_storage.extend_from_slice(&u.to_le_bytes());
                 }
-                raw_str_spans[idx] = (true, off, len);
+                raw_str_spans[idx] = PackedStringSpan {
+                    encoding: PackedStringEncoding::Utf16,
+                    byte_offset,
+                    unit_count,
+                };
             }
         }
 
         let mut small_strings = Vec::with_capacity(self.strings.len());
         let mut overflow_strings: Vec<OverflowStringTableEntry> = Vec::new();
-        for &(is_utf16, off, len) in &raw_str_spans {
-            if off < SmallStringTableEntry::INVALID_OFFSET
-                && len < u32::from(SmallStringTableEntry::INVALID_LENGTH)
+        for &span in &raw_str_spans {
+            let is_utf16 = span.encoding == PackedStringEncoding::Utf16;
+            if span.byte_offset < SmallStringTableEntry::INVALID_OFFSET
+                && span.unit_count < u32::from(SmallStringTableEntry::INVALID_LENGTH)
             {
                 small_strings.push(SmallStringTableEntry {
                     is_utf16,
-                    offset: off,
-                    length: len as u8,
+                    offset: span.byte_offset,
+                    length: span.unit_count as u8,
                 });
             } else {
                 let ov_idx =
@@ -562,8 +604,8 @@ impl HbcBuilder {
                     });
                 }
                 overflow_strings.push(OverflowStringTableEntry {
-                    offset: off,
-                    length: len,
+                    offset: span.byte_offset,
+                    length: span.unit_count,
                 });
                 small_strings.push(SmallStringTableEntry {
                     is_utf16,
@@ -576,27 +618,29 @@ impl HbcBuilder {
         let mut bigint_table = Vec::with_capacity(self.bigints.len());
         let mut bigint_storage = Vec::new();
         for bi in &self.bigints {
-            let off = u32::try_from(bigint_storage.len()).map_err(|_| Error::BuilderOverflow {
-                context: "bigIntStorage",
-            })?;
-            let len = u32::try_from(bi.len()).map_err(|_| Error::BuilderOverflow {
+            let offset =
+                u32::try_from(bigint_storage.len()).map_err(|_| Error::BuilderOverflow {
+                    context: "bigIntStorage",
+                })?;
+            let length = u32::try_from(bi.len()).map_err(|_| Error::BuilderOverflow {
                 context: "BigInt byte length",
             })?;
             bigint_storage.extend_from_slice(bi);
-            bigint_table.push((off, len));
+            bigint_table.push(StorageSlice { offset, length });
         }
 
         let mut regexp_table = Vec::with_capacity(self.regexps.len());
         let mut regexp_storage = Vec::new();
         for re in &self.regexps {
-            let off = u32::try_from(regexp_storage.len()).map_err(|_| Error::BuilderOverflow {
-                context: "regExpStorage",
-            })?;
-            let len = u32::try_from(re.len()).map_err(|_| Error::BuilderOverflow {
+            let offset =
+                u32::try_from(regexp_storage.len()).map_err(|_| Error::BuilderOverflow {
+                    context: "regExpStorage",
+                })?;
+            let length = u32::try_from(re.len()).map_err(|_| Error::BuilderOverflow {
                 context: "RegExp byte length",
             })?;
             regexp_storage.extend_from_slice(re);
-            regexp_table.push((off, len));
+            regexp_table.push(StorageSlice { offset, length });
         }
 
         let mut buf = vec![0u8; HEADER_SIZE];
@@ -648,18 +692,18 @@ impl HbcBuilder {
 
         if self.version.has_bigint_table() {
             pad_align4(&mut buf);
-            for &(off, len) in &bigint_table {
-                buf.extend_from_slice(&off.to_le_bytes());
-                buf.extend_from_slice(&len.to_le_bytes());
+            for &entry in &bigint_table {
+                buf.extend_from_slice(&entry.offset.to_le_bytes());
+                buf.extend_from_slice(&entry.length.to_le_bytes());
             }
             pad_align4(&mut buf);
             buf.extend_from_slice(&bigint_storage);
         }
 
         pad_align4(&mut buf);
-        for &(off, len) in &regexp_table {
-            buf.extend_from_slice(&off.to_le_bytes());
-            buf.extend_from_slice(&len.to_le_bytes());
+        for &entry in &regexp_table {
+            buf.extend_from_slice(&entry.offset.to_le_bytes());
+            buf.extend_from_slice(&entry.length.to_le_bytes());
         }
         pad_align4(&mut buf);
         buf.extend_from_slice(&regexp_storage);
@@ -686,14 +730,14 @@ impl HbcBuilder {
         }
 
         pad_align4(&mut buf);
-        let mut assembled_spans: Vec<(u32, u32, Vec<ExceptionHandlerInfo>)> =
+        let mut assembled_functions: Vec<AssembledFunction> =
             Vec::with_capacity(self.functions.len());
 
         for (fn_idx, spec) in self.functions.iter().enumerate() {
-            let func_offset = u32::try_from(buf.len()).map_err(|_| Error::BuilderOverflow {
+            let offset = u32::try_from(buf.len()).map_err(|_| Error::BuilderOverflow {
                 context: "function bytecode offset",
             })?;
-            let base_align_mod4 = (func_offset & 3) as u8;
+            let base_align_mod4 = (offset & 3) as u8;
             let ops_slice = prepared_ops[fn_idx].as_ref();
             let enc = encode_isa(self.version, ops_slice, base_align_mod4).map_err(|source| {
                 Error::BuilderIsaEncode {
@@ -701,7 +745,7 @@ impl HbcBuilder {
                     source,
                 }
             })?;
-            let bc_size = u32::try_from(enc.code.len()).map_err(|_| Error::BuilderOverflow {
+            let byte_len = u32::try_from(enc.code.len()).map_err(|_| Error::BuilderOverflow {
                 context: "bytecode_size_in_bytes",
             })?;
             buf.extend_from_slice(&enc.code);
@@ -711,7 +755,7 @@ impl HbcBuilder {
             for lh in &spec.label_exception_handlers {
                 let resolve_lbl = |lbl: Label| -> Result<u32, Error> {
                     if (lbl.0 as usize) == enc.inst_offsets.len() {
-                        Ok(bc_size)
+                        Ok(byte_len)
                     } else {
                         enc.inst_offsets.get(lbl.0 as usize).copied().ok_or(
                             Error::InvalidExceptionHandler {
@@ -720,7 +764,7 @@ impl HbcBuilder {
                                 start: lbl.0,
                                 end: lbl.0,
                                 target: lbl.0,
-                                bytecode_size: bc_size,
+                                bytecode_size: byte_len,
                             },
                         )
                     }
@@ -731,20 +775,24 @@ impl HbcBuilder {
                     target: resolve_lbl(lh.target)?,
                 });
             }
-            assembled_spans.push((func_offset, bc_size, handlers));
+            assembled_functions.push(AssembledFunction {
+                offset,
+                byte_len,
+                handlers,
+            });
         }
 
         pad_align4(&mut buf);
         for (fn_idx, spec) in self.functions.iter().enumerate() {
-            let (func_offset, bc_size, ref handlers) = assembled_spans[fn_idx];
+            let assembled = &assembled_functions[fn_idx];
             let hdr_slot = func_headers_pos + fn_idx * func_header_stride;
             let span = EncodedFnSpan {
                 fn_idx: fn_idx as u32,
                 spec,
                 effective_ops: prepared_ops[fn_idx].as_ref(),
-                func_offset,
-                bc_size,
-                handlers,
+                func_offset: assembled.offset,
+                bc_size: assembled.byte_len,
+                handlers: &assembled.handlers,
             };
             if is_v1 {
                 let small12 = emit_v1_function_header_and_info(

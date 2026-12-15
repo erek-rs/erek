@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use erek_hbc::debug::{DebugSourceLocation, FunctionSourceLocations};
 use erek_hbc::isa::{Reg, StringId};
-use erek_hbc::{DebugSourceLocation, FunctionSourceLocations, HbcDebugInfo, HbcFile, HbcFunction};
+use erek_hbc::{HbcDebugInfo, HbcFile, HbcFunction};
 use erek_ir::ssa_build::IrArenas;
 use erek_ir::{ColumnEntry, Const, ConstId, DebugData, FunctionData, LineEntry, Loc, Sym};
 

@@ -4,9 +4,8 @@
 //! UTF-16 surrogates (`ADR-09`), and `arguments` accessors.
 
 use erek_hbc::isa::{HbcOp, HbcRegexOpcode, HbcVersion, Label, Reg};
-use erek_hbc::{
-    FunctionSpec, HbcBuilder, HbcFile, LabelExceptionHandler, RegexBytecodeHeader, SldValue,
-};
+use erek_hbc::regex::RegexBytecodeHeader;
+use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, LabelExceptionHandler, SldValue};
 use erek_hbc_ir::lift::{LiftOptions, lift_hbc, lift_hbc_with_options};
 use erek_ir::{
     BinOp, CmpOp, Const, Dialect, FuncId, FuncRole, Module, Op, UnOp, modules_structurally_eq,

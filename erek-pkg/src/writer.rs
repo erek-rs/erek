@@ -7,8 +7,7 @@
 //! jitter and zero external compression state by default (`METHOD_STORED`).
 
 use crate::Error;
-use crate::magic::{ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC};
-use crate::zip::{METHOD_STORED, crc32_ieee};
+use crate::zip::{METHOD_STORED, ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, crc32_ieee};
 
 const CD_MAGIC: [u8; 4] = *b"PK\x01\x02";
 const ZIP_VERSION_20: u16 = 20;
@@ -296,7 +295,8 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::{StoredZipBuilder, checked_non_zip64_count, checked_non_zip64_u32};
-    use crate::{EntryData, Error, PayloadKind, ZipArchive, classify_payload, crc32_ieee};
+    use crate::zip::crc32_ieee;
+    use crate::{EntryData, Error, PayloadKind, ZipArchive, classify_payload};
 
     #[test]
     fn empty_builder_emits_minimal_22_byte_eocd() {

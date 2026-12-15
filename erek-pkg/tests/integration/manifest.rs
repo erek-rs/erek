@@ -2,7 +2,7 @@
 //! Stage `module.json` and FA `config.json` manifests.
 
 use crate::common::*;
-use erek_pkg::{MODULE_ABC, ManifestSummary, abc_modules, parse_manifest_summary};
+use erek_pkg::{ManifestSummary, abc_modules, parse_manifest_summary};
 
 #[test]
 fn stage_manifest_extracts_module_name_and_type_ignoring_nested_abilities() {
@@ -238,7 +238,7 @@ fn abc_module_manifest_summary_handles_stage_fa_hqf_and_corrupt_json() {
             "module.json",
             br#"{"module":{"name":"stage_mod","type":"entry"}}"#,
         ),
-        ZipEntry::stored(MODULE_ABC, fake_abc),
+        ZipEntry::stored("ets/modules.abc", fake_abc),
     ])
     .bytes;
     let stage_mods = abc_modules(&stage_hap).expect("stage hap");
@@ -279,7 +279,7 @@ fn abc_module_manifest_summary_handles_stage_fa_hqf_and_corrupt_json() {
     // .hqf with `patch.json` only -> `manifest_summary()` is `None`.
     let hqf = build_zip(&[
         ZipEntry::stored("patch.json", br#"{"patch":{"name":"p"}}"#),
-        ZipEntry::stored(MODULE_ABC, fake_abc),
+        ZipEntry::stored("ets/modules.abc", fake_abc),
     ])
     .bytes;
     let hqf_mods = abc_modules(&hqf).expect("hqf");
@@ -289,7 +289,7 @@ fn abc_module_manifest_summary_handles_stage_fa_hqf_and_corrupt_json() {
     // while `manifest_summary()` cleanly returns `None`.
     let bad_json_hap = build_zip(&[
         ZipEntry::stored("module.json", b"{not valid json"),
-        ZipEntry::stored(MODULE_ABC, fake_abc),
+        ZipEntry::stored("ets/modules.abc", fake_abc),
     ])
     .bytes;
     let bad_mods = abc_modules(&bad_json_hap).expect("container remains valid");

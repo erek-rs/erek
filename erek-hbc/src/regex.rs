@@ -1,4 +1,59 @@
-//! Compiled Hermes `RegExp` bytecode header & instruction decoder (`RegexBytecode.h`).
+//! Compiled Hermes `RegExp` bytecode header and instruction decoder (`v84`–`v99`).
+//!
+//! Hermes precompiles every static regular expression literal (`HbcOp::CreateRegExp`) into a
+//! compact, platform-independent state-machine bytecode stored inside `regExpTable` /
+//! `regExpStorage` ([`HbcRegExp`](crate::HbcRegExp)).
+//!
+//! # Wire Layout
+//!
+//! 1. **[`RegexBytecodeHeader`] (`6` bytes, [`REGEX_HEADER_SIZE`])**:
+//!    - `marked_count: u16` — number of capture groups (`(...)`).
+//!    - `loop_count: u16` — number of counted/capture loop state slots.
+//!    - `syntax_flags: u8` — [`RegexSyntaxFlags`] bitmask (`i`, `g`, `m`, `u`, `s`, `y`).
+//!    - `constraints: u8` — quick-reject `MatchConstraintSet` bitmask (e.g. non-ASCII / anchored
+//!      start requirements).
+//! 2. **Instruction Stream (`bytes[6..]`)**:
+//!    - Sequential stream of `29` [`isa::HbcRegexOpcode`](crate::isa::HbcRegexOpcode) instructions
+//!      (`0x00..=0x1C`) decoded into structured [`RegexInsn`] / [`RegexOp`] records with
+//!      stream-relative `byte_offset`s:
+//!      - Anchors & wildcards (`LeftAnchor`, `RightAnchor`, `MatchAny`, `U16MatchAny`,
+//!        `MatchAnyButNewline`, `U16MatchAnyButNewline`, `WordBoundary`, `Goal`),
+//!      - Literal matchers (`MatchChar8`, `MatchChar16`, `U16MatchChar32`, `MatchNChar8`, and
+//!        case-insensitive `*ICase*` variants),
+//!      - Character classes (`Bracket` / `U16Bracket` packing negation, `3`-bit positive/negative
+//!        `\d \s \w` class masks, and 8-byte inclusive [`BracketRange32`] intervals),
+//!      - Control flow, captures & lookarounds (`Alternation`, `Jump32`,
+//!        `BeginMarkedSubexpression`, `EndMarkedSubexpression`, `BackRef`, `Lookaround`,
+//!        `BeginLoop`/`EndLoop`, `BeginSimpleLoop`/`EndSimpleLoop`, `Width1Loop`).
+//!
+//! # Example
+//!
+//! ```
+//! use erek_hbc::isa::HbcRegexOpcode;
+//! use erek_hbc::regex::{
+//!     RegexBytecodeHeader, RegexOp, RegexSyntaxFlags, parse_regex_bytecode,
+//! };
+//!
+//! let mut bytes = RegexBytecodeHeader {
+//!     marked_count: 0,
+//!     loop_count: 0,
+//!     syntax_flags: RegexSyntaxFlags::IGNORE_CASE.bits(),
+//!     constraints: 0,
+//! }
+//! .to_bytes()
+//! .to_vec();
+//! bytes.push(HbcRegexOpcode::LeftAnchor as u8);
+//! bytes.extend_from_slice(&[HbcRegexOpcode::MatchCharICase8 as u8, b'a']);
+//! bytes.push(HbcRegexOpcode::Goal as u8);
+//!
+//! let compiled = parse_regex_bytecode(0, &bytes).unwrap();
+//! assert!(compiled.header.flags().contains(RegexSyntaxFlags::IGNORE_CASE));
+//! assert_eq!(compiled.insns.len(), 3);
+//! assert!(matches!(
+//!     compiled.insns[1].op,
+//!     RegexOp::MatchChar8 { ch: b'a', icase: true }
+//! ));
+//! ```
 
 use bitflags::bitflags;
 

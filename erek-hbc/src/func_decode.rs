@@ -164,6 +164,20 @@ fn parse_v1_flags_checked(
     }
 }
 
+struct V1SmallByte10Fields {
+    write_cache_size: u8,
+    num_cache_new_object: u8,
+    private_name_cache_size: u8,
+}
+
+struct V1LargeTailFields {
+    read_cache_size: u8,
+    write_cache_size: u8,
+    num_cache_new_object: u8,
+    private_name_cache_size: u8,
+    raw_flags: u8,
+}
+
 fn parse_v1_func_header(
     func_id: u32,
     version: HbcVersion,
@@ -187,10 +201,18 @@ fn parse_v1_func_header(
     let b10 = chunk[10];
     let b11 = chunk[11];
 
-    let (small_wc, small_cno, small_pnc) = if version == HbcVersion::V98 {
-        (b10 & 0x3F, (b10 >> 6) & 1, (b10 >> 7) & 1)
+    let small_b10 = if version == HbcVersion::V98 {
+        V1SmallByte10Fields {
+            write_cache_size: b10 & 0x3F,
+            num_cache_new_object: (b10 >> 6) & 1,
+            private_name_cache_size: (b10 >> 7) & 1,
+        }
     } else {
-        (b10 & 0x7F, 0, (b10 >> 7) & 1)
+        V1SmallByte10Fields {
+            write_cache_size: b10 & 0x7F,
+            num_cache_new_object: 0,
+            private_name_cache_size: (b10 >> 7) & 1,
+        }
     };
 
     let mut small_flags = parse_v1_flags_checked(func_id, b11, strict, diagnostics)?;
@@ -240,12 +262,24 @@ fn parse_v1_func_header(
         let non_ptr_reg_count = u32_le(lh, 24).min(u32::from(u8::MAX)) as u8;
         let frame_size = u32_le(lh, 28);
 
-        let (rc, wc, cno, pnc, raw_lflags) = if version == HbcVersion::V98 {
-            (lh[32], lh[33], lh[34], lh[35], lh[36])
+        let tail = if version == HbcVersion::V98 {
+            V1LargeTailFields {
+                read_cache_size: lh[32],
+                write_cache_size: lh[33],
+                num_cache_new_object: lh[34],
+                private_name_cache_size: lh[35],
+                raw_flags: lh[36],
+            }
         } else {
-            (lh[32], lh[33], 0, lh[34], lh[35])
+            V1LargeTailFields {
+                read_cache_size: lh[32],
+                write_cache_size: lh[33],
+                num_cache_new_object: 0,
+                private_name_cache_size: lh[34],
+                raw_flags: lh[35],
+            }
         };
-        let mut l_flags = parse_v1_flags_checked(func_id, raw_lflags, strict, diagnostics)?;
+        let mut l_flags = parse_v1_flags_checked(func_id, tail.raw_flags, strict, diagnostics)?;
         l_flags.overflowed = true;
         Ok(Some(ParsedFuncHeader {
             offset,
@@ -255,13 +289,13 @@ fn parse_v1_func_header(
             info_offset: large_off,
             frame_size,
             environment_size: 0,
-            highest_read_cache_index: rc,
-            highest_write_cache_index: wc,
+            highest_read_cache_index: tail.read_cache_size,
+            highest_write_cache_index: tail.write_cache_size,
             loop_depth,
             number_reg_count,
             non_ptr_reg_count,
-            private_name_cache_size: pnc,
-            num_cache_new_object: cno,
+            private_name_cache_size: tail.private_name_cache_size,
+            num_cache_new_object: tail.num_cache_new_object,
             flags: l_flags,
             meta_start: le,
         }))
@@ -291,12 +325,12 @@ fn parse_v1_func_header(
             frame_size: small_frame,
             environment_size: 0,
             highest_read_cache_index: small_rc,
-            highest_write_cache_index: small_wc,
+            highest_write_cache_index: small_b10.write_cache_size,
             loop_depth: small_loop_depth,
             number_reg_count: small_num_regs,
             non_ptr_reg_count: small_non_ptr_regs,
-            private_name_cache_size: small_pnc,
-            num_cache_new_object: small_cno,
+            private_name_cache_size: small_b10.private_name_cache_size,
+            num_cache_new_object: small_b10.num_cache_new_object,
             flags: small_flags,
             meta_start: 0,
         }))

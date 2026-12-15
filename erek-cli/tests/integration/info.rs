@@ -121,7 +121,7 @@ fn static_version_header_reports_static_type() {
 #[test]
 fn hybrid_arkts_hap_orders_dynamic_before_static_across_info_and_dis() {
     use erek::abc::{AccessFlags, Builder, Bytecode, SourceLang, Type, isa};
-    use erek::pkg::{MODULE_ABC, MODULE_JSON, MODULE_STATIC_ABC, StoredZipBuilder};
+    use erek::pkg::StoredZipBuilder;
     use erek_cli::dis;
 
     let dyn_abc = {
@@ -143,9 +143,9 @@ fn hybrid_arkts_hap_orders_dynamic_before_static_across_info_and_dis() {
     // central directory to verify canonical `[ets/modules.abc, ets/modules_static.abc]`
     // extraction ordering (`N20`).
     let mut zip = StoredZipBuilder::new();
-    zip.add_file(MODULE_JSON, &manifest).unwrap();
-    zip.add_file(MODULE_STATIC_ABC, &static_abc).unwrap();
-    zip.add_file(MODULE_ABC, &dyn_abc).unwrap();
+    zip.add_file("module.json", &manifest).unwrap();
+    zip.add_file("ets/modules_static.abc", &static_abc).unwrap();
+    zip.add_file("ets/modules.abc", &dyn_abc).unwrap();
     let hap = zip.finish().unwrap();
 
     let modules = input::load_bytes(&hap, "hybrid.hap", ModuleSelection::All).unwrap();

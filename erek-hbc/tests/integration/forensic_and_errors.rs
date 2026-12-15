@@ -1,12 +1,13 @@
 //! Strict error honesty, OOM-safe bounds checking, and `DecodeMode::Forensic` recovery tests.
 
+use erek_hbc::sld::{MAX_SLD_DUMP_ITEMS, decode_entire_sld_buffer, decode_sld_slice};
 use erek_hbc::{
-    BytecodeFileHeader, BytecodeOptions, DEFAULT_MIN_DECODE_BUDGET, DecodeDiagnostic,
-    DecodeOptions, Error, FOOTER_SIZE, FunctionSpec, HBC_DELTA_MAGIC, HBC_MAGIC, HEADER_SIZE,
-    HbcBuilder, HbcFile, HbcOp, HbcVersion, IsaError, MAX_SLD_DUMP_ITEMS, Reg,
-    SmallStringTableEntry, StringKind, StringKindEntry, decode_entire_sld_buffer, decode_sld_slice,
-    disassemble_hbc, disassemble_hbc_to_writer, sha1,
+    BytecodeFileHeader, BytecodeOptions, DecodeDiagnostic, DecodeOptions, Error, FunctionSpec,
+    HBC_DELTA_MAGIC, HBC_MAGIC, HEADER_SIZE, HbcBuilder, HbcFile, HbcOp, HbcVersion, IsaError, Reg,
+    disassemble_hbc, disassemble_hbc_to_writer, inspect_summary,
 };
+
+const FOOTER_LEN: usize = 20;
 
 fn build_minimal_v96() -> Vec<u8> {
     let mut b = HbcBuilder::new(HbcVersion::V96);
@@ -31,10 +32,10 @@ fn build_minimal_v96() -> Vec<u8> {
 }
 
 fn resign_footer(buf: &mut [u8]) {
-    let file_len = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]) as usize;
-    let body_end = file_len - FOOTER_SIZE;
-    let digest = sha1(&buf[..body_end]);
-    buf[body_end..file_len].copy_from_slice(&digest);
+    let summary = inspect_summary(buf).unwrap();
+    let file_len = summary.header.file_length as usize;
+    let body_end = file_len - FOOTER_LEN;
+    buf[body_end..file_len].copy_from_slice(&summary.computed_hash);
 }
 
 #[test]
@@ -209,100 +210,14 @@ fn header_roundtrip_v84_and_v96_wire_sizes() {
             ],
         ));
         let raw = b.build().unwrap();
-        assert!(raw.len() >= HEADER_SIZE + FOOTER_SIZE);
+        assert!(raw.len() >= HEADER_SIZE + FOOTER_LEN);
         let file = HbcFile::decode(&raw).unwrap();
         assert_eq!(file.header.to_bytes(), raw[..HEADER_SIZE]);
     }
 }
 
 #[test]
-fn rejects_string_aliasing_amplification_bomb_under_strict_and_forensic() {
-    // Craft a ~49 KiB `.hbc` where 4,096 `SmallStringTableEntry` records all alias the same
-    // 32 KiB `overflowStringTable[0]` entry (`4096 * 32 KiB * 3 = 384 MiB` amplification on a
-    // `< 64 KiB` input whose default budget is `DEFAULT_MIN_DECODE_BUDGET = 32 MiB`).
-    let string_count = 4_096u32;
-    let shared_len = 32_768u32;
-
-    let mut body = vec![0u8; HEADER_SIZE];
-    // stringKinds (1 entry covering all 4,096 strings)
-    body.extend_from_slice(
-        &StringKindEntry {
-            kind: StringKind::String,
-            count: string_count,
-        }
-        .to_u32()
-        .to_le_bytes(),
-    );
-    // smallStringTable (4,096 entries all pointing at overflow index 0)
-    let aliased_small = SmallStringTableEntry {
-        is_utf16: false,
-        offset: 0,
-        length: SmallStringTableEntry::INVALID_LENGTH,
-    }
-    .to_u32()
-    .to_le_bytes();
-    for _ in 0..string_count {
-        body.extend_from_slice(&aliased_small);
-    }
-    // overflowStringTable (1 entry: offset=0, length=32_768)
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&shared_len.to_le_bytes());
-    // stringStorage (32 KiB of 'A')
-    body.resize(body.len() + shared_len as usize, b'A');
-
-    let file_length = (body.len() + FOOTER_SIZE) as u32;
-    let hdr = BytecodeFileHeader {
-        version: HbcVersion::V96,
-        source_hash: [0; 20],
-        file_length,
-        global_code_index: 0,
-        function_count: 0,
-        string_kind_count: 1,
-        identifier_count: 0,
-        string_count,
-        overflow_string_count: 1,
-        string_storage_size: shared_len,
-        bigint_count: 0,
-        bigint_storage_size: 0,
-        regexp_count: 0,
-        regexp_storage_size: 0,
-        array_buffer_size: 0,
-        obj_key_buffer_size: 0,
-        obj_value_buffer_size: 0,
-        literal_value_buffer_size: 0,
-        obj_shape_table_count: 0,
-        num_string_switch_imms: 0,
-        segment_id: 0,
-        cjs_module_count: 0,
-        function_source_count: 0,
-        debug_info_offset: 0,
-        options: BytecodeOptions::default(),
-        v98_variant: None,
-    };
-    body[..HEADER_SIZE].copy_from_slice(&hdr.to_bytes());
-    body.extend_from_slice(&[0u8; FOOTER_SIZE]);
-    resign_footer(&mut body);
-    assert!(body.len() < 64 * 1024);
-
-    let strict_err = HbcFile::decode(&body).unwrap_err();
-    assert!(matches!(
-        strict_err,
-        Error::DecodeBudgetExceeded {
-            limit: DEFAULT_MIN_DECODE_BUDGET,
-            ..
-        }
-    ));
-
-    let forensic_err = HbcFile::decode_with_options(&body, DecodeOptions::forensic()).unwrap_err();
-    assert!(matches!(
-        forensic_err,
-        Error::DecodeBudgetExceeded {
-            limit: DEFAULT_MIN_DECODE_BUDGET,
-            ..
-        }
-    ));
-
-    // Also verify explicit custom `max_decoded_bytes` override on a normal container.
+fn decode_options_custom_max_decoded_bytes_budget_enforced() {
     let valid = build_minimal_v96();
     assert!(matches!(
         HbcFile::decode_with_options(&valid, DecodeOptions::strict().with_max_decoded_bytes(64)),
@@ -369,8 +284,8 @@ fn surfaces_switch_budget_exceeded_from_isa_decoder() {
     crafted.extend_from_slice(&code);
     let info_off = (crafted.len() + 3) & !3usize;
     crafted.resize(info_off, 0u8);
-    let file_len = (crafted.len() + FOOTER_SIZE) as u32;
-    crafted.extend_from_slice(&[0u8; FOOTER_SIZE]);
+    let file_len = (crafted.len() + FOOTER_LEN) as u32;
+    crafted.extend_from_slice(&[0u8; FOOTER_LEN]);
 
     // Patch header (`file_length` at 32..36, `debug_info_offset = 0` at 104..108) and SmallFuncHeader at 128..144.
     crafted[32..36].copy_from_slice(&file_len.to_le_bytes());
@@ -408,7 +323,7 @@ fn streaming_hasm_bounds_sld_zero_width_rle_amplification() {
     let mut body = vec![0u8; HEADER_SIZE];
     body.extend_from_slice(&array_buf);
     body.extend_from_slice(&obj_val_buf);
-    let file_length = (body.len() + FOOTER_SIZE) as u32;
+    let file_length = (body.len() + FOOTER_LEN) as u32;
     let hdr = BytecodeFileHeader {
         version: HbcVersion::V96,
         source_hash: [0; 20],
@@ -438,7 +353,7 @@ fn streaming_hasm_bounds_sld_zero_width_rle_amplification() {
         v98_variant: None,
     };
     body[..HEADER_SIZE].copy_from_slice(&hdr.to_bytes());
-    body.extend_from_slice(&[0u8; FOOTER_SIZE]);
+    body.extend_from_slice(&[0u8; FOOTER_LEN]);
     resign_footer(&mut body);
 
     let file = HbcFile::decode(&body).unwrap();

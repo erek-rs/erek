@@ -1,16 +1,17 @@
-//! Integration tests for public `crc32_ieee`, `StoredZipBuilder`, and generic
-//! multi-VM bytecode container partitioning (`ModulePartition`,
-//! `partition_modules`, `unpack_and_partition`).
+//! Integration tests for public `zip::crc32_ieee`, `StoredZipBuilder`, and
+//! generic multi-VM bytecode container partitioning (`UnpackedPackage`,
+//! `ModulePartition`, `partition_modules`, `unpack_and_partition`).
 
 use std::borrow::Cow;
 
 use crate::common::{
     ZipEntry, build_zip, crc32 as oracle_crc32, hermes_hbc_payload, panda_abc_payload,
 };
+use erek_pkg::zip::{METHOD_DEFLATE, METHOD_STORED, ZIP_EMPTY_EOCD_MAGIC, crc32_ieee};
 use erek_pkg::{
-    BytecodeKind, Compression, ContainerKind, EntryData, Error, METHOD_DEFLATE, METHOD_STORED,
-    MODULE_ABC, ModulePartition, PayloadKind, StoredZipBuilder, ZIP_EMPTY_EOCD_MAGIC, ZipArchive,
-    classify_payload, crc32_ieee, partition_modules, pkg_modules, unpack_and_partition,
+    BytecodeKind, Compression, ContainerKind, EntryData, Error, ModulePartition, PayloadKind,
+    StoredZipBuilder, UnpackedPackage, ZipArchive, classify_payload, partition_modules,
+    pkg_modules, unpack_and_partition,
 };
 
 #[test]
@@ -67,7 +68,7 @@ fn stored_zip_builder_matches_independent_oracle_and_roundtrips_zero_copy_entrie
         .expect("add module.json")
         .add_file("resources/rawfile/bundle.harmony.js", &hbc)
         .expect("add hbc")
-        .add_file(MODULE_ABC, &abc)
+        .add_file("ets/modules.abc", &abc)
         .expect("add abc")
         .add_file("empty.txt", b"")
         .expect("add empty.txt");
@@ -76,7 +77,7 @@ fn stored_zip_builder_matches_independent_oracle_and_roundtrips_zero_copy_entrie
     b2.add_file("module.json", manifest).expect("add");
     b2.add_file("resources/rawfile/bundle.harmony.js", &hbc)
         .expect("add");
-    b2.add_file(MODULE_ABC, &abc).expect("add");
+    b2.add_file("ets/modules.abc", &abc).expect("add");
     b2.add_file("empty.txt", b"").expect("add");
 
     assert_eq!(b1.len(), 4);
@@ -89,7 +90,7 @@ fn stored_zip_builder_matches_independent_oracle_and_roundtrips_zero_copy_entrie
     let oracle = build_zip(&[
         ZipEntry::stored("module.json", manifest),
         ZipEntry::stored("resources/rawfile/bundle.harmony.js", &hbc),
-        ZipEntry::stored(MODULE_ABC, &abc),
+        ZipEntry::stored("ets/modules.abc", &abc),
         ZipEntry::stored("empty.txt", b""),
     ]);
     assert_eq!(zip1, oracle.bytes);
@@ -97,7 +98,7 @@ fn stored_zip_builder_matches_independent_oracle_and_roundtrips_zero_copy_entrie
     let archive = ZipArchive::open(&zip1).expect("open built archive");
     assert_eq!(archive.len(), 4);
 
-    let abc_meta = archive.entry(MODULE_ABC).expect("abc entry");
+    let abc_meta = archive.entry("ets/modules.abc").expect("abc entry");
     assert_eq!(abc_meta.method, METHOD_STORED);
     assert_eq!(abc_meta.crc32, crc32_ieee(&abc));
     let EntryData::Borrowed(borrowed_abc) = archive.read_entry(abc_meta).expect("read abc") else {
@@ -304,12 +305,17 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
     pure_abc_hap
         .add_file("module.json", br#"{"module":{"name":"entry"}}"#)
         .expect("add")
-        .add_file(MODULE_ABC, &abc0)
+        .add_file("ets/modules.abc", &abc0)
         .expect("add")
         .add_file("ets/FeatureAbility.abc", &abc1)
         .expect("add");
     let pure_abc_bytes = pure_abc_hap.into_bytes().expect("into_bytes");
-    let (abc_mods, abc_part) = unpack_and_partition(&pure_abc_bytes).expect("pure abc hap");
+    let unpacked_abc = unpack_and_partition(&pure_abc_bytes).expect("pure abc hap");
+    assert_eq!(unpacked_abc, unpacked_abc.clone());
+    let UnpackedPackage {
+        modules: abc_mods,
+        partition: abc_part,
+    } = unpacked_abc;
     assert_eq!(abc_mods.len(), 2);
     assert_eq!(
         abc_part,
@@ -334,7 +340,10 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
         .add_file("assets/index.android.bundle", &hbc0)
         .expect("add");
     let pure_hbc_bytes = pure_hbc_apk.into_bytes().expect("into_bytes");
-    let (hbc_mods, hbc_part) = unpack_and_partition(&pure_hbc_bytes).expect("pure hbc apk");
+    let UnpackedPackage {
+        modules: hbc_mods,
+        partition: hbc_part,
+    } = unpack_and_partition(&pure_hbc_bytes).expect("pure hbc apk");
     assert_eq!(hbc_mods.len(), 1);
     assert_eq!(hbc_mods[0].container_kind, ContainerKind::AndroidApk);
     assert_eq!(
@@ -357,12 +366,15 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
     abc_plus_delta
         .add_file("module.json", br#"{"module":{"name":"entry"}}"#)
         .expect("add")
-        .add_file(MODULE_ABC, &abc0)
+        .add_file("ets/modules.abc", &abc0)
         .expect("add")
         .add_file("resources/rawfile/patch.delta.hbc", &delta0)
         .expect("add");
     let abc_plus_delta_bytes = abc_plus_delta.into_bytes().expect("into_bytes");
-    let (_, delta_only_part) = unpack_and_partition(&abc_plus_delta_bytes).expect("abc + delta");
+    let UnpackedPackage {
+        partition: delta_only_part,
+        ..
+    } = unpack_and_partition(&abc_plus_delta_bytes).expect("abc + delta");
     assert_eq!(
         delta_only_part,
         ModulePartition {
@@ -394,7 +406,7 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
             b"console.log('ignored plain JS');",
         )
         .expect("add")
-        .add_file(MODULE_ABC, &abc0)
+        .add_file("ets/modules.abc", &abc0)
         .expect("add");
 
     let mut inner_feature_hsp = StoredZipBuilder::new();
@@ -404,7 +416,7 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
             br#"{"module":{"name":"shared_hsp","type":"shared"}}"#,
         )
         .expect("add")
-        .add_file(MODULE_ABC, &abc1)
+        .add_file("ets/modules.abc", &abc1)
         .expect("add");
 
     let inner_entry_bytes = inner_entry_hap.into_bytes().expect("entry.hap bytes");
@@ -420,11 +432,13 @@ fn partition_modules_and_unpack_and_partition_classify_single_vm_hybrid_and_delt
         .expect("add");
 
     let app_bytes = outer_app.into_bytes().expect("app bytes");
-    let (hybrid_mods, hybrid_part) =
-        unpack_and_partition(&app_bytes).expect("unpack hybrid RNOH .app");
+    let UnpackedPackage {
+        modules: hybrid_mods,
+        partition: hybrid_part,
+    } = unpack_and_partition(&app_bytes).expect("unpack hybrid RNOH .app");
     assert_eq!(hybrid_mods.len(), 4);
     assert_eq!(hybrid_mods[0].kind, BytecodeKind::Abc);
-    assert_eq!(hybrid_mods[0].entry_name, MODULE_ABC);
+    assert_eq!(hybrid_mods[0].entry_name, "ets/modules.abc");
     assert_eq!(hybrid_mods[0].container_path, ["entry.hap".to_string()]);
     assert_eq!(hybrid_mods[1].kind, BytecodeKind::Hbc);
     assert_eq!(

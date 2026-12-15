@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::builder::FunctionSpec;
 use crate::debug::FunctionDebugOffsets;
+use crate::debug_encode::FuncSourceBlockOffsets;
 use crate::error::Error;
 use crate::func_decode::{
     LARGE_FUNC_HEADER_SIZE_LEGACY, LARGE_FUNC_HEADER_SIZE_V98, LARGE_FUNC_HEADER_SIZE_V99,
@@ -37,14 +38,20 @@ fn bump_v1_cache(cur: &mut u8, cache_idx: u8) {
     }
 }
 
-/// Compute minimum required `(read_cache_size, write_cache_size, private_name_cache_size, num_cache_new_object)`
-/// across `ops` under Hermes V1 rules (`cache_idx == 0xFF` means uncached -> `0` slots).
+/// Auto-computed Hermes V1 inline-cache slot counts across a function's `HbcOp` stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct V1CacheSizes {
+    pub(crate) read: u8,
+    pub(crate) write: u8,
+    pub(crate) private_name: u8,
+    pub(crate) new_object: u8,
+}
+
+/// Compute minimum required inline-cache slot counts across `ops` under Hermes V1 rules
+/// (`cache_idx == 0xFF` means uncached -> `0` slots).
 #[must_use]
-pub(crate) fn compute_v1_cache_sizes(ops: &[HbcOp]) -> (u8, u8, u8, u8) {
-    let mut rc = 0u8;
-    let mut wc = 0u8;
-    let mut pnc = 0u8;
-    let mut cno = 0u8;
+pub(crate) fn compute_v1_cache_sizes(ops: &[HbcOp]) -> V1CacheSizes {
+    let mut sizes = V1CacheSizes::default();
 
     for op in ops {
         match *op {
@@ -52,7 +59,9 @@ pub(crate) fn compute_v1_cache_sizes(ops: &[HbcOp]) -> (u8, u8, u8, u8) {
             | HbcOp::GetByIdWithReceiver { cache_idx, .. }
             | HbcOp::TryGetById { cache_idx, .. }
             | HbcOp::CreateThisForNew { cache_idx, .. }
-            | HbcOp::CreateThisForSuper { cache_idx, .. } => bump_v1_cache(&mut rc, cache_idx),
+            | HbcOp::CreateThisForSuper { cache_idx, .. } => {
+                bump_v1_cache(&mut sizes.read, cache_idx);
+            }
 
             HbcOp::PutById { cache_idx, .. }
             | HbcOp::PutByIdLoose { cache_idx, .. }
@@ -60,23 +69,35 @@ pub(crate) fn compute_v1_cache_sizes(ops: &[HbcOp]) -> (u8, u8, u8, u8) {
             | HbcOp::TryPutById { cache_idx, .. }
             | HbcOp::TryPutByIdLoose { cache_idx, .. }
             | HbcOp::TryPutByIdStrict { cache_idx, .. }
-            | HbcOp::DefineOwnById { cache_idx, .. } => bump_v1_cache(&mut wc, cache_idx),
+            | HbcOp::DefineOwnById { cache_idx, .. } => {
+                bump_v1_cache(&mut sizes.write, cache_idx);
+            }
 
             HbcOp::PrivateIsIn { cache_idx, .. }
             | HbcOp::GetOwnPrivateBySym { cache_idx, .. }
-            | HbcOp::PutOwnPrivateBySym { cache_idx, .. } => bump_v1_cache(&mut pnc, cache_idx),
+            | HbcOp::PutOwnPrivateBySym { cache_idx, .. } => {
+                bump_v1_cache(&mut sizes.private_name, cache_idx);
+            }
 
-            HbcOp::CacheNewObject { cache_idx, .. } => bump_v1_cache(&mut cno, cache_idx),
+            HbcOp::CacheNewObject { cache_idx, .. } => {
+                bump_v1_cache(&mut sizes.new_object, cache_idx);
+            }
 
             _ => {}
         }
     }
 
-    (rc, wc, pnc, cno)
+    sizes
 }
 
 /// Per-function prepared instruction slices after `StringSwitchImm` table-ID normalization.
 pub(crate) type PreparedOps<'a> = Vec<Cow<'a, [HbcOp]>>;
+
+/// Prepared V1 instruction streams paired with the module-wide `numStringSwitchImms` count.
+pub(crate) struct PreparedV1Ops<'a> {
+    pub(crate) ops: PreparedOps<'a>,
+    pub(crate) num_string_switch_imms: u32,
+}
 
 /// Assembled per-function bytecode span and metadata inputs for header emission.
 pub(crate) struct EncodedFnSpan<'a> {
@@ -88,11 +109,8 @@ pub(crate) struct EncodedFnSpan<'a> {
     pub handlers: &'a [ExceptionHandlerInfo],
 }
 
-/// Validate or normalize `HbcOp::StringSwitchImm::table_id`s across all functions in `specs`,
-/// returning `(per_func_ops, num_string_switch_imms)`.
-pub(crate) fn prepare_v1_function_ops(
-    specs: &[FunctionSpec],
-) -> Result<(PreparedOps<'_>, u32), Error> {
+/// Validate or normalize `HbcOp::StringSwitchImm::table_id`s across all functions in `specs`.
+pub(crate) fn prepare_v1_function_ops(specs: &[FunctionSpec]) -> Result<PreparedV1Ops<'_>, Error> {
     let mut seen_ids = BTreeSet::new();
     let mut has_duplicate = false;
     let mut total_count = 0u32;
@@ -125,7 +143,10 @@ pub(crate) fn prepare_v1_function_ops(
             .iter()
             .map(|s| Cow::Borrowed(s.ops.as_slice()))
             .collect();
-        return Ok((borrowed, max_plus_one));
+        return Ok(PreparedV1Ops {
+            ops: borrowed,
+            num_string_switch_imms: max_plus_one,
+        });
     }
 
     // Duplicate `table_id`s (e.g. multiple `StringSwitchImm` ops constructed with `table_id: 0`):
@@ -150,20 +171,23 @@ pub(crate) fn prepare_v1_function_ops(
         }
         out.push(Cow::Owned(cloned));
     }
-    Ok((out, next_id))
+    Ok(PreparedV1Ops {
+        ops: out,
+        num_string_switch_imms: next_id,
+    })
 }
 
 fn resolve_func_debug_offsets(
     fn_idx: u32,
     raw_doff: Option<FunctionDebugOffsets>,
-    func_src_offsets: &BTreeMap<u32, (u32, u32)>,
+    func_src_offsets: &BTreeMap<u32, FuncSourceBlockOffsets>,
 ) -> Option<FunctionDebugOffsets> {
     let mut doff = raw_doff?;
     if let Some(decl_src) = doff.source_locations
-        && let Some(&(blk_decl, blk_actual)) = func_src_offsets.get(&fn_idx)
-        && decl_src == blk_decl
+        && let Some(&blk) = func_src_offsets.get(&fn_idx)
+        && decl_src == blk.declared
     {
-        doff.source_locations = Some(blk_actual);
+        doff.source_locations = Some(blk.encoded);
     }
     Some(doff)
 }
@@ -172,7 +196,7 @@ fn resolve_func_debug_offsets(
 pub(crate) fn emit_legacy_function_header_and_info(
     version: HbcVersion,
     span: &EncodedFnSpan<'_>,
-    func_src_offsets: &BTreeMap<u32, (u32, u32)>,
+    func_src_offsets: &BTreeMap<u32, FuncSourceBlockOffsets>,
     buf: &mut Vec<u8>,
 ) -> Result<[u8; 16], Error> {
     let EncodedFnSpan {
@@ -279,7 +303,7 @@ pub(crate) fn emit_legacy_function_header_and_info(
 pub(crate) fn emit_v1_function_header_and_info(
     version: HbcVersion,
     span: &EncodedFnSpan<'_>,
-    func_src_offsets: &BTreeMap<u32, (u32, u32)>,
+    func_src_offsets: &BTreeMap<u32, FuncSourceBlockOffsets>,
     buf: &mut Vec<u8>,
 ) -> Result<[u8; 12], Error> {
     let EncodedFnSpan {
@@ -294,11 +318,11 @@ pub(crate) fn emit_v1_function_header_and_info(
     let has_eh = !handlers.is_empty();
     let has_dbg = resolved_dbg.is_some();
 
-    let (auto_rc, auto_wc, auto_pnc, auto_cno) = compute_v1_cache_sizes(effective_ops);
-    let rc = spec.highest_read_cache_index.max(auto_rc);
-    let wc = spec.highest_write_cache_index.max(auto_wc);
-    let pnc = spec.private_name_cache_size.max(auto_pnc);
-    let cno = spec.num_cache_new_object.max(auto_cno);
+    let auto_caches = compute_v1_cache_sizes(effective_ops);
+    let rc = spec.highest_read_cache_index.max(auto_caches.read);
+    let wc = spec.highest_write_cache_index.max(auto_caches.write);
+    let pnc = spec.private_name_cache_size.max(auto_caches.private_name);
+    let cno = spec.num_cache_new_object.max(auto_caches.new_object);
 
     let base_flags = FunctionHeaderFlags {
         prohibit_invoke: spec.prohibit_invoke,

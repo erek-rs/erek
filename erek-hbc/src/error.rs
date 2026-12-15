@@ -16,10 +16,10 @@ pub enum DecodeMode {
 }
 
 /// Minimum automatic decoded memory budget (`32 MiB`) for small `.hbc` containers.
-pub const DEFAULT_MIN_DECODE_BUDGET: usize = 32 * 1024 * 1024;
+pub(crate) const DEFAULT_MIN_DECODE_BUDGET: usize = 32 * 1024 * 1024;
 
 /// Maximum automatic decoded memory budget (`1536 MiB` = `1.5 GiB`) for large `.hbc` containers.
-pub const DEFAULT_MAX_DECODE_BUDGET: usize = 1536 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_DECODE_BUDGET: usize = 1536 * 1024 * 1024;
 
 /// Options controlling `.hbc` container decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

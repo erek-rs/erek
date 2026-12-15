@@ -3,7 +3,7 @@
 
 /// Compute the 20-byte FIPS 180-4 SHA-1 digest of `bytes`.
 #[must_use]
-pub fn sha1(bytes: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(bytes: &[u8]) -> [u8; 20] {
     let mut state: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,

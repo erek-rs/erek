@@ -1,7 +1,7 @@
 //! Container sniffing (`.hap` / `.hsp` / `.hqf` vs `.app`), OpenHarmony
 //! `abc_modules` / `abc_modules_with_limits` extraction, and VM-neutral
-//! multi-bytecode partitioning (`ModulePartition`, `partition_modules`,
-//! `unpack_and_partition`).
+//! multi-bytecode partitioning (`ModulePartition`, `UnpackedPackage`,
+//! `partition_modules`, `unpack_and_partition`).
 //!
 //! Classification is driven by the *entry set*, never by file extension:
 //!
@@ -26,23 +26,23 @@ use crate::zip::{Compression, EntryData, EntryMeta, Limits, ZipArchive};
 /// inside a module container. When present it is always extracted first
 /// (`rank 0`), ahead of [`MODULE_STATIC_ABC`] (`rank 1`) and any remaining
 /// `.abc` entries in central-directory order (`rank 2`).
-pub const MODULE_ABC: &str = "ets/modules.abc";
+pub(crate) const MODULE_ABC: &str = "ets/modules.abc";
 /// Fixed path of the first-class static ArkTS 1.2 (`static_core`) bytecode
 /// entry inside a module container. Ordered immediately after [`MODULE_ABC`]
 /// (`rank 1`) and ahead of any remaining `.abc` entries in central-directory
 /// order (`rank 2`).
-pub const MODULE_STATIC_ABC: &str = "ets/modules_static.abc";
+pub(crate) const MODULE_STATIC_ABC: &str = "ets/modules_static.abc";
 /// Stage-model module manifest.
-pub const MODULE_JSON: &str = "module.json";
+pub(crate) const MODULE_JSON: &str = "module.json";
 /// FA-model (legacy) module manifest.
-pub const CONFIG_JSON: &str = "config.json";
+pub(crate) const CONFIG_JSON: &str = "config.json";
 /// Quick-fix (hot patch) manifest.
-pub const PATCH_JSON: &str = "patch.json";
+pub(crate) const PATCH_JSON: &str = "patch.json";
 
 /// Maximum container nesting depth: `.app` (1) containing `.hap` / `.hsp`
 /// (2). Deeper nesting is not traversed, using an explicit iterative heap
 /// workstack with zero call-stack recursion.
-pub const MAX_CONTAINER_DEPTH: usize = 2;
+pub(crate) const MAX_CONTAINER_DEPTH: usize = 2;
 
 /// A sniffed container, classified by entry set rather than file extension.
 #[derive(Clone, Debug)]
@@ -134,7 +134,7 @@ fn nested_module_names(archive: &ZipArchive<'_>) -> Vec<String> {
 }
 
 /// One extracted Ark bytecode payload with provenance metadata.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbcModule<'a> {
     /// Bytecode payload, ready for an `erek_abc_file`-style `&[u8]` consumer.
     pub data: EntryData<'a>,
@@ -281,12 +281,13 @@ struct PendingContainer<'a> {
 /// [`Limits::DEFAULT`].
 ///
 /// - `.hap` / `.hsp` / `.hqf`: one module per `.abc` entry —
-///   `ets/modules.abc` first when present, then the remaining entries in
-///   central-directory order (per-ability `ets/**/*.abc`, FA-era
-///   `assets/js/**/*.abc`, or any other `.abc` path; the entry name is the
-///   module's identity).
+///   `ets/modules.abc` (`rank 0`) first when present,
+///   `ets/modules_static.abc` (`rank 1`) second when present, followed by the
+///   remaining `.abc` entries in central-directory order (`rank 2`, such as
+///   per-ability `ets/**/*.abc`, FA-era `assets/js/**/*.abc`, or any other
+///   `.abc` path; the entry name is the module's identity).
 /// - `.app`: reads each nested `*.hap` / `*.hsp` entry via an explicit
-///   iterative heap workstack bounded by [`MAX_CONTAINER_DEPTH`], skipping
+///   iterative heap workstack bounded by `MAX_CONTAINER_DEPTH = 2`, skipping
 ///   valid resource-only nested archives that carry zero `.abc` entries while
 ///   propagating corrupt archive errors.
 ///
@@ -455,6 +456,16 @@ impl ModulePartition {
     }
 }
 
+/// Extracted cross-platform bytecode modules paired with their deterministic
+/// VM/dialect [`ModulePartition`] index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpackedPackage<'a> {
+    /// Extracted `.abc` and `.hbc` payloads in deterministic archive order.
+    pub modules: Vec<PkgModule<'a>>,
+    /// Indices partitioning `modules` by VM and ArkTS 1.1 / 1.2 dialect.
+    pub partition: ModulePartition,
+}
+
 /// Partition an unpacked [`PkgModule`] slice into deterministic `.abc`
 /// (including dynamic vs. static `.abc` dialect subsets), execution-form `.hbc`,
 /// and `.hbc`-delta index lists by [`BytecodeKind`] and [`AbcDialectHint`].
@@ -491,15 +502,37 @@ pub fn partition_modules(modules: &[PkgModule<'_>]) -> ModulePartition {
 }
 
 /// Unpack `bytes` via [`pkg_modules`] under [`Limits::DEFAULT`] and partition
-/// the resulting bytecode payloads by [`BytecodeKind`].
+/// the resulting bytecode payloads by [`BytecodeKind`] and [`AbcDialectHint`].
 ///
 /// # Errors
 ///
 /// Propagates [`Error`] if `bytes` is not a valid archive, violates safety
 /// limits or CRC-32 checks, or contains zero magic-verified bytecode payloads
 /// ([`Error::NoBytecodeEntry`]).
-pub fn unpack_and_partition(bytes: &[u8]) -> Result<(Vec<PkgModule<'_>>, ModulePartition), Error> {
+pub fn unpack_and_partition(bytes: &[u8]) -> Result<UnpackedPackage<'_>, Error> {
     let modules = pkg_modules(bytes)?;
     let partition = partition_modules(&modules);
-    Ok((modules, partition))
+    Ok(UnpackedPackage { modules, partition })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CONFIG_JSON, MAX_CONTAINER_DEPTH, MODULE_ABC, MODULE_JSON, MODULE_STATIC_ABC, PATCH_JSON,
+        harmony_entry_rank,
+    };
+
+    #[test]
+    fn canonical_harmony_archive_constants_and_ranks_are_stable() {
+        assert_eq!(MODULE_ABC, "ets/modules.abc");
+        assert_eq!(MODULE_STATIC_ABC, "ets/modules_static.abc");
+        assert_eq!(MODULE_JSON, "module.json");
+        assert_eq!(CONFIG_JSON, "config.json");
+        assert_eq!(PATCH_JSON, "patch.json");
+        assert_eq!(MAX_CONTAINER_DEPTH, 2);
+
+        assert_eq!(harmony_entry_rank(MODULE_ABC), 0);
+        assert_eq!(harmony_entry_rank(MODULE_STATIC_ABC), 1);
+        assert_eq!(harmony_entry_rank("ets/workers/Worker.abc"), 2);
+    }
 }

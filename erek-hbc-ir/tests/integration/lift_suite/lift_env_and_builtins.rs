@@ -2,11 +2,9 @@
 //! `CreateInnerEnvironment`, `v84` `lexicalData` & `v96` `scopeDescData`,
 //! `CreateThis`/`Construct`/`SelectObject`, and `HermesBuiltin.*` intrinsics.
 
+use erek_hbc::debug::{FunctionDebugOffsets, LexicalScopeEntry, ScopeDescEntry};
 use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, HbcVersion, Reg, call_arg_reg};
-use erek_hbc::{
-    FunctionDebugOffsets, FunctionSpec, HbcBuilder, HbcDebugInfo, HbcFile, LexicalScopeEntry,
-    ProhibitInvoke, ScopeDescEntry,
-};
+use erek_hbc::{FunctionSpec, HbcBuilder, HbcDebugInfo, HbcFile, ProhibitInvoke};
 use erek_hbc_ir::lift::{LiftOptions, lift_hbc_with_options};
 use erek_ir::{
     BinOp, CallKind, EnvBase, FuncId, FunctionKind, Module, Op, modules_structurally_eq,

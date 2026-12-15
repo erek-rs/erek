@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::common;
 use common::*;
 use erek_pkg::{
-    Compression, Container, EntryData, Error, Limits, MODULE_ABC, ManifestSummary, abc_modules,
+    Compression, Container, EntryData, Error, Limits, ManifestSummary, abc_modules,
     abc_modules_with_limits,
 };
 
@@ -24,7 +24,7 @@ fn abc_bytes(tag: u8) -> Vec<u8> {
 fn stored_hap(tag: u8) -> Vec<u8> {
     build_zip(&[
         ZipEntry::stored("module.json", MODULE_JSON),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(tag)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(tag)),
     ])
     .bytes
 }
@@ -34,7 +34,7 @@ fn minimal_hap_stored_roundtrip() {
     let abc = abc_bytes(0x11);
     let hap = build_zip(&[
         ZipEntry::stored("module.json", MODULE_JSON),
-        ZipEntry::stored(MODULE_ABC, &abc),
+        ZipEntry::stored("ets/modules.abc", &abc),
     ])
     .bytes;
 
@@ -46,7 +46,7 @@ fn minimal_hap_stored_roundtrip() {
     let modules = abc_modules(&hap).expect("abc_modules");
     assert_eq!(modules.len(), 1);
     let m = &modules[0];
-    assert_eq!(m.entry_name, MODULE_ABC);
+    assert_eq!(m.entry_name, "ets/modules.abc");
     assert_eq!(m.data.as_slice(), abc.as_slice());
     assert!(m.container_path.is_empty());
     match m.compression {
@@ -65,7 +65,7 @@ fn deflated_abc_roundtrip() {
     let abc = abc_bytes(0x22);
     let hap = build_zip(&[
         ZipEntry::deflated("module.json", MODULE_JSON),
-        ZipEntry::deflated(MODULE_ABC, &abc),
+        ZipEntry::deflated("ets/modules.abc", &abc),
     ])
     .bytes;
 
@@ -89,7 +89,7 @@ fn hsp_is_a_module_container() {
     // JSON contents are the caller's business).
     let hsp = build_zip(&[
         ZipEntry::stored("module.json", br#"{"module":{"type":"shared"}}"#),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(0x33)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(0x33)),
         ZipEntry::stored("pack.info", PACK_INFO),
     ])
     .bytes;
@@ -108,7 +108,7 @@ fn hqf_goes_down_module_path_and_exposes_patch_json() {
     let abc = abc_bytes(0x44);
     let hqf = build_zip(&[
         ZipEntry::stored("patch.json", PATCH_JSON),
-        ZipEntry::deflated(MODULE_ABC, &abc),
+        ZipEntry::deflated("ets/modules.abc", &abc),
         ZipEntry::stored("libs/arm64-v8a/libentry.so", b"\x7fELF-fake"),
     ])
     .bytes;
@@ -134,7 +134,7 @@ fn hqf_goes_down_module_path_and_exposes_patch_json() {
 fn fa_model_config_json_is_picked_up_as_module_json() {
     let hap = build_zip(&[
         ZipEntry::stored("config.json", br#"{"app":{"legacy":true}}"#),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(0x55)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(0x55)),
     ])
     .bytes;
     let modules = abc_modules(&hap).expect("abc_modules");
@@ -154,7 +154,7 @@ fn app_flattens_nested_hap_and_hsp_with_provenance() {
     let entry_hap = stored_hap(0x66);
     let shared_hsp = build_zip(&[
         ZipEntry::stored("module.json", br#"{"module":{"type":"shared"}}"#),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(0x77)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(0x77)),
     ])
     .bytes;
 
@@ -274,7 +274,7 @@ fn modules_abc_stays_first_among_per_ability_entries() {
     let hap = build_zip(&[
         ZipEntry::stored("ets/Application/AbilityStage.abc", &abc_bytes(0xA1)),
         ZipEntry::stored("module.json", MODULE_JSON),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(0xA2)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(0xA2)),
         ZipEntry::stored(
             "ets/ServiceExtension/ServiceExtension.abc",
             &abc_bytes(0xA3),
@@ -290,7 +290,7 @@ fn modules_abc_stays_first_among_per_ability_entries() {
     assert_eq!(
         entry_names(&modules),
         [
-            MODULE_ABC,
+            "ets/modules.abc",
             "ets/Application/AbilityStage.abc",
             "ets/ServiceExtension/ServiceExtension.abc",
         ]
@@ -455,7 +455,7 @@ fn app_skips_resource_only_nested_hsp_and_hap_siblings() {
     let modules = abc_modules(&app).expect("resource-only nested siblings must be skipped");
     assert_eq!(modules.len(), 1);
     assert_eq!(modules[0].container_path, ["entry.hap".to_string()]);
-    assert_eq!(modules[0].entry_name, MODULE_ABC);
+    assert_eq!(modules[0].entry_name, "ets/modules.abc");
     assert_eq!(modules[0].data.as_slice(), abc_bytes(0xF1).as_slice());
 
     // Real corruption in a sibling nested .hsp (e.g. bad outer CRC) must still propagate.
@@ -529,7 +529,7 @@ fn multi_abc_shared_manifest_uses_single_arc_under_tight_limits() {
     let top_hap = build_zip(&[
         ZipEntry::deflated("module.json", &big_manifest),
         ZipEntry::deflated("patch.json", &big_patch),
-        ZipEntry::stored(MODULE_ABC, &abc0),
+        ZipEntry::stored("ets/modules.abc", &abc0),
         ZipEntry::stored("ets/AbilityA.abc", &abc1),
         ZipEntry::stored("ets/AbilityB.abc", &abc2),
         ZipEntry::stored("ets/AbilityC.abc", &abc3),
@@ -578,7 +578,7 @@ fn multi_abc_shared_manifest_uses_single_arc_under_tight_limits() {
     let nested_hap = build_zip(&[
         ZipEntry::stored("module.json", &big_manifest),
         ZipEntry::stored("patch.json", &big_patch),
-        ZipEntry::stored(MODULE_ABC, &abc0),
+        ZipEntry::stored("ets/modules.abc", &abc0),
         ZipEntry::stored("ets/AbilityA.abc", &abc1),
         ZipEntry::stored("ets/AbilityB.abc", &abc2),
         ZipEntry::stored("ets/AbilityC.abc", &abc3),
@@ -653,7 +653,7 @@ fn app_with_duplicate_named_hap_entries_extracts_both_payloads() {
             "module.json",
             br#"{"module":{"name":"first_mod","type":"entry"}}"#,
         ),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(0x71)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(0x71)),
     ])
     .bytes;
     let hap_second = build_zip(&[
@@ -661,7 +661,7 @@ fn app_with_duplicate_named_hap_entries_extracts_both_payloads() {
             "module.json",
             br#"{"module":{"name":"second_mod","type":"feature"}}"#,
         ),
-        ZipEntry::stored(MODULE_ABC, &abc_bytes(0x72)),
+        ZipEntry::stored("ets/modules.abc", &abc_bytes(0x72)),
     ])
     .bytes;
 

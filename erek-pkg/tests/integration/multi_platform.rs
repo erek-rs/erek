@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::common::{ZipEntry, build_zip, crc32, hermes_hbc_payload, panda_abc_payload};
 use erek_pkg::{
-    BytecodeKind, Compression, ContainerKind, EntryData, Error, Limits, MODULE_ABC,
-    ManifestSummary, ZipArchive, abc_modules, peek_abc_version, peek_hbc_version, pkg_modules,
+    BytecodeKind, Compression, ContainerKind, EntryData, Error, Limits, ManifestSummary,
+    ZipArchive, abc_modules, peek_abc_version, peek_hbc_version, pkg_modules,
     pkg_modules_with_limits,
 };
 
@@ -256,7 +256,7 @@ fn rnoh_hybrid_hap_and_app_extract_both_abc_and_hbc_while_abc_modules_keeps_only
             b"(function(){global.__RNOH__=true;})();",
         ),
         ZipEntry::stored("libs/arm64-v8a/librnoh_app.so", b"\x7fELF-rnoh-native"),
-        ZipEntry::deflated(MODULE_ABC, &ark_abc),
+        ZipEntry::deflated("ets/modules.abc", &ark_abc),
     ])
     .bytes;
 
@@ -264,7 +264,7 @@ fn rnoh_hybrid_hap_and_app_extract_both_abc_and_hbc_while_abc_modules_keeps_only
     let hap_pkg = pkg_modules(&entry_hap).expect("pkg_modules on RNOH .hap");
     assert_eq!(hap_pkg.len(), 2);
 
-    assert_eq!(hap_pkg[0].entry_name, MODULE_ABC);
+    assert_eq!(hap_pkg[0].entry_name, "ets/modules.abc");
     assert_eq!(hap_pkg[0].kind, BytecodeKind::Abc);
     assert_eq!(hap_pkg[0].container_kind, ContainerKind::HarmonyModule);
     assert!(hap_pkg[0].container_path.is_empty());
@@ -300,7 +300,7 @@ fn rnoh_hybrid_hap_and_app_extract_both_abc_and_hbc_while_abc_modules_keeps_only
     // Legacy `abc_modules` returns ONLY `ets/modules.abc`.
     let legacy_hap = abc_modules(&entry_hap).expect("abc_modules on RNOH .hap");
     assert_eq!(legacy_hap.len(), 1);
-    assert_eq!(legacy_hap[0].entry_name, MODULE_ABC);
+    assert_eq!(legacy_hap[0].entry_name, "ets/modules.abc");
 
     // 2. Nested RNOH `.app` bundle (with a resource-only sibling `.hsp`):
     let skin_hsp = build_zip(&[
@@ -330,7 +330,7 @@ fn rnoh_hybrid_hap_and_app_extract_both_abc_and_hbc_while_abc_modules_keeps_only
             let app_pkg = pkg_modules(&app_clone).expect("pkg_modules on RNOH .app");
             assert_eq!(app_pkg.len(), 2);
             assert_eq!(app_pkg[0].kind, BytecodeKind::Abc);
-            assert_eq!(app_pkg[0].entry_name, MODULE_ABC);
+            assert_eq!(app_pkg[0].entry_name, "ets/modules.abc");
             assert_eq!(app_pkg[1].kind, BytecodeKind::Hbc);
             assert_eq!(app_pkg[1].entry_name, "resources/rawfile/bundle.harmony.js");
 
@@ -351,7 +351,7 @@ fn rnoh_hybrid_hap_and_app_extract_both_abc_and_hbc_while_abc_modules_keeps_only
 
     let legacy_app = abc_modules(&app).expect("abc_modules on RNOH .app");
     assert_eq!(legacy_app.len(), 1);
-    assert_eq!(legacy_app[0].entry_name, MODULE_ABC);
+    assert_eq!(legacy_app[0].entry_name, "ets/modules.abc");
     assert_eq!(legacy_app[0].container_path, ["entry.hap".to_string()]);
 }
 
@@ -482,7 +482,7 @@ fn h3_apk_aab_ipa_ignore_decoy_hsp_entries_without_hiding_top_level_bytecode() {
             "module.json",
             br#"{"module":{"name":"decoy","type":"shared"}}"#,
         ),
-        ZipEntry::deflated(MODULE_ABC, &decoy_abc),
+        ZipEntry::deflated("ets/modules.abc", &decoy_abc),
     ])
     .bytes;
 
@@ -537,7 +537,7 @@ fn h3_hap_with_nested_hsp_and_app_with_both_root_bytecode_and_root_hap() {
             "module.json",
             br#"{"module":{"name":"sub_feat","type":"shared"}}"#,
         ),
-        ZipEntry::stored(MODULE_ABC, &sub_abc),
+        ZipEntry::stored("ets/modules.abc", &sub_abc),
     ])
     .bytes;
 
@@ -547,21 +547,21 @@ fn h3_hap_with_nested_hsp_and_app_with_both_root_bytecode_and_root_hap() {
         ZipEntry::stored("module.json", STAGE_MODULE_JSON),
         ZipEntry::deflated("sub/feature.hsp", &sub_hsp),
         ZipEntry::stored("sub/broken.hsp", b"non-zip embedded asset"),
-        ZipEntry::deflated(MODULE_ABC, &main_abc),
+        ZipEntry::deflated("ets/modules.abc", &main_abc),
     ])
     .bytes;
 
     let hap_mods = pkg_modules(&hap).expect("hap with sub/feature.hsp");
     assert_eq!(hap_mods.len(), 1);
     assert_eq!(hap_mods[0].container_kind, ContainerKind::HarmonyModule);
-    assert_eq!(hap_mods[0].entry_name, MODULE_ABC);
+    assert_eq!(hap_mods[0].entry_name, "ets/modules.abc");
     assert_eq!(hap_mods[0].data.as_slice(), main_abc.as_slice());
 
     // 2. `.app` carrying BOTH a root bytecode entry AND root `entry.hap` extracts both.
     let root_hbc = hermes_hbc_payload(96, false, 0x43, 256);
     let inner_hap = build_zip(&[
         ZipEntry::stored("module.json", STAGE_MODULE_JSON),
-        ZipEntry::deflated(MODULE_ABC, &main_abc),
+        ZipEntry::deflated("ets/modules.abc", &main_abc),
     ])
     .bytes;
     let hybrid_app = build_zip(&[
@@ -580,7 +580,7 @@ fn h3_hap_with_nested_hsp_and_app_with_both_root_bytecode_and_root_hap() {
 
     assert_eq!(app_mods[1].container_kind, ContainerKind::HarmonyApp);
     assert_eq!(app_mods[1].kind, BytecodeKind::Abc);
-    assert_eq!(app_mods[1].entry_name, MODULE_ABC);
+    assert_eq!(app_mods[1].entry_name, "ets/modules.abc");
     assert_eq!(app_mods[1].container_path, ["entry.hap".to_string()]);
 
     // Corrupt root-level `.hap` inside a genuine `HarmonyApp` still errors strictly.

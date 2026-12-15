@@ -1,15 +1,16 @@
-//! Hand-written ZIP central-directory reader for the restricted OpenHarmony
-//! container dialect (no spanned archives, no encryption, no ZIP64, methods
-//! {STORED, DEFLATE}).
+//! Low-level PKZIP central-directory reader, magic signatures, method
+//! constants, and IEEE 802.3 CRC-32 checksum helper (`erek_pkg::zip`).
 //!
-//! Layout of the reader (see `design/hap-container.md`):
+//! Targets the single-volume, unencrypted 32-bit PKZIP container dialect used
+//! by OpenHarmony (`.hap`, `.hsp`, `.hqf`, `.app`), Android (`.apk`, `.aab`),
+//! and iOS (`.ipa`) application packages (`STORED = 0` and `DEFLATE = 8`):
 //!
-//! 1. Scan backwards at most 64 KiB + EOCD for `PK\x05\x06` (evaluating at most
-//!    `MAX_EOCD_CANDIDATES` position-consistent candidates); a candidate is
-//!    only real if its comment length lands exactly on EOF, its central
+//! 1. Scan backwards at most `64 KiB + 22 B` for `PK\x05\x06` (evaluating at
+//!    most `MAX_EOCD_CANDIDATES` position-consistent candidates); a candidate
+//!    is only real if its comment length lands exactly on EOF, its central
 //!    directory begins with `PK\x01\x02` when non-empty, *and* the central
-//!    directory walks cleanly from start to end — so fake EOCD magics hidden
-//!    in comments neither hijack the scan nor trigger quadratic walks.
+//!    directory walks cleanly from start to end — so fake EOCD magics hidden in
+//!    comments neither hijack the scan nor trigger quadratic walks.
 //! 2. Walk central headers `PK\x01\x02`: zero-copy UTF-8 entry name, method,
 //!    CRC-32, sizes, and local-header offset. The walk must consume the
 //!    declared CD size exactly.
@@ -32,9 +33,16 @@ pub const METHOD_STORED: u16 = 0;
 /// ZIP compression method: raw DEFLATE.
 pub const METHOD_DEFLATE: u16 = 8;
 
-const LOCAL_SIG: &[u8; 4] = b"PK\x03\x04";
+/// 4-byte PKZIP local file header signature (`"PK\x03\x04"`).
+pub const ZIP_LOCAL_MAGIC: [u8; 4] = *b"PK\x03\x04";
+/// 4-byte PKZIP empty-archive end-of-central-directory signature (`"PK\x05\x06"`).
+pub const ZIP_EMPTY_EOCD_MAGIC: [u8; 4] = *b"PK\x05\x06";
+/// 4-byte PKZIP spanned/split archive signature (`"PK\x07\x08"`).
+pub const ZIP_SPANNED_MAGIC: [u8; 4] = *b"PK\x07\x08";
+
+const LOCAL_SIG: &[u8; 4] = &ZIP_LOCAL_MAGIC;
 const CD_SIG: &[u8; 4] = b"PK\x01\x02";
-const EOCD_SIG: &[u8; 4] = b"PK\x05\x06";
+const EOCD_SIG: &[u8; 4] = &ZIP_EMPTY_EOCD_MAGIC;
 const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 
 const EOCD_LEN: usize = 22;
@@ -169,13 +177,26 @@ pub enum Compression {
 
 /// Entry payload: borrowed for top-level STORED entries, reference-counted
 /// owned bytes for DEFLATE or nested-container payloads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`PartialEq`] and [`Eq`] compare the underlying payload byte slice
+/// (`self.as_slice() == other.as_slice()`) independent of whether either value
+/// is [`Self::Borrowed`] or [`Self::Owned`], keeping [`crate::AbcModule`],
+/// [`crate::PkgModule`], and [`crate::UnpackedPackage`] equality
+/// representation-independent.
+#[derive(Clone, Debug, Eq)]
 pub enum EntryData<'a> {
     /// Zero-copy slice into the archive bytes (STORED entries).
     Borrowed(&'a [u8]),
     /// Reference-counted inflated data (DEFLATE entries), or owned data lifted
     /// out of a nested container and shared in `O(1)` across modules.
     Owned(Arc<[u8]>),
+}
+
+impl PartialEq for EntryData<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
 }
 
 impl EntryData<'_> {
@@ -494,7 +515,7 @@ impl<'a> ZipArchive<'a> {
 
     /// Read (and inflate, if needed) an entry by metadata under custom
     /// [`Limits`], verifying its IEEE 802.3 CRC-32 checksum against
-    /// `meta.crc32` (see `design/hap-container.md`).
+    /// `meta.crc32`.
     pub fn read_entry_with_limits(
         &self,
         meta: &EntryMeta<'_>,
@@ -788,5 +809,21 @@ mod tests {
         assert!(!std::ptr::eq(slice.as_ptr(), borrowed_arc.as_ptr()));
         assert_eq!(Arc::strong_count(&borrowed_arc), 1);
         assert_eq!(borrowed_arc.as_ref(), slice);
+    }
+
+    #[test]
+    fn entry_data_partial_eq_compares_payload_bytes_across_borrowed_and_owned() {
+        assert_eq!(
+            EntryData::Borrowed(b"abc"),
+            EntryData::Owned(Arc::from(&b"abc"[..]))
+        );
+        assert_eq!(
+            EntryData::Owned(Arc::from(&b"abc"[..])),
+            EntryData::Borrowed(b"abc")
+        );
+        assert_ne!(
+            EntryData::Borrowed(b"abc"),
+            EntryData::Owned(Arc::from(&b"abd"[..]))
+        );
     }
 }

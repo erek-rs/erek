@@ -1,4 +1,4 @@
-//! `CodeSlice` view and 4-byte file-aligned `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` codec (`ADR-26` §2.1–§2.2).
+//! `CodeSlice` view and 4-byte file-aligned `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` codec.
 
 use super::error::IsaError;
 use super::op::{Label, StringId};

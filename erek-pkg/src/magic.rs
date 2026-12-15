@@ -8,6 +8,8 @@
 //! Classification in `erek-pkg` is therefore driven strictly by header magic
 //! bytes, never by filename suffix alone (`ADR-26` §3).
 
+use crate::zip::{ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC};
+
 /// 8-byte ArkCompiler Panda `.abc` file header magic (`"PANDA\0\0\0"`).
 pub const PANDA_MAGIC: [u8; 8] = *b"PANDA\x00\x00\x00";
 
@@ -19,15 +21,6 @@ pub const HBC_MAGIC_U64: u64 = 0x1F19_03C1_03BC_1FC6;
 /// (`!HBC_MAGIC_U64 == 0xE0E6_FC3E_FC43_E039`, bytes
 /// `[0x39, 0xE0, 0x43, 0xFC, 0x3E, 0xFC, 0xE6, 0xE0]`, upstream `DELTA_MAGIC`).
 pub const HBC_DELTA_MAGIC_U64: u64 = !HBC_MAGIC_U64;
-
-/// 4-byte PKZIP local file header signature (`"PK\x03\x04"`).
-pub const ZIP_LOCAL_MAGIC: [u8; 4] = *b"PK\x03\x04";
-
-/// 4-byte PKZIP empty-archive end-of-central-directory signature (`"PK\x05\x06"`).
-pub const ZIP_EMPTY_EOCD_MAGIC: [u8; 4] = *b"PK\x05\x06";
-
-/// 4-byte PKZIP spanned/split archive signature (`"PK\x07\x08"`).
-pub const ZIP_SPANNED_MAGIC: [u8; 4] = *b"PK\x07\x08";
 
 /// Magic-verified VM bytecode format carried by a payload or archive entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,7 +49,9 @@ impl BytecodeKind {
 }
 
 /// Header-version dialect hint for a magic-verified ArkCompiler Panda `.abc`
-/// payload (`design/static-core.md` §1–§2.1).
+/// payload (distinguishing dynamic ArkTS 1.0/1.1 / JS `0.0.0.2`, `0.0.0.3`,
+/// and `9.0.0.0`..=`24.0.0.0`+ from static ArkTS 1.2 `static_core`
+/// `0.0.0.5`, `0.0.0.6`, and `0.1.0.7`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AbcDialectHint {
     /// Legacy dynamic ArkTS / JS `0.0.0.2` (`60B` header).
