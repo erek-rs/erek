@@ -375,10 +375,7 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
             kind: erek_ir::LexEnvKind::Plain,
         },
     );
-    let empty_shape = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.intern_object([]);
     let fresh_dst = emit(&mut m, oc_b, Op::AllocObject { shape: empty_shape });
     let undef_oc = emit(&mut m, oc_b, Op::LoadConst(c_undef));
     let _ = emit(

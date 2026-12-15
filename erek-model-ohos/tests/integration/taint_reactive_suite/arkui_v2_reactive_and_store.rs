@@ -43,10 +43,7 @@ fn load_undef(m: &mut Module, bid: BlockId) -> ValueId {
 }
 
 fn alloc_empty_obj(m: &mut Module, bid: BlockId) -> (InstId, ValueId) {
-    let shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let shape = m.consts.push_object([]);
     push_op(m, bid, Op::AllocObject { shape }, true)
 }
 

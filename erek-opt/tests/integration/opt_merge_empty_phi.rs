@@ -83,10 +83,7 @@ fn build_namespace_shape() -> (Module, FuncId, BlockId, BlockId, BlockId, ValueI
 
         // bb_2: the only live path, produces the object.
         b.set_insert_block(bb_2);
-        let shape = b.konst(Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        });
+        let shape = b.konst(Const::ObjectLiteral(vec![]));
         v_12 = b.emit_val(Op::AllocObject { shape });
         b.emit_void(Op::Branch { dest: bb_3 });
 

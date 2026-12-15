@@ -21,7 +21,7 @@ use erek_analysis::bridge::const_u32_of;
 use erek_analysis::callgraph::reactive::peel_callable_func;
 use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::consts::{Const, LitMethodKind};
+use erek_ir::consts::{Const, ConstView, LitMethodKind, ObjectEntry};
 use erek_ir::dom::Dominators;
 use erek_ir::function::{Block, FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
@@ -1490,12 +1490,12 @@ fn resolve_object_prop_callable(
     let Op::AllocObject { shape } = &module.inst(alloc_iid)?.op else {
         return None;
     };
-    if let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape) {
-        for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-            if matches!(module.consts.get(k_cid), Some(Const::String(s)) if *s == prop_sym)
-                && let Some(Const::MethodRef { func, .. }) = module.consts.get(v_cid)
+    if let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape) {
+        for entry in entries {
+            if matches!(module.consts.get(entry.key), Some(ConstView::String(s)) if s == prop_sym)
+                && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(entry.value)
             {
-                return Some(*func);
+                return Some(func);
             }
         }
     }
@@ -2428,18 +2428,18 @@ fn ensure_class_ctor_trampoline(
     if let Some(&cached) = ctor_cache.get(&static_cid) {
         return cached;
     }
-    let mut keys = Vec::with_capacity(inst_methods.len());
-    let mut values = Vec::with_capacity(inst_methods.len());
+    let mut entries = Vec::with_capacity(inst_methods.len());
     for (mname, &mfid) in inst_methods {
         let tramp = ensure_inst_method_trampoline(module, host_cid, mfid, inst_cache);
         let ksym = module.sym.intern(mname);
-        keys.push(module.consts.push(Const::String(ksym)));
-        values.push(module.consts.push(Const::MethodRef {
+        let key = module.consts.push(Const::String(ksym));
+        let val = module.consts.push(Const::MethodRef {
             func: tramp,
             kind: LitMethodKind::Method,
-        }));
+        });
+        entries.push(ObjectEntry::new(key, val));
     }
-    let inst_shape = module.consts.push(Const::ObjectLiteral { keys, values });
+    let inst_shape = module.consts.push_object(&entries);
 
     let ctor_arity = ctor_fid
         .and_then(|cf| module.func(cf))
@@ -2516,18 +2516,18 @@ fn build_trampoline_object_shape(
     static_methods: &BTreeMap<String, FuncId>,
     cache: &mut BTreeMap<FuncId, (FuncId, u16)>,
 ) -> ConstId {
-    let mut keys = Vec::with_capacity(static_methods.len());
-    let mut values = Vec::with_capacity(static_methods.len());
+    let mut entries = Vec::with_capacity(static_methods.len());
     for (mname, &sfid) in static_methods {
         let (tramp_fid, _) = ensure_static_fn_trampoline(module, host_cid, sfid, cache);
         let ksym = module.sym.intern(mname);
-        keys.push(module.consts.push(Const::String(ksym)));
-        values.push(module.consts.push(Const::MethodRef {
+        let key = module.consts.push(Const::String(ksym));
+        let val = module.consts.push(Const::MethodRef {
             func: tramp_fid,
             kind: LitMethodKind::Method,
-        }));
+        });
+        entries.push(ObjectEntry::new(key, val));
     }
-    module.consts.push(Const::ObjectLiteral { keys, values })
+    module.consts.push_object(&entries)
 }
 
 fn alloc_dynamic_trampoline_func(

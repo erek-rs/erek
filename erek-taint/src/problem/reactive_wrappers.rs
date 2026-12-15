@@ -9,8 +9,8 @@ use erek_analysis::dataflow::{ParamBinding, param_binding};
 use erek_ir::op::UnOp;
 use erek_ir::query::peel_movs_and_hole_checks;
 use erek_ir::{
-    CallKind, ClassId, Const, ConstId, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym,
-    ValueDef, ValueId,
+    CallKind, ClassId, ConstId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op,
+    Sym, ValueDef, ValueId,
 };
 
 use crate::names::callee_name_candidates_indexed_with_rules;
@@ -68,7 +68,13 @@ fn member_call_recv_and_name(
 fn is_nullish_or_bool_const(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
-        Some(Const::Hole | Const::Null | Const::LitNull(_) | Const::Undefined | Const::Bool(_))
+        Some(
+            ConstView::Hole
+                | ConstView::Null
+                | ConstView::LitNull(_)
+                | ConstView::Undefined
+                | ConstView::Bool(_)
+        )
     )
 }
 
@@ -77,19 +83,19 @@ fn is_pure_literal_const(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
         Some(
-            Const::Hole
-                | Const::Null
-                | Const::LitNull(_)
-                | Const::Undefined
-                | Const::Bool(_)
-                | Const::Int8(_)
-                | Const::Int32(_)
-                | Const::Int64(_)
-                | Const::UInt64(_)
-                | Const::Float32(_)
-                | Const::Number(_)
-                | Const::String(_)
-                | Const::BigInt(_)
+            ConstView::Hole
+                | ConstView::Null
+                | ConstView::LitNull(_)
+                | ConstView::Undefined
+                | ConstView::Bool(_)
+                | ConstView::Int8(_)
+                | ConstView::Int32(_)
+                | ConstView::Int64(_)
+                | ConstView::UInt64(_)
+                | ConstView::Float32(_)
+                | ConstView::Number(_)
+                | ConstView::String(_)
+                | ConstView::BigInt(_)
         )
     )
 }

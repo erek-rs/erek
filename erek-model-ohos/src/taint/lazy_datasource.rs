@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use erek_analysis::dataflow::heap::{AllocSiteSet, peel_movs};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::collections::HybridBitSet;
-use erek_ir::{CallKind, ClassId, Const, ConstId, FuncId, InstId, Op, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, ConstId, ConstView, FuncId, InstId, Op, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintViewCtx;
 
 pub(super) fn has_closure_arg_at(
@@ -37,14 +37,14 @@ pub(super) fn has_closure_arg_at(
             seen.push(v);
             match module.value(v).map(|val| val.def) {
                 Some(ValueDef::Const(cid)) => {
-                    if matches!(module.consts.get(cid), Some(Const::MethodRef { .. })) {
+                    if matches!(module.consts.get(cid), Some(ConstView::MethodRef { .. })) {
                         return true;
                     }
                 }
                 Some(ValueDef::Inst(diid)) => match module.inst(diid).map(|i| &i.op) {
                     Some(Op::DefineFunc { .. } | Op::AllocClosure { .. }) => return true,
                     Some(Op::LoadConst(cid))
-                        if matches!(module.consts.get(*cid), Some(Const::MethodRef { .. })) =>
+                        if matches!(module.consts.get(*cid), Some(ConstView::MethodRef { .. })) =>
                     {
                         return true;
                     }
@@ -130,24 +130,24 @@ pub(super) fn resolve_lazy_datasource_get_data(
                 continue;
             }
             match module.consts.get(cur) {
-                Some(Const::ArrayLiteral(items)) => {
+                Some(ConstView::ArrayLiteral(items)) => {
                     let mut prev_is_gd = false;
                     for &ic in items {
                         match module.consts.get(ic) {
-                            Some(Const::String(s)) => {
-                                prev_is_gd = module.sym.resolve(*s) == Some("getData");
+                            Some(ConstView::String(s)) => {
+                                prev_is_gd = module.sym.resolve(s) == Some("getData");
                             }
-                            Some(Const::MethodRef { func, .. }) => {
-                                if prev_is_gd && is_valid_body(*func) {
-                                    acc.insert(*func);
+                            Some(ConstView::MethodRef { func, .. }) => {
+                                if prev_is_gd && is_valid_body(func) {
+                                    acc.insert(func);
                                 }
                                 prev_is_gd = false;
                             }
-                            Some(Const::LiteralBufferRef(inner)) => {
+                            Some(ConstView::LiteralBufferRef(inner)) => {
                                 prev_is_gd = false;
-                                stack.push(*inner);
+                                stack.push(inner);
                             }
-                            Some(Const::ArrayLiteral(_) | Const::ObjectLiteral { .. }) => {
+                            Some(ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_)) => {
                                 prev_is_gd = false;
                                 stack.push(ic);
                             }
@@ -157,19 +157,19 @@ pub(super) fn resolve_lazy_datasource_get_data(
                         }
                     }
                 }
-                Some(Const::ObjectLiteral { keys, values }) => {
-                    for (&kc, &vc) in keys.iter().zip(values.iter()) {
-                        if let (Some(Const::String(s)), Some(Const::MethodRef { func, .. })) =
-                            (module.consts.get(kc), module.consts.get(vc))
-                            && module.sym.resolve(*s) == Some("getData")
-                            && is_valid_body(*func)
+                Some(ConstView::ObjectLiteral(entries)) => {
+                    for entry in entries {
+                        if let (Some(ConstView::String(s)), Some(ConstView::MethodRef { func, .. })) =
+                            (module.consts.get(entry.key), module.consts.get(entry.value))
+                            && module.sym.resolve(s) == Some("getData")
+                            && is_valid_body(func)
                         {
-                            acc.insert(*func);
+                            acc.insert(func);
                         }
-                        stack.push(vc);
+                        stack.push(entry.value);
                     }
                 }
-                Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
+                Some(ConstView::LiteralBufferRef(inner)) => stack.push(inner),
                 _ => {}
             }
         }

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ConstView, ObjectEntry};
 use erek_ir::function::FunctionData;
 use erek_ir::id::{ClassId, ConstId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{
@@ -2238,22 +2238,32 @@ fn rewrite_class_members_const(
     restored_funcs: &BTreeMap<FuncId, String>,
     module: &mut Module,
 ) -> Option<ConstId> {
-    match module.consts.get(members_cid).cloned()? {
-        Const::ArrayLiteral(items) => {
-            let mut new_items = items.clone();
+    enum MembersShape {
+        Array(Vec<ConstId>),
+        Object(Vec<ObjectEntry>),
+    }
+    let shape = match module.consts.get(members_cid)? {
+        ConstView::ArrayLiteral(items) => MembersShape::Array(items.to_vec()),
+        ConstView::ObjectLiteral(entries) => MembersShape::Object(entries.to_vec()),
+        _ => return None,
+    };
+    match shape {
+        MembersShape::Array(mut new_items) => {
             let mut changed = false;
             let mut pending_str_idx: Option<usize> = None;
-            for (idx, &cid) in items.iter().enumerate() {
-                match module.consts.get(cid).cloned() {
-                    Some(Const::String(_)) => {
+            for idx in 0..new_items.len() {
+                let cid = new_items[idx];
+                match module.consts.get(cid) {
+                    Some(ConstView::String(_)) => {
                         pending_str_idx = Some(idx);
                     }
-                    Some(Const::MethodRef { func, .. }) => {
+                    Some(ConstView::MethodRef { func, .. }) => {
                         if let Some(sidx) = pending_str_idx.take()
                             && let Some(new_leaf) = restored_funcs.get(&func)
-                            && let Some(Const::String(old_sym)) = module.consts.get(items[sidx])
+                            && let Some(ConstView::String(old_sym)) =
+                                module.consts.get(new_items[sidx])
                         {
-                            let old_s = module.sym.resolve(*old_sym).unwrap_or("");
+                            let old_s = module.sym.resolve(old_sym).unwrap_or("");
                             if !is_reserved_prop_name(old_s) && old_s != new_leaf {
                                 let new_sym = module.sym.intern(new_leaf);
                                 new_items[sidx] = module.consts.push(Const::String(new_sym));
@@ -2264,33 +2274,25 @@ fn rewrite_class_members_const(
                     _ => {}
                 }
             }
-            changed.then(|| module.consts.push(Const::ArrayLiteral(new_items)))
+            changed.then(|| module.consts.push_array(&new_items))
         }
-        Const::ObjectLiteral { keys, values } => {
-            let mut new_keys = keys.clone();
+        MembersShape::Object(mut new_entries) => {
             let mut changed = false;
-            let pair_len = keys.len().min(values.len());
-            for i in 0..pair_len {
-                if let Some(Const::MethodRef { func, .. }) = module.consts.get(values[i]).cloned()
+            for entry in &mut new_entries {
+                if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(entry.value)
                     && let Some(new_leaf) = restored_funcs.get(&func)
-                    && let Some(Const::String(old_sym)) = module.consts.get(keys[i])
+                    && let Some(ConstView::String(old_sym)) = module.consts.get(entry.key)
                 {
-                    let old_s = module.sym.resolve(*old_sym).unwrap_or("");
+                    let old_s = module.sym.resolve(old_sym).unwrap_or("");
                     if !is_reserved_prop_name(old_s) && old_s != new_leaf {
                         let new_sym = module.sym.intern(new_leaf);
-                        new_keys[i] = module.consts.push(Const::String(new_sym));
+                        entry.key = module.consts.push(Const::String(new_sym));
                         changed = true;
                     }
                 }
             }
-            changed.then(|| {
-                module.consts.push(Const::ObjectLiteral {
-                    keys: new_keys,
-                    values,
-                })
-            })
+            changed.then(|| module.consts.push_object(&new_entries))
         }
-        _ => None,
     }
 }
 
@@ -2310,14 +2312,15 @@ impl NameCache {
         module: &mut Module,
         stats: &mut NameCacheApplyStats,
     ) -> Option<ConstId> {
-        let Const::ArrayLiteral(items) = module.consts.get(sn_cid).cloned()? else {
+        let ConstView::ArrayLiteral(items) = module.consts.get(sn_cid)? else {
             return None;
         };
-        let mut new_items = items.clone();
+        let mut new_items = items.to_vec();
         let mut changed = false;
-        for (i, &item_cid) in items.iter().enumerate() {
-            match module.consts.get(item_cid).cloned() {
-                Some(Const::String(old_sym)) => {
+        for item_slot in &mut new_items {
+            let item_cid = *item_slot;
+            match module.consts.get(item_cid) {
+                Some(ConstView::String(old_sym)) => {
                     let old_s = module.sym.resolve(old_sym).unwrap_or("").to_string();
                     match self.resolve_local_ident(
                         file,
@@ -2329,7 +2332,7 @@ impl NameCache {
                     ) {
                         ResolveOutcome::Restored(orig) => {
                             let new_sym = module.sym.intern(orig);
-                            new_items[i] = module.consts.push(Const::String(new_sym));
+                            *item_slot = module.consts.push(Const::String(new_sym));
                             stats.restored_locals += 1;
                             changed = true;
                         }
@@ -2337,11 +2340,11 @@ impl NameCache {
                         ResolveOutcome::Unchanged => {}
                     }
                 }
-                Some(Const::ArrayLiteral(inner)) => {
-                    let mut new_inner = inner.clone();
+                Some(ConstView::ArrayLiteral(inner)) => {
+                    let mut new_inner = inner.to_vec();
                     let mut inner_changed = false;
-                    for (j, &icid) in inner.iter().enumerate() {
-                        if let Some(Const::String(old_sym)) = module.consts.get(icid).cloned() {
+                    for inner_slot in &mut new_inner {
+                        if let Some(ConstView::String(old_sym)) = module.consts.get(*inner_slot) {
                             let old_s = module.sym.resolve(old_sym).unwrap_or("").to_string();
                             match self.resolve_local_ident(
                                 file,
@@ -2353,7 +2356,7 @@ impl NameCache {
                             ) {
                                 ResolveOutcome::Restored(orig) => {
                                     let new_sym = module.sym.intern(orig);
-                                    new_inner[j] = module.consts.push(Const::String(new_sym));
+                                    *inner_slot = module.consts.push(Const::String(new_sym));
                                     stats.restored_locals += 1;
                                     inner_changed = true;
                                 }
@@ -2363,14 +2366,14 @@ impl NameCache {
                         }
                     }
                     if inner_changed {
-                        new_items[i] = module.consts.push(Const::ArrayLiteral(new_inner));
+                        *item_slot = module.consts.push_array(&new_inner);
                         changed = true;
                     }
                 }
                 _ => {}
             }
         }
-        changed.then(|| module.consts.push(Const::ArrayLiteral(new_items)))
+        changed.then(|| module.consts.push_array(&new_items))
     }
 
     fn rewrite_alloc_object_shape(
@@ -2379,18 +2382,18 @@ impl NameCache {
         module: &mut Module,
         stats: &mut NameCacheApplyStats,
     ) -> Option<ConstId> {
-        let Const::ObjectLiteral { keys, values } = module.consts.get(shape_cid).cloned()? else {
+        let ConstView::ObjectLiteral(entries) = module.consts.get(shape_cid)? else {
             return None;
         };
-        let mut new_keys = keys.clone();
+        let mut new_entries = entries.to_vec();
         let mut changed = false;
-        for (i, &kcid) in keys.iter().enumerate() {
-            if let Some(Const::String(old_sym)) = module.consts.get(kcid).cloned() {
+        for entry in &mut new_entries {
+            if let Some(ConstView::String(old_sym)) = module.consts.get(entry.key) {
                 let old_k = module.sym.resolve(old_sym).unwrap_or("").to_string();
                 match self.resolve_prop_outcome(&old_k) {
                     ResolveOutcome::Restored(orig) => {
                         let new_sym = module.sym.intern(orig);
-                        new_keys[i] = module.consts.push(Const::String(new_sym));
+                        entry.key = module.consts.push(Const::String(new_sym));
                         stats.restored_properties += 1;
                         changed = true;
                     }
@@ -2399,12 +2402,7 @@ impl NameCache {
                 }
             }
         }
-        changed.then(|| {
-            module.consts.push(Const::ObjectLiteral {
-                keys: new_keys,
-                values,
-            })
-        })
+        changed.then(|| module.consts.push_object(&new_entries))
     }
 }
 
@@ -3056,11 +3054,11 @@ fn read_string_value_operand(
     let val = module.value(vid)?;
     match val.def {
         ValueDef::Const(cid) => {
-            let Const::String(sym) = module.consts.get(cid)? else {
+            let ConstView::String(sym) = module.consts.get(cid)? else {
                 return None;
             };
             Some((
-                module.sym.resolve(*sym).unwrap_or("").to_string(),
+                module.sym.resolve(sym).unwrap_or("").to_string(),
                 val.ty.clone(),
                 None,
             ))
@@ -3069,11 +3067,11 @@ fn read_string_value_operand(
             let Op::LoadConst(cid) = &module.inst(load_iid)?.op else {
                 return None;
             };
-            let Const::String(sym) = module.consts.get(*cid)? else {
+            let ConstView::String(sym) = module.consts.get(*cid)? else {
                 return None;
             };
             Some((
-                module.sym.resolve(*sym).unwrap_or("").to_string(),
+                module.sym.resolve(sym).unwrap_or("").to_string(),
                 val.ty.clone(),
                 Some(load_iid),
             ))

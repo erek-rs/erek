@@ -14,6 +14,7 @@ mod module_meta;
 mod structural;
 
 pub(super) use super::*;
+pub(super) use crate::consts::{Const, ObjectEntry};
 pub(super) use crate::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
 pub(super) use crate::module::{ClassData, FunctionKind};
 pub(super) use crate::op::BinOp;

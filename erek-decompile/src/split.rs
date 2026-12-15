@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::id::{ClassId, FuncId};
 use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, Module};
 use erek_ir::op::{ModuleVarKind, Op};
@@ -373,7 +373,7 @@ fn has_json_content(module: &Module, cls: &ClassData) -> bool {
         sym_str(module, f.name) == "jsonFileContent"
             && f.initial_value
                 .and_then(|cid| module.consts.get(cid))
-                .is_some_and(|c| matches!(c, Const::String(_)))
+                .is_some_and(|c| matches!(c, ConstView::String(_)))
     })
 }
 
@@ -383,9 +383,9 @@ fn json_content_of(module: &Module, cls: &ClassData) -> Option<String> {
     for f in &cls.fields {
         if sym_str(module, f.name) == "jsonFileContent"
             && let Some(cid) = f.initial_value
-            && let Some(Const::String(sym)) = module.consts.get(cid)
+            && let Some(ConstView::String(sym)) = module.consts.get(cid)
         {
-            let mut s = sym_str(module, *sym);
+            let mut s = sym_str(module, sym);
             if !s.is_empty() && !s.ends_with('\n') {
                 s.push('\n');
             }
@@ -1596,6 +1596,7 @@ fn relative_posix_path(from_file: &str, to_target: &str) -> String {
 mod tests {
     use super::*;
     use erek_ir::ValueDef;
+    use erek_ir::consts::Const;
     use erek_ir::function::{Block, FunctionData, Inst, Value};
     use erek_ir::id::{BlockId, ValueId};
     use erek_ir::module::{Dialect, FieldData, ImportDecl, Modifiers, ModuleRequest, SourceLang};

@@ -106,7 +106,7 @@ use erek_analysis::builtins::builtin_ctor_family;
 use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::{Const, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{ConstView, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::names::{
     ClassPropStores, callee_name_candidates_indexed_with_rules, callee_name_candidates_with_rules,
@@ -141,16 +141,16 @@ fn family_of_alloc(op: &Op) -> Option<ProtoFamily> {
 }
 
 /// The family of a constant value (the primitive wrappers).
-fn family_of_const(c: &Const) -> Option<ProtoFamily> {
+fn family_of_const(c: ConstView<'_>) -> Option<ProtoFamily> {
     match c {
-        Const::String(_) => Some(ProtoFamily::String),
-        Const::Int8(_)
-        | Const::Int32(_)
-        | Const::Float32(_)
-        | Const::Number(_)
-        | Const::Int64(_)
-        | Const::UInt64(_) => Some(ProtoFamily::Number),
-        Const::Bool(_) => Some(ProtoFamily::Boolean),
+        ConstView::String(_) => Some(ProtoFamily::String),
+        ConstView::Int8(_)
+        | ConstView::Int32(_)
+        | ConstView::Float32(_)
+        | ConstView::Number(_)
+        | ConstView::Int64(_)
+        | ConstView::UInt64(_) => Some(ProtoFamily::Number),
+        ConstView::Bool(_) => Some(ProtoFamily::Boolean),
         _ => None,
     }
 }
@@ -643,8 +643,8 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
                     }
                 }
                 Some(Op::LoadConst(cid)) => {
-                    if let Some(Const::MethodRef { func: f, .. }) = self.module.consts.get(*cid)
-                        && is_async_promise_func(self.module, *f)
+                    if let Some(ConstView::MethodRef { func: f, .. }) = self.module.consts.get(*cid)
+                        && is_async_promise_func(self.module, f)
                     {
                         ans.families.insert(ProtoFamily::Promise);
                     }

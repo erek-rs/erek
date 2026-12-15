@@ -15,7 +15,7 @@ use erek_ir::function::Inst;
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_movs};
 use erek_ir::{
-    CallKind, ClassId, Const, ConstId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
+    CallKind, ClassId, ConstId, ConstView, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::ohmurl::OhmUrl;
@@ -554,22 +554,22 @@ fn classify_static_view_annotations(module: &Module, cls: &ClassData) -> Option<
 
 fn collect_member_methods(module: &Module, members: ConstId) -> BTreeMap<String, Vec<FuncId>> {
     let mut map: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
-    let Some(Const::ArrayLiteral(items)) = module.consts.get(members) else {
+    let Some(ConstView::ArrayLiteral(items)) = module.consts.get(members) else {
         return map;
     };
     let mut pending_name: Option<String> = None;
     for &item_cid in items {
         match module.consts.get(item_cid) {
-            Some(Const::String(s)) => {
-                pending_name = Some(sym_str(module, *s).to_owned());
+            Some(ConstView::String(s)) => {
+                pending_name = Some(sym_str(module, s).to_owned());
             }
-            Some(Const::MethodRef { func: fid, .. }) => {
+            Some(ConstView::MethodRef { func: fid, .. }) => {
                 if let Some(name) = pending_name.take()
                     && !name.is_empty()
                 {
                     let list = map.entry(name).or_default();
-                    if !list.contains(fid) {
-                        list.push(*fid);
+                    if !list.contains(&fid) {
+                        list.push(fid);
                     }
                 }
             }
@@ -835,6 +835,7 @@ fn sym_str(module: &Module, sym: Sym) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use erek_ir::Const;
     use erek_ir::function::{Block, FunctionData, Value};
     use erek_ir::id::BlockId;
     use erek_ir::module::FuncRole;

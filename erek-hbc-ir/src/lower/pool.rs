@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_hbc::isa::{BigIntId, ShapeId, StringId};
 use erek_hbc::{HbcBigInt, HbcBuilder, HbcVersion, SldValue};
-use erek_ir::{Const, ConstId, FuncId, Module, Op, PropKey, SuperKey, Sym};
+use erek_ir::{ConstId, ConstView, FuncId, Module, ObjectEntry, Op, PropKey, SuperKey, Sym};
 
 use crate::lower::error::LowerError;
 
@@ -77,32 +77,34 @@ impl PoolInterner {
                             mark(&mut is_ident_sym, *name);
                         }
                         Op::CreatePrivateNames { names, .. } => {
-                            if let Some(Const::ArrayLiteral(items)) = module.consts.get(*names) {
+                            if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(*names)
+                            {
                                 for &cid in items {
-                                    if let Some(Const::String(s)) = module.consts.get(cid) {
-                                        mark(&mut is_ident_sym, *s);
+                                    if let Some(ConstView::String(s)) = module.consts.get(cid) {
+                                        mark(&mut is_ident_sym, s);
                                     }
                                 }
                             }
                         }
                         Op::AllocObject { shape } => {
-                            if let Some(Const::ObjectLiteral { keys, .. }) =
+                            if let Some(ConstView::ObjectLiteral(entries)) =
                                 module.consts.get(*shape)
                             {
-                                for &k_cid in keys {
-                                    if let Some(Const::String(s)) = module.consts.get(k_cid) {
-                                        mark(&mut is_ident_sym, *s);
+                                for entry in entries {
+                                    if let Some(ConstView::String(s)) = module.consts.get(entry.key)
+                                    {
+                                        mark(&mut is_ident_sym, s);
                                     }
                                 }
                             }
                         }
                         Op::DefineClass(data) | Op::DefineSendableClass(data) => {
-                            if let Some(Const::ArrayLiteral(items)) =
+                            if let Some(ConstView::ArrayLiteral(items)) =
                                 module.consts.get(data.members)
                             {
                                 for &cid in items {
-                                    if let Some(Const::String(s)) = module.consts.get(cid) {
-                                        mark(&mut is_ident_sym, *s);
+                                    if let Some(ConstView::String(s)) = module.consts.get(cid) {
+                                        mark(&mut is_ident_sym, s);
                                     }
                                 }
                             }
@@ -210,60 +212,58 @@ impl PoolInterner {
     /// Attempt to convert a scalar [`ConstId`] into a V1 [`SldValue`] for `literalValueBuffer`.
     pub fn try_const_to_sld_value(&mut self, module: &Module, cid: ConstId) -> Option<SldValue> {
         match module.consts.get(cid)? {
-            Const::Undefined => Some(SldValue::Undefined),
-            Const::Null | Const::LitNull(_) => Some(SldValue::Null),
-            Const::Bool(b) => Some(SldValue::Bool(*b)),
-            Const::Int8(b) => Some(SldValue::Integer(i32::from(*b))),
-            Const::Int32(v) => Some(SldValue::Integer(*v as i32)),
-            Const::Float32(bits) => {
-                let f = f64::from(f32::from_bits(*bits));
+            ConstView::Undefined => Some(SldValue::Undefined),
+            ConstView::Null | ConstView::LitNull(_) => Some(SldValue::Null),
+            ConstView::Bool(b) => Some(SldValue::Bool(b)),
+            ConstView::Int8(b) => Some(SldValue::Integer(i32::from(b))),
+            ConstView::Int32(v) => Some(SldValue::Integer(v as i32)),
+            ConstView::Float32(bits) => {
+                let f = f64::from(f32::from_bits(bits));
                 Some(SldValue::Number(f.to_bits()))
             }
-            Const::Number(bits) => Some(SldValue::Number(*bits)),
-            Const::String(sym) => {
-                let sid = self.intern_sym(module, *sym, false);
+            ConstView::Number(bits) => Some(SldValue::Number(bits)),
+            ConstView::String(sym) => {
+                let sid = self.intern_sym(module, sym, false);
                 Some(SldValue::String(sid))
             }
-            Const::Hole
-            | Const::Int64(_)
-            | Const::UInt64(_)
-            | Const::Accessor(_)
-            | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::EtsImplements(_)
-            | Const::BigInt(_)
-            | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
-            | Const::LiteralBufferRef(_)
-            | Const::MethodRef { .. } => None,
+            ConstView::Hole
+            | ConstView::Int64(_)
+            | ConstView::UInt64(_)
+            | ConstView::Accessor(_)
+            | ConstView::MethodAffiliate(_)
+            | ConstView::BuiltinTypeIndex(_)
+            | ConstView::EtsImplements(_)
+            | ConstView::BigInt(_)
+            | ConstView::ArrayLiteral(_)
+            | ConstView::TypedArrayLiteral { .. }
+            | ConstView::ObjectLiteral(_)
+            | ConstView::LiteralBufferRef(_)
+            | ConstView::MethodRef { .. } => None,
         }
     }
 
-    /// Attempt to encode an object literal `(keys, values)` into a V1 `ShapeTable` +
+    /// Attempt to encode an object literal `entries` slice into a V1 `ShapeTable` +
     /// `literalValueBuffer` pair `(ShapeId, val_buf_idx)`.
     ///
-    /// Returns `Ok(None)` when `keys` is empty, exceeds `256` properties, contains duplicate
+    /// Returns `Ok(None)` when `entries` is empty, exceeds `256` properties, contains duplicate
     /// keys, `"__proto__"`, ECMAScript array indices, or non-`SldValue` entries, allowing
-    /// `isel` to fall back cleanly to `NewObject` + `PutNewOwnById` / `PutOwnByVal`.
+    /// `isel` to fall back cleanly to `NewObject` + `DefineOwnById` / `DefineOwnByVal`.
     pub fn try_encode_v1_object_literal(
         &mut self,
         module: &Module,
-        keys: &[ConstId],
-        values: &[ConstId],
+        entries: &[ObjectEntry],
     ) -> Result<Option<(ShapeId, u32)>, LowerError> {
-        if keys.is_empty() || keys.len() != values.len() || keys.len() > 256 {
+        if entries.is_empty() || entries.len() > 256 {
             return Ok(None);
         }
         let mut seen_syms = BTreeSet::new();
-        let mut sld_keys = Vec::with_capacity(keys.len());
-        let mut sld_vals = Vec::with_capacity(values.len());
+        let mut sld_keys = Vec::with_capacity(entries.len());
+        let mut sld_vals = Vec::with_capacity(entries.len());
 
-        for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-            let Some(Const::String(k_sym)) = module.consts.get(k_cid) else {
+        for &entry in entries {
+            let Some(ConstView::String(k_sym)) = module.consts.get(entry.key) else {
                 return Ok(None);
             };
-            let k_sym = *k_sym;
             if !seen_syms.insert(k_sym) {
                 return Ok(None);
             }
@@ -273,7 +273,7 @@ impl PoolInterner {
             if k_str == "__proto__" || parse_ecma_array_index(k_str).is_some() {
                 return Ok(None);
             }
-            let Some(sld_v) = self.try_const_to_sld_value(module, v_cid) else {
+            let Some(sld_v) = self.try_const_to_sld_value(module, entry.value) else {
                 return Ok(None);
             };
             let k_sid = self.intern_sym(module, k_sym, true);

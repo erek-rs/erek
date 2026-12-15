@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ConstView};
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::{FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{ClassId, ConstId, FuncId, InstId, Sym, ValueId};
@@ -265,8 +265,8 @@ pub(super) fn rewrite_factory_requires(
                     }
                     Op::LoadConst(cid) => {
                         if let Some(res) = inst.result
-                            && let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid)
-                            && let Some(ik) = func_interop_kind(module, *func)
+                            && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*cid)
+                            && let Some(ik) = func_interop_kind(module, func)
                         {
                             roles.insert(res, ik.into_metro_role());
                         }
@@ -297,23 +297,23 @@ pub(super) fn rewrite_factory_requires(
                         }
                         if let Some(cid) =
                             const_id_of_with_policy(module, *func, CarrierPolicy::VALUE_GUARDS)
-                            && let Some(Const::MethodRef {
+                            && let Some(ConstView::MethodRef {
                                 func: method_fid, ..
                             }) = module.consts.get(cid)
-                            && !visited_funcs.contains(method_fid)
+                            && !visited_funcs.contains(&method_fid)
                         {
-                            child_jobs.push((*method_fid, current_chain.clone()));
+                            child_jobs.push((method_fid, current_chain.clone()));
                         }
                     }
                     Op::DefineMethod { func, .. } => {
                         if let Some(cid) =
                             const_id_of_with_policy(module, *func, CarrierPolicy::VALUE_GUARDS)
-                            && let Some(Const::MethodRef {
+                            && let Some(ConstView::MethodRef {
                                 func: method_fid, ..
                             }) = module.consts.get(cid)
-                            && !visited_funcs.contains(method_fid)
+                            && !visited_funcs.contains(&method_fid)
                         {
-                            child_jobs.push((*method_fid, current_chain.clone()));
+                            child_jobs.push((method_fid, current_chain.clone()));
                         }
                     }
                     Op::DefineFunc {
@@ -591,20 +591,20 @@ pub(crate) fn const_u32_from_val(module: &Module, val: ValueId) -> Option<u32> {
 
 pub(crate) fn const_u32_from_const(module: &Module, cid: ConstId) -> Option<u32> {
     match module.consts.get(cid)? {
-        Const::Int32(n) => Some(*n),
-        Const::Int8(n) => Some(u32::from(*n)),
-        Const::Int64(n) => u32::try_from(*n).ok(),
-        Const::UInt64(n) => u32::try_from(*n).ok(),
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Int32(n) => Some(n),
+        ConstView::Int8(n) => Some(u32::from(n)),
+        ConstView::Int64(n) => u32::try_from(n).ok(),
+        ConstView::UInt64(n) => u32::try_from(n).ok(),
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
                 Some(f as u32)
             } else {
                 None
             }
         }
-        Const::Float32(bits) => {
-            let f = f32::from_bits(*bits);
+        ConstView::Float32(bits) => {
+            let f = f32::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f64::from(f) <= f64::from(u32::MAX) && f.fract() == 0.0
             {
                 Some(f as u32)
@@ -612,7 +612,7 @@ pub(crate) fn const_u32_from_const(module: &Module, cid: ConstId) -> Option<u32>
                 None
             }
         }
-        Const::String(s) => sym_str(module, *s).parse::<u32>().ok(),
+        ConstView::String(s) => sym_str(module, s).parse::<u32>().ok(),
         _ => None,
     }
 }

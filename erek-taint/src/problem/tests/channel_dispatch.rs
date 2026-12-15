@@ -254,7 +254,7 @@ fn d5_singleton_strong_kill_vs_weak_multi_site_survival() {
     let s_sink_single = m.sym.intern("sink_singleton_killed");
     let s_sink_multi = m.sym.intern("sink_multisite_survives");
     let c_clean = m.consts.push(Const::String(m.sym.intern("clean")));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_main, b_entry) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (_, v_src) = get_global(&mut m, b_entry, s_src);
@@ -353,7 +353,7 @@ fn conduit_frame_elimination_unbalanced_return_and_witness_replay() {
     let s_sink_heap = m.sym.intern("sink_conduit_heap");
     let s_sink_glob = m.sym.intern("sink_conduit_glob");
     let s_sink_mod = m.sym.intern("sink_conduit_mod");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_writer, b_w) = add_fn_in(&mut m, cid, "writer", FunctionKind::Function, 4);
     let p_w_box = m.functions[f_writer.index()].params[3];
@@ -514,7 +514,7 @@ fn cross_harness_component_isolation_and_module_init_order() {
     let s_sink_b_shared = m.sym.intern("sink_comp_b_shared");
     let s_sink_init_ok = m.sym.intern("sink_init_early_to_late");
     let s_sink_init_bad = m.sym.intern("sink_init_late_to_early");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_render_str = m.consts.push(Const::String(s_init_render));
     let c_one = m.consts.push(Const::Int32(1));
 
@@ -677,7 +677,7 @@ fn large_cyclic_store_scc_over_256_sites_collapses_chains() {
     let s_stringify = m.sym.intern("stringify");
     let s_sink_chain = m.sym.intern("sink_300_chain");
     let s_sink_json = m.sym.intern("sink_300_json");
-    let c_shape: ConstId = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape: ConstId = m.consts.push_object([]);
 
     let (f_step, b_st) = add_fn_in(&mut m, cid, "stepCycle", FunctionKind::Function, 6);
     let (pa, pb, pc) = (
@@ -818,7 +818,7 @@ fn reactive_custom_calls_global_store_heap_and_any_index_channel() {
     let s_sink_named0 = m.sym.intern("sink_w28_any_named0");
     let s_sink_unrel = m.sym.intern("sink_w28_unrel");
 
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_empty_arr = m.consts.push(Const::ArrayLiteral(Vec::new()));
     let c_zero = m.consts.push(Const::Int32(0));
     let c_two = m.consts.push(Const::Int32(2));
@@ -1273,7 +1273,7 @@ fn escaped_site_wildcard_projection_deduplicates_unknown_readers_and_preserves_r
     let s_get_unk = m.sym.intern("getHostObj");
     let s_sink_unk = m.sym.intern("sink_w29_unk");
     let s_sink_conc = m.sym.intern("sink_w29_conc");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_pub, b_pub) = add_fn_in(&mut m, cid, "publishMany", FunctionKind::Function, 3);
     let (_, v_t) = get_global(&mut m, b_pub, s_src);
@@ -1407,7 +1407,7 @@ fn build_wave35_multi_root_fixture() -> Wave35Fixture {
     let s_sink_unk = m.sym.intern("sink_w35_unk_wild");
     let s_sink_steady = m.sym.intern("sink_w35_steady");
     let s_sink_bad = m.sym.intern("sink_w35_late_to_early_bad");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_render_str = m.consts.push(Const::String(s_init_render));
     let c_one = m.consts.push(Const::Int32(1));
 
@@ -1588,7 +1588,7 @@ fn u_unk_cyclic_store_chain_canonicalizes_unknown_and_concrete_cycles() {
     let s_leaf = m.sym.intern("leaf");
     let s_sink_w = m.sym.intern("sink_w29_w_cyc");
     let s_sink_u = m.sym.intern("sink_w29_u_cyc");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_main, b_m) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (_, v_t) = get_global(&mut m, b_m, s_src);
@@ -1853,7 +1853,7 @@ fn downward_cone_postings_confine_owner_wildcard_and_encode_sparse_classes() {
     let s_sink_cone = m.sym.intern("sink_w36_cone");
     let s_sink_outside = m.sym.intern("sink_w36_outside");
     let s_sink_global = m.sym.intern("sink_w36_global");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_consume, b_con) = add_fn_in(&mut m, cid, "consumeDown", FunctionKind::Function, 4);
     ret(&mut m, b_con, None);
@@ -2047,7 +2047,7 @@ fn coalesced_case3_and_proj_root_batch_tags_dedup_wildcard_projections() {
     let mut fx = build_wave35_multi_root_fixture();
     let s_host_esc = fx.module.sym.intern("hostEscape");
     let s_g_esc_bridge = fx.module.sym.intern("G_W35_ESC_BRIDGE");
-    let c_shape = fx.module.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = fx.module.consts.push_object([]);
     let pub_func = fx
         .module
         .blocks

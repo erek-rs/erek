@@ -226,7 +226,7 @@ fn wildcard_sticky_prefix_subsumption_collapses_copy_attr_to_variants_with_exact
     let s_glob_chan = m.sym.intern("G_STICKY_CHAN");
     let s_sink_dyn = m.sym.intern("sink_w45_dyn");
     let s_sink_named = m.sym.intern("sink_w45_named");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     let mut props: Vec<Sym> = Vec::with_capacity(24);
     for i in 0..24 {
@@ -702,7 +702,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
     let s_sink_priv = m.sym.intern("sink_w45_priv");
     let s_read_m = m.sym.intern("readPriv");
     let s_normal = m.sym.intern("publicProp");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     // Direct helper assertions on `earliest_non_synthetic_tail_idx`.
     let lex0 = FieldKey::Named(lex_slot_sym(0));
@@ -1030,7 +1030,7 @@ fn non_sticky_tail_any_dynamic_secret_preserves_sibling_field_precision() {
     let s_clean = m.sym.intern("clean");
     let s_sink_secret = m.sym.intern("sink_w45_prec_secret");
     let s_sink_clean = m.sym.intern("sink_w45_prec_clean");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
     let c_ok = m.consts.push(Const::String(m.sym.intern("ok")));
 
     let (f_pub, b_pub) = add_fn_in(&mut m, cid, "build_and_copy", FunctionKind::Function, 3);

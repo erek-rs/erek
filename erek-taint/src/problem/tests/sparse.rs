@@ -337,7 +337,7 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
     let s_sink_clean = m.sym.intern("sink_clean");
 
     let c_one = m.consts.push(Const::Int32(1));
-    let c_empty_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_empty_shape = m.consts.push_object([]);
 
     // Pure scalar leaf helper called mid-pipeline to exercise `CLASS_EXITS_ONLY`
     // and `classify_identity_ctr_subsumption`.
@@ -689,7 +689,7 @@ fn sparse_vs_dense_singleton_store_prop_strong_kill_diamond() {
 
         let c_one = m.consts.push(Const::Int32(1));
         let c_clean = m.consts.push(Const::Int32(0));
-        let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+        let c_shape = m.consts.push_object([]);
 
         let (f_main, b_entry) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
         let b_then = add_block(&mut m, f_main);
@@ -821,7 +821,7 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
     let c_zero = m.consts.push(Const::Int32(0));
     let c_one = m.consts.push(Const::Int32(1));
     let c_three = m.consts.push(Const::Int32(3));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     // `leaf_throw(errObj)`: 60 irrelevant ops then uncaught `Op::Throw { value: errObj }`.
     let (f_leaf, b_leaf) = add_fn_in(&mut m, cid, "leaf_throw", FunctionKind::Function, 4);
@@ -2092,7 +2092,7 @@ fn reconcile_sparse_skipped_calls_matches_dense_and_callee_return_origin_without
     let s_sink = m.sym.intern("sink_reconcile");
 
     let c_one = m.consts.push(Const::Int32(1));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     // Leaf source helper with ZERO `Op::Call` sites of its own (outside `cand_funcs`).
     let (f_leaf_src, b_leaf) = add_fn_in(
@@ -3965,10 +3965,7 @@ fn interop_esvalue_and_jsruntime_prop_projection_matches_dense_across_rungs() {
     push_inst(&mut m_dyn, b_dmain, Op::Return { value: None }, None);
 
     let (_, b_build) = add_dyn(&mut m_dyn, "buildSecretObject", FuncRole::Normal);
-    let shape = m_dyn.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let shape = m_dyn.consts.push(Const::ObjectLiteral(Vec::new()));
     let v_obj = push_inst(
         &mut m_dyn,
         b_build,
@@ -4616,10 +4613,7 @@ fn escaped_general_fresh_vs_interop_fresh_container_matches_dense_across_rungs()
         Some(Ty::Any),
     )
     .unwrap();
-    let shape = m_dyn.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let shape = m_dyn.consts.push(Const::ObjectLiteral(Vec::new()));
     let v_seed = push_inst(&mut m_dyn, b_j, Op::AllocObject { shape }, Some(Ty::Any)).unwrap();
     let v_iter = push_inst(
         &mut m_dyn,

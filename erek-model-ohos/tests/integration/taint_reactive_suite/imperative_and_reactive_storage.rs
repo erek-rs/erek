@@ -56,10 +56,7 @@ fn imperative_app_storage_set_or_create_and_get_preserve_field_chains_without_ho
         m.consts.push(Const::String(sk))
     };
     let c_zero = m.consts.push(Const::Int32(0));
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
 
     let (f_writer, b_wr) = add_fn_in(&mut m, cid, "writer", FunctionKind::Function, 3);
     let (s_select_params, v_p) =
@@ -242,10 +239,7 @@ fn imperative_app_storage_dynamic_keys_and_post_read_field_mutation_are_sound() 
         let sk = m.sym.intern("mutKey");
         m.consts.push(Const::String(sk))
     };
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
 
     let (f_init, b_in) = add_fn_in(&mut m, cid, "f_init", FunctionKind::Function, 3);
     let v_as1 = get_global(&mut m, b_in, s_as);
@@ -413,10 +407,7 @@ fn reactive_storage_handles_prop_one_way_vs_link_two_way_and_local_storage() {
         let s = m.sym.intern("viewLsKey");
         m.consts.push(Const::String(s))
     };
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
 
     let (v_ctor, b_vc) = add_fn_in(&mut m, cid, "LsPage", FunctionKind::Constructor, 3);
     let p_vc_fn = m.functions[v_ctor.index()].params[0];
@@ -616,10 +607,7 @@ fn closed_caller_walk_cap_256_preserves_numeric_dyn_key_and_closed_param_sites()
     let cid = ClassId::new(0);
     m.classes.push(ClassData::new(d_rec, d_rec));
 
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
 
     let (f_helper, b_h) = add_fn_in(&mut m, cid, "helper", FunctionKind::Function, 5);
     let p_obj = m.functions[f_helper.index()].params[3];

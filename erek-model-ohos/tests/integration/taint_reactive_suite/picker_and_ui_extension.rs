@@ -95,10 +95,7 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
     let c_undef = m.consts.push(Const::Undefined);
     let c_hole = m.consts.push(Const::Hole);
     let c_cnt0 = m.consts.push(Const::Int32(0));
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
     let empty_members = m.consts.push_array(vec![c_cnt0]);
 
     // Record 0 (`LConstants;`):

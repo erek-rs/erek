@@ -259,9 +259,23 @@ pub(crate) fn const_for_literal_array_with_wrap(
                     return Err(e);
                 }
             };
+            if let Some(err) = lf.const_overflow {
+                for f in &stack {
+                    lf.lit_active.remove(&f.table_idx);
+                }
+                return Err(LiftError::ConstPoolOverflow(err));
+            }
             match step {
                 LitStep::Ready(c) => {
-                    let cid = lf.module.consts.intern(c);
+                    let cid = match lf.module.consts.try_intern(c) {
+                        Ok(cid) => cid,
+                        Err(err) => {
+                            for f in &stack {
+                                lf.lit_active.remove(&f.table_idx);
+                            }
+                            return Err(LiftError::ConstPoolOverflow(err));
+                        }
+                    };
                     if let Some(parent) = stack.last_mut() {
                         parent.consts.push(cid);
                     }
@@ -288,7 +302,20 @@ pub(crate) fn const_for_literal_array_with_wrap(
                 break;
             };
             lf.lit_active.remove(&finished.table_idx);
-            let cid = finish_literal_frame(lf, finished.table_idx, finished.wrap, finished.consts);
+            let cid = match finish_literal_frame(
+                lf,
+                finished.table_idx,
+                finished.wrap,
+                finished.consts,
+            ) {
+                Ok(cid) => cid,
+                Err(e) => {
+                    for f in &stack {
+                        lf.lit_active.remove(&f.table_idx);
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(parent) = stack.last_mut() {
                 parent.consts.push(cid);
             } else {
@@ -308,18 +335,20 @@ fn finish_literal_frame(
     table_idx: u32,
     wrap: LitWrap,
     consts: Vec<ConstId>,
-) -> ConstId {
+) -> Result<ConstId, LiftError> {
     let cid = match wrap {
-        LitWrap::PlainArray => lf.const_shape(Const::ArrayLiteral(consts)),
+        LitWrap::PlainArray => lf.module.consts.try_intern_array(&consts)?,
         LitWrap::BufferRef => {
-            let arr_cid = lf.const_shape(Const::ArrayLiteral(consts));
+            let arr_cid = lf.module.consts.try_intern_array(&consts)?;
             lf.lit_cache
                 .insert((table_idx, LitWrap::PlainArray), arr_cid);
-            lf.const_shape(Const::LiteralBufferRef(arr_cid))
+            lf.module
+                .consts
+                .try_intern(Const::LiteralBufferRef(arr_cid))?
         }
     };
     lf.lit_cache.insert((table_idx, wrap), cid);
-    cid
+    Ok(cid)
 }
 
 /// Step outcome when converting one [`LiteralValue`] without native
@@ -354,7 +383,10 @@ fn enter_literal_array<'f>(
     if matches!(wrap, LitWrap::BufferRef)
         && let Some(&arr_cid) = lf.lit_cache.get(&(table_idx, LitWrap::PlainArray))
     {
-        let buf_cid = lf.const_shape(Const::LiteralBufferRef(arr_cid));
+        let buf_cid = lf
+            .module
+            .consts
+            .try_intern(Const::LiteralBufferRef(arr_cid))?;
         lf.lit_cache
             .insert((table_idx, LitWrap::BufferRef), buf_cid);
         return Ok(Ok(buf_cid));
@@ -377,17 +409,18 @@ fn enter_literal_array<'f>(
 
 /// Convert one literal value inside an annotation `LiteralArray` element to a
 /// pooled [`ConstId`], degrading any unresolvable/cyclic element to
-/// [`Const::Null`].
+/// [`Const::Null`] while propagating [`LiftError::ConstPoolOverflow`].
 pub(crate) fn const_for_literal_value_or_null<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     v: &LiteralValue,
-) -> ConstId {
+) -> Result<ConstId, LiftError> {
     match step_literal_value(lf, v) {
-        Ok(LitStep::Ready(c)) => lf.backend_const_scalar(c),
+        Ok(LitStep::Ready(c)) => Ok(lf.backend_const_scalar(c)),
         Ok(LitStep::Nested { child_idx, wrap }) => {
             lf.backend_try_lit_array_or_null(child_idx, wrap)
         }
-        Err(_) => lf.backend_const_scalar(Const::Null),
+        Err(e @ LiftError::ConstPoolOverflow(_)) => Err(e),
+        Err(_) => Ok(lf.backend_const_scalar(Const::Null)),
     }
 }
 

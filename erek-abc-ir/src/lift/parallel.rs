@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use erek_abc::{Class, File, Method};
 use erek_ir::ssa_build::LocalArenas;
 use erek_ir::{
-    BlockId, ClassData, ClassId, Const, ConstId, Dialect, ExportDecl, FieldId, FuncId,
+    BlockId, ClassData, ClassId, Const, ConstId, ConstView, Dialect, ExportDecl, FieldId, FuncId,
     FunctionData, IdRemapper, ImportDecl, InstId, ModuleRecord, ModuleRequest, Sym, SymbolTable,
     ValueId,
 };
@@ -57,6 +57,25 @@ pub(crate) struct MethodFragment {
     pub(crate) events: Vec<MethodEvent>,
     pub(crate) legacy_modvar_patches: Vec<(InstId, Sym)>,
     pub(crate) debug_source_code_sid: Option<erek_abc::StringId>,
+    pub(crate) local_const_overflow: bool,
+}
+
+/// Checked worker-local [`ConstId`] + event-index allocator (`#148`).
+///
+/// Rejects any ID `>= u32::MAX` (`ConstId(u32::MAX)` is the reserved unmapped
+/// sentinel) as well as `usize` addition or `u32` event-index overflow so
+/// distinct worker constants can never saturate and alias onto `u32::MAX`.
+#[inline]
+pub(crate) fn checked_worker_const_slot(
+    base_const_len: usize,
+    local_const_len: usize,
+    events_len: usize,
+) -> Option<(ConstId, u32)> {
+    let raw = base_const_len
+        .checked_add(local_const_len)
+        .filter(|&raw| raw < u32::MAX as usize)?;
+    let ev_idx = u32::try_from(events_len).ok()?;
+    Some((ConstId::new(raw as u32), ev_idx))
 }
 
 /// Read-only Pass-2a module snapshot shared across all Rayon workers.
@@ -87,6 +106,7 @@ pub(crate) struct SharedLiftState<'a, 'f> {
 /// Worker-local [`LiftBackend`] recording global table requests into [`MethodEvent`]s.
 pub(crate) struct MethodLiftCtx<'a, 'f> {
     shared: &'a SharedLiftState<'a, 'f>,
+    base_const_len: usize,
     arenas: LocalArenas,
     events: Vec<MethodEvent>,
     local_sym_count: usize,
@@ -106,12 +126,22 @@ pub(crate) struct MethodLiftCtx<'a, 'f> {
     cached_empty_obj: Option<ConstId>,
     legacy_modvar_patches: Vec<(InstId, Sym)>,
     debug_source_code_sid: Option<erek_abc::StringId>,
+    pub(crate) local_const_overflow: bool,
 }
 
 impl<'a, 'f> MethodLiftCtx<'a, 'f> {
-    fn new(shared: &'a SharedLiftState<'a, 'f>, insn_hint: usize) -> Self {
+    pub(crate) fn new(shared: &'a SharedLiftState<'a, 'f>, insn_hint: usize) -> Self {
+        Self::new_with_base_const_len(shared, insn_hint, shared.base_consts.len())
+    }
+
+    pub(crate) fn new_with_base_const_len(
+        shared: &'a SharedLiftState<'a, 'f>,
+        insn_hint: usize,
+        base_const_len: usize,
+    ) -> Self {
         Self {
             shared,
+            base_const_len,
             arenas: LocalArenas::with_capacity(
                 if insn_hint > 0 { 4 } else { 0 },
                 insn_hint,
@@ -134,6 +164,7 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
             cached_empty_obj: None,
             legacy_modvar_patches: Vec::new(),
             debug_source_code_sid: None,
+            local_const_overflow: false,
         }
     }
 
@@ -149,7 +180,7 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
 
     #[inline]
     fn base_const_len(&self) -> usize {
-        self.shared.base_consts.len()
+        self.base_const_len
     }
 
     fn alloc_local_sym(&mut self, ev: MethodEvent) -> Sym {
@@ -167,8 +198,15 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
     }
 
     fn alloc_local_const(&mut self, ev: MethodEvent) -> ConstId {
-        let id = ConstId::new((self.base_const_len() + self.local_const_events.len()) as u32);
-        let ev_idx = self.events.len() as u32;
+        let Some((id, ev_idx)) = checked_worker_const_slot(
+            self.base_const_len(),
+            self.local_const_events.len(),
+            self.events.len(),
+        ) else {
+            self.local_const_overflow = true;
+            // Never observed in valid output: `local_const_overflow` aborts lifting before returning or propagating worker errors.
+            return ConstId::new(0);
+        };
         self.events.push(ev);
         self.local_const_events.push(ev_idx);
         id
@@ -265,7 +303,7 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
                 self.cached_true = Some(id);
                 return id;
             }
-            Const::ObjectLiteral { keys, values } if keys.is_empty() && values.is_empty() => {
+            Const::ObjectLiteral(entries) if entries.is_empty() => {
                 if let Some(id) = self.cached_empty_obj {
                     return id;
                 }
@@ -288,7 +326,7 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
 
         let is_cheap_clone = !matches!(
             c,
-            Const::ArrayLiteral(_) | Const::TypedArrayLiteral { .. } | Const::ObjectLiteral { .. }
+            Const::ArrayLiteral(_) | Const::TypedArrayLiteral { .. } | Const::ObjectLiteral(_)
         );
         if is_cheap_clone {
             if let Some(&existing) = self.local_scalar_consts.get(&c) {
@@ -303,11 +341,11 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
         }
     }
 
-    fn get_const(&self, cid: ConstId) -> Option<&Const> {
+    fn get_const(&self, cid: ConstId) -> Option<ConstView<'_>> {
         if let Some(rel) = cid.index().checked_sub(self.base_const_len()) {
             let ev_idx = *self.local_const_events.get(rel)? as usize;
             match self.events.get(ev_idx)? {
-                MethodEvent::ConstIntern(c) => Some(c),
+                MethodEvent::ConstIntern(c) => Some(c.as_view()),
                 _ => None,
             }
         } else {
@@ -456,14 +494,18 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
         Ok(cid)
     }
 
-    fn backend_try_lit_array_or_null(&mut self, table_idx: u32, wrap: LitWrap) -> ConstId {
+    fn backend_try_lit_array_or_null(
+        &mut self,
+        table_idx: u32,
+        wrap: LitWrap,
+    ) -> Result<ConstId, LiftError> {
         if let Some(&cid) = self.shared.base_lit_cache.get(&(table_idx, wrap)) {
-            return cid;
+            return Ok(cid);
         }
-        self.alloc_local_const(MethodEvent::TryLitArrayOrNull {
+        Ok(self.alloc_local_const(MethodEvent::TryLitArrayOrNull {
             idx: table_idx,
             wrap,
-        })
+        }))
     }
 
     fn backend_this_param_index(&self, fd: &FunctionData) -> Option<usize> {
@@ -476,7 +518,7 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
     }
 
     fn backend_is_const_bool(&self, cid: ConstId) -> bool {
-        matches!(self.get_const(cid), Some(Const::Bool(_)))
+        matches!(self.get_const(cid), Some(ConstView::Bool(_)))
     }
 
     #[inline]
@@ -694,6 +736,29 @@ impl IdRemapper for MergeRemapper<'_> {
     }
 }
 
+/// Finalize a dynamic worker's result, prioritizing any worker-local
+/// `ConstId` overflow ahead of intervening body errors (`#148`).
+#[inline]
+pub(crate) fn finalize_worker_fragment(
+    ctx: MethodLiftCtx<'_, '_>,
+    res: Result<FunctionData, LiftError>,
+) -> Result<MethodFragment, LiftError> {
+    if ctx.local_const_overflow {
+        return Err(LiftError::ConstPoolOverflow(
+            erek_ir::consts::ConstPoolOverflow,
+        ));
+    }
+    let fd = res?;
+    Ok(MethodFragment {
+        fd,
+        arenas: ctx.arenas,
+        events: ctx.events,
+        legacy_modvar_patches: ctx.legacy_modvar_patches,
+        debug_source_code_sid: ctx.debug_source_code_sid,
+        local_const_overflow: ctx.local_const_overflow,
+    })
+}
+
 /// Lift all methods in `class_schedule` in parallel across Rayon workers and
 /// deterministically merge their fragments into `lf` in exact `(class, method)`
 /// declaration order (`#84` Part 2b).
@@ -752,14 +817,9 @@ pub(crate) fn lift_methods_parallel<'f>(
                 }
                 let insn_hint = method.body.as_ref().map_or(0, |b| b.insn_count());
                 let mut ctx = MethodLiftCtx::new(&shared, insn_hint);
-                match lift_method_with(&mut ctx, class_id, method, func_id) {
-                    Ok(fd) => Some(Ok(MethodFragment {
-                        fd,
-                        arenas: ctx.arenas,
-                        events: ctx.events,
-                        legacy_modvar_patches: ctx.legacy_modvar_patches,
-                        debug_source_code_sid: ctx.debug_source_code_sid,
-                    })),
+                let res = lift_method_with(&mut ctx, class_id, method, func_id);
+                match finalize_worker_fragment(ctx, res) {
+                    Ok(frag) => Some(Ok(frag)),
                     Err(err) => {
                         shared.min_err_idx.fetch_min(job_idx, Ordering::Relaxed);
                         Some(Err(err))
@@ -821,6 +881,11 @@ pub(crate) fn lift_methods_parallel<'f>(
             unreachable!("no job before min_err_idx can be skipped");
         };
         let mut frag = res?;
+        if frag.local_const_overflow {
+            return Err(LiftError::ConstPoolOverflow(
+                erek_ir::consts::ConstPoolOverflow,
+            ));
+        }
 
         sym_map.clear();
         const_map.clear();
@@ -856,15 +921,18 @@ pub(crate) fn lift_methods_parallel<'f>(
                         value_offset: 0,
                     };
                     c.remap_ids(&mut const_remapper);
-                    const_map.push(lf.module.consts.intern(c));
+                    const_map.push(lf.module.consts.try_intern(c)?);
                 }
                 MethodEvent::LitArray { idx, wrap } => {
                     let cid = resolve::const_for_literal_array_with_wrap(lf, idx, wrap)?;
                     const_map.push(cid);
                 }
                 MethodEvent::TryLitArrayOrNull { idx, wrap } => {
-                    let cid = resolve::const_for_literal_array_with_wrap(lf, idx, wrap)
-                        .unwrap_or_else(|_| lf.const_scalar(Const::Null));
+                    let cid = match resolve::const_for_literal_array_with_wrap(lf, idx, wrap) {
+                        Ok(cid) => cid,
+                        Err(e @ LiftError::ConstPoolOverflow(_)) => return Err(e),
+                        Err(_) => lf.module.consts.try_intern(Const::Null)?,
+                    };
                     const_map.push(cid);
                 }
             }

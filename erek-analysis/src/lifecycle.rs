@@ -236,10 +236,7 @@ impl EntryPlan {
 
         let undef_cid = m.consts.push(Const::Undefined);
         let undef_val = emit_inst_val(m, b_entry, Op::LoadConst(undef_cid));
-        let empty_shape = m.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = m.consts.push_object([]);
 
         // 1. Run top-level module and static class initializers in topological order.
         for &init_fid in &self.init_funcs {

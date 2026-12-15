@@ -492,10 +492,7 @@ fn lifecycle_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing()
                 name: sym_assign,
             },
         );
-        let empty_shape = m.consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = m.consts.intern_object([]);
         match scenario {
             SingletonMutatorScenario::UnrelatedMutatorAndExternalDynImport => {
                 let other_alloc = emit(&mut m, oc_b, Op::AllocObject { shape: empty_shape });
@@ -1261,10 +1258,7 @@ fn boolean_and_pure_primitive_builtins_preserve_singleton_sealing_and_respect_sh
                 name: s_assign,
             },
         );
-        let empty_shape = m.consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = m.consts.intern_object([]);
         let fresh_plain = emit(&mut m, oc_b, Op::AllocObject { shape: empty_shape });
         let _ = emit(
             &mut m,
@@ -1769,10 +1763,7 @@ fn lifecycle_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_u
             kind: erek_ir::LexEnvKind::Plain,
         },
     );
-    let empty_shape = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.intern_object([]);
     let fresh_dst = emit(&mut m, oc_b, Op::AllocObject { shape: empty_shape });
     let undef_oc = emit(&mut m, oc_b, Op::LoadConst(c_undef));
     let _ = emit(

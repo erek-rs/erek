@@ -529,7 +529,7 @@ pub fn lift_class_header<'f>(
 
     let mut fields = Vec::with_capacity(class.fields.len());
     for f in &class.fields {
-        fields.push(lift_field(
+        let res = lift_field(
             lf,
             f,
             is_standalone_module_record,
@@ -537,9 +537,11 @@ pub fn lift_class_header<'f>(
             &mut class_module_data,
             &mut class_module_phase,
             &mut class_scope_names,
-        )?);
+        );
+        fields.push(lf.check_const_overflow(res)?);
     }
-    let annotations = lift_annotations(lf, &class.annotations);
+    let ann_res = lift_annotations(lf, &class.annotations);
+    let annotations = lf.check_const_overflow(ann_res)?;
 
     let method_ids: Vec<erek_ir::FuncId> = (0..class.methods.len())
         .map(|mi| erek_ir::FuncId::new(func_base + mi as u32))
@@ -679,7 +681,7 @@ fn lift_field<'f>(
         ty,
         modifiers: modifiers(field.access_flags),
         initial_value,
-        annotations: lift_annotations(lf, &field.annotations),
+        annotations: lift_annotations(lf, &field.annotations)?,
     })
 }
 
@@ -688,7 +690,7 @@ fn lift_annotation_list<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     list: &[FileAnnotation],
     out: &mut Vec<Annotation>,
-) {
+) -> Result<(), LiftError> {
     for a in list {
         let Some(class_id) = lf.backend_class_of_descriptor(a.class_descriptor) else {
             continue; // dangling descriptor (hand-built) — documented skip
@@ -698,13 +700,14 @@ fn lift_annotation_list<'f, B: LiftBackend<'f>>(
             let Some(name) = lf.backend_sym_of_file_sid(e.name) else {
                 continue;
             };
-            elements.push((name, annotation_value(lf, &e.value)));
+            elements.push((name, annotation_value(lf, &e.value)?));
         }
         out.push(Annotation {
             class: class_id,
             elements,
         });
     }
+    Ok(())
 }
 
 /// Merge the four file buckets into ONE annotation list, in the
@@ -713,21 +716,24 @@ fn lift_annotation_list<'f, B: LiftBackend<'f>>(
 pub(crate) fn lift_annotations<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     anns: &Annotations,
-) -> Vec<Annotation> {
+) -> Result<Vec<Annotation>, LiftError> {
     let mut out = Vec::new();
-    lift_annotation_list(lf, &anns.compile_time, &mut out);
-    lift_annotation_list(lf, &anns.runtime, &mut out);
-    lift_annotation_list(lf, &anns.compile_time_type, &mut out);
-    lift_annotation_list(lf, &anns.runtime_type, &mut out);
-    out
+    lift_annotation_list(lf, &anns.compile_time, &mut out)?;
+    lift_annotation_list(lf, &anns.runtime, &mut out)?;
+    lift_annotation_list(lf, &anns.compile_time_type, &mut out)?;
+    lift_annotation_list(lf, &anns.runtime_type, &mut out)?;
+    Ok(out)
 }
 
 /// Convert an annotation element value to an [`AnnValue`] (elements
 /// reference only IR-owned identities: Const / ClassId / FieldId /
 /// Sym).
-fn annotation_value<'f, B: LiftBackend<'f>>(lf: &mut B, v: &AnnotationValue) -> AnnValue {
+fn annotation_value<'f, B: LiftBackend<'f>>(
+    lf: &mut B,
+    v: &AnnotationValue,
+) -> Result<AnnValue, LiftError> {
     let number = |lf: &mut B, x: f64| AnnValue::Const(lf.backend_const_scalar(Const::number(x)));
-    match v {
+    Ok(match v {
         AnnotationValue::Bool(b) => AnnValue::Const(lf.backend_const_scalar(Const::Bool(*b))),
         AnnotationValue::I8(x) => number(lf, *x as f64),
         AnnotationValue::U8(x) => number(lf, *x as f64),
@@ -795,7 +801,7 @@ fn annotation_value<'f, B: LiftBackend<'f>>(lf: &mut B, v: &AnnotationValue) -> 
         AnnotationValue::LiteralArray(values) => {
             let mut consts = Vec::with_capacity(values.len());
             for v in values {
-                consts.push(resolve::const_for_literal_value_or_null(lf, v));
+                consts.push(resolve::const_for_literal_value_or_null(lf, v)?);
             }
             AnnValue::Const(lf.backend_const_shape(Const::ArrayLiteral(consts)))
         }
@@ -806,9 +812,9 @@ fn annotation_value<'f, B: LiftBackend<'f>>(lf: &mut B, v: &AnnotationValue) -> 
             // (documented); elements convert to pooled ConstIds iteratively,
             // with name-carrying payloads preserved as string constants
             // (documented policy).
-            AnnValue::Const(annotation_value_as_const_id(lf, v))
+            AnnValue::Const(annotation_value_as_const_id(lf, v)?)
         }
-    }
+    })
 }
 
 /// Active frame on the iterative annotation-array conversion stack.
@@ -824,7 +830,7 @@ struct AnnArrayFrame<'a> {
 fn annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     root: &AnnotationValue,
-) -> ConstId {
+) -> Result<ConstId, LiftError> {
     let AnnotationValue::Array { values, .. } = root else {
         return scalar_annotation_value_as_const_id(lf, root);
     };
@@ -849,7 +855,7 @@ fn annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
                     consts: Vec::with_capacity(child_vals.len()),
                 });
             } else {
-                let cid = scalar_annotation_value_as_const_id(lf, elem);
+                let cid = scalar_annotation_value_as_const_id(lf, elem)?;
                 if let Some(parent) = stack.last_mut() {
                     parent.consts.push(cid);
                 }
@@ -862,7 +868,7 @@ fn annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
             if let Some(parent) = stack.last_mut() {
                 parent.consts.push(arr_cid);
             } else {
-                return arr_cid;
+                return Ok(arr_cid);
             }
         }
     }
@@ -873,7 +879,7 @@ fn annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
 fn scalar_annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     v: &AnnotationValue,
-) -> ConstId {
+) -> Result<ConstId, LiftError> {
     let c = match v {
         AnnotationValue::Bool(b) => Const::Bool(*b),
         AnnotationValue::I8(x) => Const::number(*x as f64),
@@ -914,9 +920,9 @@ fn scalar_annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
         AnnotationValue::LiteralArray(values) => {
             let mut consts = Vec::with_capacity(values.len());
             for v in values {
-                consts.push(resolve::const_for_literal_value_or_null(lf, v));
+                consts.push(resolve::const_for_literal_value_or_null(lf, v)?);
             }
-            return lf.backend_const_shape(Const::ArrayLiteral(consts));
+            return Ok(lf.backend_const_shape(Const::ArrayLiteral(consts)));
         }
         AnnotationValue::Void => Const::Undefined,
         AnnotationValue::StringNullptr => Const::Null,
@@ -924,7 +930,7 @@ fn scalar_annotation_value_as_const_id<'f, B: LiftBackend<'f>>(
             unreachable!("handled iteratively by annotation_value_as_const_id")
         }
     };
-    lf.backend_const_shape(c)
+    Ok(lf.backend_const_shape(c))
 }
 
 /// Resolve the display symbol of a [`erek_abc::model::ResolvedMethodHandle`] via its

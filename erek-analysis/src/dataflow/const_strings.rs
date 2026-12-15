@@ -9,7 +9,7 @@ mod ns_imports;
 use std::collections::{HashMap, HashSet};
 
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, ConstId, FuncId, FunctionKind, InstId, LexEnvKind,
+    BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind,
     LitMethodKind, Module, Op, Sym, Ty, ValueDef, ValueId,
 };
 
@@ -50,7 +50,7 @@ pub fn is_nullish_val(module: &Module, v: ValueId) -> bool {
     cid.is_some_and(|c| {
         matches!(
             module.consts.get(c),
-            Some(Const::Undefined | Const::Null | Const::LitNull(_) | Const::Hole)
+            Some(ConstView::Undefined | ConstView::Null | ConstView::LitNull(_) | ConstView::Hole)
         )
     })
 }
@@ -192,23 +192,23 @@ fn is_pure_primitive_const(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
         Some(
-            Const::Undefined
-                | Const::Hole
-                | Const::Null
-                | Const::LitNull(_)
-                | Const::Bool(_)
-                | Const::Int8(_)
-                | Const::Int32(_)
-                | Const::Float32(_)
-                | Const::Number(_)
-                | Const::Int64(_)
-                | Const::UInt64(_)
-                | Const::String(_)
-                | Const::BigInt(_)
-                | Const::Accessor(_)
-                | Const::MethodAffiliate(_)
-                | Const::BuiltinTypeIndex(_)
-                | Const::EtsImplements(_)
+            ConstView::Undefined
+                | ConstView::Hole
+                | ConstView::Null
+                | ConstView::LitNull(_)
+                | ConstView::Bool(_)
+                | ConstView::Int8(_)
+                | ConstView::Int32(_)
+                | ConstView::Float32(_)
+                | ConstView::Number(_)
+                | ConstView::Int64(_)
+                | ConstView::UInt64(_)
+                | ConstView::String(_)
+                | ConstView::BigInt(_)
+                | ConstView::Accessor(_)
+                | ConstView::MethodAffiliate(_)
+                | ConstView::BuiltinTypeIndex(_)
+                | ConstView::EtsImplements(_)
         )
     )
 }
@@ -227,12 +227,12 @@ fn is_definitely_numeric_const(module: &Module, val: ValueId) -> bool {
         matches!(
             module.consts.get(c),
             Some(
-                Const::Int8(_)
-                    | Const::Int32(_)
-                    | Const::Float32(_)
-                    | Const::Number(_)
-                    | Const::Int64(_)
-                    | Const::UInt64(_)
+                ConstView::Int8(_)
+                    | ConstView::Int32(_)
+                    | ConstView::Float32(_)
+                    | ConstView::Number(_)
+                    | ConstView::Int64(_)
+                    | ConstView::UInt64(_)
             )
         )
     })
@@ -330,12 +330,12 @@ fn extract_class_static_methods(
 ) -> Vec<(Sym, FuncId, bool)> {
     let mut out = Vec::new();
     match module.consts.get(cls.members) {
-        Some(Const::ArrayLiteral(items)) => {
+        Some(ConstView::ArrayLiteral(items)) => {
             let tail_count = items.last().and_then(|&cid| match module.consts.get(cid) {
-                Some(Const::Int8(v)) if (*v as i8) >= 0 => Some(*v as usize),
-                Some(Const::Int32(v)) if (*v as i32) >= 0 => Some(*v as usize),
-                Some(Const::Number(bits)) => {
-                    let v = f64::from_bits(*bits);
+                Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
+                Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
+                Some(ConstView::Number(bits)) => {
+                    let v = f64::from_bits(bits);
                     (v.is_finite() && v >= 0.0).then_some(v as usize)
                 }
                 _ => None,
@@ -344,8 +344,8 @@ fn extract_class_static_methods(
             let mut pair_idx = 0usize;
             for &item_cid in items {
                 match module.consts.get(item_cid) {
-                    Some(Const::String(s)) => pending_name = Some(*s),
-                    Some(Const::MethodRef {
+                    Some(ConstView::String(s)) => pending_name = Some(s),
+                    Some(ConstView::MethodRef {
                         func: mfid,
                         kind: lit_kind,
                     }) => {
@@ -362,7 +362,7 @@ fn extract_class_static_methods(
                         if let Some(sym) = pending_name.take()
                             && is_static
                         {
-                            out.push((sym, *mfid, is_acc));
+                            out.push((sym, mfid, is_acc));
                         }
                         pair_idx += 1;
                     }
@@ -370,15 +370,15 @@ fn extract_class_static_methods(
                 }
             }
         }
-        Some(Const::ObjectLiteral { keys, values }) => {
-            for (idx, (&k_cid, &v_cid)) in keys.iter().zip(values.iter()).enumerate() {
+        Some(ConstView::ObjectLiteral(entries)) => {
+            for (idx, entry) in entries.iter().enumerate() {
                 if let (
-                    Some(Const::String(sym)),
-                    Some(Const::MethodRef {
+                    Some(ConstView::String(sym)),
+                    Some(ConstView::MethodRef {
                         func: mfid,
                         kind: lit_kind,
                     }),
-                ) = (module.consts.get(k_cid), module.consts.get(v_cid))
+                ) = (module.consts.get(entry.key), module.consts.get(entry.value))
                 {
                     let (is_static, is_acc) = match cls.member_attrs.get(idx) {
                         Some(attr) => (
@@ -391,7 +391,7 @@ fn extract_class_static_methods(
                         ),
                     };
                     if is_static {
-                        out.push((*sym, *mfid, is_acc));
+                        out.push((sym, mfid, is_acc));
                     }
                 }
             }
@@ -571,9 +571,11 @@ fn build_const_string_carriers(
                         }
                     }
                     Op::LoadConst(cid) => {
-                        if let Some(Const::MethodRef { func: mfid, .. }) = module.consts.get(*cid) {
-                            non_exclusive_static_funcs.insert(*mfid);
-                            if !closed_iife_calls.contains_key(mfid) {
+                        if let Some(ConstView::MethodRef { func: mfid, .. }) =
+                            module.consts.get(*cid)
+                        {
+                            non_exclusive_static_funcs.insert(mfid);
+                            if !closed_iife_calls.contains_key(&mfid) {
                                 is_pub_or_closure_in_init = true;
                             }
                         }
@@ -657,10 +659,11 @@ fn build_const_string_carriers(
 
                 inst.op.for_each_operand(|ov| {
                     if let Some(ValueDef::Const(cid)) = module.value(ov).map(|v| v.def)
-                        && let Some(Const::MethodRef { func: mfid, .. }) = module.consts.get(cid)
+                        && let Some(ConstView::MethodRef { func: mfid, .. }) =
+                            module.consts.get(cid)
                     {
-                        non_exclusive_static_funcs.insert(*mfid);
-                        if !closed_iife_calls.contains_key(mfid) {
+                        non_exclusive_static_funcs.insert(mfid);
+                        if !closed_iife_calls.contains_key(&mfid) {
                             is_pub_or_closure_in_init = true;
                         }
                     }
@@ -1471,14 +1474,14 @@ fn build_const_string_carriers(
 
     for &cs in &carrier_sites {
         if let Some(Op::AllocObject { shape }) = module.inst(cs).map(|i| &i.op)
-            && let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape)
+            && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
         {
-            for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-                if let Some(Const::String(ksym)) = module.consts.get(k_cid) {
-                    if matches!(module.consts.get(v_cid), Some(Const::String(_))) {
-                        has_carrier_init.insert((cs, *ksym));
+            for entry in entries {
+                if let Some(ConstView::String(ksym)) = module.consts.get(entry.key) {
+                    if matches!(module.consts.get(entry.value), Some(ConstView::String(_))) {
+                        has_carrier_init.insert((cs, ksym));
                     } else {
-                        poisoned_carrier_props.insert((cs, *ksym));
+                        poisoned_carrier_props.insert((cs, ksym));
                     }
                 }
             }
@@ -1824,9 +1827,9 @@ fn build_const_string_carriers(
     let mut str_state: Vec<ValLat<Sym>> = vec![ValLat::Poisoned; module.values.len()];
     for (vi, val) in module.values.iter().enumerate() {
         if let ValueDef::Const(cid) = val.def
-            && let Some(Const::String(sym)) = module.consts.get(cid)
+            && let Some(ConstView::String(sym)) = module.consts.get(cid)
         {
-            str_state[vi] = ValLat::Const(*sym);
+            str_state[vi] = ValLat::Const(sym);
         }
     }
 
@@ -1864,9 +1867,9 @@ fn build_const_string_carriers(
                 match &inst.op {
                     Op::LoadConst(cid) => {
                         if let Some(r) = inst.result
-                            && let Some(Const::String(sym)) = module.consts.get(*cid)
+                            && let Some(ConstView::String(sym)) = module.consts.get(*cid)
                         {
-                            str_state[r.index()] = ValLat::Const(*sym);
+                            str_state[r.index()] = ValLat::Const(sym);
                         }
                     }
                     Op::Mov { .. }
@@ -1898,16 +1901,16 @@ fn build_const_string_carriers(
             continue;
         }
         if let Some(Op::AllocObject { shape }) = module.inst(cs).map(|i| &i.op)
-            && let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape)
+            && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
         {
-            for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-                if let Some(Const::String(ksym)) = module.consts.get(k_cid) {
-                    let inc = match module.consts.get(v_cid) {
-                        Some(Const::String(vsym)) => ValLat::Const(*vsym),
+            for entry in entries {
+                if let Some(ConstView::String(ksym)) = module.consts.get(entry.key) {
+                    let inc = match module.consts.get(entry.value) {
+                        Some(ConstView::String(vsym)) => ValLat::Const(vsym),
                         _ => ValLat::Poisoned,
                     };
                     prop_str
-                        .entry((cs, *ksym))
+                        .entry((cs, ksym))
                         .or_insert(ValLat::Unvisited)
                         .join(inc);
                 }

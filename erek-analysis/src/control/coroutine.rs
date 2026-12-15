@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use erek_ir::{
-    BlockId, CmpOp, Const, EdgeKind, FuncId, InstId, Module, Op, ResumeMode, UnOp, ValueDef,
+    BlockId, CmpOp, ConstView, EdgeKind, FuncId, InstId, Module, Op, ResumeMode, UnOp, ValueDef,
     ValueId,
 };
 
@@ -751,19 +751,19 @@ fn traces_to_async_enter(module: &Module, handle: ValueId) -> bool {
 
 fn const_id_resume_mode(module: &Module, cid: erek_ir::ConstId) -> Option<ResumeMode> {
     let code: i64 = match module.consts.get(cid)? {
-        Const::Int8(v) => i64::from(*v),
-        Const::Int32(v) => i64::from(*v as i32),
-        Const::Int64(v) => *v,
-        Const::UInt64(v) => i64::try_from(*v).ok()?,
-        Const::Float32(bits) => {
-            let f = f32::from_bits(*bits);
+        ConstView::Int8(v) => i64::from(v),
+        ConstView::Int32(v) => i64::from(v as i32),
+        ConstView::Int64(v) => v,
+        ConstView::UInt64(v) => i64::try_from(v).ok()?,
+        ConstView::Float32(bits) => {
+            let f = f32::from_bits(bits);
             if !f.is_finite() || f.fract() != 0.0 || !(-16.0..=16.0).contains(&f) {
                 return None;
             }
             f as i64
         }
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             if !f.is_finite() || f.fract() != 0.0 || !(-16.0..=16.0).contains(&f) {
                 return None;
             }
@@ -934,7 +934,7 @@ fn is_const_undefined(
         },
         _ => return false,
     };
-    matches!(module.consts.get(cid), Some(Const::Undefined))
+    matches!(module.consts.get(cid), Some(ConstView::Undefined))
 }
 
 /// Verify `rb` contains ONLY `Mov` / `PopLexEnv` / matching `SetGeneratorState`
@@ -992,7 +992,7 @@ fn match_pure_rethrow_block(
                     match &tail.op {
                         Op::Mov { .. } | Op::PopLexEnv => {}
                         Op::LoadConst(cid)
-                            if matches!(module.consts.get(*cid), Some(Const::Undefined)) => {}
+                            if matches!(module.consts.get(*cid), Some(ConstView::Undefined)) => {}
                         Op::Return { value: ret_opt } if is_last => match ret_opt {
                             None => {}
                             Some(rv) => {
@@ -1021,6 +1021,7 @@ fn match_pure_rethrow_block(
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use erek_ir::Const;
 
     fn inst_of(m: &Module, v: ValueId) -> InstId {
         match m.value(v).expect("value").def {

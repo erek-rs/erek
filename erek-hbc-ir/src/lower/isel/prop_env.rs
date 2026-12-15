@@ -4,8 +4,8 @@
 
 use erek_hbc::isa::{HbcBuiltin, HbcOp, Reg};
 use erek_ir::{
-    Const, EnvBase, LexEnvKind, Module, ModuleVarKind, Op, OwnStoreKind, PropKey, SuperKey, Sym,
-    ValueDef, ValueId,
+    ConstView, EnvBase, LexEnvKind, Module, ModuleVarKind, Op, OwnStoreKind, PropKey, SuperKey,
+    Sym, ValueDef, ValueId,
 };
 
 use crate::lower::error::LowerError;
@@ -523,7 +523,7 @@ pub(super) fn lower_define_getter_setter(
 /// (`crate::lift` `build_dense_array` or `Const::ArrayLiteral`), reading only `literal` at
 /// runtime so register liveness is strictly respected.
 fn extract_template_pair_len(module: &Module, literal: ValueId) -> Option<usize> {
-    if let Some(Const::ArrayLiteral(top)) = module.value(literal).and_then(|v| match v.def {
+    if let Some(ConstView::ArrayLiteral(top)) = module.value(literal).and_then(|v| match v.def {
         ValueDef::Const(cid) => module.consts.get(cid),
         ValueDef::Inst(iid) => match &module.inst(iid)?.op {
             Op::LoadConst(cid) => module.consts.get(*cid),
@@ -532,7 +532,7 @@ fn extract_template_pair_len(module: &Module, literal: ValueId) -> Option<usize>
         },
         _ => None,
     }) && top.len() == 2
-        && let (Some(Const::ArrayLiteral(raw)), Some(Const::ArrayLiteral(cooked))) =
+        && let (Some(ConstView::ArrayLiteral(raw)), Some(ConstView::ArrayLiteral(cooked))) =
             (module.consts.get(top[0]), module.consts.get(top[1]))
         && raw.len() == cooked.len()
     {
@@ -561,12 +561,12 @@ fn extract_template_pair_len(module: &Module, literal: ValueId) -> Option<usize>
             {
                 let idx_opt = match module.value(index).map(|v| v.def) {
                     Some(ValueDef::Const(cid)) => match module.consts.get(cid) {
-                        Some(Const::Int32(u)) => Some(*u),
+                        Some(ConstView::Int32(u)) => Some(u),
                         _ => None,
                     },
                     Some(ValueDef::Inst(ciid)) => match module.inst(ciid).map(|i| &i.op) {
                         Some(Op::LoadConst(cid)) => match module.consts.get(*cid) {
-                            Some(Const::Int32(u)) => Some(*u),
+                            Some(ConstView::Int32(u)) => Some(u),
                             _ => None,
                         },
                         _ => None,
@@ -767,7 +767,7 @@ pub(super) fn lower_new_lex_env(
     let s_out = ISEL_SCRATCH_REGS[0];
     match parent {
         EnvBase::Value(pv) => {
-            if matches!(ctx.const_of_val(pv), Some(Const::Undefined)) {
+            if matches!(ctx.const_of_val(pv), Some(ConstView::Undefined)) {
                 ctx.emit(HbcOp::CreateTopLevelEnvironment { dst: s_out, size });
             } else {
                 let p_r = ctx.read_reg8(pv, 1)?;
@@ -1070,8 +1070,8 @@ pub(super) fn lower_require_module(
     res: Option<ValueId>,
     specifier: ValueId,
 ) -> Result<(), LowerError> {
-    if let Some(Const::String(sym)) = ctx.const_of_val(specifier)
-        && let Some(&mod_id) = ctx.info.metro_module_ids.get(sym)
+    if let Some(ConstView::String(sym)) = ctx.const_of_val(specifier)
+        && let Some(&mod_id) = ctx.info.metro_module_ids.get(&sym)
     {
         let s_id = ISEL_SCRATCH_REGS[1];
         emit_u32_key_reg8(ctx, mod_id, s_id);

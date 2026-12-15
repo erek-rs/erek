@@ -21,8 +21,8 @@ use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
 use erek_abc_ir::lower::{fusion, isel, layout, lower_function};
 use erek_ir::{
-    BinOp, BlockId, Catch, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, TryRegion,
-    ValueDef, ValueId, verify_module,
+    BinOp, BlockId, Catch, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, TryRegion, ValueDef,
+    ValueId, verify_module,
 };
 
 use common::{Halt, Machine, V2Builder};
@@ -431,7 +431,11 @@ fn lifted_mixed_normal_and_exceptional_handler_phi_preserves_both_paths() {
                 && matches!(
                     module.values[v.index()].def,
                     ValueDef::Inst(di)
-                        if matches!(module.insts[di.index()].op, Op::LoadConst(cid) if module.consts.get(cid) == Some(&Const::number(42.0)))
+                        if matches!(
+                            module.insts[di.index()].op,
+                            Op::LoadConst(cid)
+                                if module.consts.get(cid) == Some(erek_ir::ConstView::number(42.0))
+                        )
                 )
         }),
         "expected Normal arm carrying 42: {entries:?}"

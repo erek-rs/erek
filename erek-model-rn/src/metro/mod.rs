@@ -17,7 +17,7 @@ mod rewrite;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::function::{FunctionData, Inst, ValueDef};
 use erek_ir::id::{ClassId, FuncId, ModuleRecordId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, FuncRole, Module, ModuleRecord, ModuleRecordKind};
@@ -324,8 +324,10 @@ fn extract_dep_map(
         while hops < 16 {
             hops += 1;
             match module.consts.get(cid) {
-                Some(Const::LiteralBufferRef(inner)) => cid = *inner,
-                Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
+                Some(ConstView::LiteralBufferRef(inner)) => cid = inner,
+                Some(
+                    ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. },
+                ) => {
                     for (idx, &elem_cid) in items.iter().enumerate() {
                         if let Some(tid) = const_u32_from_const(module, elem_cid) {
                             map.insert(idx as u32, tid);

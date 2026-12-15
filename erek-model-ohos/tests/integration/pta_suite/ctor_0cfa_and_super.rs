@@ -84,10 +84,7 @@ fn collapsed_0cfa_ctor_and_derived_super_do_not_cross_contaminate_sites_while_pr
     let s_tag = m.sym.intern("tag");
     let s_view_pu = m.sym.intern("ViewPU");
     let s_dyn_base = m.sym.intern("DynamicProxyBase");
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
     let empty_members = build_class_members_const(&mut m, &[]);
 
     // Minimal ViewPU anchor so `synthesize_ohos_harness` activates whole-app `OhosHarness` mode.
@@ -447,10 +444,7 @@ fn multilevel_derived_default_ctor_super_spread_on_implicit_func_param0_stays_cl
     let s_view_pu = m.sym.intern("ViewPU");
     let s_ext_base = m.sym.intern("ExternalDataBase");
     let s_payload = m.sym.intern("payload");
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
     let empty_members = build_class_members_const(&mut m, &[]);
 
     let (anchor_ctor, anchor_b, anchor_p) =

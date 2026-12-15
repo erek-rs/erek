@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing};
 use erek_ir::{
-    BlockId, Const, ConstId, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId,
+    BlockId, ConstId, ConstView, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::callgraph::{CallGraph, CallTargets};
@@ -926,10 +926,10 @@ fn is_global_obj_val(module: &Module, v: ValueId) -> bool {
 fn is_benign_undef_init(module: &Module, v: ValueId) -> bool {
     let peeled = peel_movs(module, v);
     match module.value(peeled).map(|val| val.def) {
-        Some(ValueDef::Const(cid)) => matches!(module.consts.get(cid), Some(Const::Undefined)),
+        Some(ValueDef::Const(cid)) => matches!(module.consts.get(cid), Some(ConstView::Undefined)),
         Some(ValueDef::Inst(iid)) => matches!(
             module.inst(iid).map(|i| &i.op),
-            Some(Op::LoadConst(cid)) if matches!(module.consts.get(*cid), Some(Const::Undefined))
+            Some(Op::LoadConst(cid)) if matches!(module.consts.get(*cid), Some(ConstView::Undefined))
         ),
         _ => false,
     }
@@ -1121,10 +1121,10 @@ fn analyze_closure_callability(
 
     for (vi, val) in module.values.iter().enumerate() {
         if let ValueDef::Const(cid) = val.def
-            && let Some(Const::MethodRef { func, .. }) = module.consts.get(cid)
+            && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
         {
             let vid = ValueId::new(vi as u32);
-            val_funcs[vi].insert(*func);
+            val_funcs[vi].insert(func);
             queue.push_back(vid);
         } else if !matches!(val.def, ValueDef::Inst(_)) {
             val_closed_only[vi] = false;
@@ -1177,10 +1177,10 @@ fn analyze_closure_callability(
                         }
                     }
                     Op::LoadConst(cid) => {
-                        if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid) {
+                        if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*cid) {
                             if let Some(res) = inst.result
                                 && let Some(set) = val_funcs.get_mut(res.index())
-                                && set.insert(*func)
+                                && set.insert(func)
                             {
                                 queue.push_back(res);
                             }
@@ -1365,7 +1365,7 @@ pub(crate) fn mark_const_pool_funcs(
             continue;
         }
         match module.consts.get(cid) {
-            Some(Const::MethodRef { func, .. }) => {
+            Some(ConstView::MethodRef { func, .. }) => {
                 if let Some(slot) = escaped.get_mut(func.index()) {
                     *slot = true;
                 }

@@ -113,10 +113,10 @@ fn load_const_of_an_unknown_constant_id_is_rejected() {
 fn load_const_of_a_literal_shape_or_methodref_is_rejected() {
     for shape in [
         Const::ArrayLiteral(vec![ConstId::new(0)]),
-        Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![ConstId::new(0)],
-        },
+        Const::ObjectLiteral(vec![erek_ir::ObjectEntry::new(
+            ConstId::new(0),
+            ConstId::new(0),
+        )]),
         Const::method_ref(FuncId::new(0)),
     ] {
         let want = format!("{shape:?}");
@@ -133,6 +133,30 @@ fn load_const_of_a_literal_shape_or_methodref_is_rejected() {
             "expected the literal-shape message for {want}, got {msg:?}"
         );
     }
+
+    // `ObjectLiteral` carrying an out-of-range child `ConstId` also fails cleanly
+    // during standalone module materialization (`LowerError::UntraceableEntity`).
+    let (mut module, func) = lower_one_param(|b, _| {
+        let valid_key = {
+            let sym = b.sym("k");
+            b.konst(Const::String(sym))
+        };
+        let bad_obj = b.konst(Const::ObjectLiteral(vec![erek_ir::ObjectEntry::new(
+            valid_key,
+            ConstId::new(999_999),
+        )]));
+        b.emit_val(Op::AllocObject { shape: bad_obj });
+    });
+    let cls_sym = module.sym.intern("L_GLOBAL;");
+    let mut cls = erek_ir::ClassData::new(cls_sym, cls_sym);
+    cls.methods.push(func);
+    module.classes.push(cls);
+    let err = erek_abc_ir::lower_module(&module, erek_abc::Version::new(12, 0, 6, 0))
+        .expect_err("ObjectLiteral with out-of-range child ConstId must fail cleanly");
+    assert!(
+        matches!(err, LowerError::UntraceableEntity { .. }),
+        "expected UntraceableEntity, got {err:?}"
+    );
 }
 
 /// 64-bit static integer constants (`Const::Int64`, `Const::UInt64`, `R2-D5`)

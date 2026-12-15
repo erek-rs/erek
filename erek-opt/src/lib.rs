@@ -136,9 +136,9 @@ pub fn optimize_module(module: &mut Module) -> bool {
 mod tests {
     use erek_ir::{
         BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, CmpOp, ColumnEntry, Const,
-        DebugData, Edge, EdgeKind, EnvBase, FuncId, FunctionData, FunctionKind, Inst, InstId,
-        LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module, Op, Ty, UnOp, Value,
-        ValueDef, ValueId, verify_module,
+        ConstView, DebugData, Edge, EdgeKind, EnvBase, FuncId, FunctionData, FunctionKind, Inst,
+        InstId, LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module, ObjectEntry, Op,
+        Ty, UnOp, Value, ValueDef, ValueId, verify_module,
     };
 
     use super::*;
@@ -393,7 +393,7 @@ mod tests {
             assert!(verify_module(&module).is_ok());
 
             let get_c = |iid: InstId| match &module.insts[iid.index()].op {
-                Op::LoadConst(k) => module.consts.get(*k).cloned(),
+                Op::LoadConst(k) => module.consts.get(*k).map(ConstView::to_owned_const),
                 other => panic!("expected LoadConst, got {other:?}"),
             };
             assert_eq!(get_c(i_pow), Some(Const::number(1024.0)));
@@ -442,10 +442,9 @@ mod tests {
         let m_sym = module.sym.intern("m");
         let k_cid = module.consts.intern(Const::String(m_sym));
         let mref_cid = module.consts.intern(Const::method_ref(nested));
-        let obj_cid = module.consts.intern(Const::ObjectLiteral {
-            keys: vec![k_cid],
-            values: vec![mref_cid],
-        });
+        let obj_cid = module
+            .consts
+            .intern_object([ObjectEntry::new(k_cid, mref_cid)]);
         let (_, obj_v) = emit_val(
             &mut module,
             callee_entry,
@@ -687,7 +686,7 @@ mod tests {
         assert!(sccp::Sccp.run(&mut s_mod, sf));
         assert!(verify_module(&s_mod).is_ok());
         assert!(
-            matches!(s_mod.insts[phi_iid.index()].op, Op::LoadConst(k) if s_mod.consts.get(k) == Some(&Const::number(100.0))),
+            matches!(s_mod.insts[phi_iid.index()].op, Op::LoadConst(k) if s_mod.consts.get(k) == Some(ConstView::number(100.0))),
             "entry CondBranch seeding must fold join phi in a single Sccp run"
         );
 

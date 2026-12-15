@@ -3,7 +3,7 @@
 
 pub(super) use super::*;
 pub(super) use crate::testutil::*;
-pub(super) use erek_ir::{ClassId, FunctionData, FunctionKind, Modifiers, Op};
+pub(super) use erek_ir::{ClassId, Const, FunctionData, FunctionKind, Modifiers, ObjectEntry, Op};
 
 mod class_hierarchy_and_super;
 mod direct_and_lex;

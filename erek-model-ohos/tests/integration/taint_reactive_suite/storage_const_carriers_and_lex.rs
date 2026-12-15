@@ -95,15 +95,12 @@ fn constants_class_and_enum_object_carriers_isolate_app_storage_across_esm() {
     let c_obj_cp = m.consts.push(Const::String(s_obj_clean_prop));
     let c_obj_tv = m.consts.push(Const::String(s_obj_taint_val));
     let c_obj_cv = m.consts.push(Const::String(s_obj_clean_val));
-    let empty_members = m.consts.push(Const::ArrayLiteral(Vec::new()));
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
-    let lit_obj_shape = m.consts.push(Const::ObjectLiteral {
-        keys: vec![c_obj_tp, c_obj_cp],
-        values: vec![c_obj_tv, c_obj_cv],
-    });
+    let empty_members = m.consts.push_array([]);
+    let empty_shape = m.consts.push_object([]);
+    let lit_obj_shape = m.consts.push_object([
+        erek_ir::ObjectEntry::new(c_obj_tp, c_obj_tv),
+        erek_ir::ObjectEntry::new(c_obj_cp, c_obj_cv),
+    ]);
 
     let (f_const_ctor, b_cctor) =
         add_fn_in(&mut m, cid_const, "Constants", FunctionKind::Constructor, 3);
@@ -408,10 +405,7 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
     let c_phi_key = m.consts.push(Const::String(s_phi_key));
     let c_phi_probe = m.consts.push(Const::String(s_phi_probe));
     let c_undef = m.consts.push(Const::Undefined);
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
 
     // Part A: `GetLexVar(slot 0)` isolates `ScreenManagerKey` from `UnrelatedScreenKey`.
     let (f_lex_rw, b_lrw) = add_fn_in(&mut m, cid, "lex_rw", FunctionKind::Function, 3);

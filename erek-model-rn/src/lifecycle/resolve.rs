@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::collections::HybridBitSet;
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{ClassId, ConstId, FuncId, ModuleRecordId, ValueId};
 use erek_ir::module::{Module, ModuleRecordKind};
@@ -258,23 +258,23 @@ fn collect_const_class_members(module: &Module, members: ConstId) -> BTreeMap<St
         }
         nested.clear();
         match module.consts.get(cid) {
-            Some(Const::LiteralBufferRef(inner)) if !seen.contains(inner.raw()) => {
-                cids.push(*inner);
+            Some(ConstView::LiteralBufferRef(inner)) if !seen.contains(inner.raw()) => {
+                cids.push(inner);
             }
-            Some(Const::ArrayLiteral(items)) => {
+            Some(ConstView::ArrayLiteral(items)) => {
                 let mut pending: Option<String> = None;
                 for &ic in items {
                     match module.consts.get(ic) {
-                        Some(Const::String(s)) => {
-                            pending = Some(sym_str(module, *s).to_owned());
+                        Some(ConstView::String(s)) => {
+                            pending = Some(sym_str(module, s).to_owned());
                         }
-                        Some(Const::MethodRef { func, .. }) => {
+                        Some(ConstView::MethodRef { func, .. }) => {
                             if let Some(mname) = pending.take()
                                 && !mname.is_empty()
                             {
                                 let list = map.entry(mname).or_default();
-                                if !list.contains(func) {
-                                    list.push(*func);
+                                if !list.contains(&func) {
+                                    list.push(func);
                                 }
                             }
                         }
@@ -291,31 +291,24 @@ fn collect_const_class_members(module: &Module, members: ConstId) -> BTreeMap<St
                     cids.push(child);
                 }
             }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for (&kc, &vc) in keys.iter().zip(values.iter()) {
-                    match (module.consts.get(kc), module.consts.get(vc)) {
-                        (Some(Const::String(s)), Some(Const::MethodRef { func, .. })) => {
-                            let mname = sym_str(module, *s);
+            Some(ConstView::ObjectLiteral(entries)) => {
+                for entry in entries {
+                    match (module.consts.get(entry.key), module.consts.get(entry.value)) {
+                        (Some(ConstView::String(s)), Some(ConstView::MethodRef { func, .. })) => {
+                            let mname = sym_str(module, s);
                             if !mname.is_empty() {
                                 let list = map.entry(mname.to_owned()).or_default();
-                                if !list.contains(func) {
-                                    list.push(*func);
+                                if !list.contains(&func) {
+                                    list.push(func);
                                 }
                             }
                         }
                         (_, Some(vc_const))
-                            if vc_const.is_composite() && !seen.contains(vc.raw()) =>
+                            if vc_const.is_composite() && !seen.contains(entry.value.raw()) =>
                         {
-                            nested.push(vc);
+                            nested.push(entry.value);
                         }
                         _ => {}
-                    }
-                }
-                if values.len() > keys.len() {
-                    for &vc in &values[keys.len()..] {
-                        if module.consts.is_composite(vc) && !seen.contains(vc.raw()) {
-                            nested.push(vc);
-                        }
                     }
                 }
                 for &child in nested.iter().rev() {
@@ -389,14 +382,16 @@ pub(super) fn collect_object_callable_props(
                 }
             }
             Some(Op::AllocObject { shape }) => {
-                if let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape) {
-                    for (&kc, &vc) in keys.iter().zip(values.iter()) {
-                        if let (Some(Const::String(ks)), Some(Const::MethodRef { func, .. })) =
-                            (module.consts.get(kc), module.consts.get(vc))
+                if let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape) {
+                    for entry in entries {
+                        if let (
+                            Some(ConstView::String(ks)),
+                            Some(ConstView::MethodRef { func, .. }),
+                        ) = (module.consts.get(entry.key), module.consts.get(entry.value))
                         {
-                            let k = sym_str(module, *ks);
+                            let k = sym_str(module, ks);
                             if !k.is_empty() {
-                                out.entry(k.to_owned()).or_default().push(*func);
+                                out.entry(k.to_owned()).or_default().push(func);
                             }
                         }
                     }
@@ -427,15 +422,15 @@ pub(super) fn extract_named_object_props(
     let root = peel_interop_wrapper_val(module, owner_cid, obj_val);
     if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def)
         && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
-        && let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape)
+        && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
     {
-        for (&kc, &vc) in keys.iter().zip(values.iter()) {
-            if let (Some(Const::String(ks)), Some(Const::MethodRef { .. })) =
-                (module.consts.get(kc), module.consts.get(vc))
-                && sym_str(module, *ks) == want_prop
+        for entry in entries {
+            if let (Some(ConstView::String(ks)), Some(ConstView::MethodRef { .. })) =
+                (module.consts.get(entry.key), module.consts.get(entry.value))
+                && sym_str(module, ks) == want_prop
             {
                 for (vi, val_entry) in module.values.iter().enumerate() {
-                    if val_entry.def == ValueDef::Const(vc) {
+                    if val_entry.def == ValueDef::Const(entry.value) {
                         out.push((caller_fid, ValueId::new(vi as u32)));
                         break;
                     }
@@ -753,6 +748,7 @@ fn record_canonical_name(module: &Module, mid: ModuleRecordId) -> Option<String>
 mod tests {
     use super::*;
     use crate::specifier::RN_SPECIFIER_POLICY;
+    use erek_ir::consts::{Const, ObjectEntry};
     use erek_ir::frame::FrameAbi;
     use erek_ir::function::{Block, FunctionData, Value};
     use erek_ir::id::{BlockId, InstId};
@@ -891,30 +887,36 @@ mod tests {
         let mount_k = m.sym.intern("componentDidMount");
         let mount_kc = m.consts.intern(Const::String(mount_k));
         let mount_vc = m.consts.intern(Const::method_ref(f_mount));
-        let nested_obj = m.consts.push_object(vec![mount_kc], vec![mount_vc]);
+        let nested_obj = m.consts.push_object([ObjectEntry::new(mount_kc, mount_vc)]);
         let unmount_k = m.sym.intern("componentWillUnmount");
         let unmount_kc = m.consts.intern(Const::String(unmount_k));
         let unmount_vc = m.consts.intern(Const::method_ref(f_unmount));
-        let nested_arr = m.consts.push_array(vec![unmount_kc, unmount_vc]);
+        let nested_arr = m.consts.push_array([unmount_kc, unmount_vc]);
 
-        let mut keys = Vec::new();
-        let mut values = Vec::new();
+        let mut entries = Vec::new();
         for i in 0..24u32 {
             let k = m.sym.intern(&format!("helper_{i}"));
-            keys.push(m.consts.intern(Const::String(k)));
-            values.push(m.consts.intern(Const::method_ref(FuncId::new(100 + i))));
+            let kc = m.consts.intern(Const::String(k));
+            let vc = m.consts.intern(Const::method_ref(FuncId::new(100 + i)));
+            entries.push(ObjectEntry::new(kc, vc));
         }
         let nested_obj_k = m.sym.intern("__lifecycle_obj");
-        keys.push(m.consts.intern(Const::String(nested_obj_k)));
-        values.push(nested_obj);
+        entries.push(ObjectEntry::new(
+            m.consts.intern(Const::String(nested_obj_k)),
+            nested_obj,
+        ));
         let nested_arr_k = m.sym.intern("__lifecycle_arr");
-        keys.push(m.consts.intern(Const::String(nested_arr_k)));
-        values.push(nested_arr);
+        entries.push(ObjectEntry::new(
+            m.consts.intern(Const::String(nested_arr_k)),
+            nested_arr,
+        ));
         let render_k = m.sym.intern("render");
-        keys.push(m.consts.intern(Const::String(render_k)));
-        values.push(m.consts.intern(Const::method_ref(f_render)));
+        entries.push(ObjectEntry::new(
+            m.consts.intern(Const::String(render_k)),
+            m.consts.intern(Const::method_ref(f_render)),
+        ));
 
-        let mut root = m.consts.push_object(keys, values);
+        let mut root = m.consts.push_object(entries);
         for _ in 0..20 {
             root = m.consts.push(Const::LiteralBufferRef(root));
         }

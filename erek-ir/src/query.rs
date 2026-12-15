@@ -67,7 +67,7 @@
 //! );
 //! ```
 
-use crate::consts::Const;
+use crate::consts::ConstView;
 use crate::function::ValueDef;
 use crate::id::{ConstId, FuncId, Sym, ValueId};
 use crate::module::Module;
@@ -252,9 +252,9 @@ pub fn peel_movs_and_hole_checks(module: &Module, val: ValueId) -> ValueId {
 }
 
 /// Peel `val` according to `policy` and resolve the resulting root definition
-/// to a [`FuncId`] when backed by [`Op::DefineFunc`] or [`Const::MethodRef`]
-/// ([`ValueDef::Const`], plus defensive tolerance for unverified
-/// `Op::LoadConst(MethodRef)`).
+/// to a [`FuncId`] when backed by [`Op::DefineFunc`] or
+/// [`Const::MethodRef`](crate::Const::MethodRef) ([`ValueDef::Const`], plus
+/// defensive tolerance for unverified `Op::LoadConst(MethodRef)`).
 #[must_use]
 pub fn peel_closure_func_with_policy(
     module: &Module,
@@ -264,13 +264,13 @@ pub fn peel_closure_func_with_policy(
     let root = peel_value(module, val, policy);
     match module.value(root)?.def {
         ValueDef::Const(cid) => match module.consts.get(cid) {
-            Some(Const::MethodRef { func, .. }) => Some(*func),
+            Some(ConstView::MethodRef { func, .. }) => Some(func),
             _ => None,
         },
         ValueDef::Inst(iid) => match &module.inst(iid)?.op {
             Op::DefineFunc { body, .. } => Some(*body),
             Op::LoadConst(cid) => match module.consts.get(*cid) {
-                Some(Const::MethodRef { func, .. }) => Some(*func),
+                Some(ConstView::MethodRef { func, .. }) => Some(func),
                 _ => None,
             },
             _ => None,
@@ -282,7 +282,7 @@ pub fn peel_closure_func_with_policy(
 /// Peel [`Op::Mov`], value guards ([`CarrierPolicy::VALUE_GUARDS`]),
 /// [`Op::AllocClosure`], [`Op::DefineMethod`], and generator-object wrappers
 /// ([`CarrierPolicy::CALLABLE`]) to recover the underlying [`FuncId`] from
-/// [`Op::DefineFunc`] or [`Const::MethodRef`].
+/// [`Op::DefineFunc`] or [`Const::MethodRef`](crate::Const::MethodRef).
 ///
 /// Note: [`CarrierPolicy::CALLABLE`] peels [`Op::CreateGenerator`] and
 /// [`Op::CreateAsyncGenerator`] in addition to closure and method definitions.
@@ -300,7 +300,8 @@ pub fn peel_closure_func(module: &Module, val: ValueId) -> Option<FuncId> {
 /// sentinel after peeling [`Op::Mov`] copies (`O(hops)` time, `O(1)` space).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NullSentinelKind {
-    /// Pooled [`Const::Null`] or [`Const::Undefined`] ([`ValueDef::Const`]
+    /// Pooled [`Const::Null`](crate::Const::Null) or
+    /// [`Const::Undefined`](crate::Const::Undefined) ([`ValueDef::Const`]
     /// or [`Op::LoadConst`]).
     NullOrUndefinedConst,
     /// Static ArkTS `ets.ldnullvalue` sentinel ([`Op::EtsNullValue`]).
@@ -314,12 +315,14 @@ pub fn classify_null_sentinel(module: &Module, val: ValueId) -> Option<NullSenti
     let root = peel_movs(module, val);
     match module.value(root)?.def {
         ValueDef::Const(cid) => match module.consts.get(cid) {
-            Some(Const::Null | Const::Undefined) => Some(NullSentinelKind::NullOrUndefinedConst),
+            Some(ConstView::Null | ConstView::Undefined) => {
+                Some(NullSentinelKind::NullOrUndefinedConst)
+            }
             _ => None,
         },
         ValueDef::Inst(iid) => match &module.inst(iid)?.op {
             Op::LoadConst(cid) => match module.consts.get(*cid) {
-                Some(Const::Null | Const::Undefined) => {
+                Some(ConstView::Null | ConstView::Undefined) => {
                     Some(NullSentinelKind::NullOrUndefinedConst)
                 }
                 _ => None,
@@ -351,7 +354,7 @@ pub fn const_id_of_with_policy(
 }
 
 /// Resolve `val` (peeled according to `policy`) to an interned [`Sym`] when
-/// backed by [`Const::String`].
+/// backed by [`Const::String`](crate::Const::String).
 #[must_use]
 pub fn const_string_sym_with_policy(
     module: &Module,
@@ -360,13 +363,13 @@ pub fn const_string_sym_with_policy(
 ) -> Option<Sym> {
     let cid = const_id_of_with_policy(module, val, policy)?;
     match module.consts.get(cid) {
-        Some(Const::String(sym)) => Some(*sym),
+        Some(ConstView::String(sym)) => Some(sym),
         _ => None,
     }
 }
 
 /// Resolve `val` (peeled according to `policy`) to its UTF-8 `&str` slice when
-/// backed by [`Const::String`].
+/// backed by [`Const::String`](crate::Const::String).
 #[must_use]
 pub fn const_str_with_policy(module: &Module, val: ValueId, policy: CarrierPolicy) -> Option<&str> {
     let sym = const_string_sym_with_policy(module, val, policy)?;
@@ -384,14 +387,14 @@ pub fn const_id_of(module: &Module, val: ValueId) -> Option<ConstId> {
 }
 
 /// Resolve `val` (peeled across [`Op::Mov`] copies only) to an interned
-/// [`Sym`] when backed by [`Const::String`].
+/// [`Sym`] when backed by [`Const::String`](crate::Const::String).
 #[must_use]
 pub fn const_string_sym(module: &Module, val: ValueId) -> Option<Sym> {
     const_string_sym_with_policy(module, val, CarrierPolicy::MOVS)
 }
 
 /// Resolve `val` (peeled across [`Op::Mov`] copies only) to its UTF-8
-/// `&str` slice when backed by [`Const::String`].
+/// `&str` slice when backed by [`Const::String`](crate::Const::String).
 #[must_use]
 pub fn const_str(module: &Module, val: ValueId) -> Option<&str> {
     const_str_with_policy(module, val, CarrierPolicy::MOVS)
@@ -401,6 +404,7 @@ pub fn const_str(module: &Module, val: ValueId) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::build::FuncBuilder;
+    use crate::consts::Const;
     use crate::frame::FrameAbi;
     use crate::function::Inst;
     use crate::id::{ClassId, InstId};

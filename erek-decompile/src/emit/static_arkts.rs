@@ -946,8 +946,8 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
                 && module
                     .class(*rcid)
                     .is_some_and(|rc| sym_str(module, rc.descriptor).starts_with('['))
-                && let Some(erek_ir::Const::String(sym)) = module.consts.get(*cid)
-                && sym_str(module, *sym).contains("%%annotation-")
+                && let Some(erek_ir::ConstView::String(sym)) = module.consts.get(*cid)
+                && sym_str(module, sym).contains("%%annotation-")
             {
                 return format_field_const_init(module, fld).unwrap_or_else(|| "[]".to_string());
             }
@@ -968,26 +968,26 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
                         | StaticTy::U32
                         | StaticTy::I64
                         | StaticTy::U64,
-                        erek_ir::Const::Number(bits),
+                        erek_ir::ConstView::Number(bits),
                     ) => {
-                        let v = f64::from_bits(*bits);
+                        let v = f64::from_bits(bits);
                         if v.is_finite() {
                             return (v as i64).to_string();
                         }
                     }
-                    (StaticTy::F32, erek_ir::Const::Number(bits)) => {
-                        let v = f64::from_bits(*bits) as f32;
+                    (StaticTy::F32, erek_ir::ConstView::Number(bits)) => {
+                        let v = f64::from_bits(bits) as f32;
                         return crate::consts::render_static_float32(v.to_bits());
                     }
-                    (StaticTy::F32, erek_ir::Const::Int32(n)) => {
-                        let v = (*n as i32) as f32;
+                    (StaticTy::F32, erek_ir::ConstView::Int32(n)) => {
+                        let v = (n as i32) as f32;
                         return crate::consts::render_static_float32(v.to_bits());
                     }
-                    (StaticTy::U1, erek_ir::Const::Int8(n)) => {
-                        return (if *n != 0 { "true" } else { "false" }).to_string();
+                    (StaticTy::U1, erek_ir::ConstView::Int8(n)) => {
+                        return (if n != 0 { "true" } else { "false" }).to_string();
                     }
-                    (StaticTy::U1, erek_ir::Const::Int32(n)) => {
-                        return (if *n != 0 { "true" } else { "false" }).to_string();
+                    (StaticTy::U1, erek_ir::ConstView::Int32(n)) => {
+                        return (if n != 0 { "true" } else { "false" }).to_string();
                     }
                     _ => {}
                 }
@@ -3528,7 +3528,10 @@ pub(crate) fn collect_static_hoisted_decls(
                                     erek_ir::ValueDef::Const(cid) => {
                                         if matches!(
                                             module.consts.get(cid),
-                                            Some(erek_ir::Const::Null | erek_ir::Const::Undefined)
+                                            Some(
+                                                erek_ir::ConstView::Null
+                                                    | erek_ir::ConstView::Undefined
+                                            )
                                         ) {
                                             next.has_undef = true;
                                         } else if !(is_deferred_phi
@@ -3545,8 +3548,8 @@ pub(crate) fn collect_static_hoisted_decls(
                                                     if matches!(
                                                         module.consts.get(*cid),
                                                         Some(
-                                                            erek_ir::Const::Null
-                                                                | erek_ir::Const::Undefined
+                                                            erek_ir::ConstView::Null
+                                                                | erek_ir::ConstView::Undefined
                                                         )
                                                     ) =>
                                                 {
@@ -3991,15 +3994,15 @@ fn format_single_static_enum_const(
 ) -> Option<String> {
     let c = module.consts.get(const_id)?;
     let (cand_str, cand_int): (String, Option<i64>) = match c {
-        erek_ir::Const::Int8(n) => (n.to_string(), Some(i64::from(*n))),
-        erek_ir::Const::Int32(n) => {
-            let v = *n as i32;
+        erek_ir::ConstView::Int8(n) => (n.to_string(), Some(i64::from(n))),
+        erek_ir::ConstView::Int32(n) => {
+            let v = n as i32;
             (v.to_string(), Some(i64::from(v)))
         }
-        erek_ir::Const::Int64(n) => (n.to_string(), Some(*n)),
-        erek_ir::Const::UInt64(n) => (n.to_string(), i64::try_from(*n).ok()),
-        erek_ir::Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        erek_ir::ConstView::Int64(n) => (n.to_string(), Some(n)),
+        erek_ir::ConstView::UInt64(n) => (n.to_string(), i64::try_from(n).ok()),
+        erek_ir::ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64)
             {
                 let iv = f as i64;
@@ -4008,7 +4011,9 @@ fn format_single_static_enum_const(
                 (crate::consts::render_const_static(module, const_id)?, None)
             }
         }
-        erek_ir::Const::String(sym) => (render_pool_string(module, &sym_str(module, *sym)), None),
+        erek_ir::ConstView::String(sym) => {
+            (render_pool_string(module, &sym_str(module, sym)), None)
+        }
         _ => return None,
     };
     if let Some((_, mname, _)) = members.iter().find(|(_, _, init_s)| init_s == &cand_str) {
@@ -4049,8 +4054,8 @@ fn format_expected_static_enum_const(
         let members = resolve_static_base_enum_members(module, enum_cid)?;
         let enum_name = format_static_class_ty(module, enum_cid);
         match module.consts.get(const_id)? {
-            erek_ir::Const::ArrayLiteral(items)
-            | erek_ir::Const::TypedArrayLiteral { items, .. } => {
+            erek_ir::ConstView::ArrayLiteral(items)
+            | erek_ir::ConstView::TypedArrayLiteral { items, .. } => {
                 let mut parts = Vec::with_capacity(items.len());
                 for &ecid in items {
                     let s = format_single_static_enum_const(module, &enum_name, &members, ecid)

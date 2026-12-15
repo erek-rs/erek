@@ -1565,10 +1565,7 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
     let s_onfinish = m.sym.intern("onFinish");
     let s_sink_cb = m.sym.intern("sink_anim_cb");
     let s_sink_fin = m.sym.intern("sink_anim_finish");
-    let empty_obj = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_obj = m.consts.push(Const::ObjectLiteral(Vec::new()));
 
     let (f_cb, b_cb) = add_fn_kind(&mut m, "animCb", FunctionKind::Arrow, 3);
     let (_, v_cb_cap) = push_inst(
@@ -1904,10 +1901,11 @@ fn dyn_key_per_site_prop_writes_super_init_and_4hop_params() {
         let c0 = m.consts.push(Const::Int32(0));
         let c_start = m.consts.push(Const::String(s_start));
         let c_left = m.consts.push(Const::String(s_left));
-        let lit_margin = m.consts.push(Const::ObjectLiteral {
-            keys: vec![c_start],
-            values: vec![c_left],
-        });
+        let lit_margin = m
+            .consts
+            .push(Const::ObjectLiteral(vec![erek_ir::ObjectEntry::new(
+                c_start, c_left,
+            )]));
 
         // Base constructor writes `this.start = 0`; subclass constructor delegates via `super()`.
         let (base_ctor, b_bc) = add_fn_kind(&mut m, "BaseAlbum", FunctionKind::Constructor, 3);

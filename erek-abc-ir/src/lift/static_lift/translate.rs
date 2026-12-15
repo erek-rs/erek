@@ -47,14 +47,14 @@ use crate::lift::{LiftBackend, LiftError, Lifter};
 
 /// Constant-pool side effect recorded by a parallel worker during Pass 2b and
 /// replayed sequentially in declaration order during Pass 2c.
-pub(super) enum StaticConstEvent {
+pub(crate) enum StaticConstEvent {
     Intern(Const),
     LitArray(u32),
 }
 
 /// Shared abstraction over sequential [`SeqStaticBackend`] and parallel
 /// [`ParStaticBackend`] so [`lift_static_method_body`] executes one code path.
-pub(super) trait StaticMethodBackend<'f> {
+pub(crate) trait StaticMethodBackend<'f> {
     type Arenas: IrArenas;
 
     fn file(&self) -> &'f File;
@@ -114,7 +114,7 @@ impl<'f> StaticMethodBackend<'f> for SeqStaticBackend<'_, 'f> {
 
     #[inline]
     fn intern_const(&mut self, c: Const) -> ConstId {
-        self.lf.module.consts.intern(c)
+        self.lf.const_scalar(c)
     }
 
     #[inline]
@@ -130,19 +130,21 @@ impl<'f> StaticMethodBackend<'f> for SeqStaticBackend<'_, 'f> {
 
 /// Parallel Pass-2b worker-local backend recording [`StaticConstEvent`]s and
 /// local `0`-based arenas.
-pub(super) struct ParStaticBackend<'a, 'f> {
+pub(crate) struct ParStaticBackend<'a, 'f> {
     file: &'f File,
     table: &'a StaticTable,
     base_consts: &'a ConstPool,
+    base_const_len: usize,
     base_sid_to_sym: &'a [u32],
     base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
     lit_valid_cache: &'a [AtomicU8],
     total_method_count: usize,
-    pub(super) arenas: LocalArenas,
-    pub(super) const_events: Vec<StaticConstEvent>,
+    pub(crate) arenas: LocalArenas,
+    pub(crate) const_events: Vec<StaticConstEvent>,
     local_consts: HashMap<Const, ConstId>,
     local_lit_cache: HashMap<u32, ConstId>,
-    pub(super) debug_source_code_sid: Option<StringId>,
+    pub(crate) debug_source_code_sid: Option<StringId>,
+    pub(crate) local_const_overflow: bool,
 }
 
 impl<'a, 'f> ParStaticBackend<'a, 'f> {
@@ -150,10 +152,38 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
         clippy::too_many_arguments,
         reason = "borrows immutable Pass-1 slices directly with zero wrapper indirection"
     )]
-    pub(super) fn new(
+    pub(crate) fn new(
         file: &'f File,
         table: &'a StaticTable,
         base_consts: &'a ConstPool,
+        base_sid_to_sym: &'a [u32],
+        base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
+        lit_valid_cache: &'a [AtomicU8],
+        total_method_count: usize,
+        insn_hint: usize,
+    ) -> Self {
+        Self::new_with_base_const_len(
+            file,
+            table,
+            base_consts,
+            base_consts.len(),
+            base_sid_to_sym,
+            base_lit_cache,
+            lit_valid_cache,
+            total_method_count,
+            insn_hint,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrows immutable Pass-1 slices directly with explicit base_const_len for boundary tests"
+    )]
+    pub(crate) fn new_with_base_const_len(
+        file: &'f File,
+        table: &'a StaticTable,
+        base_consts: &'a ConstPool,
+        base_const_len: usize,
         base_sid_to_sym: &'a [u32],
         base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
         lit_valid_cache: &'a [AtomicU8],
@@ -164,6 +194,7 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
             file,
             table,
             base_consts,
+            base_const_len,
             base_sid_to_sym,
             base_lit_cache,
             lit_valid_cache,
@@ -177,11 +208,20 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
             local_consts: HashMap::new(),
             local_lit_cache: HashMap::new(),
             debug_source_code_sid: None,
+            local_const_overflow: false,
         }
     }
 
     fn alloc_local_const(&mut self, ev: StaticConstEvent) -> ConstId {
-        let id = ConstId::new((self.base_consts.len() + self.const_events.len()) as u32);
+        let Some((id, _)) = crate::lift::parallel::checked_worker_const_slot(
+            self.base_const_len,
+            self.const_events.len(),
+            self.const_events.len(),
+        ) else {
+            self.local_const_overflow = true;
+            // Never observed in valid output: `local_const_overflow` aborts lifting before returning or propagating worker errors.
+            return ConstId::new(0);
+        };
         self.const_events.push(ev);
         id
     }

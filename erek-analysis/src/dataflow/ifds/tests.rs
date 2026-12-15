@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::testutil::*;
-use erek_ir::{BlockId, ClassId, Const, EdgeKind, FunctionKind, Op, ValueId};
+use erek_ir::{BlockId, ClassId, ConstView, EdgeKind, FunctionKind, Op, ValueId};
 
 /// The fact: zero or a tainted SSA value (the interned-id discipline:
 /// facts are newtypes over `ValueId`, so hashing is an integer compare).
@@ -67,7 +67,7 @@ impl MicroTaint {
     fn is_source(&self, module: &Module, inst: InstId) -> bool {
         matches!(
             module.inst(inst).map(|i| &i.op),
-            Some(Op::LoadConst(c)) if matches!(module.consts.get(*c), Some(Const::String(s)) if module.sym.resolve(*s) == Some("secret"))
+            Some(Op::LoadConst(c)) if matches!(module.consts.get(*c), Some(ConstView::String(s)) if module.sym.resolve(s) == Some("secret"))
         )
     }
 

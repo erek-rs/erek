@@ -14,8 +14,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, CallKind, Const, DefineClassData, FuncId, FunctionKind, InstId, Module, Op, UnOp,
-    ValueId,
+    BinOp, CallKind, Const, ConstView, DefineClassData, FuncId, FunctionKind, InstId, Module, Op,
+    UnOp, ValueId,
 };
 use erek_opt::peephole::Peephole;
 use erek_opt::sccp::Sccp;
@@ -29,7 +29,7 @@ fn loaded_number(module: &Module, inst: InstId, ctx: &str) -> f64 {
         Op::LoadConst(cid) => module
             .consts
             .get(*cid)
-            .and_then(Const::as_f64)
+            .and_then(ConstView::as_f64)
             .unwrap_or_else(|| panic!("{ctx}: expected a Number const")),
         other => panic!("{ctx}: expected LoadConst fold, got {other:?}"),
     }

@@ -67,30 +67,9 @@ fn partition_emitted_and_dead_functions(
         root: erek_ir::ConstId,
         out: &mut std::collections::BTreeSet<FuncId>,
     ) {
-        let mut stack = vec![root];
-        let mut visited = std::collections::BTreeSet::new();
-        while let Some(cid) = stack.pop() {
-            if !visited.insert(cid) {
-                continue;
-            }
-            let Some(c) = module.consts.get(cid) else {
-                continue;
-            };
-            match c {
-                erek_ir::Const::MethodRef { func, .. } => {
-                    out.insert(*func);
-                }
-                erek_ir::Const::ArrayLiteral(items)
-                | erek_ir::Const::TypedArrayLiteral { items, .. } => {
-                    stack.extend(items.iter().copied());
-                }
-                erek_ir::Const::ObjectLiteral { values, .. } => {
-                    stack.extend(values.iter().copied());
-                }
-                erek_ir::Const::LiteralBufferRef(inner) => stack.push(*inner),
-                _ => {}
-            }
-        }
+        module.consts.visit_method_refs(root, |func, _| {
+            out.insert(func);
+        });
     }
 
     let n = module.functions.len();

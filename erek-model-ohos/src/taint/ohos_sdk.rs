@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::ImportDecl;
 use erek_ir::query::peel_movs_and_hole_checks;
-use erek_ir::{CallKind, ClassId, Const, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, ConstView, Module, Op, Sym, ValueDef, ValueId};
 
 use super::names::normalize_sdk_specifier;
 use crate::ohmurl::OhmUrl;
@@ -42,7 +42,12 @@ pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
             ValueDef::Const(cid) => {
                 if matches!(
                     module.consts.get(cid),
-                    Some(Const::Hole | Const::Null | Const::LitNull(_) | Const::Undefined)
+                    Some(
+                        ConstView::Hole
+                            | ConstView::Null
+                            | ConstView::LitNull(_)
+                            | ConstView::Undefined
+                    )
                 ) {
                     saw_leaf = true;
                 } else {
@@ -53,7 +58,12 @@ pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
                 Some(Op::LoadConst(cid))
                     if matches!(
                         module.consts.get(*cid),
-                        Some(Const::Hole | Const::Null | Const::LitNull(_) | Const::Undefined)
+                        Some(
+                            ConstView::Hole
+                                | ConstView::Null
+                                | ConstView::LitNull(_)
+                                | ConstView::Undefined
+                        )
                     ) =>
                 {
                     saw_leaf = true;

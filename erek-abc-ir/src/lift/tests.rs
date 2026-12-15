@@ -658,6 +658,11 @@ fn forced_parallel_lifting_matches_sequential_across_thread_counts_on_256k_stack
             Ok(()),
             "parallel lift with {threads} Rayon threads diverged from sequential"
         );
+        assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+        assert_eq!(
+            seq.consts.property_arena_len(),
+            par.consts.property_arena_len()
+        );
 
         // Verify shared `Arc<str>` source_code deduplication survives Pass 2c merge!
         let sc_a0 = par.functions[0]
@@ -800,6 +805,14 @@ fn decode_lazy_method_spans_lift_identically_to_eager_decode() {
 
     assert_eq!(modules_structurally_eq(&m_eager, &m_lazy_seq), Ok(()));
     assert_eq!(modules_structurally_eq(&m_eager, &m_lazy_par), Ok(()));
+    assert_eq!(
+        m_eager.consts.list_arena_len(),
+        m_lazy_par.consts.list_arena_len()
+    );
+    assert_eq!(
+        m_eager.consts.property_arena_len(),
+        m_lazy_par.consts.property_arena_len()
+    );
 }
 
 #[test]
@@ -1219,7 +1232,7 @@ fn legacy_module_slots_scope_names_and_local_vars_seq_vs_parallel_parity() {
     let s0_const = seq.consts.lookup(&erek_ir::Const::String(s0_sym)).unwrap();
     assert_eq!(
         seq.consts.get(scope_cid),
-        Some(&erek_ir::Const::ArrayLiteral(vec![s0_const]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[s0_const]))
     );
 
     // Check empty `EsModule` isolation (`functions[4]` falls back to `stImpLocal` Sym.0, NOT 0!).
@@ -1244,6 +1257,11 @@ fn legacy_module_slots_scope_names_and_local_vars_seq_vs_parallel_parity() {
             .expect("forced-parallel lift succeeds");
         assert!(erek_ir::verify_module(&par).errors.is_empty());
         assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+        assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+        assert_eq!(
+            seq.consts.property_arena_len(),
+            par.consts.property_arena_len()
+        );
     }
 }
 
@@ -1598,6 +1616,11 @@ fn stage0_roles_modifiers_frame_abi_module_records_and_lhs_rhs_parallel_parity()
     let par = lift_file_forced_parallel(&file, false).expect("parallel lift succeeds");
     assert!(erek_ir::verify_module(&par).errors.is_empty());
     assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
 }
 
 #[test]
@@ -1639,6 +1662,11 @@ fn function_kind_concurrent_and_sendable_set_modifiers_without_annotations_seq_a
     let par = lift_file_forced_parallel(&file, false).expect("forced-parallel lift succeeds");
     assert!(erek_ir::verify_module(&par).errors.is_empty());
     assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
 
     for module in [&seq, &par] {
         let find_fn = |name: &str| {
@@ -1759,6 +1787,22 @@ fn static_forced_parallel_on_256k_rayon_stacks_matches_sequential_bit_for_bit() 
         });
         assert_eq!(modules_structurally_eq(&seq, &par_eager), Ok(()));
         assert_eq!(modules_structurally_eq(&seq, &par_lazy), Ok(()));
+        assert_eq!(
+            seq.consts.list_arena_len(),
+            par_eager.consts.list_arena_len()
+        );
+        assert_eq!(
+            seq.consts.property_arena_len(),
+            par_eager.consts.property_arena_len()
+        );
+        assert_eq!(
+            seq.consts.list_arena_len(),
+            par_lazy.consts.list_arena_len()
+        );
+        assert_eq!(
+            seq.consts.property_arena_len(),
+            par_lazy.consts.property_arena_len()
+        );
         assert_eq!(seq.classes, par_eager.classes);
         assert_eq!(seq.functions, par_eager.functions);
         assert_eq!(seq.blocks, par_eager.blocks);
@@ -1843,6 +1887,11 @@ fn forensic_dynamic_function_kind_none_strips_0xff00_native_and_abstract_bits() 
     let par = lift_file_forced_parallel(&file, false).expect("parallel dynamic lift succeeds");
     assert!(erek_ir::verify_module(&par).errors.is_empty());
     assert_eq!(modules_structurally_eq(&seq, &par), Ok(()));
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
 
     for fd in &seq.functions {
         assert!(!fd.is_bodyless());
@@ -2084,4 +2133,344 @@ fn translate_method_modifiers_maps_fast_and_critical_native_only_on_static_diale
         let dyn_mods = super::metadata::translate_method_modifiers(&dynamic_file, m);
         assert!(!dyn_mods.contains(erek_ir::Modifiers::NATIVE));
     }
+}
+
+#[test]
+fn const_pool_overflow_preserves_typed_source_and_escapes_annotation_lit_array_fallback() {
+    use std::error::Error as _;
+
+    use erek_abc::model::{
+        Annotation as FileAnnotation, AnnotationElem, AnnotationValue, Annotations,
+    };
+    use erek_abc::{LiteralArrayIdx, LiteralValue};
+    use erek_ir::consts::ConstPoolOverflow;
+
+    let err = LiftError::from(ConstPoolOverflow);
+    assert!(matches!(
+        err,
+        LiftError::ConstPoolOverflow(ConstPoolOverflow)
+    ));
+    assert!(err.source().is_some());
+    assert!(err.to_string().contains("constant pool capacity overflow"));
+
+    struct OverflowOnNestedLitBackend<'f> {
+        inner: Lifter<'f>,
+    }
+
+    impl<'f> super::LiftBackend<'f> for OverflowOnNestedLitBackend<'f> {
+        type Arenas = erek_ir::Module;
+
+        fn file(&self) -> &'f File {
+            self.inner.file()
+        }
+        fn backend_dialect(&self) -> erek_ir::Dialect {
+            self.inner.backend_dialect()
+        }
+        fn arenas(&self) -> &Self::Arenas {
+            self.inner.arenas()
+        }
+        fn arenas_mut(&mut self) -> &mut Self::Arenas {
+            self.inner.arenas_mut()
+        }
+        fn backend_method_count(&self) -> usize {
+            self.inner.backend_method_count()
+        }
+        fn backend_method_name(&self, idx: erek_abc::MethodIdx) -> Option<erek_ir::Sym> {
+            self.inner.backend_method_name(idx)
+        }
+        fn backend_field_id(
+            &self,
+            idx: erek_abc::FieldIdx,
+        ) -> Option<(erek_ir::ClassId, erek_ir::FieldId)> {
+            self.inner.backend_field_id(idx)
+        }
+        fn backend_field_name(
+            &self,
+            cid: erek_ir::ClassId,
+            fid: erek_ir::FieldId,
+        ) -> Option<erek_ir::Sym> {
+            self.inner.backend_field_name(cid, fid)
+        }
+        fn backend_sym_of_file_sid(&mut self, sid: erek_abc::StringId) -> Option<erek_ir::Sym> {
+            self.inner.backend_sym_of_file_sid(sid)
+        }
+        fn backend_sym(&mut self, s: &'static str) -> erek_ir::Sym {
+            self.inner.backend_sym(s)
+        }
+        fn backend_class_of_descriptor(
+            &mut self,
+            sid: erek_abc::StringId,
+        ) -> Option<erek_ir::ClassId> {
+            self.inner.backend_class_of_descriptor(sid)
+        }
+        fn backend_const_scalar(&mut self, c: erek_ir::Const) -> erek_ir::ConstId {
+            self.inner.backend_const_scalar(c)
+        }
+        fn backend_const_shape(&mut self, c: erek_ir::Const) -> erek_ir::ConstId {
+            self.inner.backend_const_shape(c)
+        }
+        fn backend_resolve_lit_array(
+            &mut self,
+            _table_idx: u32,
+            _wrap: super::resolve::LitWrap,
+        ) -> Result<erek_ir::ConstId, LiftError> {
+            Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+        }
+        fn backend_try_lit_array_or_null(
+            &mut self,
+            table_idx: u32,
+            _wrap: super::resolve::LitWrap,
+        ) -> Result<erek_ir::ConstId, LiftError> {
+            if table_idx == 777 {
+                Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+            } else {
+                Ok(self.inner.const_scalar(erek_ir::Const::Null))
+            }
+        }
+        fn backend_this_param_index(&self, fd: &erek_ir::FunctionData) -> Option<usize> {
+            self.inner.backend_this_param_index(fd)
+        }
+        fn backend_is_const_bool(&self, cid: erek_ir::ConstId) -> bool {
+            self.inner.backend_is_const_bool(cid)
+        }
+        fn backend_legacy_module_slots(
+            &self,
+            class_id: erek_ir::ClassId,
+        ) -> Option<&super::metadata::LegacyModuleSlotIndex> {
+            self.inner.backend_legacy_module_slots(class_id)
+        }
+        fn backend_record_legacy_modvar_fallback(
+            &mut self,
+            inst_id: erek_ir::InstId,
+            sym: erek_ir::Sym,
+        ) {
+            self.inner
+                .backend_record_legacy_modvar_fallback(inst_id, sym);
+        }
+        fn backend_lookup_scope_names(
+            &self,
+            class_id: erek_ir::ClassId,
+            source_file: Option<erek_ir::Sym>,
+        ) -> Option<erek_ir::ConstId> {
+            self.inner.backend_lookup_scope_names(class_id, source_file)
+        }
+        fn backend_resolve_source_code(&mut self, sid: erek_abc::StringId) -> Option<Arc<str>> {
+            self.inner.backend_resolve_source_code(sid)
+        }
+    }
+
+    let mut s = StringPool::new();
+    let ann_cls = s.get_or_intern("LTestAnn;");
+    let elem_name = s.get_or_intern("payload");
+    let file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings: s,
+        classes: Default::default(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    // 1. Direct `AnnotationValue::LiteralArray` propagates `LiftError::ConstPoolOverflow`.
+    let direct_anns = Annotations {
+        compile_time: vec![FileAnnotation {
+            class_descriptor: ann_cls,
+            elements: vec![AnnotationElem {
+                name: elem_name,
+                value: AnnotationValue::LiteralArray(vec![LiteralValue::LiteralArray(
+                    LiteralArrayIdx(777),
+                )]),
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut mock = OverflowOnNestedLitBackend {
+        inner: Lifter::new(&file),
+    };
+    assert!(matches!(
+        super::metadata::lift_annotations(&mut mock, &direct_anns),
+        Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+    ));
+
+    // 2. Nested `AnnotationValue::Array` -> `AnnotationValue::LiteralArray` also propagates
+    //    `LiftError::ConstPoolOverflow` instead of degrading to `Const::Null`.
+    let nested_anns = Annotations {
+        compile_time: vec![FileAnnotation {
+            class_descriptor: ann_cls,
+            elements: vec![AnnotationElem {
+                name: elem_name,
+                value: AnnotationValue::Array {
+                    tag: b'[',
+                    values: vec![AnnotationValue::LiteralArray(vec![
+                        LiteralValue::LiteralBufferIndex(LiteralArrayIdx(777)),
+                    ])],
+                },
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut mock2 = OverflowOnNestedLitBackend {
+        inner: Lifter::new(&file),
+    };
+    assert!(matches!(
+        super::metadata::lift_annotations(&mut mock2, &nested_anns),
+        Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+    ));
+}
+
+#[test]
+fn worker_local_const_id_boundary_and_deferred_overflow_precedence() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use erek_ir::consts::ConstPoolOverflow;
+
+    use super::LiftBackend as _;
+    use super::parallel::{
+        MethodLiftCtx, SharedLiftState, checked_worker_const_slot, finalize_worker_fragment,
+    };
+    use super::static_lift::translate::{ParStaticBackend, StaticMethodBackend as _};
+    use super::static_lift::{StaticTable, finalize_static_worker_fragment};
+
+    // 1. Direct `checked_worker_const_slot` boundary cases:
+    //    `u32::MAX - 1` is the highest valid `ConstId`; `u32::MAX` (reserved sentinel)
+    //    and arithmetic / `u32` event-index overflows return `None`.
+    assert_eq!(
+        checked_worker_const_slot(u32::MAX as usize - 1, 0, 7),
+        Some((erek_ir::ConstId::new(u32::MAX - 1), 7))
+    );
+    assert_eq!(checked_worker_const_slot(u32::MAX as usize - 1, 1, 8), None);
+    assert_eq!(checked_worker_const_slot(u32::MAX as usize, 0, 0), None);
+    assert_eq!(checked_worker_const_slot(usize::MAX, 1, 0), None);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        checked_worker_const_slot(0, 0, (u32::MAX as usize) + 1),
+        None
+    );
+
+    // 2. Dynamic worker (`MethodLiftCtx`) at `base_const_len = u32::MAX - 1`:
+    //    first constant allocates `ConstId(u32::MAX - 1)`; second distinct constant
+    //    sets `local_const_overflow = true` instead of aliasing onto `ConstId(u32::MAX)`,
+    //    and `finalize_worker_fragment` prioritizes `ConstPoolOverflow` ahead of any
+    //    subsequent worker error.
+    let file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings: StringPool::new(),
+        classes: Default::default(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+    let mut lf = Lifter::new(&file);
+    let shared = SharedLiftState {
+        file: &file,
+        dialect: erek_ir::Dialect::DynamicEcma,
+        base_sym: &lf.module.sym,
+        base_consts: &lf.module.consts,
+        base_classes: &lf.module.classes,
+        base_module_records: &lf.module.module_records,
+        base_class_to_id: &lf.class_to_id,
+        method_names: &lf.method_names,
+        field_ids: &lf.field_ids,
+        base_sid_to_sym: &lf.sid_to_sym,
+        base_lit_cache: &lf.lit_cache,
+        base_imports: &lf.module.imports,
+        base_exports: &lf.module.exports,
+        base_module_requests: &lf.module.module_requests,
+        class_module_slots: &lf.class_module_slots,
+        standalone_module_slots: &lf.standalone_module_slots,
+        scope_name_fields: &lf.scope_name_fields,
+        lit_valid_cache: Vec::new(),
+        min_err_idx: AtomicUsize::new(usize::MAX),
+    };
+    let mut dyn_ctx = MethodLiftCtx::new_with_base_const_len(&shared, 0, u32::MAX as usize - 1);
+    let first_id = dyn_ctx.backend_const_scalar(erek_ir::Const::Int32(10));
+    assert_eq!(first_id, erek_ir::ConstId::new(u32::MAX - 1));
+    assert!(!dyn_ctx.local_const_overflow);
+
+    let overflow_id = dyn_ctx.backend_const_scalar(erek_ir::Const::Int32(20));
+    assert_eq!(overflow_id, erek_ir::ConstId::new(0));
+    assert_ne!(overflow_id, erek_ir::ConstId::new(u32::MAX));
+    assert!(dyn_ctx.local_const_overflow);
+
+    let dyn_res = finalize_worker_fragment(
+        dyn_ctx,
+        Err(LiftError::InvalidRegister {
+            reg: 9,
+            frame_limit: 1,
+        }),
+    );
+    assert!(matches!(
+        dyn_res,
+        Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+    ));
+
+    // 3. Static worker (`ParStaticBackend`) at `base_const_len = u32::MAX - 1`:
+    //    same non-aliasing guarantee and error precedence over intervening `LiftError`.
+    let static_table = StaticTable {
+        sid_to_class: HashMap::new(),
+        primitive_pseudo_classes: HashMap::new(),
+        array_elem_class: Vec::new(),
+        array_prim_elem_ty: Vec::new(),
+        super_class: Vec::new(),
+        super_depth: Vec::new(),
+        method_infos: Vec::new(),
+        field_infos: Vec::new(),
+        forensic_methods: HashMap::new(),
+        forensic_fields: HashMap::new(),
+        string_class_id: None,
+        class_class_id: None,
+        promise_class_id: None,
+    };
+    let mut static_backend = ParStaticBackend::new_with_base_const_len(
+        &file,
+        &static_table,
+        &lf.module.consts,
+        u32::MAX as usize - 1,
+        &lf.sid_to_sym,
+        &lf.lit_cache,
+        &[],
+        0,
+        0,
+    );
+    let st_first = static_backend.intern_const(erek_ir::Const::Int32(10));
+    assert_eq!(st_first, erek_ir::ConstId::new(u32::MAX - 1));
+    assert!(!static_backend.local_const_overflow);
+
+    let st_overflow = static_backend.intern_const(erek_ir::Const::Int32(20));
+    assert_eq!(st_overflow, erek_ir::ConstId::new(0));
+    assert_ne!(st_overflow, erek_ir::ConstId::new(u32::MAX));
+    assert!(static_backend.local_const_overflow);
+
+    let dummy_fd = erek_ir::FunctionData::with_dialect(
+        erek_ir::ClassId::new(0),
+        erek_ir::Sym::new(0),
+        erek_ir::FunctionKind::Function,
+        erek_ir::Dialect::StaticArkTS,
+    );
+    let st_res = finalize_static_worker_fragment(static_backend, dummy_fd, Err(LiftError::NoBody));
+    assert!(matches!(
+        st_res,
+        Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+    ));
+
+    // 4. Sequential `Lifter::check_const_overflow` prioritizes deferred `const_overflow`
+    //    ahead of any intervening stage or method `LiftError`.
+    assert!(matches!(
+        lf.check_const_overflow::<()>(Err(LiftError::NoBody)),
+        Err(LiftError::NoBody)
+    ));
+    lf.const_overflow = Some(ConstPoolOverflow);
+    assert!(matches!(
+        lf.check_const_overflow::<()>(Err(LiftError::NoBody)),
+        Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+    ));
+    assert!(matches!(
+        lf.check_const_overflow(Ok(())),
+        Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
+    ));
 }

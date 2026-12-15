@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ConstView};
 use erek_ir::frame::FrameAbi;
 use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{BlockId, ClassId, FuncId, InstId, Sym, ValueId};
@@ -287,22 +287,22 @@ pub fn const_u32_of(module: &Module, val: ValueId) -> Option<u32> {
         ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
     };
     match module.consts.get(cid)? {
-        Const::Int8(v) if (*v as i8) >= 0 => Some(u32::from(*v)),
-        Const::Int32(v) if (*v as i32) >= 0 => Some(*v),
-        Const::Int64(v) => u32::try_from(*v).ok(),
-        Const::UInt64(v) => u32::try_from(*v).ok(),
-        Const::Float32(bits) => {
-            let f = f32::from_bits(*bits);
+        ConstView::Int8(v) if (v as i8) >= 0 => Some(u32::from(v)),
+        ConstView::Int32(v) if (v as i32) >= 0 => Some(v),
+        ConstView::Int64(v) => u32::try_from(v).ok(),
+        ConstView::UInt64(v) => u32::try_from(v).ok(),
+        ConstView::Float32(bits) => {
+            let f = f32::from_bits(bits);
             (f.is_finite() && f >= 0.0 && f <= (u32::MAX as f32) && f.fract() == 0.0)
                 .then_some(f as u32)
         }
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             (f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0)
                 .then_some(f as u32)
         }
-        Const::String(sym) => {
-            let s = module.sym.resolve(*sym)?;
+        ConstView::String(sym) => {
+            let s = module.sym.resolve(sym)?;
             (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| s.parse::<u32>().ok())
                 .flatten()
@@ -422,10 +422,7 @@ fn wire_bridge_surfaces_with_guest_start(
             0,
         );
         let b_init = alloc_block(m, init_fid);
-        let empty_shape = m.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = m.consts.push_object([]);
         let mut host_ctx_cache: BTreeMap<BridgeHostContextSpec, (ValueId, Option<ValueId>)> =
             BTreeMap::new();
 
@@ -1513,10 +1510,7 @@ mod tests {
         );
         emit_block_void(&mut host, b_ctor, Op::Return { value: None });
 
-        let empty_shape_h = host.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape_h = host.consts.push_object([]);
         for mname in ["fetchTokenA", "fetchTokenB"] {
             let msym = host.sym.intern(mname);
             let mfid = push_bridge_func(

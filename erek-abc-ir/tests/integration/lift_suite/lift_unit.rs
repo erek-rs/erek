@@ -204,8 +204,11 @@ fn literal_array_nested_and_method_ref() {
     let c_x = m.consts.intern(Const::String(x_sym));
     let c_nested = m.consts.intern(Const::ArrayLiteral(vec![c_x]));
     let c_target = m.consts.intern(Const::method_ref(target_fid));
-    let expected = Const::ArrayLiteral(vec![c_seven, c_nested, c_target]);
-    assert_eq!(m.consts.get(shape), Some(&expected));
+    let expected = [c_seven, c_nested, c_target];
+    assert_eq!(
+        m.consts.get(shape),
+        Some(erek_ir::ConstView::ArrayLiteral(&expected))
+    );
     // The MethodRef points at the function named "target".
     let target_name = resolve(&m, m.functions[target_fid.index()].name);
     assert_eq!(target_name, "target");
@@ -404,7 +407,7 @@ fn scope_names_record_attaches_by_source_file() {
     let box_cid = m.consts.intern(Const::String(box_sym));
     assert_eq!(
         m.consts.get(scope_const),
-        Some(&Const::ArrayLiteral(vec![box_cid]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[box_cid]))
     );
 }
 
@@ -470,7 +473,7 @@ fn annotation_buckets_merge_in_documented_order() {
         };
         assert_eq!(
             m.consts.get(c),
-            Some(&Const::number((i + 1) as f64)),
+            Some(erek_ir::ConstView::number((i + 1) as f64)),
             "merge order position {i}"
         );
     }
@@ -605,7 +608,7 @@ fn deprecated_opcodes_fold_to_modern() {
             m.values[operand.index()]
         );
     };
-    assert_eq!(m.consts.get(c), Some(&Const::Undefined));
+    assert_eq!(m.consts.get(c), Some(erek_ir::ConstView::Undefined));
     // deprecated.delobjprop → DeleteProp.
     assert!(
         ops.iter().any(|op| matches!(op, Op::DeleteProp { .. })),
@@ -734,7 +737,10 @@ fn delobjprop_operand_roles() {
         },
         other => panic!("key should be the ldai instruction, got {other:?}"),
     };
-    assert_eq!(m.consts.get(key_const), Some(&Const::number(42.0)));
+    assert_eq!(
+        m.consts.get(key_const),
+        Some(erek_ir::ConstView::number(42.0))
+    );
     // The object is NOT the constant (it is v1's frame-initial value).
     assert!(
         !matches!(&m.values[del.0.index()].def, ValueDef::Inst(iid) if matches!(m.insts[iid.index()].op, Op::LoadConst(_))),
@@ -892,7 +898,7 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
     let scope_a_cid = la.scope_names.expect("La.scope_names");
     assert_eq!(
         m.consts.get(scope_a_cid),
-        Some(&Const::ArrayLiteral(vec![alpha_cid]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[alpha_cid]))
     );
     let fn_a = &m.functions[la.methods[0].index()];
     assert_eq!(fn_a.role, erek_ir::FuncRole::ModuleInit);
@@ -922,7 +928,7 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
     let scope_b_cid = lb.scope_names.expect("Lb.scope_names");
     assert_eq!(
         m.consts.get(scope_b_cid),
-        Some(&Const::ArrayLiteral(vec![beta_cid]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[beta_cid]))
     );
 
     // Lcfg; jsonFileContent lifts to Const::String.
@@ -930,7 +936,10 @@ fn merge_abc_records_pair_phase_and_scope_names_per_class() {
     let lcfg = lcfg_ref.clone();
     let json_sym = m.sym.intern("{\"v\":1}");
     let init_cid = lcfg.fields[0].initial_value.expect("json initial_value");
-    assert_eq!(m.consts.get(init_cid), Some(&Const::String(json_sym)));
+    assert_eq!(
+        m.consts.get(init_cid),
+        Some(erek_ir::ConstView::String(json_sym))
+    );
 }
 
 // ─── R2-D1 (`#51`): exact try boundaries & pre-write block splitting ──
@@ -1002,9 +1011,9 @@ fn r2_d1_try_splits_before_reg_write_after_throwing_call() {
                 assert_eq!(edge.kind, EdgeKind::Exceptional);
                 if let ValueDef::Inst(def_iid) = ir.values[val.index()].def
                     && let Op::LoadConst(cid) = ir.insts[def_iid.index()].op
-                    && let Some(Const::Bool(b)) = ir.consts.get(cid)
+                    && let Some(erek_ir::ConstView::Bool(b)) = ir.consts.get(cid)
                 {
-                    joined_bools.push(*b);
+                    joined_bools.push(b);
                 }
             }
         }
@@ -1258,6 +1267,11 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
     .expect("parallel lift");
     verify_clean(&par);
     assert_eq!(erek_ir::modules_structurally_eq(&seq, &par), Ok(()));
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
 
     // Inspect `mixed_multi_throw`:
     let f0 = seq
@@ -1316,7 +1330,7 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
                         seq.insts[def_iid.index()].op
                     );
                 };
-                let Some(&Const::Number(bits)) = seq.consts.get(cid) else {
+                let Some(erek_ir::ConstView::Number(bits)) = seq.consts.get(cid) else {
                     panic!("expected Number const");
                 };
                 phi_nums.push(f64::from_bits(bits));
@@ -1365,7 +1379,7 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
     let Op::LoadConst(cid7) = seq.insts[ret_def1.index()].op else {
         panic!("expected LoadConst(7)");
     };
-    assert_eq!(seq.consts.get(cid7), Some(&Const::number(7.0)));
+    assert_eq!(seq.consts.get(cid7), Some(erek_ir::ConstView::number(7.0)));
 }
 
 #[test]
@@ -1719,7 +1733,7 @@ fn issue_100a_normal_only_and_post_pruned_handler_preserves_normal_acc() {
     let Op::LoadConst(cid0) = ir.insts[def0.index()].op else {
         panic!("expected LoadConst(42)");
     };
-    assert_eq!(ir.consts.get(cid0), Some(&Const::number(42.0)));
+    assert_eq!(ir.consts.get(cid0), Some(erek_ir::ConstView::number(42.0)));
 
     // Check `non_throwing_try_fallthrough_42`: TryRegion survives, 1 Normal pred, returns 42!
     let f1 = ir
@@ -1746,7 +1760,7 @@ fn issue_100a_normal_only_and_post_pruned_handler_preserves_normal_acc() {
     let Op::LoadConst(cid1) = ir.insts[def1.index()].op else {
         panic!("expected LoadConst(42)");
     };
-    assert_eq!(ir.consts.get(cid1), Some(&Const::number(42.0)));
+    assert_eq!(ir.consts.get(cid1), Some(erek_ir::ConstView::number(42.0)));
 
     // Also verify post-translation `prune_non_throwing_exceptional_edges` stripping
     // an `Exceptional` arm from a mixed handler (`DeprecatedLdmodulevar` local mode
@@ -1847,7 +1861,10 @@ fn issue_100a_normal_only_and_post_pruned_handler_preserves_normal_acc() {
     let Op::LoadConst(cidp) = ir_pruned.insts[defp.index()].op else {
         panic!("expected LoadConst(42)");
     };
-    assert_eq!(ir_pruned.consts.get(cidp), Some(&Const::number(42.0)));
+    assert_eq!(
+        ir_pruned.consts.get(cidp),
+        Some(erek_ir::ConstView::number(42.0))
+    );
 }
 
 #[test]
@@ -1922,7 +1939,7 @@ fn issue_100a_mixed_throwing_try_and_normal_jmp_merges_acc_and_exception_param()
             EdgeKind::Normal => {
                 if let ValueDef::Inst(di) = ir.values[val.index()].def
                     && let Op::LoadConst(cid) = ir.insts[di.index()].op
-                    && ir.consts.get(cid) == Some(&Const::number(42.0))
+                    && ir.consts.get(cid) == Some(erek_ir::ConstView::number(42.0))
                 {
                     saw_normal_42 = true;
                 }
@@ -2173,7 +2190,10 @@ fn issue_100b_inert_inner_catch_preserves_dominating_locals_and_async_funcobj() 
         let Op::LoadConst(v0_cid) = ir.insts[v0_def.index()].op else {
             panic!("{fn_name}: expected LoadConst(99)");
         };
-        assert_eq!(ir.consts.get(v0_cid), Some(&Const::number(99.0)));
+        assert_eq!(
+            ir.consts.get(v0_cid),
+            Some(erek_ir::ConstView::number(99.0))
+        );
         assert_eq!(
             inner_call_args[1], func_obj_val,
             "{fn_name}: H_inner must read the dominating AsyncFunctionEnter ValueId"
@@ -2340,7 +2360,7 @@ fn issue_100b_pruning_all_non_throwing_exceptional_edges_eliminates_empty_phi() 
     let Op::LoadConst(cid) = ir.insts[def_iid.index()].op else {
         panic!("expected LoadConst(7)");
     };
-    assert_eq!(ir.consts.get(cid), Some(&Const::number(7.0)));
+    assert_eq!(ir.consts.get(cid), Some(erek_ir::ConstView::number(7.0)));
 }
 
 // ─── Stage 0 (`#107`): `lhs OP rhs` normalization, `EnvBase::Current`, roles & `FrameAbi` ───

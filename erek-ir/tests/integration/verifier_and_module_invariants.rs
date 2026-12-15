@@ -414,9 +414,7 @@ fn r2_h5_structural_negative_checks() {
     m.inst_mut(ret).unwrap().result = Some(extra_val);
     m.block_mut(b).unwrap().insts.push(ret);
 
-    // ObjectLiteralArityMismatch + ConstCycle (`c_cyc0 -> c_cyc1 -> c_cyc0`).
-    let c_k = m.consts.push(Const::Null);
-    m.consts.push_object(vec![c_k], vec![]);
+    // ConstCycle (`c_cyc0 -> c_cyc1 -> c_cyc0`).
     let next_cid = ConstId::new(m.consts.len() as u32);
     let next_cid_2 = ConstId::new(m.consts.len() as u32 + 1);
     m.consts.push_array(vec![next_cid_2]);
@@ -463,11 +461,6 @@ fn r2_h5_structural_negative_checks() {
         r.errors
             .iter()
             .any(|e| matches!(e.kind, VerifyErrorKind::DuplicateInst(id) if id == ret))
-    );
-    assert!(
-        r.errors
-            .iter()
-            .any(|e| matches!(e.kind, VerifyErrorKind::ObjectLiteralArityMismatch { .. }))
     );
     assert!(
         r.errors

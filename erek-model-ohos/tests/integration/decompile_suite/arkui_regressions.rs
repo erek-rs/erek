@@ -746,7 +746,7 @@ fn issue87_precedence_escaping_bigint_regexp_loc_and_arkui() {
                 Const::method_ref(f_helper),
             ]
             .map(|c| m.consts.intern(c));
-            let members = m.consts.push_array(items.to_vec());
+            let members = m.consts.push_array(items);
             let _cls_val = emit(
                 &mut m,
                 b,

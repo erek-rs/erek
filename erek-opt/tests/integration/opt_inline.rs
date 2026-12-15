@@ -8,8 +8,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, BlockId, CallKind, Const, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FunctionKind, Loc,
-    Module, Op, Sym, UnOp, ValueDef, ValueId,
+    BinOp, BlockId, CallKind, ConstView, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FunctionKind,
+    Loc, Module, Op, Sym, UnOp, ValueDef, ValueId,
 };
 use erek_opt::inline::{InlinePolicy, InlineReport, SkipReason, inline_module};
 
@@ -268,7 +268,7 @@ fn dynamic_call_with_receiver_binds_this_param() {
     };
     assert!(
         matches!(&module.insts[def.index()].op, Op::LoadConst(c)
-            if module.consts.get(*c).and_then(Const::as_f64) == Some(42.0)),
+            if module.consts.get(*c).and_then(ConstView::as_f64) == Some(42.0)),
         "the call result must be replaced by the receiver value"
     );
     assert!(calls_in(&module, f).is_empty(), "the call is gone");
@@ -329,7 +329,7 @@ fn dynamic_call_without_receiver_binds_this_to_undefined() {
     };
     assert!(
         matches!(&module.insts[def.index()].op, Op::LoadConst(c)
-            if matches!(module.consts.get(*c), Some(Const::Undefined))),
+            if matches!(module.consts.get(*c), Some(ConstView::Undefined))),
         "the this slot binds a materialized undefined"
     );
 }
@@ -361,7 +361,7 @@ fn dynamic_call_without_receiver_unused_this_inlines() {
     };
     assert!(
         matches!(&module.insts[def.index()].op, Op::LoadConst(c)
-            if module.consts.get(*c).and_then(Const::as_f64) == Some(7.0)),
+            if module.consts.get(*c).and_then(ConstView::as_f64) == Some(7.0)),
         "the formal binds to the call argument"
     );
 }
@@ -440,7 +440,7 @@ fn static_callee_arity_rules() {
     };
     assert!(
         matches!(&module.insts[def.index()].op, Op::LoadConst(c)
-            if matches!(module.consts.get(*c), Some(Const::Undefined))),
+            if matches!(module.consts.get(*c), Some(ConstView::Undefined))),
         "the missing formal must bind a pooled undefined: {:?}",
         module.insts[def.index()].op
     );
@@ -534,7 +534,7 @@ fn es2abc_default_call_type_slot_roles() {
     };
     assert!(
         matches!(&module.insts[rc.index()].op, Op::LoadConst(c)
-            if module.consts.get(*c).and_then(Const::as_f64) == Some(5.0)),
+            if module.consts.get(*c).and_then(ConstView::as_f64) == Some(5.0)),
         "params[3] binds the argument (left-aligned formals)"
     );
 }
@@ -570,7 +570,7 @@ fn es2abc_default_new_target_slot_binds_undefined() {
     };
     assert!(
         matches!(&module.insts[def.index()].op, Op::LoadConst(c)
-            if matches!(module.consts.get(*c), Some(Const::Undefined))),
+            if matches!(module.consts.get(*c), Some(ConstView::Undefined))),
         "the new.target slot binds undefined"
     );
 }
@@ -936,7 +936,7 @@ fn multi_return_callee_flows_through_phi() {
             let Op::LoadConst(c) = &module.insts[def.index()].op else {
                 panic!("return values are constants");
             };
-            module.consts.get(*c).and_then(Const::as_f64).unwrap()
+            module.consts.get(*c).and_then(ConstView::as_f64).unwrap()
         })
         .collect();
     consts.sort_by(f64::total_cmp);
@@ -1064,7 +1064,7 @@ fn new_target_bound_to_undefined_for_dynamic_call() {
         for &iid in &module.blocks[bb.index()].insts {
             match &module.insts[iid.index()].op {
                 Op::LoadNewTarget => panic!("new.target must be bound, never cloned raw"),
-                Op::LoadConst(c) if matches!(module.consts.get(*c), Some(Const::Undefined)) => {
+                Op::LoadConst(c) if matches!(module.consts.get(*c), Some(ConstView::Undefined)) => {
                     saw_undefined = true;
                 }
                 _ => {}

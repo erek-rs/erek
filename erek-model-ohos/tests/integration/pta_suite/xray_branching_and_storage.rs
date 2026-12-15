@@ -471,10 +471,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
         },
     );
     let param1_site = InstId::new(m.insts.len() as u32);
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
     let param1 = emit(&mut m, hm_b, Op::AllocObject { shape: c_empty });
 
     let hm_as = emit(
@@ -567,10 +564,7 @@ fn root_sliced_pta_activates_only_matching_key_and_dyn_storage_writers() {
     let c_key_a = m.consts.intern(Const::String(s_key_a));
     let c_key_b = m.consts.intern(Const::String(s_key_b));
     let c_key_c = m.consts.intern(Const::String(s_key_c));
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     // `writerKeyA`: writes `objA` under `"keyA"`.
     let (writer_a, wa_p) = add_static_func(&mut m, "writerKeyA", 0);

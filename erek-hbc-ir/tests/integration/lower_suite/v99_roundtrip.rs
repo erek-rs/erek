@@ -14,8 +14,8 @@ use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, ClassRole, CmpOp, Const, DebugData,
     DefineClassData, Dialect, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole, FunctionData,
     FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Loc, MemberAttrs, Modifiers, Module,
-    ModuleRecord, ModuleRecordKind, ModuleVarKind, Op, OwnStoreKind, PropKey, SuperCheck, SuperKey,
-    SwitchData, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
+    ModuleRecord, ModuleRecordKind, ModuleVarKind, ObjectEntry, Op, OwnStoreKind, PropKey,
+    SuperCheck, SuperKey, SwitchData, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
 };
 
 struct IrTestBuilder {
@@ -367,10 +367,10 @@ fn compute_constants_and_frame_loaders_roundtrip() {
     let inner_arr =
         b.m.consts
             .intern(Const::ArrayLiteral(vec![v_ten, v_hole, v_null]));
-    let outer_obj = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_proto, k_a],
-        values: vec![v_null, inner_arr],
-    });
+    let outer_obj = b.m.consts.intern_object([
+        ObjectEntry::new(k_proto, v_null),
+        ObjectEntry::new(k_a, inner_arr),
+    ]);
     let _ = b.emit_val(bb, Op::AllocObject { shape: outer_obj }, 8);
     let _ = b.emit_val(
         bb,
@@ -521,10 +521,7 @@ fn closures_scopes_props_globals_modules_and_super_roundtrip() {
     let cls_f = b.emit_val(gbb, Op::AllocClosure { func: def_f }, 6);
 
     // Property / own-property / spread / accessor / template / global / module / super ops.
-    let empty_obj = b.m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_obj = b.m.consts.intern_object([]);
     let obj = b.emit_val(gbb, Op::AllocObject { shape: empty_obj }, 7);
     let k_foo = b.m.sym.intern("foo");
     let k_num = b.m.sym.intern("12");
@@ -847,10 +844,7 @@ fn closures_scopes_props_globals_modules_and_super_roundtrip() {
         b.m.consts
             .intern(Const::String(b.m.sym.intern("superMeth")));
     let v_sm = b.m.consts.intern(Const::method_ref(sup_meth_fid));
-    let sm_shape = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_sm],
-        values: vec![v_sm],
-    });
+    let sm_shape = b.m.consts.intern_object([ObjectEntry::new(k_sm, v_sm)]);
     let _ = b.emit_val(gbb, Op::AllocObject { shape: sm_shape }, 17);
     b.emit_void(gbb, Op::NotifyConcurrentResult { value: gparams[1] }, 18);
     b.emit_void(gbb, Op::Return { value: Some(cls_f) }, 18);
@@ -1798,10 +1792,10 @@ fn ra4a_h2_h3_m3_m4_m8_semantics_and_cjs_numbering() {
         func: set_fid,
         kind: LitMethodKind::Setter,
     });
-    let shape = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_cid, k_cid],
-        values: vec![g_cid, s_cid],
-    });
+    let shape = b.m.consts.intern_object([
+        ObjectEntry::new(k_cid, g_cid),
+        ObjectEntry::new(k_cid, s_cid),
+    ]);
     let obj = b.emit_val(gbb, Op::AllocObject { shape }, 7);
     b.emit_void(gbb, Op::Return { value: Some(obj) }, 7);
 

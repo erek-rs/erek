@@ -40,7 +40,7 @@
 //!    matching lazy [`Op::LoadModuleVar`] so value numbering and instruction
 //!    scheduling never reorder across potential `<cctor>` side effects.
 
-use crate::consts::Const;
+use crate::consts::ConstView;
 use crate::function::ValueDef;
 use crate::id::{Sym, ValueId};
 use crate::module::Module;
@@ -180,7 +180,7 @@ enum PrimKind {
     Static(StaticTy),
 }
 
-fn proven_const(module: &Module, v: ValueId) -> Option<&Const> {
+fn proven_const(module: &Module, v: ValueId) -> Option<ConstView<'_>> {
     let val = module.value(v)?;
     match val.def {
         ValueDef::Const(cid) => module.consts.get(cid),
@@ -200,27 +200,27 @@ fn proven_prim(module: &Module, v: ValueId) -> Option<PrimKind> {
         _ => {}
     }
     match proven_const(module, v)? {
-        Const::Undefined => Some(PrimKind::Dyn(DynPrim::Undefined)),
-        Const::Null | Const::LitNull(_) => Some(PrimKind::Dyn(DynPrim::Null)),
-        Const::Bool(_) => Some(PrimKind::Dyn(DynPrim::Bool)),
-        Const::Number(_) => Some(PrimKind::Dyn(DynPrim::Number)),
-        Const::Float32(_) => Some(PrimKind::Static(StaticTy::F32)),
-        Const::Int8(_) => Some(PrimKind::Static(StaticTy::U8)),
-        Const::Int32(_) => Some(PrimKind::Static(StaticTy::I32)),
-        Const::String(_) => Some(PrimKind::Dyn(DynPrim::String)),
-        Const::BigInt(_) => Some(PrimKind::Dyn(DynPrim::BigInt)),
-        Const::Int64(_) => Some(PrimKind::Static(StaticTy::I64)),
-        Const::UInt64(_) => Some(PrimKind::Static(StaticTy::U64)),
-        Const::Hole
-        | Const::Accessor(_)
-        | Const::MethodAffiliate(_)
-        | Const::BuiltinTypeIndex(_)
-        | Const::EtsImplements(_)
-        | Const::ArrayLiteral(_)
-        | Const::TypedArrayLiteral { .. }
-        | Const::ObjectLiteral { .. }
-        | Const::LiteralBufferRef(_)
-        | Const::MethodRef { .. } => None,
+        ConstView::Undefined => Some(PrimKind::Dyn(DynPrim::Undefined)),
+        ConstView::Null | ConstView::LitNull(_) => Some(PrimKind::Dyn(DynPrim::Null)),
+        ConstView::Bool(_) => Some(PrimKind::Dyn(DynPrim::Bool)),
+        ConstView::Number(_) => Some(PrimKind::Dyn(DynPrim::Number)),
+        ConstView::Float32(_) => Some(PrimKind::Static(StaticTy::F32)),
+        ConstView::Int8(_) => Some(PrimKind::Static(StaticTy::U8)),
+        ConstView::Int32(_) => Some(PrimKind::Static(StaticTy::I32)),
+        ConstView::String(_) => Some(PrimKind::Dyn(DynPrim::String)),
+        ConstView::BigInt(_) => Some(PrimKind::Dyn(DynPrim::BigInt)),
+        ConstView::Int64(_) => Some(PrimKind::Static(StaticTy::I64)),
+        ConstView::UInt64(_) => Some(PrimKind::Static(StaticTy::U64)),
+        ConstView::Hole
+        | ConstView::Accessor(_)
+        | ConstView::MethodAffiliate(_)
+        | ConstView::BuiltinTypeIndex(_)
+        | ConstView::EtsImplements(_)
+        | ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_)
+        | ConstView::LiteralBufferRef(_)
+        | ConstView::MethodRef { .. } => None,
     }
 }
 
@@ -261,12 +261,12 @@ const fn signed_static_int_min(s: StaticTy) -> Option<i128> {
 
 fn static_int_const_val(module: &Module, v: ValueId, ty: StaticTy) -> Option<i128> {
     let raw: i128 = match proven_const(module, v)? {
-        Const::Int8(n) => i128::from(*n),
-        Const::Int32(n) => i128::from(*n as i32),
-        Const::Int64(n) => i128::from(*n),
-        Const::UInt64(n) => i128::from(*n),
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Int8(n) => i128::from(n),
+        ConstView::Int32(n) => i128::from(n as i32),
+        ConstView::Int64(n) => i128::from(n),
+        ConstView::UInt64(n) => i128::from(n),
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             if !f.is_finite()
                 || f.fract() != 0.0
                 || f < (i64::MIN as f64)
@@ -874,6 +874,7 @@ impl Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::Const;
     use crate::function::Value;
     use crate::id::{BlockId, ConstId, ValueId};
     use crate::op::{CallKind, OwnStoreKind};

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use erek_hbc::SldValue;
 use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, HbcRegexOpcode, Reg};
 use erek_hbc::regex::{RegexBytecodeHeader, RegexSyntaxFlags};
-use erek_ir::{BinOp, CmpOp, Const, ConstId, Sym, UnOp, ValueId};
+use erek_ir::{BinOp, CmpOp, ConstId, ConstView, ObjectEntry, Sym, UnOp, ValueId};
 
 use crate::lower::error::LowerError;
 use crate::lower::pool::{decode_regexp_flags_string, parse_ecma_array_index};
@@ -329,10 +329,10 @@ pub(super) fn try_emit_scalar_const_reg8(
         return Ok(true);
     };
     match c {
-        Const::Undefined => {
+        ConstView::Undefined => {
             ctx.emit(HbcOp::LoadConstUndefined { dst: dst8 });
         }
-        Const::Accessor(_) | Const::MethodAffiliate(_) => {
+        ConstView::Accessor(_) | ConstView::MethodAffiliate(_) => {
             if allow_literal_placeholder {
                 ctx.emit(HbcOp::LoadConstUndefined { dst: dst8 });
             } else {
@@ -342,39 +342,39 @@ pub(super) fn try_emit_scalar_const_reg8(
                 });
             }
         }
-        Const::BuiltinTypeIndex(_)
-        | Const::EtsImplements(_)
-        | Const::LiteralBufferRef(_)
-        | Const::TypedArrayLiteral { .. } => {
+        ConstView::BuiltinTypeIndex(_)
+        | ConstView::EtsImplements(_)
+        | ConstView::LiteralBufferRef(_)
+        | ConstView::TypedArrayLiteral { .. } => {
             return Err(LowerError::UnsupportedInstruction {
                 func: ctx.func_id,
                 message: format!("non-JS constant {c:?} cannot be lowered to Hermes bytecode"),
             });
         }
-        Const::Hole => {
+        ConstView::Hole => {
             ctx.emit(HbcOp::LoadConstEmpty { dst: dst8 });
         }
-        Const::Null | Const::LitNull(_) => {
+        ConstView::Null | ConstView::LitNull(_) => {
             ctx.emit(HbcOp::LoadConstNull { dst: dst8 });
         }
-        Const::Bool(true) => {
+        ConstView::Bool(true) => {
             ctx.emit(HbcOp::LoadConstTrue { dst: dst8 });
         }
-        Const::Bool(false) => {
+        ConstView::Bool(false) => {
             ctx.emit(HbcOp::LoadConstFalse { dst: dst8 });
         }
-        Const::Int8(b) => {
-            if *b == 0 {
+        ConstView::Int8(b) => {
+            if b == 0 {
                 ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
             } else {
                 ctx.emit(HbcOp::LoadConstInt {
                     dst: dst8,
-                    value: i32::from(*b),
+                    value: i32::from(b),
                 });
             }
         }
-        Const::Int32(raw) => {
-            let v = *raw as i32;
+        ConstView::Int32(raw) => {
+            let v = raw as i32;
             if v == 0 {
                 ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
             } else {
@@ -384,10 +384,10 @@ pub(super) fn try_emit_scalar_const_reg8(
                 });
             }
         }
-        Const::Int64(v) => {
-            if *v == 0 {
+        ConstView::Int64(v) => {
+            if v == 0 {
                 ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
-            } else if let Ok(v32) = i32::try_from(*v) {
+            } else if let Ok(v32) = i32::try_from(v) {
                 ctx.emit(HbcOp::LoadConstInt {
                     dst: dst8,
                     value: v32,
@@ -395,14 +395,14 @@ pub(super) fn try_emit_scalar_const_reg8(
             } else {
                 ctx.emit(HbcOp::LoadConstDouble {
                     dst: dst8,
-                    raw_bits: (*v as f64).to_bits(),
+                    raw_bits: (v as f64).to_bits(),
                 });
             }
         }
-        Const::UInt64(v) => {
-            if *v == 0 {
+        ConstView::UInt64(v) => {
+            if v == 0 {
                 ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
-            } else if let Ok(v32) = i32::try_from(*v) {
+            } else if let Ok(v32) = i32::try_from(v) {
                 ctx.emit(HbcOp::LoadConstInt {
                     dst: dst8,
                     value: v32,
@@ -410,12 +410,12 @@ pub(super) fn try_emit_scalar_const_reg8(
             } else {
                 ctx.emit(HbcOp::LoadConstDouble {
                     dst: dst8,
-                    raw_bits: (*v as f64).to_bits(),
+                    raw_bits: (v as f64).to_bits(),
                 });
             }
         }
-        Const::Float32(bits) => {
-            let f = f64::from(f32::from_bits(*bits));
+        ConstView::Float32(bits) => {
+            let f = f64::from(f32::from_bits(bits));
             let raw_bits = f.to_bits();
             if raw_bits == 0 {
                 ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
@@ -426,29 +426,29 @@ pub(super) fn try_emit_scalar_const_reg8(
                 });
             }
         }
-        Const::Number(raw_bits) => {
-            if *raw_bits == 0 {
+        ConstView::Number(raw_bits) => {
+            if raw_bits == 0 {
                 ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
             } else {
                 ctx.emit(HbcOp::LoadConstDouble {
                     dst: dst8,
-                    raw_bits: *raw_bits,
+                    raw_bits,
                 });
             }
         }
-        Const::String(sym) => {
-            let str_id = ctx.pool.intern_sym(ctx.module, *sym, false);
+        ConstView::String(sym) => {
+            let str_id = ctx.pool.intern_sym(ctx.module, sym, false);
             ctx.emit(HbcOp::LoadConstString { dst: dst8, str_id });
         }
-        Const::BigInt(sym) => {
-            let bigint_id = ctx.pool.intern_bigint(ctx.module, *sym, ctx.func_id)?;
+        ConstView::BigInt(sym) => {
+            let bigint_id = ctx.pool.intern_bigint(ctx.module, sym, ctx.func_id)?;
             ctx.emit(HbcOp::LoadConstBigInt {
                 dst: dst8,
                 bigint_id,
             });
         }
-        Const::MethodRef { func, .. } => {
-            if ctx.has_self_env(*func) {
+        ConstView::MethodRef { func, .. } => {
+            if ctx.has_self_env(func) {
                 let Some(env_scratch) = aux2_scratch_idx else {
                     return Err(LowerError::UnsupportedInstruction {
                         func: ctx.func_id,
@@ -457,7 +457,7 @@ pub(super) fn try_emit_scalar_const_reg8(
                 };
                 let s_menv = super::calls_cls::alloc_self_env_reg8(
                     ctx,
-                    *func,
+                    func,
                     erek_ir::EnvBase::Current,
                     &[],
                     aux_scratch_idx,
@@ -476,7 +476,7 @@ pub(super) fn try_emit_scalar_const_reg8(
             } else {
                 let env_r = super::calls_cls::resolve_closure_parent_env_reg8(
                     ctx,
-                    *func,
+                    func,
                     erek_ir::EnvBase::Current,
                     &[],
                     aux_scratch_idx,
@@ -488,7 +488,7 @@ pub(super) fn try_emit_scalar_const_reg8(
                 });
             }
         }
-        Const::ArrayLiteral(_) | Const::ObjectLiteral { .. } => return Ok(false),
+        ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_) => return Ok(false),
     }
     Ok(true)
 }
@@ -504,8 +504,8 @@ pub(super) fn lower_load_const(
         return Ok(());
     }
     match ctx.module.consts.get(cid) {
-        Some(Const::ArrayLiteral(_)) => lower_alloc_array(ctx, res, Some(cid)),
-        Some(Const::ObjectLiteral { .. }) => lower_alloc_object(ctx, res, cid),
+        Some(ConstView::ArrayLiteral(_)) => lower_alloc_array(ctx, res, Some(cid)),
+        Some(ConstView::ObjectLiteral(_)) => lower_alloc_object(ctx, res, cid),
         _ => {
             ctx.emit(HbcOp::LoadConstUndefined { dst: dst8 });
             ctx.finish_dst(wb, dst8);
@@ -570,7 +570,7 @@ fn emit_single_array_const(
         });
     }
     for (idx, &icid) in items.iter().enumerate() {
-        if matches!(ctx.module.consts.get(icid), Some(Const::Hole)) {
+        if matches!(ctx.module.consts.get(icid), Some(ConstView::Hole)) {
             continue;
         }
         if !try_emit_scalar_const_reg8(ctx, icid, s_val, 2, Some(3), true)? {
@@ -599,18 +599,16 @@ fn emit_single_array_const(
 
 fn emit_single_object_const(
     ctx: &mut IselCtx<'_, '_>,
-    keys: &[ConstId],
-    values: &[ConstId],
+    entries: &[ObjectEntry],
     dst8: Reg,
     nested_slots: Option<(Reg, &std::collections::HashMap<ConstId, u16>)>,
 ) -> Result<(), LowerError> {
-    if keys.is_empty() || keys.len() != values.len() {
+    if entries.is_empty() {
         ctx.emit(HbcOp::NewObject { dst: dst8 });
         return Ok(());
     }
-    if let Some((shape_id, val_buf_idx)) = ctx
-        .pool
-        .try_encode_v1_object_literal(ctx.module, keys, values)?
+    if let Some((shape_id, val_buf_idx)) =
+        ctx.pool.try_encode_v1_object_literal(ctx.module, entries)?
     {
         ctx.emit(HbcOp::NewObjectWithBufferV98 {
             dst: dst8,
@@ -624,7 +622,9 @@ fn emit_single_object_const(
     let s_val = ISEL_SCRATCH_REGS[1];
     let s_key = ISEL_SCRATCH_REGS[2];
     let s_aux = ISEL_SCRATCH_REGS[3];
-    for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
+    for &entry in entries {
+        let k_cid = entry.key;
+        let v_cid = entry.value;
         if !try_emit_scalar_const_reg8(ctx, v_cid, s_val, 2, Some(3), true)? {
             if let Some((env_r, map)) = nested_slots
                 && let Some(&slot) = map.get(&v_cid)
@@ -640,7 +640,7 @@ fn emit_single_object_const(
         }
         if matches!(
             ctx.module.consts.get(v_cid),
-            Some(Const::MethodRef { func, .. }) if ctx.has_home_obj(*func)
+            Some(ConstView::MethodRef { func, .. }) if ctx.has_home_obj(func)
         ) {
             ctx.emit(HbcOp::GetClosureEnvironment {
                 dst: s_aux,
@@ -653,18 +653,18 @@ fn emit_single_object_const(
             });
         }
         let accessor_is_getter = match ctx.module.consts.get(v_cid) {
-            Some(Const::MethodRef {
+            Some(ConstView::MethodRef {
                 kind: erek_ir::LitMethodKind::Getter,
                 ..
             }) => Some(true),
-            Some(Const::MethodRef {
+            Some(ConstView::MethodRef {
                 kind: erek_ir::LitMethodKind::Setter,
                 ..
             }) => Some(false),
             _ => None,
         };
         if let Some(is_getter) = accessor_is_getter {
-            if let Some(&Const::String(k_sym)) = ctx.module.consts.get(k_cid) {
+            if let Some(ConstView::String(k_sym)) = ctx.module.consts.get(k_cid) {
                 let str_id = ctx.pool.intern_sym(ctx.module, k_sym, false);
                 ctx.emit(HbcOp::LoadConstString { dst: s_key, str_id });
             } else if !try_emit_scalar_const_reg8(ctx, k_cid, s_key, 3, None, false)? {
@@ -688,8 +688,7 @@ fn emit_single_object_const(
             });
             continue;
         }
-        if let Some(Const::String(k_sym)) = ctx.module.consts.get(k_cid) {
-            let k_sym = *k_sym;
+        if let Some(ConstView::String(k_sym)) = ctx.module.consts.get(k_cid) {
             if ctx.module.sym.as_str(k_sym) == Some("__proto__") {
                 ctx.emit_call_builtin_regs(
                     None,
@@ -743,6 +742,7 @@ fn materialize_aggregate_const_iteratively(
     root_cid: ConstId,
     dst8: Reg,
 ) -> Result<(), LowerError> {
+    let module = ctx.module;
     let mut postorder: Vec<ConstId> = Vec::new();
     let mut visited: HashSet<ConstId> = HashSet::new();
     let mut stack: Vec<(ConstId, bool)> = vec![(root_cid, false)];
@@ -755,24 +755,25 @@ fn materialize_aggregate_const_iteratively(
         if !visited.insert(cid) {
             continue;
         }
-        match ctx.module.consts.get(cid) {
-            Some(Const::ArrayLiteral(items)) => {
+        match module.consts.get(cid) {
+            Some(ConstView::ArrayLiteral(items)) => {
                 stack.push((cid, true));
                 for &child in items.iter().rev() {
                     if matches!(
-                        ctx.module.consts.get(child),
-                        Some(Const::ArrayLiteral(_) | Const::ObjectLiteral { .. })
+                        module.consts.get(child),
+                        Some(ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_))
                     ) {
                         stack.push((child, false));
                     }
                 }
             }
-            Some(Const::ObjectLiteral { values, .. }) => {
+            Some(ConstView::ObjectLiteral(entries)) => {
                 stack.push((cid, true));
-                for &child in values.iter().rev() {
+                for entry in entries.iter().rev() {
+                    let child = entry.value;
                     if matches!(
-                        ctx.module.consts.get(child),
-                        Some(Const::ArrayLiteral(_) | Const::ObjectLiteral { .. })
+                        module.consts.get(child),
+                        Some(ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_))
                     ) {
                         stack.push((child, false));
                     }
@@ -783,10 +784,10 @@ fn materialize_aggregate_const_iteratively(
     }
 
     if postorder.len() <= 1 {
-        return match ctx.module.consts.get(root_cid).cloned() {
-            Some(Const::ArrayLiteral(items)) => emit_single_array_const(ctx, &items, dst8, None),
-            Some(Const::ObjectLiteral { keys, values }) => {
-                emit_single_object_const(ctx, &keys, &values, dst8, None)
+        return match module.consts.get(root_cid) {
+            Some(ConstView::ArrayLiteral(items)) => emit_single_array_const(ctx, items, dst8, None),
+            Some(ConstView::ObjectLiteral(entries)) => {
+                emit_single_object_const(ctx, entries, dst8, None)
             }
             _ => {
                 ctx.emit(HbcOp::NewObject { dst: dst8 });
@@ -806,12 +807,12 @@ fn materialize_aggregate_const_iteratively(
     let s_tmp = ISEL_SCRATCH_REGS[0];
 
     for (idx, &cid) in postorder[..sub_count].iter().enumerate() {
-        match ctx.module.consts.get(cid).cloned() {
-            Some(Const::ArrayLiteral(items)) => {
-                emit_single_array_const(ctx, &items, s_tmp, Some((s_env, &slot_map)))?;
+        match module.consts.get(cid) {
+            Some(ConstView::ArrayLiteral(items)) => {
+                emit_single_array_const(ctx, items, s_tmp, Some((s_env, &slot_map)))?;
             }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                emit_single_object_const(ctx, &keys, &values, s_tmp, Some((s_env, &slot_map)))?;
+            Some(ConstView::ObjectLiteral(entries)) => {
+                emit_single_object_const(ctx, entries, s_tmp, Some((s_env, &slot_map)))?;
             }
             _ => ctx.emit(HbcOp::LoadConstUndefined { dst: s_tmp }),
         }
@@ -824,12 +825,12 @@ fn materialize_aggregate_const_iteratively(
         slot_map.insert(cid, slot);
     }
 
-    match ctx.module.consts.get(root_cid).cloned() {
-        Some(Const::ArrayLiteral(items)) => {
-            emit_single_array_const(ctx, &items, dst8, Some((s_env, &slot_map)))
+    match module.consts.get(root_cid) {
+        Some(ConstView::ArrayLiteral(items)) => {
+            emit_single_array_const(ctx, items, dst8, Some((s_env, &slot_map)))
         }
-        Some(Const::ObjectLiteral { keys, values }) => {
-            emit_single_object_const(ctx, &keys, &values, dst8, Some((s_env, &slot_map)))
+        Some(ConstView::ObjectLiteral(entries)) => {
+            emit_single_object_const(ctx, entries, dst8, Some((s_env, &slot_map)))
         }
         _ => {
             ctx.emit(HbcOp::NewObject { dst: dst8 });
@@ -859,7 +860,7 @@ pub(super) fn lower_alloc_array(
         return Ok(());
     };
     let s_out = ISEL_SCRATCH_REGS[0];
-    if matches!(ctx.module.consts.get(cid), Some(Const::ArrayLiteral(_))) {
+    if matches!(ctx.module.consts.get(cid), Some(ConstView::ArrayLiteral(_))) {
         materialize_aggregate_const_iteratively(ctx, cid, s_out)?;
     } else {
         ctx.emit(HbcOp::NewArray {

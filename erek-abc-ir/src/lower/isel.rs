@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use erek_abc::isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
 use erek_ir::{
-    BinOp, BlockId, CallKind, CmpOp, Const, ConstId, DefineClassData, DynPrim, EnvBase, FuncId,
+    BinOp, BlockId, CallKind, CmpOp, ConstId, ConstView, DefineClassData, DynPrim, EnvBase, FuncId,
     InstId, LexEnvKind, Module, Op, OwnStoreKind, StaticTy, SuperCheck, SuperKey, SwitchData, Sym,
     Ty, UnOp, ValueDef, ValueId,
 };
@@ -969,15 +969,15 @@ fn const_load_bytecode(
         });
     };
     Ok(match c {
-        Const::Undefined => Bytecode::Ldundefined,
-        Const::Hole => Bytecode::Ldhole,
-        Const::Null | Const::LitNull(_) => Bytecode::Ldnull,
-        Const::Bool(true) => Bytecode::Ldtrue,
-        Const::Bool(false) => Bytecode::Ldfalse,
-        Const::Int8(n) => Bytecode::Ldai(Imm(i64::from(*n))),
-        Const::Int32(n) => Bytecode::Ldai(Imm(i64::from(*n as i32))),
-        Const::Float32(bits) => {
-            let f = f32::from_bits(*bits);
+        ConstView::Undefined => Bytecode::Ldundefined,
+        ConstView::Hole => Bytecode::Ldhole,
+        ConstView::Null | ConstView::LitNull(_) => Bytecode::Ldnull,
+        ConstView::Bool(true) => Bytecode::Ldtrue,
+        ConstView::Bool(false) => Bytecode::Ldfalse,
+        ConstView::Int8(n) => Bytecode::Ldai(Imm(i64::from(n))),
+        ConstView::Int32(n) => Bytecode::Ldai(Imm(i64::from(n as i32))),
+        ConstView::Float32(bits) => {
+            let f = f32::from_bits(bits);
             if f.is_nan() {
                 Bytecode::Ldnan
             } else if f == f32::INFINITY {
@@ -991,24 +991,24 @@ fn const_load_bytecode(
                 }
             }
         }
-        Const::Number(bits) => {
-            if *bits == CANONICAL_NAN_BITS {
+        ConstView::Number(bits) => {
+            if bits == CANONICAL_NAN_BITS {
                 Bytecode::Ldnan
-            } else if *bits == f64::INFINITY.to_bits() {
+            } else if bits == f64::INFINITY.to_bits() {
                 Bytecode::Ldinfinity
             } else {
-                let n = f64::from_bits(*bits);
+                let n = f64::from_bits(bits);
                 // N37: exclude `-0.0` from `ldai 0` so its sign bit survives.
                 if !n.is_nan() && n == (n as i32) as f64 && !(n == 0.0 && n.is_sign_negative()) {
                     Bytecode::Ldai(Imm(n as i64))
                 } else {
-                    Bytecode::Fldai(Imm(*bits as i64))
+                    Bytecode::Fldai(Imm(bits as i64))
                 }
             }
         }
-        Const::String(s) | Const::EtsImplements(s) => Bytecode::LdaStr(tracer.eid(*s)),
-        Const::BigInt(s) => Bytecode::Ldbigint(tracer.eid(*s)),
-        Const::Int64(_) | Const::UInt64(_) => {
+        ConstView::String(s) | ConstView::EtsImplements(s) => Bytecode::LdaStr(tracer.eid(s)),
+        ConstView::BigInt(s) => Bytecode::Ldbigint(tracer.eid(s)),
+        ConstView::Int64(_) | ConstView::UInt64(_) => {
             return Err(LowerError::UnsupportedInstruction {
                 func: func_id,
                 message: format!(
@@ -1017,14 +1017,14 @@ fn const_load_bytecode(
                 ),
             });
         }
-        Const::Accessor(_)
-        | Const::MethodAffiliate(_)
-        | Const::BuiltinTypeIndex(_)
-        | Const::ArrayLiteral(_)
-        | Const::TypedArrayLiteral { .. }
-        | Const::ObjectLiteral { .. }
-        | Const::LiteralBufferRef(_)
-        | Const::MethodRef { .. } => {
+        ConstView::Accessor(_)
+        | ConstView::MethodAffiliate(_)
+        | ConstView::BuiltinTypeIndex(_)
+        | ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_)
+        | ConstView::LiteralBufferRef(_)
+        | ConstView::MethodRef { .. } => {
             return Err(LowerError::UnsupportedInstruction {
                 func: func_id,
                 message: format!(
@@ -1126,8 +1126,8 @@ fn inst_emits_ic(module: &Module, op: &Op, suppression: &Suppression) -> bool {
                 | UnOp::BitNot
         ),
         Op::AllocObject { shape } => match module.consts.get(*shape) {
-            Some(Const::ObjectLiteral { keys, values }) => !keys.is_empty() || !values.is_empty(),
-            Some(Const::ArrayLiteral(_)) => true,
+            Some(ConstView::ObjectLiteral(entries)) => !entries.is_empty(),
+            Some(ConstView::ArrayLiteral(_)) => true,
             _ => false,
         },
         Op::AllocClosure { func } => suppression.values.contains(func),
@@ -1169,7 +1169,7 @@ fn is_proven_boolean(module: &Module, cond: ValueId) -> bool {
         return true;
     }
     match val.def {
-        ValueDef::Const(cid) => matches!(module.consts.get(cid), Some(Const::Bool(_))),
+        ValueDef::Const(cid) => matches!(module.consts.get(cid), Some(ConstView::Bool(_))),
         ValueDef::Inst(iid) => module
             .inst(iid)
             .is_some_and(|i| i.op.produces_bool_in(module)),
@@ -1384,12 +1384,10 @@ impl<'a> IselCtx<'a> {
             // ── Object / Array creation ──────────────────────────────────
             Op::AllocObject { shape } => {
                 match module.consts.get(*shape) {
-                    Some(Const::ObjectLiteral { keys, values })
-                        if keys.is_empty() && values.is_empty() =>
-                    {
+                    Some(ConstView::ObjectLiteral([])) => {
                         codes.push(Bytecode::Createemptyobject);
                     }
-                    Some(Const::ObjectLiteral { .. }) | Some(Const::ArrayLiteral(_)) => {
+                    Some(ConstView::ObjectLiteral(_)) | Some(ConstView::ArrayLiteral(_)) => {
                         codes.push(Bytecode::Createobjectwithbuffer(
                             self.ic.one(),
                             self.tracer.literal_eid(*shape),
@@ -1923,7 +1921,10 @@ impl<'a> IselCtx<'a> {
                             || matches!(
                                 module.value(*dflt).map(|v| v.def),
                                 Some(ValueDef::Const(cid))
-                                    if matches!(module.consts.get(cid), Some(Const::Undefined))
+                                    if matches!(
+                                        module.consts.get(cid),
+                                        Some(ConstView::Undefined)
+                                    )
                             );
                         if !fused {
                             return Err(LowerError::UnsupportedInstruction {

@@ -966,10 +966,10 @@ fn unfolded_store_own_prop_uses_define_property_and_array_safe_length_and_access
     let c_kacc = m.consts.push(Const::String(k_acc));
     let c_v1 = m.consts.push(Const::number(1.0));
     let c_acc = m.consts.push(Const::Accessor(0));
-    let shape = m.consts.push(Const::ObjectLiteral {
-        keys: vec![c_ka, c_kacc],
-        values: vec![c_v1, c_acc],
-    });
+    let shape = m.consts.push(Const::ObjectLiteral(vec![
+        erek_ir::ObjectEntry::new(c_ka, c_v1),
+        erek_ir::ObjectEntry::new(c_kacc, c_acc),
+    ]));
     let lit_obj = emit(&mut m, b, Op::AllocObject { shape });
     let g_clos = emit(
         &mut m,

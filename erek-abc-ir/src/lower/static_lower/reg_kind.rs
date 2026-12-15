@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use erek_abc::isa::{Reg, StaticBytecode};
 use erek_ir::{
-    CmpOp, Const, DynPrim, FuncId, Module, Op, StaticElemTy, StaticScalarTy, StaticTy, Ty,
+    CmpOp, ConstView, DynPrim, FuncId, Module, Op, StaticElemTy, StaticScalarTy, StaticTy, Ty,
     ValueDef, ValueId,
 };
 
@@ -389,16 +389,16 @@ fn classify_const(
     has_dyn_const: bool,
 ) -> RegKind {
     match module.consts.get(cid) {
-        Some(Const::Bool(_) | Const::Int8(_) | Const::Float32(_)) => RegKind::Bits32,
-        Some(Const::Int64(_) | Const::UInt64(_)) => RegKind::Bits64,
-        Some(Const::Int32(_)) => {
+        Some(ConstView::Bool(_) | ConstView::Int8(_) | ConstView::Float32(_)) => RegKind::Bits32,
+        Some(ConstView::Int64(_) | ConstView::UInt64(_)) => RegKind::Bits64,
+        Some(ConstView::Int32(_)) => {
             if has_dyn_const && val_ty_is_any {
                 RegKind::Dyn
             } else {
                 RegKind::Bits32
             }
         }
-        Some(Const::Number(_)) => {
+        Some(ConstView::Number(_)) => {
             if has_dyn_const && val_ty_is_any {
                 RegKind::Dyn
             } else {

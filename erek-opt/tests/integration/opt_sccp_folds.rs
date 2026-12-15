@@ -8,7 +8,8 @@
 
 use crate::common;
 use erek_ir::{
-    BinOp, BlockId, CmpOp, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, UnOp, ValueId,
+    BinOp, BlockId, CmpOp, Const, ConstView, Edge, EdgeKind, FuncId, FunctionKind, Module, Op,
+    UnOp, ValueId,
 };
 use erek_opt::FuncPass;
 use erek_opt::sccp::Sccp;
@@ -22,7 +23,7 @@ fn run(m: &mut Module, f: FuncId) -> bool {
 /// The pooled const an inst loads, if it is a LoadConst.
 fn loaded_const(m: &Module, iid: erek_ir::InstId) -> Option<Const> {
     match &m.insts[iid.index()].op {
-        Op::LoadConst(c) => m.consts.get(*c).cloned(),
+        Op::LoadConst(c) => m.consts.get(*c).map(ConstView::to_owned_const),
         _ => None,
     }
 }

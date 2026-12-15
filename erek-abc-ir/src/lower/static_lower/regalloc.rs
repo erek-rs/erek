@@ -31,7 +31,7 @@ use erek_ir::regalloc::verify_coloring_with_hooks;
 use erek_ir::regalloc::{
     ColorConfig, ColorError, ColorResult, HandlerStorePlan, allocate_registers_with_hooks,
 };
-use erek_ir::{BlockId, CallKind, Const, FuncId, Module, Op, StaticTy, Ty, ValueId};
+use erek_ir::{BlockId, CallKind, ConstView, FuncId, Module, Op, StaticTy, Ty, ValueId};
 
 use super::fusion::{StaticFusion, resolve_any_call_this_target};
 use super::reg_kind::{RegKind, RegKindMap};
@@ -360,7 +360,10 @@ fn scan_function_needs(
                         if !matches!(
                             module.consts.get(cid),
                             Some(
-                                Const::Int32(0) | Const::Bool(false) | Const::Int8(0) | Const::Null
+                                ConstView::Int32(0)
+                                    | ConstView::Bool(false)
+                                    | ConstView::Int8(0)
+                                    | ConstView::Null
                             )
                         ) {
                             always_needs_low_scratch = true;

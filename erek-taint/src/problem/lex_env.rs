@@ -12,7 +12,7 @@ use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, EnvBase, FuncId, FunctionData, FunctionKind, InstId,
+    BlockId, CallKind, ClassId, ConstView, EnvBase, FuncId, FunctionData, FunctionKind, InstId,
     LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
@@ -459,10 +459,10 @@ impl ExplicitLexEnvIndex {
 
         for (vi, val) in module.values.iter().enumerate() {
             if let ValueDef::Const(cid) = val.def
-                && let Some(Const::MethodRef { func, .. }) = module.consts.get(cid)
+                && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
             {
                 let vid = ValueId::new(vi as u32);
-                val_funcs[vi].insert(*func);
+                val_funcs[vi].insert(func);
                 val_queue.push_back(vid);
             }
         }
@@ -483,10 +483,10 @@ impl ExplicitLexEnvIndex {
                             }
                         }
                         Op::LoadConst(cid) => {
-                            if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid)
+                            if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*cid)
                                 && let Some(res) = inst.result
                                 && let Some(set) = val_funcs.get_mut(res.index())
-                                && set.insert(*func)
+                                && set.insert(func)
                             {
                                 val_queue.push_back(res);
                             }
@@ -2126,10 +2126,10 @@ impl<'m> TaintProblem<'m> {
                                                             }
                                                             Op::LoadConst(cid) => matches!(
                                                                 self.module.consts.get(*cid),
-                                                                Some(Const::MethodRef {
+                                                                Some(ConstView::MethodRef {
                                                                     func,
                                                                     ..
-                                                                }) if *func == rf
+                                                                }) if func == rf
                                                             ),
                                                             _ => false,
                                                         };
@@ -3247,8 +3247,8 @@ mod tests {
     use erek_analysis::module_link::ModuleLinkTable;
     use erek_ir::{
         CallKind, ClassData, ClassRole, Const, ConstId, Dialect, FrameAbi, FuncBuilder, FuncRole,
-        FunctionKind, InstId, LexEnvKind, Module, Op, Ty, TypedArrayTag, ValueDef, ValueId,
-        verify_module,
+        FunctionKind, InstId, LexEnvKind, Module, ObjectEntry, Op, Ty, TypedArrayTag, ValueDef,
+        ValueId, verify_module,
     };
 
     use super::{ExplicitLexEnvIndex, TaintProblem, func_disqualifies_local_env_scope};
@@ -3441,7 +3441,9 @@ mod tests {
         });
         let k_buf = module.sym.intern("typedBuf");
         let k_buf_cid = module.consts.intern(Const::String(k_buf));
-        let obj_wrapping_tarr_cid = module.consts.push_object(vec![k_buf_cid], vec![tarr_cid]);
+        let obj_wrapping_tarr_cid = module
+            .consts
+            .push_object([ObjectEntry::new(k_buf_cid, tarr_cid)]);
 
         let clean_scalars: Vec<ConstId> = (2_000..2_165u32)
             .map(|i| module.consts.intern(Const::Int32(i)))

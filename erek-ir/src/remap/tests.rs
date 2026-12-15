@@ -25,10 +25,10 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
     c_str.for_each_sym_mut(|s| *s = Sym::new(s.raw() + 10));
     assert_eq!(c_str, Const::String(Sym::new(12)));
 
-    let mut c_obj = Const::ObjectLiteral {
-        keys: vec![ConstId::new(1), ConstId::new(2)],
-        values: vec![ConstId::new(3), ConstId::new(4)],
-    };
+    let mut c_obj = Const::ObjectLiteral(vec![
+        ObjectEntry::new(ConstId::new(1), ConstId::new(3)),
+        ObjectEntry::new(ConstId::new(2), ConstId::new(4)),
+    ]);
     let mut seen_cids = Vec::new();
     c_obj.for_each_const_id(|c| seen_cids.push(c));
     assert_eq!(
@@ -40,13 +40,26 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
             ConstId::new(4)
         ]
     );
-    c_obj.for_each_const_id_mut(|c| *c = ConstId::new(c.raw() + 100));
+    let mut seen_mut_cids = Vec::new();
+    c_obj.for_each_const_id_mut(|c| {
+        seen_mut_cids.push(*c);
+        *c = ConstId::new(c.raw() + 100);
+    });
+    assert_eq!(
+        seen_mut_cids,
+        vec![
+            ConstId::new(1),
+            ConstId::new(2),
+            ConstId::new(3),
+            ConstId::new(4)
+        ]
+    );
     assert_eq!(
         c_obj,
-        Const::ObjectLiteral {
-            keys: vec![ConstId::new(101), ConstId::new(102)],
-            values: vec![ConstId::new(103), ConstId::new(104)],
-        }
+        Const::ObjectLiteral(vec![
+            ObjectEntry::new(ConstId::new(101), ConstId::new(103)),
+            ObjectEntry::new(ConstId::new(102), ConstId::new(104)),
+        ])
     );
 
     let mut c_mref = Const::method_ref_with_kind(FuncId::new(5), LitMethodKind::Getter);
@@ -431,7 +444,11 @@ fn fragment_remapper_shifts_function_and_module_record_arenas_and_verifies() {
         .map(|i| ConstId::new(i as u32 + const_off))
         .collect();
     for i in 0..base.consts.len() {
-        let mut c = base.consts.get(ConstId::new(i as u32)).unwrap().clone();
+        let mut c = base
+            .consts
+            .get(ConstId::new(i as u32))
+            .unwrap()
+            .to_owned_const();
         let mut cr = FragmentRemapper {
             sym_map: Some(&sym_map),
             const_map: Some(&const_map),
@@ -591,10 +608,10 @@ fn modules_structurally_eq_accepts_identical_and_pinpoints_mismatches() {
     let _ = m_const.consts.push(Const::number(0.0));
     let _ = m_const
         .consts
-        .push(a.consts.get(ConstId::new(1)).unwrap().clone());
+        .push_view(a.consts.get(ConstId::new(1)).unwrap());
     let _ = m_const
         .consts
-        .push(a.consts.get(ConstId::new(2)).unwrap().clone());
+        .push_view(a.consts.get(ConstId::new(2)).unwrap());
     assert!(
         modules_structurally_eq(&a, &m_const)
             .unwrap_err()

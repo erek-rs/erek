@@ -13,9 +13,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use erek_ir::{
-    BinOp, BlockId, CmpOp, Const, ConstId, Edge, EdgeKind, FuncId, InstId, LocalScope, Module, Op,
-    StaticBinOp, StaticCmpOp, StaticCmpTy, StaticScalarTy, StaticTy, StaticUnOp, SwitchData, Sym,
-    SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
+    BinOp, BlockId, CmpOp, Const, ConstId, ConstView, Edge, EdgeKind, FuncId, InstId, LocalScope,
+    Module, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticScalarTy, StaticTy, StaticUnOp,
+    SwitchData, Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
 };
 
 /// Canonical quiet `f64` `NaN` bit pattern (`+qNaN`, `#60`).
@@ -200,51 +200,41 @@ pub fn has_static_ty(module: &Module, inst_id: InstId) -> bool {
     static_operand
 }
 
-/// Whether `c` is a scalar [`Const`] legal inside [`Op::LoadConst`] per
-/// [`erek_ir::verify_module`].
+/// Whether `c` is a scalar [`ConstView`] legal inside [`Op::LoadConst`] per
+/// [`erek_ir::verify_module`] (delegates to [`ConstView::is_loadable_scalar`]).
 #[must_use]
 #[inline]
-pub const fn is_loadable_scalar_const(c: &Const) -> bool {
-    !matches!(
-        c,
-        Const::Accessor(_)
-            | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
-            | Const::LiteralBufferRef(_)
-            | Const::MethodRef { .. }
-    )
+pub const fn is_loadable_scalar_const(c: ConstView<'_>) -> bool {
+    c.is_loadable_scalar()
 }
 
-/// Whether `c` enters `Sccp`'s scalar constant lattice (`Const::Hole` and
+/// Whether `c` enters `Sccp`'s scalar constant lattice (`ConstView::Hole` and
 /// literal/metadata tags stay `Bottom` so TDZ holes and heap shapes are never
 /// replaced by scalar loads).
 #[must_use]
 #[inline]
-pub const fn is_sccp_lattice_const(c: &Const) -> bool {
+pub const fn is_sccp_lattice_const(c: ConstView<'_>) -> bool {
     matches!(
         c,
-        Const::Undefined
-            | Const::Null
-            | Const::Bool(_)
-            | Const::Int8(_)
-            | Const::Int32(_)
-            | Const::Float32(_)
-            | Const::Number(_)
-            | Const::Int64(_)
-            | Const::UInt64(_)
-            | Const::String(_)
-            | Const::BigInt(_)
+        ConstView::Undefined
+            | ConstView::Null
+            | ConstView::Bool(_)
+            | ConstView::Int8(_)
+            | ConstView::Int32(_)
+            | ConstView::Float32(_)
+            | ConstView::Number(_)
+            | ConstView::Int64(_)
+            | ConstView::UInt64(_)
+            | ConstView::String(_)
+            | ConstView::BigInt(_)
     )
 }
 
 /// Borrow a constant directly carried by `val` (`ValueDef::Const` or
-/// `Op::LoadConst`) without cloning composite literal buffers.
+/// `Op::LoadConst`) as a zero-allocation [`ConstView`].
 #[must_use]
 #[inline]
-pub fn const_ref_of_value(module: &Module, val: ValueId) -> Option<&Const> {
+pub fn const_ref_of_value(module: &Module, val: ValueId) -> Option<ConstView<'_>> {
     let cid: ConstId = match module.value(val)?.def {
         ValueDef::Const(c) => c,
         ValueDef::Inst(inst) => match &module.inst(inst)?.op {
@@ -260,7 +250,7 @@ pub fn const_ref_of_value(module: &Module, val: ValueId) -> Option<&Const> {
 /// `Op::LoadConst`).
 #[must_use]
 pub fn const_of_value(module: &Module, val: ValueId) -> Option<Const> {
-    const_ref_of_value(module, val).cloned()
+    const_ref_of_value(module, val).map(ConstView::to_owned_const)
 }
 
 /// ECMA-262 `ToNumber` over primitive scalar constants (`Number`, `Float32`,
@@ -269,15 +259,15 @@ pub fn const_of_value(module: &Module, val: ValueId) -> Option<Const> {
 /// Strings, BigInts, 64-bit static integers, TDZ holes, and literal buffers
 /// return `None`.
 #[must_use]
-pub fn const_to_number(c: &Const) -> Option<f64> {
+pub fn const_to_number(c: ConstView<'_>) -> Option<f64> {
     match c {
-        Const::Number(bits) => Some(f64::from_bits(*bits)),
-        Const::Float32(bits) => Some(f64::from(f32::from_bits(*bits))),
-        Const::Int8(v) => Some(f64::from(*v)),
-        Const::Int32(v) => Some(f64::from(*v as i32)),
-        Const::Bool(true) => Some(1.0),
-        Const::Bool(false) | Const::Null => Some(0.0),
-        Const::Undefined => Some(f64::from_bits(CANONICAL_NAN_BITS)),
+        ConstView::Number(bits) => Some(f64::from_bits(bits)),
+        ConstView::Float32(bits) => Some(f64::from(f32::from_bits(bits))),
+        ConstView::Int8(v) => Some(f64::from(v)),
+        ConstView::Int32(v) => Some(f64::from(v as i32)),
+        ConstView::Bool(true) => Some(1.0),
+        ConstView::Bool(false) | ConstView::Null => Some(0.0),
+        ConstView::Undefined => Some(f64::from_bits(CANONICAL_NAN_BITS)),
         _ => None,
     }
 }
@@ -329,7 +319,7 @@ fn normalize_decimal_bigint(s: &str) -> Option<(bool, &str)> {
     }
 }
 
-/// ECMA-262 §7.1.2 `ToBoolean` over [`Const`] entries:
+/// ECMA-262 §7.1.2 `ToBoolean` over [`ConstView`] entries:
 /// - `Bool(b)` -> `b`
 /// - `Null` / `Undefined` -> `false`
 /// - `Int8` / `Int32` / `Int64` / `UInt64` -> `!= 0`
@@ -339,35 +329,35 @@ fn normalize_decimal_bigint(s: &str) -> Option<(bool, &str)> {
 /// - Object / array / typed-array / method-closure shapes -> `true`
 /// - `Hole` and internal metadata tags -> `None`
 #[must_use]
-pub fn const_to_boolean(sym_table: &SymbolTable, c: &Const) -> Option<bool> {
+pub fn const_to_boolean(sym_table: &SymbolTable, c: ConstView<'_>) -> Option<bool> {
     match c {
-        Const::Bool(b) => Some(*b),
-        Const::Null | Const::Undefined => Some(false),
-        Const::Int8(v) => Some(*v != 0),
-        Const::Int32(v) => Some(*v != 0),
-        Const::Int64(v) => Some(*v != 0),
-        Const::UInt64(v) => Some(*v != 0),
-        Const::Float32(bits) => {
-            let n = f32::from_bits(*bits);
+        ConstView::Bool(b) => Some(b),
+        ConstView::Null | ConstView::Undefined => Some(false),
+        ConstView::Int8(v) => Some(v != 0),
+        ConstView::Int32(v) => Some(v != 0),
+        ConstView::Int64(v) => Some(v != 0),
+        ConstView::UInt64(v) => Some(v != 0),
+        ConstView::Float32(bits) => {
+            let n = f32::from_bits(bits);
             Some(n != 0.0 && !n.is_nan())
         }
-        Const::Number(bits) => {
-            let n = f64::from_bits(*bits);
+        ConstView::Number(bits) => {
+            let n = f64::from_bits(bits);
             Some(n != 0.0 && !n.is_nan())
         }
-        Const::String(sym) => sym_table.resolve(*sym).map(|s| !s.is_empty()),
-        Const::BigInt(sym) => sym_table.as_str(*sym).and_then(bigint_str_is_truthy),
-        Const::ArrayLiteral(_)
-        | Const::TypedArrayLiteral { .. }
-        | Const::ObjectLiteral { .. }
-        | Const::MethodRef { .. } => Some(true),
-        Const::Hole
-        | Const::Accessor(_)
-        | Const::MethodAffiliate(_)
-        | Const::BuiltinTypeIndex(_)
-        | Const::EtsImplements(_)
-        | Const::LitNull(_)
-        | Const::LiteralBufferRef(_) => None,
+        ConstView::String(sym) => sym_table.resolve(sym).map(|s| !s.is_empty()),
+        ConstView::BigInt(sym) => sym_table.as_str(sym).and_then(bigint_str_is_truthy),
+        ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_)
+        | ConstView::MethodRef { .. } => Some(true),
+        ConstView::Hole
+        | ConstView::Accessor(_)
+        | ConstView::MethodAffiliate(_)
+        | ConstView::BuiltinTypeIndex(_)
+        | ConstView::EtsImplements(_)
+        | ConstView::LitNull(_)
+        | ConstView::LiteralBufferRef(_) => None,
     }
 }
 
@@ -387,10 +377,10 @@ pub fn value_known_truthy_alloc(module: &Module, val: ValueId) -> bool {
                 return matches!(
                     module.consts.get(cid),
                     Some(
-                        Const::ArrayLiteral(_)
-                            | Const::TypedArrayLiteral { .. }
-                            | Const::ObjectLiteral { .. }
-                            | Const::MethodRef { .. }
+                        ConstView::ArrayLiteral(_)
+                            | ConstView::TypedArrayLiteral { .. }
+                            | ConstView::ObjectLiteral(_)
+                            | ConstView::MethodRef { .. }
                     )
                 );
             }
@@ -432,7 +422,7 @@ pub fn value_known_truthy_alloc(module: &Module, val: ValueId) -> bool {
 pub fn eval_truthiness(
     module: &Module,
     operand: ValueId,
-    known_const: Option<&Const>,
+    known_const: Option<ConstView<'_>>,
 ) -> Option<bool> {
     if let Some(Ty::Static(st)) = module.value(operand).map(|v| &v.ty) {
         return match st {
@@ -445,11 +435,11 @@ pub fn eval_truthiness(
             | StaticTy::U32
             | StaticTy::I64
             | StaticTy::U64 => match known_const? {
-                Const::Bool(b) => Some(*b),
-                Const::Int8(v) => Some(*v != 0),
-                Const::Int32(v) => Some(*v != 0),
-                Const::Int64(v) => Some(*v != 0),
-                Const::UInt64(v) => Some(*v != 0),
+                ConstView::Bool(b) => Some(b),
+                ConstView::Int8(v) => Some(v != 0),
+                ConstView::Int32(v) => Some(v != 0),
+                ConstView::Int64(v) => Some(v != 0),
+                ConstView::UInt64(v) => Some(v != 0),
                 _ => None,
             },
             StaticTy::F32 | StaticTy::F64 | StaticTy::Reference(_) | StaticTy::Void => None,
@@ -470,7 +460,7 @@ pub fn eval_truthiness(
 /// honoring `-0.0` bit preservation (`N37`), canonical `NaN` bits (`#60`),
 /// `ecma_pow` (`**`, `ADR-19`), and `ToInt32`/`ToUint32` modular wrapping (`N42`).
 #[must_use]
-pub fn eval_binary_op(op: BinOp, lhs: &Const, rhs: &Const) -> Option<Const> {
+pub fn eval_binary_op(op: BinOp, lhs: ConstView<'_>, rhs: ConstView<'_>) -> Option<Const> {
     let a = const_to_number(lhs)?;
     let b = const_to_number(rhs)?;
     let res = match op {
@@ -500,17 +490,17 @@ enum JsPrimVal {
     BigInt(Sym),
 }
 
-fn classify_js_prim(sym_table: &SymbolTable, c: &Const) -> Option<JsPrimVal> {
+fn classify_js_prim(sym_table: &SymbolTable, c: ConstView<'_>) -> Option<JsPrimVal> {
     match c {
-        Const::Undefined => Some(JsPrimVal::Undefined),
-        Const::Null => Some(JsPrimVal::Null),
-        Const::Bool(b) => Some(JsPrimVal::Bool(*b)),
-        Const::Number(bits) => Some(JsPrimVal::Number(f64::from_bits(*bits))),
-        Const::Float32(bits) => Some(JsPrimVal::Number(f64::from(f32::from_bits(*bits)))),
-        Const::Int8(v) => Some(JsPrimVal::Number(f64::from(*v))),
-        Const::Int32(v) => Some(JsPrimVal::Number(f64::from(*v as i32))),
-        Const::String(s) if sym_table.resolve(*s).is_some() => Some(JsPrimVal::String(*s)),
-        Const::BigInt(s) if sym_table.as_str(*s).is_some() => Some(JsPrimVal::BigInt(*s)),
+        ConstView::Undefined => Some(JsPrimVal::Undefined),
+        ConstView::Null => Some(JsPrimVal::Null),
+        ConstView::Bool(b) => Some(JsPrimVal::Bool(b)),
+        ConstView::Number(bits) => Some(JsPrimVal::Number(f64::from_bits(bits))),
+        ConstView::Float32(bits) => Some(JsPrimVal::Number(f64::from(f32::from_bits(bits)))),
+        ConstView::Int8(v) => Some(JsPrimVal::Number(f64::from(v))),
+        ConstView::Int32(v) => Some(JsPrimVal::Number(f64::from(v as i32))),
+        ConstView::String(s) if sym_table.resolve(s).is_some() => Some(JsPrimVal::String(s)),
+        ConstView::BigInt(s) if sym_table.as_str(s).is_some() => Some(JsPrimVal::BigInt(s)),
         _ => None,
     }
 }
@@ -524,7 +514,11 @@ fn strings_equal(sym_table: &SymbolTable, a: Sym, b: Sym) -> Option<bool> {
 
 /// ECMA-262 §7.2.16 `IsStrictlyEqual(lhs, rhs)` (`N40`, `#107`).
 #[must_use]
-pub fn eval_strict_eq(sym_table: &SymbolTable, lhs: &Const, rhs: &Const) -> Option<bool> {
+pub fn eval_strict_eq(
+    sym_table: &SymbolTable,
+    lhs: ConstView<'_>,
+    rhs: ConstView<'_>,
+) -> Option<bool> {
     let va = classify_js_prim(sym_table, lhs)?;
     let vb = classify_js_prim(sym_table, rhs)?;
     match (va, vb) {
@@ -555,21 +549,25 @@ pub fn eval_strict_eq(sym_table: &SymbolTable, lhs: &Const, rhs: &Const) -> Opti
 pub fn eval_compare_op(
     sym_table: &SymbolTable,
     op: CmpOp,
-    lhs: &Const,
-    rhs: &Const,
+    lhs: ConstView<'_>,
+    rhs: ConstView<'_>,
 ) -> Option<Const> {
     match op {
         CmpOp::StrictEq => eval_strict_eq(sym_table, lhs, rhs).map(Const::Bool),
         CmpOp::StrictNotEq => eval_strict_eq(sym_table, lhs, rhs).map(|eq| Const::Bool(!eq)),
         CmpOp::Eq | CmpOp::NotEq => {
             // N38(iii) / N41: never ToNumber-coerce nullish operands in loose `==` / `!=`.
-            if matches!(lhs, Const::Null | Const::Undefined | Const::LitNull(_))
-                || matches!(rhs, Const::Null | Const::Undefined | Const::LitNull(_))
-            {
+            if matches!(
+                lhs,
+                ConstView::Null | ConstView::Undefined | ConstView::LitNull(_)
+            ) || matches!(
+                rhs,
+                ConstView::Null | ConstView::Undefined | ConstView::LitNull(_)
+            ) {
                 return None;
             }
-            if let (Const::String(sa), Const::String(sb)) = (lhs, rhs) {
-                let eq = strings_equal(sym_table, *sa, *sb)?;
+            if let (ConstView::String(sa), ConstView::String(sb)) = (lhs, rhs) {
+                let eq = strings_equal(sym_table, sa, sb)?;
                 return Some(Const::Bool(if op == CmpOp::Eq { eq } else { !eq }));
             }
             let a = const_to_number(lhs)?;
@@ -587,21 +585,21 @@ pub fn eval_compare_op(
 /// ArkCompiler raw `jeqz` predicate (`#61` `R3-X1`): `true` iff `false` or
 /// numeric `±0` (`NaN`, nullish, strings, bigints, and objects are `false`).
 #[must_use]
-pub fn eval_jump_eqz(c: &Const) -> Option<bool> {
+pub fn eval_jump_eqz(c: ConstView<'_>) -> Option<bool> {
     match c {
-        Const::Bool(b) => Some(!*b),
-        Const::Int8(v) => Some(*v == 0),
-        Const::Int32(v) => Some(*v == 0),
-        Const::Float32(bits) => Some(f32::from_bits(*bits) == 0.0),
-        Const::Number(bits) => Some(f64::from_bits(*bits) == 0.0),
-        Const::Null
-        | Const::Undefined
-        | Const::String(_)
-        | Const::BigInt(_)
-        | Const::ArrayLiteral(_)
-        | Const::TypedArrayLiteral { .. }
-        | Const::ObjectLiteral { .. }
-        | Const::MethodRef { .. } => Some(false),
+        ConstView::Bool(b) => Some(!b),
+        ConstView::Int8(v) => Some(v == 0),
+        ConstView::Int32(v) => Some(v == 0),
+        ConstView::Float32(bits) => Some(f32::from_bits(bits) == 0.0),
+        ConstView::Number(bits) => Some(f64::from_bits(bits) == 0.0),
+        ConstView::Null
+        | ConstView::Undefined
+        | ConstView::String(_)
+        | ConstView::BigInt(_)
+        | ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_)
+        | ConstView::MethodRef { .. } => Some(false),
         _ => None,
     }
 }
@@ -610,21 +608,21 @@ pub fn eval_jump_eqz(c: &Const) -> Option<bool> {
 /// numeric `!= 0` (**`true` for `NaN`**; nullish, strings, bigints, and objects
 /// are `false`).
 #[must_use]
-pub fn eval_jump_nez(c: &Const) -> Option<bool> {
+pub fn eval_jump_nez(c: ConstView<'_>) -> Option<bool> {
     match c {
-        Const::Bool(b) => Some(*b),
-        Const::Int8(v) => Some(*v != 0),
-        Const::Int32(v) => Some(*v != 0),
-        Const::Float32(bits) => Some(f32::from_bits(*bits) != 0.0),
-        Const::Number(bits) => Some(f64::from_bits(*bits) != 0.0),
-        Const::Null
-        | Const::Undefined
-        | Const::String(_)
-        | Const::BigInt(_)
-        | Const::ArrayLiteral(_)
-        | Const::TypedArrayLiteral { .. }
-        | Const::ObjectLiteral { .. }
-        | Const::MethodRef { .. } => Some(false),
+        ConstView::Bool(b) => Some(b),
+        ConstView::Int8(v) => Some(v != 0),
+        ConstView::Int32(v) => Some(v != 0),
+        ConstView::Float32(bits) => Some(f32::from_bits(bits) != 0.0),
+        ConstView::Number(bits) => Some(f64::from_bits(bits) != 0.0),
+        ConstView::Null
+        | ConstView::Undefined
+        | ConstView::String(_)
+        | ConstView::BigInt(_)
+        | ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_)
+        | ConstView::MethodRef { .. } => Some(false),
         _ => None,
     }
 }
@@ -636,7 +634,7 @@ pub fn eval_unary_op(
     module: &Module,
     op: UnOp,
     operand: ValueId,
-    known_const: Option<&Const>,
+    known_const: Option<ConstView<'_>>,
 ) -> Option<Const> {
     match op {
         UnOp::Minus => {
@@ -673,7 +671,7 @@ pub fn eval_unary_op(
             }
         }
         UnOp::ToPropertyKey => match known_const? {
-            Const::String(sym) if module.sym.resolve(*sym).is_some() => Some(Const::String(*sym)),
+            ConstView::String(sym) if module.sym.resolve(sym).is_some() => Some(Const::String(sym)),
             _ => None,
         },
         UnOp::Void => {
@@ -692,67 +690,67 @@ pub fn eval_unary_op(
 // ─── Fixed-Width Static ArkTS 1.2 (`static_core`) Evaluators (`#137`) ────────
 
 #[inline]
-const fn const_to_static_u1(c: &Const) -> Option<bool> {
+const fn const_to_static_u1(c: ConstView<'_>) -> Option<bool> {
     match c {
-        Const::Bool(b) => Some(*b),
-        Const::Int32(0) | Const::Int8(0) => Some(false),
-        Const::Int32(1) | Const::Int8(1) => Some(true),
+        ConstView::Bool(b) => Some(b),
+        ConstView::Int32(0) | ConstView::Int8(0) => Some(false),
+        ConstView::Int32(1) | ConstView::Int8(1) => Some(true),
         _ => None,
     }
 }
 
 #[inline]
-const fn const_to_static_bits32(c: &Const) -> Option<u32> {
+const fn const_to_static_bits32(c: ConstView<'_>) -> Option<u32> {
     match c {
-        Const::Int32(bits) => Some(*bits),
-        Const::Int8(v) => Some(*v as u32),
-        Const::Bool(b) => Some(*b as u32),
+        ConstView::Int32(bits) => Some(bits),
+        ConstView::Int8(v) => Some(v as u32),
+        ConstView::Bool(b) => Some(b as u32),
         _ => None,
     }
 }
 
 #[inline]
-const fn const_to_static_bits64(c: &Const) -> Option<u64> {
+const fn const_to_static_bits64(c: ConstView<'_>) -> Option<u64> {
     match c {
-        Const::Int64(v) => Some(*v as u64),
-        Const::UInt64(v) => Some(*v),
+        ConstView::Int64(v) => Some(v as u64),
+        ConstView::UInt64(v) => Some(v),
         _ => None,
     }
 }
 
 #[inline]
-const fn const_to_static_shift64_rhs(c: &Const) -> Option<u32> {
+const fn const_to_static_shift64_rhs(c: ConstView<'_>) -> Option<u32> {
     match c {
-        Const::Int64(v) => Some((*v as u32) & 0x3f),
-        Const::UInt64(v) => Some((*v as u32) & 0x3f),
-        Const::Int32(v) => Some((((*v as i32) as i64) as u32) & 0x3f),
-        Const::Int8(v) => Some((*v as u32) & 0x3f),
-        Const::Bool(b) => Some(*b as u32),
+        ConstView::Int64(v) => Some((v as u32) & 0x3f),
+        ConstView::UInt64(v) => Some((v as u32) & 0x3f),
+        ConstView::Int32(v) => Some((((v as i32) as i64) as u32) & 0x3f),
+        ConstView::Int8(v) => Some((v as u32) & 0x3f),
+        ConstView::Bool(b) => Some(b as u32),
         _ => None,
     }
 }
 
 #[inline]
-const fn const_to_static_f32_bits(c: &Const) -> Option<u32> {
+const fn const_to_static_f32_bits(c: ConstView<'_>) -> Option<u32> {
     match c {
-        Const::Float32(bits) => Some(*bits),
+        ConstView::Float32(bits) => Some(bits),
         _ => None,
     }
 }
 
 #[inline]
-const fn const_to_static_f64_bits(c: &Const) -> Option<u64> {
+const fn const_to_static_f64_bits(c: ConstView<'_>) -> Option<u64> {
     match c {
-        Const::Number(bits) => Some(*bits),
+        ConstView::Number(bits) => Some(bits),
         _ => None,
     }
 }
 
-/// Extract an integer [`Const`] of static scalar width `ty` into a 64-bit
+/// Extract an integer [`ConstView`] of static scalar width `ty` into a 64-bit
 /// two's-complement representation (sign-extended for `I8`/`I16`/`I32`/`I64`,
 /// zero-extended for `U1`/`U8`/`U16`/`U32`/`U64`).
 #[inline]
-const fn const_to_static_int_u64(ty: StaticScalarTy, c: &Const) -> Option<u64> {
+const fn const_to_static_int_u64(ty: StaticScalarTy, c: ConstView<'_>) -> Option<u64> {
     match ty {
         StaticScalarTy::U1 => match const_to_static_u1(c) {
             Some(b) => Some(b as u64),
@@ -944,7 +942,11 @@ const fn f64_bits_to_i64_saturating(bits: u64) -> i64 {
 
 /// Evaluate an [`Op::StaticUnary`] over a constant input (`#137`).
 #[must_use]
-pub fn eval_static_unary_op(op: StaticUnOp, ty: StaticScalarTy, src: &Const) -> Option<Const> {
+pub fn eval_static_unary_op(
+    op: StaticUnOp,
+    ty: StaticScalarTy,
+    src: ConstView<'_>,
+) -> Option<Const> {
     match op {
         StaticUnOp::Neg => match ty {
             StaticScalarTy::I8
@@ -1006,8 +1008,8 @@ pub fn eval_static_unary_op(op: StaticUnOp, ty: StaticScalarTy, src: &Const) -> 
 pub fn eval_static_binary_op(
     op: StaticBinOp,
     ty: StaticScalarTy,
-    lhs: &Const,
-    rhs: &Const,
+    lhs: ConstView<'_>,
+    rhs: ConstView<'_>,
 ) -> Option<Const> {
     match ty {
         StaticScalarTy::I32 | StaticScalarTy::U32 => {
@@ -1161,9 +1163,13 @@ pub fn eval_static_binary_op(
 }
 
 /// Whether `val` (via `known_const` or bounded `Op::Mov` chains) is provably
-/// static `null` (`Const::Null`).
-fn value_known_static_null(module: &Module, val: ValueId, known_const: Option<&Const>) -> bool {
-    if matches!(known_const, Some(Const::Null)) {
+/// static `null` (`ConstView::Null`).
+fn value_known_static_null(
+    module: &Module,
+    val: ValueId,
+    known_const: Option<ConstView<'_>>,
+) -> bool {
+    if matches!(known_const, Some(ConstView::Null)) {
         return true;
     }
     let mut cur = val;
@@ -1173,7 +1179,7 @@ fn value_known_static_null(module: &Module, val: ValueId, known_const: Option<&C
             return false;
         };
         match v.def {
-            ValueDef::Const(cid) => return matches!(module.consts.get(cid), Some(Const::Null)),
+            ValueDef::Const(cid) => return matches!(module.consts.get(cid), Some(ConstView::Null)),
             ValueDef::Inst(iid) => {
                 let Some(inst) = module.inst(iid) else {
                     return false;
@@ -1186,7 +1192,7 @@ fn value_known_static_null(module: &Module, val: ValueId, known_const: Option<&C
                         cur = *src;
                     }
                     Op::LoadConst(cid) => {
-                        return matches!(module.consts.get(*cid), Some(Const::Null));
+                        return matches!(module.consts.get(*cid), Some(ConstView::Null));
                     }
                     _ => return false,
                 }
@@ -1198,10 +1204,14 @@ fn value_known_static_null(module: &Module, val: ValueId, known_const: Option<&C
 }
 
 /// Whether `val` (via `known_const` or bounded `Op::Mov` chains) is provably a
-/// non-null static reference (`Const::String`, `Op::NewObject`, `Op::NewArray`,
+/// non-null static reference (`ConstView::String`, `Op::NewObject`, `Op::NewArray`,
 /// `Op::LoadType`, `Op::AllocArray`).
-fn value_known_static_non_null(module: &Module, val: ValueId, known_const: Option<&Const>) -> bool {
-    if matches!(known_const, Some(Const::String(_))) {
+fn value_known_static_non_null(
+    module: &Module,
+    val: ValueId,
+    known_const: Option<ConstView<'_>>,
+) -> bool {
+    if matches!(known_const, Some(ConstView::String(_))) {
         return true;
     }
     let mut cur = val;
@@ -1212,7 +1222,7 @@ fn value_known_static_non_null(module: &Module, val: ValueId, known_const: Optio
         };
         match v.def {
             ValueDef::Const(cid) => {
-                return matches!(module.consts.get(cid), Some(Const::String(_)));
+                return matches!(module.consts.get(cid), Some(ConstView::String(_)));
             }
             ValueDef::Inst(iid) => {
                 let Some(inst) = module.inst(iid) else {
@@ -1226,7 +1236,7 @@ fn value_known_static_non_null(module: &Module, val: ValueId, known_const: Optio
                         cur = *src;
                     }
                     Op::LoadConst(cid) => {
-                        return matches!(module.consts.get(*cid), Some(Const::String(_)));
+                        return matches!(module.consts.get(*cid), Some(ConstView::String(_)));
                     }
                     Op::NewObject { .. }
                     | Op::NewArray { .. }
@@ -1248,9 +1258,9 @@ pub fn eval_static_compare_op(
     op: StaticCmpOp,
     ty: StaticCmpTy,
     lhs: ValueId,
-    lhs_c: Option<&Const>,
+    lhs_c: Option<ConstView<'_>>,
     rhs: ValueId,
-    rhs_c: Option<&Const>,
+    rhs_c: Option<ConstView<'_>>,
 ) -> Option<Const> {
     let res = match ty {
         StaticCmpTy::I32 => {
@@ -1355,7 +1365,11 @@ pub fn eval_static_compare_op(
 /// narrow-integer conversions with bit-exact sticky-bit `RNE` int-to-float
 /// rounding and `static_core` saturating float-to-int clamping.
 #[must_use]
-pub fn eval_static_cast_op(from: StaticScalarTy, to: StaticScalarTy, src: &Const) -> Option<Const> {
+pub fn eval_static_cast_op(
+    from: StaticScalarTy,
+    to: StaticScalarTy,
+    src: ConstView<'_>,
+) -> Option<Const> {
     if from.is_integer() && to.is_integer() {
         let bits = const_to_static_int_u64(from, src)?;
         return static_int_u64_to_const(to, bits);
@@ -1436,9 +1450,9 @@ pub fn eval_static_cast_op(from: StaticScalarTy, to: StaticScalarTy, src: &Const
 pub fn eval_ets_is_null_value(
     module: &Module,
     val: ValueId,
-    known_const: Option<&Const>,
+    known_const: Option<ConstView<'_>>,
 ) -> Option<Const> {
-    if matches!(known_const, Some(Const::Null | Const::String(_))) {
+    if matches!(known_const, Some(ConstView::Null | ConstView::String(_))) {
         return Some(Const::Bool(false));
     }
     let mut cur = val;
@@ -1447,8 +1461,11 @@ pub fn eval_ets_is_null_value(
         let v = module.value(cur)?;
         match v.def {
             ValueDef::Const(cid) => {
-                return matches!(module.consts.get(cid), Some(Const::Null | Const::String(_)))
-                    .then_some(Const::Bool(false));
+                return matches!(
+                    module.consts.get(cid),
+                    Some(ConstView::Null | ConstView::String(_))
+                )
+                .then_some(Const::Bool(false));
             }
             ValueDef::Inst(iid) => {
                 let inst = module.inst(iid)?;
@@ -1463,7 +1480,7 @@ pub fn eval_ets_is_null_value(
                     Op::LoadConst(cid) => {
                         return matches!(
                             module.consts.get(*cid),
-                            Some(Const::Null | Const::String(_))
+                            Some(ConstView::Null | ConstView::String(_))
                         )
                         .then_some(Const::Bool(false));
                     }
@@ -1513,7 +1530,11 @@ pub(crate) enum SwitchEval {
 /// Evaluate `data` ([`Op::Switch`]) against a constant discriminant `disc_const`
 /// using ECMA-262 `===` ([`eval_strict_eq`]) in case declaration order (`#107`).
 #[must_use]
-pub(crate) fn eval_switch(module: &Module, disc_const: &Const, data: &SwitchData) -> SwitchEval {
+pub(crate) fn eval_switch(
+    module: &Module,
+    disc_const: ConstView<'_>,
+    data: &SwitchData,
+) -> SwitchEval {
     for (idx, &(case_cid, target_bb)) in data.cases.iter().enumerate() {
         let Some(case_c) = module.consts.get(case_cid) else {
             return SwitchEval::UnknownFrom(idx);
@@ -1777,65 +1798,71 @@ mod tests {
         let neg_zero_big = sym.intern("-0");
         let nz_big = sym.intern("123456789012345678901234567890");
 
-        assert_eq!(const_to_boolean(&sym, &Const::Bool(true)), Some(true));
-        assert_eq!(const_to_boolean(&sym, &Const::Bool(false)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::Null), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::Undefined), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::Hole), None);
+        assert_eq!(const_to_boolean(&sym, ConstView::Bool(true)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::Bool(false)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Null), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Undefined), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Hole), None);
 
-        assert_eq!(const_to_boolean(&sym, &Const::Int8(0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::Int8(1)), Some(true));
-        assert_eq!(const_to_boolean(&sym, &Const::Int32(0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::Int32(42)), Some(true));
-        assert_eq!(const_to_boolean(&sym, &Const::Int64(0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::Int64(-1)), Some(true));
-        assert_eq!(const_to_boolean(&sym, &Const::UInt64(0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::UInt64(9)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int8(0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int8(1)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int32(0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int32(42)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int64(0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int64(-1)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::UInt64(0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::UInt64(9)), Some(true));
 
-        assert_eq!(const_to_boolean(&sym, &Const::float32(0.0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::float32(-0.0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::float32(0.0)), Some(false));
         assert_eq!(
-            const_to_boolean(&sym, &Const::float32(f32::NAN)),
-            Some(false)
-        );
-        assert_eq!(const_to_boolean(&sym, &Const::float32(1.5)), Some(true));
-
-        assert_eq!(const_to_boolean(&sym, &Const::number(0.0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::number(-0.0)), Some(false));
-        assert_eq!(
-            const_to_boolean(&sym, &Const::number(f64::NAN)),
-            Some(false)
-        );
-        assert_eq!(const_to_boolean(&sym, &Const::number(-2.5)), Some(true));
-
-        assert_eq!(const_to_boolean(&sym, &Const::String(empty)), Some(false));
-        assert_eq!(const_to_boolean(&sym, &Const::String(nonempty)), Some(true));
-        assert_eq!(
-            const_to_boolean(&sym, &Const::BigInt(zero_big)),
+            const_to_boolean(&sym, ConstView::float32(-0.0)),
             Some(false)
         );
         assert_eq!(
-            const_to_boolean(&sym, &Const::BigInt(neg_zero_big)),
+            const_to_boolean(&sym, ConstView::float32(f32::NAN)),
             Some(false)
         );
-        assert_eq!(const_to_boolean(&sym, &Const::BigInt(nz_big)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::float32(1.5)), Some(true));
+
+        assert_eq!(const_to_boolean(&sym, ConstView::number(0.0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::number(-0.0)), Some(false));
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::number(f64::NAN)),
+            Some(false)
+        );
+        assert_eq!(const_to_boolean(&sym, ConstView::number(-2.5)), Some(true));
 
         assert_eq!(
-            const_to_boolean(&sym, &Const::ArrayLiteral(Vec::new())),
+            const_to_boolean(&sym, ConstView::String(empty)),
+            Some(false)
+        );
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::String(nonempty)),
             Some(true)
         );
         assert_eq!(
-            const_to_boolean(
-                &sym,
-                &Const::ObjectLiteral {
-                    keys: Vec::new(),
-                    values: Vec::new()
-                }
-            ),
+            const_to_boolean(&sym, ConstView::BigInt(zero_big)),
+            Some(false)
+        );
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::BigInt(neg_zero_big)),
+            Some(false)
+        );
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::BigInt(nz_big)),
+            Some(true)
+        );
+
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::ArrayLiteral(&[])),
             Some(true)
         );
         assert_eq!(
-            const_to_boolean(&sym, &Const::method_ref(FuncId::new(0))),
+            const_to_boolean(&sym, ConstView::ObjectLiteral(&[])),
+            Some(true)
+        );
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::method_ref(FuncId::new(0))),
             Some(true)
         );
     }
@@ -1859,15 +1886,15 @@ mod tests {
             default_dest: b_def,
         };
         assert_eq!(
-            eval_switch(&module, &Const::number(-0.0), &data),
+            eval_switch(&module, ConstView::number(-0.0), &data),
             SwitchEval::Resolved(b0)
         );
         assert_eq!(
-            eval_switch(&module, &Const::number(f64::NAN), &data),
+            eval_switch(&module, ConstView::number(f64::NAN), &data),
             SwitchEval::Resolved(b_def)
         );
         assert_eq!(
-            eval_switch(&module, &Const::Int32(2), &data),
+            eval_switch(&module, ConstView::Int32(2), &data),
             SwitchEval::Resolved(b2)
         );
 
@@ -1878,12 +1905,12 @@ mod tests {
         };
         // Match before `Const::Hole` resolves immediately.
         assert_eq!(
-            eval_switch(&module, &Const::number(0.0), &data_with_hole),
+            eval_switch(&module, ConstView::number(0.0), &data_with_hole),
             SwitchEval::Resolved(b0)
         );
         // `Const::Hole` reached before any match yields `UnknownFrom(1)`.
         assert_eq!(
-            eval_switch(&module, &Const::number(2.0), &data_with_hole),
+            eval_switch(&module, ConstView::number(2.0), &data_with_hole),
             SwitchEval::UnknownFrom(1)
         );
     }
@@ -1891,46 +1918,52 @@ mod tests {
     #[test]
     fn static_unary_and_binary_evaluators_preserve_width_overflow_nan_and_zero_div_trap() {
         let i32_c = |v: i32| Const::Int32(v as u32);
+        let i32_v = |v: i32| ConstView::Int32(v as u32);
         let u32_c = Const::Int32;
+        let u32_v = ConstView::Int32;
 
         // Unary Neg / BitNot / FNeg
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I32, &i32_c(42)),
+            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I32, i32_v(42)),
             Some(i32_c(-42))
         );
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I32, &i32_c(i32::MIN)),
+            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I32, i32_v(i32::MIN)),
             Some(i32_c(i32::MIN))
         );
         assert_eq!(
             eval_static_unary_op(
                 StaticUnOp::Neg,
                 StaticScalarTy::I64,
-                &Const::Int64(i64::MIN)
+                ConstView::Int64(i64::MIN)
             ),
             Some(Const::Int64(i64::MIN))
         );
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I8, &i32_c(5)),
+            eval_static_unary_op(StaticUnOp::Neg, StaticScalarTy::I8, i32_v(5)),
             Some(i32_c(-5))
         );
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U8, &Const::Int8(0)),
+            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U8, ConstView::Int8(0)),
             Some(u32_c(255))
         );
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::I32, &i32_c(0)),
+            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::I32, i32_v(0)),
             Some(i32_c(-1))
         );
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U64, &Const::UInt64(0)),
+            eval_static_unary_op(
+                StaticUnOp::BitNot,
+                StaticScalarTy::U64,
+                ConstView::UInt64(0)
+            ),
             Some(Const::Int64(-1))
         );
         assert_eq!(
             eval_static_unary_op(
                 StaticUnOp::FNeg,
                 StaticScalarTy::F32,
-                &Const::Float32(0.0f32.to_bits())
+                ConstView::Float32(0.0f32.to_bits())
             ),
             Some(Const::Float32((-0.0f32).to_bits()))
         );
@@ -1938,7 +1971,7 @@ mod tests {
             eval_static_unary_op(
                 StaticUnOp::FNeg,
                 StaticScalarTy::F32,
-                &Const::Float32(0xffc0_0042)
+                ConstView::Float32(0xffc0_0042)
             ),
             Some(Const::Float32(CANONICAL_NAN_F32_BITS))
         );
@@ -1946,7 +1979,7 @@ mod tests {
             eval_static_unary_op(
                 StaticUnOp::FNeg,
                 StaticScalarTy::F64,
-                &Const::Number(0.0f64.to_bits())
+                ConstView::Number(0.0f64.to_bits())
             ),
             Some(Const::Number((-0.0f64).to_bits()))
         );
@@ -1954,7 +1987,7 @@ mod tests {
             eval_static_unary_op(
                 StaticUnOp::FNeg,
                 StaticScalarTy::F64,
-                &Const::Number(0xfff8_0000_0000_0099)
+                ConstView::Number(0xfff8_0000_0000_0099)
             ),
             Some(Const::Number(CANONICAL_NAN_BITS))
         );
@@ -1967,23 +2000,28 @@ mod tests {
             StaticBinOp::URem,
         ] {
             assert_eq!(
-                eval_static_binary_op(op, StaticScalarTy::I32, &i32_c(17), &i32_c(0)),
+                eval_static_binary_op(op, StaticScalarTy::I32, i32_v(17), i32_v(0)),
                 None
             );
             assert_eq!(
-                eval_static_binary_op(op, StaticScalarTy::U32, &u32_c(17), &u32_c(0)),
+                eval_static_binary_op(op, StaticScalarTy::U32, u32_v(17), u32_v(0)),
                 None
             );
             assert_eq!(
-                eval_static_binary_op(op, StaticScalarTy::I64, &Const::Int64(17), &Const::Int64(0)),
+                eval_static_binary_op(
+                    op,
+                    StaticScalarTy::I64,
+                    ConstView::Int64(17),
+                    ConstView::Int64(0)
+                ),
                 None
             );
             assert_eq!(
                 eval_static_binary_op(
                     op,
                     StaticScalarTy::U64,
-                    &Const::UInt64(17),
-                    &Const::UInt64(0)
+                    ConstView::UInt64(17),
+                    ConstView::UInt64(0)
                 ),
                 None
             );
@@ -1992,8 +2030,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Div,
                 StaticScalarTy::I32,
-                &i32_c(i32::MIN),
-                &i32_c(-1)
+                i32_v(i32::MIN),
+                i32_v(-1)
             ),
             Some(i32_c(i32::MIN))
         );
@@ -2001,8 +2039,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Rem,
                 StaticScalarTy::I32,
-                &i32_c(i32::MIN),
-                &i32_c(-1)
+                i32_v(i32::MIN),
+                i32_v(-1)
             ),
             Some(i32_c(0))
         );
@@ -2010,8 +2048,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Div,
                 StaticScalarTy::I64,
-                &Const::Int64(i64::MIN),
-                &Const::Int64(-1)
+                ConstView::Int64(i64::MIN),
+                ConstView::Int64(-1)
             ),
             Some(Const::Int64(i64::MIN))
         );
@@ -2019,19 +2057,19 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Rem,
                 StaticScalarTy::I64,
-                &Const::Int64(i64::MIN),
-                &Const::Int64(-1)
+                ConstView::Int64(i64::MIN),
+                ConstView::Int64(-1)
             ),
             Some(Const::Int64(0))
         );
 
-        // Unsigned 64-bit UDiv/URem accepting Const::Int64(-1) as u64::MAX
+        // Unsigned 64-bit UDiv/URem accepting ConstView::Int64(-1) as u64::MAX
         assert_eq!(
             eval_static_binary_op(
                 StaticBinOp::UDiv,
                 StaticScalarTy::U64,
-                &Const::Int64(-1),
-                &Const::Int64(10)
+                ConstView::Int64(-1),
+                ConstView::Int64(10)
             ),
             Some(Const::Int64((u64::MAX / 10) as i64))
         );
@@ -2039,23 +2077,23 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::URem,
                 StaticScalarTy::U64,
-                &Const::Int64(-1),
-                &Const::Int64(10)
+                ConstView::Int64(-1),
+                ConstView::Int64(10)
             ),
             Some(Const::Int64((u64::MAX % 10) as i64))
         );
 
         // Shift count masking (& 0x1f / & 0x3f) & Shr vs Ashr
         assert_eq!(
-            eval_static_binary_op(StaticBinOp::Shl, StaticScalarTy::I32, &i32_c(1), &i32_c(33)),
+            eval_static_binary_op(StaticBinOp::Shl, StaticScalarTy::I32, i32_v(1), i32_v(33)),
             Some(i32_c(2))
         );
         assert_eq!(
             eval_static_binary_op(
                 StaticBinOp::Shr,
                 StaticScalarTy::U32,
-                &u32_c(0x8000_0000),
-                &i32_c(33)
+                u32_v(0x8000_0000),
+                i32_v(33)
             ),
             Some(u32_c(0x4000_0000))
         );
@@ -2063,8 +2101,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Ashr,
                 StaticScalarTy::I32,
-                &i32_c(i32::MIN),
-                &i32_c(-1)
+                i32_v(i32::MIN),
+                i32_v(-1)
             ),
             Some(i32_c(-1))
         );
@@ -2072,8 +2110,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Shl,
                 StaticScalarTy::I64,
-                &Const::Int64(1),
-                &Const::Int64(65)
+                ConstView::Int64(1),
+                ConstView::Int64(65)
             ),
             Some(Const::Int64(2))
         );
@@ -2081,8 +2119,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Shr,
                 StaticScalarTy::U64,
-                &Const::Int64(i64::MIN),
-                &Const::Int64(65)
+                ConstView::Int64(i64::MIN),
+                ConstView::Int64(65)
             ),
             Some(Const::Int64(1i64 << 62))
         );
@@ -2090,8 +2128,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Ashr,
                 StaticScalarTy::I64,
-                &Const::Int64(i64::MIN),
-                &Const::Int64(-1)
+                ConstView::Int64(i64::MIN),
+                ConstView::Int64(-1)
             ),
             Some(Const::Int64(-1))
         );
@@ -2101,8 +2139,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Cmp,
                 StaticScalarTy::I64,
-                &Const::Int64(-1),
-                &Const::Int64(1)
+                ConstView::Int64(-1),
+                ConstView::Int64(1)
             ),
             Some(i32_c(-1))
         );
@@ -2110,8 +2148,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::UCmp,
                 StaticScalarTy::U64,
-                &Const::Int64(-1),
-                &Const::Int64(1)
+                ConstView::Int64(-1),
+                ConstView::Int64(1)
             ),
             Some(i32_c(1))
         );
@@ -2119,8 +2157,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::FCmpl,
                 StaticScalarTy::F32,
-                &Const::float32(f32::NAN),
-                &Const::float32(0.0)
+                ConstView::float32(f32::NAN),
+                ConstView::float32(0.0)
             ),
             Some(i32_c(-1))
         );
@@ -2128,8 +2166,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::FCmpg,
                 StaticScalarTy::F32,
-                &Const::float32(f32::NAN),
-                &Const::float32(0.0)
+                ConstView::float32(f32::NAN),
+                ConstView::float32(0.0)
             ),
             Some(i32_c(1))
         );
@@ -2137,8 +2175,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::FCmpl,
                 StaticScalarTy::F32,
-                &Const::float32(0.0),
-                &Const::float32(-0.0)
+                ConstView::float32(0.0),
+                ConstView::float32(-0.0)
             ),
             Some(i32_c(0))
         );
@@ -2146,8 +2184,8 @@ mod tests {
             eval_static_binary_op(
                 StaticBinOp::Rem,
                 StaticScalarTy::F32,
-                &Const::float32(-2.0),
-                &Const::float32(2.0)
+                ConstView::float32(-2.0),
+                ConstView::float32(2.0)
             ),
             Some(Const::Float32((-0.0f32).to_bits()))
         );
@@ -2166,7 +2204,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::U64,
                 StaticScalarTy::F32,
-                &Const::UInt64(sticky_u64)
+                ConstView::UInt64(sticky_u64)
             ),
             Some(Const::Float32(0x5f00_0001))
         );
@@ -2175,7 +2213,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::U64,
                 StaticScalarTy::F32,
-                &Const::UInt64((1u64 << 63) + (1u64 << 39))
+                ConstView::UInt64((1u64 << 63) + (1u64 << 39))
             ),
             Some(Const::Float32(0x5f00_0000))
         );
@@ -2183,12 +2221,16 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::U64,
                 StaticScalarTy::F32,
-                &Const::UInt64((1u64 << 63) + (3u64 << 39))
+                ConstView::UInt64((1u64 << 63) + (3u64 << 39))
             ),
             Some(Const::Float32(0x5f00_0002))
         );
         assert_eq!(
-            eval_static_cast_op(StaticScalarTy::U64, StaticScalarTy::F64, &Const::Int64(-1)),
+            eval_static_cast_op(
+                StaticScalarTy::U64,
+                StaticScalarTy::F64,
+                ConstView::Int64(-1)
+            ),
             Some(Const::number(18_446_744_073_709_551_616.0))
         );
 
@@ -2197,7 +2239,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F64,
                 StaticScalarTy::I32,
-                &Const::number(2_147_483_648.0)
+                ConstView::number(2_147_483_648.0)
             ),
             Some(i32_c(i32::MAX))
         );
@@ -2205,7 +2247,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F32,
                 StaticScalarTy::I32,
-                &Const::float32(2_147_483_648.0)
+                ConstView::float32(2_147_483_648.0)
             ),
             Some(i32_c(i32::MAX))
         );
@@ -2213,7 +2255,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F64,
                 StaticScalarTy::U32,
-                &Const::number(4_294_967_296.0)
+                ConstView::number(4_294_967_296.0)
             ),
             Some(Const::Int32(u32::MAX))
         );
@@ -2221,7 +2263,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F64,
                 StaticScalarTy::I64,
-                &Const::number(9_223_372_036_854_775_808.0)
+                ConstView::number(9_223_372_036_854_775_808.0)
             ),
             Some(Const::Int64(i64::MAX))
         );
@@ -2229,7 +2271,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F32,
                 StaticScalarTy::I64,
-                &Const::float32(9_223_372_036_854_775_808.0)
+                ConstView::float32(9_223_372_036_854_775_808.0)
             ),
             Some(Const::Int64(i64::MAX))
         );
@@ -2237,7 +2279,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F64,
                 StaticScalarTy::U64,
-                &Const::number(18_446_744_073_709_551_616.0)
+                ConstView::number(18_446_744_073_709_551_616.0)
             ),
             Some(Const::Int64(u64::MAX as i64))
         );
@@ -2245,7 +2287,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F64,
                 StaticScalarTy::U64,
-                &Const::number(-0.75)
+                ConstView::number(-0.75)
             ),
             Some(Const::Int64(0))
         );
@@ -2253,7 +2295,7 @@ mod tests {
             eval_static_cast_op(
                 StaticScalarTy::F64,
                 StaticScalarTy::I64,
-                &Const::number(f64::NAN)
+                ConstView::number(f64::NAN)
             ),
             Some(Const::Int64(0))
         );
@@ -2282,17 +2324,71 @@ mod tests {
             ty: Ty::Static(StaticTy::I32),
         });
         assert_eq!(
-            eval_truthiness(&m, v_ref, Some(&Const::String(sym_s))),
+            eval_truthiness(&m, v_ref, Some(ConstView::String(sym_s))),
             None
         );
-        assert_eq!(eval_truthiness(&m, v_f64, Some(&Const::number(1.0))), None);
         assert_eq!(
-            eval_truthiness(&m, v_i32, Some(&Const::Int32(0))),
+            eval_truthiness(&m, v_f64, Some(ConstView::number(1.0))),
+            None
+        );
+        assert_eq!(
+            eval_truthiness(&m, v_i32, Some(ConstView::Int32(0))),
             Some(false)
         );
         assert_eq!(
-            eval_truthiness(&m, v_i32, Some(&Const::Int32(9))),
+            eval_truthiness(&m, v_i32, Some(ConstView::Int32(9))),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn const_ref_of_value_and_lattice_predicates_operate_on_const_view() {
+        use erek_ir::{Block, Inst, ObjectEntry, Value};
+
+        let mut m = Module::new();
+        let k_sym = m.sym.intern("k");
+        let k_cid = m.consts.intern(Const::String(k_sym));
+        let v_cid = m.consts.intern(Const::number(42.0));
+        let entry = ObjectEntry::new(k_cid, v_cid);
+        let obj_cid = m.consts.push_object([entry]);
+
+        let bb = BlockId::new(0);
+        m.blocks.push(Block::default());
+        let iid = InstId::new(0);
+        let load_val = ValueId::new(0);
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.insts.push(Inst {
+            op: Op::LoadConst(v_cid),
+            result: Some(load_val),
+            block: bb,
+            loc: None,
+        });
+        m.blocks[0].insts.push(iid);
+
+        let obj_val = ValueId::new(1);
+        m.values.push(Value {
+            def: ValueDef::Const(obj_cid),
+            ty: Ty::Any,
+        });
+
+        assert_eq!(
+            const_ref_of_value(&m, load_val),
+            Some(ConstView::number(42.0))
+        );
+        assert_eq!(const_of_value(&m, load_val), Some(Const::number(42.0)));
+        assert!(is_sccp_lattice_const(ConstView::number(42.0)));
+        assert!(is_loadable_scalar_const(ConstView::number(42.0)));
+
+        let obj_view = const_ref_of_value(&m, obj_val).expect("pooled ObjectLiteral view");
+        assert_eq!(obj_view, ConstView::ObjectLiteral(&[entry]));
+        assert!(!is_sccp_lattice_const(obj_view));
+        assert!(!is_loadable_scalar_const(obj_view));
+        assert_eq!(
+            const_of_value(&m, obj_val),
+            Some(Const::ObjectLiteral(vec![entry]))
         );
     }
 }

@@ -479,10 +479,7 @@ fn polymorphic_this_filter_stays_sound_on_unknown_monkey_patch_dyn_store_and_cus
     let s_unknown_src = m.sym.intern("unknownReceiver");
     let s_dyn_key = m.sym.intern("dynamicKey");
     let c_undef = m.consts.intern(Const::Undefined);
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // Case 1: `Obj::Unknown` receiver reaching `dispatchRun(x)` must propagate `has_unknown` into `SubA#run`'s `this`.
     let (sub_a_ctor, a_cb, a_cp) = add_cls_fn(&mut m, cid, "SubA", FunctionKind::Constructor, 0);
@@ -1137,10 +1134,7 @@ fn closed_dispatch_closes_abstract_template_method_on_sdk_base_while_keeping_sdk
     let s_init_data = m.sym.intern("initData");
     let s_get_mgr = m.sym.intern("getTimelineDataSourceManagerInstance");
     let s_on_create = m.sym.intern("onCreate");
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     set_class_es_module(
         &mut m,
@@ -1451,10 +1445,7 @@ fn per_obj_loc_this_filter_isolates_siblings_despite_plain_obj_store_and_rearms_
     let s_on_active = m.sym.intern("onActive");
     let s_load_data = m.sym.intern("loadData");
     let s_tag = m.sym.intern("tag");
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (base_ctor, bc_b, bc_p) = add_cls_fn(&mut m, cid, "Base", FunctionKind::Constructor, 0);
     emit_void(
@@ -1739,10 +1730,7 @@ fn untracked_helper_prototype_mutation_stays_sound_while_keeping_clean_siblings_
     let s_on_active = m.sym.intern("onActive");
     let s_load_data = m.sym.intern("loadData");
     let s_tag = m.sym.intern("tag");
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (base_ctor, bc_b, bc_p) = add_cls_fn(&mut m, cid, "Base", FunctionKind::Constructor, 0);
     emit_void(

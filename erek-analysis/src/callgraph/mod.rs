@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use erek_ir::{CallKind, Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
+use erek_ir::{CallKind, ConstView, FuncId, InstId, Module, Op, ValueDef, ValueId};
 
 use crate::dataflow::alias::Rung1AliasOracle;
 use crate::dataflow::ifds::CallGraphOracle;
@@ -612,9 +612,9 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
 
     for (vi, v) in module.values.iter().enumerate() {
         if let ValueDef::Const(cid) = v.def
-            && let Some(Const::MethodRef { func, .. }) = module.consts.get(cid)
+            && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
         {
-            val_funcs[vi].insert(*func);
+            val_funcs[vi].insert(func);
             q.push_back(ValueId::new(vi as u32));
         }
     }
@@ -663,10 +663,10 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
                         }
                     }
                     Op::LoadConst(cid) => {
-                        if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid)
+                        if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*cid)
                             && let Some(r) = inst.result
                             && let Some(s) = val_funcs.get_mut(r.index())
-                            && s.insert(*func)
+                            && s.insert(func)
                         {
                             q.push_back(r);
                         }
@@ -827,7 +827,7 @@ impl CallGraphOracle for CallGraph {
 /// Trace a callee value backward to function bodies.
 ///
 /// The trace walks: `Mov` (through), `Phi` (union of incoming values),
-/// `LoadConst` of a [`Const::MethodRef`], `AllocClosure` → its
+/// `LoadConst` of a [`ConstView::MethodRef`], `AllocClosure` → its
 /// `DefineFunc` operand, `DefineFunc` → its body (T4), `CreateGenerator`
 /// → its closure, and `LoadFunction` → the containing function
 /// (self-recursion). Everything else (parameters, globals, property
@@ -915,8 +915,8 @@ fn trace(
         match v.def {
             ValueDef::Param(_) | ValueDef::ExceptionParam(_) => complete = false,
             ValueDef::Const(c) => match module.consts.get(c) {
-                Some(Const::MethodRef { func: f, .. }) => {
-                    funcs.insert(*f);
+                Some(ConstView::MethodRef { func: f, .. }) => {
+                    funcs.insert(f);
                 }
                 _ => complete = false,
             },
@@ -925,8 +925,8 @@ fn trace(
                 Some(Op::LoadConst(c)) => match module.consts.get(*c) {
                     // A pooled method reference is a function value (class
                     // member buffers use the same constant kind).
-                    Some(Const::MethodRef { func: f, .. }) => {
-                        funcs.insert(*f);
+                    Some(ConstView::MethodRef { func: f, .. }) => {
+                        funcs.insert(f);
                     }
                     _ => complete = false,
                 },

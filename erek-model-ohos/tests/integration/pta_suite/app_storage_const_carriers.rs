@@ -101,14 +101,10 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
     let c_theme_val = m.consts.intern(Const::String(s_theme_val));
     let c_direct_val = m.consts.intern(Const::String(s_direct_val));
     let c_screen_mgr_val = m.consts.intern(Const::String(s_screen_mgr_val));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
-    let c_obj_consts_shape = m.consts.intern(Const::ObjectLiteral {
-        keys: vec![c_theme_prop],
-        values: vec![c_theme_val],
-    });
+    let c_empty_obj = m.consts.intern_object([]);
+    let c_obj_consts_shape = m
+        .consts
+        .intern_object([erek_ir::ObjectEntry::new(c_theme_prop, c_theme_val)]);
     let empty_members = build_class_members_const(&mut m, &[]);
 
     // Record 0 `func_main_0`: define & export `Constants`, `ObjConsts`, `DIRECT_EXPORT_KEY`.

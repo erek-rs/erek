@@ -70,7 +70,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
-use erek_ir::{BlockId, Const, ConstId, FuncId, InstId, Module, Op, ValueDef, ValueId};
+use erek_ir::{BlockId, ConstId, ConstView, FuncId, InstId, Module, Op, ValueDef, ValueId};
 
 use super::heap::{
     AliasOracle, AllocSiteSet, SingletonSiteClassifier, SiteInfo, is_keyed_alloc,
@@ -172,23 +172,23 @@ fn is_non_object_const(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
         Some(
-            Const::Undefined
-                | Const::Hole
-                | Const::Null
-                | Const::LitNull(_)
-                | Const::Bool(_)
-                | Const::Int8(_)
-                | Const::Int32(_)
-                | Const::Float32(_)
-                | Const::Number(_)
-                | Const::Int64(_)
-                | Const::UInt64(_)
-                | Const::String(_)
-                | Const::BigInt(_)
-                | Const::Accessor(_)
-                | Const::MethodAffiliate(_)
-                | Const::BuiltinTypeIndex(_)
-                | Const::EtsImplements(_)
+            ConstView::Undefined
+                | ConstView::Hole
+                | ConstView::Null
+                | ConstView::LitNull(_)
+                | ConstView::Bool(_)
+                | ConstView::Int8(_)
+                | ConstView::Int32(_)
+                | ConstView::Float32(_)
+                | ConstView::Number(_)
+                | ConstView::Int64(_)
+                | ConstView::UInt64(_)
+                | ConstView::String(_)
+                | ConstView::BigInt(_)
+                | ConstView::Accessor(_)
+                | ConstView::MethodAffiliate(_)
+                | ConstView::BuiltinTypeIndex(_)
+                | ConstView::EtsImplements(_)
         )
     )
 }

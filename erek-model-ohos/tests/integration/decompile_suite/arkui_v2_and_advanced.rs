@@ -4147,7 +4147,7 @@ fn common_wrapper_pop_unwraps_single_child_and_preserves_siblings() {
         let vpu = try_global(&mut m, b, "ViewPU");
         let s_ren = m.sym.intern("initialRender");
         let items = [Const::String(s_ren), Const::method_ref(f_render)].map(|c| m.consts.intern(c));
-        let members = m.consts.push_array(items.to_vec());
+        let members = m.consts.push_array(items);
         let cls_v = emit_val(
             &mut m,
             b,
@@ -4437,7 +4437,7 @@ fn gesture_animation_statestyles_and_zero_arg_foreach_recovery() {
             Const::method_ref(f_handle_tap),
         ]
         .map(|c| m.consts.intern(c));
-        let members = m.consts.push_array(items.to_vec());
+        let members = m.consts.push_array(items);
         let cls_v = emit_val(
             &mut m,
             b,
@@ -4740,7 +4740,7 @@ fn field_decorator_precedence_observed_v2_conditional_ctor_and_v1_plain_dunder()
         // Define & decorate `V1Card`
         let v1_items =
             [Const::String(s_ren), Const::method_ref(f_v1_render)].map(|c| m.consts.intern(c));
-        let v1_members = m.consts.push_array(v1_items.to_vec());
+        let v1_members = m.consts.push_array(v1_items);
         let v1_cls = emit_val(
             &mut m,
             b,
@@ -4778,7 +4778,7 @@ fn field_decorator_precedence_observed_v2_conditional_ctor_and_v1_plain_dunder()
         // Define & decorate `V2Card`
         let v2_items =
             [Const::String(s_ren), Const::method_ref(f_v2_render)].map(|c| m.consts.intern(c));
-        let v2_members = m.consts.push_array(v2_items.to_vec());
+        let v2_members = m.consts.push_array(v2_items);
         let v2_cls = emit_val(
             &mut m,
             b,
@@ -5918,7 +5918,7 @@ fn v1_plain_ob_field_multi_child_common_wrapper_and_view_child_helper_isolation(
 
         let s_ren = m.sym.intern("initialRender");
         let items = [Const::String(s_ren), Const::method_ref(f_render)].map(|c| m.consts.intern(c));
-        let page_members = m.consts.push_array(items.to_vec());
+        let page_members = m.consts.push_array(items);
         let page_cls = emit_val(
             &mut m,
             b,

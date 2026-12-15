@@ -496,7 +496,7 @@ fn t07_closures_and_classes() {
             value: cl,
         },
     );
-    let members = m.consts.push_object(vec![], vec![]);
+    let members = m.consts.push_object([]);
     let cls = emit(
         &mut m,
         b,
@@ -508,7 +508,7 @@ fn t07_closures_and_classes() {
             count: 0,
         })),
     );
-    let members2 = m.consts.push_object(vec![], vec![]);
+    let members2 = m.consts.push_object([]);
     let _send = emit(
         &mut m,
         b,

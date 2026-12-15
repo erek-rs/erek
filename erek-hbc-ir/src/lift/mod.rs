@@ -95,7 +95,7 @@ pub fn lift_hbc_with_options(file: &HbcFile, options: LiftOptions) -> Result<Mod
     let mut module = Module::new();
     module.dialect = Dialect::DynamicEcma;
 
-    let base = SharedModuleBase::build(file, &mut module);
+    let base = SharedModuleBase::build(file, &mut module)?;
     let prescan = prescan_module(
         file,
         &base.str_to_sym,
@@ -124,17 +124,25 @@ pub fn lift_hbc_with_options(file: &HbcFile, options: LiftOptions) -> Result<Mod
                     }
                     let insn_hint = file.functions[fi].instructions.len();
                     let mut par_backend = ParBackend::new(&base, base_sym, base_consts, insn_hint);
-                    match lift_function(
+                    let res = lift_function(
                         file,
                         fi,
                         &prescan,
                         &mut par_backend,
                         options.retain_tail_capacity,
-                    ) {
+                    );
+                    if par_backend.const_overflow {
+                        min_err_idx.fetch_min(fi, Ordering::Relaxed);
+                        return Err(LiftError::ArenaOverflow {
+                            context: "ConstPool capacity overflow",
+                        });
+                    }
+                    match res {
                         Ok(fd) => Ok(FuncFragment {
                             fd,
                             arenas: par_backend.arenas,
                             events: par_backend.events,
+                            const_overflow: par_backend.const_overflow,
                         }),
                         Err(err) => {
                             min_err_idx.fetch_min(fi, Ordering::Relaxed);
@@ -152,21 +160,26 @@ pub fn lift_hbc_with_options(file: &HbcFile, options: LiftOptions) -> Result<Mod
         replay_and_merge_fragments(&mut module, base_sym_len, base_const_len, fragments)?;
     } else {
         module.functions.reserve(fn_count);
+        let mut seq_backend = SeqBackend {
+            base: &base,
+            module: &mut module,
+            const_overflow: false,
+        };
         for fi in 0..fn_count {
-            let fd = {
-                let mut seq_backend = SeqBackend {
-                    base: &base,
-                    module: &mut module,
-                };
-                lift_function(
-                    file,
-                    fi,
-                    &prescan,
-                    &mut seq_backend,
-                    options.retain_tail_capacity,
-                )?
-            };
-            module.functions.push(fd);
+            let res = lift_function(
+                file,
+                fi,
+                &prescan,
+                &mut seq_backend,
+                options.retain_tail_capacity,
+            );
+            if seq_backend.const_overflow {
+                return Err(LiftError::ArenaOverflow {
+                    context: "ConstPool capacity overflow",
+                });
+            }
+            let fd = res?;
+            seq_backend.module.functions.push(fd);
         }
     }
 
@@ -175,7 +188,7 @@ pub fn lift_hbc_with_options(file: &HbcFile, options: LiftOptions) -> Result<Mod
         &base,
         prescan.helpers,
         options.retain_tail_capacity,
-    );
+    )?;
 
     // Populate `ClassData::methods` in deterministic `FuncId` order (`N20`).
     for (fi, fd) in module.functions.iter().enumerate() {

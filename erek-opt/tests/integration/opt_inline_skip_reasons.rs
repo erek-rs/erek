@@ -10,8 +10,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    AnnValue, BlockId, CallKind, ClassId, Const, DefineClassData, Edge, EdgeKind, EnvBase,
-    FrameAbi, FuncId, FunctionKind, Module, Op, ValueId,
+    AnnValue, BlockId, CallKind, ClassId, Const, ConstView, DefineClassData, Edge, EdgeKind,
+    EnvBase, FrameAbi, FuncId, FunctionKind, Module, Op, ValueId,
 };
 use erek_opt::inline::{InlineReport, SkipReason, inline_module};
 
@@ -490,10 +490,7 @@ fn nested_class_roots_walk() {
     {
         let mut b = V2Builder::new(&mut module, g_ok);
         let _p = b.create_param();
-        let members = b.konst(Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        });
+        let members = b.konst(Const::ObjectLiteral(vec![]));
         b.emit_val(Op::DefineClass(Box::new(DefineClassData {
             ctor: ctor_ok,
             heritage: None,
@@ -515,10 +512,7 @@ fn nested_class_roots_walk() {
     {
         let mut b = V2Builder::new(&mut module, g_bad);
         let _p = b.create_param();
-        let members = b.konst(Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        });
+        let members = b.konst(Const::ObjectLiteral(vec![]));
         b.emit_val(Op::DefineClass(Box::new(DefineClassData {
             ctor: ctor_bad,
             heritage: None,
@@ -784,7 +778,7 @@ fn newtarget_and_loadfunction_are_bound() {
                     panic!("frame ops must be bound at the splice: {i:?}")
                 }
                 Op::LoadConst(c) => {
-                    if matches!(module.consts.get(*c), Some(Const::Undefined)) {
+                    if matches!(module.consts.get(*c), Some(ConstView::Undefined)) {
                         saw_loadconst_undef = true;
                     }
                 }
@@ -1042,10 +1036,7 @@ fn nested_walk_descends_into_class_ctors() {
     set_call_type(&mut module, ctor, 0);
     {
         let mut b = V2Builder::new(&mut module, ctor);
-        let members = b.konst(Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        });
+        let members = b.konst(Const::ObjectLiteral(vec![]));
         // The ctor's body defines a class: the walk descends into
         // deep_ctor (env-clean) through the class edge.
         b.emit_val(Op::DefineClass(Box::new(DefineClassData {
@@ -1062,10 +1053,7 @@ fn nested_walk_descends_into_class_ctors() {
     {
         let mut b = V2Builder::new(&mut module, g);
         let _p = b.create_param();
-        let members = b.konst(Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        });
+        let members = b.konst(Const::ObjectLiteral(vec![]));
         b.emit_val(Op::DefineClass(Box::new(DefineClassData {
             ctor,
             heritage: None,

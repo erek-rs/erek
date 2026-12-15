@@ -54,7 +54,7 @@ fn folded_const(module: &Module, inst: InstId, ctx: &str) -> Const {
             .consts
             .get(*cid)
             .unwrap_or_else(|| panic!("{ctx}: folded const id must resolve"))
-            .clone(),
+            .to_owned_const(),
         other => panic!("{ctx}: expected LoadConst fold, got {other:?}"),
     }
 }

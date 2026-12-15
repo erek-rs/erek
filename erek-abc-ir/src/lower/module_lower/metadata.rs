@@ -14,7 +14,7 @@ use erek_abc::{
     SourceLang as FileSourceLang, StringId, StringPool, Type,
 };
 use erek_ir::{
-    AnnValue, ClassData, ClassId, Const, ExportDecl, FieldData, FuncId,
+    AnnValue, ClassData, ClassId, ConstView, ExportDecl, FieldData, FuncId,
     FunctionKind as IrFunctionKind, ImportDecl, Modifiers, Module, ModuleRequest,
     SourceLang as IrSourceLang, StaticTy, Sym, Ty,
 };
@@ -219,14 +219,14 @@ pub(super) fn build_field_shell(
 ) -> Field {
     let field_type = ty_to_file(&fdata.ty, class_desc_sids);
     let initial_value = match fdata.initial_value.and_then(|cid| module.consts.get(cid)) {
-        Some(Const::Bool(b)) => Some(FieldValue::I32(i32::from(*b))),
-        Some(Const::Int8(n)) => Some(FieldValue::I32(i32::from(*n))),
-        Some(Const::Int32(n)) => Some(FieldValue::I32(*n as i32)),
-        Some(Const::Float32(bits)) => Some(FieldValue::F32(f32::from_bits(*bits))),
-        Some(Const::Int64(n)) => Some(FieldValue::I64(*n)),
-        Some(Const::UInt64(n)) => Some(FieldValue::I64(*n as i64)),
-        Some(Const::Number(bits)) => {
-            let v = f64::from_bits(*bits);
+        Some(ConstView::Bool(b)) => Some(FieldValue::I32(i32::from(b))),
+        Some(ConstView::Int8(n)) => Some(FieldValue::I32(i32::from(n))),
+        Some(ConstView::Int32(n)) => Some(FieldValue::I32(n as i32)),
+        Some(ConstView::Float32(bits)) => Some(FieldValue::F32(f32::from_bits(bits))),
+        Some(ConstView::Int64(n)) => Some(FieldValue::I64(n)),
+        Some(ConstView::UInt64(n)) => Some(FieldValue::I64(n as i64)),
+        Some(ConstView::Number(bits)) => {
+            let v = f64::from_bits(bits);
             match field_type {
                 Type::F32 => Some(FieldValue::F32(v as f32)),
                 Type::F64 => Some(FieldValue::F64(v)),
@@ -234,7 +234,7 @@ pub(super) fn build_field_shell(
                 _ => Some(FieldValue::I32(v as i32)),
             }
         }
-        Some(Const::String(sym)) => intern_sym(&module.sym, strings, *sym).map(|sid| {
+        Some(ConstView::String(sym)) => intern_sym(&module.sym, strings, sym).map(|sid| {
             if module.sym.as_str(fdata.name) == Some(JSON_FILE_CONTENT_FIELD) {
                 FieldValue::JsonFileContent {
                     source_offset: 0,
@@ -308,45 +308,43 @@ fn ann_value_to_file(
     strings: &mut StringPool,
 ) -> Option<AnnotationValue> {
     match val {
-        AnnValue::Const(cid) => {
-            match module.consts.get(*cid)? {
-                Const::Bool(b) => Some(AnnotationValue::Bool(*b)),
-                Const::Int8(n) => Some(AnnotationValue::U8(*n)),
-                Const::Int32(n) => Some(AnnotationValue::U32(*n)),
-                Const::Float32(bits) => Some(AnnotationValue::F32(f32::from_bits(*bits))),
-                Const::Int64(n) => Some(AnnotationValue::I64(*n)),
-                Const::UInt64(n) => Some(AnnotationValue::U64(*n)),
-                Const::Number(bits) => {
-                    let v = f64::from_bits(*bits);
-                    if *bits != (-0.0f64).to_bits()
-                        && v.is_finite()
-                        && v >= 0.0
-                        && v <= f64::from(u32::MAX)
-                        && (v as u32 as f64).to_bits() == *bits
-                    {
-                        Some(AnnotationValue::U32(v as u32))
-                    } else {
-                        Some(AnnotationValue::F64(v))
-                    }
+        AnnValue::Const(cid) => match module.consts.get(*cid)? {
+            ConstView::Bool(b) => Some(AnnotationValue::Bool(b)),
+            ConstView::Int8(n) => Some(AnnotationValue::U8(n)),
+            ConstView::Int32(n) => Some(AnnotationValue::U32(n)),
+            ConstView::Float32(bits) => Some(AnnotationValue::F32(f32::from_bits(bits))),
+            ConstView::Int64(n) => Some(AnnotationValue::I64(n)),
+            ConstView::UInt64(n) => Some(AnnotationValue::U64(n)),
+            ConstView::Number(bits) => {
+                let v = f64::from_bits(bits);
+                if bits != (-0.0f64).to_bits()
+                    && v.is_finite()
+                    && v >= 0.0
+                    && v <= f64::from(u32::MAX)
+                    && (v as u32 as f64).to_bits() == bits
+                {
+                    Some(AnnotationValue::U32(v as u32))
+                } else {
+                    Some(AnnotationValue::F64(v))
                 }
-                Const::String(sym) | Const::BigInt(sym) => Some(AnnotationValue::String(
-                    intern_sym(&module.sym, strings, *sym)?,
-                )),
-                Const::MethodRef { func, .. } => {
-                    let fdata = module.func(*func)?;
-                    let name = intern_sym(&module.sym, strings, fdata.name)?;
-                    let method = func_to_method_idx.get(func.index()).copied();
-                    Some(AnnotationValue::Method {
-                        name,
-                        method,
-                        offset: 0,
-                    })
-                }
-                Const::Null => Some(AnnotationValue::StringNullptr),
-                Const::Undefined => Some(AnnotationValue::Void),
-                _ => None,
             }
-        }
+            ConstView::String(sym) | ConstView::BigInt(sym) => Some(AnnotationValue::String(
+                intern_sym(&module.sym, strings, sym)?,
+            )),
+            ConstView::MethodRef { func, .. } => {
+                let fdata = module.func(func)?;
+                let name = intern_sym(&module.sym, strings, fdata.name)?;
+                let method = func_to_method_idx.get(func.index()).copied();
+                Some(AnnotationValue::Method {
+                    name,
+                    method,
+                    offset: 0,
+                })
+            }
+            ConstView::Null => Some(AnnotationValue::StringNullptr),
+            ConstView::Undefined => Some(AnnotationValue::Void),
+            _ => None,
+        },
         AnnValue::Class(cid) => Some(AnnotationValue::Record(*class_desc_sids.get(cid.index())?)),
         AnnValue::Field(cid, fid) => {
             let fdata = module.classes.get(cid.index())?.fields.get(fid.index())?;

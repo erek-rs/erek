@@ -13,8 +13,8 @@ use erek_hbc::isa::{BigIntId, StringId};
 use erek_hbc::{HbcFile, HbcString, SldValue};
 use erek_ir::ssa_build::{IrArenas, LocalArenas};
 use erek_ir::{
-    BlockId, ClassId, Const, ConstId, ConstPool, FuncId, FunctionData, IdRemapper, InstId, Module,
-    ModuleRecordId, Sym, SymbolTable, ValueDef, ValueId,
+    BlockId, ClassId, Const, ConstId, ConstPool, ConstView, FuncId, FunctionData, IdRemapper,
+    InstId, Module, ModuleRecordId, ObjectEntry, Sym, SymbolTable, ValueDef, ValueId,
 };
 
 use crate::lift::error::LiftError;
@@ -196,37 +196,54 @@ pub(crate) struct CommonConsts {
 }
 
 impl CommonConsts {
-    pub fn intern_all(sym: &mut SymbolTable, consts: &mut ConstPool, wk: &WellKnownSyms) -> Self {
-        let undefined = consts.intern(Const::Undefined);
-        let hole = consts.intern(Const::Hole);
-        let null = consts.intern(Const::Null);
-        let bool_false = consts.intern(Const::Bool(false));
-        let bool_true = consts.intern(Const::Bool(true));
-        let int_zero = consts.intern(Const::Int32(0));
-        let int_one = consts.intern(Const::Int32(1));
-        let int_two = consts.intern(Const::Int32(2));
+    pub fn intern_all(
+        sym: &mut SymbolTable,
+        consts: &mut ConstPool,
+        wk: &WellKnownSyms,
+    ) -> Result<Self, LiftError> {
+        let ovf = |_| LiftError::ArenaOverflow {
+            context: "ConstPool capacity overflow",
+        };
+        let undefined = consts.try_intern(Const::Undefined).map_err(ovf)?;
+        let hole = consts.try_intern(Const::Hole).map_err(ovf)?;
+        let null = consts.try_intern(Const::Null).map_err(ovf)?;
+        let bool_false = consts.try_intern(Const::Bool(false)).map_err(ovf)?;
+        let bool_true = consts.try_intern(Const::Bool(true)).map_err(ovf)?;
+        let int_zero = consts.try_intern(Const::Int32(0)).map_err(ovf)?;
+        let int_one = consts.try_intern(Const::Int32(1)).map_err(ovf)?;
+        let int_two = consts.try_intern(Const::Int32(2)).map_err(ovf)?;
         let empty_sym = sym.intern("");
-        let empty_str = consts.intern(Const::String(empty_sym));
-        let empty_obj_shape = consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
-        let k_writable = consts.intern(Const::String(wk.writable));
-        let k_enumerable = consts.intern(Const::String(wk.enumerable));
-        let k_configurable = consts.intern(Const::String(wk.configurable));
-        let non_enum_desc_shape = consts.intern(Const::ObjectLiteral {
-            keys: vec![k_writable, k_enumerable, k_configurable],
-            values: vec![bool_true, bool_false, bool_true],
-        });
-        let frozen_proto_desc_shape = consts.intern(Const::ObjectLiteral {
-            keys: vec![k_writable, k_enumerable, k_configurable],
-            values: vec![bool_false, bool_false, bool_false],
-        });
-        let fn_name_desc_shape = consts.intern(Const::ObjectLiteral {
-            keys: vec![k_writable, k_enumerable, k_configurable],
-            values: vec![bool_false, bool_false, bool_true],
-        });
-        Self {
+        let empty_str = consts.try_intern(Const::String(empty_sym)).map_err(ovf)?;
+        let empty_obj_shape = consts.try_intern_object([]).map_err(ovf)?;
+        let k_writable = consts.try_intern(Const::String(wk.writable)).map_err(ovf)?;
+        let k_enumerable = consts
+            .try_intern(Const::String(wk.enumerable))
+            .map_err(ovf)?;
+        let k_configurable = consts
+            .try_intern(Const::String(wk.configurable))
+            .map_err(ovf)?;
+        let non_enum_desc_shape = consts
+            .try_intern_object([
+                ObjectEntry::new(k_writable, bool_true),
+                ObjectEntry::new(k_enumerable, bool_false),
+                ObjectEntry::new(k_configurable, bool_true),
+            ])
+            .map_err(ovf)?;
+        let frozen_proto_desc_shape = consts
+            .try_intern_object([
+                ObjectEntry::new(k_writable, bool_false),
+                ObjectEntry::new(k_enumerable, bool_false),
+                ObjectEntry::new(k_configurable, bool_false),
+            ])
+            .map_err(ovf)?;
+        let fn_name_desc_shape = consts
+            .try_intern_object([
+                ObjectEntry::new(k_writable, bool_false),
+                ObjectEntry::new(k_enumerable, bool_false),
+                ObjectEntry::new(k_configurable, bool_true),
+            ])
+            .map_err(ovf)?;
+        Ok(Self {
             undefined,
             hole,
             null,
@@ -240,7 +257,7 @@ impl CommonConsts {
             non_enum_desc_shape,
             frozen_proto_desc_shape,
             fn_name_desc_shape,
-        }
+        })
     }
 }
 
@@ -271,7 +288,7 @@ pub(crate) struct SharedModuleBase {
 }
 
 impl SharedModuleBase {
-    pub fn build(file: &HbcFile, module: &mut Module) -> Self {
+    pub fn build(file: &HbcFile, module: &mut Module) -> Result<Self, LiftError> {
         let mut str_to_sym = Vec::with_capacity(file.strings.len());
         for s in &file.strings {
             str_to_sym.push(intern_hbc_string(&mut module.sym, s));
@@ -287,7 +304,12 @@ impl SharedModuleBase {
         for bi in &file.bigints {
             let dec = bi.to_decimal_string();
             let bsym = module.sym.intern(&dec);
-            bigint_consts.push(module.consts.intern(Const::BigInt(bsym)));
+            let cid = module.consts.try_intern(Const::BigInt(bsym)).map_err(|_| {
+                LiftError::ArenaOverflow {
+                    context: "ConstPool capacity overflow",
+                }
+            })?;
+            bigint_consts.push(cid);
         }
         let mut source_text_arcs = HashMap::with_capacity(file.function_sources.len());
         for fs in &file.function_sources {
@@ -298,15 +320,15 @@ impl SharedModuleBase {
             }
         }
         let wk = WellKnownSyms::intern_all(&mut module.sym);
-        let common = CommonConsts::intern_all(&mut module.sym, &mut module.consts, &wk);
-        Self {
+        let common = CommonConsts::intern_all(&mut module.sym, &mut module.consts, &wk)?;
+        Ok(Self {
             str_to_sym,
             debug_filename_syms,
             bigint_consts,
             source_text_arcs,
             wk,
             common,
-        }
+        })
     }
 
     #[inline]
@@ -342,7 +364,7 @@ pub(crate) trait HbcLiftBackend {
 
     fn intern_str(&mut self, s: &str) -> Sym;
     fn intern_const(&mut self, c: Const) -> ConstId;
-    fn get_const(&self, id: ConstId) -> Option<&Const>;
+    fn get_const(&self, id: ConstId) -> Option<ConstView<'_>>;
 
     /// Convert a decoded [`SldValue`] into a pooled scalar [`ConstId`].
     fn intern_sld_value(&mut self, val: SldValue) -> Result<ConstId, LiftError> {
@@ -361,8 +383,8 @@ pub(crate) trait HbcLiftBackend {
         Ok(cid)
     }
 
-    /// Resolve the [`Const`] defining `val` (`ValueDef::Const` or `Op::LoadConst`).
-    fn const_of_value(&self, val: ValueId) -> Option<&Const> {
+    /// Resolve the [`ConstView`] defining `val` (`ValueDef::Const` or `Op::LoadConst`).
+    fn const_of_value(&self, val: ValueId) -> Option<ConstView<'_>> {
         let v = self.arenas().values().get(val.index())?;
         match v.def {
             ValueDef::Const(cid) => self.get_const(cid),
@@ -376,13 +398,13 @@ pub(crate) trait HbcLiftBackend {
 
     #[inline]
     fn is_const_undefined(&self, val: ValueId) -> bool {
-        matches!(self.const_of_value(val), Some(Const::Undefined))
+        matches!(self.const_of_value(val), Some(ConstView::Undefined))
     }
 
     #[inline]
     fn const_bool_of(&self, val: ValueId) -> Option<bool> {
         match self.const_of_value(val)? {
-            Const::Bool(b) => Some(*b),
+            ConstView::Bool(b) => Some(b),
             _ => None,
         }
     }
@@ -393,13 +415,13 @@ pub(crate) trait HbcLiftBackend {
 
     fn const_u32_of(&self, val: ValueId) -> Option<u32> {
         match self.const_of_value(val)? {
-            Const::Int32(raw) => {
-                let signed = *raw as i32;
+            ConstView::Int32(raw) => {
+                let signed = raw as i32;
                 u32::try_from(signed).ok()
             }
-            Const::Int8(b) => Some(u32::from(*b)),
-            Const::Number(bits) => {
-                let f = f64::from_bits(*bits);
+            ConstView::Int8(b) => Some(u32::from(b)),
+            ConstView::Number(bits) => {
+                let f = f64::from_bits(bits);
                 if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
                     Some(f as u32)
                 } else {
@@ -415,6 +437,7 @@ pub(crate) trait HbcLiftBackend {
 pub(crate) struct SeqBackend<'a> {
     pub base: &'a SharedModuleBase,
     pub module: &'a mut Module,
+    pub const_overflow: bool,
 }
 
 impl HbcLiftBackend for SeqBackend<'_> {
@@ -442,11 +465,17 @@ impl HbcLiftBackend for SeqBackend<'_> {
 
     #[inline]
     fn intern_const(&mut self, c: Const) -> ConstId {
-        self.module.consts.intern(c)
+        match self.module.consts.try_intern(c) {
+            Ok(cid) => cid,
+            Err(_) => {
+                self.const_overflow = true;
+                self.base.common.undefined
+            }
+        }
     }
 
     #[inline]
-    fn get_const(&self, id: ConstId) -> Option<&Const> {
+    fn get_const(&self, id: ConstId) -> Option<ConstView<'_>> {
         self.module.consts.get(id)
     }
 }
@@ -462,6 +491,7 @@ pub(crate) struct FuncFragment {
     pub fd: FunctionData,
     pub arenas: LocalArenas,
     pub events: Vec<FuncEvent>,
+    pub const_overflow: bool,
 }
 
 /// Worker-local [`HbcLiftBackend`] recording new symbols and constants.
@@ -469,8 +499,10 @@ pub(crate) struct ParBackend<'a> {
     base: &'a SharedModuleBase,
     base_sym: &'a SymbolTable,
     base_consts: &'a ConstPool,
+    base_const_len: usize,
     pub arenas: LocalArenas,
     pub events: Vec<FuncEvent>,
+    pub const_overflow: bool,
     local_str_to_sym: HashMap<String, Sym>,
     local_sym_count: u32,
     local_consts: Vec<Const>,
@@ -484,16 +516,28 @@ impl<'a> ParBackend<'a> {
         base_consts: &'a ConstPool,
         insn_hint: usize,
     ) -> Self {
+        Self::new_with_base_const_len(base, base_sym, base_consts, base_consts.len(), insn_hint)
+    }
+
+    fn new_with_base_const_len(
+        base: &'a SharedModuleBase,
+        base_sym: &'a SymbolTable,
+        base_consts: &'a ConstPool,
+        base_const_len: usize,
+        insn_hint: usize,
+    ) -> Self {
         Self {
             base,
             base_sym,
             base_consts,
+            base_const_len,
             arenas: LocalArenas::with_capacity(
                 if insn_hint > 0 { 4 } else { 1 },
                 insn_hint.saturating_add(4),
                 insn_hint.saturating_add(4),
             ),
             events: Vec::new(),
+            const_overflow: false,
             local_str_to_sym: HashMap::new(),
             local_sym_count: 0,
             local_consts: Vec::new(),
@@ -563,21 +607,28 @@ impl HbcLiftBackend for ParBackend<'_> {
         if let Some(&id) = self.local_const_dedup.get(&c) {
             return id;
         }
-        let id = ConstId::new(
-            (self.base_consts.len() as u32).wrapping_add(self.local_consts.len() as u32),
-        );
+        let Some(raw) = self
+            .base_const_len
+            .checked_add(self.local_consts.len())
+            .filter(|&raw| raw < u32::MAX as usize)
+        else {
+            self.const_overflow = true;
+            return self.base.common.undefined;
+        };
+        let id = ConstId::new(raw as u32);
         self.local_consts.push(c.clone());
         self.local_const_dedup.insert(c.clone(), id);
         self.events.push(FuncEvent::InternConst(c));
         id
     }
 
-    fn get_const(&self, id: ConstId) -> Option<&Const> {
-        let base_len = self.base_consts.len();
-        if id.index() < base_len {
+    fn get_const(&self, id: ConstId) -> Option<ConstView<'_>> {
+        if id.index() < self.base_const_len {
             self.base_consts.get(id)
         } else {
-            self.local_consts.get(id.index() - base_len)
+            self.local_consts
+                .get(id.index() - self.base_const_len)
+                .map(Const::as_view)
         }
     }
 }
@@ -648,6 +699,12 @@ pub(crate) fn replay_and_merge_fragments(
     base_const_len: usize,
     fragments: Vec<FuncFragment>,
 ) -> Result<(), LiftError> {
+    if fragments.iter().any(|f| f.const_overflow) {
+        return Err(LiftError::ArenaOverflow {
+            context: "ConstPool capacity overflow",
+        });
+    }
+
     let total_blocks: usize = fragments.iter().map(|f| f.arenas.blocks.len()).sum();
     let total_insts: usize = fragments.iter().map(|f| f.arenas.insts.len()).sum();
     let total_values: usize = fragments.iter().map(|f| f.arenas.values.len()).sum();
@@ -733,4 +790,93 @@ pub(crate) fn replay_and_merge_fragments(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erek_hbc::isa::{HbcOp, Reg};
+    use erek_hbc::{FunctionSpec, HbcBuilder, HbcVersion};
+    use erek_ir::{Dialect, FunctionKind};
+
+    fn minimal_hbc_file() -> HbcFile {
+        let mut b = HbcBuilder::new(HbcVersion::V99);
+        let g = b.add_identifier("global");
+        b.add_function(FunctionSpec::new(
+            g,
+            1,
+            2,
+            vec![
+                HbcOp::LoadConstUndefined { dst: Reg(0) },
+                HbcOp::Ret { value: Reg(0) },
+            ],
+        ));
+        let bytes = b.build().expect("HbcBuilder::build");
+        HbcFile::decode(&bytes).expect("HbcFile::decode")
+    }
+
+    #[test]
+    fn par_backend_rejects_temporary_const_ids_at_u32_max_sentinel_without_wrapping() {
+        let file = minimal_hbc_file();
+        let mut module = Module::new();
+        let base = SharedModuleBase::build(&file, &mut module).expect("SharedModuleBase::build");
+        let base_sym_len = module.sym.len();
+        let near_max_base_len = (u32::MAX as usize) - 1;
+
+        let mut par = ParBackend::new_with_base_const_len(
+            &base,
+            &module.sym,
+            &module.consts,
+            near_max_base_len,
+            4,
+        );
+
+        // Last valid non-sentinel `ConstId(u32::MAX - 1)` succeeds and deduplicates cleanly.
+        let last_valid = par.intern_const(Const::Int32(101));
+        assert_eq!(last_valid, ConstId::new(u32::MAX - 1));
+        assert!(!par.const_overflow);
+        assert_eq!(par.intern_const(Const::Int32(101)), last_valid);
+        assert_eq!(par.get_const(last_valid), Some(ConstView::Int32(101)));
+
+        // Base-pool constants continue to hit `base_consts.lookup` without advancing local IDs.
+        assert_eq!(par.intern_const(Const::Undefined), base.common.undefined);
+        assert!(!par.const_overflow);
+
+        // Next distinct worker-local constant would hit reserved sentinel `u32::MAX` (or wrap):
+        // must record sticky `const_overflow = true` and return placeholder `common.undefined`.
+        let overflow_id = par.intern_const(Const::Int32(202));
+        assert!(par.const_overflow);
+        assert_eq!(overflow_id, base.common.undefined);
+        assert_eq!(par.events.len(), 1);
+
+        let frag = FuncFragment {
+            fd: FunctionData::with_dialect(
+                ClassId::new(0),
+                base.wk.global,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+            ),
+            arenas: par.arenas,
+            events: par.events,
+            const_overflow: par.const_overflow,
+        };
+        let err =
+            replay_and_merge_fragments(&mut module, base_sym_len, near_max_base_len, vec![frag])
+                .expect_err("replay_and_merge_fragments must reject overflowed fragment");
+        assert_eq!(
+            err,
+            LiftError::ArenaOverflow {
+                context: "ConstPool capacity overflow",
+            }
+        );
+
+        // Also verify `usize::MAX` checked_add guard rejects without wrapping.
+        let mut par_usize_max =
+            ParBackend::new_with_base_const_len(&base, &module.sym, &module.consts, usize::MAX, 1);
+        assert_eq!(
+            par_usize_max.intern_const(Const::Int32(303)),
+            base.common.undefined
+        );
+        assert!(par_usize_max.const_overflow);
+    }
 }

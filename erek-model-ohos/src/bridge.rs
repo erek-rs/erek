@@ -18,7 +18,7 @@ use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModel
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
 use erek_analysis::lifecycle::EntryPlan;
 use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy};
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::dom::Dominators;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
@@ -721,11 +721,11 @@ fn inspect_rn_emit_args_array(
         }) = module.inst(alloc_iid).map(|i| &i.op)
         && let Some(items) = resolve_array_literal(module, *shape_cid)
         && let Some(&first_cid) = items.first()
-        && let Some(Const::String(sym)) = module.consts.get(first_cid)
+        && let Some(ConstView::String(sym)) = module.consts.get(first_cid)
     {
-        let s = sym_str(module, *sym);
+        let s = sym_str(module, sym);
         if !s.is_empty() {
-            shape_event = Some((s.to_owned(), *sym));
+            shape_event = Some((s.to_owned(), sym));
         }
     }
 
@@ -818,8 +818,8 @@ fn resolve_array_literal(module: &Module, mut cid: ConstId) -> Option<&[ConstId]
     let mut visited = BTreeSet::new();
     while visited.insert(cid) && visited.len() <= 8 {
         match module.consts.get(cid)? {
-            Const::LiteralBufferRef(inner) => cid = *inner,
-            Const::ArrayLiteral(items) => return Some(items.as_slice()),
+            ConstView::LiteralBufferRef(inner) => cid = inner,
+            ConstView::ArrayLiteral(items) => return Some(items),
             _ => return None,
         }
     }
@@ -837,8 +837,8 @@ fn collect_member_buffer(
         return;
     };
     let trailing_non_static = items.last().and_then(|&cid| match module.consts.get(cid) {
-        Some(Const::Int32(n)) if (*n as i32) >= 0 => Some(*n as usize),
-        Some(Const::Int8(n)) if (*n as i8) >= 0 => Some(usize::from(*n)),
+        Some(ConstView::Int32(n)) if (n as i32) >= 0 => Some(n as usize),
+        Some(ConstView::Int8(n)) if (n as i8) >= 0 => Some(usize::from(n)),
         _ => None,
     });
     let mut pending_name: Option<String> = None;
@@ -848,8 +848,8 @@ fn collect_member_buffer(
             break;
         }
         match module.consts.get(item_cid) {
-            Some(Const::String(s)) => {
-                let text = sym_str(module, *s);
+            Some(ConstView::String(s)) => {
+                let text = sym_str(module, s);
                 if pending_name.as_deref() == Some("NAME") {
                     if !text.is_empty() {
                         explicit_names.insert(text.to_owned());
@@ -860,32 +860,32 @@ fn collect_member_buffer(
                     pending_name = Some(text.to_owned());
                 }
             }
-            Some(Const::MethodRef { func, .. }) => {
+            Some(ConstView::MethodRef { func, .. }) => {
                 if let Some(mname) = pending_name.take() {
                     let is_static = member_attrs
                         .get(pair_idx)
                         .map(|a| a.is_static)
                         .or_else(|| trailing_non_static.map(|ns| pair_idx >= ns))
                         .unwrap_or(false)
-                        || module.func(*func).is_some_and(|fd| {
+                        || module.func(func).is_some_and(|fd| {
                             fd.dialect == Dialect::StaticArkTS
                                 && fd.modifiers.contains(Modifiers::STATIC)
                         });
                     if is_static {
                         if mname == "getName" {
-                            for ret_s in extract_const_return_strings(module, *func) {
+                            for ret_s in extract_const_return_strings(module, func) {
                                 if !ret_s.is_empty() {
                                     explicit_names.insert(ret_s);
                                 }
                             }
                         }
                     } else if is_user_method_name(&mname) {
-                        push_method(methods, &mname, *func);
+                        push_method(methods, &mname, func);
                     }
                     pair_idx += 1;
                 }
             }
-            Some(Const::MethodAffiliate(_)) => {}
+            Some(ConstView::MethodAffiliate(_)) => {}
             Some(_) if pending_name.is_some() => {
                 pending_name = None;
                 pair_idx += 1;
@@ -1025,10 +1025,10 @@ fn collect_factory_cmp_strings(
                 }
                 Op::Switch(sw) => {
                     for &(cid, target_b) in &sw.cases {
-                        if let Some(Const::String(sym)) = module.consts.get(cid)
+                        if let Some(ConstView::String(sym)) = module.consts.get(cid)
                             && let Some(&tbi) = block_idx_map.get(&target_b)
                         {
-                            let s = sym_str(module, *sym);
+                            let s = sym_str(module, sym);
                             if !s.is_empty() {
                                 map.entry(tbi).or_default().push(s.to_owned());
                             }
@@ -1159,6 +1159,7 @@ fn push_method(map: &mut BTreeMap<String, Vec<FuncId>>, name: &str, fid: FuncId)
 
 #[cfg(test)]
 mod tests {
+    use erek_ir::consts::Const;
     use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Value};
     use erek_ir::id::InstId;
     use erek_ir::module::{ClassData, FuncRole};

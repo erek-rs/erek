@@ -34,7 +34,7 @@ use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::module::{ClassRole, ExportDecl};
 use erek_ir::ty::{StaticTy, Ty};
 use erek_ir::{
-    CallKind, ClassId, Const, ConstId, Dialect, FieldId, FuncId, Inst, InstId, LexEnvKind,
+    CallKind, ClassId, ConstId, ConstView, Dialect, FieldId, FuncId, Inst, InstId, LexEnvKind,
     Modifiers, Module, Op, Sym, ValueDef, ValueId,
 };
 
@@ -1340,8 +1340,8 @@ fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>
         };
         match v.def {
             ValueDef::Const(c) => {
-                if let Some(Const::MethodRef { func, .. }) = module.consts.get(c) {
-                    push_fid(out, *func);
+                if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(c) {
+                    push_fid(out, func);
                 }
             }
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
@@ -1358,8 +1358,8 @@ fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>
                     push_fid(out, *body);
                 }
                 Some(Op::LoadConst(c)) => {
-                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(*c) {
-                        push_fid(out, *func);
+                    if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*c) {
+                        push_fid(out, func);
                     }
                 }
                 _ => {}
@@ -1585,7 +1585,7 @@ enum SiteResolution {
 fn is_nullish_or_hole_cid(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
-        Some(Const::Hole | Const::Undefined | Const::Null)
+        Some(ConstView::Hole | ConstView::Undefined | ConstView::Null)
     )
 }
 
@@ -1593,12 +1593,12 @@ fn is_fresh_plain_object(module: &Module, object: ValueId) -> bool {
     let object = erek_ir::query::peel_movs_and_hole_checks(module, object);
     match module.value(object).map(|v| v.def) {
         Some(ValueDef::Const(cid)) => {
-            matches!(module.consts.get(cid), Some(Const::ObjectLiteral { .. }))
+            matches!(module.consts.get(cid), Some(ConstView::ObjectLiteral(_)))
         }
         Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
             Some(Op::AllocObject { .. }) => true,
             Some(Op::LoadConst(cid)) => {
-                matches!(module.consts.get(*cid), Some(Const::ObjectLiteral { .. }))
+                matches!(module.consts.get(*cid), Some(ConstView::ObjectLiteral(_)))
             }
             _ => false,
         },
@@ -2297,18 +2297,18 @@ pub fn quick_callee_leaf_sym_with_rules(
     let val = module.value(callee)?;
     match val.def {
         ValueDef::Const(c) => {
-            let Const::MethodRef { func: body, .. } = module.consts.get(c)? else {
+            let ConstView::MethodRef { func: body, .. } = module.consts.get(c)? else {
                 return None;
             };
-            Some(module.func(*body)?.name)
+            Some(module.func(body)?.name)
         }
         ValueDef::Inst(iid) => match &module.inst(iid)?.op {
             Op::DefineFunc { body, .. } => Some(module.func(*body)?.name),
             Op::LoadConst(c) => {
-                let Const::MethodRef { func: body, .. } = module.consts.get(*c)? else {
+                let ConstView::MethodRef { func: body, .. } = module.consts.get(*c)? else {
                     return None;
                 };
-                Some(module.func(*body)?.name)
+                Some(module.func(body)?.name)
             }
             Op::TryGetGlobal { name, .. } => {
                 if module
@@ -2461,8 +2461,8 @@ fn resolve_iterative(
                 let ValueDef::Inst(iid) = v.def else {
                     match v.def {
                         ValueDef::Const(c) => {
-                            if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(c)
-                                && let Some(fd) = module.func(*f)
+                            if let Some(ConstView::MethodRef { func: f, .. }) = module.consts.get(c)
+                                && let Some(fd) = module.func(f)
                                 && let Some(s) = module.sym.resolve(fd.name)
                                 && let Some(out) = bufs.last_mut()
                             {
@@ -2660,8 +2660,8 @@ fn resolve_iterative(
                         }
                     }
                     Some(Op::LoadConst(c)) => {
-                        if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(*c)
-                            && let Some(fd) = module.func(*f)
+                        if let Some(ConstView::MethodRef { func: f, .. }) = module.consts.get(*c)
+                            && let Some(fd) = module.func(f)
                             && let Some(s) = module.sym.resolve(fd.name)
                             && let Some(out) = bufs.last_mut()
                         {
@@ -2884,8 +2884,8 @@ fn collect_local_callback_funcs(module: &Module, arg_val: ValueId) -> Vec<FuncId
         };
         match v.def {
             ValueDef::Const(c) => {
-                if let Some(Const::MethodRef { func, .. }) = module.consts.get(c) {
-                    push_fid(&mut out, *func);
+                if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(c) {
+                    push_fid(&mut out, func);
                 }
             }
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
@@ -2905,8 +2905,8 @@ fn collect_local_callback_funcs(module: &Module, arg_val: ValueId) -> Vec<FuncId
                     push_fid(&mut out, *body);
                 }
                 Some(Op::LoadConst(c)) => {
-                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(*c) {
-                        push_fid(&mut out, *func);
+                    if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*c) {
+                        push_fid(&mut out, func);
                     }
                 }
                 _ => {}
@@ -3560,8 +3560,8 @@ fn resolve_require_module_record(
         (rec.map(|r| r.name), rec.and_then(|r| r.owner_class))
     };
     match module.consts.get(cid) {
-        Some(Const::String(sym)) => {
-            let raw = module.sym.resolve(*sym).unwrap_or("");
+        Some(ConstView::String(sym)) => {
+            let raw = module.sym.resolve(sym).unwrap_or("");
             let norm = normalize_specifier_with_rules(raw, name_rules);
             let owner = module.module_records.iter().find_map(|rec| {
                 let rn = module.sym.resolve(rec.name)?;
@@ -3569,22 +3569,22 @@ fn resolve_require_module_record(
                     .then_some(rec.owner_class)
                     .flatten()
             });
-            (Some(*sym), owner)
+            (Some(sym), owner)
         }
-        Some(Const::Int8(n)) => find_metro(u32::from(*n)),
-        Some(Const::Int32(n)) => find_metro(*n),
-        Some(Const::Int64(n)) if *n >= 0 && *n <= i64::from(u32::MAX) => find_metro(*n as u32),
-        Some(Const::UInt64(n)) if *n <= u64::from(u32::MAX) => find_metro(*n as u32),
-        Some(Const::Float32(bits)) => {
-            let f = f64::from(f32::from_bits(*bits));
+        Some(ConstView::Int8(n)) => find_metro(u32::from(n)),
+        Some(ConstView::Int32(n)) => find_metro(n),
+        Some(ConstView::Int64(n)) if n >= 0 && n <= i64::from(u32::MAX) => find_metro(n as u32),
+        Some(ConstView::UInt64(n)) if n <= u64::from(u32::MAX) => find_metro(n as u32),
+        Some(ConstView::Float32(bits)) => {
+            let f = f64::from(f32::from_bits(bits));
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
                 find_metro(f as u32)
             } else {
                 (None, None)
             }
         }
-        Some(Const::Number(bits)) => {
-            let f = f64::from_bits(*bits);
+        Some(ConstView::Number(bits)) => {
+            let f = f64::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
                 find_metro(f as u32)
             } else {
@@ -4261,7 +4261,7 @@ mod tests {
     };
     use erek_ir::op::ModuleVarKind;
     use erek_ir::ty::Ty;
-    use erek_ir::{BlockId, EnvBase};
+    use erek_ir::{BlockId, Const, EnvBase};
 
     fn emit_val(m: &mut Module, block: BlockId, op: Op) -> ValueId {
         let iid = erek_ir::InstId::new(m.insts.len() as u32);
@@ -7366,10 +7366,7 @@ mod tests {
         let ca1 = t70_sdk(&mut m, b_a_bind, "ClientA");
         let ca2 = t70_sdk(&mut m, b_a_bind, "ClientA");
         t70_store(&mut m, b_a_bind, p_v, "vclient", ca1);
-        let shape = m.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
         let opts = emit_val(&mut m, b_a_bind, Op::AllocObject { shape });
         t70_store(&mut m, b_a_bind, opts, "a", ca2);
         emit_void(&mut m, b_a_bind, Op::Return { value: None });
@@ -7580,7 +7577,7 @@ mod tests {
             panic!("expected DefineClass ValueDef::Inst");
         };
 
-        let empty_obj_shape = m.consts.push_object(Vec::new(), Vec::new());
+        let empty_obj_shape = m.consts.push_object([]);
         let mut obj_cur = emit_val(
             &mut m,
             b_main,
@@ -7747,7 +7744,7 @@ mod tests {
             );
             b.set_role(FuncRole::ModuleInit);
 
-            let empty_obj_shape = b.module_mut().consts.push_object(Vec::new(), Vec::new());
+            let empty_obj_shape = b.module_mut().consts.push_object([]);
             let proto_obj = b.emit_val(
                 Op::AllocObject {
                     shape: empty_obj_shape,

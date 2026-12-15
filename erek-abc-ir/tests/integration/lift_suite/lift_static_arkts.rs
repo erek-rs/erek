@@ -53,8 +53,8 @@ use erek_ir::op::{
 };
 use erek_ir::verify::verify_module;
 use erek_ir::{
-    ClassRole, Const, Dialect, FrameAbi, FuncId, FuncRole, FunctionKind, Modifiers, Op, StaticTy,
-    Ty, modules_structurally_eq,
+    ClassRole, Dialect, FrameAbi, FuncId, FuncRole, FunctionKind, Modifiers, Op, StaticTy, Ty,
+    modules_structurally_eq,
 };
 
 fn find_class_id(ir: &erek_ir::Module, desc: &str) -> erek_ir::ClassId {
@@ -392,20 +392,20 @@ fn static_oop_hierarchy_modifiers_fields_annotations_and_frame_abi() {
         );
         assert_eq!(
             ir.consts.get(glob_fields[0].initial_value.unwrap()),
-            Some(&Const::Bool(true))
+            Some(erek_ir::ConstView::Bool(true))
         );
         assert_eq!(
             ir.consts.get(glob_fields[1].initial_value.unwrap()),
-            Some(&Const::Int32((-7i32) as u32))
+            Some(erek_ir::ConstView::Int32((-7i32) as u32))
         );
         assert_eq!(
             ir.consts.get(glob_fields[2].initial_value.unwrap()),
-            Some(&Const::Int64(1_700_000_000_000))
+            Some(erek_ir::ConstView::Int64(1_700_000_000_000))
         );
         assert!(glob_fields[3].modifiers.contains(Modifiers::VOLATILE));
         assert_eq!(
             ir.consts.get(glob_fields[3].initial_value.unwrap()),
-            Some(&Const::UInt64(0xDEAD_BEEF_CAFE_BABEu64))
+            Some(erek_ir::ConstView::UInt64(0xDEAD_BEEF_CAFE_BABEu64))
         );
 
         // Method roles, kinds, bodyless flags, and FrameAbi (`H = 0` vs `H = 1`)
@@ -1801,6 +1801,22 @@ fn large_multi_class_parallel_vs_sequential_n20_structural_identity() {
     assert!(verify_module(&ir_lazy_par).is_ok());
     assert_eq!(modules_structurally_eq(&ir_seq, &ir_par), Ok(()));
     assert_eq!(modules_structurally_eq(&ir_seq, &ir_lazy_par), Ok(()));
+    assert_eq!(
+        ir_seq.consts.list_arena_len(),
+        ir_par.consts.list_arena_len()
+    );
+    assert_eq!(
+        ir_seq.consts.property_arena_len(),
+        ir_par.consts.property_arena_len()
+    );
+    assert_eq!(
+        ir_seq.consts.list_arena_len(),
+        ir_lazy_par.consts.list_arena_len()
+    );
+    assert_eq!(
+        ir_seq.consts.property_arena_len(),
+        ir_lazy_par.consts.property_arena_len()
+    );
     assert_eq!(ir_seq.classes, ir_par.classes);
     assert_eq!(ir_seq.functions, ir_par.functions);
     assert_eq!(ir_seq.blocks, ir_par.blocks);
@@ -2941,9 +2957,9 @@ fn try_boundary_splits_isolate_surrounding_verifier_throwing_non_ir_ops() {
     for &prot_bb in protected {
         for &iid in &ir.blocks[prot_bb.index()].insts {
             if let Op::LoadConst(cid) = ir.insts[iid.index()].op
-                && let Some(Const::String(sym)) = ir.consts.get(cid)
+                && let Some(erek_ir::ConstView::String(sym)) = ir.consts.get(cid)
             {
-                let text = ir.sym.resolve(*sym);
+                let text = ir.sym.resolve(sym);
                 assert!(
                     text != Some("begin") && text != Some("after"),
                     "outside-try string literal {text:?} must not be absorbed into TryRegion::protected"

@@ -99,10 +99,7 @@ fn closed_dispatch_closes_abstract_template_method_on_ui_ability_while_keeping_s
     let s_init_data = m.sym.intern("initData");
     let s_get_mgr = m.sym.intern("getTimelineDataSourceManagerInstance");
     let s_on_create = m.sym.intern("onCreate");
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     set_class_es_module(
         &mut m,

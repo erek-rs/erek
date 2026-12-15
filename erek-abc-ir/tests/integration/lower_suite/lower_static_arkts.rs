@@ -773,14 +773,14 @@ fn static_primitives_negative_f32_noncommutative_arith_comparisons_and_all_35_ca
     assert!(
         (0..relifted.consts.len()).any(|i| {
             relifted.consts.get(erek_ir::ConstId::new(i as u32))
-                == Some(&Const::Float32((-1.0f32).to_bits()))
+                == Some(erek_ir::ConstView::Float32((-1.0f32).to_bits()))
         }),
         "relifted module must preserve exact -1.0f32 bits"
     );
     assert!(
         (0..relifted.consts.len()).any(|i| {
             relifted.consts.get(erek_ir::ConstId::new(i as u32))
-                == Some(&Const::Float32((-0.0f32).to_bits()))
+                == Some(erek_ir::ConstView::Float32((-0.0f32).to_bits()))
         }),
         "relifted module must preserve exact -0.0f32 bits"
     );
@@ -3472,7 +3472,7 @@ fn cascading_call_window_and_low_scratch_shifts_do_not_clobber_live_locals() {
                     .unwrap();
                     assert_eq!(
                         relifted.consts.get(cid),
-                        Some(&Const::Int32(expected as u32)),
+                        Some(erek_ir::ConstView::Int32(expected as u32)),
                         "{name} returned wrong constant after round-trip"
                     );
                 }
@@ -4177,11 +4177,14 @@ fn switch_acc_invalidation_unused_cmp_phi_splice_readonly_synth_call_and_any_cal
                     }
                     match relifted.value(v).unwrap().def {
                         erek_ir::ValueDef::Const(c) => {
-                            assert_eq!(relifted.consts.get(c), Some(&Const::Int32(42)));
+                            assert_eq!(relifted.consts.get(c), Some(erek_ir::ConstView::Int32(42)));
                         }
                         erek_ir::ValueDef::Inst(di) => match &relifted.inst(di).unwrap().op {
                             Op::LoadConst(c) => {
-                                assert_eq!(relifted.consts.get(*c), Some(&Const::Int32(42)));
+                                assert_eq!(
+                                    relifted.consts.get(*c),
+                                    Some(erek_ir::ConstView::Int32(42))
+                                );
                             }
                             Op::Phi { entries } => {
                                 for &(_, sv) in entries {

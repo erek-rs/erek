@@ -256,7 +256,7 @@ fn cross_harness_ohos_isolation_and_module_init_order() {
     let s_sink_b_shared = m.sym.intern("sink_comp_b_shared");
     let s_sink_init_ok = m.sym.intern("sink_init_early_to_late");
     let s_sink_init_bad = m.sym.intern("sink_init_late_to_early");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_render_str = m.consts.push(Const::String(s_init_render));
     let c_one = m.consts.push(Const::Int32(1));
 
@@ -430,7 +430,7 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     let s_sink_named0 = m.sym.intern("sink_w28_any_named0");
     let s_sink_unrel = m.sym.intern("sink_w28_unrel");
 
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_empty_arr = m.consts.push(Const::ArrayLiteral(Vec::new()));
     let c_zero = m.consts.push(Const::Int32(0));
     let c_two = m.consts.push(Const::Int32(2));

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use erek_ir::Const;
+use erek_ir::ConstView;
 use erek_ir::function::ValueDef;
 use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers, Module};
@@ -2066,21 +2066,21 @@ fn invoke_mutates_own_fields(module: &Module, class_id: ClassId, cls: &ClassData
     false
 }
 
-fn is_scalar_const(c: &Const) -> bool {
+fn is_scalar_const(c: ConstView<'_>) -> bool {
     matches!(
         c,
-        Const::Undefined
-            | Const::Null
-            | Const::LitNull(_)
-            | Const::Bool(_)
-            | Const::Int8(_)
-            | Const::Int32(_)
-            | Const::Int64(_)
-            | Const::UInt64(_)
-            | Const::Float32(_)
-            | Const::Number(_)
-            | Const::String(_)
-            | Const::BigInt(_)
+        ConstView::Undefined
+            | ConstView::Null
+            | ConstView::LitNull(_)
+            | ConstView::Bool(_)
+            | ConstView::Int8(_)
+            | ConstView::Int32(_)
+            | ConstView::Int64(_)
+            | ConstView::UInt64(_)
+            | ConstView::Float32(_)
+            | ConstView::Number(_)
+            | ConstView::String(_)
+            | ConstView::BigInt(_)
     )
 }
 

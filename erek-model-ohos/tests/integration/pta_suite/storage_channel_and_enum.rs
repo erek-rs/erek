@@ -148,10 +148,7 @@ fn storage_channel_separation_and_exact_storage_all_flow_without_taint_escape() 
     let c_k_safe = m.consts.intern(Const::String(s_k_safe));
     let c_k_cb = m.consts.intern(Const::String(s_k_cb));
     let c_k_ls = m.consts.intern(Const::String(s_k_ls));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // Stored closure on AppStorage invoked via `let fn = AppStorage.get(dynKey); fn()`.
     let (stored_cb_fn, cb_b, _cb_p) =
@@ -566,10 +563,7 @@ fn typescript_export_enum_iife_resolves_storage_and_wrapper_keys_across_esm_impo
     let c_secret = m.consts.intern(Const::String(s_secret_str));
     let c_other = m.consts.intern(Const::String(s_other_str));
     let c_num_name = m.consts.intern(Const::String(s_num_member));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // Enum IIFE body `(function (Constants) {
     //   Constants["SELECT_KEY"] = "photo_select_key";

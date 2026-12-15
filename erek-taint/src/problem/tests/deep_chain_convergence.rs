@@ -253,10 +253,7 @@ fn assert_dense_vs_sparse_equiv(
 #[test]
 fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
     let (mut m, cid) = mk_esm_module("Lw47_wrapper_prune;");
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let s_view_pu = m.sym.intern("BaseView");
     let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -845,10 +842,7 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
 #[test]
 fn wave47_rung2_primitive_method_store_flattens_suffix_fields_and_caps_container_chains() {
     let (mut m, cid) = mk_esm_module("Lw47_prim_store;");
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let s_string = m.sym.intern("String");
     let s_compute = m.sym.intern("computeCount");
     let s_id_prim = m.sym.intern("idPrim");
@@ -1014,10 +1008,7 @@ fn wave47_rung2_primitive_method_store_flattens_suffix_fields_and_caps_container
 #[test]
 fn wave47_put_lex_var_rung2_subsumption_avoids_env_reroot_and_preserves_sinks() {
     let (mut m, cid) = mk_esm_module("Lw47_put_lex_var;");
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let s_ok = m.sym.intern("clean_ok");
     let c_clean_str = m.consts.push(Const::String(s_ok));
     let s_f1 = m.sym.intern("f1");

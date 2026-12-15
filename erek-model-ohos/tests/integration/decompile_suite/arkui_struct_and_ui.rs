@@ -363,10 +363,7 @@ fn arkui_reconstructs_entry_struct_decorators_builders_and_ui_tree() {
         let b = entry_of(&m, f_child_obs);
         let this = m.func(f_child_obs).unwrap().params[2];
         let child_cls = try_global(&mut m, b, "ChildBadge");
-        let empty_obj = m.consts.push(Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        });
+        let empty_obj = m.consts.push_object([]);
         let props_obj = emit_val(&mut m, b, Op::AllocObject { shape: empty_obj });
         let k_active_backing = m.sym.intern("__active");
         let backing = emit_val(
@@ -627,7 +624,7 @@ fn arkui_reconstructs_entry_struct_decorators_builders_and_ui_tree() {
             Const::method_ref(f_render),
         ]
         .map(|c| m.consts.intern(c));
-        let members = m.consts.push_array(member_items.to_vec());
+        let members = m.consts.push_array(member_items);
         let cls_val = emit_val(
             &mut m,
             b_join,

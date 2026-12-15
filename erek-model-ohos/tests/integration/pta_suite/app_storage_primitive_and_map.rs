@@ -20,10 +20,7 @@ fn app_storage_dynamic_primitive_write_does_not_pollute_constant_key_reads() {
     let c_true = m.consts.intern(Const::Bool(true));
     let c_k1 = m.consts.intern(Const::String(s_k1));
     let c_prefix = m.consts.intern(Const::String(s_toast_prefix));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (_fid, mb, _mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let undef = emit(&mut m, mb, Op::LoadConst(c_undef));
@@ -148,10 +145,7 @@ fn root_sliced_pta_unrelated_map_get_and_set_do_not_activate_map_writers() {
 
     let c_undef = m.consts.intern(Const::Undefined);
     let c_k = m.consts.intern(Const::String(s_k));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // Root function calling `globalCacheMap.get("cacheKey")`.
     let (root_fn, rb, _rp) = add_cls_fn(&mut m, cid, "targetReader", FunctionKind::Function, 0);
@@ -282,10 +276,7 @@ fn ohos_reactive_index_populates_domains_0_and_1_leaving_2_and_3_empty() {
 
     let c_undef = m.consts.intern(Const::Undefined);
     let c_k0 = m.consts.intern(Const::String(s_k0));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (main_fid, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let undef = emit(&mut m, mb, Op::LoadConst(c_undef));

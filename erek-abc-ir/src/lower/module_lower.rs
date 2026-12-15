@@ -34,7 +34,7 @@ use erek_abc::{
     MethodIdx, SourceLang as FileSourceLang, StringId, StringPool, Type, Version,
 };
 use erek_ir::{
-    ClassId, Const, ConstId, Dialect, ExportDecl, FrameAbi, FuncId, ImportDecl, Module,
+    ClassId, ConstId, ConstView, Dialect, ExportDecl, FrameAbi, FuncId, ImportDecl, Module,
     ModuleRecordId, ModuleRecordKind, ModuleRequest, Sym,
 };
 use rayon::prelude::*;
@@ -1570,10 +1570,12 @@ fn remap_ann_slice(elems: &mut [AnnotationElem], remap: &impl Fn(&mut MethodIdx)
 }
 
 #[inline]
-pub(crate) const fn is_literal_array_field_const(c: &Const) -> bool {
+pub(crate) const fn is_literal_array_field_const(c: ConstView<'_>) -> bool {
     matches!(
         c,
-        Const::ArrayLiteral(_) | Const::TypedArrayLiteral { .. } | Const::LiteralBufferRef(_)
+        ConstView::ArrayLiteral(_)
+            | ConstView::TypedArrayLiteral { .. }
+            | ConstView::LiteralBufferRef(_)
     )
 }
 

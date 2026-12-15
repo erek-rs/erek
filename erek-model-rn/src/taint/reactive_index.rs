@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_analysis::callgraph::{CandChannelOp, ChannelApiCall, ChannelDomain};
 use erek_analysis::dataflow::{const_string_sym, peel_movs};
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{FuncId, InstId, Sym, ValueId};
@@ -663,19 +663,18 @@ fn record_exported_bag_or_fn(
     export_bag_objs.insert(root);
     if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def)
         && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
-        && let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape)
+        && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
     {
-        for (&kc, &vc) in keys.iter().zip(values.iter()) {
-            if let (Some(Const::String(ks)), Some(Const::MethodRef { func, .. })) =
-                (module.consts.get(kc), module.consts.get(vc))
+        for entry in entries {
+            if let (Some(ConstView::String(ks)), Some(ConstView::MethodRef { func, .. })) =
+                (module.consts.get(entry.key), module.consts.get(entry.value))
                 && module
-                    .func(*func)
+                    .func(func)
                     .is_some_and(|f| !f.is_external && !f.blocks.is_empty())
             {
-                let k = sym_str(module, *ks);
+                let k = sym_str(module, ks);
                 if !k.is_empty() {
-                    let _ =
-                        extend_unique(exp_info.named.entry(k.to_owned()).or_default(), &[*func]);
+                    let _ = extend_unique(exp_info.named.entry(k.to_owned()).or_default(), &[func]);
                 }
             }
         }

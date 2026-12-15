@@ -336,10 +336,7 @@ fn one_arg_json_stringify_keeps_select_params_unescaped_while_propagating_taint_
     let s_ext_other = m.sym.intern("extGetOtherParam");
     let s_sink_bad_other = m.sym.intern("sink_bad_other_bundle");
 
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
     let c_dom = m.consts.push(Const::Int32(0));
     let s_tag = m.sym.intern("PickerTag");
     let c_tag = m.consts.push(Const::String(s_tag));

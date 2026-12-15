@@ -5,7 +5,10 @@
 
 use erek_hbc::SldValue;
 use erek_hbc::isa::{HbcOp, Reg, ShapeId};
-use erek_ir::{CallKind, Const, ConstId, EnvBase, FuncId, LexEnvKind, Op, OwnStoreKind, ValueId};
+use erek_ir::{
+    CallKind, Const, ConstId, ConstView, EnvBase, FuncId, LexEnvKind, ObjectEntry, Op,
+    OwnStoreKind, ValueId,
+};
 
 use crate::lift::backend::HbcLiftBackend;
 use crate::lift::cfg::ReifiedEnvOp;
@@ -153,7 +156,8 @@ pub(super) fn translate_prop_env<B: HbcLiftBackend>(
         }
         HbcOp::NewObjectWithParent { dst, parent } => {
             let parent_v = ctx.read_reg(parent);
-            let is_null_proto = matches!(ctx.backend.const_of_value(parent_v), Some(Const::Null));
+            let is_null_proto =
+                matches!(ctx.backend.const_of_value(parent_v), Some(ConstView::Null));
             let obj_ctor = ctx.emit_val(Op::TryGetGlobal {
                 name: wk.object_ctor,
                 default: None,
@@ -894,18 +898,16 @@ fn intern_object_literal_shape<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
     pairs: &[(SldValue, SldValue)],
 ) -> Result<ConstId, LiftError> {
-    let mut keys = Vec::with_capacity(pairs.len());
-    let mut values = Vec::with_capacity(pairs.len());
+    let mut entries = Vec::with_capacity(pairs.len());
     for &(k, v) in pairs {
         if matches!(k, SldValue::PrivateName) {
             continue;
         }
-        keys.push(ctx.backend.intern_sld_value(k)?);
-        values.push(ctx.backend.intern_sld_value(v)?);
+        let key = ctx.backend.intern_sld_value(k)?;
+        let value = ctx.backend.intern_sld_value(v)?;
+        entries.push(ObjectEntry::new(key, value));
     }
-    Ok(ctx
-        .backend
-        .intern_const(Const::ObjectLiteral { keys, values }))
+    Ok(ctx.backend.intern_const(Const::ObjectLiteral(entries)))
 }
 
 fn emit_outer_func_env<B: HbcLiftBackend>(ctx: &mut FnLiftCtx<'_, B>, dst: Reg, decl_slots: u16) {

@@ -6,7 +6,8 @@
 use crate::common::V2Builder;
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, ClassData, ClassId, Const, EnvBase, FuncId, FunctionData,
-    FunctionKind, LexEnvKind, Modifiers, Module, ModuleVarKind, Op, ValueId, verify_module,
+    FunctionKind, LexEnvKind, Modifiers, Module, ModuleVarKind, ObjectEntry, Op, ValueId,
+    verify_module,
 };
 use erek_opt::inline::{InlinePolicy, SkipReason, inline_module};
 use erek_opt::optimize_module;
@@ -442,10 +443,7 @@ fn stale_env_reads_cache_evicted_after_f1_resolves_closure_operand() {
     }
     {
         let mut b = V2Builder::new(&mut module, f1);
-        let empty_shape = b.konst(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = b.konst(Const::ObjectLiteral(Vec::new()));
         let home = b.emit_val(Op::AllocObject { shape: empty_shape });
         let m_sym = b.sym("m");
         let tmp = emit_closure_call(&mut b, f_make_clean, Vec::new());
@@ -533,14 +531,10 @@ fn deep_diamond_const_method_ref_dag_memoizes_on_256kib_stack() {
             let mr_lex = module.consts.push(Const::method_ref(nested_lex));
             let mr_clean = module.consts.push(Const::method_ref(nested_clean));
 
-            let mut cur_lex = module.consts.push(Const::ObjectLiteral {
-                keys: vec![k_cid],
-                values: vec![mr_lex],
-            });
-            let mut cur_clean = module.consts.push(Const::ObjectLiteral {
-                keys: vec![k_cid],
-                values: vec![mr_clean],
-            });
+            let mut cur_lex = module.consts.push_object([ObjectEntry::new(k_cid, mr_lex)]);
+            let mut cur_clean = module
+                .consts
+                .push_object([ObjectEntry::new(k_cid, mr_clean)]);
             for _ in 0..600 {
                 cur_lex = module
                     .consts

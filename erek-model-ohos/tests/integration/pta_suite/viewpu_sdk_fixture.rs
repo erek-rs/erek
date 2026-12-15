@@ -93,10 +93,7 @@ pub(crate) fn build_viewpu_sdk_methods_fixture() -> ViewPuSdkMethodsFixture {
     let c_count_str = m.consts.intern(Const::String(s_count));
     let c_on_count_str = m.consts.intern(Const::String(s_on_count_changed));
     let c_card_item_str = m.consts.intern(Const::String(s_card_item));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // 1. `AlbumInfo` & `AlbumSetDataSource`
     let (album_ctor, alb_b, alb_p) =

@@ -180,16 +180,13 @@ impl IrTestBuilder {
             .iter()
             .map(|&n| self.module.consts.intern(Const::Int32(n)))
             .collect();
-        let shape = self.module.consts.push(Const::ArrayLiteral(items));
+        let shape = self.module.consts.push_array(items);
         self.emit_val(block, Op::AllocArray { shape: Some(shape) })
             .1
     }
 
     pub fn empty_object(&mut self, block: BlockId) -> ValueId {
-        let shape = self.module.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let shape = self.module.consts.push_object([]);
         self.emit_val(block, Op::AllocObject { shape }).1
     }
 
@@ -287,7 +284,7 @@ impl IrTestBuilder {
                 kind: LitMethodKind::Method,
             }));
         }
-        let members = self.module.consts.push(Const::ArrayLiteral(items));
+        let members = self.module.consts.push_array(items);
         self.emit_val(
             block,
             Op::DefineClass(Box::new(DefineClassData {

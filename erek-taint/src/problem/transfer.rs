@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FlowSink};
-use erek_ir::{CallKind, ClassId, Const, ConstId, FuncId, InstId, Op, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, ConstId, ConstView, FuncId, InstId, Op, ValueDef, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::oracle::Oracle;
@@ -183,12 +183,12 @@ impl<'m> TaintProblem<'m> {
                 let pdef = crate::names::peel_movs_fast(self.module, *def_v);
                 let is_undef = match self.module.value(pdef).map(|v| v.def) {
                     Some(ValueDef::Const(cid)) => {
-                        matches!(self.module.consts.get(cid), Some(Const::Undefined))
+                        matches!(self.module.consts.get(cid), Some(ConstView::Undefined))
                     }
                     Some(ValueDef::Inst(diid)) => matches!(
                         self.module.inst(diid).map(|i| &i.op),
                         Some(Op::LoadConst(cid))
-                            if matches!(self.module.consts.get(*cid), Some(Const::Undefined))
+                            if matches!(self.module.consts.get(*cid), Some(ConstView::Undefined))
                     ),
                     _ => false,
                 };
@@ -247,12 +247,12 @@ impl<'m> TaintProblem<'m> {
         match self.module.value(pv).map(|v| v.def) {
             Some(ValueDef::Const(cid)) => !matches!(
                 self.module.consts.get(cid),
-                Some(Const::MethodRef { .. }) | None
+                Some(ConstView::MethodRef { .. }) | None
             ),
             Some(ValueDef::Inst(diid)) => match self.module.inst(diid).map(|i| &i.op) {
                 Some(Op::LoadConst(cid)) => !matches!(
                     self.module.consts.get(*cid),
-                    Some(Const::MethodRef { .. }) | None
+                    Some(ConstView::MethodRef { .. }) | None
                 ),
                 Some(
                     Op::TryGetGlobal { .. }
@@ -273,19 +273,19 @@ impl<'m> TaintProblem<'m> {
             matches!(
                 self.module.consts.get(cid),
                 Some(
-                    Const::Undefined
-                        | Const::Hole
-                        | Const::Null
-                        | Const::LitNull(_)
-                        | Const::Bool(_)
-                        | Const::Int8(_)
-                        | Const::Int32(_)
-                        | Const::Int64(_)
-                        | Const::UInt64(_)
-                        | Const::Float32(_)
-                        | Const::Number(_)
-                        | Const::String(_)
-                        | Const::BigInt(_)
+                    ConstView::Undefined
+                        | ConstView::Hole
+                        | ConstView::Null
+                        | ConstView::LitNull(_)
+                        | ConstView::Bool(_)
+                        | ConstView::Int8(_)
+                        | ConstView::Int32(_)
+                        | ConstView::Int64(_)
+                        | ConstView::UInt64(_)
+                        | ConstView::Float32(_)
+                        | ConstView::Number(_)
+                        | ConstView::String(_)
+                        | ConstView::BigInt(_)
                 )
             )
         };
@@ -602,20 +602,20 @@ impl<'m> TaintProblem<'m> {
             matches!(
                 self.module.consts.get(cid),
                 Some(
-                    Const::Undefined
-                        | Const::Hole
-                        | Const::Null
-                        | Const::LitNull(_)
-                        | Const::Bool(_)
-                        | Const::Int8(_)
-                        | Const::Int32(_)
-                        | Const::Int64(_)
-                        | Const::UInt64(_)
-                        | Const::Float32(_)
-                        | Const::Number(_)
-                        | Const::String(_)
-                        | Const::BigInt(_)
-                        | Const::MethodRef { .. }
+                    ConstView::Undefined
+                        | ConstView::Hole
+                        | ConstView::Null
+                        | ConstView::LitNull(_)
+                        | ConstView::Bool(_)
+                        | ConstView::Int8(_)
+                        | ConstView::Int32(_)
+                        | ConstView::Int64(_)
+                        | ConstView::UInt64(_)
+                        | ConstView::Float32(_)
+                        | ConstView::Number(_)
+                        | ConstView::String(_)
+                        | ConstView::BigInt(_)
+                        | ConstView::MethodRef { .. }
                 )
             )
         };

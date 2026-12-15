@@ -13,7 +13,7 @@ use erek_hbc::{
 };
 use erek_ir::cfg::compute_rpo;
 use erek_ir::{
-    ClassRole, Const, Dialect, EnvBase, FuncId, FuncRole, FunctionKind, Loc, Modifiers, Module,
+    ClassRole, ConstView, Dialect, EnvBase, FuncId, FuncRole, FunctionKind, Loc, Modifiers, Module,
     ModuleRecordKind, Op, Sym, ValueId,
 };
 
@@ -158,7 +158,7 @@ fn scan_const_method_sites(
     home_bound_sites: &mut [usize],
     self_only_sites: &mut [usize],
 ) {
-    if let Some(Const::MethodRef { func, .. }) = m.consts.get(root) {
+    if let Some(ConstView::MethodRef { func, .. }) = m.consts.get(root) {
         if let Some(s) = self_only_sites.get_mut(func.index()) {
             *s += 1;
         }
@@ -171,37 +171,37 @@ fn scan_const_method_sites(
             continue;
         }
         match m.consts.get(cid) {
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &k_cid in keys {
-                    if let Some(Const::MethodRef { func, .. }) = m.consts.get(k_cid)
+            Some(ConstView::ObjectLiteral(entries)) => {
+                for entry in entries {
+                    if let Some(ConstView::MethodRef { func, .. }) = m.consts.get(entry.key)
                         && let Some(s) = self_only_sites.get_mut(func.index())
                     {
                         *s += 1;
                     }
                 }
-                for &v_cid in values {
-                    match m.consts.get(v_cid) {
-                        Some(Const::MethodRef { func, .. }) => {
+                for entry in entries {
+                    match m.consts.get(entry.value) {
+                        Some(ConstView::MethodRef { func, .. }) => {
                             if let Some(s) = home_bound_sites.get_mut(func.index()) {
                                 *s += 1;
                             }
                         }
-                        Some(Const::ObjectLiteral { .. } | Const::ArrayLiteral(_)) => {
-                            stack.push(v_cid);
+                        Some(ConstView::ObjectLiteral(_) | ConstView::ArrayLiteral(_)) => {
+                            stack.push(entry.value);
                         }
                         _ => {}
                     }
                 }
             }
-            Some(Const::ArrayLiteral(elems)) => {
+            Some(ConstView::ArrayLiteral(elems)) => {
                 for &e_cid in elems {
                     match m.consts.get(e_cid) {
-                        Some(Const::MethodRef { func, .. }) => {
+                        Some(ConstView::MethodRef { func, .. }) => {
                             if let Some(s) = self_only_sites.get_mut(func.index()) {
                                 *s += 1;
                             }
                         }
-                        Some(Const::ObjectLiteral { .. } | Const::ArrayLiteral(_)) => {
+                        Some(ConstView::ObjectLiteral(_) | ConstView::ArrayLiteral(_)) => {
                             stack.push(e_cid);
                         }
                         _ => {}
@@ -518,10 +518,10 @@ pub fn lower_to_hbc_builder_v99(
                         let is_base = data.heritage.is_none_or(|hv| {
                             m.value(hv).is_some_and(|v| match v.def {
                                 erek_ir::ValueDef::Const(cid) => {
-                                    matches!(m.consts.get(cid), Some(Const::Hole))
+                                    matches!(m.consts.get(cid), Some(ConstView::Hole))
                                 }
                                 erek_ir::ValueDef::Inst(ci) => {
-                                    matches!(m.inst(ci).map(|i| &i.op), Some(Op::LoadConst(cid)) if matches!(m.consts.get(*cid), Some(Const::Hole)))
+                                    matches!(m.inst(ci).map(|i| &i.op), Some(Op::LoadConst(cid)) if matches!(m.consts.get(*cid), Some(ConstView::Hole)))
                                 }
                                 _ => false,
                             })
@@ -1020,7 +1020,7 @@ fn build_func_debug_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erek_ir::{Ty, TypedArrayTag, Value, ValueDef};
+    use erek_ir::{Const, ObjectEntry, Ty, TypedArrayTag, Value, ValueDef};
 
     #[test]
     fn op_reads_enclosing_env_detects_method_ref_through_literal_buffer_ref_and_typed_array() {
@@ -1037,7 +1037,9 @@ mod tests {
             items: vec![c_i32_a, c_i32_b],
         });
         let scalar_buf_ref = m.consts.push(Const::LiteralBufferRef(scalar_typed));
-        let scalar_obj = m.consts.push_object(vec![c_key], vec![scalar_buf_ref]);
+        let scalar_obj = m
+            .consts
+            .push_object([ObjectEntry::new(c_key, scalar_buf_ref)]);
         let scalar_arr = m.consts.push_array(vec![scalar_buf_ref, scalar_typed]);
 
         let v_scalar_buf = ValueId::new(m.values.len() as u32);
@@ -1066,7 +1068,9 @@ mod tests {
             items: vec![c_i32_a, c_mref],
         });
         let buf_to_typed_mref = m.consts.push(Const::LiteralBufferRef(typed_with_mref));
-        let obj_with_mref = m.consts.push_object(vec![c_key], vec![buf_to_typed_mref]);
+        let obj_with_mref = m
+            .consts
+            .push_object([ObjectEntry::new(c_key, buf_to_typed_mref)]);
         assert!(op_reads_enclosing_env(
             &m,
             &Op::AllocObject {

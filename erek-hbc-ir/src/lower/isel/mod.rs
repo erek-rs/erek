@@ -21,7 +21,7 @@ use erek_hbc::isa::{
 };
 use erek_ir::regalloc::HandlerStorePlan;
 use erek_ir::{
-    BinOp, BlockId, CallKind, Const, Dialect, EdgeKind, FuncId, FunctionData, Loc, Modifiers,
+    BinOp, BlockId, CallKind, ConstView, Dialect, EdgeKind, FuncId, FunctionData, Loc, Modifiers,
     Module, Op, OwnStoreKind, Sym, ValueDef, ValueId,
 };
 
@@ -378,8 +378,8 @@ impl<'m> IselCtx<'_, 'm> {
         Ok(sym_label)
     }
 
-    /// Return constant `Const` of `val` when `val` is `ValueDef::Const` or `Op::LoadConst`.
-    pub fn const_of_val(&self, val: ValueId) -> Option<&'m Const> {
+    /// Return constant [`ConstView`] of `val` when `val` is `ValueDef::Const` or `Op::LoadConst`.
+    pub fn const_of_val(&self, val: ValueId) -> Option<ConstView<'m>> {
         let v = self.module.value(val)?;
         let cid = match v.def {
             ValueDef::Const(cid) => cid,
@@ -394,10 +394,10 @@ impl<'m> IselCtx<'_, 'm> {
 
     /// Return `Some(u32)` if `val` is a constant integer in `0..=u32::MAX`.
     pub fn const_u32_of_val(&self, val: ValueId) -> Option<u32> {
-        match *self.const_of_val(val)? {
-            Const::Int8(b) => Some(u32::from(b)),
-            Const::Int32(raw) => ((raw as i32) >= 0).then_some(raw),
-            Const::Number(bits) => {
+        match self.const_of_val(val)? {
+            ConstView::Int8(b) => Some(u32::from(b)),
+            ConstView::Int32(raw) => ((raw as i32) >= 0).then_some(raw),
+            ConstView::Number(bits) => {
                 let f = f64::from_bits(bits);
                 if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && (f as u32 as f64) == f {
                     Some(f as u32)
@@ -478,18 +478,18 @@ fn const_tree_has_proto_key(module: &Module, root: erek_ir::ConstId) -> bool {
             continue;
         }
         match module.consts.get(cid) {
-            Some(Const::ObjectLiteral { keys, values }) => {
-                if keys.iter().any(|&kc| {
+            Some(ConstView::ObjectLiteral(entries)) => {
+                if entries.iter().any(|entry| {
                     matches!(
-                        module.consts.get(kc),
-                        Some(Const::String(s)) if module.sym.as_str(*s) == Some("__proto__")
+                        module.consts.get(entry.key),
+                        Some(ConstView::String(s)) if module.sym.as_str(s) == Some("__proto__")
                     )
                 }) {
                     return true;
                 }
-                stack.extend(values.iter().copied());
+                stack.extend(entries.iter().map(|entry| entry.value));
             }
-            Some(Const::ArrayLiteral(elems)) => {
+            Some(ConstView::ArrayLiteral(elems)) => {
                 stack.extend(elems.iter().copied());
             }
             _ => {}

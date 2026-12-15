@@ -6,9 +6,7 @@ use std::sync::Arc;
 
 pub(super) use erek_ir::query::const_string_sym;
 use erek_ir::query::peel_closure_func;
-use erek_ir::{
-    BlockId, CallKind, Const, ConstId, FuncId, Module, Op, Sym, UnOp, ValueDef, ValueId,
-};
+use erek_ir::{BlockId, CallKind, ConstView, FuncId, Module, Op, Sym, UnOp, ValueDef, ValueId};
 
 use crate::callgraph::reactive::ChannelApiCall;
 use crate::callgraph::{CallGraph, ReactiveModelIndex};
@@ -90,17 +88,17 @@ pub(super) fn const_prop_slot(module: &Module, mut key: ValueId) -> Option<Slot>
         }
     };
     match module.consts.get(cid)? {
-        Const::String(sym) if !numeric_coerced => Some(Slot::Named(*sym)),
-        Const::String(sym) if numeric_coerced && is_numeric_prop_sym(module, *sym) => {
+        ConstView::String(sym) if !numeric_coerced => Some(Slot::Named(sym)),
+        ConstView::String(sym) if numeric_coerced && is_numeric_prop_sym(module, sym) => {
             Some(Slot::Index)
         }
-        Const::Int8(_)
-        | Const::Int32(_)
-        | Const::Int64(_)
-        | Const::UInt64(_)
-        | Const::Float32(_)
-        | Const::Number(_)
-        | Const::BigInt(_) => Some(Slot::Index),
+        ConstView::Int8(_)
+        | ConstView::Int32(_)
+        | ConstView::Int64(_)
+        | ConstView::UInt64(_)
+        | ConstView::Float32(_)
+        | ConstView::Number(_)
+        | ConstView::BigInt(_) => Some(Slot::Index),
         _ => None,
     }
 }
@@ -293,23 +291,23 @@ pub(super) fn is_pure_primitive_op(module: &Module, op: &Op) -> bool {
         Op::LoadConst(cid) => matches!(
             module.consts.get(*cid),
             Some(
-                Const::Undefined
-                    | Const::Hole
-                    | Const::Null
-                    | Const::LitNull(_)
-                    | Const::Bool(_)
-                    | Const::Int8(_)
-                    | Const::Int32(_)
-                    | Const::Float32(_)
-                    | Const::Number(_)
-                    | Const::Int64(_)
-                    | Const::UInt64(_)
-                    | Const::String(_)
-                    | Const::BigInt(_)
-                    | Const::Accessor(_)
-                    | Const::MethodAffiliate(_)
-                    | Const::BuiltinTypeIndex(_)
-                    | Const::EtsImplements(_)
+                ConstView::Undefined
+                    | ConstView::Hole
+                    | ConstView::Null
+                    | ConstView::LitNull(_)
+                    | ConstView::Bool(_)
+                    | ConstView::Int8(_)
+                    | ConstView::Int32(_)
+                    | ConstView::Float32(_)
+                    | ConstView::Number(_)
+                    | ConstView::Int64(_)
+                    | ConstView::UInt64(_)
+                    | ConstView::String(_)
+                    | ConstView::BigInt(_)
+                    | ConstView::Accessor(_)
+                    | ConstView::MethodAffiliate(_)
+                    | ConstView::BuiltinTypeIndex(_)
+                    | ConstView::EtsImplements(_)
             )
         ),
         Op::BinaryOp { .. }
@@ -440,37 +438,33 @@ pub(super) fn class_named_methods(
         }
     };
     match module.consts.get(cls.members) {
-        Some(Const::ArrayLiteral(items)) => {
+        Some(ConstView::ArrayLiteral(items)) => {
             let tail_count = items.last().and_then(|&cid| match module.consts.get(cid) {
-                Some(Const::Int8(v)) if (*v as i8) >= 0 => Some(*v as usize),
-                Some(Const::Int32(v)) if (*v as i32) >= 0 => Some(*v as usize),
-                Some(Const::Number(bits)) => {
-                    let v = f64::from_bits(*bits);
+                Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
+                Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
+                Some(ConstView::Number(bits)) => {
+                    let v = f64::from_bits(bits);
                     (v.is_finite() && v >= 0.0).then_some(v as usize)
                 }
-                Some(Const::Int64(v)) if *v >= 0 => Some(*v as usize),
-                Some(Const::UInt64(v)) => usize::try_from(*v).ok(),
+                Some(ConstView::Int64(v)) if v >= 0 => Some(v as usize),
+                Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
                 _ => None,
             });
             let mut pending_name: Option<Sym> = None;
             let mut pair_idx = 0usize;
             for &item_cid in items {
                 match module.consts.get(item_cid) {
-                    Some(Const::String(s)) => pending_name = Some(*s),
-                    Some(Const::MethodRef {
+                    Some(ConstView::String(s)) => pending_name = Some(s),
+                    Some(ConstView::MethodRef {
                         func: mfid,
                         kind: lit_kind,
                     }) => {
                         let fallback_st = cls.member_attrs.is_empty()
                             && tail_count.is_some_and(|n| pair_idx >= n);
-                        let (is_static, is_acc) = classify(
-                            cls.member_attrs.get(pair_idx),
-                            *lit_kind,
-                            *mfid,
-                            fallback_st,
-                        );
+                        let (is_static, is_acc) =
+                            classify(cls.member_attrs.get(pair_idx), lit_kind, mfid, fallback_st);
                         if let Some(sym) = pending_name.take() {
-                            out.push((sym, *mfid, is_static, is_acc));
+                            out.push((sym, mfid, is_static, is_acc));
                         }
                         pair_idx += 1;
                     }
@@ -478,19 +472,19 @@ pub(super) fn class_named_methods(
                 }
             }
         }
-        Some(Const::ObjectLiteral { keys, values }) => {
-            for (idx, (&k_cid, &v_cid)) in keys.iter().zip(values.iter()).enumerate() {
+        Some(ConstView::ObjectLiteral(entries)) => {
+            for (idx, entry) in entries.iter().enumerate() {
                 if let (
-                    Some(Const::String(sym)),
-                    Some(Const::MethodRef {
+                    Some(ConstView::String(sym)),
+                    Some(ConstView::MethodRef {
                         func: mfid,
                         kind: lit_kind,
                     }),
-                ) = (module.consts.get(k_cid), module.consts.get(v_cid))
+                ) = (module.consts.get(entry.key), module.consts.get(entry.value))
                 {
                     let (is_static, is_acc) =
-                        classify(cls.member_attrs.get(idx), *lit_kind, *mfid, false);
-                    out.push((*sym, *mfid, is_static, is_acc));
+                        classify(cls.member_attrs.get(idx), lit_kind, mfid, false);
+                    out.push((sym, mfid, is_static, is_acc));
                 }
             }
         }
@@ -1178,22 +1172,21 @@ impl<'m> Pta<'m> {
                         let obj_loc = ObjLoc::Site(iid, ctx);
                         match op {
                             Op::AllocObject { shape } => {
-                                if let Some(Const::ObjectLiteral { keys, values }) =
-                                    self.module.consts.get(*shape)
+                                let module = self.module;
+                                if let Some(ConstView::ObjectLiteral(entries)) =
+                                    module.consts.get(*shape)
                                 {
-                                    let pairs: Vec<(ConstId, ConstId)> =
-                                        keys.iter().copied().zip(values.iter().copied()).collect();
-                                    for (k_cid, v_cid) in pairs {
-                                        let slot = match self.module.consts.get(k_cid) {
-                                            Some(Const::String(sym)) => Slot::Named(*sym),
+                                    for entry in entries {
+                                        let slot = match module.consts.get(entry.key) {
+                                            Some(ConstView::String(sym)) => Slot::Named(sym),
                                             _ => Slot::Dynamic,
                                         };
                                         let also_index = matches!(
                                             slot,
-                                            Slot::Named(sym) if is_numeric_prop_sym(self.module, sym)
+                                            Slot::Named(sym) if is_numeric_prop_sym(module, sym)
                                         );
-                                        match self.module.consts.get(v_cid).cloned() {
-                                            Some(Const::MethodRef { func: mfid, .. }) => {
+                                        match module.consts.get(entry.value) {
+                                            Some(ConstView::MethodRef { func: mfid, .. }) => {
                                                 let mobj = Obj::Site {
                                                     site: iid,
                                                     ctx: PackedCtx::NONE,
@@ -1219,10 +1212,10 @@ impl<'m> Pta<'m> {
                                                 }
                                             }
                                             Some(
-                                                Const::ObjectLiteral { .. }
-                                                | Const::ArrayLiteral(_)
-                                                | Const::TypedArrayLiteral { .. }
-                                                | Const::LiteralBufferRef(_),
+                                                ConstView::ObjectLiteral(_)
+                                                | ConstView::ArrayLiteral(_)
+                                                | ConstView::TypedArrayLiteral { .. }
+                                                | ConstView::LiteralBufferRef(_),
                                             ) => {
                                                 self.add_fact(
                                                     Ptr::Field(obj_loc, slot),
@@ -1437,10 +1430,9 @@ impl<'m> Pta<'m> {
                     }
                     Op::LoadConst(c) => {
                         if let Some(r) = inst.result {
-                            if let Some(Const::MethodRef { func: f, .. }) =
+                            if let Some(ConstView::MethodRef { func: body_fn, .. }) =
                                 self.module.consts.get(*c)
                             {
-                                let body_fn = *f;
                                 self.add_fact(
                                     local(r),
                                     Obj::Site {
@@ -2495,7 +2487,7 @@ impl<'m> Pta<'m> {
                         let callee_val = *callee;
                         if let Some(ValueDef::Const(mcid)) =
                             self.module.value(callee_val).map(|v| v.def)
-                            && let Some(Const::MethodRef { func: mfid, .. }) =
+                            && let Some(ConstView::MethodRef { func: mfid, .. }) =
                                 self.module.consts.get(mcid)
                         {
                             self.add_fact(
@@ -2503,7 +2495,7 @@ impl<'m> Pta<'m> {
                                 Obj::Site {
                                     site: iid,
                                     ctx,
-                                    callable: PackedFunc::some(*mfid),
+                                    callable: PackedFunc::some(mfid),
                                     keyed: false,
                                 },
                             );

@@ -304,12 +304,12 @@ impl<'a> Recover<'a> {
                     .consts
                     .get(*names)
                     .and_then(|c| match c {
-                        erek_ir::Const::ArrayLiteral(elems) => Some(
+                        erek_ir::ConstView::ArrayLiteral(elems) => Some(
                             elems
                                 .iter()
                                 .filter_map(|&ecid| match self.module.consts.get(ecid) {
-                                    Some(erek_ir::Const::MethodRef { func, kind }) => {
-                                        Some((*func, *kind))
+                                    Some(erek_ir::ConstView::MethodRef { func, kind }) => {
+                                        Some((func, kind))
                                     }
                                     _ => None,
                                 })
@@ -474,7 +474,7 @@ impl<'a> Recover<'a> {
                         return None;
                     };
                     match self.module.consts.get(cid)? {
-                        erek_ir::Const::Undefined => Some(Expr::Lit(Lit::Undefined)),
+                        erek_ir::ConstView::Undefined => Some(Expr::Lit(Lit::Undefined)),
                         _ => None,
                     }
                 };
@@ -1108,7 +1108,7 @@ impl<'a> Recover<'a> {
     }
 
     fn static_array_elem_narrow(&self, root_arr: ValueId) -> Option<erek_ir::StaticTy> {
-        use erek_ir::consts::{Const, TypedArrayTag};
+        use erek_ir::consts::{ConstView, TypedArrayTag};
         let mut pending = vec![root_arr];
         let mut visited: HashSet<ValueId> = HashSet::new();
         let mut common: Option<erek_ir::StaticTy> = None;
@@ -1134,10 +1134,10 @@ impl<'a> Recover<'a> {
                 match &ainst.op {
                     Op::AllocArray { shape: Some(cid) } => {
                         let tag = match self.module.consts.get(*cid) {
-                            Some(Const::TypedArrayLiteral { tag, .. }) => Some(*tag),
-                            Some(Const::ArrayLiteral(outer)) if outer.len() == 1 => {
+                            Some(ConstView::TypedArrayLiteral { tag, .. }) => Some(tag),
+                            Some(ConstView::ArrayLiteral(outer)) if outer.len() == 1 => {
                                 match self.module.consts.get(outer[0]) {
-                                    Some(Const::TypedArrayLiteral { tag, .. }) => Some(*tag),
+                                    Some(ConstView::TypedArrayLiteral { tag, .. }) => Some(tag),
                                     _ => None,
                                 }
                             }
@@ -1150,12 +1150,12 @@ impl<'a> Recover<'a> {
                             Some(TypedArrayTag::U8) => Some(erek_ir::StaticTy::U8),
                             Some(TypedArrayTag::I16) => Some(erek_ir::StaticTy::I16),
                             _ => match self.module.consts.get(*cid) {
-                                Some(Const::ArrayLiteral(items))
+                                Some(ConstView::ArrayLiteral(items))
                                     if !items.is_empty()
                                         && items.iter().all(|&ec| {
                                             matches!(
                                                 self.module.consts.get(ec),
-                                                Some(Const::Bool(_))
+                                                Some(ConstView::Bool(_))
                                             )
                                         }) =>
                                 {
@@ -1521,9 +1521,9 @@ impl<'a> Recover<'a> {
 
     pub(super) fn expr_of_const_dialect(&self, cid: ConstId) -> Option<Expr> {
         if self.is_static_dialect
-            && let Some(erek_ir::Const::Float32(bits)) = self.module.consts.get(cid)
+            && let Some(erek_ir::ConstView::Float32(bits)) = self.module.consts.get(cid)
         {
-            return Some(static_float32_expr(*bits));
+            return Some(static_float32_expr(bits));
         }
         self.lit_of_dialect(cid).map(Expr::Lit)
     }
@@ -1551,8 +1551,8 @@ impl<'a> Recover<'a> {
         let cv = chase_mov(self.module, v);
         match self.module.value(cv)?.def {
             ValueDef::Const(cid) => {
-                if let Some(erek_ir::Const::Float32(bits)) = self.module.consts.get(cid) {
-                    return Some(static_float32_expr(*bits));
+                if let Some(erek_ir::ConstView::Float32(bits)) = self.module.consts.get(cid) {
+                    return Some(static_float32_expr(bits));
                 }
                 lit_of_static(self.module, cid)
                     .filter(Self::is_inline_scalar_static_lit)
@@ -1561,8 +1561,8 @@ impl<'a> Recover<'a> {
             ValueDef::Inst(iid) => match &self.module.inst(iid)?.op {
                 Op::EtsNullValue => Some(Expr::Lit(Lit::Null)),
                 Op::LoadConst(cid) => {
-                    if let Some(erek_ir::Const::Float32(bits)) = self.module.consts.get(*cid) {
-                        return Some(static_float32_expr(*bits));
+                    if let Some(erek_ir::ConstView::Float32(bits)) = self.module.consts.get(*cid) {
+                        return Some(static_float32_expr(bits));
                     }
                     lit_of_static(self.module, *cid)
                         .filter(Self::is_inline_scalar_static_lit)
@@ -3809,7 +3809,7 @@ impl<'a> Recover<'a> {
         let cv = chase_mov(self.module, v);
         matches!(
             const_id_of(self.module, cv).and_then(|cid| self.module.consts.get(cid)),
-            Some(erek_ir::Const::Null | erek_ir::Const::Undefined)
+            Some(erek_ir::ConstView::Null | erek_ir::ConstView::Undefined)
         )
     }
 
@@ -4693,17 +4693,17 @@ impl<'a> Recover<'a> {
     }
 
     fn recover_static_alloc_array(&self, cid: ConstId) -> Expr {
-        use erek_ir::consts::{Const, TypedArrayTag};
+        use erek_ir::consts::{ConstView, TypedArrayTag};
         let (tag, items) = match self.module.consts.get(cid) {
-            Some(Const::TypedArrayLiteral { tag, items }) => (Some(*tag), items.as_slice()),
-            Some(Const::ArrayLiteral(outer)) => {
+            Some(ConstView::TypedArrayLiteral { tag, items }) => (Some(tag), items),
+            Some(ConstView::ArrayLiteral(outer)) => {
                 if outer.len() == 1
-                    && let Some(Const::TypedArrayLiteral { tag, items }) =
+                    && let Some(ConstView::TypedArrayLiteral { tag, items }) =
                         self.module.consts.get(outer[0])
                 {
-                    (Some(*tag), items.as_slice())
+                    (Some(tag), items)
                 } else {
-                    (None, outer.as_slice())
+                    (None, outer)
                 }
             }
             _ => {
@@ -4719,18 +4719,18 @@ impl<'a> Recover<'a> {
             let elem_expr = match (tag, self.module.consts.get(ecid)) {
                 (Some(TypedArrayTag::U1), Some(c)) => {
                     let b = match c {
-                        Const::Bool(b) => *b,
-                        Const::Int8(n) => *n != 0,
-                        Const::Int32(n) => *n != 0,
-                        Const::Int64(n) => *n != 0,
-                        Const::UInt64(n) => *n != 0,
-                        Const::Number(bits) => f64::from_bits(*bits) != 0.0,
+                        ConstView::Bool(b) => b,
+                        ConstView::Int8(n) => n != 0,
+                        ConstView::Int32(n) => n != 0,
+                        ConstView::Int64(n) => n != 0,
+                        ConstView::UInt64(n) => n != 0,
+                        ConstView::Number(bits) => f64::from_bits(bits) != 0.0,
                         _ => false,
                     };
                     Expr::Lit(Lit::Bool(b))
                 }
-                (Some(TypedArrayTag::I8), Some(Const::Int8(n))) => {
-                    build_static_conv_call(Expr::Lit(Lit::Int64((*n as i8) as i64)), "toByte")
+                (Some(TypedArrayTag::I8), Some(ConstView::Int8(n))) => {
+                    build_static_conv_call(Expr::Lit(Lit::Int64(i64::from(n as i8))), "toByte")
                 }
                 (Some(TypedArrayTag::I8 | TypedArrayTag::U8), _) => {
                     let base = self
@@ -4761,14 +4761,14 @@ impl<'a> Recover<'a> {
                         base
                     }
                 }
-                (Some(TypedArrayTag::F32), Some(Const::Number(bits))) => {
-                    static_float32_expr((f64::from_bits(*bits) as f32).to_bits())
+                (Some(TypedArrayTag::F32), Some(ConstView::Number(bits))) => {
+                    static_float32_expr((f64::from_bits(bits) as f32).to_bits())
                 }
-                (Some(TypedArrayTag::F64), Some(Const::Int32(n))) => {
-                    Expr::Lit(Lit::Number(((*n as i32) as f64).to_bits()))
+                (Some(TypedArrayTag::F64), Some(ConstView::Int32(n))) => {
+                    Expr::Lit(Lit::Number(f64::from(n as i32).to_bits()))
                 }
-                (Some(TypedArrayTag::F64), Some(Const::Int8(n))) => {
-                    Expr::Lit(Lit::Number((*n as f64).to_bits()))
+                (Some(TypedArrayTag::F64), Some(ConstView::Int8(n))) => {
+                    Expr::Lit(Lit::Number(f64::from(n).to_bits()))
                 }
                 _ => self
                     .expr_of_const_dialect(ecid)

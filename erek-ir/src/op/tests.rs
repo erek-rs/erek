@@ -2,6 +2,7 @@
 //! opcode predicates.
 
 use super::*;
+use crate::consts::Const;
 
 // ── Single-point operand & entity visitors ───────────────────────────────
 

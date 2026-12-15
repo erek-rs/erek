@@ -96,7 +96,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "usedef",
             "verify",
         ],
-        exact_root_exports: 93,
+        exact_root_exports: 95,
     },
     CrateSurfaceSpec {
         name: "erek-abc-ir",

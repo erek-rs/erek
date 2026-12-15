@@ -4,9 +4,10 @@
 
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, ClassRole, CmpOp, Const, ConstId,
-    Dialect, Edge, EdgeKind, FrameAbi, FuncId, FunctionData, FunctionKind, Inst, InstId, Modifiers,
-    Module, Op, Signature, SourceLang, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticScalarTy,
-    StaticTy, StaticUnOp, TryRegion, Ty, UnOp, Value, ValueDef, ValueId, verify_module,
+    ConstView, Dialect, Edge, EdgeKind, FrameAbi, FuncId, FunctionData, FunctionKind, Inst, InstId,
+    Modifiers, Module, Op, Signature, SourceLang, StaticBinOp, StaticCmpOp, StaticCmpTy,
+    StaticScalarTy, StaticTy, StaticUnOp, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
+    verify_module,
 };
 use erek_opt::const_eval::{CANONICAL_NAN_BITS, CANONICAL_NAN_F32_BITS};
 use erek_opt::inline::{InlinePolicy, SkipReason, inline_module};
@@ -188,7 +189,7 @@ impl StaticIrBuilder {
 
 fn loaded_const(module: &Module, iid: InstId) -> Option<Const> {
     match &module.insts[iid.index()].op {
-        Op::LoadConst(cid) => module.consts.get(*cid).cloned(),
+        Op::LoadConst(cid) => module.consts.get(*cid).map(ConstView::to_owned_const),
         _ => None,
     }
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::testutil::*;
-use erek_ir::{EdgeKind, Op};
+use erek_ir::{Const, EdgeKind, Op};
 
 #[test]
 fn straight_line_alloc_is_single_precise() {

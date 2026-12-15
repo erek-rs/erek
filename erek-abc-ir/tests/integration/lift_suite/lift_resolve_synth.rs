@@ -310,7 +310,7 @@ fn literal_value_rare_kinds() {
     ));
     assert_eq!(
         m.consts.get(shape),
-        Some(&Const::ArrayLiteral(vec![c7, c25, c4, cag, cget])),
+        Some(erek_ir::ConstView::ArrayLiteral(&[c7, c25, c4, cag, cget])),
         "every literal value kind becomes a lossless typed Const (`R3-H9`)"
     );
 }
@@ -480,7 +480,7 @@ fn typed_array_payloads_preserve_exact_typed_array_tags() {
     ];
     assert_eq!(
         m.consts.get(shape),
-        Some(&Const::ArrayLiteral(expected_ids)),
+        Some(erek_ir::ConstView::ArrayLiteral(&expected_ids)),
         "every inline typed-array payload preserves its TypedArrayTag and exact bits (`R1-5`)"
     );
 }
@@ -502,7 +502,7 @@ fn literal_buffer_index_wraps_in_literal_buffer_ref() {
     let buf_ref_cid = m.consts.intern(Const::LiteralBufferRef(inner_cid));
     assert_eq!(
         m.consts.get(shape),
-        Some(&Const::ArrayLiteral(vec![buf_ref_cid]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[buf_ref_cid]))
     );
 }
 
@@ -573,7 +573,10 @@ fn field_value_string_lifts_to_string_constant() {
     let init_cid = m.classes[0].fields[0]
         .initial_value
         .expect("initial_value populated");
-    assert_eq!(m.consts.get(init_cid), Some(&Const::String(want_sym)));
+    assert_eq!(
+        m.consts.get(init_cid),
+        Some(erek_ir::ConstView::String(want_sym))
+    );
 }
 
 // ── Error paths ──────────────────────────────────────────────────────
@@ -735,14 +738,17 @@ fn deep_literal_array_chain_lifts_without_recursion_overflow() {
     );
     let (mut m, mut cur_cid) = lifted_array_shape(&file);
     for _ in 0..depth - 1 {
-        let Some(Const::ArrayLiteral(elems)) = m.consts.get(cur_cid) else {
+        let Some(erek_ir::ConstView::ArrayLiteral(elems)) = m.consts.get(cur_cid) else {
             panic!("expected nested ArrayLiteral");
         };
         assert_eq!(elems.len(), 1);
         cur_cid = elems[0];
     }
     let c42 = m.consts.intern(Const::Int32(42));
-    assert_eq!(m.consts.get(cur_cid), Some(&Const::ArrayLiteral(vec![c42])));
+    assert_eq!(
+        m.consts.get(cur_cid),
+        Some(erek_ir::ConstView::ArrayLiteral(&[c42]))
+    );
 
     let cyc_depth = 4_000usize;
     let mut cyc_arrays = Vec::with_capacity(cyc_depth);
@@ -819,7 +825,7 @@ fn literal_value_bigint_and_async_method_lift_and_do_not_alias_in_base_entity_in
     let c_max = m_bi.consts.intern(Const::Int64(i64::MAX));
     assert_eq!(
         m_bi.consts.get(shape_bi),
-        Some(&Const::ArrayLiteral(vec![c_min, c_neg, c_max])),
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_min, c_neg, c_max])),
     );
 
     let lowered_bi = erek_abc_ir::lower_function(&m_bi, erek_ir::FuncId::new(0))
@@ -863,7 +869,7 @@ fn literal_value_bigint_and_async_method_lift_and_do_not_alias_in_base_entity_in
     ));
     assert_eq!(
         m_method.consts.get(shape_method),
-        Some(&Const::ArrayLiteral(vec![c_mref])),
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_mref])),
     );
     let lowered_m = erek_abc_ir::lower_function(&m_method, erek_ir::FuncId::new(0))
         .expect("lower plain Method array");

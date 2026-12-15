@@ -941,7 +941,7 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
                 },
                 _ => None,
             };
-            matches!(const_opt, Some(Const::MethodRef { func, .. }) if right_set.contains(func))
+            matches!(const_opt, Some(erek_ir::ConstView::MethodRef { func, .. }) if right_set.contains(&func))
         });
         if is_right_leaf {
             checked_right_leaves += 1;

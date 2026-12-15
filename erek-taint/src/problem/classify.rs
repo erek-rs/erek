@@ -8,7 +8,7 @@ use erek_analysis::dataflow::heap::{FieldKey, SiteInfo};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId, FlowSink};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::query::const_string_sym;
-use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, ValueDef, ValueId};
+use erek_ir::{BlockId, ConstView, FuncId, InstId, Module, ObjectEntry, Op, ValueDef, ValueId};
 
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::gap;
@@ -358,30 +358,29 @@ impl<'m> TaintProblem<'m> {
                     }
                     cseen.push(cid);
                     match self.module.consts.get(cid) {
-                        Some(Const::ObjectLiteral { keys, values }) => {
-                            for (&kc, &vc) in keys.iter().zip(values.iter()) {
+                        Some(ConstView::ObjectLiteral(entries)) => {
+                            for &ObjectEntry { key: kc, value: vc } in entries {
                                 if let (
-                                    Some(Const::String(ks)),
-                                    Some(Const::MethodRef { func, .. }),
+                                    Some(ConstView::String(ks)),
+                                    Some(ConstView::MethodRef { func, .. }),
                                 ) = (self.module.consts.get(kc), self.module.consts.get(vc))
-                                    && self.module.sym.resolve(*ks) == Some(prop_name)
-                                    && is_valid(*func)
+                                    && self.module.sym.resolve(ks) == Some(prop_name)
+                                    && is_valid(func)
                                 {
-                                    out.insert(*func);
+                                    out.insert(func);
                                 }
                             }
                         }
-                        Some(Const::ArrayLiteral(items)) => {
+                        Some(ConstView::ArrayLiteral(items)) => {
                             let mut prev_match = false;
                             for &ic in items {
                                 match self.module.consts.get(ic) {
-                                    Some(Const::String(ks)) => {
-                                        prev_match =
-                                            self.module.sym.resolve(*ks) == Some(prop_name);
+                                    Some(ConstView::String(ks)) => {
+                                        prev_match = self.module.sym.resolve(ks) == Some(prop_name);
                                     }
-                                    Some(Const::MethodRef { func, .. }) => {
-                                        if prev_match && is_valid(*func) {
-                                            out.insert(*func);
+                                    Some(ConstView::MethodRef { func, .. }) => {
+                                        if prev_match && is_valid(func) {
+                                            out.insert(func);
                                         }
                                         prev_match = false;
                                     }
@@ -389,7 +388,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
-                        Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
+                        Some(ConstView::LiteralBufferRef(inner)) => cstack.push(inner),
                         _ => {}
                     }
                 }

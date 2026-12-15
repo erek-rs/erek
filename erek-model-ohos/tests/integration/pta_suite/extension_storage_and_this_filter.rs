@@ -42,10 +42,7 @@ fn ui_extension_ability_this_storage_local_storage_carrier_avoids_host_escape() 
     let c_undef = m.consts.intern(Const::Undefined);
     let c_key = m.consts.intern(Const::String(s_key));
     let c_url = m.consts.intern(Const::String(s_page_url));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // `PickerAbility#constructor`: `this.storage = undefined`
     let (ab_ctor, ac_b, ac_p) =
@@ -312,10 +309,7 @@ fn per_obj_loc_this_filter_isolates_siblings_despite_plain_obj_store_and_rearms_
     let s_on_active = m.sym.intern("onActive");
     let s_load_data = m.sym.intern("loadData");
     let s_tag = m.sym.intern("tag");
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // `Base` with `onActive() { this.loadData(); }`
     let (base_ctor, bc_b, bc_p) = add_cls_fn(&mut m, cid, "Base", FunctionKind::Constructor, 0);
@@ -626,10 +620,7 @@ fn untracked_helper_prototype_mutation_stays_sound_while_keeping_clean_siblings_
     let s_on_active = m.sym.intern("onActive");
     let s_load_data = m.sym.intern("loadData");
     let s_tag = m.sym.intern("tag");
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (base_ctor, bc_b, bc_p) = add_cls_fn(&mut m, cid, "Base", FunctionKind::Constructor, 0);
     emit_void(

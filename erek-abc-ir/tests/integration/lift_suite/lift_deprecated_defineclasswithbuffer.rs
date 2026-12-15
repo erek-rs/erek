@@ -39,9 +39,9 @@ fn verify_clean(m: &erek_ir::Module) {
 
 fn const_of(m: &erek_ir::Module, v: ValueId) -> Const {
     match &m.values[v.index()].def {
-        ValueDef::Const(c) => m.consts.get(*c).expect("const").clone(),
+        ValueDef::Const(c) => m.consts.get(*c).expect("const").to_owned_const(),
         ValueDef::Inst(iid) => match &m.insts[iid.index()].op {
-            Op::LoadConst(c) => m.consts.get(*c).expect("const").clone(),
+            Op::LoadConst(c) => m.consts.get(*c).expect("const").to_owned_const(),
             other => panic!("expected LoadConst behind {v:?}, got {other:?}"),
         },
         other => panic!("expected const-defined value for {v:?}, got {other:?}"),
@@ -149,7 +149,9 @@ fn deprecated_defineclasswithbuffer_direct_table_index_lifts_define_class() {
     let c_one = m.consts.intern(Const::Int32(1));
     assert_eq!(
         m.consts.get(members),
-        Some(&Const::ArrayLiteral(vec![c_greet, c_member, c_aff, c_one])),
+        Some(erek_ir::ConstView::ArrayLiteral(&[
+            c_greet, c_member, c_aff, c_one
+        ])),
         "members pool constant matches literal array"
     );
 
@@ -335,7 +337,9 @@ fn deprecated_defineclasswithbuffer_entity_offsets_and_lexenv_read() {
     );
     assert_eq!(
         m.consts.get(members),
-        Some(&Const::ArrayLiteral(vec![c_mem, c_fn, c_aff0, c_zero]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[
+            c_mem, c_fn, c_aff0, c_zero
+        ]))
     );
 
     // Join block must carry the non-trivial Phi joining `[1.0, 2.0]` materialized

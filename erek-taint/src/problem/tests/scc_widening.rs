@@ -526,7 +526,7 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
 
     let c_undef = m.consts.push(Const::Undefined);
     let c_zero = m.consts.push(Const::Int32(0));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_album_ctor, b_ac_entry) =
         add_fn_in(&mut m, cid, "AlbumInfo", FunctionKind::Constructor, 4);
@@ -906,7 +906,7 @@ fn cross_prop_dyn_map_and_new_ctor_return_cycle_widens_first_hop() {
     let [s_sink_ai_json, s_sink_ai_leaf] = syms(&mut m, ["sink_ai_json", "sink_ai_count_leaf"]);
     let c_undef = m.consts.push(Const::Undefined);
     let c_zero = m.consts.push(Const::Int32(0));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let f_pa_ctor = mk_trivial_ctor(&mut m, cid, "PhotoAlbum");
     let (f_ai_ctor, b_ai_entry) = add_fn_in(&mut m, cid, "AlbumInfo", FunctionKind::Constructor, 4);
@@ -1039,7 +1039,7 @@ fn oo_backpointer_cycle_does_not_pollute_album_count_scc() {
     let [s_sink_album, s_sink_view] = syms(&mut m, ["sink_bp_album", "sink_bp_view"]);
     let c_undef = m.consts.push(Const::Undefined);
     let c_zero = m.consts.push(Const::Int32(0));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let f_album_ctor = mk_trivial_ctor(&mut m, cid, "Album");
     let f_view_ctor = mk_trivial_ctor(&mut m, cid, "BrowserView");
@@ -1138,7 +1138,7 @@ fn multi_property_cycle_fg_collapses() {
     let [s_f, s_g, s_cur_a, s_cur_b, s_leaf] = syms(&mut m, ["f", "g", "curA", "curB", "leaf"]);
     let [s_sink_f_peer, s_sink_g_peer] = syms(&mut m, ["sink_f_peer_leaf", "sink_g_peer_leaf"]);
     let [s_sink_leaf, s_sink_json] = syms(&mut m, ["sink_fg_leaf", "sink_fg_json"]);
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_set_f, b_sf) = add_fn_in(&mut m, cid, "setF", FunctionKind::Function, 5);
     let [p_sf_dst, p_sf_holder] = user_params(&m, f_set_f);

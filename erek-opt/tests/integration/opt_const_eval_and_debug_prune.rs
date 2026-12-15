@@ -19,9 +19,9 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, CallKind, CmpOp, ColumnEntry, Const, DebugData, DefineClassData, Edge, EdgeKind,
-    EnvBase, FunctionKind, InstId, LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module,
-    Op, UnOp, ValueDef, ValueId, verify_module,
+    BinOp, CallKind, CmpOp, ColumnEntry, Const, ConstView, DebugData, DefineClassData, Edge,
+    EdgeKind, EnvBase, FunctionKind, InstId, LexEnvKind, LineEntry, LocalName, LocalScope,
+    Modifiers, Module, ObjectEntry, Op, UnOp, ValueDef, ValueId, verify_module,
 };
 use erek_opt::const_eval::CANONICAL_NAN_BITS;
 use erek_opt::copyprop::CopyProp;
@@ -44,7 +44,7 @@ fn verify_ok(module: &Module) {
 
 fn loaded_const(module: &Module, iid: InstId) -> Option<Const> {
     match &module.inst(iid)?.op {
-        Op::LoadConst(cid) => module.consts.get(*cid).cloned(),
+        Op::LoadConst(cid) => module.consts.get(*cid).map(ConstView::to_owned_const),
         _ => None,
     }
 }
@@ -86,10 +86,7 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
             let c_f32_2 = b.konst(Const::Float32(2.5_f32.to_bits()));
             let c_null = b.konst(Const::Null);
             let c_undef = b.konst(Const::Undefined);
-            let empty_obj_shape = b.konst(Const::ObjectLiteral {
-                keys: Vec::new(),
-                values: Vec::new(),
-            });
+            let empty_obj_shape = b.konst(Const::ObjectLiteral(Vec::new()));
 
             let v_empty = b.emit_val(Op::LoadConst(c_empty));
             let v_abc = b.emit_val(Op::LoadConst(c_abc));
@@ -620,10 +617,7 @@ fn inline_rejects_nested_lexenv_capture_across_methodref_and_definemethod() {
         let k_sym = b.sym("m");
         let k_cid = b.konst(Const::String(k_sym));
         let mr_cid = b.konst(Const::method_ref(nested_reader));
-        let shape = b.konst(Const::ObjectLiteral {
-            keys: vec![k_cid],
-            values: vec![mr_cid],
-        });
+        let shape = b.konst(Const::ObjectLiteral(vec![ObjectEntry::new(k_cid, mr_cid)]));
         let obj = b.emit_val(Op::AllocObject { shape });
         b.emit_void(Op::Return { value: Some(obj) });
     }
@@ -666,10 +660,7 @@ fn inline_rejects_nested_lexenv_capture_across_methodref_and_definemethod() {
     {
         let mut b = V2Builder::new(&mut module, g_dm);
         let m_sym = b.sym("m");
-        let empty_shape = b.konst(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = b.konst(Const::ObjectLiteral(Vec::new()));
         let home = b.emit_val(Op::AllocObject { shape: empty_shape });
         let df = b.emit_val(Op::DefineFunc {
             body: nested_reader,

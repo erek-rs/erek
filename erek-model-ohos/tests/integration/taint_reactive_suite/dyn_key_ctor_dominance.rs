@@ -301,10 +301,7 @@ fn dyn_key_ctor_dominance_allows_date_now_adapter_and_diamond_across_25_sites_an
         let s_taint_dom = m.sym.intern("TAINT_DOM");
         let s_secret_dom = m.sym.intern("secret");
         let s_sink_dom = m.sym.intern("sink_dom");
-        let empty_dom = m.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_dom = m.consts.push_object([]);
         let (_, v_box) = push_op(&mut m, b_rd, Op::AllocObject { shape: empty_dom }, true);
         let (_, v_td) = push_op(
             &mut m,
@@ -434,10 +431,7 @@ fn dyn_key_ctor_dominance_allows_date_now_adapter_and_diamond_across_25_sites_an
         }
 
         if matches!(case, Case::DeleteStartExists) {
-            let empty_obj = m.consts.push(Const::ObjectLiteral {
-                keys: Vec::new(),
-                values: Vec::new(),
-            });
+            let empty_obj = m.consts.push_object([]);
             let (_, v_other) = push_op(&mut m, b_main, Op::AllocObject { shape: empty_obj }, true);
             let (_, v_del_k) = push_op(&mut m, b_main, Op::LoadConst(c_start_str), true);
             let _ = push_op(

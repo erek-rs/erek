@@ -13,8 +13,8 @@ pub(crate) use erek_analysis::dataflow::is_any_index_compatible_prop_str;
 use erek_analysis::module_link::ModuleLinkTable;
 pub(crate) use erek_ir::query::const_string_sym;
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, DefineClassData, Dialect, FuncId, InstId, LitMethodKind,
-    Modifiers, Module, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, ConstView, DefineClassData, Dialect, FuncId, InstId, LitMethodKind,
+    Modifiers, Module, ObjectEntry, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
@@ -625,17 +625,17 @@ pub(crate) fn resolve_namespace_import_sources(
 pub(crate) fn const_uint_specifier(module: &Module, v: ValueId) -> Option<u32> {
     let cid = erek_ir::query::const_id_of(module, v)?;
     match module.consts.get(cid)? {
-        Const::Int8(n) => Some(u32::from(*n)),
-        Const::Int32(n) => Some(*n),
-        Const::Int64(n) => u32::try_from(*n).ok(),
-        Const::UInt64(n) => u32::try_from(*n).ok(),
-        Const::Float32(bits) => {
-            let f = f64::from(f32::from_bits(*bits));
+        ConstView::Int8(n) => Some(u32::from(n)),
+        ConstView::Int32(n) => Some(n),
+        ConstView::Int64(n) => u32::try_from(n).ok(),
+        ConstView::UInt64(n) => u32::try_from(n).ok(),
+        ConstView::Float32(bits) => {
+            let f = f64::from(f32::from_bits(bits));
             (f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0)
                 .then_some(f as u32)
         }
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             (f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0)
                 .then_some(f as u32)
         }
@@ -1003,19 +1003,19 @@ pub(super) fn collect_class_static_method_sites(
     static_method_class_sites: &mut HashMap<FuncId, Vec<InstId>>,
 ) {
     match module.consts.get(cls.members) {
-        Some(Const::ArrayLiteral(items)) => {
+        Some(ConstView::ArrayLiteral(items)) => {
             let mut has_pending_name = false;
             let mut pair_idx = 0usize;
             for &item_cid in items {
                 match module.consts.get(item_cid) {
-                    Some(Const::String(_)) => has_pending_name = true,
-                    Some(Const::MethodRef { func: mfid, .. }) => {
+                    Some(ConstView::String(_)) => has_pending_name = true,
+                    Some(ConstView::MethodRef { func: mfid, .. }) => {
                         let is_static = cls
                             .member_attrs
                             .get(pair_idx)
                             .is_some_and(|attr| attr.is_static);
                         if has_pending_name && is_static {
-                            let entry = static_method_class_sites.entry(*mfid).or_default();
+                            let entry = static_method_class_sites.entry(mfid).or_default();
                             if entry.last() != Some(&class_site) {
                                 entry.push(class_site);
                             }
@@ -1027,13 +1027,20 @@ pub(super) fn collect_class_static_method_sites(
                 }
             }
         }
-        Some(Const::ObjectLiteral { keys, values }) => {
-            for (idx, (&k_cid, &v_cid)) in keys.iter().zip(values.iter()).enumerate() {
-                if let (Some(Const::String(_)), Some(Const::MethodRef { func: mfid, .. })) =
+        Some(ConstView::ObjectLiteral(entries)) => {
+            for (
+                idx,
+                &ObjectEntry {
+                    key: k_cid,
+                    value: v_cid,
+                },
+            ) in entries.iter().enumerate()
+            {
+                if let (Some(ConstView::String(_)), Some(ConstView::MethodRef { func: mfid, .. })) =
                     (module.consts.get(k_cid), module.consts.get(v_cid))
                     && cls.member_attrs.get(idx).is_some_and(|attr| attr.is_static)
                 {
-                    let entry = static_method_class_sites.entry(*mfid).or_default();
+                    let entry = static_method_class_sites.entry(mfid).or_default();
                     if entry.last() != Some(&class_site) {
                         entry.push(class_site);
                     }
@@ -1659,11 +1666,11 @@ pub(super) fn is_plain_shallow_src(
         Some(Op::AllocArray { .. }) => true,
         Some(Op::AllocObject { shape }) if !array_only => !matches!(
             module.consts.get(*shape),
-            Some(Const::ObjectLiteral { values, .. })
-                if values.iter().any(|&vc| {
+            Some(ConstView::ObjectLiteral(entries))
+                if entries.iter().any(|e| {
                     matches!(
-                        module.consts.get(vc),
-                        Some(Const::MethodRef {
+                        module.consts.get(e.value),
+                        Some(ConstView::MethodRef {
                             kind: LitMethodKind::Getter | LitMethodKind::Setter,
                             ..
                         })

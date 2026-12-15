@@ -198,10 +198,7 @@ fn uiability_arrow_listener_preserves_sealed_this_while_returning_closure_escape
     let s_sink_lex_phase_ok = m.sym.intern("sink_lex_cross_phase_ok");
     let s_sink_bad_album = m.sym.intern("sink_bad_album_picker");
 
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
     let s_ev_name = m.sym.intern("windowStageEvent");
     let c_ev_name = m.consts.push(Const::String(s_ev_name));
     let s_leak_name = m.sym.intern("leakEvent");

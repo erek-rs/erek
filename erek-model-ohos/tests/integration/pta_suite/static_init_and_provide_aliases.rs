@@ -12,10 +12,7 @@ fn define_method_static_initializer_in_cyclic_esm_resolves_const_strings_and_pro
 
     let mut m = Module::new();
     let c_undef = m.consts.intern(Const::Undefined);
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
     let c_empty_arr = m.consts.intern(Const::ArrayLiteral(Vec::new()));
 
     let s_constants = m.sym.intern("Constants");
