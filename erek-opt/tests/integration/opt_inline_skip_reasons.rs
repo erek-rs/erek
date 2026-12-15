@@ -1,7 +1,7 @@
 //! Inline skip-reason coverage: the eligibility arms no
 //! corpus function produces — `CalleeForeignValue` (all four emit
 //! sites), `CallBlockIsHandler`, `slot_roles`-driven `CallTypeUnknown`,
-//! the annotation-element arms, the `resolve_callee` Mov/guard/bound
+//! the annotation-element arms, the `resolve_callee` Mov/guard/cycle
 //! arms, the nested-definition walk arms, the phi remap and
 //! multi-return continuation of a multi-block callee, the step-H
 //! exception participation, and the empty-block clone skip. Plus the
@@ -325,9 +325,10 @@ fn annotation_element_arms_fall_through_to_default() {
     );
 }
 
-/// `resolve_callee`'s Mov pass-through (the callee chain inlines), the
-/// two `AllocClosure` shape guards, the non-closure leaf, and the
-/// 16-iteration chain bound.
+/// `resolve_callee`'s Mov pass-through (1-hop and deep `> 16`-hop chains
+/// inline without an arbitrary hop cap), the two `AllocClosure` shape
+/// guards, the non-closure leaf, and Floyd cycle safety on malformed
+/// cyclic `Mov` chains.
 #[test]
 fn resolve_callee_mov_chain_and_guards() {
     let mut module = Module::new();
@@ -370,7 +371,7 @@ fn resolve_callee_mov_chain_and_guards() {
             args: vec![num],
             kind: CallKind::Dynamic,
         });
-        // (d) A 17-long Mov chain: the 16-iteration bound cuts it.
+        // (d) A 24-hop Mov chain: `erek_ir::peel_movs` resolves without a 16-hop cap.
         let df = b.emit_val(Op::DefineFunc {
             body: g,
             env: EnvBase::Current,
@@ -378,7 +379,7 @@ fn resolve_callee_mov_chain_and_guards() {
             length: 1,
         });
         let mut cur = b.emit_val(Op::AllocClosure { func: df });
-        for _ in 0..17 {
+        for _ in 0..24 {
             cur = b.emit_val(Op::Mov { src: cur });
         }
         let arg = b.emit_number(4.0);
@@ -388,11 +389,25 @@ fn resolve_callee_mov_chain_and_guards() {
             args: vec![arg],
             kind: CallKind::Dynamic,
         });
+        // (e) Malformed cyclic Mov chain: Floyd cycle-breaker terminates cleanly.
+        let (cyc_iid, cyc_opt) = b.emit(Op::Mov { src: p });
+        let cyc_vid = cyc_opt.expect("Mov produces a value");
+        b.module.insts[cyc_iid.index()].op = Op::Mov { src: cyc_vid };
+        let arg = b.emit_number(5.0);
+        b.emit_val(Op::Call {
+            callee: cyc_vid,
+            this: None,
+            args: vec![arg],
+            kind: CallKind::Dynamic,
+        });
         b.emit_void(Op::Return { value: None });
     }
 
     let report = inline_module(&mut module, &Default::default());
-    assert_eq!(report.sites_inlined, 1, "only the Mov-chained site");
+    assert_eq!(
+        report.sites_inlined, 2,
+        "both 1-hop and 24-hop Mov sites inline"
+    );
     assert_eq!(
         report.skips.get(&SkipReason::UnresolvedCallee),
         Some(&3),

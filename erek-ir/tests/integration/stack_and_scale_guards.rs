@@ -3,10 +3,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use erek_ir::cfg::{DomTree, NormalSuccs};
+use erek_ir::remap::{FragmentRemapper, remap_module_body};
 use erek_ir::{
-    BlockId, Const, DomTree, DynPrim, Edge, EdgeKind, EnvBase, ExceptionHandlerMap,
-    FragmentRemapper, LexEnvKind, NormalSuccs, Op, SwitchData, Ty, ValueId,
-    modules_structurally_eq, normal_succs, remap_module_body, verify_func, verify_module,
+    BlockId, Const, DynPrim, Edge, EdgeKind, EnvBase, ExceptionHandlerMap, LexEnvKind, Op,
+    SwitchData, Ty, ValueId, modules_structurally_eq, normal_succs, verify_func, verify_module,
 };
 
 use crate::common::{

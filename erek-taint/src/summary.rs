@@ -1,4 +1,4 @@
-//! Builtin and library summary registry (`design/analysis.md`).
+//! Builtin and library summary registry.
 //!
 //! One flat record per builtin, keyed by `(Sym, Arity)`. The registry
 //! owns its interner, so keys are module-independent and one registry
@@ -39,7 +39,7 @@
 //!   exclusive-with-callback still enters the user callback. Default
 //!   false.
 //!
-//! ## The fallback ladder (`design/analysis.md`)
+//! ## The fallback ladder
 //!
 //! 1. user-registered direct-name summary → apply on the call-to-return
 //!    edge (exclusive also kills the call edge into the callee and
@@ -344,7 +344,7 @@ impl Summary {
     }
 }
 
-/// Registry miss/hit counters (`design/analysis.md`).
+/// Registry miss/hit counters.
 #[derive(Clone, Debug, Default)]
 pub struct RegistryStats {
     /// Summary lookups performed.
@@ -726,7 +726,7 @@ pub enum FallbackStep {
 
 /// The builtin summaries, seeded by corpus frequency of global-name
 /// call sites across the 1,149 runtime-passed fixtures plus prototype,
-/// higher-order callback, and `Promise` models (`design/analysis.md`).
+/// higher-order callback, and `Promise` models.
 ///
 /// Corpus evidence (5625 call sites, 5079 with a resolvable name):
 /// `print` dominates at 3795; the rest of the head is user-defined test

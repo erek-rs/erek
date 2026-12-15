@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use erek_analysis::callgraph::reactive::{
     AttachedClassAccessor, ContextProvideSite, DYNAMIC_CONTEXT_CHANNEL_SYM, DataSourceIterCall,
     ReactiveWrapperKind, ViewRenderCall, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
-    peel_callable_func,
 };
 use erek_analysis::dataflow::const_strings::is_nullish_val;
 use erek_analysis::dataflow::{
     FieldKey, classify_dyn_prop_key, const_string_sym, definitely_not_callable, peel_movs,
 };
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use super::accessors::CollectedAccessors;
@@ -280,12 +280,22 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             let g_opt = if is_nullish_val(module, *getter) {
                                 Some(None)
                             } else {
-                                peel_callable_func(module, *getter).map(Some)
+                                peel_closure_func_with_policy(
+                                    module,
+                                    *getter,
+                                    CarrierPolicy::CALLABLE_NO_GENERATORS,
+                                )
+                                .map(Some)
                             };
                             let s_opt = if is_nullish_val(module, *setter) {
                                 Some(None)
                             } else {
-                                peel_callable_func(module, *setter).map(Some)
+                                peel_closure_func_with_policy(
+                                    module,
+                                    *setter,
+                                    CarrierPolicy::CALLABLE_NO_GENERATORS,
+                                )
+                                .map(Some)
                             };
                             if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
                                 sealed_accessor_attach_insts.insert(iid);
@@ -351,7 +361,11 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             if ident == "registerNamedRoute" {
                                 root_registration_calls.insert(iid);
                                 if let Some(&cb_val) = args.first()
-                                    && let Some(rfid) = peel_callable_func(module, cb_val)
+                                    && let Some(rfid) = peel_closure_func_with_policy(
+                                        module,
+                                        cb_val,
+                                        CarrierPolicy::CALLABLE_NO_GENERATORS,
+                                    )
                                 {
                                     route_factory_funcs.insert(rfid);
                                 }

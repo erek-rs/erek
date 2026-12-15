@@ -14,6 +14,7 @@ use erek_analysis::dataflow::{
     StaticLexEnvIndex, const_string_sym, definitely_not_callable, peel_movs,
 };
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{
     CallKind, ClassId, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, SuperKey, Sym,
     ValueDef, ValueId,
@@ -678,7 +679,11 @@ pub(super) fn init_and_index_sdk_super(
                     value: mval,
                     ..
                 } = &inst.op
-                    && let Some(mfid) = peel_callable_func(module, *mval)
+                    && let Some(mfid) = peel_closure_func_with_policy(
+                        module,
+                        *mval,
+                        CarrierPolicy::METHOD_OR_CLOSURE,
+                    )
                 {
                     let pobj = peel_movs(module, *object);
                     if let Some(&cls_site) =

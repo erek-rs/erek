@@ -1,6 +1,7 @@
 //! Integration and 256 KiB-stack scale tests for `erek_ir::regalloc` (`DomColorer`,
 //! `N21` catch-handler phi pinning, `HandlerStorePlan`, `verify_coloring`, and `merge_try_block_ranges`).
 
+use erek_ir::parallel_copy::resolve_parallel_copies;
 use erek_ir::regalloc::{
     ColorConfig, ColoringConflict, DomColorer, RegAllocHooks, allocate_registers_with_hooks,
     count_colorable_values, count_colorable_values_with_hooks, merge_try_block_ranges,
@@ -8,8 +9,7 @@ use erek_ir::regalloc::{
 };
 use erek_ir::{
     BinOp, BlockId, CallKind, Catch, Dialect, Edge, EdgeKind, FrameAbi, FuncBuilder, FunctionKind,
-    InstId, Module, Op, TryRegion, Ty, UnOp, ValueDef, ValueId, resolve_parallel_copies,
-    verify_module,
+    InstId, Module, Op, TryRegion, Ty, UnOp, ValueDef, ValueId, verify_module,
 };
 
 #[test]

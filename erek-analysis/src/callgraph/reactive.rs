@@ -2254,38 +2254,9 @@ impl ReactiveModelIndex {
 
 /// Resolve a direct callable `ValueId` (`DefineFunc`, `AllocClosure`, `MethodRef`, …) to its [`FuncId`].
 #[must_use]
-pub fn peel_callable_func(module: &Module, mut cur: ValueId) -> Option<FuncId> {
-    let mut visited = HashSet::new();
-    while visited.len() < 16 && visited.insert(cur) {
-        let v = module.value(cur)?;
-        match v.def {
-            ValueDef::Const(cid) => {
-                return match module.consts.get(cid) {
-                    Some(Const::MethodRef { func, .. }) => Some(*func),
-                    _ => None,
-                };
-            }
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op)? {
-                Op::Mov { src }
-                | Op::AllocClosure { func: src }
-                | Op::CreateGenerator { func: src }
-                | Op::CreateAsyncGenerator { func: src }
-                | Op::DefineMethod { func: src, .. } => {
-                    cur = peel_movs(module, *src);
-                }
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(cid) => {
-                    return match module.consts.get(*cid) {
-                        Some(Const::MethodRef { func, .. }) => Some(*func),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
+#[inline]
+pub fn peel_callable_func(module: &Module, cur: ValueId) -> Option<FuncId> {
+    erek_ir::query::peel_closure_func(module, cur)
 }
 
 /// Match `get <prop>() { return this.<backing_prop>.get(); }` (or `.getUnmonitored()`,
@@ -2525,4 +2496,107 @@ pub fn recognize_reactive_setter_body(
         }
     }
     saw_set_call
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erek_ir::module::ClassData;
+    use erek_ir::{Dialect, EnvBase, FrameAbi, FuncBuilder, Ty, verify_module};
+
+    #[test]
+    fn peel_callable_func_peels_deep_closure_and_guard_chains() {
+        let mut m = Module::new();
+        let cls_sym = m.sym.intern("Lpkg/CallableCarrier;");
+        let cls_id = ClassId::new(m.classes.len() as u32);
+        m.classes.push(ClassData::new(cls_sym, cls_sym));
+
+        let target_sym = m.sym.intern("target");
+        let target = {
+            let mut b = FuncBuilder::new(
+                &mut m,
+                target_sym,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &[Ty::Any, Ty::Any, Ty::Any],
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+
+        let mref_sym = m.sym.intern("mref_target");
+        let mref_target = {
+            let mut b = FuncBuilder::new(
+                &mut m,
+                mref_sym,
+                FunctionKind::Generator,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &[Ty::Any, Ty::Any, Ty::Any],
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            b.finish()
+        };
+
+        let outer_sym = m.sym.intern("outer");
+        let method_sym = m.sym.intern("cb");
+        let mut b = FuncBuilder::new(
+            &mut m,
+            outer_sym,
+            FunctionKind::Function,
+            Dialect::DynamicEcma,
+            FrameAbi::DYNAMIC_DEFAULT,
+            &[Ty::Any, Ty::Any, Ty::Any],
+        );
+        let def_fn = b.emit_val(
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: target,
+                captures: Vec::new(),
+                length: 0,
+            },
+            Ty::Any,
+        );
+        let clos = b.emit_val(Op::AllocClosure { func: def_fn }, Ty::Any);
+        let proto_obj = b.const_undefined();
+        let mut cur = b.emit_val(
+            Op::DefineMethod {
+                object: proto_obj,
+                name: method_sym,
+                func: clos,
+                length: 0,
+            },
+            Ty::Any,
+        );
+        for i in 0..24 {
+            cur = if i % 2 == 0 {
+                b.emit_val(Op::Mov { src: cur }, Ty::Any)
+            } else {
+                b.emit_val(
+                    Op::CheckCast {
+                        val: cur,
+                        target: cls_id,
+                        non_null: false,
+                    },
+                    Ty::Any,
+                )
+            };
+        }
+        let mref_val = b.const_val(Const::method_ref(mref_target));
+        let gen_val = b.emit_val(Op::CreateGenerator { func: mref_val }, Ty::Any);
+        b.ret(Some(gen_val));
+        let _ = b.finish();
+
+        let report = verify_module(&m);
+        assert!(
+            report.is_ok(),
+            "test module must pass verify_module: {:?}",
+            report.errors
+        );
+        assert_eq!(peel_callable_func(&m, cur), Some(target));
+        assert_eq!(peel_callable_func(&m, gen_val), Some(mref_target));
+    }
 }

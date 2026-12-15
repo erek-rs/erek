@@ -2,9 +2,29 @@
 //! lookup, and iterative Georgiadis–Tarjan–Werneck (*JGAA* 2006) Semi-NCA
 //! dominator trees over flat CSR adjacency buffers (`R2-D1`, `#51`, `#92`).
 //!
+//! - **[`DomTree`] & [`IndexedDom`]**: compute iterative Reverse Post-Order
+//!   ([`compute_rpo`] / [`compute_rpo_with`], `N10`) + iterative
+//!   Georgiadis–Tarjan–Werneck Semi-NCA ancestor walks (`idom: Vec<u32>`)
+//!   without `O(V^2)` bit-matrix dominance, using `O(V + E)` CSR predecessor
+//!   scratch during construction and `O(V)` persistent dominator and Euler
+//!   `(tin, tout)` interval tables for `O(1)` dominance and tree-depth queries
+//!   over both Normal and Exception-Augmented CFGs (with [`Dominators`] and
+//!   [`PostDominators`] re-exported from [`crate::dom`]).
+//! - **[`ExceptionHandlerMap`]**: dense CSR index over [`crate::TryRegion`]s
+//!   exposing both **lexical** queries (`handlers_of`, [`augmented_succs`],
+//!   [`augmented_succs_with_map`] — used by bytecode try-range lowering and
+//!   structured decompilation) and **throwing-only** queries
+//!   (`throwing_handlers_of`, [`block_may_throw`],
+//!   [`augmented_succs_throwing`] — used by dataflow and SSA optimization).
+//! - **[`NormalSuccs`]**: stack-inline storage returned by [`normal_succs`] for
+//!   `0..=2` deduplicated normal-edge terminator targets without heap
+//!   allocation, spilling to the heap only for `>= 3`-target [`Op::Switch`]
+//!   terminators (convenience wrappers [`inst_succs`] and [`block_succs`]
+//!   materialize `Vec<BlockId>`).
+//!
 //! All traversals (DFS/RPO, path-compressed `eval`, dominator-tree Euler tours,
-//! and exception-augmented walks) run over explicit heap workstacks with `O(1)`
-//! call-stack usage and zero recursion.
+//! natural-loop back-edge discovery, and exception-augmented walks) run over
+//! explicit heap workstacks with `O(1)` call-stack usage and zero recursion.
 
 use std::collections::{HashMap, HashSet};
 

@@ -1,19 +1,74 @@
-//! Typed constant pool (`design/ir.md`, `#57` `R3-H9`, `#72`, `#77`):
-//! literal-array table indices and container offsets stay in the file layer;
-//! the IR stores semantic [`Const`] values and [`ConstId`]-linked literal
-//! shapes with lossless tag fidelity.
+//! Typed constant pool and whole-pool method-reference indexing (`#57` `R3-H9`,
+//! `#72`, `#77`, `#148`): literal-array table indices and container offsets
+//! stay in the file layer; the IR stores semantic [`Const`] values and
+//! [`ConstId`]-linked literal shapes with lossless tag fidelity.
 //!
 //! The pool is append-only (`T1`): pushing or interning a constant never
-//! changes an existing [`ConstId`]. Array/object/typed-array literal shapes
-//! reference child constants via [`ConstId`], keeping [`Const`] flat and
+//! changes an existing [`ConstId`]. Array/object/typed-array/buffer-ref literal
+//! shapes reference child constants via [`ConstId`], keeping [`Const`] flat and
 //! non-recursive. Deduplication uses `hashbrown::HashTable<u32>` indexing
 //! `consts: Vec<Const>` directly with zero duplicate [`Const`] clones (`#72`).
+//!
+//! # Canonical Traversal & Memoized `MethodRef` Queries
+//!
+//! - **Direct child inspection**: [`Const::is_composite`], [`Const::for_each_child`],
+//!   [`ConstPool::is_composite`], and [`ConstPool::for_each_child`] expose one
+//!   canonical left-to-right child ordering across [`Const::ArrayLiteral`],
+//!   [`Const::TypedArrayLiteral`], [`Const::ObjectLiteral`] (`keys` followed by
+//!   `values`), and [`Const::LiteralBufferRef`].
+//! - **Per-root cycle-safe iterative queries**: [`ConstPool::visit_method_refs`],
+//!   [`ConstPool::collect_method_refs`], and [`ConstPool::contains_method_ref`]
+//!   fast-path out-of-bounds and non-`MethodRef` scalar entries in `O(1)` time
+//!   with zero heap allocations (and [`ConstPool::visit_method_refs`] /
+//!   [`ConstPool::contains_method_ref`] also fast-path direct
+//!   [`Const::MethodRef`] roots with zero allocations, while
+//!   [`ConstPool::collect_method_refs`] seeds deduplication over pre-existing
+//!   `out` items in `O(|out|)` only when `MethodRef`s are emitted). Composite
+//!   DAGs traverse an explicit heap workstack +
+//!   [`crate::collections::HybridBitSet`] with zero arbitrary node-count
+//!   truncation; callers accumulating across many roots into one growing vector
+//!   should prefer [`ConstPool::visit_method_refs`] with a caller-owned
+//!   [`crate::collections::HybridBitSet`] (or post-pass `sort_unstable` +
+//!   `dedup`).
+//! - **Whole-pool output-sensitive memoization**: [`ConstMethodIndex`] resolves
+//!   every [`ConstId`] in a [`ConstPool`] to its sorted, deduplicated
+//!   `Arc<[FuncId]>` slice (`O(V + E)` structural traversal over
+//!   `V = |ConstPool|` entries and `E` composite child-reference edges when
+//!   composites wrap at most one non-empty pointer-shared `Arc<[FuncId]>`,
+//!   plus duplicate-contributor slice-equality checks `cur.as_ref() == arc.as_ref()`
+//!   when `!Arc::ptr_eq`, and `O(Σ |set| log F)` set-merge time /
+//!   `O(V + total_materialized_refs)` storage when multi-contributor composites
+//!   union distinct [`FuncId`] sets, falling back to iterative Tarjan SCC
+//!   consolidation only when forward or cyclic [`ConstId`] edges exist).
+//!
+//! ```
+//! use erek_ir::consts::{Const, ConstMethodIndex, ConstPool, LitMethodKind};
+//! use erek_ir::FuncId;
+//!
+//! let mut pool = ConstPool::new();
+//! let k_get = pool.intern(Const::Int32(0));
+//! let m_get = pool.intern(Const::method_ref_with_kind(FuncId::new(2), LitMethodKind::Getter));
+//! let m_run = pool.intern(Const::method_ref(FuncId::new(1)));
+//! let obj = pool.push_object(vec![k_get], vec![m_get]);
+//! let root = pool.push_array(vec![obj, m_run, obj]);
+//!
+//! assert!(pool.contains_method_ref(root));
+//! let mut encounter = Vec::new();
+//! pool.collect_method_refs(root, &mut encounter);
+//! assert_eq!(encounter, vec![FuncId::new(2), FuncId::new(1)]);
+//!
+//! let index = ConstMethodIndex::build(&pool);
+//! assert_eq!(index.get(root), &[FuncId::new(1), FuncId::new(2)]);
+//! ```
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 
 use hashbrown::HashTable;
 
+use crate::collections::HybridBitSet;
 use crate::id::{ConstId, FuncId, Sym};
 
 /// Capacity overflow error returned by [`ConstPool::try_push`] and
@@ -203,6 +258,95 @@ impl Const {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Const::UInt64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Return `true` when this constant is a composite container referencing
+    /// child [`ConstId`]s ([`Self::ArrayLiteral`], [`Self::TypedArrayLiteral`],
+    /// [`Self::ObjectLiteral`], or [`Self::LiteralBufferRef`]).
+    #[must_use]
+    #[inline]
+    pub const fn is_composite(&self) -> bool {
+        matches!(
+            self,
+            Self::ArrayLiteral(_)
+                | Self::TypedArrayLiteral { .. }
+                | Self::ObjectLiteral { .. }
+                | Self::LiteralBufferRef(_)
+        )
+    }
+
+    /// Visit every direct child [`ConstId`] of a composite [`Const`] in
+    /// deterministic left-to-right order (`N20`):
+    /// - [`Self::ArrayLiteral`] and [`Self::TypedArrayLiteral`]: `items` in
+    ///   slice order;
+    /// - [`Self::ObjectLiteral`]: `keys` in slice order followed by `values` in
+    ///   slice order;
+    /// - [`Self::LiteralBufferRef`]: the single target [`ConstId`];
+    /// - All scalar and [`Self::MethodRef`] variants: zero children.
+    #[inline]
+    pub fn for_each_child(&self, mut f: impl FnMut(ConstId)) {
+        match self {
+            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => {
+                for &cid in items {
+                    f(cid);
+                }
+            }
+            Self::ObjectLiteral { keys, values } => {
+                for &cid in keys {
+                    f(cid);
+                }
+                for &cid in values {
+                    f(cid);
+                }
+            }
+            Self::LiteralBufferRef(inner) => f(*inner),
+            Self::Undefined
+            | Self::Hole
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Int8(_)
+            | Self::Int32(_)
+            | Self::Float32(_)
+            | Self::Number(_)
+            | Self::Int64(_)
+            | Self::UInt64(_)
+            | Self::Accessor(_)
+            | Self::MethodAffiliate(_)
+            | Self::BuiltinTypeIndex(_)
+            | Self::EtsImplements(_)
+            | Self::LitNull(_)
+            | Self::String(_)
+            | Self::BigInt(_)
+            | Self::MethodRef { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn child_count(&self) -> usize {
+        match self {
+            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => items.len(),
+            Self::ObjectLiteral { keys, values } => keys.len() + values.len(),
+            Self::LiteralBufferRef(_) => 1,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn child_at(&self, idx: usize) -> Option<ConstId> {
+        match self {
+            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => {
+                items.get(idx).copied()
+            }
+            Self::ObjectLiteral { keys, values } => {
+                if idx < keys.len() {
+                    Some(keys[idx])
+                } else {
+                    values.get(idx - keys.len()).copied()
+                }
+            }
+            Self::LiteralBufferRef(inner) => (idx == 0).then_some(*inner),
             _ => None,
         }
     }
@@ -424,6 +568,406 @@ impl ConstPool {
     pub fn is_empty(&self) -> bool {
         self.consts.is_empty()
     }
+
+    /// Return `true` iff `id` resolves to a composite constant in this pool
+    /// (see [`Const::is_composite`]).
+    #[must_use]
+    #[inline]
+    pub fn is_composite(&self, id: ConstId) -> bool {
+        self.get(id).is_some_and(Const::is_composite)
+    }
+
+    /// Visit every direct child [`ConstId`] of `id` in deterministic
+    /// left-to-right order (see [`Const::for_each_child`]); no-op when `id` is
+    /// out of bounds or non-composite.
+    #[inline]
+    pub fn for_each_child(&self, id: ConstId, f: impl FnMut(ConstId)) {
+        if let Some(c) = self.get(id) {
+            Const::for_each_child(c, f);
+        }
+    }
+
+    /// Visit every [`Const::MethodRef`] reachable from `root` in deterministic
+    /// left-to-right pre-order (`N20`), visiting each distinct [`ConstId`] at
+    /// most once with zero arbitrary node-count truncation.
+    ///
+    /// Out-of-bounds, scalar, and direct [`Const::MethodRef`] roots execute in
+    /// `O(1)` time with zero heap allocations. Composite literals traverse an
+    /// explicit heap workstack guarded by [`HybridBitSet`] (`O(1)` call stack,
+    /// cycle-safe, `256 KiB`-stack safe).
+    pub fn visit_method_refs(&self, root: ConstId, mut f: impl FnMut(FuncId, LitMethodKind)) {
+        let Some(root_const) = self.get(root) else {
+            return;
+        };
+        match root_const {
+            Const::MethodRef { func, kind } => {
+                f(*func, *kind);
+                return;
+            }
+            c if !c.is_composite() => return,
+            _ => {}
+        }
+
+        let mut visited = HybridBitSet::new();
+        let mut workstack: Vec<ConstId> = vec![root];
+        let mut scratch: Vec<ConstId> = Vec::new();
+
+        while let Some(cid) = workstack.pop() {
+            let Some(c) = self.get(cid) else {
+                continue;
+            };
+            if !visited.insert(cid.raw()) {
+                continue;
+            }
+            match c {
+                Const::MethodRef { func, kind } => f(*func, *kind),
+                _ if c.is_composite() => {
+                    scratch.clear();
+                    c.for_each_child(|child| {
+                        if let Some(child_const) = self.get(child)
+                            && (child_const.is_composite()
+                                || matches!(child_const, Const::MethodRef { .. }))
+                            && !visited.contains(child.raw())
+                        {
+                            scratch.push(child);
+                        }
+                    });
+                    for &child in scratch.iter().rev() {
+                        workstack.push(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Append every unique [`FuncId`] reachable via [`Const::MethodRef`] from
+    /// `root` to `out` in deterministic first-encounter pre-order (`N20`),
+    /// deduplicating against both pre-existing items in `out` and shared
+    /// diamond constant DAGs.
+    ///
+    /// Out-of-bounds and non-`MethodRef` scalar roots return in `O(1)` time
+    /// with zero allocations and zero scans of `out`. When `root` emits one or
+    /// more [`Const::MethodRef`]s, pre-existing items in `out` are scanned once
+    /// (`O(|out|)`) to seed [`HybridBitSet`] deduplication; callers
+    /// accumulating across many roots into a single growing vector should
+    /// prefer [`Self::visit_method_refs`] with a caller-owned
+    /// [`HybridBitSet`] (or post-pass `sort_unstable` + `dedup`).
+    pub fn collect_method_refs(&self, root: ConstId, out: &mut Vec<FuncId>) {
+        let initial_len = out.len();
+        let mut seen: Option<HybridBitSet> = None;
+        self.visit_method_refs(root, |func, _kind| {
+            let set = seen.get_or_insert_with(|| {
+                let mut s = HybridBitSet::new();
+                for &existing in &out[..initial_len] {
+                    s.insert(existing.raw());
+                }
+                s
+            });
+            if set.insert(func.raw()) {
+                out.push(func);
+            }
+        });
+    }
+
+    /// Return `true` iff `root` is (or transitively references) at least one
+    /// [`Const::MethodRef`], short-circuiting on the first match (`O(1)` and
+    /// zero heap allocations on scalar or direct [`Const::MethodRef`] roots).
+    #[must_use]
+    pub fn contains_method_ref(&self, root: ConstId) -> bool {
+        let Some(root_const) = self.get(root) else {
+            return false;
+        };
+        match root_const {
+            Const::MethodRef { .. } => return true,
+            c if !c.is_composite() => return false,
+            _ => {}
+        }
+
+        let mut visited = HybridBitSet::new();
+        visited.insert(root.raw());
+        let mut workstack: Vec<ConstId> = vec![root];
+
+        while let Some(cid) = workstack.pop() {
+            let Some(c) = self.get(cid) else {
+                continue;
+            };
+            let mut found = false;
+            c.for_each_child(|child| {
+                if found {
+                    return;
+                }
+                let Some(child_const) = self.get(child) else {
+                    return;
+                };
+                if matches!(child_const, Const::MethodRef { .. }) {
+                    found = true;
+                } else if child_const.is_composite() && visited.insert(child.raw()) {
+                    workstack.push(child);
+                }
+            });
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct RefAccumulator {
+    single: Option<Arc<[FuncId]>>,
+    merged: Option<BTreeSet<FuncId>>,
+}
+
+impl RefAccumulator {
+    #[inline]
+    fn include(&mut self, child: Option<&Arc<[FuncId]>>) {
+        let Some(arc) = child else {
+            return;
+        };
+        if arc.is_empty() {
+            return;
+        }
+        if let Some(set) = &mut self.merged {
+            set.extend(arc.iter().copied());
+            return;
+        }
+        match &self.single {
+            None => self.single = Some(Arc::clone(arc)),
+            Some(cur) if Arc::ptr_eq(cur, arc) || cur.as_ref() == arc.as_ref() => {}
+            Some(cur) => {
+                let mut set: BTreeSet<FuncId> = cur.iter().copied().collect();
+                set.extend(arc.iter().copied());
+                self.merged = Some(set);
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> Option<Arc<[FuncId]>> {
+        if let Some(set) = self.merged {
+            let vec: Vec<FuncId> = set.into_iter().collect();
+            Some(Arc::from(vec))
+        } else {
+            self.single
+        }
+    }
+}
+
+/// Whole-pool memoized lookup table mapping each [`ConstId`] in a [`ConstPool`]
+/// to the unique [`FuncId`]s reachable via nested [`Const::MethodRef`] entries,
+/// sorted in ascending [`FuncId`] order (`N20`).
+///
+/// Built iteratively once per snapshot with output-sensitive complexity (let
+/// `V = |ConstPool|` and `E` be the total number of composite child-reference
+/// edges across the pool):
+/// - **Single-contributor & diamond-DAG fast path (`O(V + E)`)**: a single
+///   bottom-up pass (`0..pool.len()`) traverses all `V` entries and `E` child
+///   edges, resolving every scalar constant, every [`Const::MethodRef`], and
+///   every append-only composite whose children precede it while sharing
+///   `Arc<[FuncId]>` zero-copy whenever a composite wraps a single non-empty
+///   child `Arc` or pointer-equal (`Arc::ptr_eq`) children (duplicate
+///   value-equal contributors with `!Arc::ptr_eq` incur a `cur.as_ref() == arc.as_ref()`
+///   slice comparison before reusing the existing `Arc`).
+/// - **Multi-contributor unions**: when multiple distinct children contribute
+///   different method-reference sets, merging into sorted unique [`FuncId`]
+///   sets adds `O(Σ |set| log F)` merge time and `O(V + total_materialized_refs)`
+///   storage.
+/// - **Forward & cyclic [`ConstId`] fallback**: when forward or malformed
+///   cyclic [`ConstId`] edges exist, an iterative `O(V + E)` Tarjan SCC pass
+///   (`O(1)` call stack, `256 KiB`-stack safe) resolves the remaining nodes and
+///   shares one merged `Option<Arc<[FuncId]>>` across all members of each
+///   cyclic component.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConstMethodIndex {
+    by_const: Vec<Option<Arc<[FuncId]>>>,
+}
+
+impl ConstMethodIndex {
+    /// Build the memoized [`ConstId`] → sorted unique [`FuncId`] index for
+    /// `pool` iteratively (`O(V + E)` structural traversal over
+    /// `V = |ConstPool|` entries and `E` composite child edges on scalars and
+    /// pointer-shared single-contributor / diamond DAGs; duplicate `!Arc::ptr_eq`
+    /// contributors add `cur.as_ref() == arc.as_ref()` slice checks, and
+    /// multi-contributor unions add `O(Σ |set| log F)` merge time with
+    /// `O(V + total_materialized_refs)` storage).
+    #[must_use]
+    pub fn build(pool: &ConstPool) -> Self {
+        let n = pool.consts.len();
+        let mut by_const: Vec<Option<Arc<[FuncId]>>> = vec![None; n];
+        let mut done: Vec<bool> = vec![false; n];
+        let mut has_unresolved = false;
+
+        for (i, c) in pool.consts.iter().enumerate() {
+            match c {
+                Const::MethodRef { func, .. } => {
+                    by_const[i] = Some(Arc::from([*func]));
+                    done[i] = true;
+                }
+                _ if c.is_composite() => {
+                    let mut all_children_done = true;
+                    c.for_each_child(|child| {
+                        let ci = child.index();
+                        if ci < n && !done[ci] {
+                            all_children_done = false;
+                        }
+                    });
+                    if all_children_done {
+                        let mut acc = RefAccumulator::default();
+                        c.for_each_child(|child| {
+                            if let Some(slot) = by_const.get(child.index()) {
+                                acc.include(slot.as_ref());
+                            }
+                        });
+                        by_const[i] = acc.finish();
+                        done[i] = true;
+                    } else {
+                        has_unresolved = true;
+                    }
+                }
+                _ => {
+                    done[i] = true;
+                }
+            }
+        }
+
+        if !has_unresolved {
+            return Self { by_const };
+        }
+
+        // Fallback for forward or cyclic `ConstId` edges: iterative Tarjan SCC
+        // over remaining `!done[i]` composite nodes with zero per-node Vec allocs.
+        let mut dfn: Vec<u32> = vec![0; n];
+        let mut low: Vec<u32> = vec![0; n];
+        let mut on_stack: Vec<bool> = vec![false; n];
+        let mut scc_stack: Vec<usize> = Vec::new();
+        let mut scc_nodes: Vec<usize> = Vec::new();
+        let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+        let mut timer: u32 = 0;
+
+        for start in 0..n {
+            if done[start] {
+                continue;
+            }
+            timer = timer.saturating_add(1);
+            dfn[start] = timer;
+            low[start] = timer;
+            on_stack[start] = true;
+            scc_stack.push(start);
+            dfs_stack.push((start, 0));
+
+            while let Some((u, cursor)) = dfs_stack.last_mut() {
+                let u_idx = *u;
+                let c = &pool.consts[u_idx];
+                if *cursor < c.child_count() {
+                    let Some(child) = c.child_at(*cursor) else {
+                        *cursor += 1;
+                        continue;
+                    };
+                    *cursor += 1;
+                    let v = child.index();
+                    if v >= n || done[v] {
+                        continue;
+                    }
+                    if dfn[v] == 0 {
+                        timer = timer.saturating_add(1);
+                        dfn[v] = timer;
+                        low[v] = timer;
+                        on_stack[v] = true;
+                        scc_stack.push(v);
+                        dfs_stack.push((v, 0));
+                    } else if on_stack[v] && dfn[v] < low[u_idx] {
+                        low[u_idx] = dfn[v];
+                    }
+                } else {
+                    dfs_stack.pop();
+                    if let Some(&(parent, _)) = dfs_stack.last()
+                        && low[u_idx] < low[parent]
+                    {
+                        low[parent] = low[u_idx];
+                    }
+                    if low[u_idx] == dfn[u_idx] {
+                        if scc_stack.last() == Some(&u_idx) {
+                            scc_stack.pop();
+                            on_stack[u_idx] = false;
+                            let mut acc = RefAccumulator::default();
+                            pool.consts[u_idx].for_each_child(|child| {
+                                let v = child.index();
+                                if v < n && v != u_idx && done[v] {
+                                    acc.include(by_const[v].as_ref());
+                                }
+                            });
+                            by_const[u_idx] = acc.finish();
+                            done[u_idx] = true;
+                        } else {
+                            scc_nodes.clear();
+                            while let Some(w) = scc_stack.pop() {
+                                on_stack[w] = false;
+                                scc_nodes.push(w);
+                                if w == u_idx {
+                                    break;
+                                }
+                            }
+                            let mut acc = RefAccumulator::default();
+                            for &w in &scc_nodes {
+                                pool.consts[w].for_each_child(|child| {
+                                    let v = child.index();
+                                    if v < n && done[v] {
+                                        acc.include(by_const[v].as_ref());
+                                    }
+                                });
+                            }
+                            let shared = acc.finish();
+                            for &w in &scc_nodes {
+                                by_const[w] = shared.clone();
+                                done[w] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self { by_const }
+    }
+
+    /// Number of [`ConstPool`] entries covered when this index was built
+    /// (allowing mutable passes to detect subsequent pool growth via
+    /// `pool.len() != index.pool_len()`).
+    #[must_use]
+    #[inline]
+    pub fn pool_len(&self) -> usize {
+        self.by_const.len()
+    }
+
+    /// Return the unique [`FuncId`]s reachable via [`Const::MethodRef`] from
+    /// `id` sorted in ascending [`FuncId`] order (`&[]` when absent, empty, or
+    /// out of bounds).
+    #[must_use]
+    #[inline]
+    pub fn get(&self, id: ConstId) -> &[FuncId] {
+        self.by_const
+            .get(id.index())
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
+    /// Return the shared [`Arc<[FuncId]>`] slice of sorted unique [`FuncId`]s
+    /// reachable from `id`, or `None` when `id` has zero reachable method
+    /// references or is out of bounds.
+    #[must_use]
+    #[inline]
+    pub fn get_arc(&self, id: ConstId) -> Option<&Arc<[FuncId]>> {
+        self.by_const.get(id.index()).and_then(Option::as_ref)
+    }
+
+    /// Return `true` iff `id` reaches at least one [`Const::MethodRef`].
+    #[must_use]
+    #[inline]
+    pub fn contains_method_ref(&self, id: ConstId) -> bool {
+        self.get_arc(id).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -543,5 +1087,188 @@ mod tests {
             check_const_capacity(u32::MAX as usize),
             Err(ConstPoolOverflow)
         );
+    }
+
+    #[test]
+    fn const_composite_queries_and_unbounded_250_element_nested_method_refs() {
+        let mut pool = ConstPool::new();
+        let scalar = pool.intern(Const::Int32(42));
+        assert!(!pool.is_composite(scalar));
+        assert!(!pool.is_composite(ConstId::new(9999)));
+        assert!(!pool.contains_method_ref(scalar));
+        assert!(!pool.contains_method_ref(ConstId::new(9999)));
+        let mut none_children = Vec::new();
+        pool.for_each_child(scalar, |c| none_children.push(c));
+        pool.for_each_child(ConstId::new(9999), |c| none_children.push(c));
+        assert!(none_children.is_empty());
+
+        // Build > 200 distinct nested MethodRefs across ArrayLiteral, TypedArrayLiteral,
+        // ObjectLiteral (keys + values), and LiteralBufferRef to prove zero 64/128 truncation!
+        let count = 240u32;
+        let mut arr_items = Vec::with_capacity(count as usize);
+        let mut expected_visit = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let fid = FuncId::new(1000 - i);
+            let kind = match i % 5 {
+                0 => LitMethodKind::Method,
+                1 => LitMethodKind::Getter,
+                2 => LitMethodKind::Setter,
+                3 => LitMethodKind::GeneratorMethod,
+                _ => LitMethodKind::AsyncGeneratorMethod,
+            };
+            let mref = pool.push(Const::method_ref_with_kind(fid, kind));
+            let wrapped = match i % 4 {
+                0 => mref,
+                1 => pool.push(Const::LiteralBufferRef(mref)),
+                2 => pool.push(Const::TypedArrayLiteral {
+                    tag: TypedArrayTag::U32,
+                    items: vec![scalar, mref],
+                }),
+                _ => {
+                    let key_id = pool.intern(Const::Int32(i));
+                    pool.push_object(vec![key_id], vec![mref])
+                }
+            };
+            arr_items.push(wrapped);
+            expected_visit.push((fid, kind));
+        }
+        // Duplicate an earlier node to verify each ConstId is visited at most once.
+        arr_items.push(arr_items[0]);
+        arr_items.push(ConstId::new(999_999));
+
+        let big_arr = pool.push_array(arr_items);
+        let root_buf = pool.push(Const::LiteralBufferRef(big_arr));
+        assert!(pool.is_composite(big_arr));
+        assert!(pool.is_composite(root_buf));
+        assert!(pool.contains_method_ref(root_buf));
+
+        let mut visited = Vec::new();
+        pool.visit_method_refs(root_buf, |fid, kind| visited.push((fid, kind)));
+        assert_eq!(visited.len(), count as usize);
+        assert_eq!(visited, expected_visit);
+
+        // Pre-seed `out` with one reachable FuncId to verify deduplication & order preservation.
+        let pre_existing = FuncId::new(1000 - 5);
+        let mut collected = vec![pre_existing];
+        pool.collect_method_refs(root_buf, &mut collected);
+        assert_eq!(collected.len(), count as usize);
+        assert_eq!(collected[0], pre_existing);
+        assert_eq!(collected[1], FuncId::new(1000));
+
+        // ConstMethodIndex returns unique FuncIds sorted in ascending order and tracks pool_len.
+        assert_eq!(ConstMethodIndex::default().pool_len(), 0);
+        let index = ConstMethodIndex::build(&pool);
+        assert_eq!(index.pool_len(), pool.len());
+        assert!(index.contains_method_ref(root_buf));
+        assert!(!index.contains_method_ref(scalar));
+        assert!(!index.contains_method_ref(ConstId::new(999_999)));
+        let expected_sorted: Vec<FuncId> = ((1000 - count + 1)..=1000).map(FuncId::new).collect();
+        assert_eq!(index.get(root_buf), expected_sorted.as_slice());
+        assert!(Arc::ptr_eq(
+            index.get_arc(root_buf).unwrap(),
+            index.get_arc(big_arr).unwrap(),
+        ));
+
+        // Subsequent pool growth is detectable via `pool.len() != index.pool_len()`.
+        let post_growth = pool.push(Const::method_ref(FuncId::new(2000)));
+        assert!(pool.len() > index.pool_len());
+        assert_eq!(index.get(post_growth), &[]);
+        let rebuilt = ConstMethodIndex::build(&pool);
+        assert_eq!(rebuilt.pool_len(), pool.len());
+        assert_eq!(rebuilt.get(post_growth), &[FuncId::new(2000)]);
+    }
+
+    #[test]
+    fn const_method_index_diamond_arc_sharing_cycles_and_256kib_stack_3000_chain() {
+        // 1. Diamond DAG zero-copy Arc::ptr_eq sharing + forward & cyclic SCCs.
+        let mut pool = ConstPool::new();
+        let leaf_m = pool.intern(Const::method_ref(FuncId::new(42)));
+        let mut layer = leaf_m;
+        for _ in 0..48 {
+            let left = pool.push(Const::LiteralBufferRef(layer));
+            let right = pool.push_array(vec![layer]);
+            layer = pool.push_array(vec![left, right]);
+        }
+        let diamond_index = ConstMethodIndex::build(&pool);
+        assert_eq!(diamond_index.get(layer), &[FuncId::new(42)]);
+        assert!(Arc::ptr_eq(
+            diamond_index.get_arc(leaf_m).unwrap(),
+            diamond_index.get_arc(layer).unwrap(),
+        ));
+        let mut diamond_funcs = Vec::new();
+        pool.collect_method_refs(layer, &mut diamond_funcs);
+        assert_eq!(diamond_funcs, vec![FuncId::new(42)]);
+        assert!(pool.contains_method_ref(layer));
+
+        // 2. Self-cycle, 3-cycle, and forward ConstId edges.
+        let mut cyc_pool = ConstPool::new();
+        // c0: self-cycle with no MethodRef -> empty!
+        let c0 = cyc_pool.push(Const::LiteralBufferRef(ConstId::new(0)));
+        // c1 -> [c2, c4(forward)], c2 -> c3, c3 -> [c1, c5(forward)] (3-cycle)
+        let c1 = cyc_pool.push_array(vec![ConstId::new(2), ConstId::new(4), ConstId::new(8888)]);
+        let c2 = cyc_pool.push(Const::LiteralBufferRef(ConstId::new(3)));
+        let c3 = cyc_pool.push_array(vec![ConstId::new(1), ConstId::new(5)]);
+        let c4 = cyc_pool.push(Const::method_ref(FuncId::new(9)));
+        let c5 = cyc_pool.push(Const::method_ref(FuncId::new(3)));
+        let c6 = cyc_pool.push(Const::LiteralBufferRef(c1));
+
+        assert!(!cyc_pool.contains_method_ref(c0));
+        let mut c0_refs = Vec::new();
+        cyc_pool.collect_method_refs(c0, &mut c0_refs);
+        assert!(c0_refs.is_empty());
+
+        for cid in [c1, c2, c3, c6] {
+            assert!(cyc_pool.contains_method_ref(cid));
+        }
+        let mut c1_encounter = Vec::new();
+        cyc_pool.collect_method_refs(c1, &mut c1_encounter);
+        // From c1: c2 -> c3 -> c5(FuncId(3)), then c4(FuncId(9)).
+        assert_eq!(c1_encounter, vec![FuncId::new(3), FuncId::new(9)]);
+
+        let cyc_idx = ConstMethodIndex::build(&cyc_pool);
+        assert_eq!(cyc_idx.get(c0), &[]);
+        assert!(!cyc_idx.contains_method_ref(c0));
+        assert_eq!(cyc_idx.get(c4), &[FuncId::new(9)]);
+        assert_eq!(cyc_idx.get(c5), &[FuncId::new(3)]);
+        for cid in [c1, c2, c3, c6] {
+            assert_eq!(cyc_idx.get(cid), &[FuncId::new(3), FuncId::new(9)]);
+        }
+        assert!(Arc::ptr_eq(
+            cyc_idx.get_arc(c1).unwrap(),
+            cyc_idx.get_arc(c3).unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            cyc_idx.get_arc(c1).unwrap(),
+            cyc_idx.get_arc(c6).unwrap(),
+        ));
+
+        // 3. 3,000-deep forward & backward LiteralBufferRef chains on a 256 KiB stack.
+        let handle = std::thread::Builder::new()
+            .name("const-3000-256k".into())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let depth = 3_000u32;
+                let mut fwd_pool = ConstPool::new();
+                // Forward chain: 0 -> 1 -> ... -> 2999 -> 3000 (MethodRef(77))
+                for i in 0..depth {
+                    let _ = fwd_pool.push(Const::LiteralBufferRef(ConstId::new(i + 1)));
+                }
+                let leaf = fwd_pool.push(Const::method_ref(FuncId::new(77)));
+                let head = ConstId::new(0);
+
+                assert!(fwd_pool.contains_method_ref(head));
+                let mut out = Vec::new();
+                fwd_pool.collect_method_refs(head, &mut out);
+                assert_eq!(out, vec![FuncId::new(77)]);
+
+                let idx = ConstMethodIndex::build(&fwd_pool);
+                assert_eq!(idx.get(head), &[FuncId::new(77)]);
+                assert!(Arc::ptr_eq(
+                    idx.get_arc(head).unwrap(),
+                    idx.get_arc(leaf).unwrap(),
+                ));
+            })
+            .expect("spawn 256k thread");
+        handle.join().expect("256k thread must not overflow stack");
     }
 }

@@ -1,22 +1,30 @@
 //! Shared frontend-neutral CFG partitioning, exceptional-edge pruning,
-//! dead-island sweeping, and iterative Braun SSA construction (`ADR-26` §2,
-//! `#110`).
+//! dead-island sweeping, and on-the-fly iterative Braun SSA construction
+//! (`ADR-24`, `ADR-26` §2, `#110`).
 //!
-//! This module forms the pure-Rust (`#![forbid(unsafe_code)]`), zero-recursion
-//! lifting backbone shared across EREK bytecode frontends:
-//! - [`arenas`] — [`IrArenas`] trait, worker-local [`LocalArenas`], leading-phi
-//!   [`emit_inst`], and [`shrink_function_data`];
+//! This module provides the pure-Rust (`#![forbid(unsafe_code)]`),
+//! zero-recursion lifting kernel shared by `erek-abc-ir` and `erek-hbc-ir`:
+//! - [`arenas`] — [`IrArenas`] trait, worker-local [`LocalArenas`] (replayable
+//!   sequentially into a module via [`crate::remap::FragmentRemapper`] for
+//!   bit-identical parallel lifting, `ADR-23`), leading-phi [`emit_inst`], and
+//!   [`shrink_function_data`];
 //! - [`mod@cfg`] — monomorphic [`CfgInsn`] / [`InsnControl`] basic-block leader
-//!   partitioning ([`build_raw_cfg`]), multi-target switch deduplication,
-//!   throwing-aware `try` boundary splitting (`R2-C2`), and handler-liveness
-//!   pre-write splitting (`R2-C1`);
-//! - [`ssa`] — iterative heap-stack Braun [`SsaBuilder`] with union-find
-//!   trivial-phi cascade collapse, mixed `Normal`/`Exceptional` handler
-//!   accumulator merging, and lexical-dominator zero-predecessor handler
-//!   resolution;
+//!   partitioning ([`build_raw_cfg`]) splitting at jump/fallthrough leaders,
+//!   multi-target switch arms, throwing-relevant `[try_start, try_end)`
+//!   boundaries (`R2-C2`), catch-handler entries, and pre-write
+//!   handler-liveness boundaries after throwing instructions inside protected
+//!   `try` ranges (`R2-C1`, `R2-D1`);
+//! - [`ssa`] — iterative heap-stack Braun–Buchwald–Hack–Leiß–Mallon–Zwinkau
+//!   (*CC* 2013) on-the-fly [`SsaBuilder`] sealing cyclic blocks in
+//!   deterministic block order (`N20`), with union-find trivial-phi cascade
+//!   collapse, [`crate::ValueDef::ExceptionParam`] catch-entry seeding (`N13`),
+//!   mixed `Normal`/`Exceptional` handler accumulator merging, and
+//!   lexical-dominator zero-predecessor handler resolution;
 //! - [`post`] — [`compute_lexical_augmented_idom`],
-//!   [`prune_non_throwing_exceptional_edges`] (`#100`), and [`sweep_dead_blocks`]
-//!   (`N18`, `ADR-24` `X5`).
+//!   [`prune_non_throwing_exceptional_edges`] (`#100`, retaining full lexical
+//!   [`crate::TryRegion::protected`] coverage while keeping
+//!   [`crate::EdgeKind::Exceptional`] edges strictly on throwing blocks), and
+//!   [`sweep_dead_blocks`] (`N18`, `ADR-24` `X5`).
 
 pub mod arenas;
 pub mod cfg;

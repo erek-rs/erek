@@ -20,7 +20,7 @@ pub struct UseDefChains {
     /// (function block order, instruction order, operand order).
     uses: DetHashMap<ValueId, Vec<InstId>>,
     /// Value → phi instructions using it with the incoming edge each use
-    /// arrives on (phi uses are edge uses — `design/ir.md`).
+    /// arrives on (phi uses are edge uses on incoming predecessor edges).
     phi_uses: DetHashMap<ValueId, Vec<(InstId, Edge)>>,
 }
 

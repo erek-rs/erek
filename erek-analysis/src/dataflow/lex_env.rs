@@ -6,12 +6,10 @@
 //! (`GetLexVar { level: 1, slot }`) resolve to a shared canonical scope key
 //! across Rung 0, Rung 1, `ClosedDispatchIndex`, and `erek-taint`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
-use erek_ir::{
-    BlockId, Const, ConstId, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId,
-};
+use erek_ir::{BlockId, Const, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId};
 
 use crate::module_link::ModuleLinkTable;
 
@@ -315,31 +313,6 @@ impl StaticLexEnvIndex {
             }
         }
 
-        let collect_const_funcs = |root: ConstId, out: &mut Vec<FuncId>| {
-            let mut visited = HashSet::new();
-            let mut stack = vec![root];
-            while let Some(cid) = stack.pop() {
-                if !visited.insert(cid) {
-                    continue;
-                }
-                match module.consts.get(cid) {
-                    Some(Const::MethodRef { func, .. }) => out.push(*func),
-                    Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
-                        for &ch in items.iter().rev() {
-                            stack.push(ch);
-                        }
-                    }
-                    Some(Const::ObjectLiteral { keys, values }) => {
-                        for &ch in keys.iter().chain(values.iter()).rev() {
-                            stack.push(ch);
-                        }
-                    }
-                    Some(Const::LiteralBufferRef(inner)) => stack.push(*inner),
-                    _ => {}
-                }
-            }
-        };
-
         let collect_captured_at = |op: &Op, out: &mut Vec<FuncId>| {
             out.clear();
             match op {
@@ -364,13 +337,13 @@ impl StaticLexEnvIndex {
                 }
                 Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                     out.push(cls.ctor);
-                    collect_const_funcs(cls.members, out);
+                    module.consts.collect_method_refs(cls.members, out);
                 }
                 Op::AllocObject { shape } => {
-                    collect_const_funcs(*shape, out);
+                    module.consts.collect_method_refs(*shape, out);
                 }
                 Op::AllocArray { shape: Some(shape) } => {
-                    collect_const_funcs(*shape, out);
+                    module.consts.collect_method_refs(*shape, out);
                 }
                 _ => {}
             }

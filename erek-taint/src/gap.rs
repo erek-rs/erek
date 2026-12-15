@@ -1,4 +1,4 @@
-//! Callback-gap propagation (`design/analysis.md`): spawning IFDS analysis
+//! Callback-gap propagation: spawning IFDS analysis
 //! into user callback bodies invoked by summarized higher-order builtins.
 //!
 //! ## The mechanism
@@ -76,7 +76,7 @@ use crate::oracle::Oracle;
 /// Resolve a callback VALUE to the function bodies it may invoke:
 ///
 /// 1. **the local def-chain trace** — `Mov`/`Phi` pass through,
-///    `DefineFunc` yields its body, `AllocClosure`/`CreateGenerator`
+///    `DefineFunc` yields its body, `AllocClosure`/`DefineMethod`
 ///    unwrap to the function value, `LoadConst(MethodRef)` resolves
 ///    statically (the same walk the base call graph performs on the
 ///    CALLEE value, here applied to the callback ARGUMENT);
@@ -107,12 +107,7 @@ pub fn resolve_callback_funcs(
             Some(Op::DefineFunc { body, .. }) => {
                 funcs.insert(*body);
             }
-            Some(
-                Op::AllocClosure { func }
-                | Op::CreateGenerator { func }
-                | Op::CreateAsyncGenerator { func }
-                | Op::DefineMethod { func, .. },
-            ) => {
+            Some(Op::AllocClosure { func } | Op::DefineMethod { func, .. }) => {
                 let mut visiting = HashSet::new();
                 trace_value(module, *func, &mut visiting, &mut funcs);
             }
@@ -225,12 +220,7 @@ fn trace_value(
                 Some(Op::DefineFunc { body, .. }) => {
                     funcs.insert(*body);
                 }
-                Some(
-                    Op::AllocClosure { func }
-                    | Op::CreateGenerator { func }
-                    | Op::CreateAsyncGenerator { func }
-                    | Op::DefineMethod { func, .. },
-                ) => {
+                Some(Op::AllocClosure { func } | Op::DefineMethod { func, .. }) => {
                     stack.push(*func);
                 }
                 Some(Op::LoadConst(c)) => {
@@ -248,7 +238,7 @@ fn trace_value(
 }
 
 /// The solver-facing call-graph oracle with the gap edges merged in
-/// (`design/analysis.md`: the solver consumes the graph only through
+/// (the solver consumes the graph only through
 /// `CallGraphOracle`, so the gap layer is a pure wrapper — the base graph
 /// is untouched and every other consumer (sink collection, path
 /// reconstruction, classification) keeps it).

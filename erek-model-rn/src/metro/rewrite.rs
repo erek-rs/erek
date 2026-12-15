@@ -11,7 +11,8 @@ use erek_ir::function::{FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{ClassId, ConstId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{ImportDecl, Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, EnvBase, LexEnvKind, Op};
-use erek_ir::query::peel_movs;
+pub(crate) use erek_ir::query::peel_closure_func;
+use erek_ir::query::{CarrierPolicy, const_id_of, const_id_of_with_policy, const_str, peel_movs};
 use erek_ir::ty::Ty;
 
 /// Maximum bounded loop iterations when peeling nested 1-arg Babel/Metro interop calls.
@@ -270,12 +271,49 @@ pub(super) fn rewrite_factory_requires(
                             roles.insert(res, ik.into_metro_role());
                         }
                     }
+                    Op::AllocObject { shape: cid } | Op::AllocArray { shape: Some(cid) } => {
+                        module.consts.visit_method_refs(*cid, |child_fid, _| {
+                            if !visited_funcs.contains(&child_fid) {
+                                child_jobs.push((child_fid, current_chain.clone()));
+                            }
+                        });
+                    }
+                    Op::DefineClass(dc) | Op::DefineSendableClass(dc) => {
+                        if !visited_funcs.contains(&dc.ctor) {
+                            child_jobs.push((dc.ctor, current_chain.clone()));
+                        }
+                        module.consts.visit_method_refs(dc.members, |child_fid, _| {
+                            if !visited_funcs.contains(&child_fid) {
+                                child_jobs.push((child_fid, current_chain.clone()));
+                            }
+                        });
+                    }
                     Op::AllocClosure { func } => {
                         let pf = peel_movs(module, *func);
                         if let Some(res) = inst.result
                             && let Some(&r) = roles.get(func).or_else(|| roles.get(&pf))
                         {
                             roles.insert(res, r);
+                        }
+                        if let Some(cid) =
+                            const_id_of_with_policy(module, *func, CarrierPolicy::VALUE_GUARDS)
+                            && let Some(Const::MethodRef {
+                                func: method_fid, ..
+                            }) = module.consts.get(cid)
+                            && !visited_funcs.contains(method_fid)
+                        {
+                            child_jobs.push((*method_fid, current_chain.clone()));
+                        }
+                    }
+                    Op::DefineMethod { func, .. } => {
+                        if let Some(cid) =
+                            const_id_of_with_policy(module, *func, CarrierPolicy::VALUE_GUARDS)
+                            && let Some(Const::MethodRef {
+                                func: method_fid, ..
+                            }) = module.consts.get(cid)
+                            && !visited_funcs.contains(method_fid)
+                        {
+                            child_jobs.push((*method_fid, current_chain.clone()));
                         }
                     }
                     Op::DefineFunc {
@@ -547,49 +585,8 @@ fn is_global_like_obj(module: &Module, fd: &FunctionData, val: ValueId) -> bool 
     }
 }
 
-pub(crate) fn peel_closure_func(module: &Module, mut v: ValueId) -> Option<FuncId> {
-    let mut visited = BTreeSet::new();
-    while visited.insert(v) {
-        match module.value(v)?.def {
-            ValueDef::Const(cid) => {
-                return match module.consts.get(cid) {
-                    Some(Const::MethodRef { func, .. }) => Some(*func),
-                    _ => None,
-                };
-            }
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src }
-                | Op::AllocClosure { func: src }
-                | Op::CreateGenerator { func: src }
-                | Op::CreateAsyncGenerator { func: src }
-                | Op::DefineMethod { func: src, .. } => {
-                    v = *src;
-                }
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(cid) => {
-                    return match module.consts.get(*cid) {
-                        Some(Const::MethodRef { func, .. }) => Some(*func),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
-    }
-    None
-}
-
 pub(crate) fn const_u32_from_val(module: &Module, val: ValueId) -> Option<u32> {
-    let root = peel_movs(module, val);
-    match module.value(root)?.def {
-        ValueDef::Const(cid) => const_u32_from_const(module, cid),
-        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-            Op::LoadConst(cid) => const_u32_from_const(module, *cid),
-            _ => None,
-        },
-        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => None,
-    }
+    const_id_of(module, val).and_then(|cid| const_u32_from_const(module, cid))
 }
 
 pub(crate) fn const_u32_from_const(module: &Module, cid: ConstId) -> Option<u32> {
@@ -706,19 +703,7 @@ fn func_interop_kind(module: &Module, fid: FuncId) -> Option<InteropWrapperKind>
 }
 
 pub(crate) fn const_string_sym_str(module: &Module, val: ValueId) -> Option<&str> {
-    let root = peel_movs(module, val);
-    let cid = match module.value(root)?.def {
-        ValueDef::Const(cid) => cid,
-        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-            Op::LoadConst(cid) => *cid,
-            _ => return None,
-        },
-        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-    };
-    match module.consts.get(cid)? {
-        Const::String(s) => module.sym.resolve(*s),
-        _ => None,
-    }
+    const_str(module, val)
 }
 
 pub(crate) fn const_string_from_val(module: &Module, val: ValueId) -> Option<String> {

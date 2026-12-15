@@ -1,31 +1,51 @@
-//! Structural and SSA dominance verifier (`design/ir.md`,
-//! `design/decisions.md` N27/N38/N45/N64: the verifier is a first-class
-//! contract, not a debug-build afterthought).
+//! Structural, entity-bijection, constant-DAG, exception-region (`X1`–`X4`),
+//! and split SSA dominance verifier (`N27`, `N38`, `N45`, `N64`: the verifier
+//! is a first-class library contract, not a debug-build afterthought).
 //!
-//! Checks, per function:
+//! Checks, across the whole [`Module`] ([`verify_module`]) and per function
+//! ([`verify_func`]):
 //!
-//! - **SSA dominance (`N45`, `N64`)**: every use is dominated by its def over
-//!   **Normal** edges. Entry-defined values (params, entry-block
-//!   instruction results, constants) dominate everything.
-//!   `ExceptionParam` values are valid in their handler and its
-//!   exceptional-reachable downstream. Phi entries are uses on the
-//!   incoming edge, checked against the predecessor. Blocks unreachable
-//!   over the full edge graph (dead code) are exempt — they legitimately
-//!   carry junk and CFG simplification removes them; so are blocks with
-//!   no Normal-edge path from entry (catch handlers: exception dispatch
-//!   is not Normal-edge dominance).
-//! - **`N27`**: a phi on a *reachable* block with no predecessors is an
-//!   error (no incoming edge can carry it a value).
-//! - **Terminators**: exactly one per block, in last position.
-//! - **Arity**: fixed-arity ops match the taxonomy table
-//!   ([`Op::arity`]); a phi's entry count equals the block's predecessor
-//!   count.
+//! - **Arena, symbol, entity & `ModuleRecord` invariants**: arena index bounds,
+//!   disjoint cross-function block/instruction ownership, class↔method and
+//!   class↔[`ModuleRecord`](crate::ModuleRecord) owner bijections, iterative
+//!   acyclic [`ClassData::super_class`](crate::ClassData::super_class)
+//!   hierarchies, static vs. instance [`FieldData`](crate::FieldData) modifier
+//!   parity, [`EtsAsyncOp`](Op::EtsAsyncOp) operand shapes, and iterative
+//!   3-color [`ConstPool`](crate::ConstPool) acyclicity
+//!   ([`VerifyErrorKind::ConstCycle`]).
+//! - **Exception-region consistency (`X1`–`X4`)**: structured
+//!   [`TryRegion`](crate::TryRegion) coverage vs. incoming
+//!   [`EdgeKind::Exceptional`] edges on catch handlers (throwing protected
+//!   blocks wire exceptional edges to their enclosing catch handlers, while
+//!   non-throwing protected blocks may retain lexical coverage without dead
+//!   exceptional edges; `#100`).
+//! - **Pre-throw / post-normal-exit split SSA dominance (`R2-D1`, `N45`,
+//!   `N64`)**: every use is dominated by its definition over actual reachable
+//!   `Normal` and `Exceptional` edges in `O(1)` per query via
+//!   `cfg::SplitValueDom` (backed by [`crate::cfg::IndexedDom`]). Entry-defined
+//!   values (`Param`, entry-block results before the first throw, `Const`)
+//!   dominate everything;
+//!   [`ValueDef::ExceptionParam`] values are valid in their owning handler and
+//!   its dominated downstream; [`Op::Phi`] entries are edge uses checked
+//!   against the predecessor's post-normal-exit (`EdgeKind::Normal`) or
+//!   pre-first-throw (`EdgeKind::Exceptional`) dominance point. Cross-block
+//!   `SplitValueDom` dominance checks apply to blocks reachable from the entry
+//!   block, while unreachable blocks still enforce intra-block linear
+//!   use-after-definition ordering (`VerifyErrorKind::UseBeforeDef`).
+//! - **`N27`**: a phi on a *reachable* block with no predecessors is an error
+//!   (no incoming edge can carry it a value).
+//! - **Terminators, result parity & `Op::Switch`**: [`Inst::result`](crate::Inst::result)
+//!   agrees with [`Op::has_result`]; phis form a contiguous leading prefix;
+//!   exactly one terminator ends each block; [`Op::Switch`] cases reference
+//!   valid scalar constants and block-local targets matching [`Block::preds`](crate::Block::preds).
+//! - **Arity**: fixed-arity ops match [`Op::arity`]; a phi's entry count equals
+//!   the block's predecessor count.
 //! - **`N38` (warning, not error)**: a handler phi joining distinct values
 //!   across exceptional edges is an imprecise join — passes must not
 //!   constant-fold it.
 //!
-//! All findings are collected, never panicked on (library rule): errors
-//! in [`VerifyError`], warnings in [`VerifyWarning`], both bundled in
+//! All findings are collected deterministically (`N20`), never panicked on:
+//! errors in [`VerifyError`], warnings in [`VerifyWarning`], both bundled in
 //! [`VerifyReport`].
 
 use std::collections::{HashMap, HashSet};

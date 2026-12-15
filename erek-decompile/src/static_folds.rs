@@ -12,6 +12,7 @@ use erek_ir::function::ValueDef;
 use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers, Module};
 use erek_ir::op::{CmpOp, EtsAsyncKind, Op, StaticScalarTy, UnOp};
+use erek_ir::query::{NullSentinelKind, classify_null_sentinel};
 use erek_ir::ty::{DynPrim, StaticTy, Ty};
 
 use crate::consts::sym_str;
@@ -808,42 +809,10 @@ pub fn format_static_async_return_ty(
 
 /// Whether `v` (chasing `Mov`s) is defined by `Op::EtsNullValue` or
 /// `Const::Undefined` / `Const::Null`.
+#[inline]
 #[must_use]
-pub fn is_null_or_undef_sentinel_value(module: &Module, mut v: ValueId) -> bool {
-    for _ in 0..16 {
-        let Some(val) = module.value(v) else {
-            return false;
-        };
-        match val.def {
-            ValueDef::Const(cid) => {
-                return matches!(
-                    module.consts.get(cid),
-                    Some(erek_ir::Const::Undefined | erek_ir::Const::Null)
-                );
-            }
-            ValueDef::Inst(iid) => {
-                let Some(inst) = module.inst(iid) else {
-                    return false;
-                };
-                match &inst.op {
-                    Op::Mov { src } => {
-                        v = *src;
-                        continue;
-                    }
-                    Op::EtsNullValue => return true,
-                    Op::LoadConst(cid) => {
-                        return matches!(
-                            module.consts.get(*cid),
-                            Some(erek_ir::Const::Undefined | erek_ir::Const::Null)
-                        );
-                    }
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        }
-    }
-    false
+pub fn is_null_or_undef_sentinel_value(module: &Module, v: ValueId) -> bool {
+    classify_null_sentinel(module, v).is_some()
 }
 
 // ── `ets2panda` Closure-Class Recognition & Capture Substitution ────────────
@@ -1693,46 +1662,6 @@ impl StaticLambdaRegistry {
     }
 }
 
-fn classify_static_null_undef(module: &Module, mut v: ValueId) -> (bool, bool) {
-    for _ in 0..16 {
-        let Some(val) = module.value(v) else {
-            break;
-        };
-        match val.def {
-            ValueDef::Const(cid) => {
-                return (
-                    matches!(module.consts.get(cid), Some(Const::Null | Const::Undefined)),
-                    false,
-                );
-            }
-            ValueDef::Inst(iid) => {
-                let Some(inst) = module.inst(iid) else {
-                    break;
-                };
-                match &inst.op {
-                    Op::Mov { src } => {
-                        v = *src;
-                        continue;
-                    }
-                    Op::LoadConst(cid) => {
-                        return (
-                            matches!(
-                                module.consts.get(*cid),
-                                Some(Const::Null | Const::Undefined)
-                            ),
-                            false,
-                        );
-                    }
-                    Op::EtsNullValue => return (false, true),
-                    _ => break,
-                }
-            }
-            _ => break,
-        }
-    }
-    (false, false)
-}
-
 fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Module) {
     if module.dialect != Dialect::StaticArkTS
         && !module
@@ -1791,11 +1720,10 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                         } = &inst.op
                         && *class == cid
                         && chase_param_through_casts(module, *obj) == Some(0)
+                        && classify_null_sentinel(module, *val)
+                            != Some(NullSentinelKind::NullOrUndefinedConst)
                     {
-                        let (is_u, _) = classify_static_null_undef(module, *val);
-                        if !is_u {
-                            non_undef_assigned.insert(*field);
-                        }
+                        non_undef_assigned.insert(*field);
                     }
                 }
             }
@@ -1818,7 +1746,11 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                                    opt_flds: &HashSet<(ClassId, FieldId)>,
                                    null_flds: &HashSet<(ClassId, FieldId)>|
      -> (bool, bool) {
-        let (mut u, mut n) = classify_static_null_undef(module, v);
+        let (mut u, mut n) = match classify_null_sentinel(module, v) {
+            Some(NullSentinelKind::NullOrUndefinedConst) => (true, false),
+            Some(NullSentinelKind::EtsNullValue) => (false, true),
+            None => (false, false),
+        };
         let cv = crate::recover::chase_mov(module, v);
         if let Some(val) = module.value(cv)
             && let ValueDef::Inst(diid) = val.def
@@ -1889,21 +1821,25 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                     }
                     | Op::EtsEquals { lhs, rhs, .. } => {
                         if let Some(p) = chase_param_through_casts(module, *lhs) {
-                            let (is_u, is_n) = classify_static_null_undef(module, *rhs);
-                            if is_u {
-                                reg.optional_undef_params.insert((fid, p as usize));
-                            }
-                            if is_n {
-                                reg.nullable_params.insert((fid, p as usize));
+                            match classify_null_sentinel(module, *rhs) {
+                                Some(NullSentinelKind::NullOrUndefinedConst) => {
+                                    reg.optional_undef_params.insert((fid, p as usize));
+                                }
+                                Some(NullSentinelKind::EtsNullValue) => {
+                                    reg.nullable_params.insert((fid, p as usize));
+                                }
+                                None => {}
                             }
                         }
                         if let Some(p) = chase_param_through_casts(module, *rhs) {
-                            let (is_u, is_n) = classify_static_null_undef(module, *lhs);
-                            if is_u {
-                                reg.optional_undef_params.insert((fid, p as usize));
-                            }
-                            if is_n {
-                                reg.nullable_params.insert((fid, p as usize));
+                            match classify_null_sentinel(module, *lhs) {
+                                Some(NullSentinelKind::NullOrUndefinedConst) => {
+                                    reg.optional_undef_params.insert((fid, p as usize));
+                                }
+                                Some(NullSentinelKind::EtsNullValue) => {
+                                    reg.nullable_params.insert((fid, p as usize));
+                                }
+                                None => {}
                             }
                         }
                     }
@@ -1916,19 +1852,21 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                         class, field, val, ..
                     }
                     | Op::StoreStaticField { class, field, val } => {
-                        if classify_static_null_undef(module, *val).1 {
+                        if classify_null_sentinel(module, *val)
+                            == Some(NullSentinelKind::EtsNullValue)
+                        {
                             reg.nullable_fields.insert((*class, *field));
                         }
                     }
-                    Op::Return { value: Some(v) } => {
-                        let (is_u, is_n) = classify_static_null_undef(module, *v);
-                        if is_u {
+                    Op::Return { value: Some(v) } => match classify_null_sentinel(module, *v) {
+                        Some(NullSentinelKind::NullOrUndefinedConst) => {
                             reg.optional_undef_returns.insert(fid);
                         }
-                        if is_n {
+                        Some(NullSentinelKind::EtsNullValue) => {
                             reg.nullable_returns.insert(fid);
                         }
-                    }
+                        None => {}
+                    },
                     _ => {}
                 }
             }
@@ -2001,7 +1939,11 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                 }
                 break;
             }
-            let (mut u, mut n) = classify_static_null_undef(module, cur);
+            let (mut u, mut n) = match classify_null_sentinel(module, cur) {
+                Some(NullSentinelKind::NullOrUndefinedConst) => (true, false),
+                Some(NullSentinelKind::EtsNullValue) => (false, true),
+                None => (false, false),
+            };
             if let Some(p) = chase_param_through_casts(module, cur) {
                 u |= reg.optional_undef_params.contains(&(fid, p as usize));
                 n |= reg.nullable_params.contains(&(fid, p as usize));
@@ -2012,9 +1954,11 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
                 match &pinst.op {
                     Op::Phi { entries } => {
                         for (_, iv) in entries {
-                            let (iu, inull) = classify_static_null_undef(module, *iv);
-                            u |= iu;
-                            n |= inull;
+                            match classify_null_sentinel(module, *iv) {
+                                Some(NullSentinelKind::NullOrUndefinedConst) => u = true,
+                                Some(NullSentinelKind::EtsNullValue) => n = true,
+                                None => {}
+                            }
                             if let Some(p) = chase_param_through_casts(module, *iv) {
                                 u |= reg.optional_undef_params.contains(&(fid, p as usize));
                                 n |= reg.nullable_params.contains(&(fid, p as usize));

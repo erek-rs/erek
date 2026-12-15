@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use erek_ir::query::peel_closure_func;
 use erek_ir::{CallKind, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
 use crate::callgraph::reactive::{DataSourceMethodKind, ViewRenderCall, WrapperMethodOp};
@@ -13,7 +14,6 @@ use crate::dataflow::callable::const_string_sym;
 use crate::dataflow::heap::peel_movs;
 use crate::frame::frame_slots_of;
 
-use super::scan::callable_body;
 use super::solver::{FireStep, Pta};
 use super::{Handler, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Read, Slot};
 
@@ -1507,7 +1507,7 @@ impl<'m> Pta<'m> {
     ) {
         if sliced {
             for inner in [getter, setter] {
-                if let Some(body_fn) = callable_body(self.module, inner) {
+                if let Some(body_fn) = peel_closure_func(self.module, inner) {
                     self.activate_sliced(func, body_fn, PackedCtx::NONE, next_dyn_hop);
                 }
             }
@@ -1526,8 +1526,8 @@ impl<'m> Pta<'m> {
                     Some("__proto__" | "constructor")
                 ) =>
             {
-                let gf = PackedFunc::from_opt(callable_body(self.module, getter));
-                let sf = PackedFunc::from_opt(callable_body(self.module, setter));
+                let gf = PackedFunc::from_opt(peel_closure_func(self.module, getter));
+                let sf = PackedFunc::from_opt(peel_closure_func(self.module, setter));
                 self.register(
                     local(obj),
                     Handler::AttachAccessor {
@@ -1681,7 +1681,7 @@ impl<'m> Pta<'m> {
 
         if self.reactive.is_root_registration_call(iid) {
             if let Some(&first_arg) = args.first()
-                && let Some(rfid) = callable_body(self.module, first_arg)
+                && let Some(rfid) = peel_closure_func(self.module, first_arg)
                 && self.reactive.is_route_factory_func(rfid)
             {
                 if sliced {

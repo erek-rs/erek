@@ -60,7 +60,7 @@ define_id!(
 );
 define_id!(
     /// Index into [`crate::module::Module::classes`] — the module's own
-    /// class table, never a file pool (`design/decisions.md` N46).
+    /// class table, never a file pool (`N46`).
     ClassId
 );
 define_id!(

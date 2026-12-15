@@ -103,28 +103,6 @@ fn v1_debug_block_byte_len(blk: &FunctionSourceLocations) -> u32 {
     len + sleb128_encoded_len(-1)
 }
 
-fn const_contains_method_ref(m: &Module, root: erek_ir::ConstId) -> bool {
-    let mut stack = vec![root];
-    let mut visited: HashSet<erek_ir::ConstId> = HashSet::new();
-    while let Some(cid) = stack.pop() {
-        if !visited.insert(cid) {
-            continue;
-        }
-        match m.consts.get(cid) {
-            Some(Const::MethodRef { .. }) => return true,
-            Some(Const::ObjectLiteral { keys, values }) => {
-                stack.extend(keys.iter().copied());
-                stack.extend(values.iter().copied());
-            }
-            Some(Const::ArrayLiteral(elems)) => {
-                stack.extend(elems.iter().copied());
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn op_reads_enclosing_env(m: &Module, op: &Op) -> bool {
     if matches!(
         op,
@@ -158,7 +136,7 @@ fn op_reads_enclosing_env(m: &Module, op: &Op) -> bool {
     }
     if let Op::LoadConst(cid) | Op::AllocObject { shape: cid } | Op::AllocArray { shape: Some(cid) } =
         op
-        && const_contains_method_ref(m, *cid)
+        && m.consts.contains_method_ref(*cid)
     {
         return true;
     }
@@ -166,7 +144,7 @@ fn op_reads_enclosing_env(m: &Module, op: &Op) -> bool {
     op.for_each_operand(|v| {
         if !has_mref
             && let Some(erek_ir::ValueDef::Const(cid)) = m.value(v).map(|vd| vd.def)
-            && const_contains_method_ref(m, cid)
+            && m.consts.contains_method_ref(cid)
         {
             has_mref = true;
         }
@@ -475,7 +453,7 @@ pub fn lower_to_hbc_builder_v99(
         let mut seen_cval: HashSet<ValueId> = HashSet::new();
         for &vid in &fd.frame_init_consts {
             if let Some(erek_ir::ValueDef::Const(cid)) = m.value(vid).map(|v| v.def) {
-                if const_contains_method_ref(m, cid) {
+                if m.consts.contains_method_ref(cid) {
                     func_uses_enclosing_env[fi] = true;
                 }
                 if seen_cval.insert(vid) {
@@ -1037,4 +1015,90 @@ fn build_func_debug_block(
         start_env_idx: 0,
         locations,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erek_ir::{Ty, TypedArrayTag, Value, ValueDef};
+
+    #[test]
+    fn op_reads_enclosing_env_detects_method_ref_through_literal_buffer_ref_and_typed_array() {
+        let mut m = Module::new();
+        let key_sym = m.sym.intern("handler");
+        let c_key = m.consts.intern(Const::String(key_sym));
+        let c_i32_a = m.consts.intern(Const::Int32(7));
+        let c_i32_b = m.consts.intern(Const::Int32(42));
+        let c_mref = m.consts.intern(Const::method_ref(FuncId::new(1)));
+
+        // Pure scalar composites wrapping TypedArrayLiteral + LiteralBufferRef.
+        let scalar_typed = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::I32,
+            items: vec![c_i32_a, c_i32_b],
+        });
+        let scalar_buf_ref = m.consts.push(Const::LiteralBufferRef(scalar_typed));
+        let scalar_obj = m.consts.push_object(vec![c_key], vec![scalar_buf_ref]);
+        let scalar_arr = m.consts.push_array(vec![scalar_buf_ref, scalar_typed]);
+
+        let v_scalar_buf = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Const(scalar_buf_ref),
+            ty: Ty::Any,
+        });
+
+        assert!(!op_reads_enclosing_env(
+            &m,
+            &Op::AllocObject { shape: scalar_obj }
+        ));
+        assert!(!op_reads_enclosing_env(
+            &m,
+            &Op::AllocArray {
+                shape: Some(scalar_arr)
+            }
+        ));
+        assert!(!op_reads_enclosing_env(&m, &Op::AllocArray { shape: None }));
+        assert!(!op_reads_enclosing_env(&m, &Op::LoadConst(scalar_obj)));
+        assert!(!op_reads_enclosing_env(&m, &Op::Mov { src: v_scalar_buf }));
+
+        // AllocObject -> ObjectLiteral -> LiteralBufferRef -> TypedArrayLiteral -> MethodRef.
+        let typed_with_mref = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U32,
+            items: vec![c_i32_a, c_mref],
+        });
+        let buf_to_typed_mref = m.consts.push(Const::LiteralBufferRef(typed_with_mref));
+        let obj_with_mref = m.consts.push_object(vec![c_key], vec![buf_to_typed_mref]);
+        assert!(op_reads_enclosing_env(
+            &m,
+            &Op::AllocObject {
+                shape: obj_with_mref
+            }
+        ));
+
+        // AllocArray -> ArrayLiteral -> TypedArrayLiteral -> LiteralBufferRef -> ArrayLiteral -> MethodRef.
+        let inner_mref_arr = m.consts.push_array(vec![c_i32_b, c_mref]);
+        let buf_to_arr_mref = m.consts.push(Const::LiteralBufferRef(inner_mref_arr));
+        let typed_wrapping_buf_mref = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U32,
+            items: vec![buf_to_arr_mref],
+        });
+        let arr_with_mref = m.consts.push_array(vec![typed_wrapping_buf_mref]);
+        assert!(op_reads_enclosing_env(
+            &m,
+            &Op::AllocArray {
+                shape: Some(arr_with_mref)
+            }
+        ));
+        assert!(op_reads_enclosing_env(
+            &m,
+            &Op::LoadConst(buf_to_typed_mref)
+        ));
+
+        // ValueDef::Const operand transitively referencing MethodRef through LiteralBufferRef + TypedArrayLiteral.
+        let v_mref_buf = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Const(buf_to_typed_mref),
+            ty: Ty::Any,
+        });
+        assert!(op_reads_enclosing_env(&m, &Op::Mov { src: v_mref_buf }));
+    }
 }

@@ -1,8 +1,7 @@
 //! # erek-taint — interprocedural IFDS taint analysis on `erek-ir`
 //!
-//! Engine-neutral taint-analysis library (`design/analysis.md`, `design/decisions.md`,
-//! `ADR-26` §3) built as a client of `erek-analysis`'s
-//! [`erek_analysis::dataflow::ifds::IfdsProblem`] tabulation solver:
+//! Engine-neutral taint-analysis library (`ADR-26` §3) built as a client of
+//! `erek-analysis`'s [`erek_analysis::dataflow::ifds::IfdsProblem`] tabulation solver:
 //!
 //! - [`fact`] — the fact domain: [`fact::Fact`] = `Λ` (zero fact) or a
 //!   [`fact::TaintFact`] access path (`base` + `k`-capped field chain),

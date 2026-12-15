@@ -1,4 +1,4 @@
-//! The IR type lattice (`design/ir.md`, `design/static-core.md` §4).
+//! The dialect-aware SSA type lattice (`Ty`, `DynPrim`, `StaticTy`).
 //!
 //! Dialect-aware type semantics:
 //! - Under [`crate::Dialect::DynamicEcma`], JS/TS values lift to [`Ty::Any`] /
@@ -13,7 +13,7 @@
 //!   [`crate::ClassData`] entries in [`crate::Module::classes`] via
 //!   [`StaticTy::Reference(ClassId)`](StaticTy::Reference), keeping
 //!   [`StaticTy`] `Copy` with zero recursive type wrappers and zero file-pool
-//!   indices (`design/decisions.md` N46).
+//!   indices (`N46`).
 //!
 //! `Signature` (a declaration, see [`crate::module::Signature`]) is kept
 //! separate from `Ty` (a value's type).
@@ -371,7 +371,7 @@ pub enum DynPrim {
 /// Array descriptors (`[I`, `[Lstd/core/String;`, …) resolve to
 /// [`crate::ClassData`] entries in [`crate::Module::classes`] via
 /// [`StaticTy::Reference(ClassId)`](Self::Reference), keeping `StaticTy` `Copy`
-/// with zero recursive types (`design/static-core.md` §4, `N46`).
+/// with zero recursive types (`N46`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StaticTy {
     /// 1-bit unsigned (`boolean` / `u1`).
@@ -398,7 +398,7 @@ pub enum StaticTy {
     F64,
     /// A reference to a class, interface, or array descriptor (`[I`,
     /// `[Lstd/core/String;`, …) in [`crate::Module::classes`] — never a file
-    /// pool index (`design/decisions.md` N46).
+    /// pool index (`N46`).
     Reference(ClassId),
     /// No value (`void` return signatures).
     Void,

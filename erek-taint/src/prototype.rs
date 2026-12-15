@@ -1,5 +1,5 @@
 //! Receiver-type approximation for prototype-keyed summary lookup
-//! (`design/analysis.md` — keying method calls on allocation kind,
+//! (keying method calls on allocation kind,
 //! constant def chains, and constructor/global provenance to prototype
 //! families).
 //!

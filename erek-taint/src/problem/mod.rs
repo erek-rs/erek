@@ -2,7 +2,7 @@
 //! [`erek_analysis::dataflow::ifds::IfdsProblem`] specialized to
 //! [`Fact`].
 //!
-//! ## Design rule (`design/analysis.md`)
+//! ## Design rule
 //!
 //! Flow functions are driven by `Op::operands()` + `Op::has_result()` —
 //! the generic rule "a tainted operand taints the result" covers

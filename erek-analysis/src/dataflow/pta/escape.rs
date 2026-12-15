@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use erek_ir::query::peel_closure_func;
 use erek_ir::{
     CallKind, Const, ConstId, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, SuperKey,
     Sym, ValueDef, ValueId,
@@ -16,7 +17,7 @@ use crate::frame::frame_slots_of;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 use super::channel_canary::StorageCanaryGroup;
-use super::scan::{callable_body, class_named_methods, const_string_sym, is_super_call_kind};
+use super::scan::{class_named_methods, const_string_sym, is_super_call_kind};
 use super::solver::{FireStep, Pta};
 use super::{Handler, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Slot};
 
@@ -37,8 +38,9 @@ const METH_NOW: u8 = 1 << 6;
 const METH_STRINGIFY: u8 = 1 << 7;
 
 /// Pass-wide memo of `FuncId`s reachable via `Const::MethodRef` inside nested
-/// `ConstPool` aggregates (`ArrayLiteral`, `ObjectLiteral`), evaluated
-/// iteratively with an explicit workstack and cycle guard (`#104`).
+/// `ConstPool` aggregates (`ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`,
+/// `LiteralBufferRef`), delegated to [`erek_ir::ConstPool::collect_method_refs`]
+/// (`#104`, `#148`).
 #[derive(Default)]
 pub(super) struct ConstMethodRefMemo {
     cache: HashMap<ConstId, Box<[FuncId]>>,
@@ -47,35 +49,8 @@ pub(super) struct ConstMethodRefMemo {
 impl ConstMethodRefMemo {
     pub(super) fn get(&mut self, module: &Module, root_cid: ConstId) -> &[FuncId] {
         self.cache.entry(root_cid).or_insert_with(|| {
-            let mut out: Vec<FuncId> = Vec::new();
-            let mut seen_cids: HashSet<ConstId> = HashSet::new();
-            let mut stack: Vec<ConstId> = vec![root_cid];
-            while let Some(cid) = stack.pop() {
-                if !seen_cids.insert(cid) {
-                    continue;
-                }
-                match module.consts.get(cid) {
-                    Some(Const::MethodRef { func: mfid, .. }) => {
-                        if !out.contains(mfid) {
-                            out.push(*mfid);
-                        }
-                    }
-                    Some(Const::ArrayLiteral(items)) => {
-                        for &ic in items.iter().rev() {
-                            stack.push(ic);
-                        }
-                    }
-                    Some(Const::ObjectLiteral { keys, values }) => {
-                        for &vc in values.iter().rev() {
-                            stack.push(vc);
-                        }
-                        for &kc in keys.iter().rev() {
-                            stack.push(kc);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let mut out = Vec::new();
+            module.consts.collect_method_refs(root_cid, &mut out);
             out.into_boxed_slice()
         })
     }
@@ -882,8 +857,8 @@ impl<'m> Pta<'m> {
                 setter,
                 ..
             } => {
-                let gf = PackedFunc::from_opt(callable_body(self.module, *getter));
-                let sf = PackedFunc::from_opt(callable_body(self.module, *setter));
+                let gf = PackedFunc::from_opt(peel_closure_func(self.module, *getter));
+                let sf = PackedFunc::from_opt(peel_closure_func(self.module, *setter));
                 if self.reactive.is_sealed_accessor_attach(iid) {
                     self.register(
                         local(*obj),
@@ -1354,7 +1329,7 @@ impl<'m> Pta<'m> {
                         ..
                     } => {
                         if self.to_json_syms.contains(name) {
-                            if let Some(mfid) = callable_body(self.module, *value) {
+                            if let Some(mfid) = peel_closure_func(self.module, *value) {
                                 add_hook(
                                     self,
                                     mfid,
@@ -1373,7 +1348,7 @@ impl<'m> Pta<'m> {
                         if let Some(ksym) = const_string_sym(self.module, *key)
                             && self.to_json_syms.contains(&ksym)
                         {
-                            if let Some(mfid) = callable_body(self.module, *value) {
+                            if let Some(mfid) = peel_closure_func(self.module, *value) {
                                 add_hook(
                                     self,
                                     mfid,
@@ -1401,7 +1376,7 @@ impl<'m> Pta<'m> {
                         name, func: mval, ..
                     } => {
                         if self.to_json_syms.contains(name) {
-                            if let Some(mfid) = callable_body(self.module, *mval) {
+                            if let Some(mfid) = peel_closure_func(self.module, *mval) {
                                 add_hook(
                                     self,
                                     mfid,
@@ -1419,7 +1394,7 @@ impl<'m> Pta<'m> {
                         let k_sym = const_string_sym(self.module, *key);
                         let is_tj = k_sym.is_none_or(|s| self.to_json_syms.contains(&s));
                         if !self.reactive.is_sealed_accessor_attach(iid) || is_tj {
-                            if let Some(gfid) = callable_body(self.module, *getter) {
+                            if let Some(gfid) = peel_closure_func(self.module, *getter) {
                                 add_hook(
                                     self,
                                     gfid,
@@ -1861,5 +1836,63 @@ impl<'m> Pta<'m> {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{add_func_named, emit_void, entry_of, mk_module};
+    use erek_ir::consts::TypedArrayTag;
+    use erek_ir::verify_module;
+
+    #[test]
+    fn const_method_ref_memo_traverses_literal_buffer_ref_and_typed_array_literal() {
+        let mut m = mk_module();
+        let f_buf = add_func_named(&mut m, "from_literal_buffer_ref");
+        let f_typed = add_func_named(&mut m, "from_typed_array_literal");
+        let f_obj = add_func_named(&mut m, "from_nested_object");
+        for fid in [f_buf, f_typed, f_obj] {
+            let bb = entry_of(&m, fid);
+            emit_void(&mut m, bb, Op::Return { value: None });
+        }
+
+        let m_buf = m.consts.push(Const::method_ref(f_buf));
+        let m_typed = m
+            .consts
+            .push(Const::method_ref_with_kind(f_typed, LitMethodKind::Getter));
+        let m_obj = m.consts.push(Const::method_ref(f_obj));
+
+        // Direct `TypedArrayLiteral` containing `MethodRef` entries (plus a duplicate).
+        let typed_arr = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U32,
+            items: vec![m_typed, m_buf, m_typed],
+        });
+
+        // `LiteralBufferRef` pointing to an `ArrayLiteral` wrapping both `MethodRef`
+        // and `TypedArrayLiteral`.
+        let inner_arr = m.consts.push(Const::ArrayLiteral(vec![m_buf, typed_arr]));
+        let buf_ref = m.consts.push(Const::LiteralBufferRef(inner_arr));
+
+        // Outer `ObjectLiteral` embedding `LiteralBufferRef` and `TypedArrayLiteral`.
+        let k0_sym = m.sym.intern("buf");
+        let k1_sym = m.sym.intern("fn");
+        let k0 = m.consts.push(Const::String(k0_sym));
+        let k1 = m.consts.push(Const::String(k1_sym));
+        let root_obj = m.consts.push(Const::ObjectLiteral {
+            keys: vec![k0, k1],
+            values: vec![buf_ref, m_obj],
+        });
+
+        let scalar = m.consts.push(Const::Int32(42));
+        assert!(verify_module(&m).is_ok());
+
+        let mut memo = ConstMethodRefMemo::default();
+        assert_eq!(memo.get(&m, scalar), &[]);
+        assert_eq!(memo.get(&m, typed_arr), &[f_typed, f_buf]);
+        assert_eq!(memo.get(&m, buf_ref), &[f_buf, f_typed]);
+        assert_eq!(memo.get(&m, root_obj), &[f_buf, f_typed, f_obj]);
+        // Repeated cached lookup preserves exact deterministic slice (`N20`).
+        assert_eq!(memo.get(&m, root_obj), &[f_buf, f_typed, f_obj]);
     }
 }

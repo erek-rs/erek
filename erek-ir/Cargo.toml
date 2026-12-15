@@ -1,6 +1,6 @@
 [package]
 name = "erek-ir"
-description = "The SSA IR — format-independent program representation (design/ir.md)"
+description = "Format-independent Static Single Assignment (SSA) intermediate representation, CFG/dominance kernel, and register allocator"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,17 +10,15 @@ readme = "README.md"
 keywords = ["ssa", "ir", "compiler", "bytecode", "ecmascript"]
 categories = ["compilers"]
 
-[lib]
-doctest = false
-
-# DELIBERATE INVARIANT (design/ir.md):
+# DELIBERATE INVARIANT:
 # this crate must NEVER depend on erek-abc, erek-hbc, erek-pkg, or any *-sys
 # oracle crate. The IR describes a *program*, never a *file*; all container/
 # encoding knowledge lives in the lift/lower crates. This is enforced
 # structurally by the crate graph — do not add such a dependency.
 [dependencies]
-hashbrown = { version = "0.17", default-features = false }
-thiserror = "2"
+bitflags = { workspace = true }
+hashbrown = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

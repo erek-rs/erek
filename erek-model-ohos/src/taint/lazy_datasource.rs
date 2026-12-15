@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use erek_analysis::dataflow::heap::{AllocSiteSet, peel_movs};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
+use erek_ir::collections::HybridBitSet;
 use erek_ir::{CallKind, ClassId, Const, ConstId, FuncId, InstId, Op, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintViewCtx;
 
@@ -123,12 +124,11 @@ pub(super) fn resolve_lazy_datasource_get_data(
 
     let extract_const_get_data = |cid: ConstId, acc: &mut BTreeSet<FuncId>| {
         let mut stack = vec![cid];
-        let mut seen: Vec<ConstId> = Vec::new();
+        let mut seen = HybridBitSet::new();
         while let Some(cur) = stack.pop() {
-            if seen.contains(&cur) || seen.len() >= 64 {
+            if !seen.insert(cur.raw()) {
                 continue;
             }
-            seen.push(cur);
             match module.consts.get(cur) {
                 Some(Const::ArrayLiteral(items)) => {
                     let mut prev_is_gd = false;
@@ -143,11 +143,17 @@ pub(super) fn resolve_lazy_datasource_get_data(
                                 }
                                 prev_is_gd = false;
                             }
+                            Some(Const::LiteralBufferRef(inner)) => {
+                                prev_is_gd = false;
+                                stack.push(*inner);
+                            }
                             Some(Const::ArrayLiteral(_) | Const::ObjectLiteral { .. }) => {
                                 prev_is_gd = false;
                                 stack.push(ic);
                             }
-                            _ => {}
+                            _ => {
+                                prev_is_gd = false;
+                            }
                         }
                     }
                 }

@@ -27,8 +27,8 @@ use super::analyze;
 use super::channel_canary::StorageCanaryGroup;
 use super::env::{EnvAnswer, EnvState};
 use super::scan::{
-    ConstMethodRefMemo, callable_body, is_harness_func, is_object_assign_callee,
-    is_static_scalar_val, is_super_call_kind,
+    ConstMethodRefMemo, is_harness_func, is_object_assign_callee, is_static_scalar_val,
+    is_super_call_kind,
 };
 use super::solver::Pta;
 use super::{Obj, ObjLoc, PackedCtx, PtaStats, Ptr};
@@ -1495,7 +1495,8 @@ fn compute_externally_invocable(
                             if !sealed_cls_attach {
                                 for &v in [getter, setter] {
                                     enqueue_ptr(Ptr::Local(v, ctx), pts, escaped_objs, obj_queue);
-                                    if let Some(body) = callable_body(module, v) {
+                                    if let Some(body) = erek_ir::query::peel_closure_func(module, v)
+                                    {
                                         mark_unrec(body.index(), unrec, unrec_queue);
                                     }
                                 }

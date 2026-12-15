@@ -623,15 +623,7 @@ pub(crate) fn resolve_namespace_import_sources(
 }
 
 pub(crate) fn const_uint_specifier(module: &Module, v: ValueId) -> Option<u32> {
-    let pv = crate::names::peel_movs_fast(module, v);
-    let cid = match module.value(pv)?.def {
-        ValueDef::Const(c) => c,
-        ValueDef::Inst(iid) => match module.inst(iid)?.op {
-            Op::LoadConst(c) => c,
-            _ => return None,
-        },
-        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-    };
+    let cid = erek_ir::query::const_id_of(module, v)?;
     match module.consts.get(cid)? {
         Const::Int8(n) => Some(u32::from(*n)),
         Const::Int32(n) => Some(*n),

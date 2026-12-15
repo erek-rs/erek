@@ -5,13 +5,14 @@ use std::collections::{HashMap, HashSet};
 use erek_analysis::callgraph::ReactiveModelIndex;
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::query::peel_movs_and_hole_checks;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
 use erek_taint::oracle::Oracle;
 
 use super::ohos_sdk::{
     is_nullish_val, is_plausible_view_this_recv, is_sdk_storage_ident, is_storage_api_prop_name,
-    is_v2_storage_api_prop_name, member_call_recv_and_name, peel_movs_and_hole_checks,
+    is_v2_storage_api_prop_name, member_call_recv_and_name,
 };
 
 pub(super) struct LocalStoragePreScan {

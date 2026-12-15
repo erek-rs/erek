@@ -1,4 +1,4 @@
-//! Module graph: the top-level program container (`design/ir.md`).
+//! Module graph: the top-level format-independent program container.
 //!
 //! A [`Module`] describes a *program*: classes, functions, value flow,
 //! types, annotations, module records, debug info. It owns the shared
@@ -167,7 +167,7 @@ impl FuncRole {
 }
 
 /// Calling-convention and execution dialect of a function or module (`D6`,
-/// `ADR-26`, `design/ir.md`, `design/decisions.md`).
+/// `ADR-26`).
 ///
 /// `erek-ir` unifies dynamic JS/TS (`.abc` and `.hbc`) and static ArkTS under
 /// one SSA IR while keeping per-function calling conventions explicit on
@@ -241,7 +241,7 @@ pub struct Signature {
 }
 
 /// An annotation element value. Elements reference only IR-owned
-/// identities (`design/ir.md`): constants, classes, fields, names.
+/// identities: constants, classes, fields, and names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AnnValue {
     /// A constant from the module's [`ConstPool`].
@@ -437,7 +437,7 @@ impl ModuleRecord {
     }
 }
 
-/// One entry of a module's module-request list (`design/decisions.md` N7):
+/// One entry of a module's module-request list (`N7`):
 /// the specifier plus its lazy-import flag. The list is in module-record
 /// request order; declarations reference specifiers by content
 /// ([`ImportDecl`]/[`ExportDecl`] carry the `Sym`).
@@ -450,8 +450,7 @@ pub struct ModuleRequest {
 }
 
 /// An import declaration — a semantic ES module record (with container request
-/// pool indices resolved to the specifier symbols they denote;
-/// `design/decisions.md` N7).
+/// pool indices resolved to the specifier symbols they denote; `N7`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportDecl {
     /// `import { import_name as local_name } from module_request`.
@@ -524,8 +523,8 @@ pub struct Module {
     pub imports: Vec<ImportDecl>,
     /// Top-level standalone ES export declarations.
     pub exports: Vec<ExportDecl>,
-    /// Top-level standalone ES module requests with lazy-import flags
-    /// (`design/decisions.md` N7), in module-record request order.
+    /// Top-level standalone ES module requests with lazy-import flags (`N7`),
+    /// in module-record request order.
     pub module_requests: Vec<ModuleRequest>,
 
     /// Instruction arena.

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+use erek_ir::collections::HybridBitSet;
 use erek_ir::consts::Const;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{ClassId, ConstId, FuncId, ModuleRecordId, ValueId};
@@ -249,13 +250,17 @@ pub(super) fn index_module_class_defs(module: &Module) -> BTreeMap<ValueId, Clas
 fn collect_const_class_members(module: &Module, members: ConstId) -> BTreeMap<String, Vec<FuncId>> {
     let mut map: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
     let mut cids = vec![members];
-    let mut seen = BTreeSet::new();
+    let mut seen = HybridBitSet::new();
+    let mut nested = Vec::new();
     while let Some(cid) = cids.pop() {
-        if !seen.insert(cid) || seen.len() > 16 {
+        if !seen.insert(cid.raw()) {
             continue;
         }
+        nested.clear();
         match module.consts.get(cid) {
-            Some(Const::LiteralBufferRef(inner)) => cids.push(*inner),
+            Some(Const::LiteralBufferRef(inner)) if !seen.contains(inner.raw()) => {
+                cids.push(*inner);
+            }
             Some(Const::ArrayLiteral(items)) => {
                 let mut pending: Option<String> = None;
                 for &ic in items {
@@ -273,8 +278,48 @@ fn collect_const_class_members(module: &Module, members: ConstId) -> BTreeMap<St
                                 }
                             }
                         }
+                        Some(c) if c.is_composite() => {
+                            pending = None;
+                            if !seen.contains(ic.raw()) {
+                                nested.push(ic);
+                            }
+                        }
                         _ => {}
                     }
+                }
+                for &child in nested.iter().rev() {
+                    cids.push(child);
+                }
+            }
+            Some(Const::ObjectLiteral { keys, values }) => {
+                for (&kc, &vc) in keys.iter().zip(values.iter()) {
+                    match (module.consts.get(kc), module.consts.get(vc)) {
+                        (Some(Const::String(s)), Some(Const::MethodRef { func, .. })) => {
+                            let mname = sym_str(module, *s);
+                            if !mname.is_empty() {
+                                let list = map.entry(mname.to_owned()).or_default();
+                                if !list.contains(func) {
+                                    list.push(*func);
+                                }
+                            }
+                        }
+                        (_, Some(vc_const))
+                            if vc_const.is_composite() && !seen.contains(vc.raw()) =>
+                        {
+                            nested.push(vc);
+                        }
+                        _ => {}
+                    }
+                }
+                if values.len() > keys.len() {
+                    for &vc in &values[keys.len()..] {
+                        if module.consts.is_composite(vc) && !seen.contains(vc.raw()) {
+                            nested.push(vc);
+                        }
+                    }
+                }
+                for &child in nested.iter().rev() {
+                    cids.push(child);
                 }
             }
             _ => {}
@@ -832,5 +877,52 @@ mod tests {
                 Some("Linking.openURL")
             );
         }
+    }
+
+    #[test]
+    fn collect_const_class_members_handles_deep_buffer_refs_and_object_literals_past_16_cap() {
+        let mut m = Module::new();
+        let f_render = FuncId::new(10);
+        let f_mount = FuncId::new(11);
+        let f_unmount = FuncId::new(12);
+
+        // Build an ObjectLiteral with 24 methods + 1 nested ObjectLiteral + 1 nested ArrayLiteral
+        // wrapped behind 20 `LiteralBufferRef` hops (well past the legacy 16-constant cap).
+        let mount_k = m.sym.intern("componentDidMount");
+        let mount_kc = m.consts.intern(Const::String(mount_k));
+        let mount_vc = m.consts.intern(Const::method_ref(f_mount));
+        let nested_obj = m.consts.push_object(vec![mount_kc], vec![mount_vc]);
+        let unmount_k = m.sym.intern("componentWillUnmount");
+        let unmount_kc = m.consts.intern(Const::String(unmount_k));
+        let unmount_vc = m.consts.intern(Const::method_ref(f_unmount));
+        let nested_arr = m.consts.push_array(vec![unmount_kc, unmount_vc]);
+
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for i in 0..24u32 {
+            let k = m.sym.intern(&format!("helper_{i}"));
+            keys.push(m.consts.intern(Const::String(k)));
+            values.push(m.consts.intern(Const::method_ref(FuncId::new(100 + i))));
+        }
+        let nested_obj_k = m.sym.intern("__lifecycle_obj");
+        keys.push(m.consts.intern(Const::String(nested_obj_k)));
+        values.push(nested_obj);
+        let nested_arr_k = m.sym.intern("__lifecycle_arr");
+        keys.push(m.consts.intern(Const::String(nested_arr_k)));
+        values.push(nested_arr);
+        let render_k = m.sym.intern("render");
+        keys.push(m.consts.intern(Const::String(render_k)));
+        values.push(m.consts.intern(Const::method_ref(f_render)));
+
+        let mut root = m.consts.push_object(keys, values);
+        for _ in 0..20 {
+            root = m.consts.push(Const::LiteralBufferRef(root));
+        }
+
+        let members = collect_const_class_members(&m, root);
+        assert_eq!(members.get("render"), Some(&vec![f_render]));
+        assert_eq!(members.get("componentDidMount"), Some(&vec![f_mount]));
+        assert_eq!(members.get("componentWillUnmount"), Some(&vec![f_unmount]));
+        assert_eq!(members.get("helper_23"), Some(&vec![FuncId::new(123)]));
     }
 }

@@ -522,8 +522,7 @@ impl<'m> TaintProblem<'m> {
     pub(super) fn classify_interop_prop_key(&self, raw_key: ValueId) -> FieldKey {
         let mut cur = raw_key;
         for _ in 0..6 {
-            let peeled = crate::names::peel_movs_fast(self.module, cur);
-            cur = peeled;
+            cur = erek_ir::query::peel_static_carriers(self.module, cur);
             let Some(ValueDef::Inst(def_iid)) = self.module.value(cur).map(|v| v.def) else {
                 break;
             };
@@ -531,14 +530,6 @@ impl<'m> TaintProblem<'m> {
                 break;
             };
             match &def_inst.op {
-                Op::Mov { src }
-                | Op::CheckCast { val: src, .. }
-                | Op::EtsNullCheck { val: src } => {
-                    if *src == cur {
-                        break;
-                    }
-                    cur = *src;
-                }
                 op if is_call_op(op) => {
                     let Some(leaf) = extract_call_method_leaf(self.module, def_inst) else {
                         break;
@@ -659,34 +650,21 @@ impl<'m> TaintProblem<'m> {
         )
     }
 
-    /// Resolve `value` (peeling bounded `Mov` / `CheckCast` / `EtsNullCheck` wrappers)
+    /// Resolve `value` (peeling `Mov` / `CheckCast` / `EtsNullCheck` wrappers)
     /// to its defining [`InstId`] iff it is an interop fresh container allocation
     /// (`ESValue.{instantiateEmptyObject, instantiateEmptyArray}` or
     /// `JSRuntime.{createObject, createArray}`; `#142`).
     pub(super) fn interop_fresh_container_site(&self, value: ValueId) -> Option<InstId> {
-        let mut cur = value;
-        for _ in 0..8 {
-            let ValueDef::Inst(iid) = self.module.value(cur)?.def else {
-                return None;
-            };
-            let inst = self.module.inst(iid)?;
-            if inst.result != Some(cur) {
-                return None;
-            }
-            match &inst.op {
-                Op::Mov { src }
-                | Op::CheckCast { val: src, .. }
-                | Op::EtsNullCheck { val: src } => {
-                    cur = *src;
-                }
-                _ => {
-                    return self
-                        .is_interop_fresh_container_call(iid, inst)
-                        .then_some(iid);
-                }
-            }
+        let cur = erek_ir::query::peel_static_carriers(self.module, value);
+        let ValueDef::Inst(iid) = self.module.value(cur)?.def else {
+            return None;
+        };
+        let inst = self.module.inst(iid)?;
+        if inst.result != Some(cur) {
+            return None;
         }
-        None
+        self.is_interop_fresh_container_call(iid, inst)
+            .then_some(iid)
     }
 
     /// Whether a non-interop [`Self::fresh_result_site`] (`CreateObjectWithExcludedKeys`,
@@ -1158,7 +1136,7 @@ impl<'m> TaintProblem<'m> {
     /// Classify a call site on the fallback ladder (memoized; counters
     /// fire once per site).
     ///
-    /// The lookup precedence (`design/analysis.md`):
+    /// The lookup precedence:
     ///
     /// 1. **direct user summary** (`SummaryRegistry::register` /
     ///    `TaintConfig::extra_summaries`) — overrides both builtins and

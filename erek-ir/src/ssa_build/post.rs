@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::{Block, BlockId, Edge, EdgeKind, FunctionData, IndexedDom, InstId, Op, ValueId};
+use crate::cfg::IndexedDom;
+use crate::{Block, BlockId, Edge, EdgeKind, FunctionData, InstId, Op, ValueId};
 
 use crate::ssa_build::arenas::IrArenas;
 use crate::ssa_build::cfg::RegOrAcc;

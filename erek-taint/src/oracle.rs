@@ -1,4 +1,4 @@
-//! The taint problem's alias-oracle switch (`design/analysis.md`):
+//! The taint problem's alias-oracle switch:
 //! rung 0 ([`Rung0AliasOracle`], the trivial baseline), rung 1
 //! ([`Rung1AliasOracle`], the demand-driven backward points-to engine),
 //! or rung 2 ([`Rung2AliasOracle`], the whole-module context-sensitive
@@ -551,7 +551,7 @@ impl<'m> Oracle<'m> {
     }
 }
 
-/// Implement the [`AliasOracle`] policy marker seam (`design/analysis.md`) across
+/// Implement the [`AliasOracle`] policy marker seam across
 /// all precision-ladder arms (`Rung0`, `Rung1`, `Rung2`).
 impl<F> AliasOracle<F> for Oracle<'_> {}
 

@@ -4,6 +4,8 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
+pub(super) use erek_ir::query::const_string_sym;
+use erek_ir::query::peel_closure_func;
 use erek_ir::{
     BlockId, CallKind, Const, ConstId, FuncId, Module, Op, Sym, UnOp, ValueDef, ValueId,
 };
@@ -35,102 +37,23 @@ pub(super) fn is_super_call_kind(kind: CallKind) -> bool {
 /// The function body a closure-creating op wraps, through the
 /// `DefineFunc`/`Mov` def chain (T4) — the call graph's
 /// `trace_alloc_site` discipline as an `Option` query.
+#[inline]
 pub(super) fn closure_body(module: &Module, func: ValueId) -> Option<FuncId> {
-    let mut visiting = BTreeSet::new();
-    let mut current = func;
-    loop {
-        if !visiting.insert(current) {
-            return None;
-        }
-        let v = module.value(current)?;
-        let ValueDef::Inst(iid) = v.def else {
-            return None;
-        };
-        match module.inst(iid).map(|i| &i.op) {
-            Some(Op::Mov { src }) => current = *src,
-            Some(Op::DefineFunc { body, .. }) => return Some(*body),
-            _ => return None,
-        }
-    }
-}
-
-/// Resolve any callable `FuncId` wrapped by `val` across `Mov`,
-/// `AllocClosure`, `CreateGenerator`, `CreateAsyncGenerator`,
-/// `DefineMethod`, `DefineFunc`, and `MethodRef` constants (cycle-guarded).
-pub(super) fn callable_body(module: &Module, mut val: ValueId) -> Option<FuncId> {
-    let mut visiting = BTreeSet::new();
-    loop {
-        if !visiting.insert(val) {
-            return None;
-        }
-        let v = module.value(val)?;
-        match v.def {
-            ValueDef::Const(c) => {
-                return match module.consts.get(c) {
-                    Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                    _ => None,
-                };
-            }
-            ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-                Op::Mov { src }
-                | Op::AllocClosure { func: src }
-                | Op::CreateGenerator { func: src }
-                | Op::CreateAsyncGenerator { func: src }
-                | Op::DefineMethod { func: src, .. } => {
-                    val = *src;
-                }
-                Op::DefineFunc { body, .. } => return Some(*body),
-                Op::LoadConst(c) => {
-                    return match module.consts.get(*c) {
-                        Some(Const::MethodRef { func: f, .. }) => Some(*f),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-        }
+    let root = crate::dataflow::heap::peel_movs(module, func);
+    let ValueDef::Inst(iid) = module.value(root)?.def else {
+        return None;
+    };
+    match &module.inst(iid)?.op {
+        Op::DefineFunc { body, .. } => Some(*body),
+        _ => None,
     }
 }
 
 /// Whether `val` traces (through `Mov`) to a constant (`ValueDef::Const` or
 /// `Op::LoadConst`).
-pub(super) fn is_load_const(module: &Module, mut val: ValueId) -> bool {
-    let mut visiting = BTreeSet::new();
-    loop {
-        if !visiting.insert(val) {
-            return false;
-        }
-        let Some(v) = module.value(val) else {
-            return false;
-        };
-        match v.def {
-            ValueDef::Const(_) => return true,
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src }) => val = *src,
-                Some(Op::LoadConst(_)) => return true,
-                _ => return false,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return false,
-        }
-    }
-}
-
-/// Resolve `val` (peeling `Mov`) to a constant string [`Sym`], if statically known.
-pub(super) fn const_string_sym(module: &Module, val: ValueId) -> Option<Sym> {
-    let root = crate::dataflow::heap::peel_movs(module, val);
-    let cid = match module.value(root)?.def {
-        ValueDef::Const(c) => c,
-        ValueDef::Inst(iid) => match &module.inst(iid)?.op {
-            Op::LoadConst(c) => *c,
-            _ => return None,
-        },
-        ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
-    };
-    match module.consts.get(cid) {
-        Some(Const::String(sym)) => Some(*sym),
-        _ => None,
-    }
+#[inline]
+pub(super) fn is_load_const(module: &Module, val: ValueId) -> bool {
+    erek_ir::query::const_id_of(module, val).is_some()
 }
 
 /// Normalize a statically constant computed property key (`Const::String` or
@@ -952,7 +875,7 @@ pub(super) fn compute_sliced_bfs(
                         );
                     }
                     Op::DefineMethod { func: inner, .. } => {
-                        if let Some(body) = callable_body(module, *inner) {
+                        if let Some(body) = peel_closure_func(module, *inner) {
                             enqueue_extra(
                                 body,
                                 next_hop,
@@ -964,7 +887,7 @@ pub(super) fn compute_sliced_bfs(
                     }
                     Op::DefineGetterSetterByValue { getter, setter, .. } => {
                         for &inner in [getter, setter] {
-                            if let Some(body) = callable_body(module, inner) {
+                            if let Some(body) = peel_closure_func(module, inner) {
                                 enqueue_extra(
                                     body,
                                     next_hop,
@@ -1385,7 +1308,7 @@ impl<'m> Pta<'m> {
                         func: inner,
                         ..
                     } => {
-                        let body_opt = callable_body(self.module, *inner);
+                        let body_opt = peel_closure_func(self.module, *inner);
                         if sliced && let Some(body_fn) = body_opt {
                             self.activate_sliced(func, body_fn, PackedCtx::NONE, next_dyn_hop);
                         }

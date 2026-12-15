@@ -7,6 +7,7 @@ use erek_analysis::callgraph::reactive::{ChannelDomain, ReactiveWrapperKind};
 use erek_analysis::dataflow::const_string_sym;
 use erek_analysis::dataflow::heap::peel_movs;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
+use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
@@ -138,10 +139,11 @@ fn harvest_pass1(
                                     .proto_to_cls
                                     .get(object)
                                     .or_else(|| v2_scan.proto_to_cls.get(&pobj))
-                                    && let Some(mfid) =
-                                        erek_analysis::callgraph::reactive::peel_callable_func(
-                                            module, *mval,
-                                        )
+                                    && let Some(mfid) = peel_closure_func_with_policy(
+                                        module,
+                                        *mval,
+                                        CarrierPolicy::METHOD_OR_CLOSURE,
+                                    )
                                     && let Some(slot) = idx.func_class_sites.get_mut(mfid.index())
                                     && slot.is_none()
                                 {
@@ -167,9 +169,11 @@ fn harvest_pass1(
                 for &iid in &bb.insts {
                     let inner = match module.inst(iid).map(|i| &i.op) {
                         Some(Op::DefineFunc { body, .. }) => Some(*body),
-                        Some(Op::AllocClosure { func }) => {
-                            erek_analysis::callgraph::reactive::peel_callable_func(module, *func)
-                        }
+                        Some(Op::AllocClosure { func }) => peel_closure_func_with_policy(
+                            module,
+                            *func,
+                            CarrierPolicy::CALLABLE_NO_GENERATORS,
+                        ),
                         _ => None,
                     };
                     if let Some(cfid) = inner
@@ -907,7 +911,8 @@ fn harvest_pass1(
                         creator_fids.push(f);
                     }
                 }
-                if let Some(f) = erek_analysis::callgraph::reactive::peel_callable_func(module, cv)
+                if let Some(f) =
+                    peel_closure_func_with_policy(module, cv, CarrierPolicy::CALLABLE_NO_GENERATORS)
                     && !creator_fids.contains(&f)
                 {
                     creator_fids.push(f);
@@ -1044,4 +1049,319 @@ fn harvest_pass1(
         v2_context_props: v2_scan.v2_context_props,
         v2_param_props,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_ir::consts::Const;
+    use erek_ir::function::{Block, FunctionData, Inst, Value};
+    use erek_ir::id::BlockId;
+    use erek_ir::module::{ClassData, FuncRole, FunctionKind, Module};
+    use erek_ir::op::{DefineClassData, EnvBase};
+    use erek_ir::ty::Ty;
+    use erek_ir::verify_module;
+    use erek_taint::{SinkSpec, SourceSpec, TaintConfig, run_taint};
+
+    use crate::taint::attach_ohos_model;
+
+    use super::*;
+
+    fn add_fn(
+        m: &mut Module,
+        cid: ClassId,
+        name: &str,
+        kind: FunctionKind,
+        params: u16,
+    ) -> (FuncId, BlockId) {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, sym, kind);
+        if name == "func_main_0" {
+            fd.role = FuncRole::ModuleInit;
+        }
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        for idx in 0..params {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx),
+                ty: Ty::Any,
+            });
+            fd.params.push(vid);
+        }
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid)
+    }
+
+    fn emit_val(m: &mut Module, b: BlockId, op: Op) -> ValueId {
+        let iid = InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: b,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.blocks[b.index()].insts.push(iid);
+        vid
+    }
+
+    fn emit_void(m: &mut Module, b: BlockId, op: Op) {
+        let iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: None,
+            block: b,
+            loc: None,
+        });
+        m.blocks[b.index()].insts.push(iid);
+    }
+
+    fn load_str(m: &mut Module, b: BlockId, s: &str) -> ValueId {
+        let sym = m.sym.intern(s);
+        let cid = m.consts.push(Const::String(sym));
+        emit_val(m, b, Op::LoadConst(cid))
+    }
+
+    fn alloc_closure(m: &mut Module, b: BlockId, body: FuncId) -> ValueId {
+        let df = emit_val(
+            m,
+            b,
+            Op::DefineFunc {
+                body,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        emit_val(m, b, Op::AllocClosure { func: df })
+    }
+
+    #[test]
+    fn taint_excludes_generator_storage_creators_and_retains_valid_closure_creators() {
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let (ctor, b_ctor) = add_fn(&mut m, cid, "StoreModel", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        // Generator creator returning `secret_source()`
+        let (f_gen, b_gen) = add_fn(&mut m, cid, "genCreator", FunctionKind::Generator, 3);
+        let s_src = m.sym.intern("secret_source");
+        let src_g = emit_val(
+            &mut m,
+            b_gen,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let secret_v = emit_val(
+            &mut m,
+            b_gen,
+            Op::Call {
+                callee: src_g,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_gen,
+            Op::Return {
+                value: Some(secret_v),
+            },
+        );
+
+        // Valid closure creator returning `secret_source()`
+        let (f_valid, b_valid) = add_fn(&mut m, cid, "validCreator", FunctionKind::Function, 3);
+        let src_v2 = emit_val(
+            &mut m,
+            b_valid,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let valid_secret = emit_val(
+            &mut m,
+            b_valid,
+            Op::Call {
+                callee: src_v2,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_valid,
+            Op::Return {
+                value: Some(valid_secret),
+            },
+        );
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let c_ns = m.consts.push(Const::Int32(0));
+        let members = m.consts.push_array(vec![c_ns]);
+        let cls_val = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor,
+                heritage: None,
+                members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+
+        let cl_gen = alloc_closure(&mut m, b_main, f_gen);
+        let gen_obj = emit_val(&mut m, b_main, Op::CreateGenerator { func: cl_gen });
+        let valid_cl = alloc_closure(&mut m, b_main, f_valid);
+
+        let s_asv2 = m.sym.intern("AppStorageV2");
+        let asv2 = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_asv2,
+                default: None,
+            },
+        );
+        let s_connect = m.sym.intern("connect");
+        let connect_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: asv2,
+                name: s_connect,
+            },
+        );
+
+        // Generator object passed as creator on `"genKey"` must NOT seed `"genKey"`.
+        let k_gen1 = load_str(&mut m, b_main, "genKey");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, k_gen1, gen_obj],
+                kind: CallKind::Direct,
+            },
+        );
+        let k_gen2 = load_str(&mut m, b_main, "genKey");
+        let read_gen = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, k_gen2],
+                kind: CallKind::Direct,
+            },
+        );
+        let s_sink_gen = m.sym.intern("sink_gen");
+        let sink_gen_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_sink_gen,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: sink_gen_fn,
+                this: None,
+                args: vec![read_gen],
+                kind: CallKind::Direct,
+            },
+        );
+
+        // Valid closure creator on `"validKey"` MUST seed `"validKey"`.
+        let k_val1 = load_str(&mut m, b_main, "validKey");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, k_val1, valid_cl],
+                kind: CallKind::Direct,
+            },
+        );
+        let k_val2 = load_str(&mut m, b_main, "validKey");
+        let read_val = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![cls_val, k_val2],
+                kind: CallKind::Direct,
+            },
+        );
+        let s_sink_val = m.sym.intern("sink_valid");
+        let sink_val_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_sink_val,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: sink_val_fn,
+                this: None,
+                args: vec![read_val],
+                kind: CallKind::Direct,
+            },
+        );
+
+        emit_void(&mut m, b_main, Op::Return { value: None });
+        assert!(verify_module(&m).is_ok());
+
+        let mut cfg = TaintConfig {
+            sources: vec![SourceSpec::CallReturn {
+                name: "secret_source".to_owned(),
+            }],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_gen".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_valid".to_owned(),
+                },
+            ],
+            builtin_summaries: false,
+            ..TaintConfig::default()
+        };
+        attach_ohos_model(&mut cfg);
+        let report = run_taint(&m, &cfg);
+
+        assert!(
+            !report.hits.iter().any(|h| h.sink.contains("sink_gen")),
+            "generator object passed as storage defaultCreator must never seed channel taint"
+        );
+        assert!(
+            report.hits.iter().any(|h| h.sink.contains("sink_valid")),
+            "valid AllocClosure defaultCreator must seed channel taint"
+        );
+    }
 }
