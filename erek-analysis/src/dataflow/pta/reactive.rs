@@ -344,14 +344,15 @@ impl<'m> Pta<'m> {
     ) {
         let pv = peel_movs(self.module, val);
         if let Some(ValueDef::Const(cid)) = self.module.value(pv).map(|v| v.def)
-            && let Some(erek_ir::Const::MethodRef { func: mfid, .. }) = self.module.consts.get(cid)
+            && let Some(erek_ir::ConstView::MethodRef { func: mfid, .. }) =
+                self.module.consts.get(cid)
         {
             self.add_fact(
                 Ptr::Local(val, ctx),
                 Obj::Site {
                     site,
                     ctx,
-                    callable: PackedFunc::some(*mfid),
+                    callable: PackedFunc::some(mfid),
                     keyed: false,
                 },
             );

@@ -415,10 +415,7 @@ fn adce_still_deletes_pure_reads_and_allocs() {
         (
             "AllocObject",
             Box::new(|b, _p0| Op::AllocObject {
-                shape: b.konst(Const::ObjectLiteral {
-                    keys: vec![],
-                    values: vec![],
-                }),
+                shape: b.konst(Const::ObjectLiteral(vec![])),
             }),
         ),
         (

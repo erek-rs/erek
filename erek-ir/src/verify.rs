@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::cfg::{ExceptionHandlerMap, NormalSuccs, SplitValueDom, normal_succs};
-use crate::consts::Const;
+use crate::consts::ConstView;
 use crate::frame::FrameAbi;
 use crate::function::{Edge, EdgeKind, ValueDef};
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
@@ -305,16 +305,6 @@ pub enum VerifyErrorKind {
     /// A cycle in `ConstPool` literal references (`ArrayLiteral` / `ObjectLiteral`).
     #[error("constant {0} participates in a literal-shape cycle")]
     ConstCycle(ConstId),
-    /// `Const::ObjectLiteral` `keys.len() != values.len()`.
-    #[error("object literal {const_id} has {keys} keys but {values} values")]
-    ObjectLiteralArityMismatch {
-        /// The malformed constant id.
-        const_id: ConstId,
-        /// Key count.
-        keys: usize,
-        /// Value count.
-        values: usize,
-    },
     /// A bodyless declaration (`EXTERNAL`, `ABSTRACT`, or `NATIVE`) carries body blocks (`T6`).
     #[error("external/abstract/native function must not have body blocks")]
     ExternalFunctionHasBody,
@@ -350,7 +340,7 @@ pub enum VerifyErrorKind {
     /// `DebugData` references an in-arena `InstId` that does not belong to this function.
     #[error("debug info references instruction {0} not in this function")]
     DebugInstNotInFunc(InstId),
-    /// A [`Const`] entry or constant-referencing site has an incompatible payload shape.
+    /// A [`Const`](crate::Const) entry or constant-referencing site has an incompatible payload shape.
     #[error("constant {const_id} has invalid payload shape: {detail}")]
     InvalidConstShape {
         /// The offending constant id.
@@ -577,29 +567,8 @@ impl BlockNormalTargets {
 }
 
 #[inline]
-const fn is_literal_shape_const(c: &Const) -> bool {
-    matches!(
-        c,
-        Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
-            | Const::LiteralBufferRef(_)
-    )
-}
-
-#[inline]
-const fn is_loadable_scalar_const(c: &Const) -> bool {
-    !matches!(
-        c,
-        Const::Accessor(_)
-            | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
-            | Const::LiteralBufferRef(_)
-            | Const::MethodRef { .. }
-    )
+const fn is_literal_shape_const(c: ConstView<'_>) -> bool {
+    c.is_composite()
 }
 
 fn check_debug_insts(
@@ -1165,7 +1134,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             match &inst.op {
                 Op::LoadConst(cid) => {
                     if let Some(c) = module.consts.get(*cid)
-                        && !is_loadable_scalar_const(c)
+                        && !c.is_loadable_scalar()
                     {
                         report.errors.push(err(
                             Some(bb),
@@ -1180,7 +1149,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 Op::Switch(d) => {
                     for &(cid, _) in &d.cases {
                         if let Some(c) = module.consts.get(cid)
-                            && !is_loadable_scalar_const(c)
+                            && !c.is_loadable_scalar()
                         {
                             report.errors.push(err(
                                 Some(bb),
@@ -2250,18 +2219,18 @@ pub fn verify_module(module: &Module) -> VerifyReport {
             continue;
         };
         match c {
-            Const::MethodRef { func, .. } if module.func(*func).is_none() => {
+            ConstView::MethodRef { func, .. } if module.func(func).is_none() => {
                 report
                     .errors
-                    .push(module_err(VerifyErrorKind::FuncOutOfRange(*func)));
+                    .push(module_err(VerifyErrorKind::FuncOutOfRange(func)));
             }
-            Const::String(s) | Const::BigInt(s) | Const::EtsImplements(s) => {
-                check_sym(*s, None, &mut report.errors);
+            ConstView::String(s) | ConstView::BigInt(s) | ConstView::EtsImplements(s) => {
+                check_sym(s, None, &mut report.errors);
             }
-            Const::LiteralBufferRef(child) => match module.consts.get(*child) {
+            ConstView::LiteralBufferRef(child) => match module.consts.get(child) {
                 None => report
                     .errors
-                    .push(module_err(VerifyErrorKind::ConstOutOfRange(*child))),
+                    .push(module_err(VerifyErrorKind::ConstOutOfRange(child))),
                 Some(inner) if !is_literal_shape_const(inner) => {
                     report
                         .errors
@@ -2272,7 +2241,7 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                 }
                 Some(_) => {}
             },
-            Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
+            ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. } => {
                 for &child in items {
                     if module.consts.get(child).is_none() {
                         report
@@ -2281,21 +2250,19 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                     }
                 }
             }
-            Const::ObjectLiteral { keys, values } => {
-                if keys.len() != values.len() {
-                    report
-                        .errors
-                        .push(module_err(VerifyErrorKind::ObjectLiteralArityMismatch {
-                            const_id: cid,
-                            keys: keys.len(),
-                            values: values.len(),
-                        }));
-                }
-                for &child in keys.iter().chain(values.iter()) {
-                    if module.consts.get(child).is_none() {
+            ConstView::ObjectLiteral(entries) => {
+                for e in entries {
+                    if module.consts.get(e.key).is_none() {
                         report
                             .errors
-                            .push(module_err(VerifyErrorKind::ConstOutOfRange(child)));
+                            .push(module_err(VerifyErrorKind::ConstOutOfRange(e.key)));
+                    }
+                }
+                for e in entries {
+                    if module.consts.get(e.value).is_none() {
+                        report
+                            .errors
+                            .push(module_err(VerifyErrorKind::ConstOutOfRange(e.value)));
                     }
                 }
             }
@@ -2314,16 +2281,17 @@ pub fn verify_module(module: &Module) -> VerifyReport {
         while let Some((ci, child_pos)) = dfs_stack.last_mut() {
             let cur = *ci;
             let next_child = match module.consts.get(ConstId::new(cur as u32)) {
-                Some(Const::LiteralBufferRef(child)) => (*child_pos == 0).then_some(*child),
-                Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) => {
-                    items.get(*child_pos).copied()
-                }
-                Some(Const::ObjectLiteral { keys, values }) => {
+                Some(ConstView::LiteralBufferRef(child)) => (*child_pos == 0).then_some(child),
+                Some(
+                    ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. },
+                ) => items.get(*child_pos).copied(),
+                Some(ConstView::ObjectLiteral(entries)) => {
                     let pos = *child_pos;
-                    if pos < keys.len() {
-                        Some(keys[pos])
+                    let n = entries.len();
+                    if pos < n {
+                        Some(entries[pos].key)
                     } else {
-                        values.get(pos - keys.len()).copied()
+                        entries.get(pos - n).map(|e| e.value)
                     }
                 }
                 _ => None,

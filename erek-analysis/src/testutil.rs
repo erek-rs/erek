@@ -180,10 +180,7 @@ pub fn intern(m: &mut Module, s: &str) -> Sym {
 
 /// An `AllocObject` site.
 pub fn alloc_object(m: &mut Module, b: BlockId) -> ValueId {
-    let shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let shape = m.consts.push_object([]);
     emit(m, b, Op::AllocObject { shape })
 }
 

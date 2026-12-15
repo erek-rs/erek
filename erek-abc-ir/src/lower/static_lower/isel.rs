@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use erek_abc::isa::{EntityId, Imm, Label, Reg, StaticBytecode, StaticEntityKind};
 use erek_ir::regalloc::RegAllocHooks;
 use erek_ir::{
-    BlockId, CallKind, ClassId, CmpOp, Const, ConstId, Edge, EdgeKind, EtsAsyncKind, FieldId,
+    BlockId, CallKind, ClassId, CmpOp, ConstId, ConstView, Edge, EdgeKind, EtsAsyncKind, FieldId,
     FuncId, InstId, Module, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
     StaticScalarTy, StaticTy, StaticUnOp, SwitchData, Sym, Ty, ValueDef, ValueId,
 };
@@ -627,40 +627,40 @@ impl<'a> StaticIselCtx<'a> {
             });
         };
         match c {
-            Const::Bool(b) => codes.push(StaticBytecode::Ldai(Imm(i64::from(*b)))),
-            Const::Int8(n) => codes.push(StaticBytecode::Ldai(Imm(i64::from(*n as i8)))),
-            Const::Int32(n) => {
+            ConstView::Bool(b) => codes.push(StaticBytecode::Ldai(Imm(i64::from(b)))),
+            ConstView::Int8(n) => codes.push(StaticBytecode::Ldai(Imm(i64::from(n as i8)))),
+            ConstView::Int32(n) => {
                 // Sign-extend `u32` bits as `i32 -> i64` so values `>= 0x8000_0000`
                 // fit `ldai`'s `i32::MIN..=i32::MAX` immediate check.
-                let imm = Imm(i64::from(*n as i32));
+                let imm = Imm(i64::from(n as i32));
                 if kind == RegKind::Dyn {
                     codes.push(StaticBytecode::LdaiDyn(imm));
                 } else {
                     codes.push(StaticBytecode::Ldai(imm));
                 }
             }
-            Const::Int64(n) => codes.push(StaticBytecode::LdaiWide(Imm(*n))),
-            Const::UInt64(n) => codes.push(StaticBytecode::LdaiWide(Imm(*n as i64))),
-            Const::Float32(bits) => {
+            ConstView::Int64(n) => codes.push(StaticBytecode::LdaiWide(Imm(n))),
+            ConstView::UInt64(n) => codes.push(StaticBytecode::LdaiWide(Imm(n as i64))),
+            ConstView::Float32(bits) => {
                 // CRITICAL: sign-extend IEEE-754 `f32` `u32` bit pattern through
                 // `i32 -> i64` (`static_bytecode.rs` validates `i32::MIN..=i32::MAX`).
-                let imm = Imm(i64::from(*bits as i32));
+                let imm = Imm(i64::from(bits as i32));
                 codes.push(StaticBytecode::Fldai(imm));
             }
-            Const::Number(bits) => {
-                let imm = Imm(*bits as i64);
+            ConstView::Number(bits) => {
+                let imm = Imm(bits as i64);
                 if kind == RegKind::Dyn {
                     codes.push(StaticBytecode::FldaiDyn(imm));
                 } else {
                     codes.push(StaticBytecode::FldaiWide(imm));
                 }
             }
-            Const::Null => codes.push(StaticBytecode::LdaNull),
-            Const::String(sym) => {
+            ConstView::Null => codes.push(StaticBytecode::LdaNull),
+            ConstView::String(sym) => {
                 let eid = self.pool.intern(
                     self.func_id,
                     StaticEntityKind::StringId,
-                    SymbolicStaticEntity::String(*sym),
+                    SymbolicStaticEntity::String(sym),
                 )?;
                 codes.push(StaticBytecode::LdaStr(eid));
             }
@@ -690,38 +690,35 @@ impl<'a> StaticIselCtx<'a> {
             // Direct register-immediate forms (`movi*`, `fmovi*`, `mov.null`) have
             // `acc: none`, preserving whatever value is already cached in `acc`!
             match c {
-                Const::Bool(b) => {
-                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(*b))));
+                ConstView::Bool(b) => {
+                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(b))));
                     return Ok(());
                 }
-                Const::Int8(n) => {
-                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(*n as i8))));
+                ConstView::Int8(n) => {
+                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(n as i8))));
                     return Ok(());
                 }
-                Const::Int32(n) => {
-                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(*n as i32))));
+                ConstView::Int32(n) => {
+                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(n as i32))));
                     return Ok(());
                 }
-                Const::Int64(n) => {
-                    codes.push(StaticBytecode::MoviWide(Reg(dst), Imm(*n)));
+                ConstView::Int64(n) => {
+                    codes.push(StaticBytecode::MoviWide(Reg(dst), Imm(n)));
                     return Ok(());
                 }
-                Const::UInt64(n) => {
-                    codes.push(StaticBytecode::MoviWide(Reg(dst), Imm(*n as i64)));
+                ConstView::UInt64(n) => {
+                    codes.push(StaticBytecode::MoviWide(Reg(dst), Imm(n as i64)));
                     return Ok(());
                 }
-                Const::Float32(bits) => {
-                    codes.push(StaticBytecode::Fmovi(
-                        Reg(dst),
-                        Imm(i64::from(*bits as i32)),
-                    ));
+                ConstView::Float32(bits) => {
+                    codes.push(StaticBytecode::Fmovi(Reg(dst), Imm(i64::from(bits as i32))));
                     return Ok(());
                 }
-                Const::Number(bits) => {
-                    codes.push(StaticBytecode::FmoviWide(Reg(dst), Imm(*bits as i64)));
+                ConstView::Number(bits) => {
+                    codes.push(StaticBytecode::FmoviWide(Reg(dst), Imm(bits as i64)));
                     return Ok(());
                 }
-                Const::Null => {
+                ConstView::Null => {
                     codes.push(StaticBytecode::MovNull(Reg(dst)));
                     return Ok(());
                 }
@@ -1928,7 +1925,12 @@ impl<'a> StaticIselCtx<'a> {
             _ => None,
         };
         cid.and_then(|c| self.module.consts.get(c))
-            .is_some_and(|c| matches!(c, Const::Int32(0) | Const::Bool(false) | Const::Int8(0)))
+            .is_some_and(|c| {
+                matches!(
+                    c,
+                    ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Int8(0)
+                )
+            })
     }
 
     fn is_null_const(&self, val: ValueId) -> bool {
@@ -1944,7 +1946,7 @@ impl<'a> StaticIselCtx<'a> {
             _ => None,
         };
         cid.and_then(|c| self.module.consts.get(c))
-            .is_some_and(|c| matches!(c, Const::Null))
+            .is_some_and(|c| matches!(c, ConstView::Null))
     }
 
     fn field_reg_kind(
@@ -2327,13 +2329,16 @@ impl<'a> StaticIselCtx<'a> {
                 });
             };
             match (disc_kind, c) {
-                (RegKind::Bits32, Const::Int32(0) | Const::Bool(false) | Const::Int8(0)) => {
+                (
+                    RegKind::Bits32,
+                    ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Int8(0),
+                ) => {
                     self.ensure_acc(data.discriminant, RegKind::Bits32, acc, codes)?;
                     codes.push(StaticBytecode::Jeqz(lbl));
                 }
-                (RegKind::Bits32, Const::Int32(n)) => {
+                (RegKind::Bits32, ConstView::Int32(n)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(*n as i32))));
+                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(n as i32))));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits32,
@@ -2343,9 +2348,9 @@ impl<'a> StaticIselCtx<'a> {
                     )?;
                     codes.push(StaticBytecode::Jeq(Reg(s0), lbl));
                 }
-                (RegKind::Bits32, Const::Bool(b)) => {
+                (RegKind::Bits32, ConstView::Bool(b)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(*b))));
+                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(b))));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits32,
@@ -2355,9 +2360,9 @@ impl<'a> StaticIselCtx<'a> {
                     )?;
                     codes.push(StaticBytecode::Jeq(Reg(s0), lbl));
                 }
-                (RegKind::Bits32, Const::Int8(n)) => {
+                (RegKind::Bits32, ConstView::Int8(n)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(*n as i8))));
+                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(n as i8))));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits32,
@@ -2367,9 +2372,9 @@ impl<'a> StaticIselCtx<'a> {
                     )?;
                     codes.push(StaticBytecode::Jeq(Reg(s0), lbl));
                 }
-                (RegKind::Bits32, Const::Float32(bits)) => {
+                (RegKind::Bits32, ConstView::Float32(bits)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::Fmovi(Reg(s0), Imm(i64::from(*bits as i32))));
+                    codes.push(StaticBytecode::Fmovi(Reg(s0), Imm(i64::from(bits as i32))));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits32,
@@ -2381,9 +2386,9 @@ impl<'a> StaticIselCtx<'a> {
                     *acc = AccState::Unknown;
                     codes.push(StaticBytecode::Jeqz(lbl));
                 }
-                (RegKind::Bits64, Const::Int64(n)) => {
+                (RegKind::Bits64, ConstView::Int64(n)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::MoviWide(Reg(s0), Imm(*n)));
+                    codes.push(StaticBytecode::MoviWide(Reg(s0), Imm(n)));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits64,
@@ -2395,9 +2400,9 @@ impl<'a> StaticIselCtx<'a> {
                     *acc = AccState::Unknown;
                     codes.push(StaticBytecode::Jeqz(lbl));
                 }
-                (RegKind::Bits64, Const::UInt64(n)) => {
+                (RegKind::Bits64, ConstView::UInt64(n)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::MoviWide(Reg(s0), Imm(*n as i64)));
+                    codes.push(StaticBytecode::MoviWide(Reg(s0), Imm(n as i64)));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits64,
@@ -2409,9 +2414,9 @@ impl<'a> StaticIselCtx<'a> {
                     *acc = AccState::Unknown;
                     codes.push(StaticBytecode::Jeqz(lbl));
                 }
-                (RegKind::Bits64, Const::Number(bits)) => {
+                (RegKind::Bits64, ConstView::Number(bits)) => {
                     let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::FmoviWide(Reg(s0), Imm(*bits as i64)));
+                    codes.push(StaticBytecode::FmoviWide(Reg(s0), Imm(bits as i64)));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits64,
@@ -2423,15 +2428,15 @@ impl<'a> StaticIselCtx<'a> {
                     *acc = AccState::Unknown;
                     codes.push(StaticBytecode::Jeqz(lbl));
                 }
-                (RegKind::Obj, Const::Null) => {
+                (RegKind::Obj, ConstView::Null) => {
                     self.ensure_acc(data.discriminant, RegKind::Obj, acc, codes)?;
                     codes.push(StaticBytecode::JeqzObj(lbl));
                 }
-                (RegKind::Obj, Const::String(sym)) => {
+                (RegKind::Obj, ConstView::String(sym)) => {
                     let eid = self.pool.intern(
                         self.func_id,
                         StaticEntityKind::StringId,
-                        SymbolicStaticEntity::String(*sym),
+                        SymbolicStaticEntity::String(sym),
                     )?;
                     let s0 = self.scratch(0)?;
                     codes.push(StaticBytecode::LdaStr(eid));

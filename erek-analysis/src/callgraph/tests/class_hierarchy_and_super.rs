@@ -861,7 +861,7 @@ fn sendable_class_prototype_attachment_getter_and_object_literal_resolve() {
     // Object literal method resolution
     let c_s_lit = m.consts.intern(Const::String(s_lit_fn));
     let c_lit = m.consts.intern(Const::method_ref(lit_fn));
-    let shape = m.consts.push_object(vec![c_s_lit], vec![c_lit]);
+    let shape = m.consts.push_object([ObjectEntry::new(c_s_lit, c_lit)]);
     let obj = emit(&mut m, b_main, Op::AllocObject { shape });
     let lit_callee = emit(
         &mut m,

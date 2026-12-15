@@ -11,8 +11,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::{
-    BlockId, Const, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, ValueDef, ValueId,
-    normal_succs,
+    BlockId, Const, ConstView, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, ValueDef,
+    ValueId, normal_succs,
 };
 
 use crate::FuncPass;
@@ -205,12 +205,12 @@ impl FuncPass for Sccp {
                     continue;
                 };
                 if let Some(LatticeVal::Constant(c)) = lattice.get(&result) {
-                    let c = c.clone();
-                    if inst_is_const(module, inst_id, &c) {
+                    let view = c.as_view();
+                    if inst_is_const(module, inst_id, view) {
                         continue;
                     }
                     let was_phi = module.inst(inst_id).is_some_and(|i| i.op.is_phi());
-                    let cid = module.consts.intern(c);
+                    let cid = module.consts.intern_view(view);
                     if let Some(inst) = module.inst_mut(inst_id) {
                         inst.op = Op::LoadConst(cid);
                     }
@@ -269,7 +269,7 @@ impl FuncPass for Sccp {
                     } else {
                         let cond_lat = get_lattice(module, &lattice, cond);
                         let known_const = match &cond_lat {
-                            LatticeVal::Constant(c) => Some(c),
+                            LatticeVal::Constant(c) => Some(c.as_view()),
                             _ => None,
                         };
                         eval_truthiness(module, cond, known_const)
@@ -282,11 +282,12 @@ impl FuncPass for Sccp {
                     } else {
                         let disc_lat = get_lattice(module, &lattice, data.discriminant);
                         match &disc_lat {
-                            LatticeVal::Constant(disc_c) => match eval_switch(module, disc_c, data)
-                            {
-                                SwitchEval::Resolved(target_bb) => Some(target_bb),
-                                SwitchEval::UnknownFrom(_) => None,
-                            },
+                            LatticeVal::Constant(disc_c) => {
+                                match eval_switch(module, disc_c.as_view(), data) {
+                                    SwitchEval::Resolved(target_bb) => Some(target_bb),
+                                    SwitchEval::UnknownFrom(_) => None,
+                                }
+                            }
                             _ => None,
                         }
                     }
@@ -391,7 +392,7 @@ fn evaluate_inst(
 
     match &inst.op {
         Op::LoadConst(cid) => match module.consts.get(*cid) {
-            Some(c) if is_sccp_lattice_const(c) => Some(LatticeVal::Constant(c.clone())),
+            Some(c) if is_sccp_lattice_const(c) => Some(LatticeVal::Constant(c.to_owned_const())),
             _ => Some(LatticeVal::Bottom),
         },
 
@@ -399,7 +400,7 @@ fn evaluate_inst(
             LatticeVal::Top => None,
             LatticeVal::Bottom => Some(LatticeVal::Bottom),
             LatticeVal::Constant(sc) => Some(
-                eval_static_unary_op(*op, *ty, &sc)
+                eval_static_unary_op(*op, *ty, sc.as_view())
                     .map_or(LatticeVal::Bottom, LatticeVal::Constant),
             ),
         },
@@ -411,7 +412,7 @@ fn evaluate_inst(
                 (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
                 (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
                 (LatticeVal::Constant(lc), LatticeVal::Constant(rc)) => Some(
-                    eval_static_binary_op(*op, *ty, lc, rc)
+                    eval_static_binary_op(*op, *ty, lc.as_view(), rc.as_view())
                         .map_or(LatticeVal::Bottom, LatticeVal::Constant),
                 ),
             }
@@ -425,11 +426,11 @@ fn evaluate_inst(
                     return None;
                 }
                 let lc = match &lv {
-                    LatticeVal::Constant(c) => Some(c),
+                    LatticeVal::Constant(c) => Some(c.as_view()),
                     _ => None,
                 };
                 let rc = match &rv {
-                    LatticeVal::Constant(c) => Some(c),
+                    LatticeVal::Constant(c) => Some(c.as_view()),
                     _ => None,
                 };
                 Some(
@@ -441,8 +442,16 @@ fn evaluate_inst(
                     (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
                     (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
                     (LatticeVal::Constant(lc), LatticeVal::Constant(rc)) => Some(
-                        eval_static_compare_op(module, *op, *ty, *lhs, Some(lc), *rhs, Some(rc))
-                            .map_or(LatticeVal::Bottom, LatticeVal::Constant),
+                        eval_static_compare_op(
+                            module,
+                            *op,
+                            *ty,
+                            *lhs,
+                            Some(lc.as_view()),
+                            *rhs,
+                            Some(rc.as_view()),
+                        )
+                        .map_or(LatticeVal::Bottom, LatticeVal::Constant),
                     ),
                 }
             }
@@ -452,7 +461,7 @@ fn evaluate_inst(
             LatticeVal::Top => None,
             LatticeVal::Bottom => Some(LatticeVal::Bottom),
             LatticeVal::Constant(sc) => Some(
-                eval_static_cast_op(*from, *to, &sc)
+                eval_static_cast_op(*from, *to, sc.as_view())
                     .map_or(LatticeVal::Bottom, LatticeVal::Constant),
             ),
         },
@@ -460,7 +469,7 @@ fn evaluate_inst(
         Op::EtsIsNullValue { val } => match get_lattice(module, lattice, *val) {
             LatticeVal::Top => None,
             LatticeVal::Constant(c) => Some(
-                eval_ets_is_null_value(module, *val, Some(&c))
+                eval_ets_is_null_value(module, *val, Some(c.as_view()))
                     .map_or(LatticeVal::Bottom, LatticeVal::Constant),
             ),
             LatticeVal::Bottom => Some(
@@ -479,7 +488,8 @@ fn evaluate_inst(
                 (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
                 (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
                 (LatticeVal::Constant(lc), LatticeVal::Constant(rc)) => Some(
-                    eval_binary_op(*op, lc, rc).map_or(LatticeVal::Bottom, LatticeVal::Constant),
+                    eval_binary_op(*op, lc.as_view(), rc.as_view())
+                        .map_or(LatticeVal::Bottom, LatticeVal::Constant),
                 ),
             }
         }
@@ -494,7 +504,7 @@ fn evaluate_inst(
                 (LatticeVal::Bottom, _) | (_, LatticeVal::Bottom) => Some(LatticeVal::Bottom),
                 (LatticeVal::Top, _) | (_, LatticeVal::Top) => None,
                 (LatticeVal::Constant(lc), LatticeVal::Constant(rc)) => Some(
-                    eval_compare_op(&module.sym, *op, lc, rc)
+                    eval_compare_op(&module.sym, *op, lc.as_view(), rc.as_view())
                         .map_or(LatticeVal::Bottom, LatticeVal::Constant),
                 ),
             }
@@ -507,7 +517,7 @@ fn evaluate_inst(
             match get_lattice(module, lattice, *operand) {
                 LatticeVal::Top => None,
                 LatticeVal::Constant(c) => Some(
-                    eval_unary_op(module, *op, *operand, Some(&c))
+                    eval_unary_op(module, *op, *operand, Some(c.as_view()))
                         .map_or(LatticeVal::Bottom, LatticeVal::Constant),
                 ),
                 LatticeVal::Bottom => Some(
@@ -600,7 +610,7 @@ fn add_cfg_edges(
                     // on `ssa_worklist` before seeding normal arms.
                 } else {
                     let known_const = match &cond_lat {
-                        LatticeVal::Constant(c) => Some(c),
+                        LatticeVal::Constant(c) => Some(c.as_view()),
                         _ => None,
                     };
                     match eval_truthiness(module, *cond, known_const) {
@@ -629,17 +639,23 @@ fn add_cfg_edges(
                         // Optimistic Wegman-Zadeck: wait until `discriminant` lowers
                         // from `Top` on `ssa_worklist` before seeding normal arms.
                     }
-                    LatticeVal::Constant(disc_c) => match eval_switch(module, disc_c, data) {
-                        SwitchEval::Resolved(target_bb) => {
-                            cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
-                        }
-                        SwitchEval::UnknownFrom(start_idx) => {
-                            for &(_, target_bb) in &data.cases[start_idx..] {
+                    LatticeVal::Constant(disc_c) => {
+                        match eval_switch(module, disc_c.as_view(), data) {
+                            SwitchEval::Resolved(target_bb) => {
                                 cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
                             }
-                            cfg_worklist.push_back((block, data.default_dest, EdgeKind::Normal));
+                            SwitchEval::UnknownFrom(start_idx) => {
+                                for &(_, target_bb) in &data.cases[start_idx..] {
+                                    cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
+                                }
+                                cfg_worklist.push_back((
+                                    block,
+                                    data.default_dest,
+                                    EdgeKind::Normal,
+                                ));
+                            }
                         }
-                    },
+                    }
                     LatticeVal::Bottom | LatticeVal::Top => {
                         for &succ in succs.as_slice() {
                             cfg_worklist.push_back((block, succ, EdgeKind::Normal));
@@ -671,7 +687,7 @@ fn get_lattice(
     };
     match value.def {
         ValueDef::Const(cid) => match module.consts.get(cid) {
-            Some(c) if is_sccp_lattice_const(c) => LatticeVal::Constant(c.clone()),
+            Some(c) if is_sccp_lattice_const(c) => LatticeVal::Constant(c.to_owned_const()),
             _ => LatticeVal::Bottom,
         },
         ValueDef::ExceptionParam(_) => LatticeVal::Bottom,
@@ -680,7 +696,7 @@ fn get_lattice(
 }
 
 /// Whether `inst_id` already loads a constant bit-identically equal to `c` (`N37`).
-fn inst_is_const(module: &Module, inst_id: InstId, c: &Const) -> bool {
+fn inst_is_const(module: &Module, inst_id: InstId, c: ConstView<'_>) -> bool {
     let Some(inst) = module.inst(inst_id) else {
         return false;
     };

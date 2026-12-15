@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, Reg, StringId};
-use erek_ir::{BlockId, Const, ConstId, SwitchData, ValueId};
+use erek_ir::{BlockId, ConstId, ConstView, SwitchData, ValueId};
 
 use crate::lower::error::LowerError;
 use crate::lower::regalloc::ISEL_SCRATCH_REGS;
@@ -411,13 +411,13 @@ pub(super) fn lower_cond_branch(
     Ok(())
 }
 
-fn const_as_switch_u32(c: &Const) -> Option<u32> {
-    match *c {
-        Const::Int8(b) => Some(u32::from(b)),
-        Const::Int32(raw) => ((raw as i32) >= 0).then_some(raw),
-        Const::Int64(v) => u32::try_from(v).ok(),
-        Const::UInt64(v) => u32::try_from(v).ok(),
-        Const::Number(bits) => {
+fn const_as_switch_u32(c: ConstView<'_>) -> Option<u32> {
+    match c {
+        ConstView::Int8(b) => Some(u32::from(b)),
+        ConstView::Int32(raw) => ((raw as i32) >= 0).then_some(raw),
+        ConstView::Int64(v) => u32::try_from(v).ok(),
+        ConstView::UInt64(v) => u32::try_from(v).ok(),
+        ConstView::Number(bits) => {
             let f = f64::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && (f as u32 as f64) == f {
                 Some(f as u32)
@@ -482,8 +482,8 @@ pub(super) fn lower_switch(ctx: &mut IselCtx<'_, '_>, sw: &SwitchData) -> Result
     let mut seen_strs: HashSet<StringId> = HashSet::new();
     let mut str_cases_raw: Vec<(StringId, BlockId)> = Vec::new();
     for &(cid, target_bb) in &sw.cases {
-        if let Some(Const::String(sym)) = ctx.module.consts.get(cid) {
-            let sid = ctx.pool.intern_sym(ctx.module, *sym, false);
+        if let Some(ConstView::String(sym)) = ctx.module.consts.get(cid) {
+            let sid = ctx.pool.intern_sym(ctx.module, sym, false);
             if seen_strs.insert(sid) {
                 str_cases_raw.push((sid, target_bb));
             }

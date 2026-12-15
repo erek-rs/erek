@@ -646,12 +646,9 @@ fn merged_ark_func0_is_not_scheduled_while_hermes_func1_module_init_runs() {
     for &hb in &m_h.functions[hfid.index()].blocks {
         for &iid in &m_h.blocks[hb.index()].insts {
             if let Some(erek_ir::Op::LoadConst(cid)) = m_h.inst(iid).map(|i| &i.op)
-                && let Some(erek_ir::Const::MethodRef { func, .. }) = m_h.consts.get(*cid)
+                && let Some(erek_ir::ConstView::MethodRef { func, .. }) = m_h.consts.get(*cid)
             {
-                assert_ne!(
-                    *func, f_ark0,
-                    "RN harness must never schedule Ark FuncId(0)"
-                );
+                assert_ne!(func, f_ark0, "RN harness must never schedule Ark FuncId(0)");
             }
         }
     }

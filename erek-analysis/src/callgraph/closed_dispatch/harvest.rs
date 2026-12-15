@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_ir::op::SuperKey;
 use erek_ir::{
-    CallKind, ClassId, Const, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind, Module, Op,
-    Sym, ValueDef, ValueId,
+    CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind, Module,
+    Op, Sym, ValueDef, ValueId,
 };
 
 use super::ClosedDispatchOracle;
@@ -154,7 +154,7 @@ impl ClosedHarvest {
                         && let Some(res) = inst.result
                         && matches!(
                             module.consts.get(*shape),
-                            Some(Const::ObjectLiteral { keys, .. }) if keys.is_empty()
+                            Some(ConstView::ObjectLiteral([]))
                         )
                     {
                         cand_empty_allocs.insert(res, iid);
@@ -263,30 +263,31 @@ impl ClosedHarvest {
                             let mut ambiguous_static = HashSet::new();
                             let mut ambiguous_instance = HashSet::new();
 
-                            if let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members)
+                            if let Some(ConstView::ArrayLiteral(items)) =
+                                module.consts.get(cls.members)
                             {
                                 let tail_count =
                                     items.last().and_then(|&tc| match module.consts.get(tc) {
-                                        Some(Const::Int8(v)) if (*v as i8) >= 0 => {
-                                            Some(*v as usize)
+                                        Some(ConstView::Int8(v)) if (v as i8) >= 0 => {
+                                            Some(v as usize)
                                         }
-                                        Some(Const::Int32(v)) if (*v as i32) >= 0 => {
-                                            Some(*v as usize)
+                                        Some(ConstView::Int32(v)) if (v as i32) >= 0 => {
+                                            Some(v as usize)
                                         }
-                                        Some(Const::Number(bits)) => {
-                                            let v = f64::from_bits(*bits);
+                                        Some(ConstView::Number(bits)) => {
+                                            let v = f64::from_bits(bits);
                                             (v.is_finite() && v >= 0.0).then_some(v as usize)
                                         }
-                                        Some(Const::Int64(v)) if *v >= 0 => Some(*v as usize),
-                                        Some(Const::UInt64(v)) => usize::try_from(*v).ok(),
+                                        Some(ConstView::Int64(v)) if v >= 0 => Some(v as usize),
+                                        Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
                                         _ => None,
                                     });
                                 let mut idx = 0usize;
                                 let mut pair_idx = 0usize;
                                 while idx + 1 < items.len() {
                                     if let (
-                                        Some(Const::String(name_sym)),
-                                        Some(Const::MethodRef {
+                                        Some(ConstView::String(name_sym)),
+                                        Some(ConstView::MethodRef {
                                             func: mfid,
                                             kind: lit_kind,
                                         }),
@@ -304,7 +305,7 @@ impl ClosedHarvest {
                                             let fk = match lit_kind {
                                                 LitMethodKind::Getter => Some(FunctionKind::Getter),
                                                 LitMethodKind::Setter => Some(FunctionKind::Setter),
-                                                _ => module.func(*mfid).map(|f| f.kind),
+                                                _ => module.func(mfid).map(|f| f.kind),
                                             };
                                             (st, fk)
                                         };
@@ -312,50 +313,50 @@ impl ClosedHarvest {
                                             *mslot = Some((cidx, is_static));
                                         }
                                         if let Some(sslot) = method_sym_of.get_mut(mfid.index()) {
-                                            *sslot = Some(*name_sym);
+                                            *sslot = Some(name_sym);
                                         }
                                         match mkind {
                                             Some(FunctionKind::Getter) => {
-                                                attached_accessor_funcs.push(*mfid);
+                                                attached_accessor_funcs.push(mfid);
                                                 if is_static {
-                                                    static_accessors.insert(*name_sym);
+                                                    static_accessors.insert(name_sym);
                                                     if let Some(prev) =
-                                                        static_getters.insert(*name_sym, *mfid)
-                                                        && prev != *mfid
+                                                        static_getters.insert(name_sym, mfid)
+                                                        && prev != mfid
                                                     {
-                                                        ambiguous_static.insert(*name_sym);
+                                                        ambiguous_static.insert(name_sym);
                                                     }
                                                 } else {
-                                                    instance_accessors.insert(*name_sym);
+                                                    instance_accessors.insert(name_sym);
                                                     if let Some(prev) =
-                                                        instance_getters.insert(*name_sym, *mfid)
-                                                        && prev != *mfid
+                                                        instance_getters.insert(name_sym, mfid)
+                                                        && prev != mfid
                                                     {
-                                                        ambiguous_instance.insert(*name_sym);
+                                                        ambiguous_instance.insert(name_sym);
                                                     }
                                                 }
                                             }
                                             Some(FunctionKind::Setter) => {
-                                                attached_accessor_funcs.push(*mfid);
+                                                attached_accessor_funcs.push(mfid);
                                                 if is_static {
-                                                    static_accessors.insert(*name_sym);
+                                                    static_accessors.insert(name_sym);
                                                 } else {
-                                                    instance_accessors.insert(*name_sym);
+                                                    instance_accessors.insert(name_sym);
                                                 }
                                             }
                                             _ => {
                                                 if is_static {
                                                     if let Some(prev) =
-                                                        static_methods.insert(*name_sym, *mfid)
-                                                        && prev != *mfid
+                                                        static_methods.insert(name_sym, mfid)
+                                                        && prev != mfid
                                                     {
-                                                        ambiguous_static.insert(*name_sym);
+                                                        ambiguous_static.insert(name_sym);
                                                     }
                                                 } else if let Some(prev) =
-                                                    instance_methods.insert(*name_sym, *mfid)
-                                                    && prev != *mfid
+                                                    instance_methods.insert(name_sym, mfid)
+                                                    && prev != mfid
                                                 {
-                                                    ambiguous_instance.insert(*name_sym);
+                                                    ambiguous_instance.insert(name_sym);
                                                 }
                                             }
                                         }
@@ -400,13 +401,15 @@ impl ClosedHarvest {
                                 sealed: true,
                                 ..ClosedObjLitInfo::default()
                             };
-                            if let Some(Const::ObjectLiteral { keys, values }) =
+                            if let Some(ConstView::ObjectLiteral(entries)) =
                                 module.consts.get(*shape)
                             {
-                                for (&kc, &vc) in keys.iter().zip(values.iter()) {
-                                    if let Some(Const::String(ksym)) = module.consts.get(kc) {
-                                        match module.consts.get(vc) {
-                                            Some(Const::MethodRef {
+                                for entry in entries {
+                                    if let Some(ConstView::String(ksym)) =
+                                        module.consts.get(entry.key)
+                                    {
+                                        match module.consts.get(entry.value) {
+                                            Some(ConstView::MethodRef {
                                                 func: mfid,
                                                 kind: lit_kind,
                                             }) if !matches!(
@@ -414,10 +417,10 @@ impl ClosedHarvest {
                                                 LitMethodKind::Getter | LitMethodKind::Setter
                                             ) =>
                                             {
-                                                lit.methods.entry(*ksym).or_default().push(*mfid);
+                                                lit.methods.entry(ksym).or_default().push(mfid);
                                             }
                                             _ => {
-                                                lit.invalid_props.insert(*ksym);
+                                                lit.invalid_props.insert(ksym);
                                             }
                                         }
                                     }

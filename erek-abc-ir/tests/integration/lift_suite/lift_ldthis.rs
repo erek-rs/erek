@@ -133,7 +133,7 @@ fn ldthis_without_this_bit_yields_undefined() {
         )
     };
     assert!(
-        matches!(module.consts.get(*cid), Some(erek_ir::Const::Undefined)),
+        matches!(module.consts.get(*cid), Some(erek_ir::ConstView::Undefined)),
         "no-this-bit: ldthis must yield undefined"
     );
 }
@@ -151,7 +151,7 @@ fn ldthis_with_params_shorter_than_implicit_slots_yields_undefined() {
     assert!(
         matches!(
             &module.insts[iid.index()].op,
-            Op::LoadConst(cid) if matches!(module.consts.get(*cid), Some(erek_ir::Const::Undefined))
+            Op::LoadConst(cid) if matches!(module.consts.get(*cid), Some(erek_ir::ConstView::Undefined))
         ),
         "short-params: ldthis must yield undefined"
     );

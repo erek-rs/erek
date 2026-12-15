@@ -68,10 +68,7 @@ fn ohos_ability_and_extension_super_lifecycle_calls_do_not_host_escape_this() {
     let s_params = m.sym.intern("parameters");
     let s_priv = m.sym.intern("internalField");
     let s_sink_want = m.sym.intern("sink_want_params");
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
     let c_cnt1 = m.consts.push(Const::Int32(1));
     let c_cnt3 = m.consts.push(Const::Int32(3));
 
@@ -530,10 +527,7 @@ fn non_escaping_shallow_spread_refines_unk_named_wild_funcs_soundly() {
     let s_sink_bad_excluded = m.sym.intern("sink_bad_excluded");
     let s_sink_dyn = m.sym.intern("sink_clone_dyn");
     let c_excluded = m.consts.push(Const::String(s_excluded));
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
 
     // `cloneCopy(x)`: `const d = {}; CopyDataProps(d, x); return d;` (only `.secret` read by caller!)
     let (f_clone_copy, b_cc) = add_fn_in(&mut m, cid, "cloneCopy", FunctionKind::Function, 4);

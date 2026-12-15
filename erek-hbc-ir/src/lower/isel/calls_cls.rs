@@ -3,7 +3,7 @@
 
 use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, Reg};
 use erek_ir::{
-    CallKind, Const, ConstId, DefineClassData, EnvBase, FuncId, FunctionKind, LitMethodKind,
+    CallKind, ConstId, ConstView, DefineClassData, EnvBase, FuncId, FunctionKind, LitMethodKind,
     SuperCheck, Sym, ValueId,
 };
 
@@ -77,7 +77,7 @@ pub(super) fn lower_define_func(
         let size =
             u32::try_from(captures.len()).map_err(|_| LowerError::RegisterOverflow(ctx.func_id))?;
         let s_cap_env = ISEL_SCRATCH_REGS[2];
-        let parent_is_undef = matches!(env, EnvBase::Value(pv) if matches!(ctx.const_of_val(pv), Some(Const::Undefined)))
+        let parent_is_undef = matches!(env, EnvBase::Value(pv) if matches!(ctx.const_of_val(pv), Some(ConstView::Undefined)))
             || (matches!(env, EnvBase::Current) && ctx.is_root && ctx.alloc.cur_env_reg.is_none());
         if parent_is_undef {
             ctx.emit(HbcOp::CreateTopLevelEnvironment {
@@ -127,7 +127,8 @@ pub(super) fn resolve_closure_parent_env_reg8(
         .get(body.index())
         .copied()
         .unwrap_or(false);
-    if matches!(env, EnvBase::Value(pv) if matches!(ctx.const_of_val(pv), Some(Const::Undefined))) {
+    if matches!(env, EnvBase::Value(pv) if matches!(ctx.const_of_val(pv), Some(ConstView::Undefined)))
+    {
         let s = ISEL_SCRATCH_REGS[scratch_slot];
         if needs_parent && captures.is_empty() {
             ctx.emit(HbcOp::CreateTopLevelEnvironment { dst: s, size: 0 });
@@ -168,7 +169,7 @@ pub(super) fn alloc_self_env_reg8(
         || !captures.is_empty();
     let parent_is_undef = matches!(
         parent_env,
-        EnvBase::Value(pv) if matches!(ctx.const_of_val(pv), Some(Const::Undefined))
+        EnvBase::Value(pv) if matches!(ctx.const_of_val(pv), Some(ConstView::Undefined))
     ) || (matches!(parent_env, EnvBase::Current)
         && ctx.is_root
         && ctx.alloc.cur_env_reg.is_none());
@@ -563,7 +564,7 @@ fn resolve_super_ctor_reg8(
     walk_parent: bool,
     dst_scratch: usize,
 ) -> Result<Reg, LowerError> {
-    if matches!(ctx.const_of_val(callee), Some(Const::Undefined)) {
+    if matches!(ctx.const_of_val(callee), Some(ConstView::Undefined)) {
         return Err(LowerError::UnsupportedInstruction {
             func: ctx.func_id,
             message: "CallKind::Super* with undefined active constructor".into(),
@@ -706,24 +707,24 @@ fn extract_class_member_pairs(
     let mut non_static_num: Option<usize> = None;
 
     match module.consts.get(data.members) {
-        Some(Const::ArrayLiteral(elems)) => {
+        Some(ConstView::ArrayLiteral(elems)) => {
             let mut idx = 0usize;
             while idx < elems.len() {
                 let cid = elems[idx];
                 match module.consts.get(cid) {
-                    Some(Const::MethodAffiliate(_)) => {
+                    Some(ConstView::MethodAffiliate(_)) => {
                         idx += 1;
                     }
-                    Some(Const::Int32(n)) if idx + 1 >= elems.len() => {
-                        non_static_num = Some(*n as usize);
+                    Some(ConstView::Int32(n)) if idx + 1 >= elems.len() => {
+                        non_static_num = Some(n as usize);
                         break;
                     }
                     _ => {
                         if idx + 1 < elems.len()
-                            && let Some(Const::MethodRef { func, kind }) =
+                            && let Some(ConstView::MethodRef { func, kind }) =
                                 module.consts.get(elems[idx + 1])
                         {
-                            raw_pairs.push((cid, *func, *kind));
+                            raw_pairs.push((cid, func, kind));
                             idx += 2;
                             continue;
                         }
@@ -732,10 +733,10 @@ fn extract_class_member_pairs(
                 }
             }
         }
-        Some(Const::ObjectLiteral { keys, values }) => {
-            for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-                if let Some(Const::MethodRef { func, kind }) = module.consts.get(v_cid) {
-                    raw_pairs.push((k_cid, *func, *kind));
+        Some(ConstView::ObjectLiteral(entries)) => {
+            for &entry in entries {
+                if let Some(ConstView::MethodRef { func, kind }) = module.consts.get(entry.value) {
+                    raw_pairs.push((entry.key, func, kind));
                 }
             }
         }
@@ -777,7 +778,7 @@ pub(super) fn lower_define_class(
 
     let effective_heritage = data
         .heritage
-        .filter(|&hv| !matches!(ctx.const_of_val(hv), Some(Const::Hole)));
+        .filter(|&hv| !matches!(ctx.const_of_val(hv), Some(ConstView::Hole)));
 
     if let Some(super_val) = effective_heritage {
         let super_r = ctx.read_reg8(super_val, 3)?;
@@ -918,7 +919,9 @@ pub(super) fn lower_create_private_names(
     ctx.emit_mov(ce, s_env);
 
     let elem_cids: &[ConstId] = match ctx.module.consts.get(names) {
-        Some(Const::ArrayLiteral(items)) | Some(Const::TypedArrayLiteral { items, .. }) => items,
+        Some(ConstView::ArrayLiteral(items)) | Some(ConstView::TypedArrayLiteral { items, .. }) => {
+            items
+        }
         _ => &[],
     };
     let s_sym = ISEL_SCRATCH_REGS[2];
@@ -927,7 +930,7 @@ pub(super) fn lower_create_private_names(
             .get(usize::from(slot))
             .and_then(|&cid| ctx.module.consts.get(cid))
             .and_then(|c| match c {
-                Const::String(sym) => Some(ctx.pool.intern_sym(ctx.module, *sym, false)),
+                ConstView::String(sym) => Some(ctx.pool.intern_sym(ctx.module, sym, false)),
                 _ => None,
             })
             .unwrap_or_else(|| ctx.pool.intern_str_lit(ctx.module, "#private", false));

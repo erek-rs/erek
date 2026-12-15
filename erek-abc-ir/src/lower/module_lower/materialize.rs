@@ -8,7 +8,7 @@ use erek_abc::{
     CatchBlock, EntityRef, LiteralArray, LiteralArrayIdx, LiteralValue, MethodBody, MethodCode,
     MethodIdx, StringId, StringPool, TryBlock,
 };
-use erek_ir::{Const, ConstId, FuncId, LitMethodKind, Module, Sym, TypedArrayTag};
+use erek_ir::{ConstId, ConstView, FuncId, LitMethodKind, Module, ObjectEntry, Sym, TypedArrayTag};
 
 use super::intern_sym;
 use crate::lower::LowerError;
@@ -283,17 +283,17 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 return None;
             };
             match c {
-                Const::LiteralBufferRef(inner) => {
+                ConstView::LiteralBufferRef(inner) => {
                     wrapper_chain.push(actual_root);
-                    actual_root = *inner;
+                    actual_root = inner;
                 }
                 other => break other,
             }
         };
 
-        if let Const::TypedArrayLiteral { tag, items } = root_const {
+        if let ConstView::TypedArrayLiteral { tag, items } = root_const {
             let res = self
-                .get_or_materialize_inline_typed(actual_root, *tag, items)
+                .get_or_materialize_inline_typed(actual_root, tag, items)
                 .map(|lit_val| {
                     let idx = LiteralArrayIdx(self.literal_arrays.len() as u32);
                     self.literal_arrays.push(LiteralArray::new(vec![lit_val]));
@@ -321,9 +321,8 @@ impl<'m, 'f> Materializer<'m, 'f> {
                     self.abort_mat_stack(&wrapper_chain, frame, stack);
                     return None;
                 };
-                if let Const::TypedArrayLiteral { tag, items } = elem {
-                    let Some(lit_val) =
-                        self.get_or_materialize_inline_typed(child_cid, *tag, items)
+                if let ConstView::TypedArrayLiteral { tag, items } = elem {
+                    let Some(lit_val) = self.get_or_materialize_inline_typed(child_cid, tag, items)
                     else {
                         self.abort_mat_stack(&wrapper_chain, frame, stack);
                         return None;
@@ -332,35 +331,35 @@ impl<'m, 'f> Materializer<'m, 'f> {
                     continue;
                 }
                 let nested = match elem {
-                    Const::ArrayLiteral(_) | Const::ObjectLiteral { .. } => {
+                    ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_) => {
                         Some((child_cid, elem, MatNestedWrap::Array))
                     }
-                    Const::LiteralBufferRef(inner_cid) => {
+                    ConstView::LiteralBufferRef(inner_cid) => {
                         if active.contains(&child_cid) {
                             self.abort_mat_stack(&wrapper_chain, frame, stack);
                             return None;
                         }
-                        let Some(inner_elem) = module.consts.get(*inner_cid) else {
+                        let Some(inner_elem) = module.consts.get(inner_cid) else {
                             self.record_synth(child_cid, None);
                             self.abort_mat_stack(&wrapper_chain, frame, stack);
                             return None;
                         };
-                        if let Const::TypedArrayLiteral { tag, items } = inner_elem {
+                        if let ConstView::TypedArrayLiteral { tag, items } = inner_elem {
                             let child_opt = if let Some(cached) =
-                                self.lookup_cached_standalone(*inner_cid)
+                                self.lookup_cached_standalone(inner_cid)
                             {
                                 cached
-                            } else if active.contains(inner_cid) {
+                            } else if active.contains(&inner_cid) {
                                 None
                             } else {
                                 let built = self
-                                    .get_or_materialize_inline_typed(*inner_cid, *tag, items)
+                                    .get_or_materialize_inline_typed(inner_cid, tag, items)
                                     .map(|lit_val| {
                                         let idx = LiteralArrayIdx(self.literal_arrays.len() as u32);
                                         self.literal_arrays.push(LiteralArray::new(vec![lit_val]));
                                         idx
                                     });
-                                self.record_synth(*inner_cid, built);
+                                self.record_synth(inner_cid, built);
                                 built
                             };
                             self.record_synth(child_cid, child_opt);
@@ -375,13 +374,13 @@ impl<'m, 'f> Materializer<'m, 'f> {
                         }
                         if !matches!(
                             inner_elem,
-                            Const::ArrayLiteral(_) | Const::ObjectLiteral { .. }
+                            ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_)
                         ) {
                             self.abort_mat_stack(&wrapper_chain, frame, stack);
                             return None;
                         }
                         Some((
-                            *inner_cid,
+                            inner_cid,
                             inner_elem,
                             MatNestedWrap::BufferRef {
                                 wrapper_cid: child_cid,
@@ -460,28 +459,28 @@ impl<'m, 'f> Materializer<'m, 'f> {
         None
     }
 
-    fn materialize_scalar_elem(&mut self, c: &Const) -> Option<LiteralValue> {
+    fn materialize_scalar_elem(&mut self, c: ConstView<'_>) -> Option<LiteralValue> {
         Some(match c {
-            Const::Bool(b) => LiteralValue::Bool(*b),
-            Const::Int8(n) => LiteralValue::Integer8(*n),
-            Const::Int32(n) => LiteralValue::Integer(*n),
-            Const::Float32(bits) => LiteralValue::Float(f32::from_bits(*bits)),
-            Const::Number(bits) => LiteralValue::Double(f64::from_bits(*bits)),
-            Const::Accessor(n) => LiteralValue::Accessor(*n),
-            Const::MethodAffiliate(n) => LiteralValue::MethodAffiliate(*n),
-            Const::BuiltinTypeIndex(n) => LiteralValue::BuiltinTypeIndex(*n),
-            Const::LitNull(n) => LiteralValue::NullValue(*n),
-            Const::Null | Const::Undefined | Const::Hole => LiteralValue::NullValue(0),
-            Const::String(sym) | Const::BigInt(sym) => {
-                let sid = intern_sym(&self.module.sym, self.strings, *sym)?;
+            ConstView::Bool(b) => LiteralValue::Bool(b),
+            ConstView::Int8(n) => LiteralValue::Integer8(n),
+            ConstView::Int32(n) => LiteralValue::Integer(n),
+            ConstView::Float32(bits) => LiteralValue::Float(f32::from_bits(bits)),
+            ConstView::Number(bits) => LiteralValue::Double(f64::from_bits(bits)),
+            ConstView::Accessor(n) => LiteralValue::Accessor(n),
+            ConstView::MethodAffiliate(n) => LiteralValue::MethodAffiliate(n),
+            ConstView::BuiltinTypeIndex(n) => LiteralValue::BuiltinTypeIndex(n),
+            ConstView::LitNull(n) => LiteralValue::NullValue(n),
+            ConstView::Null | ConstView::Undefined | ConstView::Hole => LiteralValue::NullValue(0),
+            ConstView::String(sym) | ConstView::BigInt(sym) => {
+                let sid = intern_sym(&self.module.sym, self.strings, sym)?;
                 LiteralValue::String(sid)
             }
-            Const::EtsImplements(sym) => {
-                let sid = intern_sym(&self.module.sym, self.strings, *sym)?;
+            ConstView::EtsImplements(sym) => {
+                let sid = intern_sym(&self.module.sym, self.strings, sym)?;
                 LiteralValue::EtsImplements(sid)
             }
-            Const::MethodRef { func, kind } => {
-                let midx = self.method_idx(*func)?;
+            ConstView::MethodRef { func, kind } => {
+                let midx = self.method_idx(func)?;
                 match kind {
                     LitMethodKind::Method => LiteralValue::Method(midx),
                     LitMethodKind::GeneratorMethod => LiteralValue::GeneratorMethod(midx),
@@ -490,12 +489,12 @@ impl<'m, 'f> Materializer<'m, 'f> {
                     LitMethodKind::Setter => LiteralValue::Setter(midx),
                 }
             }
-            Const::Int64(_)
-            | Const::UInt64(_)
-            | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
-            | Const::LiteralBufferRef(_) => return None,
+            ConstView::Int64(_)
+            | ConstView::UInt64(_)
+            | ConstView::ArrayLiteral(_)
+            | ConstView::TypedArrayLiteral { .. }
+            | ConstView::ObjectLiteral(_)
+            | ConstView::LiteralBufferRef(_) => return None,
         })
     }
 
@@ -510,9 +509,9 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let b = match module.consts.get(cid)? {
-                        Const::Bool(b) => *b,
-                        Const::Int8(n) if *n <= 1 => *n != 0,
-                        Const::Int32(n) if *n <= 1 => *n != 0,
+                        ConstView::Bool(b) => b,
+                        ConstView::Int8(n) if n <= 1 => n != 0,
+                        ConstView::Int32(n) if n <= 1 => n != 0,
                         _ => return None,
                     };
                     out.push(b);
@@ -523,10 +522,10 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int8(n) => *n,
-                        Const::Int32(n) => u8::try_from(*n).ok()?,
-                        Const::UInt64(n) => u8::try_from(*n).ok()?,
-                        Const::Int64(n) => u8::try_from(*n).ok()?,
+                        ConstView::Int8(n) => n,
+                        ConstView::Int32(n) => u8::try_from(n).ok()?,
+                        ConstView::UInt64(n) => u8::try_from(n).ok()?,
+                        ConstView::Int64(n) => u8::try_from(n).ok()?,
                         _ => return None,
                     };
                     out.push(v);
@@ -537,9 +536,9 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int8(n) => *n as i8,
-                        Const::Int32(n) => i8::try_from(*n as i32).ok()?,
-                        Const::Int64(n) => i8::try_from(*n).ok()?,
+                        ConstView::Int8(n) => n as i8,
+                        ConstView::Int32(n) => i8::try_from(n as i32).ok()?,
+                        ConstView::Int64(n) => i8::try_from(n).ok()?,
                         _ => return None,
                     };
                     out.push(v);
@@ -550,10 +549,10 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int8(n) => u16::from(*n),
-                        Const::Int32(n) => u16::try_from(*n).ok()?,
-                        Const::UInt64(n) => u16::try_from(*n).ok()?,
-                        Const::Int64(n) => u16::try_from(*n).ok()?,
+                        ConstView::Int8(n) => u16::from(n),
+                        ConstView::Int32(n) => u16::try_from(n).ok()?,
+                        ConstView::UInt64(n) => u16::try_from(n).ok()?,
+                        ConstView::Int64(n) => u16::try_from(n).ok()?,
                         _ => return None,
                     };
                     out.push(v);
@@ -564,9 +563,9 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int8(n) => i16::from(*n as i8),
-                        Const::Int32(n) => i16::try_from(*n as i32).ok()?,
-                        Const::Int64(n) => i16::try_from(*n).ok()?,
+                        ConstView::Int8(n) => i16::from(n as i8),
+                        ConstView::Int32(n) => i16::try_from(n as i32).ok()?,
+                        ConstView::Int64(n) => i16::try_from(n).ok()?,
                         _ => return None,
                     };
                     out.push(v);
@@ -577,10 +576,10 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int8(n) => u32::from(*n),
-                        Const::Int32(n) => *n,
-                        Const::UInt64(n) => u32::try_from(*n).ok()?,
-                        Const::Int64(n) => u32::try_from(*n).ok()?,
+                        ConstView::Int8(n) => u32::from(n),
+                        ConstView::Int32(n) => n,
+                        ConstView::UInt64(n) => u32::try_from(n).ok()?,
+                        ConstView::Int64(n) => u32::try_from(n).ok()?,
                         _ => return None,
                     };
                     out.push(v);
@@ -591,9 +590,9 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int8(n) => i32::from(*n as i8),
-                        Const::Int32(n) => *n as i32,
-                        Const::Int64(n) => i32::try_from(*n).ok()?,
+                        ConstView::Int8(n) => i32::from(n as i8),
+                        ConstView::Int32(n) => n as i32,
+                        ConstView::Int64(n) => i32::try_from(n).ok()?,
                         _ => return None,
                     };
                     out.push(v);
@@ -604,10 +603,10 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::UInt64(n) => *n,
-                        Const::Int64(n) => u64::try_from(*n).ok()?,
-                        Const::Int32(n) => u64::from(*n),
-                        Const::Int8(n) => u64::from(*n),
+                        ConstView::UInt64(n) => n,
+                        ConstView::Int64(n) => u64::try_from(n).ok()?,
+                        ConstView::Int32(n) => u64::from(n),
+                        ConstView::Int8(n) => u64::from(n),
                         _ => return None,
                     };
                     out.push(v);
@@ -618,10 +617,10 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Int64(n) => *n,
-                        Const::UInt64(n) => i64::try_from(*n).ok()?,
-                        Const::Int32(n) => i64::from(*n as i32),
-                        Const::Int8(n) => i64::from(*n as i8),
+                        ConstView::Int64(n) => n,
+                        ConstView::UInt64(n) => i64::try_from(n).ok()?,
+                        ConstView::Int32(n) => i64::from(n as i32),
+                        ConstView::Int8(n) => i64::from(n as i8),
                         _ => return None,
                     };
                     out.push(v);
@@ -632,8 +631,8 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Float32(b) => f32::from_bits(*b),
-                        Const::Number(b) => f64::from_bits(*b) as f32,
+                        ConstView::Float32(b) => f32::from_bits(b),
+                        ConstView::Number(b) => f64::from_bits(b) as f32,
                         _ => return None,
                     };
                     out.push(v);
@@ -644,8 +643,8 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        Const::Number(b) => f64::from_bits(*b),
-                        Const::Float32(b) => f64::from(f32::from_bits(*b)),
+                        ConstView::Number(b) => f64::from_bits(b),
+                        ConstView::Float32(b) => f64::from(f32::from_bits(b)),
                         _ => return None,
                     };
                     out.push(v);
@@ -655,10 +654,10 @@ impl<'m, 'f> Materializer<'m, 'f> {
             TypedArrayTag::String => {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
-                    let Const::String(sym) = module.consts.get(cid)? else {
+                    let ConstView::String(sym) = module.consts.get(cid)? else {
                         return None;
                     };
-                    let sid = intern_sym(&module.sym, self.strings, *sym)?;
+                    let sid = intern_sym(&module.sym, self.strings, sym)?;
                     out.push(sid);
                 }
                 Some(LiteralValue::ArrayString(out))
@@ -673,28 +672,17 @@ enum ShapeCursor<'t> {
         next: usize,
     },
     Object {
-        keys: &'t [ConstId],
-        values: &'t [ConstId],
+        entries: &'t [ObjectEntry],
         next: usize,
     },
 }
 
 impl<'t> ShapeCursor<'t> {
-    fn from_const(tree: &'t Const) -> Option<(Self, usize)> {
+    fn from_const(tree: ConstView<'t>) -> Option<(Self, usize)> {
         match tree {
-            Const::ArrayLiteral(items) => Some((Self::Array { items, next: 0 }, items.len())),
-            Const::ObjectLiteral { keys, values } => {
-                if keys.len() != values.len() {
-                    return None;
-                }
-                Some((
-                    Self::Object {
-                        keys,
-                        values,
-                        next: 0,
-                    },
-                    keys.len() * 2,
-                ))
+            ConstView::ArrayLiteral(items) => Some((Self::Array { items, next: 0 }, items.len())),
+            ConstView::ObjectLiteral(entries) => {
+                Some((Self::Object { entries, next: 0 }, entries.len() * 2))
             }
             _ => None,
         }
@@ -707,12 +695,12 @@ impl<'t> ShapeCursor<'t> {
                 *next += 1;
                 Some(id)
             }
-            Self::Object { keys, values, next } => {
-                let pair_idx = *next / 2;
+            Self::Object { entries, next } => {
+                let entry = entries.get(*next / 2)?;
                 let id = if *next % 2 == 0 {
-                    *keys.get(pair_idx)?
+                    entry.key
                 } else {
-                    *values.get(pair_idx)?
+                    entry.value
                 };
                 *next += 1;
                 Some(id)

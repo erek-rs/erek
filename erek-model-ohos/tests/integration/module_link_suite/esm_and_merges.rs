@@ -379,10 +379,7 @@ fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
     // lib `func_main_0` exports helper (slot 0), ExportedBox (slot 1), sharedObj (slot 2).
     let (_, b_lib, _) =
         push_fn_with_params(&mut m, c_lib, "func_main_0", FunctionKind::Function, 3);
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push_object([]);
     let empty_members = m.consts.push(Const::ArrayLiteral(Vec::new()));
     let (_, df_val) = emit_val(
         &mut m,
@@ -543,10 +540,7 @@ fn merge_ir_modules_links_standalone_modules_and_verifies() {
         FunctionKind::Function,
         3,
     );
-    let sh1 = m1.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let sh1 = m1.consts.push_object([]);
     let (_, v1) = emit_val(&mut m1, b1, Op::AllocObject { shape: sh1 });
     emit_void(
         &mut m1,
@@ -694,7 +688,9 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
             for _ in 0..DEPTH {
                 deep_ty = Ty::union(vec![deep_ty]);
                 let arr_cid = m1.consts.push_array(vec![deep_cid]);
-                deep_cid = m1.consts.push_object(vec![c_key], vec![arr_cid]);
+                deep_cid = m1
+                    .consts
+                    .push_object([erek_ir::ObjectEntry::new(c_key, arr_cid)]);
             }
             // Malformed self-referential `ArrayLiteral` cycle (`cyc_cid -> cyc_cid`).
             let cyc_cid = ConstId::new(m1.consts.len() as u32);

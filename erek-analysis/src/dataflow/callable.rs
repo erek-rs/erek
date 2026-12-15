@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use erek_ir::ty::{DynPrim, StaticTy, Ty};
-use erek_ir::{BinOp, Const, ConstId, FuncId, Inst, Module, Op, UnOp, ValueDef, ValueId};
+use erek_ir::{BinOp, ConstId, ConstView, FuncId, Inst, Module, Op, UnOp, ValueDef, ValueId};
 
 use super::heap::{FieldKey, peel_movs};
 use crate::frame::frame_slots_of;
@@ -25,19 +25,19 @@ pub fn definitely_not_callable(module: &Module, value: ValueId) -> bool {
         matches!(
             module.consts.get(c),
             Some(
-                Const::String(_)
-                    | Const::Int8(_)
-                    | Const::Int32(_)
-                    | Const::Float32(_)
-                    | Const::Number(_)
-                    | Const::Int64(_)
-                    | Const::UInt64(_)
-                    | Const::Bool(_)
-                    | Const::Null
-                    | Const::LitNull(_)
-                    | Const::Undefined
-                    | Const::Hole
-                    | Const::BigInt(_)
+                ConstView::String(_)
+                    | ConstView::Int8(_)
+                    | ConstView::Int32(_)
+                    | ConstView::Float32(_)
+                    | ConstView::Number(_)
+                    | ConstView::Int64(_)
+                    | ConstView::UInt64(_)
+                    | ConstView::Bool(_)
+                    | ConstView::Null
+                    | ConstView::LitNull(_)
+                    | ConstView::Undefined
+                    | ConstView::Hole
+                    | ConstView::BigInt(_)
             )
         )
     }
@@ -103,13 +103,13 @@ pub fn classify_dyn_prop_key(module: &Module, key: ValueId) -> FieldKey {
         matches!(
             module.consts.get(cid),
             Some(
-                Const::Int8(_)
-                    | Const::Int32(_)
-                    | Const::Float32(_)
-                    | Const::Number(_)
-                    | Const::Int64(_)
-                    | Const::UInt64(_)
-                    | Const::BigInt(_)
+                ConstView::Int8(_)
+                    | ConstView::Int32(_)
+                    | ConstView::Float32(_)
+                    | ConstView::Number(_)
+                    | ConstView::Int64(_)
+                    | ConstView::UInt64(_)
+                    | ConstView::BigInt(_)
             )
         )
     };
@@ -509,7 +509,7 @@ impl FuncBitSet {
 
 #[cfg(test)]
 mod tests {
-    use erek_ir::{CmpOp, Edge, EdgeKind, UnOp};
+    use erek_ir::{CmpOp, Const, Edge, EdgeKind, UnOp};
 
     use super::*;
     use crate::testutil::{add_block, add_func, add_param, emit, entry_of, link, mk_module};

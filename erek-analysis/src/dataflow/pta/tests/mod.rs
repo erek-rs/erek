@@ -6,7 +6,8 @@ pub(super) use crate::dataflow::heap::AllocSiteSet;
 pub(super) use crate::dataflow::ifds::CallGraphOracle;
 pub(super) use crate::testutil::*;
 pub(super) use erek_ir::{
-    BlockId, CallKind, ClassId, Const, FuncId, InstId, Modifiers, Module, Op, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, Const, FuncId, InstId, Modifiers, Module, ObjectEntry, Op,
+    ValueDef, ValueId,
 };
 
 mod classes_spread_and_escapes;

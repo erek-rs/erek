@@ -95,10 +95,7 @@ fn const_method_ref_out_of_range_is_error() {
     let key = m.sym.intern("k");
     let k_cid = m.consts.push(Const::String(key));
     let nested_cid = m.consts.push(Const::method_ref(bogus_nested));
-    m.consts.push(Const::ObjectLiteral {
-        keys: vec![k_cid],
-        values: vec![nested_cid],
-    });
+    m.consts.push_object([ObjectEntry::new(k_cid, nested_cid)]);
     let null_cid = m.consts.push(Const::Null);
     let arr_m_cid = m.consts.push(Const::method_ref(bogus_in_array));
     m.consts

@@ -45,7 +45,7 @@ pub use static_ops::{
     EtsAsyncKind, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp,
 };
 
-use crate::consts::Const;
+use crate::consts::ConstView;
 use crate::function::{Edge, ValueDef};
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, Sym, ValueId};
 use crate::module::{FunctionKind, Module};
@@ -839,8 +839,8 @@ pub enum Op {
         parent: EnvBase,
         /// Number of variables in the new environment.
         num_vars: u16,
-        /// The scope-names constant (an [`Const::ArrayLiteral`] of
-        /// [`Const::String`] names).
+        /// The scope-names constant (an [`Const::ArrayLiteral`](crate::Const::ArrayLiteral) of
+        /// [`Const::String`](crate::Const::String) names).
         scope_names: ConstId,
     },
     /// Pop the current lexical environment (`poplexenv`). Void, but
@@ -1050,8 +1050,8 @@ pub enum Op {
     CreatePrivateNames {
         /// How many private names to register.
         count: u16,
-        /// The private-name strings (an [`Const::ArrayLiteral`] of
-        /// [`Const::String`]) — vendor
+        /// The private-name strings (an [`Const::ArrayLiteral`](crate::Const::ArrayLiteral) of
+        /// [`Const::String`](crate::Const::String)) — vendor
         /// `callruntime.createprivateproperty imm:u16, literalarray_id`
         /// (isa.yaml:843-848).
         names: ConstId,
@@ -4091,7 +4091,7 @@ impl Op {
                 }
                 match val.def {
                     ValueDef::Const(cid) => {
-                        return matches!(module.consts.get(cid), Some(Const::Bool(_)));
+                        return matches!(module.consts.get(cid), Some(ConstView::Bool(_)));
                     }
                     ValueDef::Inst(iid) => {
                         let Some(inst) = module.inst(iid) else {
@@ -4102,7 +4102,7 @@ impl Op {
                         }
                         match &inst.op {
                             Op::LoadConst(cid) => {
-                                return matches!(module.consts.get(*cid), Some(Const::Bool(_)));
+                                return matches!(module.consts.get(*cid), Some(ConstView::Bool(_)));
                             }
                             Op::Mov { src } => {
                                 if *src == cur {
@@ -4123,7 +4123,7 @@ impl Op {
             return true;
         }
         match self {
-            Op::LoadConst(cid) => matches!(module.consts.get(*cid), Some(Const::Bool(_))),
+            Op::LoadConst(cid) => matches!(module.consts.get(*cid), Some(ConstView::Bool(_))),
             Op::Mov { src } => is_val_bool(*src),
             Op::Phi { entries } => {
                 !entries.is_empty() && entries.iter().all(|(_, v)| is_val_bool(*v))

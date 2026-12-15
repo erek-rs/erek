@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef,
+    BlockId, CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef,
     ValueId,
 };
 
@@ -105,7 +105,7 @@ fn is_nullish_const(module: &Module, v: ValueId) -> bool {
     cid.is_some_and(|c| {
         matches!(
             module.consts.get(c),
-            Some(Const::Undefined | Const::Null | Const::LitNull(_) | Const::Hole)
+            Some(ConstView::Undefined | ConstView::Null | ConstView::LitNull(_) | ConstView::Hole)
         )
     })
 }
@@ -958,20 +958,20 @@ impl ThisFilterIndex {
                             }
                         }
                         Op::LoadConst(cid) if !proto_callable_defs.contains(&iid) => {
-                            if let Some(Const::MethodRef { func: mfid, .. }) =
+                            if let Some(ConstView::MethodRef { func: mfid, .. }) =
                                 module.consts.get(*cid)
                             {
-                                non_exclusive_funcs.insert(*mfid);
+                                non_exclusive_funcs.insert(mfid);
                             }
                         }
                         _ => {}
                     }
                     inst.op.for_each_operand(|ov| {
                         if let Some(ValueDef::Const(cid)) = module.value(ov).map(|v| v.def)
-                            && let Some(Const::MethodRef { func: mfid, .. }) =
+                            && let Some(ConstView::MethodRef { func: mfid, .. }) =
                                 module.consts.get(cid)
                         {
-                            non_exclusive_funcs.insert(*mfid);
+                            non_exclusive_funcs.insert(mfid);
                         }
                         if let Some(&cls_site) = proto_to_cls.get(&ov) {
                             let proto_safe = match &inst.op {

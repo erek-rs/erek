@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_analysis::dataflow::heap::AllocSiteSet;
 use erek_ir::{
-    BlockId, CallKind, Const, EnvBase, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ConstView, EnvBase, FuncId, InstId, Module, ObjectEntry, Op, Sym, ValueDef,
+    ValueId,
 };
 
 use crate::gap;
@@ -1348,13 +1349,13 @@ pub(super) fn collect_proxy_bridge_seeds(
         else {
             return None;
         };
-        let Const::ArrayLiteral(items) = module.consts.get(*arr_cid)? else {
+        let ConstView::ArrayLiteral(items) = module.consts.get(*arr_cid)? else {
             return None;
         };
         let mut set = HashSet::new();
         for &it_cid in items {
-            if let Some(Const::String(s)) = module.consts.get(it_cid)
-                && let Some(txt) = module.sym.resolve(*s)
+            if let Some(ConstView::String(s)) = module.consts.get(it_cid)
+                && let Some(txt) = module.sym.resolve(s)
             {
                 set.insert(txt.to_owned());
             }
@@ -1383,14 +1384,20 @@ pub(super) fn collect_proxy_bridge_seeds(
         };
         match &site_inst.op {
             Op::AllocObject { shape } => {
-                if let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape) {
-                    for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-                        if let (Some(Const::String(ks)), Some(Const::MethodRef { func: mfid, .. })) =
-                            (module.consts.get(k_cid), module.consts.get(v_cid))
-                            && let Some(mname) = module.sym.resolve(*ks)
+                if let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape) {
+                    for &ObjectEntry {
+                        key: k_cid,
+                        value: v_cid,
+                    } in entries
+                    {
+                        if let (
+                            Some(ConstView::String(ks)),
+                            Some(ConstView::MethodRef { func: mfid, .. }),
+                        ) = (module.consts.get(k_cid), module.consts.get(v_cid))
+                            && let Some(mname) = module.sym.resolve(ks)
                             && name_allowed(mname)
                         {
-                            candidate_funcs.push(*mfid);
+                            candidate_funcs.push(mfid);
                         }
                     }
                 }
@@ -1416,17 +1423,17 @@ pub(super) fn collect_proxy_bridge_seeds(
                 if let Some(ValueDef::Inst(cls_iid)) = module.value(*callee).map(|v| v.def)
                     && let Some(Op::DefineClass(data) | Op::DefineSendableClass(data)) =
                         module.inst(cls_iid).map(|i| &i.op)
-                    && let Some(Const::ArrayLiteral(items)) = module.consts.get(data.members)
+                    && let Some(ConstView::ArrayLiteral(items)) = module.consts.get(data.members)
                 {
                     let mut pending: Option<&str> = None;
                     for &it_cid in items {
                         match module.consts.get(it_cid) {
-                            Some(Const::String(s)) => pending = module.sym.resolve(*s),
-                            Some(Const::MethodRef { func: mfid, .. }) => {
+                            Some(ConstView::String(s)) => pending = module.sym.resolve(s),
+                            Some(ConstView::MethodRef { func: mfid, .. }) => {
                                 if let Some(mname) = pending.take()
                                     && name_allowed(mname)
                                 {
-                                    candidate_funcs.push(*mfid);
+                                    candidate_funcs.push(mfid);
                                 }
                             }
                             _ => {}

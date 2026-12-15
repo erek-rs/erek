@@ -31,7 +31,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, BlockId, CmpOp, Const, Edge, EdgeKind, FuncId, FunctionKind, InstId, Module, Op,
+    BinOp, BlockId, CmpOp, Const, ConstView, Edge, EdgeKind, FuncId, FunctionKind, InstId, Module,
+    Op,
 };
 use erek_opt::FuncPass;
 use erek_opt::peephole::Peephole;
@@ -296,7 +297,7 @@ fn sccp_reaches_handler_of_non_branch_terminated_try_block() {
         Sccp.run(&mut module, func);
 
         let folded = match &module.insts[binop_inst.index()].op {
-            Op::LoadConst(cid) => module.consts.get(*cid).and_then(Const::as_f64),
+            Op::LoadConst(cid) => module.consts.get(*cid).and_then(ConstView::as_f64),
             _ => None,
         };
         assert!(
@@ -386,7 +387,7 @@ fn sccp_eq_noteq_still_fold_plain_numbers() {
         let (module, data) = sccp_fold_nullish(op, Const::number(lhs), Const::number(rhs));
         match &data {
             Op::LoadConst(cid) => match module.consts.get(*cid) {
-                Some(Const::Bool(b)) => *b,
+                Some(ConstView::Bool(b)) => b,
                 other => panic!("{ctx}: expected Bool fold, got {other:?}"),
             },
             other => panic!("{ctx}: expected LoadConst fold, got {other:?}"),
@@ -463,7 +464,7 @@ fn peephole_does_not_treat_null_as_zero() {
     assert!(
         matches!(
             &data_null,
-            Op::LoadConst(cid) if m_null.consts.get(*cid) == Some(&Const::number(5.0))
+            Op::LoadConst(cid) if m_null.consts.get(*cid) == Some(ConstView::number(5.0))
         ),
         "5 + null folds to 5.0 via ECMA-262 ToNumber(null)=+0.0, got {data_null:?}"
     );
@@ -474,7 +475,7 @@ fn peephole_does_not_treat_null_as_zero() {
             &data_undef,
             Op::LoadConst(cid)
                 if m_undef.consts.get(*cid)
-                    == Some(&Const::Number(erek_opt::const_eval::CANONICAL_NAN_BITS))
+                    == Some(ConstView::Number(erek_opt::const_eval::CANONICAL_NAN_BITS))
         ),
         "5 + undefined folds to canonical NaN, got {data_undef:?}"
     );

@@ -191,7 +191,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
     let s_prog = m.sym.intern("__downloadProgress");
     let s_sink_early = m.sym.intern("sink_w46_early");
     let s_sink_post = m.sym.intern("sink_w46_post");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     // `f_shared_reader`: reads `extUnknownObjW46()[dynKey]` and returns it to callers!
     let (f_shared, b_sh) = add_fn_in(&mut m, cid, "shared_reader", FunctionKind::Function, 3);
@@ -727,7 +727,7 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
     let s_sink = m.sym.intern("sink_w46_cone");
     let s_tok = m.sym.intern("token");
     let s_unused = m.sym.intern("unusedProp");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     let mut tail_syms: Vec<Sym> = Vec::with_capacity(20);
     for i in 0..20 {
@@ -987,7 +987,7 @@ fn baseview_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly
     let s_sink_proto = m.sym.intern("sink_w46_proto");
     let s_sink_mut = m.sym.intern("sink_w46_mut");
     let s_sink_watch = m.sym.intern("sink_w46_watch");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     let mut unrelated_props: Vec<Sym> = Vec::with_capacity(12);
     for i in 0..12 {

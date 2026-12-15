@@ -15,9 +15,9 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, Const, Edge, EdgeKind, EnvBase,
-    EsModule, FrameAbi, FuncId, FunctionData, FunctionKind, InstId, Modifiers, Module,
-    ModuleRecord, ModuleRecordKind, ModuleRequest, Op, SwitchData, ValueDef, verify_module,
+    BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, Const, ConstView, Edge,
+    EdgeKind, EnvBase, EsModule, FrameAbi, FuncId, FunctionData, FunctionKind, InstId, Modifiers,
+    Module, ModuleRecord, ModuleRecordKind, ModuleRequest, Op, SwitchData, ValueDef, verify_module,
 };
 use erek_opt::dce::{Adce, CfgSimplify};
 use erek_opt::inline::{InlinePolicy, SkipReason, inline_module};
@@ -36,7 +36,7 @@ fn verify_ok(module: &Module) {
 
 fn loaded_const(module: &Module, iid: InstId) -> Option<Const> {
     match &module.inst(iid)?.op {
-        Op::LoadConst(cid) => module.consts.get(*cid).cloned(),
+        Op::LoadConst(cid) => module.consts.get(*cid).map(ConstView::to_owned_const),
         _ => None,
     }
 }

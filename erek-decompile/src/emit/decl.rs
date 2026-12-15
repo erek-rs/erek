@@ -1780,10 +1780,12 @@ fn is_undefined_ssa_val(module: &Module, v: erek_ir::ValueId) -> bool {
         return false;
     };
     match val.def {
-        ValueDef::Const(cid) => matches!(module.consts.get(cid), Some(erek_ir::Const::Undefined)),
+        ValueDef::Const(cid) => {
+            matches!(module.consts.get(cid), Some(erek_ir::ConstView::Undefined))
+        }
         ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
             Some(Op::LoadConst(cid)) => {
-                matches!(module.consts.get(*cid), Some(erek_ir::Const::Undefined))
+                matches!(module.consts.get(*cid), Some(erek_ir::ConstView::Undefined))
             }
             _ => false,
         },

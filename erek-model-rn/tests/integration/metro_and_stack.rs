@@ -4,7 +4,7 @@
 use crate::common::IrTestBuilder;
 #[cfg(feature = "analysis")]
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ObjectEntry};
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{ClassRole, FuncRole, FunctionKind, ModuleRecordKind};
 use erek_ir::op::Op;
@@ -888,18 +888,18 @@ fn metro_large_array_and_object_literal_method_refs_past_64_constant_cap_are_dis
 
         // 96-property ObjectLiteral: 96 distinct String keys + 95 distinct Int32 values
         // followed by `MethodRef(f_obj_helper)` at the last slot.
-        let mut obj_keys = Vec::with_capacity(LITERAL_LEN as usize);
-        let mut obj_vals = Vec::with_capacity(LITERAL_LEN as usize);
+        let mut obj_entries = Vec::with_capacity(LITERAL_LEN as usize);
         for i in 0..LITERAL_LEN {
             let k_sym = b.intern(&format!("prop_{i}"));
-            obj_keys.push(b.module.consts.intern(Const::String(k_sym)));
-            if i + 1 < LITERAL_LEN {
-                obj_vals.push(b.module.consts.intern(Const::Int32(20_000 + i)));
+            let kc = b.module.consts.intern(Const::String(k_sym));
+            let vc = if i + 1 < LITERAL_LEN {
+                b.module.consts.intern(Const::Int32(20_000 + i))
             } else {
-                obj_vals.push(b.module.consts.intern(Const::method_ref(f_obj_helper)));
-            }
+                b.module.consts.intern(Const::method_ref(f_obj_helper))
+            };
+            obj_entries.push(ObjectEntry::new(kc, vc));
         }
-        let obj_shape = b.module.consts.push_object(obj_keys, obj_vals);
+        let obj_shape = b.module.consts.push_object(obj_entries);
         let obj_val = b
             .emit_val(b_factory, Op::AllocObject { shape: obj_shape })
             .1;

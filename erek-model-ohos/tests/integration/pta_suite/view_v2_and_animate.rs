@@ -283,10 +283,7 @@ fn view_v2_create_and_context_animate_to_invoke_callbacks_without_escaping_compo
             name: s_animate_to,
         },
     );
-    let empty_shape = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.intern_object([]);
     let param_obj = emit(&mut m, cir_b, Op::AllocObject { shape: empty_shape });
     let dur_val = emit(&mut m, cir_b, Op::LoadConst(c_200));
     emit_void(

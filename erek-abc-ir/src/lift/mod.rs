@@ -289,6 +289,9 @@ pub enum LiftError {
         /// Human-readable description of the call-shape violation.
         detail: &'static str,
     },
+    /// Constant pool or child-arena capacity overflow (`#148`).
+    #[error("constant pool capacity overflow: {0}")]
+    ConstPoolOverflow(#[from] erek_ir::consts::ConstPoolOverflow),
 }
 
 /// Shared interface over sequential [`Lifter`] and worker-local
@@ -313,10 +316,7 @@ pub(crate) trait LiftBackend<'f> {
     fn backend_const_shape(&mut self, c: Const) -> ConstId;
 
     fn empty_object_shape(&mut self) -> ConstId {
-        self.backend_const_shape(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        })
+        self.backend_const_shape(Const::ObjectLiteral(Vec::new()))
     }
 
     fn backend_resolve_lit_array(
@@ -325,7 +325,11 @@ pub(crate) trait LiftBackend<'f> {
         wrap: resolve::LitWrap,
     ) -> Result<ConstId, LiftError>;
 
-    fn backend_try_lit_array_or_null(&mut self, table_idx: u32, wrap: resolve::LitWrap) -> ConstId;
+    fn backend_try_lit_array_or_null(
+        &mut self,
+        table_idx: u32,
+        wrap: resolve::LitWrap,
+    ) -> Result<ConstId, LiftError>;
 
     fn backend_this_param_index(&self, fd: &FunctionData) -> Option<usize>;
     fn backend_is_const_bool(&self, cid: ConstId) -> bool;
@@ -377,6 +381,9 @@ pub(crate) struct Lifter<'f> {
     pub(crate) class_module_slots: Vec<OnceLock<Box<metadata::LegacyModuleSlotIndex>>>,
     /// Standalone `_ESModuleRecord` `O(1)` legacy `0.0.0.2` slot index (`#103`).
     pub(crate) standalone_module_slots: OnceLock<Box<metadata::LegacyModuleSlotIndex>>,
+    /// Deferred constant-pool capacity overflow encountered during scalar/shape
+    /// interning (`#148`).
+    pub(crate) const_overflow: Option<erek_ir::consts::ConstPoolOverflow>,
 }
 
 impl<'f> Lifter<'f> {
@@ -402,6 +409,7 @@ impl<'f> Lifter<'f> {
             scope_name_fields: HashMap::new(),
             class_module_slots: Vec::new(),
             standalone_module_slots: OnceLock::new(),
+            const_overflow: None,
         }
     }
 
@@ -456,15 +464,47 @@ impl<'f> Lifter<'f> {
         Some(cid)
     }
 
-    /// Pool a scalar constant (deduplicated via [`erek_ir::ConstPool::intern`]).
+    /// Pool a scalar constant (deduplicated via [`erek_ir::ConstPool::try_intern`]).
     pub(crate) fn const_scalar(&mut self, c: Const) -> ConstId {
-        self.module.consts.intern(c)
+        match self.module.consts.try_intern(c) {
+            Ok(cid) => cid,
+            Err(err) => {
+                if self.const_overflow.is_none() {
+                    self.const_overflow = Some(err);
+                }
+                // Never observed in valid output: `const_overflow` aborts lifting before returning or propagating stage errors.
+                ConstId::new(0)
+            }
+        }
     }
 
     /// Pool a shape constant (array/object/method-ref; structural dedup via
-    /// [`erek_ir::ConstPool::intern`]).
+    /// [`erek_ir::ConstPool::try_intern`]).
     pub(crate) fn const_shape(&mut self, c: Const) -> ConstId {
-        self.module.consts.intern(c)
+        match self.module.consts.try_intern(c) {
+            Ok(cid) => cid,
+            Err(err) => {
+                if self.const_overflow.is_none() {
+                    self.const_overflow = Some(err);
+                }
+                // Never observed in valid output: `const_overflow` aborts lifting before returning or propagating stage errors.
+                ConstId::new(0)
+            }
+        }
+    }
+
+    /// Prioritize any deferred [`Self::const_overflow`] ahead of `res` so an
+    /// overflow placeholder [`ConstId`] never allows a subsequent error to mask
+    /// [`LiftError::ConstPoolOverflow`].
+    #[inline]
+    pub(crate) fn check_const_overflow<T>(
+        &self,
+        res: Result<T, LiftError>,
+    ) -> Result<T, LiftError> {
+        if let Some(err) = self.const_overflow {
+            return Err(LiftError::ConstPoolOverflow(err));
+        }
+        res
     }
 }
 
@@ -550,9 +590,16 @@ impl<'f> LiftBackend<'f> for Lifter<'f> {
     }
 
     #[inline]
-    fn backend_try_lit_array_or_null(&mut self, table_idx: u32, wrap: resolve::LitWrap) -> ConstId {
-        resolve::const_for_literal_array_with_wrap(self, table_idx, wrap)
-            .unwrap_or_else(|_| self.const_scalar(Const::Null))
+    fn backend_try_lit_array_or_null(
+        &mut self,
+        table_idx: u32,
+        wrap: resolve::LitWrap,
+    ) -> Result<ConstId, LiftError> {
+        match resolve::const_for_literal_array_with_wrap(self, table_idx, wrap) {
+            Ok(cid) => Ok(cid),
+            Err(e @ LiftError::ConstPoolOverflow(_)) => Err(e),
+            Err(_) => Ok(self.module.consts.try_intern(Const::Null)?),
+        }
     }
 
     #[inline]
@@ -562,7 +609,10 @@ impl<'f> LiftBackend<'f> for Lifter<'f> {
 
     #[inline]
     fn backend_is_const_bool(&self, cid: ConstId) -> bool {
-        matches!(self.module.consts.get(cid), Some(Const::Bool(_)))
+        matches!(
+            self.module.consts.get(cid),
+            Some(erek_ir::ConstView::Bool(_))
+        )
     }
 
     #[inline]
@@ -745,30 +795,35 @@ fn lift_file_impl(
     let mut class_schedule: Vec<(ClassId, &erek_abc::Class, u32)> =
         Vec::with_capacity(total_classes);
     for (&class_sid, class) in &file.classes {
-        let class_id = metadata::lift_class_header(&mut lf, class_sid, class, func_base)?;
+        let res = metadata::lift_class_header(&mut lf, class_sid, class, func_base);
+        let class_id = lf.check_const_overflow(res)?;
         class_schedule.push((class_id, class, func_base));
         func_base += class.methods.len() as u32;
     }
-    metadata::emit_module_records(&mut lf)?;
+    let mod_rec_res = metadata::emit_module_records(&mut lf);
+    lf.check_const_overflow(mod_rec_res)?;
 
     // Pass 2b — lift method bodies either in parallel (with deterministic
     // Pass-2c event-stream replay, `#84`) or sequentially.
     if use_parallel {
-        parallel::lift_methods_parallel(
+        let res = parallel::lift_methods_parallel(
             &mut lf,
             &class_schedule,
             total_methods,
             options.retain_tail_capacity,
-        )?;
+        );
+        lf.check_const_overflow(res)?;
     } else {
         for (class_id, class, base) in class_schedule {
             for (mi, method) in class.methods.iter().enumerate() {
                 let func_id = FuncId::new(base + mi as u32);
-                let fd = lift_method_with(&mut lf, class_id, method, func_id)?;
+                let res = lift_method_with(&mut lf, class_id, method, func_id);
+                let fd = lf.check_const_overflow(res)?;
                 lf.module.functions[func_id.index()] = fd;
             }
         }
     }
+    lf.check_const_overflow(Ok(()))?;
 
     if !options.retain_tail_capacity {
         for cls in &mut lf.module.classes {
@@ -817,7 +872,7 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     fd.modifiers = metadata::translate_method_modifiers(lf.file(), method);
     fd.frame_abi = metadata::method_frame_abi(lf.file(), method, dialect, fd.modifiers);
     fd.is_external = method.is_external;
-    fd.annotations = metadata::lift_annotations(lf, &method.annotations);
+    fd.annotations = metadata::lift_annotations(lf, &method.annotations)?;
 
     let Some(body) = method.body.as_ref() else {
         // v0.1 hard-errors on any body-less method. v0.2 keeps the hard

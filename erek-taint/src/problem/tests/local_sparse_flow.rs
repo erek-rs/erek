@@ -243,10 +243,7 @@ fn reactive_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
     let c_tok = m.consts.push(Const::String(s_tok));
     let c_ls_key = m.consts.push(Const::String(s_ls_key));
     let c_one = m.consts.push(Const::Int32(1));
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
 
     // Child component consuming `@Consume("tok")` -> `sink_consume`.
     let (child_ctor, b_cc) = add_fn_in(&mut m, cid, "ChildComp", FunctionKind::Constructor, 3);
@@ -767,10 +764,7 @@ fn dead_local_pruned_across_pta_shared_calls_while_preserving_load_foreach_and_w
 
     let c_zero = m.consts.push(Const::Int32(0));
     let c_prop_str = m.consts.push(Const::String(s_prop_f));
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
 
     // Identity helper `idSelf(x) { return x; }` so two distinct SSA locals (`v_dead_this`
     // and `p_this` / `v_alias_a` and `v_alias_b`) share concrete Rung-2 PTA sites without
@@ -1310,10 +1304,7 @@ fn foreach_wrap_field_projects_element_onto_wrapper_property_for_heap_and_local_
 
     let s_ok = m.sym.intern("ok");
     let c_ok = m.consts.push(Const::String(s_ok));
-    let empty_obj_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_obj_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let empty_arr_shape = m.consts.push_array(Vec::new());
 
     // Helper building `(wrapper) => { sink_val(wrapper.val); sink_idx(wrapper.idx); }`.
@@ -1859,10 +1850,7 @@ fn foreach_wrap_field_degrades_soundly_at_small_k_limits() {
     let s_sink_idx = m.sym.intern("sink_klim_idx");
 
     let c_ok = m.consts.push(Const::String(s_ok));
-    let empty_obj_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_obj_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let empty_arr_shape = m.consts.push_array(Vec::new());
 
     let (f_cb, b_cb) = add_fn_in(&mut m, cid, "cb_klim", FunctionKind::Arrow, 4);
@@ -2068,10 +2056,7 @@ fn scoped_param_sym_exact_channel_flow_isolates_from_context_any_and_sibling_par
     let _ = push_op(&mut m, b_ctor_b, Op::Return { value: None }, false);
     let (render_b, b_rb) = add_fn_in(&mut m, cid, "renderB", FunctionKind::Function, 3);
     let v_src_p0 = get_global(&mut m, b_rb, s_src_param0);
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let (_, v_bag) = push_op(&mut m, b_rb, Op::AllocObject { shape: empty_shape }, true);
     let _ = push_op(
         &mut m,
@@ -2384,10 +2369,7 @@ fn foreach_update_three_arg_user_heap_options_and_arg0_sites_escape() {
     );
 
     // 1. User heap options object `optsObj` passed at `args[2]` of 3-arg `foreach_update_calls`.
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let (opts_site, v_opts) = push_op(&mut m, b_host, Op::AllocObject { shape: empty_shape }, true);
     let _ = push_op(
         &mut m,

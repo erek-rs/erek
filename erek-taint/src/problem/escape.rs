@@ -9,7 +9,9 @@ use erek_analysis::callgraph::{func_or_lit_defines_prop, is_closed_local_cb_arg}
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{CallGraphOracle, FactId};
 use erek_ir::op::EtsAsyncKind;
-use erek_ir::{CallKind, Const, Dialect, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId};
+use erek_ir::{
+    CallKind, ConstView, Dialect, FuncId, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId,
+};
 
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::CallSiteView;
@@ -692,18 +694,18 @@ impl<'m> TaintProblem<'m> {
                         }
                         cseen.push(cid);
                         match self.module.consts.get(cid) {
-                            Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
-                            Some(Const::ArrayLiteral(items))
+                            Some(ConstView::LiteralBufferRef(inner)) => cstack.push(inner),
+                            Some(ConstView::ArrayLiteral(items))
                                 if items.iter().any(|&ic| {
-                                    self.module.consts.get(ic) == Some(&Const::String(tj_sym))
+                                    self.module.consts.get(ic) == Some(ConstView::String(tj_sym))
                                 }) =>
                             {
                                 tj_ctors.insert(cls.ctor);
                                 tj_sites.insert(iid);
                             }
-                            Some(Const::ObjectLiteral { keys, .. })
-                                if keys.iter().any(|&kc| {
-                                    self.module.consts.get(kc) == Some(&Const::String(tj_sym))
+                            Some(ConstView::ObjectLiteral(entries))
+                                if entries.iter().any(|e| {
+                                    self.module.consts.get(e.key) == Some(ConstView::String(tj_sym))
                                 }) =>
                             {
                                 tj_ctors.insert(cls.ctor);
@@ -722,10 +724,10 @@ impl<'m> TaintProblem<'m> {
                         }
                         cseen.push(cid);
                         match self.module.consts.get(cid) {
-                            Some(Const::LiteralBufferRef(inner)) => cstack.push(*inner),
-                            Some(Const::ObjectLiteral { keys, .. })
-                                if keys.iter().any(|&kc| {
-                                    self.module.consts.get(kc) == Some(&Const::String(tj_sym))
+                            Some(ConstView::LiteralBufferRef(inner)) => cstack.push(inner),
+                            Some(ConstView::ObjectLiteral(entries))
+                                if entries.iter().any(|e| {
+                                    self.module.consts.get(e.key) == Some(ConstView::String(tj_sym))
                                 }) =>
                             {
                                 tj_sites.insert(iid);
@@ -1126,10 +1128,10 @@ impl<'m> TaintProblem<'m> {
                                                             }
                                                             Op::LoadConst(cid) => matches!(
                                                                 self.module.consts.get(*cid),
-                                                                Some(Const::MethodRef {
+                                                                Some(ConstView::MethodRef {
                                                                     func,
                                                                     ..
-                                                                }) if *func == rf
+                                                                }) if func == rf
                                                             ),
                                                             _ => false,
                                                         };

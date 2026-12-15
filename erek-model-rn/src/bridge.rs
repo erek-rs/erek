@@ -18,7 +18,7 @@ use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModel
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
 use erek_analysis::lifecycle::EntryPlan;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef, SpecifierPolicy};
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::{FunctionData, ValueDef};
 use erek_ir::id::{ClassId, FuncId, InstId, Sym, ValueId};
@@ -448,14 +448,14 @@ fn collect_cjs_carrier_exports(
         for &bag_root in &export_bag_objs {
             if let Some(ValueDef::Inst(iid)) = module.value(bag_root).map(|v| v.def)
                 && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
-                && let Some(Const::ObjectLiteral { keys, values }) = module.consts.get(*shape)
+                && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
             {
-                for (&kc, &vc) in keys.iter().zip(values.iter()) {
-                    if let (Some(Const::String(ks)), Some(Const::String(vs))) =
-                        (module.consts.get(kc), module.consts.get(vc))
-                        && let Some(tag) = tag_for_ident(sym_str(module, *vs))
+                for entry in entries {
+                    if let (Some(ConstView::String(ks)), Some(ConstView::String(vs))) =
+                        (module.consts.get(entry.key), module.consts.get(entry.value))
+                        && let Some(tag) = tag_for_ident(sym_str(module, vs))
                     {
-                        let k = sym_str(module, *ks);
+                        let k = sym_str(module, ks);
                         if !k.is_empty() {
                             exp.named_tags.entry(k.to_owned()).or_default().insert(tag);
                         }

@@ -2299,10 +2299,10 @@ fn cross_dialect_dynamic_ecma_and_static_methods_propagate_bidirectionally() {
         func: f_box_unwrap,
         kind: erek_ir::consts::LitMethodKind::Method,
     });
-    let bridge_shape = merged.consts.push(Const::ObjectLiteral {
-        keys: vec![c_echo_key, c_unwrap_key],
-        values: vec![c_echo_ref, c_unwrap_ref],
-    });
+    let bridge_shape = merged.consts.push(Const::ObjectLiteral(vec![
+        erek_ir::ObjectEntry::new(c_echo_key, c_echo_ref),
+        erek_ir::ObjectEntry::new(c_unwrap_key, c_unwrap_ref),
+    ]));
     let (_, v_bridge_obj) = emit_typed(
         &mut merged,
         b_dyn_entry,
@@ -4161,10 +4161,7 @@ fn cross_dialect_esvalue_and_jsruntime_field_sensitive_property_projection() {
 
     // f1: `buildSecretObject()` -> `{ token: globalThis.__erek_dyn_prop_source__(), safe: "ok" }`
     let (_, b_build_obj) = add_dyn_fn(&mut m_dyn, "buildSecretObject", FuncRole::Normal, 3);
-    let empty_obj_shape = m_dyn.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_obj_shape = m_dyn.consts.push(Const::ObjectLiteral(Vec::new()));
     let (_, v_obj) = emit_typed(
         &mut m_dyn,
         b_build_obj,
@@ -4222,10 +4219,7 @@ fn cross_dialect_esvalue_and_jsruntime_field_sensitive_property_projection() {
 
     // f2: `buildNestedObject()` -> `{ outer: { inner: globalThis.__erek_dyn_prop_source__() } }`
     let (_, b_build_nested) = add_dyn_fn(&mut m_dyn, "buildNestedObject", FuncRole::Normal, 3);
-    let empty_nested_shape = m_dyn.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_nested_shape = m_dyn.consts.push(Const::ObjectLiteral(Vec::new()));
     let (_, v_inner) = emit_typed(
         &mut m_dyn,
         b_build_nested,
@@ -5732,10 +5726,7 @@ fn fresh_container_wildcard_guard_scoped_to_interop_containers() {
         Op::CopyRestArgs { start_index: 0 },
         Ty::Any,
     );
-    let empty_rest_shape = m_dyn.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_rest_shape = m_dyn.consts.push(Const::ObjectLiteral(Vec::new()));
     let (_, v_rest_seed) = emit_typed(
         &mut m_dyn,
         b_rest,
@@ -5964,10 +5955,7 @@ fn fresh_container_wildcard_guard_scoped_to_interop_containers() {
         Ty::Any,
     );
 
-    let empty_shape = m_dyn.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m_dyn.consts.push(Const::ObjectLiteral(Vec::new()));
     let (_, v_seed) = emit_typed(
         &mut m_dyn,
         b_join,

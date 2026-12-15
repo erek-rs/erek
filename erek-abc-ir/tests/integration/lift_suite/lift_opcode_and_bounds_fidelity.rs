@@ -122,9 +122,9 @@ fn single_body_model(
 
 fn const_of(m: &Module, v: ValueId) -> Const {
     match &m.values[v.index()].def {
-        ValueDef::Const(c) => m.consts.get(*c).unwrap().clone(),
+        ValueDef::Const(c) => m.consts.get(*c).unwrap().to_owned_const(),
         ValueDef::Inst(iid) => match &m.insts[iid.index()].op {
-            Op::LoadConst(c) => m.consts.get(*c).unwrap().clone(),
+            Op::LoadConst(c) => m.consts.get(*c).unwrap().to_owned_const(),
             other => panic!("expected LoadConst behind {v:?}, got {other:?}"),
         },
         other => panic!("expected const-defined value for {v:?}, got {other:?}"),
@@ -811,7 +811,10 @@ fn r3_d2_a6_h9_typed_catch_synthesizes_external_class_and_deduplicates_source_co
         buf_inner,
         u8_inner,
     ];
-    assert_eq!(ir.consts.get(shape), Some(&Const::ArrayLiteral(expected)));
+    assert_eq!(
+        ir.consts.get(shape),
+        Some(erek_ir::ConstView::ArrayLiteral(&expected))
+    );
 }
 
 // ─── R3-X1 (#61): JumpEqz / JumpNez vs Proven-Boolean CondBranch ───────────

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use erek_ir::ValueDef;
-use erek_ir::consts::Const;
+use erek_ir::consts::ConstView;
 use erek_ir::function::DebugData;
 use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
 use erek_ir::module::{EsModule, ExportDecl, ImportDecl, Module};
@@ -349,27 +349,27 @@ fn scan_shape_buffer_affiliates(
     concise: &mut HashSet<FuncId>,
     mut on_method: impl FnMut(FuncId),
 ) {
-    let Some(Const::ArrayLiteral(items)) = module.consts.get(buf_cid) else {
+    let Some(ConstView::ArrayLiteral(items)) = module.consts.get(buf_cid) else {
         return;
     };
     let mut i = 0usize;
     while i < items.len() {
-        if let Some(Const::MethodRef { func: fid, .. }) = module.consts.get(items[i]) {
-            concise.insert(*fid);
-            on_method(*fid);
+        if let Some(ConstView::MethodRef { func: fid, .. }) = module.consts.get(items[i]) {
+            concise.insert(fid);
+            on_method(fid);
             if let Some(next_cid) = items.get(i + 1) {
                 let aff = match module.consts.get(*next_cid) {
-                    Some(Const::MethodAffiliate(len)) => Some(*len),
-                    Some(Const::Int32(n)) => u16::try_from(*n).ok(),
-                    Some(Const::Number(bits)) => {
-                        let v = f64::from_bits(*bits);
+                    Some(ConstView::MethodAffiliate(len)) => Some(len),
+                    Some(ConstView::Int32(n)) => u16::try_from(n).ok(),
+                    Some(ConstView::Number(bits)) => {
+                        let v = f64::from_bits(bits);
                         (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= u16::MAX as f64)
                             .then_some(v as u16)
                     }
                     _ => None,
                 };
                 if let Some(len) = aff {
-                    record_expected_len(expected_lens, *fid, len);
+                    record_expected_len(expected_lens, fid, len);
                 }
             }
         }
@@ -930,11 +930,11 @@ pub(crate) fn for_each_private_method_in_const(
     cid: erek_ir::ConstId,
     mut f: impl FnMut(FuncId),
 ) {
-    let Some(Const::ArrayLiteral(elems)) = module.consts.get(cid) else {
+    let Some(ConstView::ArrayLiteral(elems)) = module.consts.get(cid) else {
         return;
     };
     for &ecid in elems {
-        if let Some(Const::MethodRef { func, kind }) = module.consts.get(ecid)
+        if let Some(ConstView::MethodRef { func, kind }) = module.consts.get(ecid)
             && matches!(
                 kind,
                 erek_ir::consts::LitMethodKind::Method
@@ -942,7 +942,7 @@ pub(crate) fn for_each_private_method_in_const(
                     | erek_ir::consts::LitMethodKind::AsyncGeneratorMethod
             )
         {
-            f(*func);
+            f(func);
         }
     }
 }
@@ -1222,11 +1222,11 @@ fn step_inst(
                     top_mut.priv_names.push(Some(n));
                 }
             }
-            if let Some(Const::ArrayLiteral(elems)) = module.consts.get(*names) {
+            if let Some(ConstView::ArrayLiteral(elems)) = module.consts.get(*names) {
                 let own = stack.len() > seed_len;
                 let mut cur_slot = *count;
                 for &ecid in elems {
-                    if matches!(module.consts.get(ecid), Some(Const::MethodRef { .. })) {
+                    if matches!(module.consts.get(ecid), Some(ConstView::MethodRef { .. })) {
                         let slot_name = resolve_slot_usize(stack.as_slice(), 0, cur_slot)
                             .unwrap_or_else(|| lex_fallback_usize(stack.len(), 0, cur_slot));
                         scopes
@@ -1344,10 +1344,10 @@ fn resolve_priv(stack: &[Arc<EnvFrame>], level: u16, slot: u16) -> Option<String
 /// names); `None` if the const has a different shape.
 fn string_array(module: &Module, id: erek_ir::ConstId) -> Option<Vec<String>> {
     match module.consts.get(id)? {
-        Const::ArrayLiteral(items) => items
+        ConstView::ArrayLiteral(items) => items
             .iter()
             .map(|&cid| match module.consts.get(cid)? {
-                Const::String(s) => Some(sym_str(module, *s)),
+                ConstView::String(s) => Some(sym_str(module, s)),
                 _ => None,
             })
             .collect(),
@@ -1618,7 +1618,7 @@ fn load_module_slot(module: &Module, v: ValueId) -> Option<u32> {
 fn const_string(module: &Module, v: ValueId) -> Option<String> {
     match &def_inst(module, v)?.op {
         Op::LoadConst(cid) => match module.consts.get(*cid)? {
-            Const::String(sym) => Some(sym_str(module, *sym)),
+            ConstView::String(sym) => Some(sym_str(module, sym)),
             _ => None,
         },
         _ => None,
@@ -1883,6 +1883,7 @@ fn load_local_module_slot(module: &Module, v: ValueId) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erek_ir::consts::Const;
     use erek_ir::function::{Block, FunctionData, Inst, Value};
     use erek_ir::id::ClassId;
     use erek_ir::module::{ClassData, FunctionKind};

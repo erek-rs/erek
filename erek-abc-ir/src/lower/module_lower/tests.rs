@@ -10,8 +10,8 @@ use erek_abc::model::{
 use erek_abc::{FunctionKind as FileFunctionKind, LiteralValue, Method, MethodBody, MethodCode};
 use erek_ir::{
     AnnValue, Block, ClassData, ClassId, Const, FieldData, FunctionData,
-    FunctionKind as IrFunctionKind, ImportDecl, Inst, InstId, Modifiers, ModuleRequest, Op,
-    StaticTy, Ty, TypedArrayTag, Value, ValueDef, ValueId, verify_module,
+    FunctionKind as IrFunctionKind, ImportDecl, Inst, InstId, Modifiers, ModuleRequest,
+    ObjectEntry, Op, StaticTy, Ty, TypedArrayTag, Value, ValueDef, ValueId, verify_module,
 };
 
 use super::*;
@@ -1066,13 +1066,14 @@ fn deep_diamond_const_shape_dag_lowers_and_rewrites_in_linear_pool_time() {
             let c_leaf = m.consts.intern(Const::Int32(1337));
 
             // Level 0..=DEPTH diamond DAG alternating `ArrayLiteral([cur, cur])`
-            // and `ObjectLiteral { keys: [left, right], values: [cur, cur] }`.
+            // and `ObjectLiteral([ObjectEntry { key: left, value: cur }, ObjectEntry { key: right, value: cur }])`.
             // Total paths from `cur` to `c_leaf` = `2^49 > 5.6e14`, while
             // `ConstPool` holds only `DEPTH + 4` constants!
             let mut cur = m.consts.push_array(vec![c_leaf, c_leaf]);
             for lvl in 0..DEPTH {
                 cur = if lvl % 2 == 0 {
-                    m.consts.push_object(vec![c_ka, c_kb], vec![cur, cur])
+                    m.consts
+                        .push_object([ObjectEntry::new(c_ka, cur), ObjectEntry::new(c_kb, cur)])
                 } else {
                     m.consts.push_array(vec![cur, cur])
                 };
@@ -1146,9 +1147,10 @@ fn deep_diamond_const_shape_dag_lowers_and_rewrites_in_linear_pool_time() {
             //    re-walk `base_root` on every site and must reuse `base_root`'s
             //    existing `LiteralArrayIdx` (`+2` new literal arrays total!).
             let synth_1 = m.consts.push_array(vec![base_root, base_root]);
-            let synth_2 = m
-                .consts
-                .push_object(vec![c_ka, c_kb], vec![synth_1, synth_1]);
+            let synth_2 = m.consts.push_object([
+                ObjectEntry::new(c_ka, synth_1),
+                ObjectEntry::new(c_kb, synth_1),
+            ]);
             for fdata in m.functions.iter().take(4) {
                 let bb = fdata.blocks[0];
                 for &iid in &m.blocks[bb.index()].insts {

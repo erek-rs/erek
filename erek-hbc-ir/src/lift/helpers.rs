@@ -6,12 +6,13 @@
 
 use erek_ir::ssa_build::{emit_inst, shrink_function_data};
 use erek_ir::{
-    BinOp, Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, Dialect, Edge, EdgeKind,
-    EnvBase, FrameAbi, FuncRole, FunctionData, FunctionKind, LexEnvKind, Module, Op, OwnStoreKind,
-    PropKey, Sym, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
+    BinOp, Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, ConstId, Dialect, Edge,
+    EdgeKind, EnvBase, FrameAbi, FuncRole, FunctionData, FunctionKind, LexEnvKind, Module, Op,
+    OwnStoreKind, PropKey, Sym, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
 };
 
 use crate::lift::backend::SharedModuleBase;
+use crate::lift::error::LiftError;
 use crate::lift::prescan::{
     CreateGenHelpers, HelperFuncIds, MakeAsyncIterHelpers, SpawnAsyncHelpers,
 };
@@ -23,13 +24,13 @@ pub(crate) fn synthesize_helpers(
     base: &SharedModuleBase,
     helpers: HelperFuncIds,
     retain_tail_capacity: bool,
-) {
+) -> Result<(), LiftError> {
     if let Some(sp) = helpers.spawn_async {
         push_spawn_async_helpers(module, base, sp, retain_tail_capacity);
     }
     if let Some(fid) = helpers.export_all {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_export_all_helper(module, base, retain_tail_capacity);
+        let fd = build_export_all_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.copy_data_props {
@@ -42,32 +43,32 @@ pub(crate) fn synthesize_helpers(
     }
     if let Some(fid) = helpers.init_derived_class {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_init_derived_class_helper(module, base, retain_tail_capacity);
+        let fd = build_init_derived_class_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.private_in {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_private_in_helper(module, base, retain_tail_capacity);
+        let fd = build_private_in_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.get_private {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_get_private_helper(module, base, retain_tail_capacity);
+        let fd = build_get_private_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.put_private {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_put_private_helper(module, base, retain_tail_capacity);
+        let fd = build_put_private_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.put_with_receiver {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_put_with_receiver_helper(module, base, retain_tail_capacity);
+        let fd = build_put_with_receiver_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.set_function_name {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_set_function_name_helper(module, base, retain_tail_capacity);
+        let fd = build_set_function_name_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(mai) = helpers.make_async_iterator {
@@ -80,14 +81,15 @@ pub(crate) fn synthesize_helpers(
     }
     if let Some(fid) = helpers.throw_if_undef {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_throw_if_undef_helper(module, base, retain_tail_capacity);
+        let fd = build_throw_if_undef_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
     if let Some(fid) = helpers.check_this_uninit {
         debug_assert_eq!(module.functions.len(), fid.index());
-        let fd = build_check_this_uninit_helper(module, base, retain_tail_capacity);
+        let fd = build_check_this_uninit_helper(module, base, retain_tail_capacity)?;
         module.functions.push(fd);
     }
+    Ok(())
 }
 
 fn init_helper_fd(module: &mut Module, name: Sym, param_count_incl_this: u16) -> FunctionData {
@@ -172,9 +174,24 @@ fn emit_jmp(module: &mut Module, from: BlockId, dest: BlockId) {
     wire_normal(module, from, dest);
 }
 
-fn emit_throw_named_error(module: &mut Module, bb: BlockId, err_ctor_sym: Sym, message: &str) {
+#[inline]
+fn try_intern_const(module: &mut Module, c: Const) -> Result<ConstId, LiftError> {
+    module
+        .consts
+        .try_intern(c)
+        .map_err(|_| LiftError::ArenaOverflow {
+            context: "ConstPool capacity overflow",
+        })
+}
+
+fn emit_throw_named_error(
+    module: &mut Module,
+    bb: BlockId,
+    err_ctor_sym: Sym,
+    message: &str,
+) -> Result<(), LiftError> {
     let msg_sym = module.sym.intern(message);
-    let msg_cid = module.consts.intern(Const::String(msg_sym));
+    let msg_cid = try_intern_const(module, Const::String(msg_sym))?;
     let ctor = emit_val(
         module,
         bb,
@@ -196,6 +213,7 @@ fn emit_throw_named_error(module: &mut Module, bb: BlockId, err_ctor_sym: Sym, m
     );
     emit_inst(module, bb, Op::Throw { value: err_v }, None);
     emit_inst(module, bb, Op::Unreachable, None);
+    Ok(())
 }
 
 // ── 1. Multi-Step ES2017 `spawnAsync` Promise Driver DAG (5 Functions) ──────
@@ -782,7 +800,7 @@ fn build_export_all_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_export_all, 3);
     let p_exports = fd.params[1];
@@ -794,7 +812,7 @@ fn build_export_all_helper(
     let b_copy = add_block(module, &mut fd);
     let b_exit = add_block(module, &mut fd);
 
-    let default_str_cid = module.consts.intern(Const::String(wk.default_prop));
+    let default_str_cid = try_intern_const(module, Const::String(wk.default_prop))?;
     let undef_v = emit_val(module, b_entry, Op::LoadConst(base.common.undefined));
     let def_str_v = emit_val(module, b_entry, Op::LoadConst(default_str_cid));
     let iter = emit_val(module, b_entry, Op::GetPropIterator { obj: p_source });
@@ -855,7 +873,7 @@ fn build_export_all_helper(
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 fn build_copy_data_props_helper(
@@ -1187,7 +1205,7 @@ fn build_init_derived_class_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_init_derived, 4);
     let p_cls = fd.params[1];
@@ -1204,10 +1222,10 @@ fn build_init_derived_class_helper(
     let b_super_ok = add_block(module, &mut fd);
     let b_wire = add_block(module, &mut fd);
 
-    let s_fn_cid = module.consts.intern(Const::String(wk.typeof_function));
-    let s_obj_cid = module.consts.intern(Const::String(wk.typeof_object));
-    let s_ctor_cid = module.consts.intern(Const::String(wk.constructor));
-    let s_proto_cid = module.consts.intern(Const::String(wk.prototype));
+    let s_fn_cid = try_intern_const(module, Const::String(wk.typeof_function))?;
+    let s_obj_cid = try_intern_const(module, Const::String(wk.typeof_object))?;
+    let s_ctor_cid = try_intern_const(module, Const::String(wk.constructor))?;
+    let s_proto_cid = try_intern_const(module, Const::String(wk.prototype))?;
 
     let null_v = emit_val(module, b_entry, Op::LoadConst(base.common.null));
     let is_sup_null = emit_val(
@@ -1266,7 +1284,7 @@ fn build_init_derived_class_helper(
         b_throw_not_fn,
         wk.type_error,
         "Class extends value is not a constructor or null",
-    );
+    )?;
 
     // `sp = super_v.prototype`; in JS `typeof null === "object"`, so `sp` is valid
     // iff `typeof sp === "object" || typeof sp === "function"`.
@@ -1314,7 +1332,7 @@ fn build_init_derived_class_helper(
         b_throw_bad_sp,
         wk.type_error,
         "Class extends value is not a constructor or null",
-    );
+    )?;
 
     emit_jmp(module, b_super_ok, b_wire);
 
@@ -1459,7 +1477,7 @@ fn build_init_derived_class_helper(
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 // ── 5. V1 `#private` Brand & Field Helpers (`WeakMap`-backed) ───────────────
@@ -1468,7 +1486,7 @@ fn build_private_in_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_private_in, 3);
     let p_sym = fd.params[1];
@@ -1480,8 +1498,8 @@ fn build_private_in_helper(
     let b_throw = add_block(module, &mut fd);
     let b_ok = add_block(module, &mut fd);
 
-    let s_obj_cid = module.consts.intern(Const::String(wk.typeof_object));
-    let s_fn_cid = module.consts.intern(Const::String(wk.typeof_function));
+    let s_obj_cid = try_intern_const(module, Const::String(wk.typeof_object))?;
+    let s_fn_cid = try_intern_const(module, Const::String(wk.typeof_function))?;
 
     let null_v = emit_val(module, b_entry, Op::LoadConst(base.common.null));
     let is_null = emit_val(
@@ -1532,7 +1550,7 @@ fn build_private_in_helper(
         b_throw,
         wk.type_error,
         "Cannot use 'in' operator to search for private field in non-object",
-    );
+    )?;
 
     let has_fn = emit_val(
         module,
@@ -1557,14 +1575,14 @@ fn build_private_in_helper(
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 fn build_get_private_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_get_private, 3);
     let p_sym = fd.params[1];
@@ -1619,19 +1637,19 @@ fn build_get_private_helper(
         b_err,
         wk.type_error,
         "Cannot read private member from an object whose class did not declare it",
-    );
+    )?;
 
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 fn build_put_private_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_put_private, 4);
     let p_sym = fd.params[1];
@@ -1688,12 +1706,12 @@ fn build_put_private_helper(
         b_err,
         wk.type_error,
         "Cannot write private member to an object whose class did not declare it",
-    );
+    )?;
 
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 // ── 6. Strict `PutByValWithReceiver` & `setFunctionName` ────────────────────
@@ -1702,7 +1720,7 @@ fn build_put_with_receiver_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_put_with_receiver, 5);
     let p_obj = fd.params[1];
@@ -1750,19 +1768,19 @@ fn build_put_with_receiver_helper(
         b_err,
         wk.type_error,
         "Cannot assign to read only property",
-    );
+    )?;
 
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 fn build_set_function_name_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_set_fn_name, 4);
     let p_fn = fd.params[1];
@@ -1781,16 +1799,16 @@ fn build_set_function_name_helper(
     let b_plain = add_block(module, &mut fd);
     let b_define = add_block(module, &mut fd);
 
-    let s_symbol_cid = module.consts.intern(Const::String(wk.typeof_symbol));
-    let s_name_cid = module.consts.intern(Const::String(wk.name));
+    let s_symbol_cid = try_intern_const(module, Const::String(wk.typeof_symbol))?;
+    let s_name_cid = try_intern_const(module, Const::String(wk.name))?;
     let lb_sym = module.sym.intern("[");
     let rb_sym = module.sym.intern("]");
     let get_pre_sym = module.sym.intern("get ");
     let set_pre_sym = module.sym.intern("set ");
-    let lb_cid = module.consts.intern(Const::String(lb_sym));
-    let rb_cid = module.consts.intern(Const::String(rb_sym));
-    let get_pre_cid = module.consts.intern(Const::String(get_pre_sym));
-    let set_pre_cid = module.consts.intern(Const::String(set_pre_sym));
+    let lb_cid = try_intern_const(module, Const::String(lb_sym))?;
+    let rb_cid = try_intern_const(module, Const::String(rb_sym))?;
+    let get_pre_cid = try_intern_const(module, Const::String(get_pre_sym))?;
+    let set_pre_cid = try_intern_const(module, Const::String(set_pre_sym))?;
 
     let t_k = emit_val(
         module,
@@ -2028,7 +2046,7 @@ fn build_set_function_name_helper(
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 // ── 7. V1 `makeAsyncIterator` + `awaitAsyncGenerator` + Guard Helpers ───────
@@ -2432,7 +2450,7 @@ fn build_throw_if_undef_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_throw_if_undef, 2);
     let p_val = fd.params[1];
@@ -2458,19 +2476,19 @@ fn build_throw_if_undef_helper(
         b_err,
         wk.reference_error,
         "Cannot access uninitialized variable",
-    );
+    )?;
 
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }
 
 fn build_check_this_uninit_helper(
     module: &mut Module,
     base: &SharedModuleBase,
     retain_tail_capacity: bool,
-) -> FunctionData {
+) -> Result<FunctionData, LiftError> {
     let wk = base.wk;
     let mut fd = init_helper_fd(module, wk.helper_check_this_uninit, 2);
     let p_val = fd.params[1];
@@ -2496,10 +2514,10 @@ fn build_check_this_uninit_helper(
         b_err,
         wk.reference_error,
         "super() may only be called once",
-    );
+    )?;
 
     if !retain_tail_capacity {
         shrink_function_data(&mut fd, module);
     }
-    fd
+    Ok(fd)
 }

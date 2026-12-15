@@ -9,10 +9,7 @@ use erek_ir::{ClassData, EsModule, FunctionKind};
 fn thresholded_dyn_storage_canary_isolates_const_keys_and_scopes_dyn_mutation() {
     let (mut m, cid) = make_single_esm_module();
     let c_undef = m.consts.intern(Const::Undefined);
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
     let c_empty_arr = m.consts.intern(Const::ArrayLiteral(Vec::new()));
     let s_app_storage = m.sym.intern("AppStorage");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -615,10 +612,7 @@ fn wave24_scanned_concrete_sites_at_preserves_sites_despite_mega_storage_canary(
     let (main_fn, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let fx = build_70_app_storage_writes(&mut m, mb);
 
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
     let undef = emit(&mut m, mb, Op::LoadConst(fx.c_undef));
     let dyn_k = emit(
         &mut m,

@@ -426,10 +426,7 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
                 name: sym_assign,
             },
         );
-        let empty_shape = m.consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_shape = m.consts.intern_object([]);
         match scenario {
             SingletonMutatorScenario::UnrelatedMutatorAndExternalDynImport => {
                 let other_alloc = emit(&mut m, oc_b, Op::AllocObject { shape: empty_shape });

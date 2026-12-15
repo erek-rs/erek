@@ -195,10 +195,7 @@ pub fn intern(m: &mut Module, s: &str) -> Sym {
 
 /// An `AllocObject` site.
 pub fn alloc_object(m: &mut Module, b: BlockId) -> ValueId {
-    let shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     emit(m, b, Op::AllocObject { shape })
 }
 
@@ -412,13 +409,16 @@ fn collect_define_class_methods(
     cls: &erek_ir::DefineClassData,
 ) -> Vec<(String, FuncId, bool, FunctionKind)> {
     let mut out = Vec::new();
-    let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members) else {
+    let Some(erek_ir::ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) else {
         return out;
     };
     let mut pair_idx = 0usize;
     let mut idx = 0usize;
     while idx + 1 < items.len() {
-        if let (Some(Const::String(nsym)), Some(Const::MethodRef { func, kind })) = (
+        if let (
+            Some(erek_ir::ConstView::String(nsym)),
+            Some(erek_ir::ConstView::MethodRef { func, kind }),
+        ) = (
             module.consts.get(items[idx]),
             module.consts.get(items[idx + 1]),
         ) {
@@ -431,11 +431,11 @@ fn collect_define_class_methods(
                     erek_ir::LitMethodKind::Getter => FunctionKind::Getter,
                     erek_ir::LitMethodKind::Setter => FunctionKind::Setter,
                     _ => module
-                        .func(*func)
+                        .func(func)
                         .map_or(FunctionKind::Function, |fd| fd.kind),
                 });
-            if let Some(mname) = module.sym.resolve(*nsym) {
-                out.push((mname.to_owned(), *func, is_static, fkind));
+            if let Some(mname) = module.sym.resolve(nsym) {
+                out.push((mname.to_owned(), func, is_static, fkind));
             }
             pair_idx += 1;
             idx += 2;

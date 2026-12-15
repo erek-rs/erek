@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::module::ImportDecl;
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, ConstId, EdgeKind, FuncId, FunctionKind, InstId, Module, Op,
-    SuperKey, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, ConstId, ConstView, EdgeKind, FuncId, FunctionKind, InstId, Module,
+    Op, SuperKey, Sym, ValueDef, ValueId,
 };
 
 use crate::dataflow::callable::const_string_sym;
@@ -406,22 +406,12 @@ pub(super) fn discover_closed_iifes(
 
     for ci in 0..module.consts.len() {
         let cid = ConstId::new(ci as u32);
-        match module.consts.get(cid) {
-            Some(Const::ArrayLiteral(items)) => {
-                for &ic in items {
-                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(ic) {
-                        disqualified.insert(*func);
-                    }
+        if let Some(cv) = module.consts.get(cid) {
+            cv.for_each_child(|ch| {
+                if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(ch) {
+                    disqualified.insert(func);
                 }
-            }
-            Some(Const::ObjectLiteral { keys, values }) => {
-                for &kc in keys.iter().chain(values.iter()) {
-                    if let Some(Const::MethodRef { func, .. }) = module.consts.get(kc) {
-                        disqualified.insert(*func);
-                    }
-                }
-            }
-            _ => {}
+            });
         }
     }
 
@@ -537,10 +527,10 @@ pub(super) fn discover_closed_iifes(
     let mut fn_wrappers: HashMap<ValueId, FuncId> = HashMap::new();
     for (vi, val) in module.values.iter().enumerate() {
         if let ValueDef::Const(cid) = val.def
-            && let Some(Const::MethodRef { func, .. }) = module.consts.get(cid)
-            && !disqualified.contains(func)
+            && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
+            && !disqualified.contains(&func)
         {
-            fn_wrappers.insert(ValueId::new(vi as u32), *func);
+            fn_wrappers.insert(ValueId::new(vi as u32), func);
         }
     }
 
@@ -570,11 +560,11 @@ pub(super) fn discover_closed_iifes(
                         }
                     }
                     Op::LoadConst(cid) => {
-                        if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid)
-                            && !disqualified.contains(func)
+                        if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*cid)
+                            && !disqualified.contains(&func)
                             && let Some(r) = inst.result
                         {
-                            fn_wrappers.insert(r, *func);
+                            fn_wrappers.insert(r, func);
                         }
                     }
                     _ => {}

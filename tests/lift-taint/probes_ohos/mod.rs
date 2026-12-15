@@ -190,10 +190,7 @@ pub(super) fn store_prop(m: &mut Module, b: BlockId, object: ValueId, prop: &str
 }
 
 pub(super) fn alloc_obj(m: &mut Module, b: BlockId) -> ValueId {
-    let shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let shape = m.consts.push_object([]);
     emit_val(m, b, Op::AllocObject { shape })
 }
 

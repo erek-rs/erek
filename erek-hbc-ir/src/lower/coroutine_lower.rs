@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use erek_hbc::{FuncKind, ProhibitInvoke};
 use erek_ir::frame::this_param_index;
 use erek_ir::{
-    Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, ConstId, Dialect, Edge, EdgeKind,
-    EnvBase, FrameAbi, FuncId, FuncRole, FunctionData, FunctionKind, Inst, InstId, LexEnvKind, Loc,
-    Modifiers, Module, Op, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
+    Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, ConstId, ConstView, Dialect, Edge,
+    EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole, FunctionData, FunctionKind, Inst, InstId,
+    LexEnvKind, Loc, Modifiers, Module, Op, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
 };
 
 use crate::lower::error::LowerError;
@@ -697,7 +697,7 @@ fn is_const_int_val(m: &Module, v: ValueId, want: i32) -> bool {
         },
         _ => return false,
     };
-    matches!(m.consts.get(cid), Some(Const::Int32(raw)) if (*raw as i32) == want)
+    matches!(m.consts.get(cid), Some(ConstView::Int32(raw)) if (raw as i32) == want)
 }
 
 #[allow(

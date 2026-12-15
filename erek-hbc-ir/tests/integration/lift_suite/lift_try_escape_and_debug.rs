@@ -48,6 +48,11 @@ fn build_and_verify(b: &HbcBuilder) -> Module {
         rep_seq.errors
     );
     modules_structurally_eq(&par, &seq).expect("N20 structural equality");
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
     par
 }
 

@@ -16,8 +16,8 @@ use erek_ir::verify::verify_module;
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, CmpOp, Const, DebugData,
     DefineClassData, Dialect, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole, FunctionData,
-    FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Loc, MemberAttrs, Modifiers, Module, Op,
-    OwnStoreKind, SuperCheck, SuperKey, Ty, Value, ValueDef, ValueId,
+    FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Loc, MemberAttrs, Modifiers, Module,
+    ObjectEntry, Op, OwnStoreKind, SuperCheck, SuperKey, Ty, Value, ValueDef, ValueId,
 };
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -318,25 +318,21 @@ fn h1_regexp_nested_proto_and_computed_fn_preserve_locals_v99() {
     // (b) Nested `Const::ObjectLiteral` `{ outer: { __proto__: { p: 55 }, val: 7 } }`.
     let k_p = b.m.consts.intern(Const::String(b.m.sym.intern("p")));
     let v_55 = b.m.consts.intern(Const::Int32(55));
-    let proto_cid = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_p],
-        values: vec![v_55],
-    });
+    let proto_cid = b.m.consts.intern_object([ObjectEntry::new(k_p, v_55)]);
     let k_proto =
         b.m.consts
             .intern(Const::String(b.m.sym.intern("__proto__")));
     let k_val = b.m.consts.intern(Const::String(b.m.sym.intern("val")));
     let v_7 = b.m.consts.intern(Const::Int32(7));
-    let inner_cid = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_proto, k_val],
-        values: vec![proto_cid, v_7],
-    });
+    let inner_cid = b.m.consts.intern_object([
+        ObjectEntry::new(k_proto, proto_cid),
+        ObjectEntry::new(k_val, v_7),
+    ]);
     let k_outer_sym = b.m.sym.intern("outer");
     let k_outer = b.m.consts.intern(Const::String(k_outer_sym));
-    let root_cid = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_outer],
-        values: vec![inner_cid],
-    });
+    let root_cid =
+        b.m.consts
+            .intern_object([ObjectEntry::new(k_outer, inner_cid)]);
     let nested_obj = b.emit_val(wbb, Op::AllocObject { shape: root_cid }, 5);
 
     // (c) `Op::StoreOwnPropDyn` (`OwnPropWithNameSet`, `argc: 4`) + non-const `Op::StoreOwnPropIdx`.
@@ -635,10 +631,9 @@ fn h3_object_literal_method_and_accessor_capture_lex_env_v99() {
         func: g_fid,
         kind: LitMethodKind::Getter,
     });
-    let shape = b.m.consts.intern(Const::ObjectLiteral {
-        keys: vec![k_m, k_g],
-        values: vec![v_m, v_g],
-    });
+    let shape =
+        b.m.consts
+            .intern_object([ObjectEntry::new(k_m, v_m), ObjectEntry::new(k_g, v_g)]);
     let obj = b.emit_val(gbb, Op::AllocObject { shape }, 5);
     b.emit_void(gbb, Op::PopLexEnv, 5);
     let m_fn = b.emit_val(

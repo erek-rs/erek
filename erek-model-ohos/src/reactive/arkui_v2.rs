@@ -17,8 +17,8 @@ use erek_ir::function::{Inst, Value};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_value};
 use erek_ir::ty::Ty;
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind,
-    Module, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, Const, ConstView, FuncId, FunctionKind, InstId, LexEnvKind,
+    LitMethodKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::generated::arkui_tables::{
@@ -567,16 +567,18 @@ pub(crate) fn scan_arkui_v2(
                     Op::AllocObject { shape } => {
                         if let Some(r) = inst.result {
                             let map = obj_props.entry(r).or_default();
-                            if let Some(Const::ObjectLiteral { keys, values }) =
+                            if let Some(ConstView::ObjectLiteral(entries)) =
                                 module.consts.get(*shape)
                             {
-                                for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-                                    let Some(Const::String(ksym)) = module.consts.get(k_cid) else {
+                                for entry in entries {
+                                    let Some(ConstView::String(ksym)) =
+                                        module.consts.get(entry.key)
+                                    else {
                                         continue;
                                     };
                                     // Materialize constant `MethodRef` / `String` values if matched later via LoadConst,
-                                    // or inspect `Const::ObjectLiteral` directly in helpers.
-                                    let _ = (ksym, v_cid, &map);
+                                    // or inspect `ConstView::ObjectLiteral` directly in helpers.
+                                    let _ = (ksym, entry.value, &map);
                                 }
                             }
                         }
@@ -1344,12 +1346,12 @@ pub(crate) fn scan_arkui_v2(
                                         } else {
                                             has_dynamic_path = true;
                                         }
-                                    } else if let Some(Const::String(psym)) =
+                                    } else if let Some(ConstView::String(psym)) =
                                         module.consts.get(elem_cid)
                                     {
                                         record_monitor_path_sym(
                                             module,
-                                            *psym,
+                                            psym,
                                             &mut watched_paths,
                                             &mut has_dynamic_path,
                                         );
@@ -1402,10 +1404,10 @@ pub(crate) fn scan_arkui_v2(
                             }
                         } else if let Some(cids) = const_val_array_items(module, peeled_arr) {
                             for &elem_cid in cids {
-                                if let Some(Const::String(psym)) = module.consts.get(elem_cid) {
+                                if let Some(ConstView::String(psym)) = module.consts.get(elem_cid) {
                                     record_monitor_path_sym(
                                         module,
-                                        *psym,
+                                        psym,
                                         &mut watched_paths,
                                         &mut has_dynamic_path,
                                     );
@@ -1912,7 +1914,7 @@ fn is_callable_candidate_val(module: &Module, pv: ValueId) -> bool {
             Some(Op::DefineFunc { .. } | Op::AllocClosure { .. })
         ),
         Some(ValueDef::Const(cid)) => {
-            matches!(module.consts.get(cid), Some(Const::MethodRef { .. }))
+            matches!(module.consts.get(cid), Some(ConstView::MethodRef { .. }))
         }
         _ => false,
     }
@@ -1979,16 +1981,16 @@ fn extract_object_const_string_prop(
     let Op::AllocObject { shape } = &module.inst(iid)?.op else {
         return None;
     };
-    let Const::ObjectLiteral { keys, values } = module.consts.get(*shape)? else {
+    let ConstView::ObjectLiteral(entries) = module.consts.get(*shape)? else {
         return None;
     };
-    for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-        if let Some(Const::String(ksym)) = module.consts.get(k_cid)
-            && module.sym.resolve(*ksym) == Some(prop_name)
-            && let Some(Const::String(vsym)) = module.consts.get(v_cid)
+    for entry in entries {
+        if let Some(ConstView::String(ksym)) = module.consts.get(entry.key)
+            && module.sym.resolve(ksym) == Some(prop_name)
+            && let Some(ConstView::String(vsym)) = module.consts.get(entry.value)
         {
-            let vstr = module.sym.resolve(*vsym).unwrap_or("").to_owned();
-            return Some((*vsym, vstr));
+            let vstr = module.sym.resolve(vsym).unwrap_or("").to_owned();
+            return Some((vsym, vstr));
         }
     }
     None
@@ -2012,15 +2014,15 @@ fn extract_object_method_func(
     let Op::AllocObject { shape } = &module.inst(iid)?.op else {
         return None;
     };
-    let Const::ObjectLiteral { keys, values } = module.consts.get(*shape)? else {
+    let ConstView::ObjectLiteral(entries) = module.consts.get(*shape)? else {
         return None;
     };
-    for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
-        if let Some(Const::String(ksym)) = module.consts.get(k_cid)
-            && module.sym.resolve(*ksym) == Some(prop_name)
-            && let Some(Const::MethodRef { func, .. }) = module.consts.get(v_cid)
+    for entry in entries {
+        if let Some(ConstView::String(ksym)) = module.consts.get(entry.key)
+            && module.sym.resolve(ksym) == Some(prop_name)
+            && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(entry.value)
         {
-            return Some(*func);
+            return Some(func);
         }
     }
     None
@@ -2047,13 +2049,13 @@ fn collect_class_instance_methods(
     else {
         return out;
     };
-    if let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members) {
+    if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) {
         let mut idx = 0usize;
         let mut pair_idx = 0usize;
         while idx + 1 < items.len() {
             if let (
-                Some(Const::String(nsym)),
-                Some(Const::MethodRef {
+                Some(ConstView::String(nsym)),
+                Some(ConstView::MethodRef {
                     func: mfid,
                     kind: lit_kind,
                 }),
@@ -2069,14 +2071,14 @@ fn collect_class_instance_methods(
                     .unwrap_or_else(|| {
                         matches!(lit_kind, LitMethodKind::Getter | LitMethodKind::Setter)
                             || matches!(
-                                module.func(*mfid).map(|f| f.kind),
+                                module.func(mfid).map(|f| f.kind),
                                 Some(FunctionKind::Getter | FunctionKind::Setter)
                             )
                     });
                 if !is_static && !is_gs {
-                    let list = out.entry(*nsym).or_default();
-                    if !list.contains(mfid) {
-                        list.push(*mfid);
+                    let list = out.entry(nsym).or_default();
+                    if !list.contains(&mfid) {
+                        list.push(mfid);
                     }
                 }
                 pair_idx += 1;
@@ -2426,12 +2428,12 @@ fn const_array_index(module: &Module, v: ValueId) -> Option<usize> {
         _ => return None,
     };
     match module.consts.get(cid)? {
-        Const::Int8(n) => Some(*n as usize),
-        Const::Int32(n) => ((*n as i32) >= 0).then_some(*n as usize),
-        Const::Int64(n) => usize::try_from(*n).ok(),
-        Const::UInt64(n) => usize::try_from(*n).ok(),
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Int8(n) => Some(n as usize),
+        ConstView::Int32(n) => ((n as i32) >= 0).then_some(n as usize),
+        ConstView::Int64(n) => usize::try_from(n).ok(),
+        ConstView::UInt64(n) => usize::try_from(n).ok(),
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u32::MAX as f64) {
                 Some(f as usize)
             } else {
@@ -2444,9 +2446,7 @@ fn const_array_index(module: &Module, v: ValueId) -> Option<usize> {
 
 fn const_array_items(module: &Module, cid: erek_ir::ConstId) -> Option<&[erek_ir::ConstId]> {
     match module.consts.get(cid)? {
-        Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
-            Some(items.as_slice())
-        }
+        ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. } => Some(items),
         _ => None,
     }
 }
@@ -3377,13 +3377,14 @@ impl ArkUiV2Scan {
                                     super_map.insert(iid, sups.clone());
                                 }
                             }
-                            if let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members)
+                            if let Some(ConstView::ArrayLiteral(items)) =
+                                module.consts.get(cls.members)
                             {
                                 for &cid in items {
-                                    if let Some(Const::MethodRef { func: mfid, .. }) =
+                                    if let Some(ConstView::MethodRef { func: mfid, .. }) =
                                         module.consts.get(cid)
                                     {
-                                        push_owner(&mut func_owners, *mfid, iid);
+                                        push_owner(&mut func_owners, mfid, iid);
                                     }
                                 }
                             }
@@ -3502,17 +3503,17 @@ fn is_const_primitive_val(module: &Module, val: ValueId) -> bool {
     matches!(
         module.consts.get(cid),
         Some(
-            Const::Undefined
-                | Const::Null
-                | Const::Hole
-                | Const::Bool(_)
-                | Const::Int8(_)
-                | Const::Int32(_)
-                | Const::Int64(_)
-                | Const::UInt64(_)
-                | Const::Number(_)
-                | Const::String(_)
-                | Const::BigInt(_)
+            ConstView::Undefined
+                | ConstView::Null
+                | ConstView::Hole
+                | ConstView::Bool(_)
+                | ConstView::Int8(_)
+                | ConstView::Int32(_)
+                | ConstView::Int64(_)
+                | ConstView::UInt64(_)
+                | ConstView::Number(_)
+                | ConstView::String(_)
+                | ConstView::BigInt(_)
         )
     )
 }
@@ -3559,10 +3560,7 @@ fn ensure_imonitor_synth_ctx(
     let now_sym = module.sym.intern("now");
     let before_sym = module.sym.intern("before");
     let value_sym = module.sym.intern("value");
-    let empty_shape = module.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = module.consts.push_object([]);
 
     let helper_fid = FuncId::new(module.functions.len() as u32);
     let mut fd = erek_ir::FunctionData::new(owner_cid, fname, FunctionKind::Function);
@@ -4048,10 +4046,7 @@ mod tests {
         )
         .1;
 
-        let c_empty_obj = m.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let c_empty_obj = m.consts.push_object([]);
         let s_get = m.sym.intern("get");
         let s_set = m.sym.intern("set");
         let s_val = m.sym.intern("value");
@@ -4363,10 +4358,7 @@ mod tests {
             },
         );
         // Negative 3: `PersistenceV2.globalConnect({ type: StoreModel, key: "pGenKey", defaultCreator: genMov })`
-        let c_empty_obj = m.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let c_empty_obj = m.consts.push_object([]);
         let s_type = m.sym.intern("type");
         let s_key = m.sym.intern("key");
         let s_dc = m.sym.intern("defaultCreator");

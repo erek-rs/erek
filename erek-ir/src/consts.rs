@@ -1,27 +1,34 @@
-//! Typed constant pool and whole-pool method-reference indexing (`#57` `R3-H9`,
-//! `#72`, `#77`, `#148`): literal-array table indices and container offsets
-//! stay in the file layer; the IR stores semantic [`Const`] values and
-//! [`ConstId`]-linked literal shapes with lossless tag fidelity.
+//! Typed constant pool, borrowed [`ConstView`] access, and whole-pool
+//! method-reference indexing (`#57` `R3-H9`, `#72`, `#77`, `#148`):
+//! literal-array table indices and container offsets stay in the file layer;
+//! the IR stores semantic [`Const`] values and [`ConstId`]-linked literal
+//! shapes with lossless tag fidelity.
 //!
 //! The pool is append-only (`T1`): pushing or interning a constant never
-//! changes an existing [`ConstId`]. Array/object/typed-array/buffer-ref literal
-//! shapes reference child constants via [`ConstId`], keeping [`Const`] flat and
-//! non-recursive. Deduplication uses `hashbrown::HashTable<u32>` indexing
-//! `consts: Vec<Const>` directly with zero duplicate [`Const`] clones (`#72`).
+//! changes an existing [`ConstId`]. Array, typed-array, and paired
+//! [`ObjectEntry`] object literal shapes pack their child entries contiguously
+//! into flat internal arenas (`lists` and `properties`) inside [`ConstPool`],
+//! eliminating per-composite `Vec` heap allocations and returning zero-copy
+//! [`ConstView`] slices from [`ConstPool::get`]. Deduplication uses
+//! `hashbrown::HashTable<u32>` probing [`ConstView`] directly against the
+//! packed storage with zero duplicate key allocations (`#72`, `#148`).
 //!
 //! # Canonical Traversal & Memoized `MethodRef` Queries
 //!
-//! - **Direct child inspection**: [`Const::is_composite`], [`Const::for_each_child`],
-//!   [`ConstPool::is_composite`], and [`ConstPool::for_each_child`] expose one
-//!   canonical left-to-right child ordering across [`Const::ArrayLiteral`],
-//!   [`Const::TypedArrayLiteral`], [`Const::ObjectLiteral`] (`keys` followed by
-//!   `values`), and [`Const::LiteralBufferRef`].
+//! - **Direct child inspection**: [`ConstView::is_composite`],
+//!   [`ConstView::for_each_child`], [`Const::is_composite`],
+//!   [`Const::for_each_child`], [`ConstPool::is_composite`], and
+//!   [`ConstPool::for_each_child`] expose one canonical left-to-right child
+//!   ordering across [`ConstView::ArrayLiteral`],
+//!   [`ConstView::TypedArrayLiteral`], [`ConstView::ObjectLiteral`] (all entry
+//!   `key`s followed by all entry `value`s: `[k0, k1, ..., v0, v1, ...]`), and
+//!   [`ConstView::LiteralBufferRef`].
 //! - **Per-root cycle-safe iterative queries**: [`ConstPool::visit_method_refs`],
 //!   [`ConstPool::collect_method_refs`], and [`ConstPool::contains_method_ref`]
 //!   fast-path out-of-bounds and non-`MethodRef` scalar entries in `O(1)` time
 //!   with zero heap allocations (and [`ConstPool::visit_method_refs`] /
 //!   [`ConstPool::contains_method_ref`] also fast-path direct
-//!   [`Const::MethodRef`] roots with zero allocations, while
+//!   [`ConstView::MethodRef`] roots with zero allocations, while
 //!   [`ConstPool::collect_method_refs`] seeds deduplication over pre-existing
 //!   `out` items in `O(|out|)` only when `MethodRef`s are emitted). Composite
 //!   DAGs traverse an explicit heap workstack +
@@ -42,15 +49,15 @@
 //!   consolidation only when forward or cyclic [`ConstId`] edges exist).
 //!
 //! ```
-//! use erek_ir::consts::{Const, ConstMethodIndex, ConstPool, LitMethodKind};
+//! use erek_ir::consts::{Const, ConstMethodIndex, ConstPool, LitMethodKind, ObjectEntry};
 //! use erek_ir::FuncId;
 //!
 //! let mut pool = ConstPool::new();
 //! let k_get = pool.intern(Const::Int32(0));
 //! let m_get = pool.intern(Const::method_ref_with_kind(FuncId::new(2), LitMethodKind::Getter));
 //! let m_run = pool.intern(Const::method_ref(FuncId::new(1)));
-//! let obj = pool.push_object(vec![k_get], vec![m_get]);
-//! let root = pool.push_array(vec![obj, m_run, obj]);
+//! let obj = pool.push_object([ObjectEntry::new(k_get, m_get)]);
+//! let root = pool.push_array([obj, m_run, obj]);
 //!
 //! assert!(pool.contains_method_ref(root));
 //! let mut encounter = Vec::new();
@@ -71,14 +78,17 @@ use hashbrown::HashTable;
 use crate::collections::HybridBitSet;
 use crate::id::{ConstId, FuncId, Sym};
 
-/// Capacity overflow error returned by [`ConstPool::try_push`] and
-/// [`ConstPool::try_intern`] when the pool count reaches `u32::MAX`
-/// (`ConstId(u32::MAX)` is reserved as an unmapped sentinel; `#77`).
+/// Capacity or allocation overflow error returned by fallible [`ConstPool`]
+/// insertion methods (`try_push*` / `try_intern*`) when the pool count reaches
+/// `u32::MAX` (`ConstId(u32::MAX)` is reserved as an unmapped sentinel; `#77`),
+/// a composite child slice exceeds `u32::MAX` elements, child arena indexing
+/// overflows `usize`, or backing memory reservation fails (`#148`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("ConstPool entry count reached u32::MAX sentinel limit")]
+#[error("ConstPool capacity or child-arena limit exceeded")]
 pub struct ConstPoolOverflow;
 
-/// Method-literal tag kind carried by [`Const::MethodRef`] (`#57` `R3-H9`).
+/// Method-literal tag kind carried by [`Const::MethodRef`] and
+/// [`ConstView::MethodRef`] (`#57` `R3-H9`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LitMethodKind {
     /// `LiteralTag::METHOD`.
@@ -94,7 +104,8 @@ pub enum LitMethodKind {
     Setter,
 }
 
-/// Element tag of a homogeneous [`Const::TypedArrayLiteral`] (`LiteralTag::ARRAY_*`, `#57` `R3-H9`).
+/// Element tag of a homogeneous [`Const::TypedArrayLiteral`] and
+/// [`ConstView::TypedArrayLiteral`] (`LiteralTag::ARRAY_*`, `#57` `R3-H9`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypedArrayTag {
     /// `LiteralTag::ARRAY_U1`.
@@ -123,7 +134,25 @@ pub enum TypedArrayTag {
     String,
 }
 
-/// A typed constant value.
+/// One property key/value entry inside [`Const::ObjectLiteral`] and [`ConstView::ObjectLiteral`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectEntry {
+    /// Property key [`ConstId`] (typically [`Const::String`]).
+    pub key: ConstId,
+    /// Property value [`ConstId`].
+    pub value: ConstId,
+}
+
+impl ObjectEntry {
+    /// Construct a property `(key, value)` entry.
+    #[must_use]
+    #[inline]
+    pub const fn new(key: ConstId, value: ConstId) -> Self {
+        Self { key, value }
+    }
+}
+
+/// An owned typed constant value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Const {
     /// `undefined`.
@@ -173,14 +202,9 @@ pub enum Const {
         /// Element [`ConstId`]s in [`ConstPool`].
         items: Vec<ConstId>,
     },
-    /// An object literal shape (`createobjectwithbuffer`): parallel key
-    /// and value [`ConstId`] lists; `keys[i]` names `values[i]`.
-    ObjectLiteral {
-        /// Property keys (typically [`Const::String`]).
-        keys: Vec<ConstId>,
-        /// Property values.
-        values: Vec<ConstId>,
-    },
+    /// An object literal shape (`createobjectwithbuffer`): paired property
+    /// `(key, value)` [`ObjectEntry`] list in [`ConstPool`].
+    ObjectLiteral(Vec<ObjectEntry>),
     /// Nested literal-buffer reference (`LiteralTag::LITERALBUFFERINDEX`)
     /// pointing to a pooled array [`ConstId`].
     LiteralBufferRef(ConstId),
@@ -192,6 +216,300 @@ pub enum Const {
         /// Literal method tag kind (`Method`, `Getter`, `Setter`, ...).
         kind: LitMethodKind,
     },
+}
+
+const _: () = assert!(std::mem::size_of::<Const>() <= 32);
+
+/// Borrowed zero-allocation view over a [`Const`] or a packed [`ConstPool`] entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstView<'a> {
+    /// `undefined`.
+    Undefined,
+    /// The TDZ hole (sentinel for uninitialized lexical bindings).
+    Hole,
+    /// `null`.
+    Null,
+    /// A boolean literal.
+    Bool(bool),
+    /// A 1-byte literal tag value (`LiteralTag::TAGVALUE` / `Integer8`).
+    Int8(u8),
+    /// A 32-bit integer literal (`LiteralTag::INTEGER`).
+    Int32(u32),
+    /// A 32-bit float literal (`LiteralTag::FLOAT`), stored as raw `f32` bits.
+    Float32(u32),
+    /// A number literal, stored as raw `f64` bits so `NaN` payloads and
+    /// `-0.0` round-trip exactly (`LiteralTag::DOUBLE` / `fldai`).
+    Number(u64),
+    /// A signed 64-bit integer literal (`StaticTy::I64`, `#36`).
+    Int64(i64),
+    /// An unsigned 64-bit integer literal (`StaticTy::U64`, `#36`).
+    UInt64(u64),
+    /// `LiteralTag::ACCESSOR` byte payload.
+    Accessor(u8),
+    /// `LiteralTag::METHODAFFILIATE` `u16` payload.
+    MethodAffiliate(u16),
+    /// `LiteralTag::BUILTINTYPEINDEX` `u8` payload.
+    BuiltinTypeIndex(u8),
+    /// `LiteralTag::ETS_IMPLEMENTS` symbol payload.
+    EtsImplements(Sym),
+    /// `LiteralTag::NULLVALUE` `u8` payload (distinct from JS `Const::Null` tag).
+    LitNull(u8),
+    /// A string literal (its identity is a symbol).
+    String(Sym),
+    /// A BigInt literal (decimal repr as a symbol). Never collapsible
+    /// into [`ConstView::String`] — the runtime builds a BigInt, not a
+    /// string.
+    BigInt(Sym),
+    /// An array literal shape (`createarraywithbuffer`): borrowed element
+    /// [`ConstId`] slice.
+    ArrayLiteral(&'a [ConstId]),
+    /// A homogeneous typed-array literal (`LiteralTag::ARRAY_*`).
+    TypedArrayLiteral {
+        /// Homogeneous element tag.
+        tag: TypedArrayTag,
+        /// Borrowed element [`ConstId`] slice.
+        items: &'a [ConstId],
+    },
+    /// An object literal shape (`createobjectwithbuffer`): borrowed paired
+    /// property `(key, value)` [`ObjectEntry`] slice.
+    ObjectLiteral(&'a [ObjectEntry]),
+    /// Nested literal-buffer reference (`LiteralTag::LITERALBUFFERINDEX`)
+    /// pointing to a pooled array [`ConstId`].
+    LiteralBufferRef(ConstId),
+    /// A reference to a function in the module's function table with its
+    /// literal method-tag kind (`#57` `R3-H9`).
+    MethodRef {
+        /// Target function in `Module::functions`.
+        func: FuncId,
+        /// Literal method tag kind (`Method`, `Getter`, `Setter`, ...).
+        kind: LitMethodKind,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<ConstView<'static>>() <= 24);
+
+impl<'a> ConstView<'a> {
+    /// Build a [`ConstView::Number`] from an `f64` (bits preserved).
+    #[must_use]
+    #[inline]
+    pub fn number(v: f64) -> Self {
+        Self::Number(v.to_bits())
+    }
+
+    /// Build a [`ConstView::Float32`] from an `f32` (bits preserved).
+    #[must_use]
+    #[inline]
+    pub fn float32(v: f32) -> Self {
+        Self::Float32(v.to_bits())
+    }
+
+    /// Build a [`ConstView::MethodRef`] with [`LitMethodKind::Method`].
+    #[must_use]
+    #[inline]
+    pub const fn method_ref(func: FuncId) -> Self {
+        Self::MethodRef {
+            func,
+            kind: LitMethodKind::Method,
+        }
+    }
+
+    /// Build a [`ConstView::MethodRef`] with an explicit [`LitMethodKind`].
+    #[must_use]
+    #[inline]
+    pub const fn method_ref_with_kind(func: FuncId, kind: LitMethodKind) -> Self {
+        Self::MethodRef { func, kind }
+    }
+
+    /// Materialize an owned [`Const`] from this borrowed view.
+    #[must_use]
+    pub fn to_owned_const(self) -> Const {
+        match self {
+            Self::Undefined => Const::Undefined,
+            Self::Hole => Const::Hole,
+            Self::Null => Const::Null,
+            Self::Bool(v) => Const::Bool(v),
+            Self::Int8(v) => Const::Int8(v),
+            Self::Int32(v) => Const::Int32(v),
+            Self::Float32(v) => Const::Float32(v),
+            Self::Number(v) => Const::Number(v),
+            Self::Int64(v) => Const::Int64(v),
+            Self::UInt64(v) => Const::UInt64(v),
+            Self::Accessor(v) => Const::Accessor(v),
+            Self::MethodAffiliate(v) => Const::MethodAffiliate(v),
+            Self::BuiltinTypeIndex(v) => Const::BuiltinTypeIndex(v),
+            Self::EtsImplements(s) => Const::EtsImplements(s),
+            Self::LitNull(v) => Const::LitNull(v),
+            Self::String(s) => Const::String(s),
+            Self::BigInt(s) => Const::BigInt(s),
+            Self::ArrayLiteral(items) => Const::ArrayLiteral(items.to_vec()),
+            Self::TypedArrayLiteral { tag, items } => Const::TypedArrayLiteral {
+                tag,
+                items: items.to_vec(),
+            },
+            Self::ObjectLiteral(entries) => Const::ObjectLiteral(entries.to_vec()),
+            Self::LiteralBufferRef(cid) => Const::LiteralBufferRef(cid),
+            Self::MethodRef { func, kind } => Const::MethodRef { func, kind },
+        }
+    }
+
+    /// Interpret a [`ConstView::Number`] payload as `f64`; `None` for other
+    /// variants.
+    #[must_use]
+    #[inline]
+    pub const fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::Number(bits) => Some(f64::from_bits(bits)),
+            _ => None,
+        }
+    }
+
+    /// Interpret a [`ConstView::Float32`] payload as `f32`; `None` for other
+    /// variants.
+    #[must_use]
+    #[inline]
+    pub const fn as_f32(self) -> Option<f32> {
+        match self {
+            Self::Float32(bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        }
+    }
+
+    /// Interpret a [`ConstView::Int64`] payload as `i64`; `None` for other
+    /// variants.
+    #[must_use]
+    #[inline]
+    pub const fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Int64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Interpret a [`ConstView::UInt64`] payload as `u64`; `None` for other
+    /// variants.
+    #[must_use]
+    #[inline]
+    pub const fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::UInt64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Return `true` when this constant view is a composite container
+    /// referencing child [`ConstId`]s ([`Self::ArrayLiteral`],
+    /// [`Self::TypedArrayLiteral`], [`Self::ObjectLiteral`], or
+    /// [`Self::LiteralBufferRef`]).
+    #[must_use]
+    #[inline]
+    pub const fn is_composite(self) -> bool {
+        matches!(
+            self,
+            Self::ArrayLiteral(_)
+                | Self::TypedArrayLiteral { .. }
+                | Self::ObjectLiteral(_)
+                | Self::LiteralBufferRef(_)
+        )
+    }
+
+    /// Return `true` when this constant is a scalar literal legal for
+    /// [`crate::Op::LoadConst`] and [`crate::Op::Switch`] cases.
+    ///
+    /// Excludes composite literal shapes ([`Self::ArrayLiteral`],
+    /// [`Self::TypedArrayLiteral`], [`Self::ObjectLiteral`],
+    /// [`Self::LiteralBufferRef`]), [`Self::MethodRef`], and non-value
+    /// literal-buffer metadata tags ([`Self::Accessor`],
+    /// [`Self::MethodAffiliate`], [`Self::BuiltinTypeIndex`]).
+    #[must_use]
+    #[inline]
+    pub const fn is_loadable_scalar(self) -> bool {
+        !matches!(
+            self,
+            Self::Accessor(_)
+                | Self::MethodAffiliate(_)
+                | Self::BuiltinTypeIndex(_)
+                | Self::ArrayLiteral(_)
+                | Self::TypedArrayLiteral { .. }
+                | Self::ObjectLiteral(_)
+                | Self::LiteralBufferRef(_)
+                | Self::MethodRef { .. }
+        )
+    }
+
+    /// Visit every direct child [`ConstId`] of a composite [`ConstView`] in
+    /// deterministic left-to-right order (`N20`):
+    /// - [`Self::ArrayLiteral`] and [`Self::TypedArrayLiteral`]: `items` in
+    ///   slice order;
+    /// - [`Self::ObjectLiteral`]: all entry `key`s in slice order followed by
+    ///   all entry `value`s in slice order (`[k0, k1, ..., v0, v1, ...]`);
+    /// - [`Self::LiteralBufferRef`]: the single target [`ConstId`];
+    /// - All scalar and [`Self::MethodRef`] variants: zero children.
+    #[inline]
+    pub fn for_each_child(self, mut f: impl FnMut(ConstId)) {
+        match self {
+            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => {
+                for &cid in items {
+                    f(cid);
+                }
+            }
+            Self::ObjectLiteral(entries) => {
+                for e in entries {
+                    f(e.key);
+                }
+                for e in entries {
+                    f(e.value);
+                }
+            }
+            Self::LiteralBufferRef(inner) => f(inner),
+            Self::Undefined
+            | Self::Hole
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Int8(_)
+            | Self::Int32(_)
+            | Self::Float32(_)
+            | Self::Number(_)
+            | Self::Int64(_)
+            | Self::UInt64(_)
+            | Self::Accessor(_)
+            | Self::MethodAffiliate(_)
+            | Self::BuiltinTypeIndex(_)
+            | Self::EtsImplements(_)
+            | Self::LitNull(_)
+            | Self::String(_)
+            | Self::BigInt(_)
+            | Self::MethodRef { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn child_count(self) -> usize {
+        match self {
+            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => items.len(),
+            Self::ObjectLiteral(entries) => entries.len().saturating_mul(2),
+            Self::LiteralBufferRef(_) => 1,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn child_at(self, idx: usize) -> Option<ConstId> {
+        match self {
+            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => {
+                items.get(idx).copied()
+            }
+            Self::ObjectLiteral(entries) => {
+                let n = entries.len();
+                if idx < n {
+                    Some(entries[idx].key)
+                } else {
+                    entries.get(idx - n).map(|e| e.value)
+                }
+            }
+            Self::LiteralBufferRef(inner) => (idx == 0).then_some(inner),
+            _ => None,
+        }
+    }
 }
 
 impl Const {
@@ -222,44 +540,72 @@ impl Const {
         Self::MethodRef { func, kind }
     }
 
+    /// Borrow this owned [`Const`] as a zero-allocation [`ConstView`].
+    #[must_use]
+    #[inline]
+    pub const fn as_view(&self) -> ConstView<'_> {
+        match self {
+            Self::Undefined => ConstView::Undefined,
+            Self::Hole => ConstView::Hole,
+            Self::Null => ConstView::Null,
+            Self::Bool(v) => ConstView::Bool(*v),
+            Self::Int8(v) => ConstView::Int8(*v),
+            Self::Int32(v) => ConstView::Int32(*v),
+            Self::Float32(v) => ConstView::Float32(*v),
+            Self::Number(v) => ConstView::Number(*v),
+            Self::Int64(v) => ConstView::Int64(*v),
+            Self::UInt64(v) => ConstView::UInt64(*v),
+            Self::Accessor(v) => ConstView::Accessor(*v),
+            Self::MethodAffiliate(v) => ConstView::MethodAffiliate(*v),
+            Self::BuiltinTypeIndex(v) => ConstView::BuiltinTypeIndex(*v),
+            Self::EtsImplements(s) => ConstView::EtsImplements(*s),
+            Self::LitNull(v) => ConstView::LitNull(*v),
+            Self::String(s) => ConstView::String(*s),
+            Self::BigInt(s) => ConstView::BigInt(*s),
+            Self::ArrayLiteral(items) => ConstView::ArrayLiteral(items.as_slice()),
+            Self::TypedArrayLiteral { tag, items } => ConstView::TypedArrayLiteral {
+                tag: *tag,
+                items: items.as_slice(),
+            },
+            Self::ObjectLiteral(entries) => ConstView::ObjectLiteral(entries.as_slice()),
+            Self::LiteralBufferRef(cid) => ConstView::LiteralBufferRef(*cid),
+            Self::MethodRef { func, kind } => ConstView::MethodRef {
+                func: *func,
+                kind: *kind,
+            },
+        }
+    }
+
     /// Interpret a [`Const::Number`] payload as `f64`; `None` for other
     /// variants.
     #[must_use]
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Const::Number(bits) => Some(f64::from_bits(*bits)),
-            _ => None,
-        }
+    #[inline]
+    pub const fn as_f64(&self) -> Option<f64> {
+        self.as_view().as_f64()
     }
 
     /// Interpret a [`Const::Float32`] payload as `f32`; `None` for other
     /// variants.
     #[must_use]
-    pub fn as_f32(&self) -> Option<f32> {
-        match self {
-            Const::Float32(bits) => Some(f32::from_bits(*bits)),
-            _ => None,
-        }
+    #[inline]
+    pub const fn as_f32(&self) -> Option<f32> {
+        self.as_view().as_f32()
     }
 
     /// Interpret a [`Const::Int64`] payload as `i64`; `None` for other
     /// variants.
     #[must_use]
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Const::Int64(v) => Some(*v),
-            _ => None,
-        }
+    #[inline]
+    pub const fn as_i64(&self) -> Option<i64> {
+        self.as_view().as_i64()
     }
 
     /// Interpret a [`Const::UInt64`] payload as `u64`; `None` for other
     /// variants.
     #[must_use]
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Const::UInt64(v) => Some(*v),
-            _ => None,
-        }
+    #[inline]
+    pub const fn as_u64(&self) -> Option<u64> {
+        self.as_view().as_u64()
     }
 
     /// Return `true` when this constant is a composite container referencing
@@ -268,87 +614,256 @@ impl Const {
     #[must_use]
     #[inline]
     pub const fn is_composite(&self) -> bool {
-        matches!(
-            self,
-            Self::ArrayLiteral(_)
-                | Self::TypedArrayLiteral { .. }
-                | Self::ObjectLiteral { .. }
-                | Self::LiteralBufferRef(_)
-        )
+        self.as_view().is_composite()
+    }
+
+    /// Return `true` when this constant is a scalar literal legal for
+    /// [`crate::Op::LoadConst`] and [`crate::Op::Switch`] cases (see
+    /// [`ConstView::is_loadable_scalar`]).
+    #[must_use]
+    #[inline]
+    pub fn is_loadable_scalar(&self) -> bool {
+        self.as_view().is_loadable_scalar()
     }
 
     /// Visit every direct child [`ConstId`] of a composite [`Const`] in
     /// deterministic left-to-right order (`N20`):
     /// - [`Self::ArrayLiteral`] and [`Self::TypedArrayLiteral`]: `items` in
     ///   slice order;
-    /// - [`Self::ObjectLiteral`]: `keys` in slice order followed by `values` in
-    ///   slice order;
+    /// - [`Self::ObjectLiteral`]: all entry `key`s in slice order followed by
+    ///   all entry `value`s in slice order (`[k0, k1, ..., v0, v1, ...]`);
     /// - [`Self::LiteralBufferRef`]: the single target [`ConstId`];
     /// - All scalar and [`Self::MethodRef`] variants: zero children.
     #[inline]
-    pub fn for_each_child(&self, mut f: impl FnMut(ConstId)) {
-        match self {
-            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => {
-                for &cid in items {
-                    f(cid);
+    pub fn for_each_child(&self, f: impl FnMut(ConstId)) {
+        self.as_view().for_each_child(f);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PackedConst {
+    Undefined,
+    Hole,
+    Null,
+    Bool(bool),
+    Int8(u8),
+    Int32(u32),
+    Float32(u32),
+    Number(u64),
+    Int64(i64),
+    UInt64(u64),
+    Accessor(u8),
+    MethodAffiliate(u16),
+    BuiltinTypeIndex(u8),
+    EtsImplements(Sym),
+    LitNull(u8),
+    String(Sym),
+    BigInt(Sym),
+    ArrayLiteral {
+        len: u32,
+        start: usize,
+    },
+    TypedArrayLiteral {
+        tag: TypedArrayTag,
+        len: u32,
+        start: usize,
+    },
+    ObjectLiteral {
+        len: u32,
+        start: usize,
+    },
+    LiteralBufferRef(ConstId),
+    MethodRef {
+        func: FuncId,
+        kind: LitMethodKind,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<PackedConst>() <= 16);
+
+#[derive(Clone, Copy)]
+struct PoolLimits {
+    max_entries: usize,
+    max_child_len: usize,
+    max_list_arena: usize,
+    max_prop_arena: usize,
+}
+
+impl PoolLimits {
+    const DEFAULT: Self = Self {
+        max_entries: u32::MAX as usize,
+        max_child_len: u32::MAX as usize,
+        max_list_arena: usize::MAX,
+        max_prop_arena: usize::MAX,
+    };
+}
+
+#[derive(Clone, Default)]
+struct PackedStorage {
+    entries: Vec<PackedConst>,
+    lists: Vec<ConstId>,
+    properties: Vec<ObjectEntry>,
+}
+
+impl PackedStorage {
+    #[inline]
+    fn get(&self, idx: usize) -> Option<ConstView<'_>> {
+        let entry = *self.entries.get(idx)?;
+        Some(match entry {
+            PackedConst::Undefined => ConstView::Undefined,
+            PackedConst::Hole => ConstView::Hole,
+            PackedConst::Null => ConstView::Null,
+            PackedConst::Bool(v) => ConstView::Bool(v),
+            PackedConst::Int8(v) => ConstView::Int8(v),
+            PackedConst::Int32(v) => ConstView::Int32(v),
+            PackedConst::Float32(v) => ConstView::Float32(v),
+            PackedConst::Number(v) => ConstView::Number(v),
+            PackedConst::Int64(v) => ConstView::Int64(v),
+            PackedConst::UInt64(v) => ConstView::UInt64(v),
+            PackedConst::Accessor(v) => ConstView::Accessor(v),
+            PackedConst::MethodAffiliate(v) => ConstView::MethodAffiliate(v),
+            PackedConst::BuiltinTypeIndex(v) => ConstView::BuiltinTypeIndex(v),
+            PackedConst::EtsImplements(s) => ConstView::EtsImplements(s),
+            PackedConst::LitNull(v) => ConstView::LitNull(v),
+            PackedConst::String(s) => ConstView::String(s),
+            PackedConst::BigInt(s) => ConstView::BigInt(s),
+            PackedConst::ArrayLiteral { len, start } => {
+                let end = start.checked_add(len as usize)?;
+                ConstView::ArrayLiteral(self.lists.get(start..end)?)
+            }
+            PackedConst::TypedArrayLiteral { tag, len, start } => {
+                let end = start.checked_add(len as usize)?;
+                ConstView::TypedArrayLiteral {
+                    tag,
+                    items: self.lists.get(start..end)?,
                 }
             }
-            Self::ObjectLiteral { keys, values } => {
-                for &cid in keys {
-                    f(cid);
-                }
-                for &cid in values {
-                    f(cid);
-                }
+            PackedConst::ObjectLiteral { len, start } => {
+                let end = start.checked_add(len as usize)?;
+                ConstView::ObjectLiteral(self.properties.get(start..end)?)
             }
-            Self::LiteralBufferRef(inner) => f(*inner),
-            Self::Undefined
-            | Self::Hole
-            | Self::Null
-            | Self::Bool(_)
-            | Self::Int8(_)
-            | Self::Int32(_)
-            | Self::Float32(_)
-            | Self::Number(_)
-            | Self::Int64(_)
-            | Self::UInt64(_)
-            | Self::Accessor(_)
-            | Self::MethodAffiliate(_)
-            | Self::BuiltinTypeIndex(_)
-            | Self::EtsImplements(_)
-            | Self::LitNull(_)
-            | Self::String(_)
-            | Self::BigInt(_)
-            | Self::MethodRef { .. } => {}
-        }
+            PackedConst::LiteralBufferRef(cid) => ConstView::LiteralBufferRef(cid),
+            PackedConst::MethodRef { func, kind } => ConstView::MethodRef { func, kind },
+        })
     }
 
-    #[inline]
-    fn child_count(&self) -> usize {
-        match self {
-            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => items.len(),
-            Self::ObjectLiteral { keys, values } => keys.len() + values.len(),
-            Self::LiteralBufferRef(_) => 1,
-            _ => 0,
+    /// Validate all entry, child-length, and arena bounds and reserve all
+    /// `Vec` capacities before mutating any vector.
+    fn validate_and_reserve(
+        &mut self,
+        v: ConstView<'_>,
+        limits: PoolLimits,
+    ) -> Result<u32, ConstPoolOverflow> {
+        let cur_len = self.entries.len();
+        if cur_len >= (u32::MAX as usize) || cur_len >= limits.max_entries {
+            return Err(ConstPoolOverflow);
         }
+        let raw = cur_len as u32;
+        match v {
+            ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. } => {
+                if items.len() > limits.max_child_len {
+                    return Err(ConstPoolOverflow);
+                }
+                let _ = u32::try_from(items.len()).map_err(|_| ConstPoolOverflow)?;
+                let new_lists_len = self
+                    .lists
+                    .len()
+                    .checked_add(items.len())
+                    .ok_or(ConstPoolOverflow)?;
+                if new_lists_len > limits.max_list_arena {
+                    return Err(ConstPoolOverflow);
+                }
+                self.entries.try_reserve(1).map_err(|_| ConstPoolOverflow)?;
+                self.lists
+                    .try_reserve(items.len())
+                    .map_err(|_| ConstPoolOverflow)?;
+            }
+            ConstView::ObjectLiteral(props) => {
+                if props.len() > limits.max_child_len {
+                    return Err(ConstPoolOverflow);
+                }
+                let _ = u32::try_from(props.len()).map_err(|_| ConstPoolOverflow)?;
+                let new_props_len = self
+                    .properties
+                    .len()
+                    .checked_add(props.len())
+                    .ok_or(ConstPoolOverflow)?;
+                if new_props_len > limits.max_prop_arena {
+                    return Err(ConstPoolOverflow);
+                }
+                self.entries.try_reserve(1).map_err(|_| ConstPoolOverflow)?;
+                self.properties
+                    .try_reserve(props.len())
+                    .map_err(|_| ConstPoolOverflow)?;
+            }
+            ConstView::Undefined
+            | ConstView::Hole
+            | ConstView::Null
+            | ConstView::Bool(_)
+            | ConstView::Int8(_)
+            | ConstView::Int32(_)
+            | ConstView::Float32(_)
+            | ConstView::Number(_)
+            | ConstView::Int64(_)
+            | ConstView::UInt64(_)
+            | ConstView::Accessor(_)
+            | ConstView::MethodAffiliate(_)
+            | ConstView::BuiltinTypeIndex(_)
+            | ConstView::EtsImplements(_)
+            | ConstView::LitNull(_)
+            | ConstView::String(_)
+            | ConstView::BigInt(_)
+            | ConstView::LiteralBufferRef(_)
+            | ConstView::MethodRef { .. } => {
+                self.entries.try_reserve(1).map_err(|_| ConstPoolOverflow)?;
+            }
+        }
+        Ok(raw)
     }
 
-    #[inline]
-    fn child_at(&self, idx: usize) -> Option<ConstId> {
-        match self {
-            Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => {
-                items.get(idx).copied()
+    /// Commit an entry whose bounds and vector capacities were already
+    /// validated by [`Self::validate_and_reserve`].
+    fn commit_reserved(&mut self, v: ConstView<'_>) {
+        let packed = match v {
+            ConstView::Undefined => PackedConst::Undefined,
+            ConstView::Hole => PackedConst::Hole,
+            ConstView::Null => PackedConst::Null,
+            ConstView::Bool(b) => PackedConst::Bool(b),
+            ConstView::Int8(n) => PackedConst::Int8(n),
+            ConstView::Int32(n) => PackedConst::Int32(n),
+            ConstView::Float32(n) => PackedConst::Float32(n),
+            ConstView::Number(n) => PackedConst::Number(n),
+            ConstView::Int64(n) => PackedConst::Int64(n),
+            ConstView::UInt64(n) => PackedConst::UInt64(n),
+            ConstView::Accessor(n) => PackedConst::Accessor(n),
+            ConstView::MethodAffiliate(n) => PackedConst::MethodAffiliate(n),
+            ConstView::BuiltinTypeIndex(n) => PackedConst::BuiltinTypeIndex(n),
+            ConstView::EtsImplements(s) => PackedConst::EtsImplements(s),
+            ConstView::LitNull(n) => PackedConst::LitNull(n),
+            ConstView::String(s) => PackedConst::String(s),
+            ConstView::BigInt(s) => PackedConst::BigInt(s),
+            ConstView::ArrayLiteral(items) => {
+                let start = self.lists.len();
+                let len = items.len() as u32;
+                self.lists.extend_from_slice(items);
+                PackedConst::ArrayLiteral { len, start }
             }
-            Self::ObjectLiteral { keys, values } => {
-                if idx < keys.len() {
-                    Some(keys[idx])
-                } else {
-                    values.get(idx - keys.len()).copied()
-                }
+            ConstView::TypedArrayLiteral { tag, items } => {
+                let start = self.lists.len();
+                let len = items.len() as u32;
+                self.lists.extend_from_slice(items);
+                PackedConst::TypedArrayLiteral { tag, len, start }
             }
-            Self::LiteralBufferRef(inner) => (idx == 0).then_some(*inner),
-            _ => None,
-        }
+            ConstView::ObjectLiteral(props) => {
+                let start = self.properties.len();
+                let len = props.len() as u32;
+                self.properties.extend_from_slice(props);
+                PackedConst::ObjectLiteral { len, start }
+            }
+            ConstView::LiteralBufferRef(cid) => PackedConst::LiteralBufferRef(cid),
+            ConstView::MethodRef { func, kind } => PackedConst::MethodRef { func, kind },
+        };
+        self.entries.push(packed);
     }
 }
 
@@ -366,46 +881,68 @@ impl ConstIndex {
         }
     }
 
-    fn rebuild(consts: &[Const]) -> Self {
+    fn try_rebuild(storage: &PackedStorage) -> Result<Self, ConstPoolOverflow> {
         let hasher = RandomState::new();
-        let mut table = HashTable::with_capacity(consts.len());
-        for (i, c) in consts.iter().enumerate() {
-            let hash = hasher.hash_one(c);
+        let n = storage.entries.len();
+        let mut table = HashTable::new();
+        table
+            .try_reserve(n, |&existing_id| {
+                storage
+                    .get(existing_id as usize)
+                    .map_or(0, |ev| hasher.hash_one(ev))
+            })
+            .map_err(|_| ConstPoolOverflow)?;
+        for i in 0..n {
+            let Some(v) = storage.get(i) else {
+                continue;
+            };
+            let hash = hasher.hash_one(v);
             if table
-                .find(hash, |&existing_id| &consts[existing_id as usize] == c)
+                .find(hash, |&existing_id| {
+                    storage.get(existing_id as usize) == Some(v)
+                })
                 .is_none()
             {
                 let raw_id = i as u32;
                 table.insert_unique(hash, raw_id, |&existing_id| {
-                    hasher.hash_one(&consts[existing_id as usize])
+                    storage
+                        .get(existing_id as usize)
+                        .map_or(0, |ev| hasher.hash_one(ev))
                 });
             }
         }
-        Self { hasher, table }
+        Ok(Self { hasher, table })
     }
 }
 
-#[inline]
-const fn check_const_capacity(cur_len: usize) -> Result<u32, ConstPoolOverflow> {
-    if cur_len >= (u32::MAX as usize) {
-        return Err(ConstPoolOverflow);
+struct EntriesDebug<'a>(&'a PackedStorage);
+
+impl fmt::Debug for EntriesDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for i in 0..self.0.entries.len() {
+            if let Some(v) = self.0.get(i) {
+                list.entry(&v);
+            }
+        }
+        list.finish()
     }
-    Ok(cur_len as u32)
 }
 
-/// Append-only pool of typed constants (`T1`) supporting both unguarded
-/// [`Self::push`] and deduplicating [`Self::intern`] without cloning map keys
-/// (`#72`, `#77`).
+/// Append-only pool of typed constants (`T1`) backed by packed flat storage,
+/// supporting both unguarded [`Self::push`] / [`Self::push_view`] and
+/// deduplicating [`Self::intern`] / [`Self::intern_view`] without per-entry
+/// composite `Vec` allocations or duplicate map keys (`#72`, `#77`, `#148`).
 #[derive(Clone)]
 pub struct ConstPool {
-    consts: Vec<Const>,
+    storage: PackedStorage,
     index: Option<ConstIndex>,
 }
 
 impl Default for ConstPool {
     fn default() -> Self {
         Self {
-            consts: Vec::new(),
+            storage: PackedStorage::default(),
             index: Some(ConstIndex::new()),
         }
     }
@@ -414,7 +951,7 @@ impl Default for ConstPool {
 impl fmt::Debug for ConstPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConstPool")
-            .field("consts", &self.consts)
+            .field("consts", &EntriesDebug(&self.storage))
             .field("has_index", &self.has_index())
             .finish()
     }
@@ -422,7 +959,16 @@ impl fmt::Debug for ConstPool {
 
 impl PartialEq for ConstPool {
     fn eq(&self, other: &Self) -> bool {
-        self.consts == other.consts
+        let n = self.storage.entries.len();
+        if n != other.storage.entries.len() {
+            return false;
+        }
+        for i in 0..n {
+            if self.storage.get(i) != other.storage.get(i) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -436,11 +982,13 @@ impl ConstPool {
     }
 
     /// Release the hash-table deduplication index while retaining all pooled
-    /// [`Const`] entries (`#72`).
+    /// constant entries (`#72`).
     ///
-    /// [`Self::get`] and [`Self::lookup`] remain total after `drop_index()`,
-    /// and subsequent [`Self::push`] / [`Self::intern`] calls rebuild the index
-    /// automatically.
+    /// [`Self::get`], [`Self::lookup`], and [`Self::lookup_view`] remain total
+    /// after `drop_index()`. The first subsequent `push*` / `intern*` call
+    /// reconstructs the index in `O(V + E)` time (`V = len()`,
+    /// `E = list_arena_len() + property_arena_len()`), publishing the rebuilt
+    /// index only when the operation succeeds.
     pub fn drop_index(&mut self) {
         self.index = None;
     }
@@ -452,156 +1000,435 @@ impl ConstPool {
         self.index.is_some()
     }
 
-    fn ensure_index(&mut self) {
-        if self.index.is_none() {
-            self.index = Some(ConstIndex::rebuild(&self.consts));
+    /// Look up the canonical (first-inserted) [`ConstId`] equal to borrowed
+    /// view `v` without mutating the pool.
+    ///
+    /// When [`Self::has_index`] is `true`, uses expected `O(1)` hash-table
+    /// bucket probes plus `O(slice_len)` hashing and slice equality on
+    /// composites (`O(1)` on scalars); after [`Self::drop_index`], performs a
+    /// total linear scan over packed entries (`O(V + E)` across `V` entries and
+    /// `E` composite child elements).
+    #[must_use]
+    pub fn lookup_view(&self, v: ConstView<'_>) -> Option<ConstId> {
+        if let Some(index) = &self.index {
+            let hash = index.hasher.hash_one(v);
+            return index
+                .table
+                .find(hash, |&id| self.storage.get(id as usize) == Some(v))
+                .copied()
+                .map(ConstId::new);
         }
+        for i in 0..self.storage.entries.len() {
+            if self.storage.get(i) == Some(v) {
+                return Some(ConstId::new(i as u32));
+            }
+        }
+        None
     }
 
     /// Look up the canonical (first-inserted) [`ConstId`] equal to `c` without
     /// mutating the pool.
     ///
-    /// Uses `O(1)` hash lookup when [`Self::has_index`] is `true`, or a total
-    /// `O(len)` scan over `consts` after [`Self::drop_index`].
+    /// When [`Self::has_index`] is `true`, uses expected `O(1)` hash-table
+    /// bucket probes plus `O(slice_len)` hashing and slice equality on
+    /// composites (`O(1)` on scalars); after [`Self::drop_index`], performs a
+    /// total linear scan over packed entries (`O(V + E)` across `V` entries and
+    /// `E` composite child elements).
     #[must_use]
+    #[inline]
     pub fn lookup(&self, c: &Const) -> Option<ConstId> {
-        if let Some(index) = &self.index {
-            let hash = index.hasher.hash_one(c);
-            return index
-                .table
-                .find(hash, |&id| &self.consts[id as usize] == c)
-                .copied()
-                .map(ConstId::new);
-        }
-        self.consts
-            .iter()
-            .position(|existing| existing == c)
-            .map(|idx| ConstId::new(idx as u32))
+        self.lookup_view(c.as_view())
     }
 
-    /// Fallibly append a constant unconditionally, returning [`ConstPoolOverflow`]
-    /// if the pool has reached `u32::MAX` entries (`#77`).
-    ///
-    /// Preserves `or_insert` index semantics: if an equal [`Const`] was already
-    /// present, its earlier [`ConstId`] remains the canonical target for
-    /// [`Self::lookup`] and [`Self::intern`].
-    pub fn try_push(&mut self, c: Const) -> Result<ConstId, ConstPoolOverflow> {
-        let raw = check_const_capacity(self.consts.len())?;
-        self.ensure_index();
-        self.consts.push(c);
-        let Some(index) = &mut self.index else {
-            unreachable!("ensure_index populated self.index");
+    fn try_push_view_with_limits(
+        &mut self,
+        v: ConstView<'_>,
+        limits: PoolLimits,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        let mut rebuilt = if self.index.is_none() {
+            Some(ConstIndex::try_rebuild(&self.storage)?)
+        } else {
+            None
         };
-        let inserted = &self.consts[raw as usize];
-        let hash = index.hasher.hash_one(inserted);
-        if index
-            .table
-            .find(hash, |&id| &self.consts[id as usize] == inserted)
-            .is_none()
-        {
-            let consts = &self.consts;
+        let raw = self.storage.validate_and_reserve(v, limits)?;
+        let (hash, already_indexed) = {
+            let active_index = match (&mut self.index, &mut rebuilt) {
+                (Some(idx), _) => idx,
+                (None, Some(idx)) => idx,
+                (None, None) => return Err(ConstPoolOverflow),
+            };
+            let h = active_index.hasher.hash_one(v);
+            let exists = active_index
+                .table
+                .find(h, |&id| self.storage.get(id as usize) == Some(v))
+                .is_some();
+            if !exists {
+                let storage_ref = &self.storage;
+                let hasher_ref = &active_index.hasher;
+                active_index
+                    .table
+                    .try_reserve(1, |&existing_id| {
+                        storage_ref
+                            .get(existing_id as usize)
+                            .map_or(0, |ev| hasher_ref.hash_one(ev))
+                    })
+                    .map_err(|_| ConstPoolOverflow)?;
+            }
+            (h, exists)
+        };
+        if let Some(candidate) = rebuilt {
+            self.index = Some(candidate);
+        }
+        self.storage.commit_reserved(v);
+        if !already_indexed && let Some(index) = &mut self.index {
+            let storage_ref = &self.storage;
+            let hasher_ref = &index.hasher;
             index.table.insert_unique(hash, raw, |&existing_id| {
-                index.hasher.hash_one(&consts[existing_id as usize])
+                storage_ref
+                    .get(existing_id as usize)
+                    .map_or(0, |ev| hasher_ref.hash_one(ev))
             });
         }
         Ok(ConstId::new(raw))
     }
 
-    /// Append a constant unconditionally, returning its [`ConstId`]. Ids are
-    /// stable: a push never renumbers earlier entries.
-    pub fn push(&mut self, c: Const) -> ConstId {
-        self.try_push(c).unwrap_or_else(|e| panic!("{e}"))
-    }
-
-    /// Fallible deduplicating append: returns the existing canonical [`ConstId`]
-    /// if an equal [`Const`] was already interned or pushed, otherwise appends
-    /// `c` (or returns [`ConstPoolOverflow`] if the pool is at `u32::MAX`).
-    pub fn try_intern(&mut self, c: Const) -> Result<ConstId, ConstPoolOverflow> {
-        self.ensure_index();
-        let Some(index) = &mut self.index else {
-            unreachable!("ensure_index populated self.index");
+    fn try_intern_view_with_limits(
+        &mut self,
+        v: ConstView<'_>,
+        limits: PoolLimits,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        let mut rebuilt = if self.index.is_none() {
+            Some(ConstIndex::try_rebuild(&self.storage)?)
+        } else {
+            None
         };
-        let hash = index.hasher.hash_one(&c);
-        if let Some(&id) = index.table.find(hash, |&id| self.consts[id as usize] == c) {
-            return Ok(ConstId::new(id));
+        let hash = {
+            let active_index = match (&self.index, &rebuilt) {
+                (Some(idx), _) => idx,
+                (None, Some(idx)) => idx,
+                (None, None) => return Err(ConstPoolOverflow),
+            };
+            let h = active_index.hasher.hash_one(v);
+            if let Some(&id) = active_index
+                .table
+                .find(h, |&id| self.storage.get(id as usize) == Some(v))
+            {
+                if let Some(candidate) = rebuilt {
+                    self.index = Some(candidate);
+                }
+                return Ok(ConstId::new(id));
+            }
+            h
+        };
+        let raw = self.storage.validate_and_reserve(v, limits)?;
+        {
+            let active_index = match (&mut self.index, &mut rebuilt) {
+                (Some(idx), _) => idx,
+                (None, Some(idx)) => idx,
+                (None, None) => return Err(ConstPoolOverflow),
+            };
+            let storage_ref = &self.storage;
+            let hasher_ref = &active_index.hasher;
+            active_index
+                .table
+                .try_reserve(1, |&existing_id| {
+                    storage_ref
+                        .get(existing_id as usize)
+                        .map_or(0, |ev| hasher_ref.hash_one(ev))
+                })
+                .map_err(|_| ConstPoolOverflow)?;
         }
-        let raw = check_const_capacity(self.consts.len())?;
-        self.consts.push(c);
-        let consts = &self.consts;
-        index.table.insert_unique(hash, raw, |&existing_id| {
-            index.hasher.hash_one(&consts[existing_id as usize])
-        });
+        if let Some(candidate) = rebuilt {
+            self.index = Some(candidate);
+        }
+        self.storage.commit_reserved(v);
+        if let Some(index) = &mut self.index {
+            let storage_ref = &self.storage;
+            let hasher_ref = &index.hasher;
+            index.table.insert_unique(hash, raw, |&existing_id| {
+                storage_ref
+                    .get(existing_id as usize)
+                    .map_or(0, |ev| hasher_ref.hash_one(ev))
+            });
+        }
         Ok(ConstId::new(raw))
     }
 
-    /// Deduplicating append: returns the existing [`ConstId`] if an identical
-    /// [`Const`] was already interned or pushed, otherwise appends it.
+    /// Fallibly append a borrowed [`ConstView`] unconditionally, returning
+    /// [`ConstPoolOverflow`] if pool or child-arena capacity is exceeded.
+    ///
+    /// Preserves `or_insert` index semantics: if an equal constant was already
+    /// present, its earlier [`ConstId`] remains the canonical target for
+    /// [`Self::lookup`], [`Self::lookup_view`], [`Self::intern`], and
+    /// [`Self::intern_view`]. Index maintenance takes expected `O(1)` bucket
+    /// probes plus `O(slice_len)` hashing/equality on composites (plus
+    /// `O(V + E)` atomic index reconstruction on the first insertion after
+    /// [`Self::drop_index`]).
+    pub fn try_push_view(&mut self, v: ConstView<'_>) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_push_view_with_limits(v, PoolLimits::DEFAULT)
+    }
+
+    /// Append a borrowed [`ConstView`] unconditionally, returning its
+    /// [`ConstId`]. Ids are stable: a push never renumbers earlier entries.
+    pub fn push_view(&mut self, v: ConstView<'_>) -> ConstId {
+        self.try_push_view(v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallibly append a constant unconditionally, returning
+    /// [`ConstPoolOverflow`] if pool or child-arena capacity is exceeded
+    /// (`#77`, `#148`).
+    ///
+    /// Preserves `or_insert` index semantics: if an equal [`Const`] was already
+    /// present, its earlier [`ConstId`] remains the canonical target for
+    /// [`Self::lookup`] and [`Self::intern`].
+    #[inline]
+    pub fn try_push(&mut self, c: Const) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_push_view(c.as_view())
+    }
+
+    /// Append a constant unconditionally, returning its [`ConstId`]. Ids are
+    /// stable: a push never renumbers earlier entries.
+    #[inline]
+    pub fn push(&mut self, c: Const) -> ConstId {
+        self.push_view(c.as_view())
+    }
+
+    /// Fallible deduplicating append over a borrowed [`ConstView`]: probes the
+    /// deduplication index first in expected `O(1)` bucket probes plus
+    /// `O(slice_len)` hashing/equality on composites (or `O(V + E)` index
+    /// reconstruction on the first call after [`Self::drop_index`]), returning
+    /// the existing canonical [`ConstId`] with zero arena writes even when at
+    /// capacity; otherwise validates capacity, reserves backing storage, and
+    /// appends `v`.
+    pub fn try_intern_view(&mut self, v: ConstView<'_>) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_intern_view_with_limits(v, PoolLimits::DEFAULT)
+    }
+
+    /// Deduplicating append over a borrowed [`ConstView`]: probes the index in
+    /// expected `O(1)` bucket probes plus `O(slice_len)` hashing/equality on
+    /// composites (reconstructing the index in `O(V + E)` if previously dropped
+    /// via [`Self::drop_index`]), returning the existing canonical [`ConstId`]
+    /// or appending `v`.
+    pub fn intern_view(&mut self, v: ConstView<'_>) -> ConstId {
+        self.try_intern_view(v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible deduplicating append: probes the index in expected `O(1)`
+    /// bucket probes plus `O(slice_len)` hashing/equality on composites (plus
+    /// `O(V + E)` index reconstruction on the first call after
+    /// [`Self::drop_index`]), returning the existing canonical [`ConstId`] if
+    /// an equal [`Const`] was already interned or pushed, or appending `c` (or
+    /// returning [`ConstPoolOverflow`] if capacity is exceeded).
+    #[inline]
+    pub fn try_intern(&mut self, c: Const) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_intern_view(c.as_view())
+    }
+
+    /// Deduplicating append: probes the index in expected `O(1)` bucket probes
+    /// plus `O(slice_len)` hashing/equality on composites (reconstructing the
+    /// index in `O(V + E)` if previously dropped via [`Self::drop_index`]),
+    /// returning the existing [`ConstId`] or appending `c`.
+    #[inline]
     pub fn intern(&mut self, c: Const) -> ConstId {
-        self.try_intern(c).unwrap_or_else(|e| panic!("{e}"))
+        self.intern_view(c.as_view())
     }
 
-    /// Convenience helper appending a [`Const::ArrayLiteral`].
-    pub fn push_array(&mut self, items: Vec<ConstId>) -> ConstId {
-        self.push(Const::ArrayLiteral(items))
+    /// Fallibly append a [`ConstView::ArrayLiteral`] unconditionally from any
+    /// slice-convertible sequence (`&[ConstId]`, `[ConstId; N]`, `Vec<ConstId>`).
+    #[inline]
+    pub fn try_push_array(
+        &mut self,
+        items: impl AsRef<[ConstId]>,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_push_view(ConstView::ArrayLiteral(items.as_ref()))
     }
 
-    /// Convenience helper appending a [`Const::ObjectLiteral`].
-    pub fn push_object(&mut self, keys: Vec<ConstId>, values: Vec<ConstId>) -> ConstId {
-        self.push(Const::ObjectLiteral { keys, values })
+    /// Convenience helper appending a [`ConstView::ArrayLiteral`]
+    /// unconditionally.
+    #[inline]
+    pub fn push_array(&mut self, items: impl AsRef<[ConstId]>) -> ConstId {
+        self.push_view(ConstView::ArrayLiteral(items.as_ref()))
     }
 
-    /// Look up a constant by id; `None` for an id the pool never issued
-    /// (library rule: no panics on data).
+    /// Fallibly deduplicate-or-append a [`ConstView::ArrayLiteral`] from any
+    /// slice-convertible sequence (`&[ConstId]`, `[ConstId; N]`, `Vec<ConstId>`).
+    #[inline]
+    pub fn try_intern_array(
+        &mut self,
+        items: impl AsRef<[ConstId]>,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_intern_view(ConstView::ArrayLiteral(items.as_ref()))
+    }
+
+    /// Deduplicate-or-append a [`ConstView::ArrayLiteral`] from any
+    /// slice-convertible sequence.
+    #[inline]
+    pub fn intern_array(&mut self, items: impl AsRef<[ConstId]>) -> ConstId {
+        self.intern_view(ConstView::ArrayLiteral(items.as_ref()))
+    }
+
+    /// Fallibly append a [`ConstView::TypedArrayLiteral`] unconditionally from
+    /// any slice-convertible sequence.
+    #[inline]
+    pub fn try_push_typed_array(
+        &mut self,
+        tag: TypedArrayTag,
+        items: impl AsRef<[ConstId]>,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_push_view(ConstView::TypedArrayLiteral {
+            tag,
+            items: items.as_ref(),
+        })
+    }
+
+    /// Append a [`ConstView::TypedArrayLiteral`] unconditionally from any
+    /// slice-convertible sequence.
+    #[inline]
+    pub fn push_typed_array(
+        &mut self,
+        tag: TypedArrayTag,
+        items: impl AsRef<[ConstId]>,
+    ) -> ConstId {
+        self.push_view(ConstView::TypedArrayLiteral {
+            tag,
+            items: items.as_ref(),
+        })
+    }
+
+    /// Fallibly deduplicate-or-append a [`ConstView::TypedArrayLiteral`] from
+    /// any slice-convertible sequence.
+    #[inline]
+    pub fn try_intern_typed_array(
+        &mut self,
+        tag: TypedArrayTag,
+        items: impl AsRef<[ConstId]>,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_intern_view(ConstView::TypedArrayLiteral {
+            tag,
+            items: items.as_ref(),
+        })
+    }
+
+    /// Deduplicate-or-append a [`ConstView::TypedArrayLiteral`] from any
+    /// slice-convertible sequence.
+    #[inline]
+    pub fn intern_typed_array(
+        &mut self,
+        tag: TypedArrayTag,
+        items: impl AsRef<[ConstId]>,
+    ) -> ConstId {
+        self.intern_view(ConstView::TypedArrayLiteral {
+            tag,
+            items: items.as_ref(),
+        })
+    }
+
+    /// Fallibly append a [`ConstView::ObjectLiteral`] unconditionally from any
+    /// slice-convertible [`ObjectEntry`] sequence (`&[ObjectEntry]`,
+    /// `[ObjectEntry; N]`, `Vec<ObjectEntry>`).
+    #[inline]
+    pub fn try_push_object(
+        &mut self,
+        entries: impl AsRef<[ObjectEntry]>,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_push_view(ConstView::ObjectLiteral(entries.as_ref()))
+    }
+
+    /// Convenience helper appending a [`ConstView::ObjectLiteral`]
+    /// unconditionally.
+    #[inline]
+    pub fn push_object(&mut self, entries: impl AsRef<[ObjectEntry]>) -> ConstId {
+        self.push_view(ConstView::ObjectLiteral(entries.as_ref()))
+    }
+
+    /// Fallibly deduplicate-or-append a [`ConstView::ObjectLiteral`] from any
+    /// slice-convertible [`ObjectEntry`] sequence.
+    #[inline]
+    pub fn try_intern_object(
+        &mut self,
+        entries: impl AsRef<[ObjectEntry]>,
+    ) -> Result<ConstId, ConstPoolOverflow> {
+        self.try_intern_view(ConstView::ObjectLiteral(entries.as_ref()))
+    }
+
+    /// Deduplicate-or-append a [`ConstView::ObjectLiteral`] from any
+    /// slice-convertible [`ObjectEntry`] sequence.
+    #[inline]
+    pub fn intern_object(&mut self, entries: impl AsRef<[ObjectEntry]>) -> ConstId {
+        self.intern_view(ConstView::ObjectLiteral(entries.as_ref()))
+    }
+
+    /// Look up a constant by id as a zero-allocation [`ConstView`]; `None` for
+    /// an id the pool never issued (library rule: no panics on data).
     #[must_use]
-    pub fn get(&self, id: ConstId) -> Option<&Const> {
-        self.consts.get(id.index())
+    #[inline]
+    pub fn get(&self, id: ConstId) -> Option<ConstView<'_>> {
+        self.storage.get(id.index())
     }
 
     /// Number of constants in the pool.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
-        self.consts.len()
+        self.storage.entries.len()
     }
 
     /// Whether the pool is empty.
     #[must_use]
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.consts.is_empty()
+        self.storage.entries.is_empty()
+    }
+
+    /// Total number of [`ConstId`] slots currently stored in the flat array /
+    /// typed-array child arena (`#148` packed storage diagnostic).
+    #[must_use]
+    #[inline]
+    pub fn list_arena_len(&self) -> usize {
+        self.storage.lists.len()
+    }
+
+    /// Total number of [`ObjectEntry`] slots currently stored in the flat
+    /// object-property child arena (`#148` packed storage diagnostic).
+    #[must_use]
+    #[inline]
+    pub fn property_arena_len(&self) -> usize {
+        self.storage.properties.len()
     }
 
     /// Return `true` iff `id` resolves to a composite constant in this pool
-    /// (see [`Const::is_composite`]).
+    /// (see [`ConstView::is_composite`]).
     #[must_use]
     #[inline]
     pub fn is_composite(&self, id: ConstId) -> bool {
-        self.get(id).is_some_and(Const::is_composite)
+        self.get(id).is_some_and(ConstView::is_composite)
     }
 
     /// Visit every direct child [`ConstId`] of `id` in deterministic
-    /// left-to-right order (see [`Const::for_each_child`]); no-op when `id` is
-    /// out of bounds or non-composite.
+    /// left-to-right order (see [`ConstView::for_each_child`]); no-op when `id`
+    /// is out of bounds or non-composite.
     #[inline]
     pub fn for_each_child(&self, id: ConstId, f: impl FnMut(ConstId)) {
-        if let Some(c) = self.get(id) {
-            Const::for_each_child(c, f);
+        if let Some(v) = self.get(id) {
+            v.for_each_child(f);
         }
     }
 
-    /// Visit every [`Const::MethodRef`] reachable from `root` in deterministic
-    /// left-to-right pre-order (`N20`), visiting each distinct [`ConstId`] at
-    /// most once with zero arbitrary node-count truncation.
+    /// Visit every [`ConstView::MethodRef`] reachable from `root` in
+    /// deterministic left-to-right pre-order (`N20`), visiting each distinct
+    /// [`ConstId`] at most once with zero arbitrary node-count truncation.
     ///
-    /// Out-of-bounds, scalar, and direct [`Const::MethodRef`] roots execute in
-    /// `O(1)` time with zero heap allocations. Composite literals traverse an
-    /// explicit heap workstack guarded by [`HybridBitSet`] (`O(1)` call stack,
-    /// cycle-safe, `256 KiB`-stack safe).
+    /// Out-of-bounds, scalar, and direct [`ConstView::MethodRef`] roots execute
+    /// in `O(1)` time with zero heap allocations. Composite literals traverse
+    /// an explicit heap workstack guarded by [`HybridBitSet`] (`O(1)` call
+    /// stack, cycle-safe, `256 KiB`-stack safe).
     pub fn visit_method_refs(&self, root: ConstId, mut f: impl FnMut(FuncId, LitMethodKind)) {
         let Some(root_const) = self.get(root) else {
             return;
         };
         match root_const {
-            Const::MethodRef { func, kind } => {
-                f(*func, *kind);
+            ConstView::MethodRef { func, kind } => {
+                f(func, kind);
                 return;
             }
             c if !c.is_composite() => return,
@@ -620,13 +1447,13 @@ impl ConstPool {
                 continue;
             }
             match c {
-                Const::MethodRef { func, kind } => f(*func, *kind),
+                ConstView::MethodRef { func, kind } => f(func, kind),
                 _ if c.is_composite() => {
                     scratch.clear();
                     c.for_each_child(|child| {
                         if let Some(child_const) = self.get(child)
                             && (child_const.is_composite()
-                                || matches!(child_const, Const::MethodRef { .. }))
+                                || matches!(child_const, ConstView::MethodRef { .. }))
                             && !visited.contains(child.raw())
                         {
                             scratch.push(child);
@@ -641,15 +1468,15 @@ impl ConstPool {
         }
     }
 
-    /// Append every unique [`FuncId`] reachable via [`Const::MethodRef`] from
-    /// `root` to `out` in deterministic first-encounter pre-order (`N20`),
+    /// Append every unique [`FuncId`] reachable via [`ConstView::MethodRef`]
+    /// from `root` to `out` in deterministic first-encounter pre-order (`N20`),
     /// deduplicating against both pre-existing items in `out` and shared
     /// diamond constant DAGs.
     ///
     /// Out-of-bounds and non-`MethodRef` scalar roots return in `O(1)` time
     /// with zero allocations and zero scans of `out`. When `root` emits one or
-    /// more [`Const::MethodRef`]s, pre-existing items in `out` are scanned once
-    /// (`O(|out|)`) to seed [`HybridBitSet`] deduplication; callers
+    /// more [`ConstView::MethodRef`]s, pre-existing items in `out` are scanned
+    /// once (`O(|out|)`) to seed [`HybridBitSet`] deduplication; callers
     /// accumulating across many roots into a single growing vector should
     /// prefer [`Self::visit_method_refs`] with a caller-owned
     /// [`HybridBitSet`] (or post-pass `sort_unstable` + `dedup`).
@@ -671,15 +1498,16 @@ impl ConstPool {
     }
 
     /// Return `true` iff `root` is (or transitively references) at least one
-    /// [`Const::MethodRef`], short-circuiting on the first match (`O(1)` and
-    /// zero heap allocations on scalar or direct [`Const::MethodRef`] roots).
+    /// [`ConstView::MethodRef`], short-circuiting on the first match (`O(1)`
+    /// and zero heap allocations on scalar or direct [`ConstView::MethodRef`]
+    /// roots).
     #[must_use]
     pub fn contains_method_ref(&self, root: ConstId) -> bool {
         let Some(root_const) = self.get(root) else {
             return false;
         };
         match root_const {
-            Const::MethodRef { .. } => return true,
+            ConstView::MethodRef { .. } => return true,
             c if !c.is_composite() => return false,
             _ => {}
         }
@@ -700,7 +1528,7 @@ impl ConstPool {
                 let Some(child_const) = self.get(child) else {
                     return;
                 };
-                if matches!(child_const, Const::MethodRef { .. }) {
+                if matches!(child_const, ConstView::MethodRef { .. }) {
                     found = true;
                 } else if child_const.is_composite() && visited.insert(child.raw()) {
                     workstack.push(child);
@@ -756,16 +1584,16 @@ impl RefAccumulator {
 }
 
 /// Whole-pool memoized lookup table mapping each [`ConstId`] in a [`ConstPool`]
-/// to the unique [`FuncId`]s reachable via nested [`Const::MethodRef`] entries,
-/// sorted in ascending [`FuncId`] order (`N20`).
+/// to the unique [`FuncId`]s reachable via nested [`ConstView::MethodRef`]
+/// entries, sorted in ascending [`FuncId`] order (`N20`).
 ///
 /// Built iteratively once per snapshot with output-sensitive complexity (let
 /// `V = |ConstPool|` and `E` be the total number of composite child-reference
 /// edges across the pool):
 /// - **Single-contributor & diamond-DAG fast path (`O(V + E)`)**: a single
 ///   bottom-up pass (`0..pool.len()`) traverses all `V` entries and `E` child
-///   edges, resolving every scalar constant, every [`Const::MethodRef`], and
-///   every append-only composite whose children precede it while sharing
+///   edges, resolving every scalar constant, every [`ConstView::MethodRef`],
+///   and every append-only composite whose children precede it while sharing
 ///   `Arc<[FuncId]>` zero-copy whenever a composite wraps a single non-empty
 ///   child `Arc` or pointer-equal (`Arc::ptr_eq`) children (duplicate
 ///   value-equal contributors with `!Arc::ptr_eq` incur a `cur.as_ref() == arc.as_ref()`
@@ -794,15 +1622,19 @@ impl ConstMethodIndex {
     /// `O(V + total_materialized_refs)` storage).
     #[must_use]
     pub fn build(pool: &ConstPool) -> Self {
-        let n = pool.consts.len();
+        let n = pool.len();
         let mut by_const: Vec<Option<Arc<[FuncId]>>> = vec![None; n];
         let mut done: Vec<bool> = vec![false; n];
         let mut has_unresolved = false;
 
-        for (i, c) in pool.consts.iter().enumerate() {
+        for i in 0..n {
+            let Some(c) = pool.get(ConstId::new(i as u32)) else {
+                done[i] = true;
+                continue;
+            };
             match c {
-                Const::MethodRef { func, .. } => {
-                    by_const[i] = Some(Arc::from([*func]));
+                ConstView::MethodRef { func, .. } => {
+                    by_const[i] = Some(Arc::from([func]));
                     done[i] = true;
                 }
                 _ if c.is_composite() => {
@@ -859,13 +1691,17 @@ impl ConstMethodIndex {
 
             while let Some((u, cursor)) = dfs_stack.last_mut() {
                 let u_idx = *u;
-                let c = &pool.consts[u_idx];
-                if *cursor < c.child_count() {
-                    let Some(child) = c.child_at(*cursor) else {
-                        *cursor += 1;
+                let child_count = pool
+                    .get(ConstId::new(u_idx as u32))
+                    .map_or(0, ConstView::child_count);
+                if *cursor < child_count {
+                    let child_opt = pool
+                        .get(ConstId::new(u_idx as u32))
+                        .and_then(|c| c.child_at(*cursor));
+                    *cursor += 1;
+                    let Some(child) = child_opt else {
                         continue;
                     };
-                    *cursor += 1;
                     let v = child.index();
                     if v >= n || done[v] {
                         continue;
@@ -892,12 +1728,14 @@ impl ConstMethodIndex {
                             scc_stack.pop();
                             on_stack[u_idx] = false;
                             let mut acc = RefAccumulator::default();
-                            pool.consts[u_idx].for_each_child(|child| {
-                                let v = child.index();
-                                if v < n && v != u_idx && done[v] {
-                                    acc.include(by_const[v].as_ref());
-                                }
-                            });
+                            if let Some(c) = pool.get(ConstId::new(u_idx as u32)) {
+                                c.for_each_child(|child| {
+                                    let v = child.index();
+                                    if v < n && v != u_idx && done[v] {
+                                        acc.include(by_const[v].as_ref());
+                                    }
+                                });
+                            }
                             by_const[u_idx] = acc.finish();
                             done[u_idx] = true;
                         } else {
@@ -911,12 +1749,14 @@ impl ConstMethodIndex {
                             }
                             let mut acc = RefAccumulator::default();
                             for &w in &scc_nodes {
-                                pool.consts[w].for_each_child(|child| {
-                                    let v = child.index();
-                                    if v < n && done[v] {
-                                        acc.include(by_const[v].as_ref());
-                                    }
-                                });
+                                if let Some(c) = pool.get(ConstId::new(w as u32)) {
+                                    c.for_each_child(|child| {
+                                        let v = child.index();
+                                        if v < n && done[v] {
+                                            acc.include(by_const[v].as_ref());
+                                        }
+                                    });
+                                }
                             }
                             let shared = acc.finish();
                             for &w in &scc_nodes {
@@ -941,9 +1781,9 @@ impl ConstMethodIndex {
         self.by_const.len()
     }
 
-    /// Return the unique [`FuncId`]s reachable via [`Const::MethodRef`] from
-    /// `id` sorted in ascending [`FuncId`] order (`&[]` when absent, empty, or
-    /// out of bounds).
+    /// Return the unique [`FuncId`]s reachable via [`ConstView::MethodRef`]
+    /// from `id` sorted in ascending [`FuncId`] order (`&[]` when absent,
+    /// empty, or out of bounds).
     #[must_use]
     #[inline]
     pub fn get(&self, id: ConstId) -> &[FuncId] {
@@ -962,7 +1802,7 @@ impl ConstMethodIndex {
         self.by_const.get(id.index()).and_then(Option::as_ref)
     }
 
-    /// Return `true` iff `id` reaches at least one [`Const::MethodRef`].
+    /// Return `true` iff `id` reaches at least one [`ConstView::MethodRef`].
     #[must_use]
     #[inline]
     pub fn contains_method_ref(&self, id: ConstId) -> bool {
@@ -975,21 +1815,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn const_pool_round_trip_and_intern() {
+    fn const_layout_bounds_view_owned_parity_and_round_trip() {
         assert!(
-            std::mem::size_of::<Const>() <= 48,
-            "Const size {} exceeded 48B",
+            std::mem::size_of::<PackedConst>() <= 16,
+            "PackedConst size {} exceeded 16B",
+            std::mem::size_of::<PackedConst>()
+        );
+        assert!(
+            std::mem::size_of::<ConstView<'static>>() <= 24,
+            "ConstView size {} exceeded 24B",
+            std::mem::size_of::<ConstView<'static>>()
+        );
+        assert!(
+            std::mem::size_of::<Const>() <= 32,
+            "Const size {} exceeded 32B",
             std::mem::size_of::<Const>()
         );
+
         let mut pool = ConstPool::new();
         let sym = Sym::new(0);
         let c_one = pool.intern(Const::number(1.0));
-        let c_null = pool.intern(Const::Null);
+        let c_null = pool.intern_view(ConstView::Null);
         let c_nested_arr = pool.push_array(vec![c_null]);
         let c_str = pool.intern(Const::String(sym));
-        let c_two = pool.intern(Const::number(2.0));
+        let c_two = pool.intern_view(ConstView::number(2.0));
         let c_false = pool.intern(Const::Bool(false));
-        let c_mref = pool.intern(Const::method_ref(FuncId::new(3)));
+        let c_mref = pool.intern_view(ConstView::method_ref(FuncId::new(3)));
 
         let values = [
             Const::Undefined,
@@ -1015,77 +1866,438 @@ mod tests {
                 tag: TypedArrayTag::I32,
                 items: vec![c_one],
             },
-            Const::ObjectLiteral {
-                keys: vec![c_str, c_two],
-                values: vec![c_false, c_mref],
-            },
+            Const::ObjectLiteral(vec![
+                ObjectEntry::new(c_str, c_false),
+                ObjectEntry::new(c_two, c_mref),
+            ]),
             Const::LiteralBufferRef(c_nested_arr),
             Const::method_ref_with_kind(FuncId::new(7), LitMethodKind::Getter),
         ];
         let ids: Vec<ConstId> = values.iter().cloned().map(|c| pool.push(c)).collect();
-        for (id, want) in ids.iter().zip(values.iter()) {
-            assert_eq!(pool.get(*id), Some(want));
+        for (idx, (id, want)) in ids.iter().zip(values.iter()).enumerate() {
+            let view = pool.get(*id).expect("pooled view");
+            assert_eq!(view, want.as_view());
+            assert_eq!(&view.to_owned_const(), want);
+            assert_eq!(view.is_composite(), want.is_composite());
+            assert_eq!(view.is_loadable_scalar(), want.is_loadable_scalar());
+            // Accessor (11), MethodAffiliate (12), BuiltinTypeIndex (13), composites (18..=21),
+            // and MethodRef (22) are NOT loadable scalars; all other 15 variants ARE loadable.
+            let expect_loadable = !matches!(idx, 11..=13 | 18..=22);
+            assert_eq!(view.is_loadable_scalar(), expect_loadable, "variant {idx}");
         }
         assert_eq!(pool.intern(Const::Null), c_null);
-        assert_eq!(pool.get(ids[6]).and_then(Const::as_f32), Some(-1.5));
-        assert_eq!(pool.get(ids[7]).and_then(Const::as_f64), Some(-0.0));
-        assert!(pool.get(ids[8]).and_then(Const::as_f64).unwrap().is_nan());
-        assert_eq!(pool.get(ids[9]).and_then(Const::as_i64), Some(-42));
-        assert_eq!(pool.get(ids[10]).and_then(Const::as_u64), Some(u64::MAX));
+        assert_eq!(pool.intern_view(ConstView::Null), c_null);
+
+        // Query parity across `ConstView` and `Const`.
+        assert_eq!(pool.get(ids[6]).and_then(ConstView::as_f32), Some(-1.5));
+        assert_eq!(values[6].as_f32(), Some(-1.5));
+        assert_eq!(
+            ConstView::float32(-1.5).to_owned_const(),
+            Const::float32(-1.5)
+        );
+        assert_eq!(pool.get(ids[7]).and_then(ConstView::as_f64), Some(-0.0));
+        assert_eq!(values[7].as_f64(), Some(-0.0));
+        assert!(
+            pool.get(ids[8])
+                .and_then(ConstView::as_f64)
+                .unwrap()
+                .is_nan()
+        );
+        assert!(values[8].as_f64().unwrap().is_nan());
+        assert_eq!(pool.get(ids[9]).and_then(ConstView::as_i64), Some(-42));
+        assert_eq!(values[9].as_i64(), Some(-42));
+        assert_eq!(
+            pool.get(ids[10]).and_then(ConstView::as_u64),
+            Some(u64::MAX)
+        );
+        assert_eq!(values[10].as_u64(), Some(u64::MAX));
+        assert_eq!(
+            ConstView::method_ref_with_kind(FuncId::new(7), LitMethodKind::Getter).to_owned_const(),
+            values[22]
+        );
         assert_eq!(pool.get(ConstId::new(999)), None);
     }
 
     #[test]
-    fn const_pool_push_preserves_first_id_drop_index_lookup_and_no_key_cloning() {
+    fn packed_storage_zero_dup_arena_growth_rehash_drop_index_and_empty_composites() {
         let mut pool = ConstPool::new();
         assert!(pool.has_index());
+        assert_eq!(pool.list_arena_len(), 0);
+        assert_eq!(pool.property_arena_len(), 0);
 
-        // `push` with a heap-backed `ArrayLiteral` must keep its original `Vec` buffer
-        // in `pool.consts` without cloning a second `Vec` into the hash index.
-        let items = vec![ConstId::new(0), ConstId::new(1), ConstId::new(2)];
-        let items_ptr = items.as_ptr();
-        let arr_first = pool.push(Const::ArrayLiteral(items));
-        let Some(Const::ArrayLiteral(stored)) = pool.get(arr_first) else {
-            panic!("expected ArrayLiteral");
-        };
+        let k0 = pool.intern(Const::Int32(10));
+        let k1 = pool.intern(Const::Int32(20));
+        let v0 = pool.intern(Const::Bool(true));
+        let v1 = pool.intern(Const::Bool(false));
+        assert_eq!(pool.list_arena_len(), 0);
+        assert_eq!(pool.property_arena_len(), 0);
+
+        // 1. Mixed owned/view/slice `intern` causes zero duplicate arena growth!
+        let arr_slice = [k0, k1, v0];
+        let arr_id = pool.intern_array(arr_slice.as_slice());
+        assert_eq!(pool.list_arena_len(), 3);
+        assert_eq!(pool.intern_array(vec![k0, k1, v0]), arr_id);
+        assert_eq!(pool.try_intern_array(arr_slice).unwrap(), arr_id);
         assert_eq!(
-            stored.as_ptr(),
-            items_ptr,
-            "push must move Const into Vec without reallocating or cloning"
+            pool.intern_view(ConstView::ArrayLiteral(&arr_slice)),
+            arr_id
+        );
+        assert_eq!(pool.intern(Const::ArrayLiteral(arr_slice.to_vec())), arr_id);
+        assert_eq!(pool.list_arena_len(), 3);
+
+        let ta_id = pool.intern_typed_array(TypedArrayTag::U32, arr_slice.as_slice());
+        assert_ne!(ta_id, arr_id);
+        assert_eq!(pool.list_arena_len(), 6);
+        assert_eq!(
+            pool.try_intern_typed_array(TypedArrayTag::U32, vec![k0, k1, v0])
+                .unwrap(),
+            ta_id
+        );
+        assert_eq!(pool.list_arena_len(), 6);
+
+        let props = [ObjectEntry::new(k0, v0), ObjectEntry::new(k1, v1)];
+        let props_vec = vec![ObjectEntry::new(k0, v0), ObjectEntry::new(k1, v1)];
+        let obj_id = pool.intern_object(props.as_slice());
+        assert_eq!(pool.property_arena_len(), 2);
+        assert_eq!(pool.intern_object(props_vec), obj_id);
+        assert_eq!(pool.try_intern_object(props).unwrap(), obj_id);
+        assert_eq!(pool.intern(Const::ObjectLiteral(props.to_vec())), obj_id);
+        assert_eq!(pool.property_arena_len(), 2);
+
+        // 2. Duplicate `push` appends a distinct ID while keeping `arr_id` / `obj_id` canonical!
+        let arr_dup = pool.try_push_array(arr_slice.as_slice()).unwrap();
+        let obj_dup = pool.try_push_object(props.as_slice()).unwrap();
+        assert_ne!(arr_id, arr_dup);
+        assert_ne!(obj_id, obj_dup);
+        assert_eq!(pool.list_arena_len(), 9);
+        assert_eq!(pool.property_arena_len(), 4);
+        assert_eq!(
+            pool.lookup_view(ConstView::ArrayLiteral(&arr_slice)),
+            Some(arr_id)
+        );
+        assert_eq!(
+            pool.lookup(&Const::ObjectLiteral(props.to_vec())),
+            Some(obj_id)
         );
 
-        // Duplicate `push` appends a distinct ID while keeping `arr_first` canonical!
-        let arr_dup = pool.push(Const::ArrayLiteral(vec![
-            ConstId::new(0),
-            ConstId::new(1),
-            ConstId::new(2),
-        ]));
-        assert_ne!(arr_first, arr_dup);
-        let probe = Const::ArrayLiteral(vec![ConstId::new(0), ConstId::new(1), ConstId::new(2)]);
-        assert_eq!(pool.lookup(&probe), Some(arr_first));
-        assert_eq!(pool.intern(probe.clone()), arr_first);
+        // 3. Empty composites (`vec![]`, `&[]`, `[]`) & `PartialEq` across distinct arena offsets.
+        let empty_arr_a = pool.push_array(vec![]);
+        let empty_obj_a = pool.push_object(vec![]);
+        let empty_ta_a = pool.push_typed_array(TypedArrayTag::I8, []);
+        assert_eq!(pool.get(empty_arr_a), Some(ConstView::ArrayLiteral(&[])));
+        assert_eq!(pool.get(empty_obj_a), Some(ConstView::ObjectLiteral(&[])));
+        assert_eq!(
+            pool.get(empty_ta_a),
+            Some(ConstView::TypedArrayLiteral {
+                tag: TypedArrayTag::I8,
+                items: &[],
+            })
+        );
+        let empty_cids: &[ConstId] = &[];
+        let empty_entries: &[ObjectEntry] = &[];
+        assert_eq!(pool.intern_array(empty_cids), empty_arr_a);
+        assert_eq!(pool.intern_object(empty_entries), empty_obj_a);
 
-        // `drop_index` preserves `PartialEq`, `lookup`, and `or_insert` first-ID parity on rebuild.
+        // Build a second pool where empty composites are pushed before non-empty ones
+        // (`start == 0` vs `start == 9`) and then compare two pools with equal entry sequence
+        // where one had `drop_index` + Debug formatting exercised.
+        let mut p_left = ConstPool::new();
+        let mut p_right = ConstPool::new();
+        let l0 = p_left.push_array(vec![]);
+        let _ = p_left.push_array([ConstId::new(0)]);
+        let _ = p_right.push_array(vec![]);
+        let _ = p_right.push_array([ConstId::new(0)]);
+        assert_eq!(p_left, p_right);
+        assert!(format!("{p_left:?}").contains("ArrayLiteral([])"));
+        assert_eq!(p_left.intern_array([]), l0);
+
+        // 4. `drop_index` preserves `PartialEq`, `lookup`, `lookup_view`, and earliest-ID parity on rebuild.
         let before_drop = pool.clone();
         pool.drop_index();
         assert!(!pool.has_index());
         assert_eq!(pool, before_drop);
-        assert_eq!(pool.lookup(&probe), Some(arr_first));
+        assert_eq!(
+            pool.lookup_view(ConstView::ArrayLiteral(&arr_slice)),
+            Some(arr_id)
+        );
+        assert_eq!(
+            pool.lookup_view(ConstView::ObjectLiteral(&props)),
+            Some(obj_id)
+        );
         assert_eq!(pool.lookup(&Const::Undefined), None);
         assert!(!pool.has_index(), "lookup(&self) must not rebuild index");
 
         let c_undef = pool.try_intern(Const::Undefined).unwrap();
         assert!(pool.has_index());
-        assert_eq!(pool.intern(probe), arr_first);
+        assert_eq!(pool.intern_array(arr_slice), arr_id);
+        assert_eq!(pool.intern_object(props), obj_id);
         assert_eq!(pool.lookup(&Const::Undefined), Some(c_undef));
 
+        // 5. Forced `HashTable` rehash across > 256 distinct composites (arrays, typed arrays, objects).
+        let mut comp_ids = Vec::with_capacity(320);
+        for i in 0..320u32 {
+            let s = pool.intern(Const::Int32(10_000 + i));
+            let cid = match i % 3 {
+                0 => pool.intern_array([k0, s]),
+                1 => pool.intern_typed_array(TypedArrayTag::I32, [s, k1]),
+                _ => pool.intern_object([ObjectEntry::new(s, v0), ObjectEntry::new(k1, s)]),
+            };
+            comp_ids.push((i, s, cid));
+        }
+        let lists_after = pool.list_arena_len();
+        let props_after = pool.property_arena_len();
+        for &(i, s, expected_cid) in &comp_ids {
+            let found = match i % 3 {
+                0 => pool.intern_array([k0, s]),
+                1 => pool.intern_typed_array(TypedArrayTag::I32, [s, k1]),
+                _ => pool.intern_object([ObjectEntry::new(s, v0), ObjectEntry::new(k1, s)]),
+            };
+            assert_eq!(found, expected_cid);
+        }
+        assert_eq!(pool.list_arena_len(), lists_after);
+        assert_eq!(pool.property_arena_len(), props_after);
+    }
+
+    #[test]
+    fn overflow_atomicity_and_probe_before_append_at_capacity() {
+        let mut pool = ConstPool::new();
+        let c0 = pool.intern(Const::Int32(1));
+        let c1 = pool.intern(Const::Int32(2));
+        let arr = pool.intern_array([c0, c1]);
+        let obj = pool.intern_object([ObjectEntry::new(c0, c1)]);
+
+        let snap_len = pool.len(); // 4
+        let snap_lists = pool.list_arena_len(); // 2
+        let snap_props = pool.property_arena_len(); // 1
+
+        // 1. Entry-count limit (`max_entries == snap_len`):
+        //    - `try_intern_view` on existing scalar/array/object MUST succeed in O(1) with zero writes!
+        //    - `try_intern_view` / `try_push_view` on any new entry MUST return `Err(ConstPoolOverflow)` atomically!
+        let cap_entries = PoolLimits {
+            max_entries: snap_len,
+            ..PoolLimits::DEFAULT
+        };
         assert_eq!(
-            check_const_capacity((u32::MAX as usize) - 1),
-            Ok(u32::MAX - 1)
+            pool.try_intern_view_with_limits(ConstView::Int32(1), cap_entries),
+            Ok(c0)
         );
         assert_eq!(
-            check_const_capacity(u32::MAX as usize),
+            pool.try_intern_view_with_limits(ConstView::ArrayLiteral(&[c0, c1]), cap_entries),
+            Ok(arr)
+        );
+        assert_eq!(
+            pool.try_intern_view_with_limits(
+                ConstView::ObjectLiteral(&[ObjectEntry::new(c0, c1)]),
+                cap_entries,
+            ),
+            Ok(obj)
+        );
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::Int32(99), cap_entries),
             Err(ConstPoolOverflow)
+        );
+        assert_eq!(
+            pool.try_push_view_with_limits(ConstView::ArrayLiteral(&[c0, c1]), cap_entries),
+            Err(ConstPoolOverflow)
+        );
+        assert_eq!(pool.len(), snap_len);
+        assert_eq!(pool.list_arena_len(), snap_lists);
+        assert_eq!(pool.property_arena_len(), snap_props);
+        assert_eq!(pool.lookup_view(ConstView::Int32(99)), None);
+
+        // 2. Child-slice length limit (`max_child_len == 1`):
+        let cap_child = PoolLimits {
+            max_child_len: 1,
+            ..PoolLimits::DEFAULT
+        };
+        let new_arr = [c1, c0];
+        let new_props = [ObjectEntry::new(c1, c0), ObjectEntry::new(c0, c1)];
+        assert_eq!(
+            pool.try_push_view_with_limits(ConstView::ArrayLiteral(&new_arr), cap_child),
+            Err(ConstPoolOverflow)
+        );
+        assert_eq!(
+            pool.try_intern_view_with_limits(
+                ConstView::TypedArrayLiteral {
+                    tag: TypedArrayTag::U8,
+                    items: &new_arr,
+                },
+                cap_child,
+            ),
+            Err(ConstPoolOverflow)
+        );
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::ObjectLiteral(&new_props), cap_child),
+            Err(ConstPoolOverflow)
+        );
+        assert_eq!(pool.len(), snap_len);
+        assert_eq!(pool.list_arena_len(), snap_lists);
+        assert_eq!(pool.property_arena_len(), snap_props);
+        assert_eq!(pool.lookup_view(ConstView::ArrayLiteral(&new_arr)), None);
+        assert_eq!(pool.lookup_view(ConstView::ObjectLiteral(&new_props)), None);
+
+        // 3. List-arena & property-arena capacity limits (`max_list_arena == 3`, `max_prop_arena == 2`):
+        let cap_arenas = PoolLimits {
+            max_list_arena: snap_lists + 1,
+            max_prop_arena: snap_props + 1,
+            ..PoolLimits::DEFAULT
+        };
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::ArrayLiteral(&[c0, c1]), cap_arenas),
+            Ok(arr)
+        );
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::ArrayLiteral(&new_arr), cap_arenas),
+            Err(ConstPoolOverflow)
+        );
+        assert_eq!(
+            pool.try_push_view_with_limits(ConstView::ObjectLiteral(&new_props), cap_arenas),
+            Err(ConstPoolOverflow)
+        );
+        assert_eq!(pool.len(), snap_len);
+        assert_eq!(pool.list_arena_len(), snap_lists);
+        assert_eq!(pool.property_arena_len(), snap_props);
+        assert_eq!(pool.lookup_view(ConstView::ArrayLiteral(&new_arr)), None);
+        assert_eq!(pool.lookup_view(ConstView::ObjectLiteral(&new_props)), None);
+
+        // 4. Post-`drop_index()` atomic rejection vs. at-capacity duplicate `try_intern_view` rebuild:
+        pool.drop_index();
+        assert!(!pool.has_index());
+        assert_eq!(
+            pool.try_push_view_with_limits(ConstView::Int32(99), cap_entries),
+            Err(ConstPoolOverflow)
+        );
+        assert!(
+            !pool.has_index(),
+            "rejected try_push_view must leave dropped index None"
+        );
+        assert_eq!(
+            pool.try_push_view_with_limits(ConstView::ArrayLiteral(&new_arr), cap_arenas),
+            Err(ConstPoolOverflow)
+        );
+        assert!(!pool.has_index());
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::Int32(99), cap_entries),
+            Err(ConstPoolOverflow)
+        );
+        assert!(
+            !pool.has_index(),
+            "rejected try_intern_view must leave dropped index None"
+        );
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::ObjectLiteral(&new_props), cap_arenas),
+            Err(ConstPoolOverflow)
+        );
+        assert!(!pool.has_index());
+        assert_eq!(pool.len(), snap_len);
+        assert_eq!(pool.list_arena_len(), snap_lists);
+        assert_eq!(pool.property_arena_len(), snap_props);
+        assert_eq!(pool.lookup_view(ConstView::Int32(99)), None);
+        assert_eq!(pool.lookup_view(ConstView::ArrayLiteral(&new_arr)), None);
+        assert_eq!(pool.lookup_view(ConstView::ObjectLiteral(&new_props)), None);
+
+        // Duplicate `try_intern_view` after `drop_index()` at full capacity MUST rebuild
+        // and publish `self.index` while returning the existing `ConstId` with zero arena growth!
+        let full_cap = PoolLimits {
+            max_entries: snap_len,
+            max_child_len: 2,
+            max_list_arena: snap_lists,
+            max_prop_arena: snap_props,
+        };
+        assert_eq!(
+            pool.try_intern_view_with_limits(ConstView::ArrayLiteral(&[c0, c1]), full_cap),
+            Ok(arr)
+        );
+        assert!(pool.has_index());
+        assert_eq!(pool.len(), snap_len);
+        assert_eq!(pool.list_arena_len(), snap_lists);
+        assert_eq!(pool.property_arena_len(), snap_props);
+
+        // And a valid insertion after `drop_index()` within capacity rebuilds `self.index` and appends cleanly.
+        pool.drop_index();
+        assert!(!pool.has_index());
+        let c99 = pool
+            .try_intern_view_with_limits(ConstView::Int32(99), PoolLimits::DEFAULT)
+            .unwrap();
+        assert!(pool.has_index());
+        assert_eq!(pool.len(), snap_len + 1);
+        assert_eq!(pool.lookup_view(ConstView::Int32(99)), Some(c99));
+    }
+
+    #[test]
+    fn object_literal_keys_before_values_canonical_order() {
+        let mut pool = ConstPool::new();
+        let mk0 = pool.push(Const::method_ref_with_kind(
+            FuncId::new(10),
+            LitMethodKind::Getter,
+        ));
+        let mv0 = pool.push(Const::method_ref_with_kind(
+            FuncId::new(20),
+            LitMethodKind::Method,
+        ));
+        let mk1 = pool.push(Const::method_ref_with_kind(
+            FuncId::new(30),
+            LitMethodKind::Setter,
+        ));
+        let mv1 = pool.push(Const::method_ref_with_kind(
+            FuncId::new(40),
+            LitMethodKind::GeneratorMethod,
+        ));
+
+        let entries = [ObjectEntry::new(mk0, mv0), ObjectEntry::new(mk1, mv1)];
+        let owned = Const::ObjectLiteral(entries.to_vec());
+        let obj = pool.push_object(entries);
+
+        // 1. Direct child traversal on owned `Const`, borrowed `ConstView`, and `ConstPool`:
+        //    MUST be `[k0, k1, v0, v1]`, never interleaved `[k0, v0, k1, v1]`!
+        let want_children = vec![mk0, mk1, mv0, mv1];
+        let mut owned_children = Vec::new();
+        owned.for_each_child(|c| owned_children.push(c));
+        assert_eq!(owned_children, want_children);
+
+        let mut view_children = Vec::new();
+        pool.get(obj)
+            .unwrap()
+            .for_each_child(|c| view_children.push(c));
+        assert_eq!(view_children, want_children);
+
+        let mut pool_children = Vec::new();
+        pool.for_each_child(obj, |c| pool_children.push(c));
+        assert_eq!(pool_children, want_children);
+
+        // 2. `visit_method_refs` & `collect_method_refs` MUST encounter `[10, 30, 20, 40]`!
+        let mut visited = Vec::new();
+        pool.visit_method_refs(obj, |f, k| visited.push((f, k)));
+        assert_eq!(
+            visited,
+            vec![
+                (FuncId::new(10), LitMethodKind::Getter),
+                (FuncId::new(30), LitMethodKind::Setter),
+                (FuncId::new(20), LitMethodKind::Method),
+                (FuncId::new(40), LitMethodKind::GeneratorMethod),
+            ]
+        );
+        let mut collected = Vec::new();
+        pool.collect_method_refs(obj, &mut collected);
+        assert_eq!(
+            collected,
+            vec![
+                FuncId::new(10),
+                FuncId::new(30),
+                FuncId::new(20),
+                FuncId::new(40),
+            ]
+        );
+
+        let idx = ConstMethodIndex::build(&pool);
+        assert_eq!(
+            idx.get(obj),
+            &[
+                FuncId::new(10),
+                FuncId::new(20),
+                FuncId::new(30),
+                FuncId::new(40),
+            ]
         );
     }
 
@@ -1120,13 +2332,10 @@ mod tests {
             let wrapped = match i % 4 {
                 0 => mref,
                 1 => pool.push(Const::LiteralBufferRef(mref)),
-                2 => pool.push(Const::TypedArrayLiteral {
-                    tag: TypedArrayTag::U32,
-                    items: vec![scalar, mref],
-                }),
+                2 => pool.push_typed_array(TypedArrayTag::U32, [scalar, mref]),
                 _ => {
                     let key_id = pool.intern(Const::Int32(i));
-                    pool.push_object(vec![key_id], vec![mref])
+                    pool.push_object([ObjectEntry::new(key_id, mref)])
                 }
             };
             arr_items.push(wrapped);
@@ -1200,14 +2409,14 @@ mod tests {
         assert_eq!(diamond_funcs, vec![FuncId::new(42)]);
         assert!(pool.contains_method_ref(layer));
 
-        // 2. Self-cycle, 3-cycle, and forward ConstId edges.
+        // 2. Self-cycle, 3-cycle (including forward ObjectLiteral), and forward ConstId edges.
         let mut cyc_pool = ConstPool::new();
         // c0: self-cycle with no MethodRef -> empty!
         let c0 = cyc_pool.push(Const::LiteralBufferRef(ConstId::new(0)));
-        // c1 -> [c2, c4(forward)], c2 -> c3, c3 -> [c1, c5(forward)] (3-cycle)
+        // c1 -> [c2, c4(forward)], c2 -> c3, c3 -> ObjectLiteral[(c1, c5(forward))] (3-cycle)
         let c1 = cyc_pool.push_array(vec![ConstId::new(2), ConstId::new(4), ConstId::new(8888)]);
         let c2 = cyc_pool.push(Const::LiteralBufferRef(ConstId::new(3)));
-        let c3 = cyc_pool.push_array(vec![ConstId::new(1), ConstId::new(5)]);
+        let c3 = cyc_pool.push_object([ObjectEntry::new(ConstId::new(1), ConstId::new(5))]);
         let c4 = cyc_pool.push(Const::method_ref(FuncId::new(9)));
         let c5 = cyc_pool.push(Const::method_ref(FuncId::new(3)));
         let c6 = cyc_pool.push(Const::LiteralBufferRef(c1));

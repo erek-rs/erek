@@ -19,7 +19,7 @@ use erek_analysis::dataflow::{
 };
 use erek_analysis::lifecycle::plan_module_init_entries;
 use erek_analysis::module_link::{ModuleLinkTable, merge_ir_modules, merge_ir_modules_owned};
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ObjectEntry};
 use erek_ir::frame::FrameAbi;
 use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ValueId};
@@ -3112,10 +3112,7 @@ fn cross_dialect_call_static_and_ets_call_by_name_bind_dynamic_frame_slots_in_al
         func: dyn_method_fn,
         kind: LitMethodKind::Method,
     });
-    let shape_cid = m.consts.push(Const::ObjectLiteral {
-        keys: vec![k_cid],
-        values: vec![v_cid],
-    });
+    let shape_cid = m.consts.push_object([ObjectEntry::new(k_cid, v_cid)]);
     let (site_dyn_lit, lit_val) = emit_typed(
         &mut m,
         b_mklit,

@@ -15,7 +15,7 @@ use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
 use erek_analysis::dataflow::{FuncBitSet, StaticLexEnvIndex};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::query::peel_movs;
-use erek_ir::{CallKind, ClassId, Const, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
+use erek_ir::{CallKind, ClassId, ConstView, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
 /// Scoped class property key `(record_class_id, enclosing_define_class_site, prop_sym)`.
 pub type ScopedPropKey = (ClassId, Option<InstId>, Sym);
@@ -683,20 +683,20 @@ impl ReactiveTaintIndex {
                     }
                     seen_cids.push(mcid);
                     match module.consts.get(mcid) {
-                        Some(Const::LiteralBufferRef(inner)) => member_cids.push(*inner),
-                        Some(Const::ArrayLiteral(items)) => {
+                        Some(ConstView::LiteralBufferRef(inner)) => member_cids.push(inner),
+                        Some(ConstView::ArrayLiteral(items)) => {
                             let mut idx = 0usize;
                             while idx + 1 < items.len() {
                                 if let (
-                                    Some(Const::String(_)),
-                                    Some(Const::MethodRef { func: mfid, .. }),
+                                    Some(ConstView::String(_)),
+                                    Some(ConstView::MethodRef { func: mfid, .. }),
                                 ) = (
                                     module.consts.get(items[idx]),
                                     module.consts.get(items[idx + 1]),
                                 ) {
                                     if mfid.index() < func_class_sites.len() {
                                         func_class_sites[mfid.index()] = Some(def_iid);
-                                        closure_work.push_back(*mfid);
+                                        closure_work.push_back(mfid);
                                     }
                                     idx += 2;
                                 } else {

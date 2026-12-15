@@ -676,9 +676,9 @@ fn consumed_functions_const_shapes() {
     // Bare MethodRef members constant (383-385).
     let cid_a = m.consts.push(Const::method_ref(m_a));
     // Flat ObjectLiteral members (393-394 via the const walker).
-    let cid_b = m.consts.push_object(vec![ckey], vec![cmb]);
+    let cid_b = m.consts.push_object([erek_ir::ObjectEntry::new(ckey, cmb)]);
     // ObjectLiteral NESTED in an ArrayLiteral (410-413).
-    let nested_obj = m.consts.push_object(vec![ckey], vec![cmc]);
+    let nested_obj = m.consts.push_object([erek_ir::ObjectEntry::new(ckey, cmc)]);
     let cid_c = m.consts.push_array(vec![nested_obj]);
     for (ctor, members) in [(ctor_a, cid_a), (ctor_b, cid_b), (ctor_c, cid_c)] {
         emit_val(
@@ -940,7 +940,10 @@ fn p3_dec1_shared_diamond_const_dag_depth_48_method_refs_memoized_o_const_pool()
     let k1 = m.consts.intern(Const::String(k1_sym));
     let mr0 = m.consts.intern(Const::method_ref(leaf_m0));
     let mr1 = m.consts.intern(Const::method_ref(leaf_m1));
-    let mut cur = m.consts.push_object(vec![k0, k1], vec![mr0, mr1]);
+    let mut cur = m.consts.push_object([
+        erek_ir::ObjectEntry::new(k0, mr0),
+        erek_ir::ObjectEntry::new(k1, mr1),
+    ]);
     let base_dag = cur;
 
     for depth in 0..48 {
@@ -950,7 +953,10 @@ fn p3_dec1_shared_diamond_const_dag_depth_48_method_refs_memoized_o_const_pool()
                 tag: TypedArrayTag::I32,
                 items: vec![cur, cur],
             }),
-            2 => m.consts.push_object(vec![k0, k1], vec![cur, cur]),
+            2 => m.consts.push_object([
+                erek_ir::ObjectEntry::new(k0, cur),
+                erek_ir::ObjectEntry::new(k1, cur),
+            ]),
             _ => {
                 let pair = m.consts.push_array(vec![cur, cur]);
                 m.consts.push(Const::LiteralBufferRef(pair))

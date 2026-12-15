@@ -647,7 +647,7 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
         let s_c_start = mc.sym.intern("start");
         let s_c_sink = mc.sym.intern("sink_clone_count_start");
         let c_c0 = mc.consts.push(Const::Int32(0));
-        let c_shape = mc.consts.push_object(Vec::new(), Vec::new());
+        let c_shape = mc.consts.push_object([]);
 
         let (f_cctor, b_cc) = add_fn_in(&mut mc, cid_c, "AlbumClone", FunctionKind::Constructor, 4);
         let p_cc_this = mc.functions[f_cctor.index()].params[2];
@@ -941,7 +941,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
     let c_ok = m.consts.push(Const::String(s_ok));
     let c_zero = m.consts.push(Const::Int32(0));
     let c_five = m.consts.push(Const::Int32(5));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     // `globalThis[DYN_KEY] = "ok"` -> `has_dyn_global_store == true`.
@@ -1294,7 +1294,7 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
         let s_nan_sh = m_sh.sym.intern("NaN");
         let s_taint_nan = m_sh.sym.intern("TAINT_CUSTOM_NAN");
         let s_sink_sh = m_sh.sym.intern("sink_shadowed_nan");
-        let c_sh_shape = m_sh.consts.push_object(Vec::new(), Vec::new());
+        let c_sh_shape = m_sh.consts.push_object([]);
         let c_sh_ok = m_sh.consts.push(Const::Int32(1));
 
         let (_, b_sh) = add_fn_in(&mut m_sh, cid_sh, "func_main_0", FunctionKind::Function, 3);

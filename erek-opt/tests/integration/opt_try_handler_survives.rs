@@ -137,7 +137,7 @@ fn optimize_preserves_catch_handler_and_try_region() {
     assert!(
         handler_block.insts.iter().any(|&id| matches!(
             &module.insts[id.index()].op,
-            Op::LoadConst(cid) if module.consts.get(*cid).and_then(erek_ir::Const::as_f64)
+            Op::LoadConst(cid) if module.consts.get(*cid).and_then(erek_ir::ConstView::as_f64)
                 == Some(HANDLER_SENTINEL as f64)
         )),
         "handler sentinel instruction must survive: {:?}",

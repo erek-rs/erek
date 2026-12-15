@@ -26,7 +26,7 @@ use erek_ir::op::{EtsAsyncKind, LexEnvKind, MemberAttrs, ModuleVarKind, SuperKey
 use erek_ir::query::peel_closure_func;
 use erek_ir::ty::{StaticTy, Ty};
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, ConstId, FieldId, FuncId, FunctionData, FunctionKind,
+    BlockId, CallKind, ClassId, ConstId, ConstView, FieldId, FuncId, FunctionData, FunctionKind,
     InstId, Modifiers, Module, Op, SourceLang, Sym, ValueDef, ValueId,
 };
 
@@ -336,20 +336,22 @@ impl<'m> ClassHierarchyIndex<'m> {
                             }
                         }
                         Op::AllocObject { shape } => {
-                            if let Some(Const::ObjectLiteral { keys, values }) =
+                            if let Some(ConstView::ObjectLiteral(entries)) =
                                 module.consts.get(*shape)
                             {
-                                for (&k_cid, &v_cid) in keys.iter().zip(values.iter()) {
+                                for entry in entries {
                                     if let (
-                                        Some(Const::String(k_sym)),
-                                        Some(Const::MethodRef { func: mfid, .. }),
-                                    ) = (module.consts.get(k_cid), module.consts.get(v_cid))
-                                    {
+                                        Some(ConstView::String(k_sym)),
+                                        Some(ConstView::MethodRef { func: mfid, .. }),
+                                    ) = (
+                                        module.consts.get(entry.key),
+                                        module.consts.get(entry.value),
+                                    ) {
                                         obj_lits
-                                            .entry((iid, *k_sym))
+                                            .entry((iid, k_sym))
                                             .or_default()
                                             .methods
-                                            .push(*mfid);
+                                            .push(mfid);
                                     }
                                 }
                             }
@@ -1450,9 +1452,11 @@ impl<'m> ClassHierarchyIndex<'m> {
                         add_static_ty_fallback = true;
                     }
                     ValueDef::Const(c) => {
-                        if let Some(Const::MethodRef { func: f, .. }) = self.module.consts.get(c) {
+                        if let Some(ConstView::MethodRef { func: f, .. }) =
+                            self.module.consts.get(c)
+                        {
                             let fr = &mut frames[top_idx];
-                            insert_prov_checked(&mut fr.out, Prov::Callable(*f), &mut fr.truncated);
+                            insert_prov_checked(&mut fr.out, Prov::Callable(f), &mut fr.truncated);
                         } else {
                             add_static_ty_fallback = true;
                         }
@@ -1472,13 +1476,13 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 );
                             }
                             Op::LoadConst(c) => {
-                                if let Some(Const::MethodRef { func: f, .. }) =
+                                if let Some(ConstView::MethodRef { func: f, .. }) =
                                     self.module.consts.get(*c)
                                 {
                                     let fr = &mut frames[top_idx];
                                     insert_prov_checked(
                                         &mut fr.out,
-                                        Prov::Callable(*f),
+                                        Prov::Callable(f),
                                         &mut fr.truncated,
                                     );
                                 } else {
@@ -3659,10 +3663,10 @@ fn is_concrete_instantiable_static_class(module: &Module, cid: ClassId) -> bool 
 
 fn is_static_null_val(module: &Module, val: ValueId) -> bool {
     match module.value(val).map(|v| v.def) {
-        Some(ValueDef::Const(cid)) => matches!(module.consts.get(cid), Some(Const::Null)),
+        Some(ValueDef::Const(cid)) => matches!(module.consts.get(cid), Some(ConstView::Null)),
         Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
             Some(Op::EtsNullValue) => true,
-            Some(Op::LoadConst(cid)) => matches!(module.consts.get(*cid), Some(Const::Null)),
+            Some(Op::LoadConst(cid)) => matches!(module.consts.get(*cid), Some(ConstView::Null)),
             _ => false,
         },
         _ => false,
@@ -4530,26 +4534,26 @@ fn index_class_def(
     let mut instance_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut static_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
 
-    if let Some(Const::ArrayLiteral(items)) = module.consts.get(members) {
+    if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(members) {
         let tail_count = items
             .last()
             .and_then(|&tail_cid| match module.consts.get(tail_cid) {
-                Some(Const::Int8(v)) => Some(*v as usize),
-                Some(Const::Int32(v)) => ((*v as i32) >= 0).then_some(*v as usize),
-                Some(Const::Number(bits)) => {
-                    let v = f64::from_bits(*bits);
+                Some(ConstView::Int8(v)) => Some(v as usize),
+                Some(ConstView::Int32(v)) => ((v as i32) >= 0).then_some(v as usize),
+                Some(ConstView::Number(bits)) => {
+                    let v = f64::from_bits(bits);
                     (v.is_finite() && v >= 0.0).then_some(v as usize)
                 }
-                Some(Const::Int64(v)) => (*v >= 0).then_some(*v as usize),
-                Some(Const::UInt64(v)) => usize::try_from(*v).ok(),
+                Some(ConstView::Int64(v)) => (v >= 0).then_some(v as usize),
+                Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
                 _ => None,
             });
         let mut idx = 0usize;
         let mut pair_idx = 0usize;
         while idx + 1 < items.len() {
             if let (
-                Some(Const::String(name_sym)),
-                Some(Const::MethodRef {
+                Some(ConstView::String(name_sym)),
+                Some(ConstView::MethodRef {
                     func: mfid,
                     kind: lit_kind,
                 }),
@@ -4560,7 +4564,7 @@ fn index_class_def(
                 let fallback_kind = || match lit_kind {
                     erek_ir::LitMethodKind::Getter => Some(FunctionKind::Getter),
                     erek_ir::LitMethodKind::Setter => Some(FunctionKind::Setter),
-                    _ => module.func(*mfid).map(|f| f.kind),
+                    _ => module.func(mfid).map(|f| f.kind),
                 };
                 let (is_static, kind_opt) = if let Some(attr) = member_attrs.get(pair_idx) {
                     (attr.is_static, Some(attr.kind))
@@ -4577,8 +4581,8 @@ fn index_class_def(
                 if is_sendable && let Some(slot) = enclosing_sendable_class.get_mut(mfid.index()) {
                     *slot = Some(cid);
                 }
-                capture_sites.push((def_iid, *mfid));
-                push_unique_func(parent_children, *mfid);
+                capture_sites.push((def_iid, mfid));
+                push_unique_func(parent_children, mfid);
 
                 match kind_opt {
                     Some(FunctionKind::Setter) => {
@@ -4587,7 +4591,7 @@ fn index_class_def(
                         } else {
                             &mut instance_setters
                         };
-                        map.entry(*name_sym).or_default().push(*mfid);
+                        map.entry(name_sym).or_default().push(mfid);
                     }
                     Some(FunctionKind::Getter) => {
                         let map = if is_static {
@@ -4595,7 +4599,7 @@ fn index_class_def(
                         } else {
                             &mut instance_getters
                         };
-                        map.entry(*name_sym).or_default().push(*mfid);
+                        map.entry(name_sym).or_default().push(mfid);
                     }
                     _ => {
                         let map = if is_static {
@@ -4603,24 +4607,25 @@ fn index_class_def(
                         } else {
                             &mut instance_methods
                         };
-                        map.entry(*name_sym).or_default().push(*mfid);
+                        map.entry(name_sym).or_default().push(mfid);
                     }
                 }
                 pair_idx += 1;
                 idx += 2;
             } else {
-                if let Some(Const::MethodRef { func: mfid, .. }) = module.consts.get(items[idx]) {
-                    capture_sites.push((def_iid, *mfid));
-                    push_unique_func(parent_children, *mfid);
+                if let Some(ConstView::MethodRef { func: mfid, .. }) = module.consts.get(items[idx])
+                {
+                    capture_sites.push((def_iid, mfid));
+                    push_unique_func(parent_children, mfid);
                 }
                 idx += 1;
             }
         }
         if idx < items.len()
-            && let Some(Const::MethodRef { func: mfid, .. }) = module.consts.get(items[idx])
+            && let Some(ConstView::MethodRef { func: mfid, .. }) = module.consts.get(items[idx])
         {
-            capture_sites.push((def_iid, *mfid));
-            push_unique_func(parent_children, *mfid);
+            capture_sites.push((def_iid, mfid));
+            push_unique_func(parent_children, mfid);
         }
     }
 

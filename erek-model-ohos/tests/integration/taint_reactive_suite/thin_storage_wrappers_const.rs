@@ -355,7 +355,7 @@ fn thin_storage_util_wrappers_specialize_constant_keys_without_ctx_cascade() {
     let c_missing_k = m.consts.push(Const::String(s_missing_key));
     let c_el1 = m.consts.push(Const::String(s_el1));
     let c_el2 = m.consts.push(Const::String(s_el2));
-    let empty_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let empty_shape = m.consts.push_object([]);
 
     let (f_util_ctor, _f_soc, util_members) = build_storage_util_methods(&mut m, cid);
 

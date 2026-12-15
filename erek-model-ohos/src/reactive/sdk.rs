@@ -621,13 +621,13 @@ pub(super) fn init_and_index_sdk_super(
         }
         if let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
             module.inst(cls_site).map(|i| &i.op)
-            && let Some(erek_ir::Const::ArrayLiteral(items)) = module.consts.get(cls.members)
+            && let Some(erek_ir::ConstView::ArrayLiteral(items)) = module.consts.get(cls.members)
         {
             let tail_count = items.last().and_then(|&tc| match module.consts.get(tc) {
-                Some(erek_ir::Const::Int8(v)) if (*v as i8) >= 0 => Some(*v as usize),
-                Some(erek_ir::Const::Int32(v)) if (*v as i32) >= 0 => Some(*v as usize),
-                Some(erek_ir::Const::Number(bits)) => {
-                    let v = f64::from_bits(*bits);
+                Some(erek_ir::ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
+                Some(erek_ir::ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
+                Some(erek_ir::ConstView::Number(bits)) => {
+                    let v = f64::from_bits(bits);
                     (v.is_finite() && v >= 0.0).then_some(v as usize)
                 }
                 _ => None,
@@ -636,8 +636,8 @@ pub(super) fn init_and_index_sdk_super(
             let mut pair_idx = 0usize;
             while idx + 1 < items.len() {
                 if let (
-                    Some(erek_ir::Const::String(_)),
-                    Some(erek_ir::Const::MethodRef { func: mfid, .. }),
+                    Some(erek_ir::ConstView::String(_)),
+                    Some(erek_ir::ConstView::MethodRef { func: mfid, .. }),
                 ) = (
                     module.consts.get(items[idx]),
                     module.consts.get(items[idx + 1]),
@@ -647,9 +647,9 @@ pub(super) fn init_and_index_sdk_super(
                         |a| a.is_static,
                     );
                     if !is_static && is_sdk_sub {
-                        push_owner(&mut sdk_inst_func_owners, *mfid, cls_site);
+                        push_owner(&mut sdk_inst_func_owners, mfid, cls_site);
                     } else {
-                        non_sdk_func_owners.insert(*mfid);
+                        non_sdk_func_owners.insert(mfid);
                     }
                     pair_idx += 1;
                     idx += 2;

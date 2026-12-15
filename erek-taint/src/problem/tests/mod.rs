@@ -288,10 +288,7 @@ fn normal_vs_exceptional_exit_and_harness_heap_isolation_regressions() {
     m.functions.push(fd_a);
     m.classes[cid_a.index()].methods.push(fid_a);
 
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let v_loc_obj = ValueId::new(m.values.len() as u32);
     let iid_loc_alloc = InstId::new(m.insts.len() as u32);
     m.insts.push(Inst {
@@ -1106,10 +1103,7 @@ fn heap_fact_reader_cone_matches_uncached_predicate_across_multi_component_modul
     use erek_ir::module::{EsModule, ExportDecl};
 
     let mut m = Module::new();
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let tok_sym = m.sym.intern("token");
     let other_sym = m.sym.intern("other");
     let synth_sym = super::lex_env::lex_slot_sym(0);
@@ -1371,10 +1365,7 @@ fn dead_unreachable_functions_do_not_poison_cones_and_platform_date_summaries_ho
     use erek_ir::module::{EsModule, ExportDecl, ImportDecl, ModuleRequest};
 
     let mut m = Module::new();
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
     let exp_sym = m.sym.intern("sharedBox");
     let secret_prop = m.sym.intern("secretProp");
     let src_sym = m.sym.intern("LIVE_SRC");

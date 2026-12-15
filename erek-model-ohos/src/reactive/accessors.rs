@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use erek_analysis::callgraph::reactive::{AttachedClassAccessor, peel_callable_func};
 use erek_analysis::dataflow::peel_movs;
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
-use erek_ir::{Const, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym, ValueId};
+use erek_ir::{ConstView, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym, ValueId};
 
 use super::view_methods::classify_view_lifecycle_method_name;
 
@@ -107,24 +107,24 @@ pub(super) fn collect_prototypes_and_accessors(
         };
         let mut inline_getters: BTreeMap<(bool, Sym), FuncId> = BTreeMap::new();
         let mut inline_setters: BTreeMap<(bool, Sym), FuncId> = BTreeMap::new();
-        if let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members) {
+        if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) {
             let tail_count = items.last().and_then(|&tc| match module.consts.get(tc) {
-                Some(Const::Int8(v)) if (*v as i8) >= 0 => Some(*v as usize),
-                Some(Const::Int32(v)) if (*v as i32) >= 0 => Some(*v as usize),
-                Some(Const::Number(bits)) => {
-                    let v = f64::from_bits(*bits);
+                Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
+                Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
+                Some(ConstView::Number(bits)) => {
+                    let v = f64::from_bits(bits);
                     (v.is_finite() && v >= 0.0).then_some(v as usize)
                 }
-                Some(Const::Int64(v)) if *v >= 0 => Some(*v as usize),
-                Some(Const::UInt64(v)) => usize::try_from(*v).ok(),
+                Some(ConstView::Int64(v)) if v >= 0 => Some(v as usize),
+                Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
                 _ => None,
             });
             let mut idx = 0usize;
             let mut pair_idx = 0usize;
             while idx + 1 < items.len() {
                 if let (
-                    Some(Const::String(name_sym)),
-                    Some(Const::MethodRef {
+                    Some(ConstView::String(name_sym)),
+                    Some(ConstView::MethodRef {
                         func: mfid,
                         kind: lit_kind,
                     }),
@@ -133,7 +133,7 @@ pub(super) fn collect_prototypes_and_accessors(
                     module.consts.get(items[idx + 1]),
                 ) {
                     if is_view_cls {
-                        view_related_funcs.insert(*mfid);
+                        view_related_funcs.insert(mfid);
                     }
                     let (is_static, mkind) = if let Some(attr) = cls.member_attrs.get(pair_idx) {
                         (attr.is_static, Some(attr.kind))
@@ -143,29 +143,29 @@ pub(super) fn collect_prototypes_and_accessors(
                         let fk = match lit_kind {
                             LitMethodKind::Getter => Some(FunctionKind::Getter),
                             LitMethodKind::Setter => Some(FunctionKind::Setter),
-                            _ => module.func(*mfid).map(|f| f.kind),
+                            _ => module.func(mfid).map(|f| f.kind),
                         };
                         (st, fk)
                     };
                     if is_view_cls && !is_static {
-                        record_view_owner(&mut view_inst_func_owners, *mfid, cls_site);
+                        record_view_owner(&mut view_inst_func_owners, mfid, cls_site);
                     }
                     match mkind {
                         Some(FunctionKind::Getter) => {
-                            inline_getters.insert((is_static, *name_sym), *mfid);
+                            inline_getters.insert((is_static, name_sym), mfid);
                         }
                         Some(FunctionKind::Setter) => {
-                            inline_setters.insert((is_static, *name_sym), *mfid);
+                            inline_setters.insert((is_static, name_sym), mfid);
                         }
                         _ => {
                             if !is_static {
-                                own_non_bridge_inst_members.insert((cls_site, *name_sym));
+                                own_non_bridge_inst_members.insert((cls_site, name_sym));
                                 if is_view_cls {
                                     record_view_lifecycle(
                                         &mut view_lifecycle_methods,
                                         cls_site,
-                                        *name_sym,
-                                        *mfid,
+                                        name_sym,
+                                        mfid,
                                     );
                                 }
                             }

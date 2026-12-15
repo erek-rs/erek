@@ -378,7 +378,7 @@ fn native_identity_and_primitive_coercions_avoid_phantom_field_chain_multiplicat
     let probe_iid = call_sink(&mut m, b_init, s_sink_num, rd_num);
     let _ = push_op(&mut m, b_init, Op::Return { value: None }, false);
 
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (_, v_ds) = push_op(&mut m, b_main, Op::AllocObject { shape: c_shape }, true);
     let (_, v_init_fn) = push_op(
@@ -480,7 +480,7 @@ fn rung2_self_store_subsumes_redundant_cyclic_heap_chains_soundly() {
     let s_self = m.sym.intern("selfRef");
     let s_sink_field = m.sym.intern("sink_self_secret");
     let s_sink_obj = m.sym.intern("sink_self_obj");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (_, v_x) = push_op(&mut m, b_main, Op::AllocObject { shape: c_shape }, true);
@@ -595,7 +595,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
 
     let c_one = m.consts.push(Const::Int32(1));
     let c_undef = m.consts.push(Const::Undefined);
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_shared_str = m.consts.push(Const::String(s_shared));
     let c_store_str = m.consts.push(Const::String(s_store_key));
 
@@ -1178,7 +1178,7 @@ fn call_flow_variadic_fast_path_and_non_heap_bitset_memo_parity() {
 
     let c_zero = m.consts.push(Const::Int32(0));
     let c_one = m.consts.push(Const::Int32(1));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     // 1. Non-variadic callee: ignores excess `args[1]` (`Heap(box).[tok]`), returns `p0`.
     let (f_plain, b_plain) = add_fn_in(&mut m, cid, "plain_callee", FunctionKind::Function, 4);
@@ -1412,7 +1412,7 @@ fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption()
     let s_sink_start = m.sym.intern("sink_active_start");
     let s_sink_ext = m.sym.intern("sink_ext_page");
 
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     // `notifyDataLoaded(this, extArg)`:
     //   `phi_val = cond ? extArg.newPageData : this; this.pageData = phi_val;`
@@ -1725,7 +1725,7 @@ fn for_of_iterator_next_preserves_element_fields_and_bounds_any_dynamic() {
     let s_sink_dyn_done = m.sym.intern("sink_for_of_dyn_done");
 
     let c_zero = m.consts.push(Const::Int32(0));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
 
     // Arm A: `arr = [{ secret: TAINT_FOR_OF_SECRET, count: 0 }]`
     let (f_arm_a, b_a) = add_fn_in(&mut m, cid, "arm_named_elem", FunctionKind::Function, 3);

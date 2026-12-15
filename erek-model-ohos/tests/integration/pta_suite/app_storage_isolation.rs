@@ -38,10 +38,7 @@ fn app_storage_and_local_storage_channel_key_isolation_dynamic_soundness_and_non
     let c_k2 = m.consts.intern(Const::String(s_k2));
     let c_k_link = m.consts.intern(Const::String(s_k_link));
     let c_k_init = m.consts.intern(Const::String(s_k_init));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // ViewPU component testing `this.__localStorage_.get("kInit")` and `this.createStorageLink("kLink", ...)`.
     let (view_ctor, v_cb, v_cp) =
@@ -612,10 +609,7 @@ fn app_storage_dynamic_key_write_reaches_both_constant_and_dynamic_reads() {
     let s_k1 = m.sym.intern("k1");
     let c_undef = m.consts.intern(Const::Undefined);
     let c_k1 = m.consts.intern(Const::String(s_k1));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (_fid, mb, _mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let undef = emit(&mut m, mb, Op::LoadConst(c_undef));

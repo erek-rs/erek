@@ -12,7 +12,7 @@ use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, HbcVersion, Label, Reg, Strin
 use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, LabelExceptionHandler};
 use erek_hbc_ir::lift::{LiftError, LiftOptions, lift_hbc, lift_hbc_with_options};
 use erek_ir::{
-    CmpOp, Const, FuncId, FunctionKind, Modifiers, Module, Op, ResumeMode, ValueDef,
+    CmpOp, ConstView, FuncId, FunctionKind, Modifiers, Module, Op, ResumeMode, ValueDef,
     modules_structurally_eq, verify_module,
 };
 
@@ -51,6 +51,11 @@ fn build_and_verify(b: &HbcBuilder) -> Module {
         rep_seq.errors
     );
     modules_structurally_eq(&par, &seq).expect("N20 structural equality");
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
     par
 }
 
@@ -297,7 +302,7 @@ fn load_param_beyond_param_count_incl_this_reads_unmapped_args() {
             Op::LoadPropDyn { key, .. } => match m.value(*key)?.def {
                 ValueDef::Inst(iid) => match m.inst(iid)?.op {
                     Op::LoadConst(cid) => match m.consts.get(cid)? {
-                        Const::Int32(idx) => Some(*idx),
+                        ConstView::Int32(idx) => Some(idx),
                         _ => None,
                     },
                     _ => None,
@@ -658,7 +663,7 @@ fn async_spawn_folds_unreachable_is_return_while_generators_preserve_return_clea
                     },
                     _ => None,
                 }),
-                Some(Const::Int32(0))
+                Some(ConstView::Int32(0))
             ),
             _ => false,
         })

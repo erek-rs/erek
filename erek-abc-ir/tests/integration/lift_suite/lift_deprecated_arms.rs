@@ -95,9 +95,9 @@ fn find_op(m: &erek_ir::Module, pred: impl Fn(&Op) -> bool) -> &Op {
 /// `ValueDef::Const` or an instruction-defined `LoadConst`.
 fn const_of(m: &erek_ir::Module, v: ValueId) -> Const {
     match &m.values[v.index()].def {
-        ValueDef::Const(c) => m.consts.get(*c).expect("const").clone(),
+        ValueDef::Const(c) => m.consts.get(*c).expect("const").to_owned_const(),
         ValueDef::Inst(iid) => match &m.insts[iid.index()].op {
-            Op::LoadConst(c) => m.consts.get(*c).expect("const").clone(),
+            Op::LoadConst(c) => m.consts.get(*c).expect("const").to_owned_const(),
             other => panic!("expected LoadConst behind {v:?}, got {other:?}"),
         },
         other => panic!("expected a const-defined value for {v:?}, got {other:?}"),
@@ -1407,7 +1407,7 @@ fn deprecated_createobjecthavingmethod_lifts_to_alloc_object() {
     };
     assert_eq!(
         m.consts.get(*shape),
-        Some(&Const::ArrayLiteral(vec![s_cid])),
+        Some(erek_ir::ConstView::ArrayLiteral(&[s_cid])),
         "the raw-index literal array is the object shape"
     );
 }

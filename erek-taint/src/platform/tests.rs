@@ -330,7 +330,7 @@ fn jsbridge_registrars_async_promise_and_thin_channel_specialization() {
     let s_then = m.sym.intern("then");
     let s_k1 = m.sym.intern("chanK1");
     let s_k2 = m.sym.intern("chanK2");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_bridge_name = m.consts.push(Const::String(s_bind));
     let c_exposed = m.consts.push(Const::String(s_exposed));
     let c_k1 = m.consts.push(Const::String(s_k1));
@@ -840,7 +840,7 @@ fn view_ctx_cannot_be_user_heap_site_consults_live_reactive_index() {
     };
 
     let c_zero = m.consts.push(Const::Int32(0));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let s_key = m.sym.intern("sharedKey");
 
     // `wrapStub` returns primitive `0`, BUT its call site in `func_main_0` is modeled
@@ -1026,7 +1026,7 @@ fn domain_0_handle_new_inits_propagates_property_bag_symmetrically() {
     let s_get = m.sym.intern("get");
     let s_tok = m.sym.intern("token");
     let s_clean = m.sym.intern("other");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_tok = m.consts.push(Const::String(s_tok));
     let c_clean = m.consts.push(Const::String(s_clean));
 
@@ -1609,7 +1609,7 @@ fn domain_3_scoped_handle_new_and_init_bag_propagates_without_domain_1_leak() {
     let s_get = m.sym.intern("get");
     let s_tok = m.sym.intern("token");
     let s_clean = m.sym.intern("other");
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_tok = m.consts.push(Const::String(s_tok));
     let c_clean = m.consts.push(Const::String(s_clean));
 

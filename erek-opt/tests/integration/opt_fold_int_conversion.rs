@@ -18,7 +18,7 @@
 //!   masks to 31 — the old code saturated -1 to 0 first and masked to 0.
 
 use crate::common;
-use erek_ir::{BinOp, Const, FuncId, FunctionKind, InstId, Module, Op, UnOp};
+use erek_ir::{BinOp, ConstView, FuncId, FunctionKind, InstId, Module, Op, UnOp};
 use erek_opt::FuncPass;
 use erek_opt::peephole::Peephole;
 use erek_opt::sccp::Sccp;
@@ -64,7 +64,7 @@ fn fold_binop<P: FuncPass>(pass: P, op: BinOp, lhs_lit: f64, rhs_lit: f64) -> f6
     pass.run(&mut module, func);
     match &module.insts[inst.index()].op {
         Op::LoadConst(cid) => match module.consts.get(*cid) {
-            Some(Const::Number(bits)) => f64::from_bits(*bits),
+            Some(ConstView::Number(bits)) => f64::from_bits(bits),
             other => panic!("expected Number fold, got {other:?}"),
         },
         other => panic!("expected LoadConst fold, got {other:?}"),
@@ -76,7 +76,7 @@ fn fold_bitnot<P: FuncPass>(pass: P, lit: f64) -> f64 {
     pass.run(&mut module, func);
     match &module.insts[inst.index()].op {
         Op::LoadConst(cid) => match module.consts.get(*cid) {
-            Some(Const::Number(bits)) => f64::from_bits(*bits),
+            Some(ConstView::Number(bits)) => f64::from_bits(bits),
             other => panic!("expected Number fold, got {other:?}"),
         },
         other => panic!("expected LoadConst fold, got {other:?}"),

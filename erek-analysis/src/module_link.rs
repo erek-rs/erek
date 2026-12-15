@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use erek_ir::consts::{Const, ConstPool};
+use erek_ir::consts::{Const, ConstPool, ConstView, ObjectEntry};
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::FunctionData;
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
@@ -2514,20 +2514,20 @@ fn const_module_id_u32(module: &Module, specifier: ValueId) -> Option<u32> {
         erek_ir::ValueDef::Param(_) | erek_ir::ValueDef::ExceptionParam(_) => return None,
     };
     match module.consts.get(cid)? {
-        Const::Int8(v) => Some(u32::from(*v)),
-        Const::Int32(v) => Some(*v),
-        Const::Int64(v) => u32::try_from(*v).ok(),
-        Const::UInt64(v) => u32::try_from(*v).ok(),
-        Const::Float32(bits) => {
-            let f = f32::from_bits(*bits);
+        ConstView::Int8(v) => Some(u32::from(v)),
+        ConstView::Int32(v) => Some(v),
+        ConstView::Int64(v) => u32::try_from(v).ok(),
+        ConstView::UInt64(v) => u32::try_from(v).ok(),
+        ConstView::Float32(bits) => {
+            let f = f32::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f <= (u32::MAX as f32) && f.fract() == 0.0 {
                 Some(f as u32)
             } else {
                 None
             }
         }
-        Const::Number(bits) => {
-            let f = f64::from_bits(*bits);
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
                 Some(f as u32)
             } else {
@@ -2801,7 +2801,7 @@ fn json_const_of(module: &Module, cls: &ClassData) -> Option<ConstId> {
     for f in &cls.fields {
         if sym_str(module, f.name) == "jsonFileContent"
             && let Some(cid) = f.initial_value
-            && matches!(module.consts.get(cid), Some(Const::String(_)))
+            && matches!(module.consts.get(cid), Some(ConstView::String(_)))
         {
             return Some(cid);
         }
@@ -3132,11 +3132,11 @@ fn remap_consts_into(
     oob_empty_sym: &mut Option<Sym>,
     func_offset: u32,
 ) -> Vec<ConstId> {
-    enum ConstVisit {
+    enum ConstVisit<'a> {
         Enter(ConstId),
-        FinishArray(ConstId, Vec<ConstId>),
-        FinishTypedArray(ConstId, erek_ir::TypedArrayTag, Vec<ConstId>),
-        FinishObject(ConstId, Vec<ConstId>, Vec<ConstId>),
+        FinishArray(ConstId, &'a [ConstId]),
+        FinishTypedArray(ConstId, erek_ir::TypedArrayTag, &'a [ConstId]),
+        FinishObject(ConstId, &'a [ObjectEntry]),
         FinishBufferRef(ConstId, ConstId),
     }
 
@@ -3151,7 +3151,9 @@ fn remap_consts_into(
     let mut mapped: Vec<Option<ConstId>> = vec![None; len];
     let mut in_progress: HashSet<ConstId> = HashSet::new();
     let mut undef_fallback: Option<ConstId> = None;
-    let mut stack: Vec<ConstVisit> = Vec::new();
+    let mut stack: Vec<ConstVisit<'_>> = Vec::new();
+    let mut out_items: Vec<ConstId> = Vec::new();
+    let mut out_entries: Vec<ObjectEntry> = Vec::new();
 
     for root_idx in 0..len {
         let root_cid = ConstId::new(root_idx as u32);
@@ -3169,81 +3171,81 @@ fn remap_consts_into(
                         continue;
                     }
                     let leaf = match src_consts.get(cid) {
-                        None | Some(Const::Undefined) => Some(Const::Undefined),
-                        Some(Const::Hole) => Some(Const::Hole),
-                        Some(Const::Null) => Some(Const::Null),
-                        Some(Const::Bool(b)) => Some(Const::Bool(*b)),
-                        Some(Const::Int8(v)) => Some(Const::Int8(*v)),
-                        Some(Const::Int32(v)) => Some(Const::Int32(*v)),
-                        Some(Const::Float32(bits)) => Some(Const::Float32(*bits)),
-                        Some(Const::Number(bits)) => Some(Const::Number(*bits)),
-                        Some(Const::Int64(v)) => Some(Const::Int64(*v)),
-                        Some(Const::UInt64(v)) => Some(Const::UInt64(*v)),
-                        Some(Const::Accessor(v)) => Some(Const::Accessor(*v)),
-                        Some(Const::MethodAffiliate(v)) => Some(Const::MethodAffiliate(*v)),
-                        Some(Const::BuiltinTypeIndex(v)) => Some(Const::BuiltinTypeIndex(*v)),
-                        Some(Const::EtsImplements(s)) => Some(Const::EtsImplements(map_sym(*s))),
-                        Some(Const::LitNull(v)) => Some(Const::LitNull(*v)),
-                        Some(Const::String(s)) => Some(Const::String(map_sym(*s))),
-                        Some(Const::BigInt(s)) => Some(Const::BigInt(map_sym(*s))),
-                        Some(Const::MethodRef { func, kind }) => Some(Const::MethodRef {
+                        None | Some(ConstView::Undefined) => Some(ConstView::Undefined),
+                        Some(ConstView::Hole) => Some(ConstView::Hole),
+                        Some(ConstView::Null) => Some(ConstView::Null),
+                        Some(ConstView::Bool(b)) => Some(ConstView::Bool(b)),
+                        Some(ConstView::Int8(v)) => Some(ConstView::Int8(v)),
+                        Some(ConstView::Int32(v)) => Some(ConstView::Int32(v)),
+                        Some(ConstView::Float32(bits)) => Some(ConstView::Float32(bits)),
+                        Some(ConstView::Number(bits)) => Some(ConstView::Number(bits)),
+                        Some(ConstView::Int64(v)) => Some(ConstView::Int64(v)),
+                        Some(ConstView::UInt64(v)) => Some(ConstView::UInt64(v)),
+                        Some(ConstView::Accessor(v)) => Some(ConstView::Accessor(v)),
+                        Some(ConstView::MethodAffiliate(v)) => Some(ConstView::MethodAffiliate(v)),
+                        Some(ConstView::BuiltinTypeIndex(v)) => {
+                            Some(ConstView::BuiltinTypeIndex(v))
+                        }
+                        Some(ConstView::EtsImplements(s)) => {
+                            Some(ConstView::EtsImplements(map_sym(s)))
+                        }
+                        Some(ConstView::LitNull(v)) => Some(ConstView::LitNull(v)),
+                        Some(ConstView::String(s)) => Some(ConstView::String(map_sym(s))),
+                        Some(ConstView::BigInt(s)) => Some(ConstView::BigInt(map_sym(s))),
+                        Some(ConstView::MethodRef { func, kind }) => Some(ConstView::MethodRef {
                             func: FuncId::new(func_offset.wrapping_add(func.raw())),
-                            kind: *kind,
+                            kind,
                         }),
-                        Some(Const::ArrayLiteral(items)) => {
-                            let items_cloned = items.clone();
-                            stack.push(ConstVisit::FinishArray(cid, items.clone()));
-                            for &ch in items_cloned.iter().rev() {
+                        Some(ConstView::ArrayLiteral(items)) => {
+                            stack.push(ConstVisit::FinishArray(cid, items));
+                            for &ch in items.iter().rev() {
                                 if mapped.get(ch.index()).is_some_and(Option::is_none) {
                                     stack.push(ConstVisit::Enter(ch));
                                 }
                             }
                             None
                         }
-                        Some(Const::TypedArrayLiteral { tag, items }) => {
-                            let items_cloned = items.clone();
-                            stack.push(ConstVisit::FinishTypedArray(cid, *tag, items.clone()));
-                            for &ch in items_cloned.iter().rev() {
+                        Some(ConstView::TypedArrayLiteral { tag, items }) => {
+                            stack.push(ConstVisit::FinishTypedArray(cid, tag, items));
+                            for &ch in items.iter().rev() {
                                 if mapped.get(ch.index()).is_some_and(Option::is_none) {
                                     stack.push(ConstVisit::Enter(ch));
                                 }
                             }
                             None
                         }
-                        Some(Const::ObjectLiteral { keys, values }) => {
-                            let keys_cloned = keys.clone();
-                            let values_cloned = values.clone();
-                            stack.push(ConstVisit::FinishObject(cid, keys.clone(), values.clone()));
-                            for &ch in values_cloned.iter().rev() {
-                                if mapped.get(ch.index()).is_some_and(Option::is_none) {
-                                    stack.push(ConstVisit::Enter(ch));
+                        Some(ConstView::ObjectLiteral(entries)) => {
+                            stack.push(ConstVisit::FinishObject(cid, entries));
+                            for entry in entries.iter().rev() {
+                                if mapped.get(entry.value.index()).is_some_and(Option::is_none) {
+                                    stack.push(ConstVisit::Enter(entry.value));
                                 }
                             }
-                            for &ch in keys_cloned.iter().rev() {
-                                if mapped.get(ch.index()).is_some_and(Option::is_none) {
-                                    stack.push(ConstVisit::Enter(ch));
+                            for entry in entries.iter().rev() {
+                                if mapped.get(entry.key.index()).is_some_and(Option::is_none) {
+                                    stack.push(ConstVisit::Enter(entry.key));
                                 }
                             }
                             None
                         }
-                        Some(Const::LiteralBufferRef(inner)) => {
-                            let inner_id = *inner;
-                            stack.push(ConstVisit::FinishBufferRef(cid, inner_id));
-                            if mapped.get(inner_id.index()).is_some_and(Option::is_none) {
-                                stack.push(ConstVisit::Enter(inner_id));
+                        Some(ConstView::LiteralBufferRef(inner)) => {
+                            stack.push(ConstVisit::FinishBufferRef(cid, inner));
+                            if mapped.get(inner.index()).is_some_and(Option::is_none) {
+                                stack.push(ConstVisit::Enter(inner));
                             }
                             None
                         }
                     };
                     if let Some(c) = leaf {
                         in_progress.remove(&cid);
-                        mapped[cid.index()] = Some(dst_consts.push(c));
+                        mapped[cid.index()] = Some(dst_consts.push_view(c));
                     }
                 }
                 ConstVisit::FinishArray(cid, items) => {
                     in_progress.remove(&cid);
-                    let mut out_items = Vec::with_capacity(items.len());
-                    for ch in items {
+                    out_items.clear();
+                    out_items.reserve(items.len());
+                    for &ch in items {
                         let m = match mapped.get(ch.index()).copied().flatten() {
                             Some(id) => id,
                             None => *undef_fallback
@@ -3251,12 +3253,13 @@ fn remap_consts_into(
                         };
                         out_items.push(m);
                     }
-                    mapped[cid.index()] = Some(dst_consts.push(Const::ArrayLiteral(out_items)));
+                    mapped[cid.index()] = Some(dst_consts.push_array(&out_items));
                 }
                 ConstVisit::FinishTypedArray(cid, tag, items) => {
                     in_progress.remove(&cid);
-                    let mut out_items = Vec::with_capacity(items.len());
-                    for ch in items {
+                    out_items.clear();
+                    out_items.reserve(items.len());
+                    for &ch in items {
                         let m = match mapped.get(ch.index()).copied().flatten() {
                             Some(id) => id,
                             None => *undef_fallback
@@ -3264,35 +3267,29 @@ fn remap_consts_into(
                         };
                         out_items.push(m);
                     }
-                    mapped[cid.index()] = Some(dst_consts.push(Const::TypedArrayLiteral {
-                        tag,
-                        items: out_items,
-                    }));
+                    mapped[cid.index()] = Some(dst_consts.push_typed_array(tag, &out_items));
                 }
-                ConstVisit::FinishObject(cid, keys, values) => {
+                ConstVisit::FinishObject(cid, entries) => {
                     in_progress.remove(&cid);
-                    let mut out_keys = Vec::with_capacity(keys.len());
-                    for ch in keys {
-                        let m = match mapped.get(ch.index()).copied().flatten() {
+                    out_entries.clear();
+                    out_entries.reserve(entries.len());
+                    for entry in entries {
+                        let key = match mapped.get(entry.key.index()).copied().flatten() {
                             Some(id) => id,
                             None => *undef_fallback
                                 .get_or_insert_with(|| dst_consts.push(Const::Undefined)),
                         };
-                        out_keys.push(m);
+                        out_entries.push(ObjectEntry::new(key, entry.value));
                     }
-                    let mut out_values = Vec::with_capacity(values.len());
-                    for ch in values {
-                        let m = match mapped.get(ch.index()).copied().flatten() {
+                    for slot in &mut out_entries {
+                        let orig_val = slot.value;
+                        slot.value = match mapped.get(orig_val.index()).copied().flatten() {
                             Some(id) => id,
                             None => *undef_fallback
                                 .get_or_insert_with(|| dst_consts.push(Const::Undefined)),
                         };
-                        out_values.push(m);
                     }
-                    mapped[cid.index()] = Some(dst_consts.push(Const::ObjectLiteral {
-                        keys: out_keys,
-                        values: out_values,
-                    }));
+                    mapped[cid.index()] = Some(dst_consts.push_object(&out_entries));
                 }
                 ConstVisit::FinishBufferRef(cid, inner) => {
                     in_progress.remove(&cid);
@@ -3302,7 +3299,8 @@ fn remap_consts_into(
                             *undef_fallback.get_or_insert_with(|| dst_consts.push(Const::Undefined))
                         }
                     };
-                    mapped[cid.index()] = Some(dst_consts.push(Const::LiteralBufferRef(m)));
+                    mapped[cid.index()] =
+                        Some(dst_consts.push_view(ConstView::LiteralBufferRef(m)));
                 }
             }
         }

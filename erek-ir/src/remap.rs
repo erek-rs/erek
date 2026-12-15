@@ -6,7 +6,7 @@
 //! `erek-ir` forces an explicit update at compile time. All nested [`Ty::Union`]
 //! walks execute iteratively over explicit heap workstacks (`O(1)` call stack).
 
-use crate::consts::Const;
+use crate::consts::{Const, ObjectEntry};
 use crate::frame::{FrameAbi, FrameSlots};
 use crate::function::{
     Block, Catch, ColumnEntry, DebugData, Edge, FunctionData, Inst, LineEntry, LocalName,
@@ -44,10 +44,10 @@ impl Const {
             | Const::BuiltinTypeIndex(_)
             | Const::LitNull(_)
             | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
+            | Const::TypedArrayLiteral { tag: _, items: _ }
+            | Const::ObjectLiteral(_)
             | Const::LiteralBufferRef(_)
-            | Const::MethodRef { .. } => {}
+            | Const::MethodRef { func: _, kind: _ } => {}
         }
     }
 
@@ -71,27 +71,27 @@ impl Const {
             | Const::BuiltinTypeIndex(_)
             | Const::LitNull(_)
             | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
+            | Const::TypedArrayLiteral { tag: _, items: _ }
+            | Const::ObjectLiteral(_)
             | Const::LiteralBufferRef(_)
-            | Const::MethodRef { .. } => {}
+            | Const::MethodRef { func: _, kind: _ } => {}
         }
     }
 
     /// Visit every child [`ConstId`] referenced directly by this constant.
     pub fn for_each_const_id<F: FnMut(ConstId)>(&self, mut f: F) {
         match self {
-            Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
+            Const::ArrayLiteral(items) | Const::TypedArrayLiteral { tag: _, items } => {
                 for &cid in items {
                     f(cid);
                 }
             }
-            Const::ObjectLiteral { keys, values } => {
-                for &cid in keys {
-                    f(cid);
+            Const::ObjectLiteral(entries) => {
+                for ObjectEntry { key, value: _ } in entries {
+                    f(*key);
                 }
-                for &cid in values {
-                    f(cid);
+                for ObjectEntry { key: _, value } in entries {
+                    f(*value);
                 }
             }
             Const::LiteralBufferRef(cid) => f(*cid),
@@ -112,26 +112,26 @@ impl Const {
             | Const::LitNull(_)
             | Const::String(_)
             | Const::BigInt(_)
-            | Const::MethodRef { .. } => {}
+            | Const::MethodRef { func: _, kind: _ } => {}
         }
     }
 
     /// Visit each mutable child [`ConstId`] referenced directly by this constant
     /// in exact [`Const::for_each_const_id`] order (`keys` then `values` for
     /// [`Const::ObjectLiteral`]).
-    pub fn for_each_const_id_mut<'a, F: FnMut(&'a mut ConstId)>(&'a mut self, mut f: F) {
+    pub fn for_each_const_id_mut<F: FnMut(&mut ConstId)>(&mut self, mut f: F) {
         match self {
-            Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
+            Const::ArrayLiteral(items) | Const::TypedArrayLiteral { tag: _, items } => {
                 for cid in items {
                     f(cid);
                 }
             }
-            Const::ObjectLiteral { keys, values } => {
-                for cid in keys {
-                    f(cid);
+            Const::ObjectLiteral(entries) => {
+                for ObjectEntry { key, value: _ } in entries.iter_mut() {
+                    f(key);
                 }
-                for cid in values {
-                    f(cid);
+                for ObjectEntry { key: _, value } in entries.iter_mut() {
+                    f(value);
                 }
             }
             Const::LiteralBufferRef(cid) => f(cid),
@@ -152,7 +152,7 @@ impl Const {
             | Const::LitNull(_)
             | Const::String(_)
             | Const::BigInt(_)
-            | Const::MethodRef { .. } => {}
+            | Const::MethodRef { func: _, kind: _ } => {}
         }
     }
 
@@ -178,8 +178,8 @@ impl Const {
             | Const::String(_)
             | Const::BigInt(_)
             | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
+            | Const::TypedArrayLiteral { tag: _, items: _ }
+            | Const::ObjectLiteral(_)
             | Const::LiteralBufferRef(_) => {}
         }
     }
@@ -207,8 +207,8 @@ impl Const {
             | Const::String(_)
             | Const::BigInt(_)
             | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
+            | Const::TypedArrayLiteral { tag: _, items: _ }
+            | Const::ObjectLiteral(_)
             | Const::LiteralBufferRef(_) => {}
         }
     }

@@ -33,7 +33,7 @@
 use erek_abc::isa::{Bytecode, Imm, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
-use erek_ir::{Const, Op, ValueDef, ValueId};
+use erek_ir::{Op, ValueDef, ValueId};
 
 /// Build a 12.x file whose global class carries one static method `f`
 /// with the given bytecodes.
@@ -81,7 +81,7 @@ fn const_of(module: &erek_ir::Module, v: ValueId) -> f64 {
         );
     };
     match module.consts.get(*cid).expect("const") {
-        Const::Number(bits) => f64::from_bits(*bits),
+        erek_ir::ConstView::Number(bits) => f64::from_bits(bits),
         other => panic!("expected a numeric const, got {other:?}"),
     }
 }

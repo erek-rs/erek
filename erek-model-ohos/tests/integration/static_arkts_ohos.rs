@@ -15,7 +15,7 @@
 
 use erek_analysis::bridge::AnalysisPlatform;
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ConstView};
 use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ModuleRecordId, ValueId};
 use erek_ir::module::{
@@ -3976,13 +3976,13 @@ fn interop_hygiene_filters_compiler_helpers_ignores_user_esvalue_rejects_ambiguo
             _ => None,
         })
         .expect("CleanNs rewritten to AllocObject");
-    let Some(Const::ObjectLiteral { keys, .. }) = lowered.consts.get(ns_shape) else {
+    let Some(ConstView::ObjectLiteral(entries)) = lowered.consts.get(ns_shape) else {
         panic!("expected ObjectLiteral shape");
     };
-    let exported_keys: Vec<&str> = keys
+    let exported_keys: Vec<&str> = entries
         .iter()
-        .filter_map(|&kcid| match lowered.consts.get(kcid) {
-            Some(Const::String(s)) => lowered.sym.resolve(*s),
+        .filter_map(|entry| match lowered.consts.get(entry.key) {
+            Some(ConstView::String(s)) => lowered.sym.resolve(s),
             _ => None,
         })
         .collect();

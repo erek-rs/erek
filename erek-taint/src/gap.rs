@@ -69,7 +69,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use erek_analysis::callgraph::CallGraph;
 pub use erek_analysis::dataflow::definitely_not_callable;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-use erek_ir::{ClassId, Const, FuncId, InstId, Modifiers, Module, Op, ValueDef, ValueId};
+use erek_ir::{ClassId, ConstView, FuncId, InstId, Modifiers, Module, Op, ValueDef, ValueId};
 
 use crate::oracle::Oracle;
 
@@ -112,8 +112,8 @@ pub fn resolve_callback_funcs(
                 trace_value(module, *func, &mut visiting, &mut funcs);
             }
             Some(Op::LoadConst(c)) => {
-                if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(*c) {
-                    funcs.insert(*f);
+                if let Some(ConstView::MethodRef { func: f, .. }) = module.consts.get(*c) {
+                    funcs.insert(f);
                 }
             }
             Some(Op::NewObject { class }) => {
@@ -199,8 +199,8 @@ fn trace_value(
         };
         match v.def {
             ValueDef::Const(c) => {
-                if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(c) {
-                    funcs.insert(*f);
+                if let Some(ConstView::MethodRef { func: f, .. }) = module.consts.get(c) {
+                    funcs.insert(f);
                 }
             }
             ValueDef::Param(_) | ValueDef::ExceptionParam(_) => {}
@@ -224,8 +224,8 @@ fn trace_value(
                     stack.push(*func);
                 }
                 Some(Op::LoadConst(c)) => {
-                    if let Some(Const::MethodRef { func: f, .. }) = module.consts.get(*c) {
-                        funcs.insert(*f);
+                    if let Some(ConstView::MethodRef { func: f, .. }) = module.consts.get(*c) {
+                        funcs.insert(f);
                     }
                 }
                 Some(Op::NewObject { class }) => {

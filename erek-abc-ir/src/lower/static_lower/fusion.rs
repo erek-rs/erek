@@ -21,8 +21,8 @@ use std::collections::{HashMap, HashSet};
 
 use erek_ir::regalloc::RegAllocHooks;
 use erek_ir::{
-    BlockId, CallKind, Const, EdgeKind, FunctionKind, InstId, Modifiers, Module, Op, StaticBinOp,
-    StaticCmpTy, StaticScalarTy, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ConstView, EdgeKind, FunctionKind, InstId, Modifiers, Module, Op,
+    StaticBinOp, StaticCmpTy, StaticScalarTy, Sym, ValueDef, ValueId,
 };
 
 /// Result of pre-regalloc static fusion analysis for a single function.
@@ -159,8 +159,8 @@ pub(crate) fn analyze(module: &Module, blocks: &[BlockId]) -> StaticFusion {
                     (ty, module.consts.get(cid)),
                     (
                         StaticCmpTy::I32,
-                        Some(Const::Int32(0) | Const::Bool(false) | Const::Int8(0)),
-                    ) | (StaticCmpTy::Ref, Some(Const::Null))
+                        Some(ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Int8(0)),
+                    ) | (StaticCmpTy::Ref, Some(ConstView::Null))
                 );
                 if can_fold_zero {
                     out.suppressed_insts.insert(rhs_iid);
@@ -275,9 +275,9 @@ pub(crate) fn static_bin_imm_const(
     cid: erek_ir::ConstId,
 ) -> Option<i32> {
     let raw_i32 = match module.consts.get(cid)? {
-        Const::Int32(n) => *n as i32,
-        Const::Int8(n) => i32::from(*n as i8),
-        Const::Bool(b) => i32::from(*b),
+        ConstView::Int32(n) => n as i32,
+        ConstView::Int8(n) => i32::from(n as i8),
+        ConstView::Bool(b) => i32::from(b),
         _ => return None,
     };
 

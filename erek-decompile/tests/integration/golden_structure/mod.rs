@@ -886,13 +886,7 @@ fn s14_object_literal_fold() {
     let b = entry_of(&m, f);
     let _this = add_param(&mut m, f);
     let p1 = add_param(&mut m, f);
-    let shape = const_id(
-        &mut m,
-        Const::ObjectLiteral {
-            keys: vec![],
-            values: vec![],
-        },
-    );
+    let shape = const_id(&mut m, Const::ObjectLiteral(vec![]));
     let obj = emit(&mut m, b, Op::AllocObject { shape });
     let ka = intern(&mut m, "a");
     let one = load_number(&mut m, b, 1.0);

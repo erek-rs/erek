@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use erek_ir::query::peel_closure_func;
 use erek_ir::{
-    CallKind, Const, ConstId, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, SuperKey,
-    Sym, ValueDef, ValueId,
+    CallKind, ConstId, ConstView, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op,
+    SuperKey, Sym, ValueDef, ValueId,
 };
 
 use crate::dataflow::callable::definitely_not_callable;
@@ -1236,28 +1236,29 @@ impl<'m> Pta<'m> {
                 };
                 match &op {
                     Op::AllocObject { shape } => {
+                        let module = self.module;
                         let mut c_stack = vec![*shape];
                         let mut c_seen = HashSet::new();
                         while let Some(cid) = c_stack.pop() {
                             if !c_seen.insert(cid) {
                                 continue;
                             }
-                            match self.module.consts.get(cid).cloned() {
-                                Some(Const::ObjectLiteral { keys, values }) => {
-                                    for (k_cid, v_cid) in keys.into_iter().zip(values) {
+                            match module.consts.get(cid) {
+                                Some(ConstView::ObjectLiteral(entries)) => {
+                                    for entry in entries {
                                         let (k_is_tj, k_non_str) =
-                                            match self.module.consts.get(k_cid) {
-                                                Some(Const::String(sym)) => {
-                                                    (self.to_json_syms.contains(sym), false)
+                                            match module.consts.get(entry.key) {
+                                                Some(ConstView::String(sym)) => {
+                                                    (self.to_json_syms.contains(&sym), false)
                                                 }
                                                 _ => (false, true),
                                             };
-                                        if let Some(&Const::MethodRef { func: mfid, kind }) =
-                                            self.module.consts.get(v_cid)
+                                        if let Some(ConstView::MethodRef { func: mfid, kind }) =
+                                            module.consts.get(entry.value)
                                         {
                                             let is_getter = kind == LitMethodKind::Getter
                                                 || matches!(
-                                                    self.module.func(mfid).map(|f| f.kind),
+                                                    module.func(mfid).map(|f| f.kind),
                                                     Some(FunctionKind::Getter)
                                                 );
                                             if is_getter || k_is_tj || k_non_str {
@@ -1270,12 +1271,12 @@ impl<'m> Pta<'m> {
                                                 );
                                             }
                                         }
-                                        c_stack.push(v_cid);
-                                        c_stack.push(k_cid);
+                                        c_stack.push(entry.value);
+                                        c_stack.push(entry.key);
                                     }
                                 }
-                                Some(Const::ArrayLiteral(items)) => {
-                                    for ic in items {
+                                Some(ConstView::ArrayLiteral(items)) => {
+                                    for &ic in items {
                                         c_stack.push(ic);
                                     }
                                 }
@@ -1843,7 +1844,7 @@ impl<'m> Pta<'m> {
 mod tests {
     use super::*;
     use crate::testutil::{add_func_named, emit_void, entry_of, mk_module};
-    use erek_ir::consts::TypedArrayTag;
+    use erek_ir::consts::{Const, ObjectEntry, TypedArrayTag};
     use erek_ir::verify_module;
 
     #[test]
@@ -1879,10 +1880,9 @@ mod tests {
         let k1_sym = m.sym.intern("fn");
         let k0 = m.consts.push(Const::String(k0_sym));
         let k1 = m.consts.push(Const::String(k1_sym));
-        let root_obj = m.consts.push(Const::ObjectLiteral {
-            keys: vec![k0, k1],
-            values: vec![buf_ref, m_obj],
-        });
+        let root_obj = m
+            .consts
+            .push_object([ObjectEntry::new(k0, buf_ref), ObjectEntry::new(k1, m_obj)]);
 
         let scalar = m.consts.push(Const::Int32(42));
         assert!(verify_module(&m).is_ok());

@@ -17,9 +17,9 @@ use erek_abc::{
     TryBlock, Type, Version,
 };
 use erek_ir::{
-    ClassData, ClassId, Const, ConstId, FieldData, FuncId, FunctionKind as IrFunctionKind, InstId,
-    Modifiers, Module, ModuleRecordId, ModuleRecordKind, Op, SourceLang as IrSourceLang, StaticTy,
-    Sym, Ty,
+    ClassData, ClassId, ConstId, ConstView, FieldData, FuncId, FunctionKind as IrFunctionKind,
+    InstId, Modifiers, Module, ModuleRecordId, ModuleRecordKind, Op, SourceLang as IrSourceLang,
+    StaticTy, Sym, Ty,
 };
 use rayon::prelude::*;
 
@@ -1295,14 +1295,14 @@ fn build_static_field_shell(
         None
     } else {
         match fdata.initial_value.and_then(|cid| module.consts.get(cid)) {
-            Some(Const::Bool(b)) => Some(FieldValue::I32(i32::from(*b))),
-            Some(Const::Int8(n)) => Some(FieldValue::I32(i32::from(*n as i8))),
-            Some(Const::Int32(n)) => Some(FieldValue::I32(*n as i32)),
-            Some(Const::Float32(bits)) => Some(FieldValue::F32(f32::from_bits(*bits))),
-            Some(Const::Int64(n)) => Some(FieldValue::I64(*n)),
-            Some(Const::UInt64(n)) => Some(FieldValue::I64(*n as i64)),
-            Some(Const::Number(bits)) => {
-                let v = f64::from_bits(*bits);
+            Some(ConstView::Bool(b)) => Some(FieldValue::I32(i32::from(b))),
+            Some(ConstView::Int8(n)) => Some(FieldValue::I32(i32::from(n as i8))),
+            Some(ConstView::Int32(n)) => Some(FieldValue::I32(n as i32)),
+            Some(ConstView::Float32(bits)) => Some(FieldValue::F32(f32::from_bits(bits))),
+            Some(ConstView::Int64(n)) => Some(FieldValue::I64(n)),
+            Some(ConstView::UInt64(n)) => Some(FieldValue::I64(n as i64)),
+            Some(ConstView::Number(bits)) => {
+                let v = f64::from_bits(bits);
                 match field_type {
                     Type::F32 => Some(FieldValue::F32(v as f32)),
                     Type::I64 | Type::U64 => Some(FieldValue::I64(v as i64)),
@@ -1316,8 +1316,8 @@ fn build_static_field_shell(
                     _ => Some(FieldValue::F64(v)),
                 }
             }
-            Some(Const::String(sym)) => {
-                intern_sym(&module.sym, strings, *sym).map(FieldValue::String)
+            Some(ConstView::String(sym)) => {
+                intern_sym(&module.sym, strings, sym).map(FieldValue::String)
             }
             _ => None,
         }

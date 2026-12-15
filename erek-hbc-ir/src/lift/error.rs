@@ -156,7 +156,8 @@ pub enum LiftError {
         source: CfgError,
     },
 
-    /// Arena or symbol/constant table size overflowed `u32::MAX`.
+    /// IR arena or symbol/constant pool capacity overflow (`u32::MAX` ID exhaustion,
+    /// composite child-arena bounds, or backing memory reservation failure).
     #[error("IR arena or table capacity overflow: {context}")]
     ArenaOverflow {
         /// Overflowed arena/table description.

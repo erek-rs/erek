@@ -8,7 +8,7 @@ use erek_hbc::{
 };
 use erek_hbc_ir::lift::{LiftError, LiftOptions, lift_hbc, lift_hbc_with_options};
 use erek_ir::{
-    CallKind, Const, ConstId, FuncId, Module, Op, OwnStoreKind, modules_structurally_eq,
+    CallKind, ConstId, ConstView, FuncId, Module, Op, OwnStoreKind, modules_structurally_eq,
     verify_module,
 };
 
@@ -48,6 +48,11 @@ fn lift_both_and_verify(file: &HbcFile) -> Module {
     if let Err(diff) = modules_structurally_eq(&par, &seq) {
         panic!("N20 parallel vs sequential structural mismatch: {diff}");
     }
+    assert_eq!(seq.consts.list_arena_len(), par.consts.list_arena_len());
+    assert_eq!(
+        seq.consts.property_arena_len(),
+        par.consts.property_arena_len()
+    );
     par
 }
 
@@ -1367,23 +1372,23 @@ fn v1_synthesized_helpers_noreturn_builtins_apply_args_and_empty_ctor_verify() {
 }
 
 fn is_non_enum_desc_shape(m: &Module, cid: ConstId) -> bool {
-    let Some(Const::ObjectLiteral { keys, values }) = m.consts.get(cid) else {
+    let Some(ConstView::ObjectLiteral(entries)) = m.consts.get(cid) else {
         return false;
     };
-    if keys.len() != 3 || values.len() != 3 {
+    if entries.len() != 3 {
         return false;
     }
-    let key_names: Vec<Option<&str>> = keys
+    let key_names: Vec<Option<&str>> = entries
         .iter()
-        .map(|&k| match m.consts.get(k) {
-            Some(Const::String(sym)) => m.sym.as_str(*sym),
+        .map(|e| match m.consts.get(e.key) {
+            Some(ConstView::String(sym)) => m.sym.as_str(sym),
             _ => None,
         })
         .collect();
-    let val_bools: Vec<Option<bool>> = values
+    let val_bools: Vec<Option<bool>> = entries
         .iter()
-        .map(|&v| match m.consts.get(v) {
-            Some(Const::Bool(b)) => Some(*b),
+        .map(|e| match m.consts.get(e.value) {
+            Some(ConstView::Bool(b)) => Some(b),
             _ => None,
         })
         .collect();

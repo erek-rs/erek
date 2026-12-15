@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
 
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ConstView, ObjectEntry};
 use erek_ir::function::{Block, DebugData, FunctionData, Inst, LineEntry, Loc, LocalName, Value};
 use erek_ir::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{
@@ -1316,9 +1316,10 @@ fn arkguard_graybox_name_cache_split_modules_and_arkui_restoration_without_corru
         let ck_q = m.consts.push(Const::String(k_q));
         let lit_a_sym = m.sym.intern("a");
         let cv_lit_a = m.consts.push(Const::String(lit_a_sym));
-        let shape = m
-            .consts
-            .push_object(vec![ck_p, ck_q], vec![cv_lit_a, cv_lit_a]);
+        let shape = m.consts.push_object([
+            ObjectEntry::new(ck_p, cv_lit_a),
+            ObjectEntry::new(ck_q, cv_lit_a),
+        ]);
         let obj = push_val(&mut m, b_fmt, Op::AllocObject { shape });
         let del_key = push_str(&mut m, b_fmt, "q");
         let _ = push_val(
@@ -1706,7 +1707,12 @@ fn arkguard_graybox_name_cache_split_modules_and_arkui_restoration_without_corru
 
     let orig_consts_len = m.consts.len();
     let orig_consts_snapshot: Vec<Const> = (0..orig_consts_len)
-        .map(|i| m.consts.get(ConstId::new(i as u32)).unwrap().clone())
+        .map(|i| {
+            m.consts
+                .get(ConstId::new(i as u32))
+                .unwrap()
+                .to_owned_const()
+        })
         .collect();
 
     let cache = NameCache::from_json_str(
@@ -1759,7 +1765,7 @@ fn arkguard_graybox_name_cache_split_modules_and_arkui_restoration_without_corru
     for (idx, before) in orig_consts_snapshot.iter().enumerate() {
         assert_eq!(
             m.consts.get(ConstId::new(idx as u32)),
-            Some(before),
+            Some(before.as_view()),
             "existing ConstId({idx}) was mutated in place!"
         );
     }
@@ -2253,7 +2259,7 @@ fn name_cache_isolates_uncovered_har_restores_getter_tdz_rel_import_and_skips_un
     };
     assert_eq!(
         m.consts.get(gs_cid).and_then(|c| match c {
-            Const::String(s) => m.sym.resolve(*s),
+            ConstView::String(s) => m.sym.resolve(s),
             _ => None,
         }),
         Some("userName")
@@ -2269,7 +2275,7 @@ fn name_cache_isolates_uncovered_har_restores_getter_tdz_rel_import_and_skips_un
     };
     assert_eq!(
         m.consts.get(tdz_cid).and_then(|c| match c {
-            Const::String(s) => m.sym.resolve(*s),
+            ConstView::String(s) => m.sym.resolve(s),
             _ => None,
         }),
         Some("tdzVal")
@@ -3134,7 +3140,7 @@ fn ohos_taint_catches_static_prefs_singleton_two_hop_http_and_standalone_webview
                 name: k_request,
             },
         );
-        let empty_shape = m.consts.push_object(Vec::new(), Vec::new());
+        let empty_shape = m.consts.push_object([]);
         let opts_obj = push_val(&mut m, b_oc, Op::AllocObject { shape: empty_shape });
         let k_ed = m.sym.intern("extraData");
         push_void(

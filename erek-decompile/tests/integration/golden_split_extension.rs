@@ -807,7 +807,7 @@ fn decompile_extension_and_sugar_surface_end_to_end() {
             Const::method_ref(f_mount),
         ]
         .map(|c| m.consts.intern(c));
-        let members = m.consts.push_array(member_items.to_vec());
+        let members = m.consts.push_array(member_items);
         let cls_val = emit_val(
             &mut m,
             b,

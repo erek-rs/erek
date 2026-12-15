@@ -98,10 +98,7 @@ pub(crate) struct MegaStorageFixture {
 /// giving every `obj_i` a primitive `.title` and giving `obj_7` a nested `obj_7.inner = childObj`.
 pub(crate) fn build_70_app_storage_writes(m: &mut Module, mb: BlockId) -> MegaStorageFixture {
     let c_undef = m.consts.intern(Const::Undefined);
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
     let s_app_storage = m.sym.intern("AppStorage");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");
@@ -484,10 +481,7 @@ fn mega_channel_direct_mutation_and_host_escape_taint_all_stored_objects() {
             },
         );
 
-        let c_empty = m.consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let c_empty = m.consts.intern_object([]);
         let payload_iid = InstId::new(m.insts.len() as u32);
         let payload = emit(&mut m, mb, Op::AllocObject { shape: c_empty });
 
@@ -541,10 +535,7 @@ fn mega_channel_direct_mutation_and_host_escape_taint_all_stored_objects() {
 fn unconfirmed_map_get_dyn_key_does_not_activate_local_storage_dyn_read_until_confirmed() {
     let (mut m, cid) = make_single_esm_module();
     let c_undef = m.consts.intern(Const::Undefined);
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
     let s_ls = m.sym.intern("LocalStorage");
     let s_set_or_create = m.sym.intern("setOrCreate");
     let s_get = m.sym.intern("get");

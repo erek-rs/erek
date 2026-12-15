@@ -51,7 +51,8 @@ use erek_abc::{
     MethodEntities, MethodIdx, StringId, StringPool, TryBlock,
 };
 use erek_ir::{
-    Const, ConstId, FuncId, LitMethodKind as IrLitMethodKind, Module, Sym, TypedArrayTag,
+    ConstId, ConstView, FuncId, LitMethodKind as IrLitMethodKind, Module, ObjectEntry, Sym,
+    TypedArrayTag,
 };
 use hashbrown::HashTable;
 use rayon::prelude::*;
@@ -634,24 +635,18 @@ enum ConstShapeCursor<'m> {
         next: usize,
     },
     Object {
-        keys: &'m [ConstId],
-        values: &'m [ConstId],
+        entries: &'m [ObjectEntry],
         next: usize,
     },
 }
 
 impl<'m> ConstShapeCursor<'m> {
-    fn from_const(c: &'m Const) -> Option<(Self, usize)> {
+    fn from_const(c: ConstView<'m>) -> Option<(Self, usize)> {
         match c {
-            Const::ArrayLiteral(items) => Some((Self::Array { items, next: 0 }, items.len())),
-            Const::ObjectLiteral { keys, values } if keys.len() == values.len() => Some((
-                Self::Object {
-                    keys,
-                    values,
-                    next: 0,
-                },
-                keys.len() * 2,
-            )),
+            ConstView::ArrayLiteral(items) => Some((Self::Array { items, next: 0 }, items.len())),
+            ConstView::ObjectLiteral(entries) => {
+                Some((Self::Object { entries, next: 0 }, entries.len() * 2))
+            }
             _ => None,
         }
     }
@@ -663,12 +658,12 @@ impl<'m> ConstShapeCursor<'m> {
                 *next += 1;
                 Some(id)
             }
-            Self::Object { keys, values, next } => {
-                let pair_idx = *next / 2;
+            Self::Object { entries, next } => {
+                let entry = entries.get(*next / 2)?;
                 let id = if *next % 2 == 0 {
-                    *keys.get(pair_idx)?
+                    entry.key
                 } else {
-                    *values.get(pair_idx)?
+                    entry.value
                 };
                 *next += 1;
                 Some(id)
@@ -691,7 +686,7 @@ fn wrap_flat_elem(wrap: NestedShapeWrap, id: ShapeId) -> FlatLitElem {
     }
 }
 
-/// Convert a homogeneous [`Const::TypedArrayLiteral`] into its tag-exact
+/// Convert a homogeneous [`erek_ir::Const::TypedArrayLiteral`] into its tag-exact
 /// [`FlatLitElem::Array*`] payload.
 fn const_typed_array_elems(
     module: &Module,
@@ -703,9 +698,9 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let b = match module.consts.get(cid)? {
-                    Const::Bool(b) => *b,
-                    Const::Int8(n) if *n <= 1 => *n != 0,
-                    Const::Int32(n) if *n <= 1 => *n != 0,
+                    ConstView::Bool(b) => b,
+                    ConstView::Int8(n) if n <= 1 => n != 0,
+                    ConstView::Int32(n) if n <= 1 => n != 0,
                     _ => return None,
                 };
                 out.push(b);
@@ -716,10 +711,10 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int8(n) => *n,
-                    Const::Int32(n) => u8::try_from(*n).ok()?,
-                    Const::UInt64(n) => u8::try_from(*n).ok()?,
-                    Const::Int64(n) => u8::try_from(*n).ok()?,
+                    ConstView::Int8(n) => n,
+                    ConstView::Int32(n) => u8::try_from(n).ok()?,
+                    ConstView::UInt64(n) => u8::try_from(n).ok()?,
+                    ConstView::Int64(n) => u8::try_from(n).ok()?,
                     _ => return None,
                 };
                 out.push(v);
@@ -730,9 +725,9 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int8(n) => *n as i8,
-                    Const::Int32(n) => i8::try_from(*n as i32).ok()?,
-                    Const::Int64(n) => i8::try_from(*n).ok()?,
+                    ConstView::Int8(n) => n as i8,
+                    ConstView::Int32(n) => i8::try_from(n as i32).ok()?,
+                    ConstView::Int64(n) => i8::try_from(n).ok()?,
                     _ => return None,
                 };
                 out.push(v);
@@ -743,10 +738,10 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int8(n) => u16::from(*n),
-                    Const::Int32(n) => u16::try_from(*n).ok()?,
-                    Const::UInt64(n) => u16::try_from(*n).ok()?,
-                    Const::Int64(n) => u16::try_from(*n).ok()?,
+                    ConstView::Int8(n) => u16::from(n),
+                    ConstView::Int32(n) => u16::try_from(n).ok()?,
+                    ConstView::UInt64(n) => u16::try_from(n).ok()?,
+                    ConstView::Int64(n) => u16::try_from(n).ok()?,
                     _ => return None,
                 };
                 out.push(v);
@@ -757,9 +752,9 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int8(n) => i16::from(*n as i8),
-                    Const::Int32(n) => i16::try_from(*n as i32).ok()?,
-                    Const::Int64(n) => i16::try_from(*n).ok()?,
+                    ConstView::Int8(n) => i16::from(n as i8),
+                    ConstView::Int32(n) => i16::try_from(n as i32).ok()?,
+                    ConstView::Int64(n) => i16::try_from(n).ok()?,
                     _ => return None,
                 };
                 out.push(v);
@@ -770,10 +765,10 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int8(n) => u32::from(*n),
-                    Const::Int32(n) => *n,
-                    Const::UInt64(n) => u32::try_from(*n).ok()?,
-                    Const::Int64(n) => u32::try_from(*n).ok()?,
+                    ConstView::Int8(n) => u32::from(n),
+                    ConstView::Int32(n) => n,
+                    ConstView::UInt64(n) => u32::try_from(n).ok()?,
+                    ConstView::Int64(n) => u32::try_from(n).ok()?,
                     _ => return None,
                 };
                 out.push(v);
@@ -784,9 +779,9 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int8(n) => i32::from(*n as i8),
-                    Const::Int32(n) => *n as i32,
-                    Const::Int64(n) => i32::try_from(*n).ok()?,
+                    ConstView::Int8(n) => i32::from(n as i8),
+                    ConstView::Int32(n) => n as i32,
+                    ConstView::Int64(n) => i32::try_from(n).ok()?,
                     _ => return None,
                 };
                 out.push(v);
@@ -797,10 +792,10 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::UInt64(n) => *n,
-                    Const::Int64(n) => u64::try_from(*n).ok()?,
-                    Const::Int32(n) => u64::from(*n),
-                    Const::Int8(n) => u64::from(*n),
+                    ConstView::UInt64(n) => n,
+                    ConstView::Int64(n) => u64::try_from(n).ok()?,
+                    ConstView::Int32(n) => u64::from(n),
+                    ConstView::Int8(n) => u64::from(n),
                     _ => return None,
                 };
                 out.push(v);
@@ -811,10 +806,10 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let v = match module.consts.get(cid)? {
-                    Const::Int64(n) => *n,
-                    Const::UInt64(n) => i64::try_from(*n).ok()?,
-                    Const::Int32(n) => i64::from(*n as i32),
-                    Const::Int8(n) => i64::from(*n as i8),
+                    ConstView::Int64(n) => n,
+                    ConstView::UInt64(n) => i64::try_from(n).ok()?,
+                    ConstView::Int32(n) => i64::from(n as i32),
+                    ConstView::Int8(n) => i64::from(n as i8),
                     _ => return None,
                 };
                 out.push(v);
@@ -825,8 +820,8 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let bits = match module.consts.get(cid)? {
-                    Const::Float32(b) => *b,
-                    Const::Number(b) => (f64::from_bits(*b) as f32).to_bits(),
+                    ConstView::Float32(b) => b,
+                    ConstView::Number(b) => (f64::from_bits(b) as f32).to_bits(),
                     _ => return None,
                 };
                 out.push(bits);
@@ -837,8 +832,8 @@ fn const_typed_array_elems(
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
                 let bits = match module.consts.get(cid)? {
-                    Const::Number(b) => *b,
-                    Const::Float32(b) => f64::from(f32::from_bits(*b)).to_bits(),
+                    ConstView::Number(b) => b,
+                    ConstView::Float32(b) => f64::from(f32::from_bits(b)).to_bits(),
                     _ => return None,
                 };
                 out.push(bits);
@@ -848,10 +843,10 @@ fn const_typed_array_elems(
         TypedArrayTag::String => {
             let mut out = Vec::with_capacity(items.len());
             for &cid in items {
-                let Const::String(sym) = module.consts.get(cid)? else {
+                let ConstView::String(sym) = module.consts.get(cid)? else {
                     return None;
                 };
-                out.push(*sym);
+                out.push(sym);
             }
             Some(FlatLitElem::ArrayString(out.into()))
         }
@@ -969,10 +964,10 @@ fn resolve_const_shape_id(
     }
     if !matches!(
         first_const,
-        Const::ArrayLiteral(_)
-            | Const::ObjectLiteral { .. }
-            | Const::TypedArrayLiteral { .. }
-            | Const::LiteralBufferRef(_)
+        ConstView::ArrayLiteral(_)
+            | ConstView::ObjectLiteral(_)
+            | ConstView::TypedArrayLiteral { .. }
+            | ConstView::LiteralBufferRef(_)
     ) {
         state[root_usize] = 2;
         resolved[root_usize] = None;
@@ -1001,19 +996,19 @@ fn resolve_const_shape_id(
             _ => {}
         }
         match c {
-            Const::LiteralBufferRef(inner) => {
+            ConstView::LiteralBufferRef(inner) => {
                 state[cur_usize] = 1;
                 wrapper_chain.push(cur_usize);
-                actual_root = *inner;
+                actual_root = inner;
             }
             other => break other,
         }
     };
 
     let actual_usize = actual_root.index();
-    if let Const::TypedArrayLiteral { tag, items } = root_const {
+    if let ConstView::TypedArrayLiteral { tag, items } = root_const {
         let elem_opt =
-            get_or_compute_inline_typed_array(module, inline_typed, actual_root, *tag, items);
+            get_or_compute_inline_typed_array(module, inline_typed, actual_root, tag, items);
         let res = elem_opt.and_then(|elem| interner.get(&vec![elem]).copied());
         state[actual_usize] = 2;
         resolved[actual_usize] = res;
@@ -1043,9 +1038,9 @@ fn resolve_const_shape_id(
                 abort_const_stack(state, resolved, &wrapper_chain, frame, stack);
                 return None;
             };
-            if let Const::TypedArrayLiteral { tag, items } = child_const {
+            if let ConstView::TypedArrayLiteral { tag, items } = child_const {
                 let Some(elem) =
-                    get_or_compute_inline_typed_array(module, inline_typed, child_cid, *tag, items)
+                    get_or_compute_inline_typed_array(module, inline_typed, child_cid, tag, items)
                 else {
                     abort_const_stack(state, resolved, &wrapper_chain, frame, stack);
                     return None;
@@ -1055,22 +1050,22 @@ fn resolve_const_shape_id(
             }
 
             let nested = match child_const {
-                Const::ArrayLiteral(_) | Const::ObjectLiteral { .. } => {
+                ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_) => {
                     Some((child_cid, child_const, NestedShapeWrap::Array))
                 }
-                Const::LiteralBufferRef(inner_cid) => {
+                ConstView::LiteralBufferRef(inner_cid) => {
                     if state[child_usize] == 1 {
                         abort_const_stack(state, resolved, &wrapper_chain, frame, stack);
                         return None;
                     }
-                    let Some(inner_const) = module.consts.get(*inner_cid) else {
+                    let Some(inner_const) = module.consts.get(inner_cid) else {
                         state[child_usize] = 2;
                         resolved[child_usize] = None;
                         abort_const_stack(state, resolved, &wrapper_chain, frame, stack);
                         return None;
                     };
                     let inner_usize = inner_cid.index();
-                    if let Const::TypedArrayLiteral { tag, items } = inner_const {
+                    if let ConstView::TypedArrayLiteral { tag, items } = inner_const {
                         let id_opt = match state[inner_usize] {
                             2 => resolved[inner_usize],
                             1 => None,
@@ -1078,8 +1073,8 @@ fn resolve_const_shape_id(
                                 let elem_opt = get_or_compute_inline_typed_array(
                                     module,
                                     inline_typed,
-                                    *inner_cid,
-                                    *tag,
+                                    inner_cid,
+                                    tag,
                                     items,
                                 );
                                 let computed =
@@ -1100,13 +1095,13 @@ fn resolve_const_shape_id(
                     }
                     if !matches!(
                         inner_const,
-                        Const::ArrayLiteral(_) | Const::ObjectLiteral { .. }
+                        ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_)
                     ) {
                         abort_const_stack(state, resolved, &wrapper_chain, frame, stack);
                         return None;
                     }
                     Some((
-                        *inner_cid,
+                        inner_cid,
                         inner_const,
                         NestedShapeWrap::BufferRef {
                             wrapper_usize: child_usize,
@@ -1171,31 +1166,31 @@ fn resolve_const_shape_id(
             }
 
             let scalar = match child_const {
-                Const::Bool(b) => FlatLitElem::Bool(*b),
-                Const::Int8(n) => FlatLitElem::Int8(*n),
-                Const::Int32(n) => FlatLitElem::Int32(*n),
-                Const::Int64(n) => FlatLitElem::Int64(*n),
-                Const::Float32(bits) => FlatLitElem::Float32(*bits),
-                Const::Number(bits) => FlatLitElem::Double(*bits),
-                Const::Accessor(n) => FlatLitElem::Accessor(*n),
-                Const::MethodAffiliate(n) => FlatLitElem::MethodAffiliate(*n),
-                Const::BuiltinTypeIndex(n) => FlatLitElem::BuiltinTypeIndex(*n),
-                Const::EtsImplements(s) => FlatLitElem::EtsImplements(*s),
-                Const::String(s) => FlatLitElem::String(*s),
-                Const::MethodRef { func, kind } => FlatLitElem::MethodRef {
-                    func: *func,
-                    kind: LitMethodKind::from(*kind),
+                ConstView::Bool(b) => FlatLitElem::Bool(b),
+                ConstView::Int8(n) => FlatLitElem::Int8(n),
+                ConstView::Int32(n) => FlatLitElem::Int32(n),
+                ConstView::Int64(n) => FlatLitElem::Int64(n),
+                ConstView::Float32(bits) => FlatLitElem::Float32(bits),
+                ConstView::Number(bits) => FlatLitElem::Double(bits),
+                ConstView::Accessor(n) => FlatLitElem::Accessor(n),
+                ConstView::MethodAffiliate(n) => FlatLitElem::MethodAffiliate(n),
+                ConstView::BuiltinTypeIndex(n) => FlatLitElem::BuiltinTypeIndex(n),
+                ConstView::EtsImplements(s) => FlatLitElem::EtsImplements(s),
+                ConstView::String(s) => FlatLitElem::String(s),
+                ConstView::MethodRef { func, kind } => FlatLitElem::MethodRef {
+                    func,
+                    kind: LitMethodKind::from(kind),
                 },
-                Const::LitNull(n) => FlatLitElem::LitNull(*n),
-                Const::Null => FlatLitElem::LitNull(0),
-                Const::Undefined
-                | Const::Hole
-                | Const::UInt64(_)
-                | Const::BigInt(_)
-                | Const::ArrayLiteral(_)
-                | Const::TypedArrayLiteral { .. }
-                | Const::ObjectLiteral { .. }
-                | Const::LiteralBufferRef(_) => {
+                ConstView::LitNull(n) => FlatLitElem::LitNull(n),
+                ConstView::Null => FlatLitElem::LitNull(0),
+                ConstView::Undefined
+                | ConstView::Hole
+                | ConstView::UInt64(_)
+                | ConstView::BigInt(_)
+                | ConstView::ArrayLiteral(_)
+                | ConstView::TypedArrayLiteral { .. }
+                | ConstView::ObjectLiteral(_)
+                | ConstView::LiteralBufferRef(_) => {
                     abort_const_stack(state, resolved, &wrapper_chain, frame, stack);
                     return None;
                 }

@@ -464,11 +464,8 @@ fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
     // lib `func_main_0` exports helper (slot 0), ExportedBox (slot 1), sharedObj (slot 2).
     let (_, b_lib, _) =
         push_fn_with_params(&mut m, c_lib, "func_main_0", FunctionKind::Function, 3);
-    let empty_shape = m.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
-    let empty_members = m.consts.push(Const::ArrayLiteral(Vec::new()));
+    let empty_shape = m.consts.push_object([]);
+    let empty_members = m.consts.push_array([]);
     let (_, df_val) = emit_val(
         &mut m,
         b_lib,
@@ -628,10 +625,7 @@ fn merge_ir_modules_links_standalone_modules_and_verifies() {
         FunctionKind::Function,
         3,
     );
-    let sh1 = m1.consts.push(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let sh1 = m1.consts.push_object([]);
     let (_, v1) = emit_val(&mut m1, b1, Op::AllocObject { shape: sh1 });
     emit_void(
         &mut m1,
@@ -779,7 +773,7 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
             for _ in 0..DEPTH {
                 deep_ty = Ty::union(vec![deep_ty]);
                 let arr_cid = m1.consts.push_array(vec![deep_cid]);
-                deep_cid = m1.consts.push_object(vec![c_key], vec![arr_cid]);
+                deep_cid = m1.consts.push_object([ObjectEntry::new(c_key, arr_cid)]);
             }
             // Malformed self-referential `ArrayLiteral` cycle (`cyc_cid -> cyc_cid`).
             let cyc_cid = ConstId::new(m1.consts.len() as u32);
@@ -2702,5 +2696,73 @@ fn specifier_policy_chain_composes_multi_platform_policies() {
             class_id: ClassId::new(0),
             slot: 0,
         }]
+    );
+}
+
+#[test]
+fn remap_consts_into_preserves_keys_before_values_forward_ref_and_fallback_order() {
+    let mut src_sym = SymbolTable::new();
+    let s_k0 = src_sym.intern("k0");
+    let s_k1 = src_sym.intern("k1");
+
+    let mut src_consts = ConstPool::new();
+    // Forward references: object at ConstId(0) points to values at (1, 2), keys at (3, 4),
+    // plus an out-of-bounds key ConstId(99) and self-cycle value ConstId(0).
+    let root = src_consts.push_object([
+        ObjectEntry::new(ConstId::new(3), ConstId::new(1)),
+        ObjectEntry::new(ConstId::new(4), ConstId::new(2)),
+        ObjectEntry::new(ConstId::new(99), ConstId::new(0)),
+    ]);
+    assert_eq!(root, ConstId::new(0));
+    let _v0 = src_consts.push(Const::Int32(10));
+    let _v1 = src_consts.push(Const::Int32(20));
+    let _k0 = src_consts.push(Const::String(s_k0));
+    let _k1 = src_consts.push(Const::String(s_k1));
+
+    let mut dst_sym = SymbolTable::new();
+    let sym_map = vec![dst_sym.intern("k0"), dst_sym.intern("k1")];
+    let mut dst_consts = ConstPool::new();
+    let mut oob_empty = None;
+
+    let const_map = remap_consts_into(
+        &src_consts,
+        &mut dst_consts,
+        &sym_map,
+        &mut dst_sym,
+        &mut oob_empty,
+        0,
+    );
+
+    // Keys (k0, k1) must be materialized in dst_consts BEFORE values (v0, v1),
+    // followed by the lazy Undefined fallback and finally the ObjectLiteral itself.
+    assert_eq!(dst_consts.len(), 6);
+    assert_eq!(
+        dst_consts.get(ConstId::new(0)),
+        Some(ConstView::String(sym_map[0]))
+    );
+    assert_eq!(
+        dst_consts.get(ConstId::new(1)),
+        Some(ConstView::String(sym_map[1]))
+    );
+    assert_eq!(dst_consts.get(ConstId::new(2)), Some(ConstView::Int32(10)));
+    assert_eq!(dst_consts.get(ConstId::new(3)), Some(ConstView::Int32(20)));
+    assert_eq!(dst_consts.get(ConstId::new(4)), Some(ConstView::Undefined));
+    assert_eq!(
+        dst_consts.get(ConstId::new(5)),
+        Some(ConstView::ObjectLiteral(&[
+            ObjectEntry::new(ConstId::new(0), ConstId::new(2)),
+            ObjectEntry::new(ConstId::new(1), ConstId::new(3)),
+            ObjectEntry::new(ConstId::new(4), ConstId::new(4)),
+        ]))
+    );
+    assert_eq!(
+        const_map,
+        vec![
+            ConstId::new(5),
+            ConstId::new(2),
+            ConstId::new(3),
+            ConstId::new(0),
+            ConstId::new(1),
+        ]
     );
 }

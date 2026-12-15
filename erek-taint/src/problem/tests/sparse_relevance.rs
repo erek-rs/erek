@@ -522,7 +522,7 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
     let c_null = m.consts.push(Const::Null);
     let s_flag_key = m.sym.intern("flagStorageKey");
     let c_key = m.consts.push(Const::String(s_flag_key));
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_arr_empty = m.consts.push_array(Vec::new());
 
     // Gap callback: `(item) => sink_flag_gap(item.secret)`
@@ -944,7 +944,7 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
     let s_sink_prop = m.sym.intern("sink_async_prop");
     let s_sink_err = m.sym.intern("sink_caught_err");
 
-    let c_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let c_shape = m.consts.push_object([]);
     let c_one_num = m.consts.push(Const::number(1.0));
     let c_undef = m.consts.push(Const::Undefined);
 

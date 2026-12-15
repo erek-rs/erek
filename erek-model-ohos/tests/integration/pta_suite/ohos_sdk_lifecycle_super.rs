@@ -117,10 +117,7 @@ fn ohos_sdk_lifecycle_base_classes_super_ctor_and_super_method_do_not_escape_or_
     let s_dyn_key = m.sym.intern("dynGlobalKey");
     let c_undef = m.consts.intern(Const::Undefined);
     let c_zero = m.consts.intern(Const::Int32(0));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     // 1. `CommonAbility extends UIAbility` (via `@ohos.app.ability.UIAbility` + `ThrowUndefinedIfHoleWithName`):
     //    `constructor() { const s = super(); this.isFromPicker = new PickerState(); return s; }`
@@ -521,10 +518,7 @@ fn shadowed_global_ui_ability_remains_conservative() {
     let (mut m, cid) = make_esm_module_with_sdk_imports(&[]);
     let s_ui_ability = m.sym.intern("UIAbility");
     let c_undef = m.consts.intern(Const::Undefined);
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (sub_ctor, sub_b, _sub_p) =
         add_cls_fn(&mut m, cid, "ShadowedAbility", FunctionKind::Constructor, 0);

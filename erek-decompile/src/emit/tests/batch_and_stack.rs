@@ -1241,7 +1241,7 @@ fn batch_inst_weight_deduplicates_shared_inline_closures_and_rolls_back_cleanly(
         let ksym = m.sym.intern("cb");
         let ck = m.consts.intern(Const::String(ksym));
         let cm = m.consts.intern(Const::method_ref(shared_cb));
-        let shape = m.consts.push_object(vec![ck], vec![cm]);
+        let shape = m.consts.push_object([erek_ir::ObjectEntry::new(ck, cm)]);
         let obj = emit_val(&mut m, b, Op::AllocObject { shape });
         let c1 = m.consts.push(Const::number(1.0));
         let v1 = emit_val(&mut m, b, Op::LoadConst(c1));

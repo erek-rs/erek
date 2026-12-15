@@ -14,7 +14,7 @@ use erek_analysis::lifecycle::{
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::query::peel_movs;
 use erek_ir::{
-    CallKind, ClassId, Const, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym,
+    CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym,
     ValueDef, ValueId,
 };
 
@@ -152,13 +152,13 @@ fn collect_define_class_methods(
     cls: &erek_ir::DefineClassData,
 ) -> Vec<(String, FuncId, bool, FunctionKind)> {
     let mut out = Vec::new();
-    let Some(Const::ArrayLiteral(items)) = module.consts.get(cls.members) else {
+    let Some(ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) else {
         return out;
     };
     let mut pair_idx = 0usize;
     let mut idx = 0usize;
     while idx + 1 < items.len() {
-        if let (Some(Const::String(nsym)), Some(Const::MethodRef { func, kind })) = (
+        if let (Some(ConstView::String(nsym)), Some(ConstView::MethodRef { func, kind })) = (
             module.consts.get(items[idx]),
             module.consts.get(items[idx + 1]),
         ) {
@@ -171,11 +171,11 @@ fn collect_define_class_methods(
                     LitMethodKind::Getter => FunctionKind::Getter,
                     LitMethodKind::Setter => FunctionKind::Setter,
                     _ => module
-                        .func(*func)
+                        .func(func)
                         .map_or(FunctionKind::Function, |fd| fd.kind),
                 });
-            if let Some(mname) = module.sym.resolve(*nsym) {
-                out.push((mname.to_owned(), *func, is_static, fkind));
+            if let Some(mname) = module.sym.resolve(nsym) {
+                out.push((mname.to_owned(), func, is_static, fkind));
             }
             pair_idx += 1;
             idx += 2;

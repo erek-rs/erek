@@ -261,7 +261,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
     for i in 0..12 {
         other_props.push(m.sym.intern(&format!("other_{i}")));
     }
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
     let c_empty = m.consts.push(Const::String(m.sym.intern("")));
     let c_idx0 = m.consts.push(Const::Int32(0));
     let c_idx1 = m.consts.push(Const::Int32(1));
@@ -807,7 +807,7 @@ fn overflow_260_user_call_roots_factors_proj_case3_base_and_memoizes_base_pids()
     let s_unk_global = m.sym.intern("EXTERNAL_STORE_HOOK");
     let s_secret = m.sym.intern("secret");
     let s_sink = m.sym.intern("sink_overflow_proj");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     // Shared publisher helper reached from all 260 `UserCall` roots: allocates an object,
     // stores `param -> obj.secret`, and passes `obj` to an unknown external hook so
@@ -1363,7 +1363,7 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
     let s_unread_glob = m.sym.intern("G_UNREAD_W44");
     let s_prop = m.sym.intern("payload");
     let s_sink = m.sym.intern("sink_w44");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     // Entry 0 (`cid0`): publishes `Global(G_W44)`, `ModuleVar(cid0, 0)`, `Heap(alloc_iid).[payload]`,
     // and unread `Global(G_UNREAD_W44)`.

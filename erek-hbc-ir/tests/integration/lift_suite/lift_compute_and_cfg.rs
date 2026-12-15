@@ -8,7 +8,7 @@ use erek_hbc::regex::RegexBytecodeHeader;
 use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, LabelExceptionHandler, SldValue};
 use erek_hbc_ir::lift::{LiftOptions, lift_hbc, lift_hbc_with_options};
 use erek_ir::{
-    BinOp, CmpOp, Const, Dialect, FuncId, FuncRole, Module, Op, UnOp, modules_structurally_eq,
+    BinOp, CmpOp, ConstView, Dialect, FuncId, FuncRole, Module, Op, UnOp, modules_structurally_eq,
     verify_module,
 };
 
@@ -48,6 +48,14 @@ fn build_and_lift_verified(builder: &HbcBuilder) -> Module {
     );
     modules_structurally_eq(&mod_par, &mod_seq)
         .expect("parallel and sequential lifted Modules must be structurally identical");
+    assert_eq!(
+        mod_seq.consts.list_arena_len(),
+        mod_par.consts.list_arena_len()
+    );
+    assert_eq!(
+        mod_seq.consts.property_arena_len(),
+        mod_par.consts.property_arena_len()
+    );
     mod_par
 }
 
@@ -706,8 +714,8 @@ fn direct_eval_v84_vs_v96_bigint_regexp_sld_surrogates_and_arguments_verify() {
     let has_bigint = (0..m.consts.len()).any(|i| {
         matches!(
             m.consts.get(erek_ir::ConstId::new(i as u32)),
-            Some(Const::BigInt(sym))
-                if m.sym.as_str(*sym) == Some("-123456789012345678901234567890")
+            Some(ConstView::BigInt(sym))
+                if m.sym.as_str(sym) == Some("-123456789012345678901234567890")
         )
     });
     assert!(has_bigint, "expected exact BigInt decimal constant");

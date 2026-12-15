@@ -15,21 +15,6 @@ use crate::op::{
 use crate::ty::{DynPrim, StaticTy, Ty};
 
 #[inline]
-const fn is_scalar_loadable_const(c: &Const) -> bool {
-    !matches!(
-        c,
-        Const::Accessor(_)
-            | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::ArrayLiteral(_)
-            | Const::TypedArrayLiteral { .. }
-            | Const::ObjectLiteral { .. }
-            | Const::LiteralBufferRef(_)
-            | Const::MethodRef { .. }
-    )
-}
-
-#[inline]
 const fn infer_const_ty(c: &Const) -> Ty {
     match c {
         Const::Undefined => Ty::DynPrim(DynPrim::Undefined),
@@ -293,7 +278,7 @@ impl<'a> FuncBuilder<'a> {
     /// [`Self::frame_const`] for non-scalar shapes and `MethodRef`s).
     pub fn const_val(&mut self, c: Const) -> ValueId {
         let ty = infer_const_ty(&c);
-        if is_scalar_loadable_const(&c) {
+        if c.is_loadable_scalar() {
             let cid = self.module.consts.intern(c);
             self.emit_val(Op::LoadConst(cid), ty)
         } else {

@@ -379,10 +379,9 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
         );
         let c_user_odr_key = m.consts.intern(Const::String(s_on_data_reloaded));
         let c_user_odr_m = m.consts.intern(Const::method_ref(user_odr_fn));
-        let user_listener_shape = m.consts.intern(Const::ObjectLiteral {
-            keys: vec![c_user_odr_key],
-            values: vec![c_user_odr_m],
-        });
+        let user_listener_shape = m
+            .consts
+            .intern_object([erek_ir::ObjectEntry::new(c_user_odr_key, c_user_odr_m)]);
         let user_listener = emit(
             &mut m,
             ata_b,

@@ -290,7 +290,7 @@ fn match_flow_endpoint_sticky_wildcard_prefix_matches_3_field_summary_and_reject
     let s_read3 = m.sym.intern("readDeep3");
     let s_src = m.sym.intern("SRC_STICKY");
     let s_sink = m.sym.intern("sink_sticky");
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     let (_, b0) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
     let (alloc_iid, v_obj) = push_op(&mut m, b0, Op::AllocObject { shape }, true);
@@ -1276,7 +1276,7 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
     let s_run = m.sym.intern("run50");
     let s_sink = m.sym.intern("sink_this_secret");
     let c_one = m.consts.push(Const::Int32(1));
-    let shape = m.consts.push_object(Vec::new(), Vec::new());
+    let shape = m.consts.push_object([]);
 
     // Helper `ignoreParam(x)` that reads `x.otherProp` (never `secret`, never returns/escapes `x`):
     // verifies `can_callee_touch_param_prop(secret, ignoreParam, 0) == false`!

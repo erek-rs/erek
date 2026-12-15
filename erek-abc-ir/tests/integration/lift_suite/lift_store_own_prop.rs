@@ -14,7 +14,7 @@ use erek_abc::builder::{CodeEntity, MethodHandle};
 use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
-use erek_ir::{Const, Op, ValueDef};
+use erek_ir::{Op, ValueDef};
 
 /// Placeholder entity id wired later via `relocate_code_id`.
 const PLACEHOLDER: EntityId = EntityId(u16::MAX as u32);
@@ -186,7 +186,7 @@ fn stownbyindex_lifts_to_store_own_prop_idx() {
         let Op::LoadConst(c) = m.insts[iid.index()].op else {
             panic!("the index must be a materialized LoadConst inst");
         };
-        assert_eq!(m.consts.get(c), Some(&Const::number(7.0)));
+        assert_eq!(m.consts.get(c), Some(erek_ir::ConstView::number(7.0)));
         assert_no_plain_store(&m);
     }
 }

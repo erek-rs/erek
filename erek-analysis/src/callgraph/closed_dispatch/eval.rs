@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_ir::op::SuperKey;
 use erek_ir::{
-    CallKind, ClassId, Const, EdgeKind, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
+    CallKind, ClassId, ConstView, EdgeKind, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
     ValueId,
 };
 
@@ -143,7 +143,7 @@ fn is_nullish_const_peeled(module: &Module, pv: ValueId) -> bool {
     cid.is_some_and(|c| {
         matches!(
             module.consts.get(c),
-            Some(Const::Undefined | Const::Null | Const::LitNull(_) | Const::Hole)
+            Some(ConstView::Undefined | ConstView::Null | ConstView::LitNull(_) | ConstView::Hole)
         )
     })
 }
@@ -168,19 +168,19 @@ fn is_definitely_primitive_peeled(module: &Module, pv: ValueId) -> bool {
         matches!(
             module.consts.get(cid),
             Some(
-                Const::Undefined
-                    | Const::Null
-                    | Const::LitNull(_)
-                    | Const::Hole
-                    | Const::Bool(_)
-                    | Const::Int8(_)
-                    | Const::Int32(_)
-                    | Const::Float32(_)
-                    | Const::Int64(_)
-                    | Const::UInt64(_)
-                    | Const::Number(_)
-                    | Const::String(_)
-                    | Const::BigInt(_)
+                ConstView::Undefined
+                    | ConstView::Null
+                    | ConstView::LitNull(_)
+                    | ConstView::Hole
+                    | ConstView::Bool(_)
+                    | ConstView::Int8(_)
+                    | ConstView::Int32(_)
+                    | ConstView::Float32(_)
+                    | ConstView::Int64(_)
+                    | ConstView::UInt64(_)
+                    | ConstView::Number(_)
+                    | ConstView::String(_)
+                    | ConstView::BigInt(_)
             )
         )
     })
@@ -350,10 +350,13 @@ pub fn func_or_lit_defines_prop(module: &Module, fd: &erek_ir::FunctionData, pro
                 }
                 Op::DefineGetterSetterByValue { .. } => return true,
                 Op::AllocObject { shape } => {
-                    if let Some(Const::ObjectLiteral { keys, .. }) = module.consts.get(*shape)
-                        && keys.iter().any(
-                            |&kc| matches!(module.consts.get(kc), Some(Const::String(s)) if *s == prop),
-                        )
+                    if let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
+                        && entries.iter().any(|entry| {
+                            matches!(
+                                module.consts.get(entry.key),
+                                Some(ConstView::String(s)) if s == prop
+                            )
+                        })
                     {
                         return true;
                     }
@@ -381,7 +384,7 @@ pub fn is_closed_local_cb_arg(module: &Module, cb_val: ValueId, gap_callees: &[F
         };
         match v.def {
             ValueDef::Const(cid) => match module.consts.get(cid) {
-                Some(Const::MethodRef { func, .. }) if gap_callees.contains(func) => {
+                Some(ConstView::MethodRef { func, .. }) if gap_callees.contains(&func) => {
                     any_leaf = true;
                 }
                 _ => return false,
@@ -398,7 +401,7 @@ pub fn is_closed_local_cb_arg(module: &Module, cb_val: ValueId, gap_callees: &[F
                     any_leaf = true;
                 }
                 Some(Op::LoadConst(cid)) => match module.consts.get(*cid) {
-                    Some(Const::MethodRef { func, .. }) if gap_callees.contains(func) => {
+                    Some(ConstView::MethodRef { func, .. }) if gap_callees.contains(&func) => {
                         any_leaf = true;
                     }
                     _ => return false,
@@ -755,8 +758,8 @@ fn map_precise_sites_to_closed_prov(
                 out.insert(ClosedProvItem::Callable(mfid));
             }
             Op::LoadConst(cid) => match ctx.module.consts.get(*cid) {
-                Some(Const::MethodRef { func: mfid, .. }) => {
-                    out.insert(ClosedProvItem::Callable(*mfid));
+                Some(ConstView::MethodRef { func: mfid, .. }) => {
+                    out.insert(ClosedProvItem::Callable(mfid));
                 }
                 _ => return None,
             },
@@ -1084,10 +1087,10 @@ fn eval_closed_prov_uncached(
                 }
                 match v.def {
                     ValueDef::Const(cid) => match module.consts.get(cid) {
-                        Some(Const::MethodRef { func: mfid, .. }) => {
+                        Some(ConstView::MethodRef { func: mfid, .. }) => {
                             accum_stack
                                 .last_mut()?
-                                .insert(ClosedProvItem::Callable(*mfid));
+                                .insert(ClosedProvItem::Callable(mfid));
                         }
                         _ => return None,
                     },
@@ -1196,10 +1199,10 @@ fn eval_closed_prov_uncached(
                             }
                         }
                         Some(Op::LoadConst(cid)) => match module.consts.get(*cid) {
-                            Some(Const::MethodRef { func: mfid, .. }) => {
+                            Some(ConstView::MethodRef { func: mfid, .. }) => {
                                 accum_stack
                                     .last_mut()?
-                                    .insert(ClosedProvItem::Callable(*mfid));
+                                    .insert(ClosedProvItem::Callable(mfid));
                             }
                             _ => return None,
                         },

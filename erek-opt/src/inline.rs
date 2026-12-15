@@ -36,9 +36,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use erek_ir::consts::ConstMethodIndex;
 use erek_ir::{
-    BlockId, CallKind, Const, ConstId, Dialect, Edge, EdgeKind, FrameSlots, FuncId, FunctionKind,
-    Inst, InstId, Modifiers, Module, ModuleRecordId, Op, PropKey, Ty, UnOp, ValueDef, ValueId,
-    normal_succs,
+    BlockId, CallKind, Const, ConstId, ConstView, Dialect, Edge, EdgeKind, FrameSlots, FuncId,
+    FunctionKind, Inst, InstId, Modifiers, Module, ModuleRecordId, Op, PropKey, Ty, UnOp, ValueDef,
+    ValueId, normal_succs,
 };
 
 use crate::const_eval::{
@@ -551,9 +551,9 @@ fn collect_method_refs_from_const(
         return;
     };
     match root_konst {
-        Const::MethodRef { func, .. } => {
+        ConstView::MethodRef { func, .. } => {
             if local_seen_consts.insert(root_cid) {
-                out_funcs.push(*func);
+                out_funcs.push(func);
             }
             return;
         }
@@ -1864,7 +1864,7 @@ mod tests {
     fn const_method_index_refreshes_on_pool_growth_and_peels_deep_mov_chains() {
         use erek_ir::{
             Block, ClassData, ClassId, ClassRole, EnvBase, FrameAbi, FunctionData, LexEnvKind,
-            Value, verify_module,
+            ObjectEntry, Value, verify_module,
         };
 
         // (a) Appending a new composite constant after `ctx.const_method_index` is
@@ -1896,10 +1896,9 @@ mod tests {
         let k_sym = module.sym.intern("lateMethod");
         let k_cid = module.consts.push(Const::String(k_sym));
         let mr2 = module.consts.push(Const::method_ref(f2));
-        let late_obj = module.consts.push(Const::ObjectLiteral {
-            keys: vec![k_cid, k_cid],
-            values: vec![arr1, mr2],
-        });
+        let late_obj = module
+            .consts
+            .push_object([ObjectEntry::new(k_cid, arr1), ObjectEntry::new(k_cid, mr2)]);
         assert_eq!(
             ctx.const_method_index
                 .as_ref()
@@ -1988,10 +1987,7 @@ mod tests {
         emit_void(&mut m2, lex_entry, Op::Return { value: Some(lex_v) });
 
         let (closure_callee, cc_entry) = mk_func(&mut m2, "closure_callee");
-        let empty_obj = m2.consts.push(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let empty_obj = m2.consts.push_object([]);
         let home = emit_val(&mut m2, cc_entry, Op::AllocObject { shape: empty_obj });
         let df_lex = emit_val(
             &mut m2,

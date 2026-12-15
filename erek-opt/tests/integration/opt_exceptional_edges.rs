@@ -21,8 +21,8 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, BlockId, CallKind, CmpOp, Const, DynPrim, Edge, EdgeKind, EnvBase, FuncId, FunctionKind,
-    Modifiers, Module, Op, Ty, UnOp, ValueDef, verify_module,
+    BinOp, BlockId, CallKind, CmpOp, ConstView, DynPrim, Edge, EdgeKind, EnvBase, FuncId,
+    FunctionKind, Modifiers, Module, Op, Ty, UnOp, ValueDef, verify_module,
 };
 use erek_opt::dce::{Adce, CfgSimplify};
 use erek_opt::inline::{InlinePolicy, inline_module};
@@ -212,7 +212,7 @@ fn sccp_and_cfg_simplify_fold_throws_prune_exc_edges_and_sweep_dead_handler() {
         panic!("folded return value must be defined by LoadConst");
     };
     assert!(
-        matches!(module.insts[def_iid.index()].op, Op::LoadConst(cid) if module.consts.get(cid) == Some(&Const::number(30.0))),
+        matches!(module.insts[def_iid.index()].op, Op::LoadConst(cid) if module.consts.get(cid) == Some(ConstView::number(30.0))),
         "folded return value must equal 30.0"
     );
     let _ = (join, join_phi_iid);

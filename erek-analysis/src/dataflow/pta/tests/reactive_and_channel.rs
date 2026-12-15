@@ -77,10 +77,7 @@ fn channel_domains_and_candidate_handles_isolate_keys_and_preserve_non_escape() 
     let s_chan1 = m.sym.intern("ChanDomain1");
     let s_set = m.sym.intern("set");
     let s_get = m.sym.intern("get");
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     let (main_fn, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let obj_d0_k1_iid = InstId::new(m.insts.len() as u32);
@@ -299,10 +296,7 @@ fn custom_channel_canary_policy_promotes_catchall_without_escaping_clean_const_k
     let s_get = m.sym.intern("get");
     let s_json = m.sym.intern("JSON");
     let s_stringify = m.sym.intern("stringify");
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     let (_main, mb, mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 1);
     let dyn_key = mp[3];
@@ -689,10 +683,7 @@ fn root_sliced_pta_unrelated_map_get_and_set_do_not_activate_map_writers() {
 
     let c_undef = m.consts.intern(Const::Undefined);
     let c_k = m.consts.intern(Const::String(s_k));
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
 
     let (root_fn, rb, _rp) = add_cls_fn(&mut m, cid, "targetReader", FunctionKind::Function, 0);
     let r_undef = emit(&mut m, rb, Op::LoadConst(c_undef));
@@ -1319,10 +1310,7 @@ fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_doma
         m.sym.intern("ChanDomain2"),
         m.sym.intern("ChanDomain3"),
     ];
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     // Four separate writer functions, one per `ChannelDomain`, each writing `"sharedKey"`.
     let mut writer_fns = Vec::new();
@@ -1734,10 +1722,7 @@ fn channel_registry_16_domains_and_reactive_model_merge_preserve_msb_canary_isol
     let s_get = m.sym.intern("get");
     let s_c9 = m.sym.intern("ChanBus9");
     let s_c15 = m.sym.intern("ChanBus15");
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     // Domain 9 writer (clean, single write).
     let (w9_fn, w9b, _) = add_cls_fn(&mut m, cid, "writerDom9", FunctionKind::Function, 0);
@@ -2117,10 +2102,9 @@ fn for_each_wrapped_update_dispatches_element_method_and_skips_unset_sibling_unk
     let (_main, mb, _) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 0);
     let c_get_val_k = m.consts.intern(Const::String(s_get_val));
     let c_get_val_m = m.consts.intern(Const::method_ref(fn_get_val));
-    let elem_shape = m.consts.intern(Const::ObjectLiteral {
-        keys: vec![c_get_val_k],
-        values: vec![c_get_val_m],
-    });
+    let elem_shape = m
+        .consts
+        .intern_object([ObjectEntry::new(c_get_val_k, c_get_val_m)]);
     let elem_site = InstId::new(m.insts.len() as u32);
     let elem_obj = emit(&mut m, mb, Op::AllocObject { shape: elem_shape });
 
@@ -2661,10 +2645,7 @@ fn mega_channel_canary_postings_match_exact_catchall_and_scale_2000x2000() {
         let s_num_zero = m.sym.intern("0");
         let s_dyn_probe = m.sym.intern("dynProbe");
         let s_unmatched = m.sym.intern("unmatchedProp");
-        let c_empty = m.consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let c_empty = m.consts.intern_object([]);
         let c_zero = m.consts.intern(Const::Int32(0));
         let c_undef = m.consts.intern(Const::Undefined);
 
@@ -3555,10 +3536,7 @@ fn mega_channel_canary_postings_match_exact_catchall_and_scale_2000x2000() {
         let s_chan0 = m.sym.intern("ScaleChan0");
         let s_set = m.sym.intern("set");
         let s_get = m.sym.intern("get");
-        let c_empty = m.consts.intern(Const::ObjectLiteral {
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
+        let c_empty = m.consts.intern_object([]);
 
         let (main_fn, mb, mp) = add_cls_fn(&mut m, cid, "scaleMain", FunctionKind::Function, 1);
         m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;

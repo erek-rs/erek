@@ -21,9 +21,9 @@ use erek_ir::ssa_build::{
     prune_non_throwing_exceptional_edges, shrink_function_data, sweep_dead_blocks,
 };
 use erek_ir::{
-    Block, BlockId, CallKind, Catch, Const, ConstId, Dialect, Edge, EdgeKind, EnvBase, FrameAbi,
-    FuncId, FuncRole, FunctionData, FunctionKind, InstId, Loc, Modifiers, Op, OwnStoreKind,
-    TryRegion, Ty, Value, ValueDef, ValueId,
+    Block, BlockId, CallKind, Catch, Const, ConstId, ConstView, Dialect, Edge, EdgeKind, EnvBase,
+    FrameAbi, FuncId, FuncRole, FunctionData, FunctionKind, InstId, Loc, Modifiers, Op,
+    OwnStoreKind, TryRegion, Ty, Value, ValueDef, ValueId,
 };
 
 use crate::lift::backend::HbcLiftBackend;
@@ -727,7 +727,7 @@ fn patch_deferred_slot_ops<B: HbcLiftBackend>(ctx: &mut FnLiftCtx<'_, B>) -> Res
             if let Some(kv) = key_opt
                 && !matches!(kv, SldValue::PrivateName)
                 && let Ok(cid) = ctx.backend.intern_sld_value(kv)
-                && let Some(&Const::String(sym)) = ctx.backend.get_const(cid)
+                && let Some(ConstView::String(sym)) = ctx.backend.get_const(cid)
             {
                 rewrite_slot_inst_name(ctx, item.inst_id, item.obj_val, sym, item.val_opt);
             }

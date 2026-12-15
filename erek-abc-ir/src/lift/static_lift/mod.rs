@@ -29,7 +29,7 @@
 //!   identical [`erek_ir::Module`]s.
 
 pub(crate) mod cfg;
-mod translate;
+pub(crate) mod translate;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -999,8 +999,10 @@ pub(crate) fn lift_static_file_impl(
                 other => metadata::ty_of(&mut lf, other),
             };
             let f_mods = static_field_modifiers(f.access_flags, f.is_external || class.is_external);
-            let initial_value = lift_static_field_initial_value(&mut lf, f)?;
-            let annotations = metadata::lift_annotations(&mut lf, &f.annotations);
+            let iv_res = lift_static_field_initial_value(&mut lf, f);
+            let initial_value = lf.check_const_overflow(iv_res)?;
+            let ann_res = metadata::lift_annotations(&mut lf, &f.annotations);
+            let annotations = lf.check_const_overflow(ann_res)?;
             field_infos.push(StaticFieldInfo {
                 class_id,
                 field_id: FieldId::new(fi as u32),
@@ -1017,7 +1019,8 @@ pub(crate) fn lift_static_file_impl(
             });
         }
 
-        let annotations = metadata::lift_annotations(&mut lf, &class.annotations);
+        let cls_ann_res = metadata::lift_annotations(&mut lf, &class.annotations);
+        let annotations = lf.check_const_overflow(cls_ann_res)?;
         let methods: Vec<FuncId> = (0..class.methods.len())
             .map(|mi| FuncId::new(func_base + mi as u32))
             .collect();
@@ -1160,7 +1163,8 @@ pub(crate) fn lift_static_file_impl(
                 return_ty: Some(ret_ty.clone()),
                 param_tys,
             });
-            fd.annotations = metadata::lift_annotations(&mut lf, &method.annotations);
+            let ann_res = metadata::lift_annotations(&mut lf, &method.annotations);
+            fd.annotations = lf.check_const_overflow(ann_res)?;
             method_infos.push(StaticMethodInfo {
                 owner_class: class_id,
                 name: name_sym,
@@ -1227,14 +1231,16 @@ pub(crate) fn lift_static_file_impl(
     };
 
     // ── Pass 2b/2c: Lift method bodies sequentially or in parallel ──────────
+    lf.check_const_overflow(Ok(()))?;
     if use_parallel {
-        lift_static_methods_parallel(
+        let res = lift_static_methods_parallel(
             &mut lf,
             &table,
             &class_schedule,
             total_file_methods,
             options.retain_tail_capacity,
-        )?;
+        );
+        lf.check_const_overflow(res)?;
     } else {
         let est_blocks = total_file_methods.saturating_mul(5);
         if options.retain_tail_capacity {
@@ -1266,18 +1272,27 @@ pub(crate) fn lift_static_file_impl(
                         Dialect::StaticArkTS,
                     ),
                 );
-                {
+                let res = {
                     let mut backend = SeqStaticBackend {
                         lf: &mut lf,
                         table: &table,
                     };
                     if fd.is_bodyless() {
-                        populate_bodyless_params(&mut backend, class_id, method, &mut fd)?;
+                        populate_bodyless_params(&mut backend, class_id, method, &mut fd)
                     } else {
-                        let body = method.body.as_ref().ok_or(LiftError::NoBody)?;
-                        lift_static_method_body(&mut backend, class_id, method, body, &mut fd)?;
+                        match method.body.as_ref() {
+                            Some(body) => lift_static_method_body(
+                                &mut backend,
+                                class_id,
+                                method,
+                                body,
+                                &mut fd,
+                            ),
+                            None => Err(LiftError::NoBody),
+                        }
                     }
-                }
+                };
+                lf.check_const_overflow(res)?;
                 lf.module.functions[func_id.index()] = fd;
             }
         }
@@ -1298,6 +1313,10 @@ pub(crate) fn lift_static_file_impl(
         }
     }
 
+    if let Some(err) = lf.const_overflow {
+        return Err(LiftError::ConstPoolOverflow(err));
+    }
+
     if !options.retain_tail_capacity {
         for cls in &mut lf.module.classes {
             cls.interfaces.shrink_to_fit();
@@ -1316,11 +1335,35 @@ pub(crate) fn lift_static_file_impl(
 }
 
 /// Completed per-method fragment produced by a Rayon worker during static Pass 2b.
-struct StaticMethodFragment {
+pub(super) struct StaticMethodFragment {
+    pub(super) fd: FunctionData,
+    pub(super) arenas: LocalArenas,
+    pub(super) const_events: Vec<StaticConstEvent>,
+    pub(super) debug_source_code_sid: Option<StringId>,
+    pub(super) local_const_overflow: bool,
+}
+
+/// Finalize a static worker's result, prioritizing any worker-local
+/// `ConstId` overflow ahead of intervening body errors (`#148`).
+#[inline]
+pub(super) fn finalize_static_worker_fragment(
+    backend: ParStaticBackend<'_, '_>,
     fd: FunctionData,
-    arenas: LocalArenas,
-    const_events: Vec<StaticConstEvent>,
-    debug_source_code_sid: Option<StringId>,
+    res: Result<(), LiftError>,
+) -> Result<StaticMethodFragment, LiftError> {
+    if backend.local_const_overflow {
+        return Err(LiftError::ConstPoolOverflow(
+            erek_ir::consts::ConstPoolOverflow,
+        ));
+    }
+    res?;
+    Ok(StaticMethodFragment {
+        fd,
+        arenas: backend.arenas,
+        const_events: backend.const_events,
+        debug_source_code_sid: backend.debug_source_code_sid,
+        local_const_overflow: backend.local_const_overflow,
+    })
 }
 
 /// Zero-allocation [`IdRemapper`] for merging worker-local [`ConstId`]s and
@@ -1526,13 +1569,8 @@ fn lift_static_methods_parallel<'f>(
                         None => Err(LiftError::NoBody),
                     }
                 };
-                match res {
-                    Ok(()) => Some(Ok(StaticMethodFragment {
-                        fd,
-                        arenas: backend.arenas,
-                        const_events: backend.const_events,
-                        debug_source_code_sid: backend.debug_source_code_sid,
-                    })),
+                match finalize_static_worker_fragment(backend, fd, res) {
+                    Ok(frag) => Some(Ok(frag)),
                     Err(err) => {
                         min_err_idx.fetch_min(job_idx, Ordering::Relaxed);
                         Some(Err(err))
@@ -1589,12 +1627,17 @@ fn lift_static_methods_parallel<'f>(
             unreachable!("no job before min_err_idx can be skipped");
         };
         let mut frag = res?;
+        if frag.local_const_overflow {
+            return Err(LiftError::ConstPoolOverflow(
+                erek_ir::consts::ConstPoolOverflow,
+            ));
+        }
         const_map.clear();
 
         for ev in frag.const_events {
             match ev {
                 StaticConstEvent::Intern(c) => {
-                    const_map.push(lf.module.consts.intern(c));
+                    const_map.push(lf.module.consts.try_intern(c)?);
                 }
                 StaticConstEvent::LitArray(idx) => {
                     let cid = resolve::const_for_literal_array(lf, idx)?;

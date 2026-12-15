@@ -543,10 +543,7 @@ fn es2abc_dynamic_arkts_getter_hides_three_abi_slots() {
         },
     );
 
-    let empty_shape = m.consts.push(erek_ir::Const::ObjectLiteral {
-        keys: vec![],
-        values: vec![],
-    });
+    let empty_shape = m.consts.push(erek_ir::Const::ObjectLiteral(vec![]));
     let obj = emit(&mut m, b_main, Op::AllocObject { shape: empty_shape });
     let getter_closure = emit(
         &mut m,

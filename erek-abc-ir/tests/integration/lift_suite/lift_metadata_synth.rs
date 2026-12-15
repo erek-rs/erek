@@ -393,7 +393,7 @@ fn field_initial_values_i64_f32_f64_and_none() {
     let init = |name: &str| {
         field(name)
             .initial_value
-            .map(|cid| m.consts.get(cid).unwrap().clone())
+            .map(|cid| m.consts.get(cid).unwrap().to_owned_const())
     };
     assert_eq!(init("a"), Some(Const::number(-7.0)), "I64 → f64 const");
     assert_eq!(init("b"), Some(Const::number(1.5)), "F32 → f64 const");
@@ -511,7 +511,7 @@ fn type_summary_offset_field_yields_no_initial_value_and_preserves_scope_names()
         .expect("scopeNames field populates ClassData::scope_names");
     assert_eq!(
         m.consts.get(scope_cid),
-        Some(&Const::ArrayLiteral(vec![alpha_cid])),
+        Some(erek_ir::ConstView::ArrayLiteral(&[alpha_cid])),
         "typeSummaryOffset LiteralArrayRef after scopeNames must not clobber scope_names"
     );
 }
@@ -719,15 +719,16 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     let f_u1 = field_by("flags");
     assert_eq!(f_u1.ty, Ty::Static(StaticTy::Reference(z_cls)));
     let u1_outer = f_u1.initial_value.expect("u1[] initial_value lifted");
-    let Some(Const::ArrayLiteral(u1_elems)) = m.consts.get(u1_outer) else {
+    let Some(erek_ir::ConstView::ArrayLiteral(u1_elems)) = m.consts.get(u1_outer) else {
         panic!("expected outer ArrayLiteral for u1[]");
     };
     assert_eq!(u1_elems.len(), 1);
+    let u1_elem0 = u1_elems[0];
     assert_eq!(
-        m.consts.get(u1_elems[0]),
-        Some(&Const::TypedArrayLiteral {
+        m.consts.get(u1_elem0),
+        Some(erek_ir::ConstView::TypedArrayLiteral {
             tag: TypedArrayTag::U1,
-            items: vec![c_true, c_false, c_true],
+            items: &[c_true, c_false, c_true],
         })
     );
 
@@ -735,30 +736,33 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     let f_dd = field_by("matrix");
     assert_eq!(f_dd.ty, Ty::Static(StaticTy::Reference(dd_cls)));
     let dd_outer = f_dd.initial_value.expect("f64[][] initial_value lifted");
-    let Some(Const::ArrayLiteral(rows)) = m.consts.get(dd_outer) else {
+    let Some(erek_ir::ConstView::ArrayLiteral(rows)) = m.consts.get(dd_outer) else {
         panic!("expected outer ArrayLiteral for f64[][]");
     };
     assert_eq!(rows.len(), 2);
-    let Some(Const::ArrayLiteral(r0)) = m.consts.get(rows[0]) else {
+    let (row0, row1) = (rows[0], rows[1]);
+    let Some(erek_ir::ConstView::ArrayLiteral(r0)) = m.consts.get(row0) else {
         panic!("expected row0 ArrayLiteral");
     };
     assert_eq!(r0.len(), 1);
+    let r0_0 = r0[0];
     assert_eq!(
-        m.consts.get(r0[0]),
-        Some(&Const::TypedArrayLiteral {
+        m.consts.get(r0_0),
+        Some(erek_ir::ConstView::TypedArrayLiteral {
             tag: TypedArrayTag::F64,
-            items: vec![c_1_5, c_neg_2_25],
+            items: &[c_1_5, c_neg_2_25],
         })
     );
-    let Some(Const::ArrayLiteral(r1)) = m.consts.get(rows[1]) else {
+    let Some(erek_ir::ConstView::ArrayLiteral(r1)) = m.consts.get(row1) else {
         panic!("expected row1 ArrayLiteral");
     };
     assert_eq!(r1.len(), 1);
+    let r1_0 = r1[0];
     assert_eq!(
-        m.consts.get(r1[0]),
-        Some(&Const::TypedArrayLiteral {
+        m.consts.get(r1_0),
+        Some(erek_ir::ConstView::TypedArrayLiteral {
             tag: TypedArrayTag::F64,
-            items: Vec::new(),
+            items: &[],
         })
     );
 
@@ -768,15 +772,16 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     let ps_outer = f_ps
         .initial_value
         .expect("panda.String[] initial_value lifted");
-    let Some(Const::ArrayLiteral(ps_elems)) = m.consts.get(ps_outer) else {
+    let Some(erek_ir::ConstView::ArrayLiteral(ps_elems)) = m.consts.get(ps_outer) else {
         panic!("expected outer ArrayLiteral for panda.String[]");
     };
     assert_eq!(ps_elems.len(), 1);
+    let ps_elem0 = ps_elems[0];
     assert_eq!(
-        m.consts.get(ps_elems[0]),
-        Some(&Const::TypedArrayLiteral {
+        m.consts.get(ps_elem0),
+        Some(erek_ir::ConstView::TypedArrayLiteral {
             tag: TypedArrayTag::String,
-            items: vec![c_alpha, c_beta],
+            items: &[c_alpha, c_beta],
         })
     );
 
@@ -789,7 +794,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
         .expect("scopeNames routed to ClassData::scope_names");
     assert_eq!(
         m.consts.get(cfg_scope_cid),
-        Some(&Const::ArrayLiteral(vec![c_cfg_scope]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_cfg_scope]))
     );
 
     let f_tso = field_by(TYPE_SUMMARY_OFFSET_FIELD);
@@ -811,7 +816,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
         .expect("standalone scope names attached to main");
     assert_eq!(
         m.consts.get(main_scope),
-        Some(&Const::ArrayLiteral(vec![c_st_scope]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_st_scope]))
     );
 
     // 2. Pandasm round-trip (`parse_file` -> `encode` -> `decode` -> `lift_file`)
@@ -885,28 +890,29 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     };
     assert_eq!(
         m_pa.consts.get(rec_field_init("flags")),
-        Some(&Const::ArrayLiteral(vec![b_t, b_f]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[b_t, b_f]))
     );
     let pa_mat = rec_field_init("matrix");
-    let Some(Const::ArrayLiteral(pa_rows)) = m_pa.consts.get(pa_mat) else {
+    let Some(erek_ir::ConstView::ArrayLiteral(pa_rows)) = m_pa.consts.get(pa_mat) else {
         panic!("expected outer ArrayLiteral for pandasm f64[][]");
     };
     assert_eq!(pa_rows.len(), 2);
+    let (pa_r0, pa_r1) = (pa_rows[0], pa_rows[1]);
     assert_eq!(
-        m_pa.consts.get(pa_rows[0]),
-        Some(&Const::ArrayLiteral(vec![n_1_5, n_neg_2_5]))
+        m_pa.consts.get(pa_r0),
+        Some(erek_ir::ConstView::ArrayLiteral(&[n_1_5, n_neg_2_5]))
     );
     assert_eq!(
-        m_pa.consts.get(pa_rows[1]),
-        Some(&Const::ArrayLiteral(vec![bti_0]))
+        m_pa.consts.get(pa_r1),
+        Some(erek_ir::ConstView::ArrayLiteral(&[bti_0]))
     );
     assert_eq!(
         m_pa.consts.get(rec_field_init("tags")),
-        Some(&Const::ArrayLiteral(vec![c_hello, c_world]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_hello, c_world]))
     );
     assert_eq!(
         m_pa.consts.get(rec_field_init("scopeNames")),
-        Some(&Const::ArrayLiteral(vec![b_t]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[b_t]))
     );
     let st_rec = &m_pa.classes[class_id_of(&m_pa, ES_SCOPE_NAMES_RECORD_DESCRIPTOR).index()];
     let st_arr_cid = st_rec.fields[0]
@@ -914,7 +920,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
         .expect("array-ranked `[Z` field on _ESScopeNamesRecord lifts as field default");
     assert_eq!(
         m_pa.consts.get(st_arr_cid),
-        Some(&Const::ArrayLiteral(vec![b_f]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[b_f]))
     );
 
     // 3. Out-of-range `LiteralArrayRef` on an array-ranked field returns typed `LiftError`.
@@ -1105,7 +1111,7 @@ fn annotation_element_kinds_matrix() {
         let AnnValue::Const(c) = v else {
             panic!("expected AnnValue::Const, got {v:?}")
         };
-        m.consts.get(*c).expect("const").clone()
+        m.consts.get(*c).expect("const").to_owned_const()
     };
 
     // ── annotation_value scalar arms (metadata.rs:311-326) ──
@@ -1150,11 +1156,11 @@ fn annotation_element_kinds_matrix() {
         let AnnValue::Const(c) = v else {
             panic!("expected AnnValue::Const, got {v:?}")
         };
-        let Some(Const::ArrayLiteral(ids)) = m.consts.get(*c) else {
+        let Some(erek_ir::ConstView::ArrayLiteral(ids)) = m.consts.get(*c) else {
             panic!("expected ArrayLiteral, got {:?}", m.consts.get(*c))
         };
         ids.iter()
-            .map(|&id| m.consts.get(id).expect("elem const").clone())
+            .map(|&id| m.consts.get(id).expect("elem const").to_owned_const())
             .collect()
     };
     assert_eq!(
@@ -1340,7 +1346,7 @@ fn annotation_degrade_arms_for_dangling_identities() {
         let AnnValue::Const(c) = v else {
             panic!("expected AnnValue::Const, got {v:?}")
         };
-        m.consts.get(*c).expect("const").clone()
+        m.consts.get(*c).expect("const").to_owned_const()
     };
     assert_eq!(
         const_of(&by_name["rec_miss"]),
@@ -1375,7 +1381,7 @@ fn annotation_degrade_arms_for_dangling_identities() {
     let lit_elems: Vec<Const> = match const_of(&by_name["lit"]) {
         Const::ArrayLiteral(ids) => ids
             .into_iter()
-            .map(|id| m.consts.get(id).expect("elem const").clone())
+            .map(|id| m.consts.get(id).expect("elem const").to_owned_const())
             .collect(),
         other => panic!("expected ArrayLiteral, got {other:?}"),
     };
@@ -1508,7 +1514,7 @@ fn annotation_value_as_const_exotic_array_elements() {
     let c_ann_desc = m.consts.intern(Const::String(ann_desc_sym));
     assert_eq!(
         m.consts.get(arr_cid),
-        Some(&Const::ArrayLiteral(vec![
+        Some(erek_ir::ConstView::ArrayLiteral(&[
             c_neg3,       // I64
             c_nine,       // U64
             c_half,       // F64
@@ -1991,11 +1997,11 @@ fn deep_nested_annotation_array_lifts_iteratively() {
     };
     let mut cur_cid = cid;
     for _ in 0..depth {
-        let Some(Const::ArrayLiteral(elems)) = m.consts.get(cur_cid) else {
+        let Some(erek_ir::ConstView::ArrayLiteral(elems)) = m.consts.get(cur_cid) else {
             panic!("expected ArrayLiteral");
         };
         assert_eq!(elems.len(), 1);
         cur_cid = elems[0];
     }
-    assert_eq!(m.consts.get(cur_cid), Some(&Const::Bool(true)));
+    assert_eq!(m.consts.get(cur_cid), Some(erek_ir::ConstView::Bool(true)));
 }

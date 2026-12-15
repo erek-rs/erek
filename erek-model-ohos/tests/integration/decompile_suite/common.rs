@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, ObjectEntry};
 use erek_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
 use erek_ir::module::{ClassData, FunctionKind};
 use erek_ir::ty::Ty;
@@ -189,9 +189,19 @@ pub fn const_array(m: &mut Module, items: Vec<Const>) -> ConstId {
 
 /// Intern scalar key/value constants and push a `Const::ObjectLiteral` referencing them.
 pub fn const_object(m: &mut Module, keys: Vec<Const>, values: Vec<Const>) -> ConstId {
+    assert_eq!(
+        keys.len(),
+        values.len(),
+        "const_object test helper expects equal key/value lengths"
+    );
     let kids: Vec<ConstId> = keys.into_iter().map(|c| m.consts.intern(c)).collect();
     let vids: Vec<ConstId> = values.into_iter().map(|c| m.consts.intern(c)).collect();
-    m.consts.push_object(kids, vids)
+    let entries: Vec<ObjectEntry> = kids
+        .into_iter()
+        .zip(vids)
+        .map(|(k, v)| ObjectEntry::new(k, v))
+        .collect();
+    m.consts.push_object(entries)
 }
 
 /// `lhs + rhs` in left-to-right JS evaluation order (`#107`).

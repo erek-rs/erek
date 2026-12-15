@@ -103,7 +103,7 @@ fn hits_sort_strictly_by_fact_and_sink_at_same_call_and_position() {
             default: None,
         },
     );
-    let empty_shape = m.consts.push_object(Vec::new(), Vec::new());
+    let empty_shape = m.consts.push_object([]);
     let obj = emit_val(&mut m, b_main, Op::AllocObject { shape: empty_shape });
 
     // Store `second_prop` FIRST and `first_prop` SECOND so solver arrival order

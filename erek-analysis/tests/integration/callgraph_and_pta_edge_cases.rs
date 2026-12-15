@@ -20,7 +20,7 @@ use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl,
 use erek_ir::op::ModuleVarKind;
 use erek_ir::{
     CallKind, ClassId, Const, DefineClassData, Edge, EdgeKind, FuncId, InstId, LexEnvKind, Module,
-    Op,
+    ObjectEntry, Op,
 };
 
 #[test]
@@ -1009,10 +1009,7 @@ fn refine_with_points_to_keeps_class_and_object_literal_methods_open() {
     let v_lit_run = push_const(&mut m, Const::method_ref(lit_run));
     let lit_shape = push_const(
         &mut m,
-        Const::ObjectLiteral {
-            keys: vec![k_run],
-            values: vec![v_lit_run],
-        },
+        Const::ObjectLiteral(vec![ObjectEntry::new(k_run, v_lit_run)]),
     );
     let _lit_obj = emit(&mut m, b, Op::AllocObject { shape: lit_shape });
     // Also record one direct call to `lit_run(cb2)` and `gen_run(cb3)` in `base`.

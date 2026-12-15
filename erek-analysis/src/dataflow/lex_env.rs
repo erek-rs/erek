@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
-use erek_ir::{BlockId, Const, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId};
+use erek_ir::{
+    BlockId, ConstView, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId,
+};
 
 use crate::module_link::ModuleLinkTable;
 
@@ -235,10 +237,10 @@ impl StaticLexEnvIndex {
 
         for (vi, val) in module.values.iter().enumerate() {
             if let ValueDef::Const(cid) = val.def
-                && let Some(Const::MethodRef { func, .. }) = module.consts.get(cid)
+                && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
             {
                 let vid = ValueId::new(vi as u32);
-                val_funcs[vi].insert(*func);
+                val_funcs[vi].insert(func);
                 val_queue.push_back(vid);
             }
         }
@@ -263,10 +265,10 @@ impl StaticLexEnvIndex {
                             }
                         }
                         Op::LoadConst(cid) => {
-                            if let Some(Const::MethodRef { func, .. }) = module.consts.get(*cid)
+                            if let Some(ConstView::MethodRef { func, .. }) = module.consts.get(*cid)
                                 && let Some(res) = inst.result
                                 && let Some(set) = val_funcs.get_mut(res.index())
-                                && set.insert(*func)
+                                && set.insert(func)
                             {
                                 val_queue.push_back(res);
                             }

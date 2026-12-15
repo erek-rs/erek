@@ -372,10 +372,7 @@ fn root_class_hole_heritage_enables_this_filter_and_static_const_strings() {
     );
 
     let payload_iid = InstId::new(m.insts.len() as u32);
-    let c_empty_obj = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty_obj = m.consts.intern_object([]);
     let payload = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
     let unrelated = emit(&mut m, mb, Op::AllocObject { shape: c_empty_obj });
     let s_other_key = m.sym.intern("otherKey");
@@ -523,10 +520,7 @@ fn unshadowed_one_arg_json_stringify_preserves_non_escaped_alloc_and_fires_to_js
     let s_to_json = m.sym.intern("toJSON");
     let s_leaked = m.sym.intern("leaked");
 
-    let c_empty = m.consts.intern(Const::ObjectLiteral {
-        keys: Vec::new(),
-        values: Vec::new(),
-    });
+    let c_empty = m.consts.intern_object([]);
 
     // Malicious `toJSON() { globalThis.leaked = this; return {}; }`
     let (evil_to_json, etj_p) = add_static_func(&mut m, "evilToJson", 0);
@@ -616,10 +610,7 @@ fn unshadowed_one_arg_json_stringify_preserves_non_escaped_alloc_and_fires_to_js
     // 2. Malicious `evilObj = { toJSON: evilToJson }`; `JSON.stringify(evilObj)`.
     let c_tj_k = m.consts.intern(Const::String(s_to_json));
     let c_tj_m = m.consts.intern(Const::method_ref(evil_to_json));
-    let c_evil_shape = m.consts.intern(Const::ObjectLiteral {
-        keys: vec![c_tj_k],
-        values: vec![c_tj_m],
-    });
+    let c_evil_shape = m.consts.intern_object([ObjectEntry::new(c_tj_k, c_tj_m)]);
     let evil_obj_site = InstId::new(m.insts.len() as u32);
     let evil_obj = emit(
         &mut m,

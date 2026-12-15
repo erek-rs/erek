@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use super::*;
 use crate::callgraph::CallGraph;
 use crate::testutil::*;
-use erek_ir::{CallKind, Const, Modifiers, Op, ValueDef, ValueId};
+use erek_ir::{CallKind, Const, ConstView, Modifiers, Op, ValueDef, ValueId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ValFact {
@@ -859,7 +859,7 @@ fn identity_return_subsumed_by_ctr_eliminates_replay_and_preserves_facts() {
                         out.emit(StateFact::GlobalState);
                     }
                     if let Some(inst) = module.inst(curr)
-                        && matches!(&inst.op, Op::LoadConst(cid) if matches!(module.consts.get(*cid), Some(Const::String(s)) if module.sym.resolve(*s) == Some("tainted_arg")))
+                        && matches!(&inst.op, Op::LoadConst(cid) if matches!(module.consts.get(*cid), Some(ConstView::String(s)) if module.sym.resolve(s) == Some("tainted_arg")))
                         && let Some(r) = inst.result
                     {
                         out.emit(StateFact::Val(r));

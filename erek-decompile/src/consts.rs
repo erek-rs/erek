@@ -12,7 +12,7 @@ use std::collections::HashSet;
 #[cfg(test)]
 use std::sync::Arc;
 
-use erek_ir::consts::{Const, ConstMethodIndex};
+use erek_ir::consts::{Const, ConstMethodIndex, ConstView, ObjectEntry};
 use erek_ir::module::Module;
 use erek_ir::{ConstId, FuncId, Sym};
 
@@ -61,7 +61,7 @@ pub fn lit_of_sym(module: &Module, sym: Sym) -> Lit {
 /// to a [`Lit`] tree iteratively with an active-ancestor cycle guard.
 pub fn const_to_lit(module: &Module, c: &Const) -> Option<Lit> {
     let mut active = HashSet::new();
-    const_to_lit_with_active(module, c, &mut active, false)
+    const_to_lit_with_active(module, c.as_view(), &mut active, false)
 }
 
 enum ConstBuildFrame<'a> {
@@ -73,8 +73,7 @@ enum ConstBuildFrame<'a> {
     },
     Object {
         owner: Option<ConstId>,
-        keys: &'a [ConstId],
-        values: &'a [ConstId],
+        entries: &'a [ObjectEntry],
         idx: usize,
         pending_key: Option<Lit>,
         out: Vec<(Lit, Lit)>,
@@ -86,68 +85,68 @@ enum ConstBuildFrame<'a> {
     },
 }
 
-fn scalar_const_to_lit(module: &Module, c: &Const, static_dialect: bool) -> Option<Lit> {
+fn scalar_const_to_lit(module: &Module, c: ConstView<'_>, static_dialect: bool) -> Option<Lit> {
     Some(match c {
-        Const::Undefined => Lit::Undefined,
-        Const::Hole => Lit::Hole,
-        Const::Null => {
+        ConstView::Undefined => Lit::Undefined,
+        ConstView::Hole => Lit::Hole,
+        ConstView::Null => {
             if static_dialect {
                 Lit::Undefined
             } else {
                 Lit::Null
             }
         }
-        Const::LitNull(_) => Lit::Null,
-        Const::Bool(b) => Lit::Bool(*b),
-        Const::Int8(n) => {
+        ConstView::LitNull(_) => Lit::Null,
+        ConstView::Bool(b) => Lit::Bool(b),
+        ConstView::Int8(n) => {
             if static_dialect {
-                Lit::Int64(*n as i64)
+                Lit::Int64(i64::from(n))
             } else {
-                Lit::Number((*n as f64).to_bits())
+                Lit::Number(f64::from(n).to_bits())
             }
         }
-        Const::Int32(n) => {
+        ConstView::Int32(n) => {
             if static_dialect {
-                Lit::Int64((*n as i32) as i64)
+                Lit::Int64(i64::from(n as i32))
             } else {
-                Lit::Number(((*n as i32) as f64).to_bits())
+                Lit::Number(f64::from(n as i32).to_bits())
             }
         }
-        Const::Float32(bits) => Lit::Number((f32::from_bits(*bits) as f64).to_bits()),
-        Const::Number(bits) => Lit::Number(*bits),
-        Const::Int64(v) => Lit::Int64(*v),
-        Const::UInt64(v) => Lit::UInt64(*v),
-        Const::Accessor(n) | Const::BuiltinTypeIndex(n) => {
+        ConstView::Float32(bits) => Lit::Number(f64::from(f32::from_bits(bits)).to_bits()),
+        ConstView::Number(bits) => Lit::Number(bits),
+        ConstView::Int64(v) => Lit::Int64(v),
+        ConstView::UInt64(v) => Lit::UInt64(v),
+        ConstView::Accessor(n) | ConstView::BuiltinTypeIndex(n) => {
             if static_dialect {
-                Lit::Int64(*n as i64)
+                Lit::Int64(i64::from(n))
             } else {
-                Lit::Number((*n as f64).to_bits())
+                Lit::Number(f64::from(n).to_bits())
             }
         }
-        Const::MethodAffiliate(n) => {
+        ConstView::MethodAffiliate(n) => {
             if static_dialect {
-                Lit::Int64(*n as i64)
+                Lit::Int64(i64::from(n))
             } else {
-                Lit::Number((*n as f64).to_bits())
+                Lit::Number(f64::from(n).to_bits())
             }
         }
-        Const::String(s) | Const::EtsImplements(s) => lit_of_sym(module, *s),
-        Const::BigInt(s) => Lit::BigInt(sym_str(module, *s)),
-        Const::MethodRef { func, .. } => Lit::MethodRef(*func),
-        Const::ArrayLiteral(_)
-        | Const::TypedArrayLiteral { .. }
-        | Const::ObjectLiteral { .. }
-        | Const::LiteralBufferRef(_) => return None,
+        ConstView::String(s) | ConstView::EtsImplements(s) => lit_of_sym(module, s),
+        ConstView::BigInt(s) => Lit::BigInt(sym_str(module, s)),
+        ConstView::MethodRef { func, .. } => Lit::MethodRef(func),
+        ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_)
+        | ConstView::LiteralBufferRef(_) => return None,
     })
 }
 
 fn push_const_frame<'a>(
-    c: &'a Const,
+    c: ConstView<'a>,
     owner: Option<ConstId>,
     frames: &mut Vec<ConstBuildFrame<'a>>,
 ) {
     match c {
-        Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. } => {
+        ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. } => {
             frames.push(ConstBuildFrame::Array {
                 owner,
                 items,
@@ -155,17 +154,16 @@ fn push_const_frame<'a>(
                 out: Vec::with_capacity(items.len()),
             });
         }
-        Const::ObjectLiteral { keys, values } => frames.push(ConstBuildFrame::Object {
+        ConstView::ObjectLiteral(entries) => frames.push(ConstBuildFrame::Object {
             owner,
-            keys,
-            values,
+            entries,
             idx: 0,
             pending_key: None,
-            out: Vec::with_capacity(keys.len().min(values.len())),
+            out: Vec::with_capacity(entries.len()),
         }),
-        Const::LiteralBufferRef(target) => frames.push(ConstBuildFrame::Ref {
+        ConstView::LiteralBufferRef(target) => frames.push(ConstBuildFrame::Ref {
             owner,
-            target: *target,
+            target,
             resolved: false,
         }),
         _ => {}
@@ -181,9 +179,9 @@ pub(crate) const MAX_LIT_NODES: usize = 16_384;
 /// Maximum exact safe integer magnitude in IEEE-754 `f64` (`2^53 - 1`).
 const MAX_SAFE_INTEGER_MAGNITUDE: u64 = 9_007_199_254_740_991;
 
-fn const_to_lit_with_active(
-    module: &Module,
-    root: &Const,
+fn const_to_lit_with_active<'a>(
+    module: &'a Module,
+    root: ConstView<'a>,
     active: &mut HashSet<ConstId>,
     static_dialect: bool,
 ) -> Option<Lit> {
@@ -236,13 +234,11 @@ fn const_to_lit_with_active(
             }
             ConstBuildFrame::Object {
                 owner,
-                keys,
-                values,
+                entries,
                 idx,
                 pending_key,
                 out,
             } => {
-                let len = keys.len().min(values.len());
                 if let Some(child_lit) = completed.take() {
                     if let Some(k_lit) = pending_key.take() {
                         out.push((k_lit, child_lit));
@@ -255,7 +251,7 @@ fn const_to_lit_with_active(
                     if expanded_nodes > MAX_LIT_NODES {
                         return None;
                     }
-                    let vcid = values[*idx - 1];
+                    let vcid = entries[*idx - 1].value;
                     let vchild = module.consts.get(vcid)?;
                     if let Some(vlit) = scalar_const_to_lit(module, vchild, static_dialect) {
                         out.push((k_lit, vlit));
@@ -266,12 +262,12 @@ fn const_to_lit_with_active(
                         }
                         push_const_frame(vchild, Some(vcid), &mut frames);
                     }
-                } else if *idx < len {
+                } else if *idx < entries.len() {
                     expanded_nodes += 1;
                     if expanded_nodes > MAX_LIT_NODES {
                         return None;
                     }
-                    let kcid = keys[*idx];
+                    let kcid = entries[*idx].key;
                     *idx += 1;
                     let kchild = module.consts.get(kcid)?;
                     if let Some(klit) = scalar_const_to_lit(module, kchild, static_dialect) {
@@ -743,10 +739,10 @@ pub fn render_static_float64(bits: u64) -> String {
 /// string (preserving `Const::Float32` `1.5f` / `Float.*` literals as well as
 /// nested array/object literal elements iteratively).
 pub(crate) fn render_const_static(module: &Module, id: ConstId) -> Option<String> {
-    if let Some(Const::Float32(bits)) = module.consts.get(id) {
-        return Some(render_static_float32(*bits));
+    if let Some(ConstView::Float32(bits)) = module.consts.get(id) {
+        return Some(render_static_float32(bits));
     }
-    if let Some(Const::ArrayLiteral(items) | Const::TypedArrayLiteral { items, .. }) =
+    if let Some(ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. }) =
         module.consts.get(id)
     {
         enum Task<'a> {
@@ -768,8 +764,9 @@ pub(crate) fn render_const_static(module: &Module, id: ConstId) -> Option<String
                 Task::Cid(cid) => {
                     let c = module.consts.get(cid)?;
                     match c {
-                        Const::Float32(bits) => vals.push(render_static_float32(*bits)),
-                        Const::ArrayLiteral(sub) | Const::TypedArrayLiteral { items: sub, .. } => {
+                        ConstView::Float32(bits) => vals.push(render_static_float32(bits)),
+                        ConstView::ArrayLiteral(sub)
+                        | ConstView::TypedArrayLiteral { items: sub, .. } => {
                             if !active.insert(cid) {
                                 return None;
                             }
@@ -1169,7 +1166,7 @@ mod tests {
         let cu = m.consts.intern(Const::UInt64(u64::MAX));
         let ksym = m.sym.intern("id");
         let ck = m.consts.intern(Const::String(ksym));
-        let obj = m.consts.push_object(vec![ck], vec![ci]);
+        let obj = m.consts.push_object([ObjectEntry::new(ck, ci)]);
         let arr = m.consts.push_array(vec![obj, cu]);
         let lit = lit_of(&m, arr).expect("resolve flat ConstPool graph");
         assert_eq!(

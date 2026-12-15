@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use erek_ir::{BlockId, CallKind, Const, EnvBase, InstId, Module, Op, UnOp, ValueDef, ValueId};
+use erek_ir::{BlockId, CallKind, ConstView, EnvBase, InstId, Module, Op, UnOp, ValueDef, ValueId};
 
 /// The result of fusion analysis for one function.
 #[derive(Debug, Default)]
@@ -39,12 +39,12 @@ pub struct Suppression {
 /// Extract an exact `0..=u32::MAX` element index from `c`, excluding `-0.0`,
 /// negative integers, fractional floats, and values `>= 2^32` (`#61` `R3-X5`).
 #[must_use]
-pub(crate) fn const_u32_index(c: &Const) -> Option<u32> {
+pub(crate) fn const_u32_index(c: ConstView<'_>) -> Option<u32> {
     match c {
-        Const::Int8(n) => Some(u32::from(*n)),
-        Const::Int32(n) if (*n as i32) >= 0 => Some(*n),
-        Const::Number(bits) => {
-            let n = f64::from_bits(*bits);
+        ConstView::Int8(n) => Some(u32::from(n)),
+        ConstView::Int32(n) if (n as i32) >= 0 => Some(n),
+        ConstView::Number(bits) => {
+            let n = f64::from_bits(bits);
             if !n.is_finite()
                 || (n == 0.0 && n.is_sign_negative())
                 || n < 0.0
@@ -136,7 +136,7 @@ fn is_undefined_const_load(module: &Module, iid: InstId) -> bool {
     let Op::LoadConst(cid) = &inst.op else {
         return false;
     };
-    matches!(module.consts.get(*cid), Some(Const::Undefined))
+    matches!(module.consts.get(*cid), Some(ConstView::Undefined))
 }
 
 /// The defining instruction of a value, when it is an instruction result.

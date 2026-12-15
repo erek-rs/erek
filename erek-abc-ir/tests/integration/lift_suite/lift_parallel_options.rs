@@ -145,6 +145,14 @@ fn lazy_span_and_parallel_options_produce_structurally_identical_modules() {
     let default_lazy = lift_file(&lazy_file).expect("default lift on lazy spans");
     assert!(verify_module(&default_lazy).errors.is_empty());
     assert_eq!(modules_structurally_eq(&seq_eager, &default_lazy), Ok(()));
+    assert_eq!(
+        seq_eager.consts.list_arena_len(),
+        default_lazy.consts.list_arena_len()
+    );
+    assert_eq!(
+        seq_eager.consts.property_arena_len(),
+        default_lazy.consts.property_arena_len()
+    );
 
     for threads in [1usize, 2, 4] {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -168,6 +176,14 @@ fn lazy_span_and_parallel_options_produce_structurally_identical_modules() {
             modules_structurally_eq(&seq_eager, &par_lazy),
             Ok(()),
             "parallel lazy lift diverged at {threads} Rayon threads"
+        );
+        assert_eq!(
+            seq_eager.consts.list_arena_len(),
+            par_lazy.consts.list_arena_len()
+        );
+        assert_eq!(
+            seq_eager.consts.property_arena_len(),
+            par_lazy.consts.property_arena_len()
         );
     }
 }

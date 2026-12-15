@@ -538,7 +538,7 @@ pub(super) fn provably_hole(module: &Module, v: ValueId) -> bool {
     let v = chase_mov(module, v);
     matches!(
         const_id_of(module, v).and_then(|cid| module.consts.get(cid)),
-        Some(erek_ir::Const::Hole)
+        Some(erek_ir::ConstView::Hole)
     )
 }
 
