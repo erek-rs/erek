@@ -87,7 +87,7 @@ macro_rules! define_hbc_op {
         /// integer-width (`LoadConstUInt8`/`LoadConstInt`), and branch-displacement (`Addr8`/`Addr32`)
         /// opcode pairs collapse into single variants while [`DecodedInst::raw_mnemonic`] preserves
         /// the exact wire mnemonic for lossless `.hasm` disassembly. Signature/semantic-changed
-        /// Hermes V1 (`v98`–`v99`) instructions carry explicit `*V98` variants (`ADR-26` §2.2).
+        /// Hermes V1 (`v98`–`v99`) instructions carry explicit `*V98` variants.
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub enum HbcOp {
             $(

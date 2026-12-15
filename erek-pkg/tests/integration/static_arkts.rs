@@ -1,13 +1,13 @@
 //! Hermetic L1 integration tests for ArkTS 1.2 (`static_core`) static and
-//! hybrid 1.1 + 1.2 container discovery (`MODULE_STATIC_ABC`, canonical Harmony
-//! ordering, `AbcDialectHint`, `ModulePartition` queries, and zero-recursion
-//! `ManifestSummary` ArkTS 1.2 fields).
+//! hybrid 1.1 + 1.2 container discovery (`ets/modules_static.abc`, canonical
+//! Harmony ordering, `AbcDialectHint`, `UnpackedPackage` / `ModulePartition`
+//! queries, and zero-recursion `ManifestSummary` ArkTS 1.2 fields).
 
 use crate::common::{hermes_hbc_payload, panda_abc_payload};
 use erek_pkg::{
-    AbcDialectHint, BytecodeKind, ContainerKind, MODULE_ABC, MODULE_JSON, MODULE_STATIC_ABC,
-    ManifestSummary, ModulePartition, PATCH_JSON, StoredZipBuilder, abc_modules,
-    parse_manifest_summary, peek_abc_dialect, pkg_modules, unpack_and_partition,
+    AbcDialectHint, BytecodeKind, ContainerKind, ManifestSummary, ModulePartition,
+    StoredZipBuilder, UnpackedPackage, abc_modules, parse_manifest_summary, peek_abc_dialect,
+    pkg_modules, unpack_and_partition,
 };
 
 #[test]
@@ -38,9 +38,9 @@ fn pure_static_0_1_0_7_hap_extracts_modules_static_abc_dialect_and_arkts_1_2_man
 
     let mut builder = StoredZipBuilder::new();
     builder
-        .add_file(MODULE_JSON, manifest)
+        .add_file("module.json", manifest)
         .expect("add module.json")
-        .add_file(MODULE_STATIC_ABC, &static_abc_v0107)
+        .add_file("ets/modules_static.abc", &static_abc_v0107)
         .expect("add ets/modules_static.abc");
     let hap_bytes = builder.into_bytes().expect("serialize pure static .hap");
 
@@ -59,15 +59,17 @@ fn pure_static_0_1_0_7_hap_extracts_modules_static_abc_dialect_and_arkts_1_2_man
     // 1. OpenHarmony `abc_modules` path.
     let abc_mods = abc_modules(&hap_bytes).expect("abc_modules on pure static .hap");
     assert_eq!(abc_mods.len(), 1);
-    assert_eq!(abc_mods[0].entry_name, MODULE_STATIC_ABC);
+    assert_eq!(abc_mods[0].entry_name, "ets/modules_static.abc");
     assert_eq!(abc_mods[0].abc_dialect_hint(), Some(AbcDialectHint::Static));
     assert_eq!(abc_mods[0].manifest_summary(), expected_manifest);
 
     // 2. Unified `unpack_and_partition` / `pkg_modules` path.
-    let (pkg_mods, partition) =
-        unpack_and_partition(&hap_bytes).expect("unpack_and_partition pure static .hap");
+    let UnpackedPackage {
+        modules: pkg_mods,
+        partition,
+    } = unpack_and_partition(&hap_bytes).expect("unpack_and_partition pure static .hap");
     assert_eq!(pkg_mods.len(), 1);
-    assert_eq!(pkg_mods[0].entry_name, MODULE_STATIC_ABC);
+    assert_eq!(pkg_mods[0].entry_name, "ets/modules_static.abc");
     assert_eq!(pkg_mods[0].kind, BytecodeKind::Abc);
     assert_eq!(pkg_mods[0].container_kind, ContainerKind::HarmonyModule);
     assert_eq!(pkg_mods[0].abc_dialect_hint(), Some(AbcDialectHint::Static));
@@ -93,14 +95,17 @@ fn pure_static_0_1_0_7_hap_extracts_modules_static_abc_dialect_and_arkts_1_2_man
         let payload = panda_abc_payload(ver, 0x56, 64);
         let mut hsp = StoredZipBuilder::new();
         hsp.add_file(
-            MODULE_JSON,
+            "module.json",
             br#"{"module":{"name":"static_hsp","type":"shared","arkTSMode":"static"}}"#,
         )
         .expect("add module.json")
-        .add_file(MODULE_STATIC_ABC, &payload)
+        .add_file("ets/modules_static.abc", &payload)
         .expect("add static abc");
         let hsp_bytes = hsp.into_bytes().expect("hsp bytes");
-        let (mods, part) = unpack_and_partition(&hsp_bytes).expect("unpack static hsp");
+        let UnpackedPackage {
+            modules: mods,
+            partition: part,
+        } = unpack_and_partition(&hsp_bytes).expect("unpack static hsp");
         assert_eq!(mods[0].abc_dialect_hint(), Some(AbcDialectHint::Static));
         assert!(part.has_static_abc());
         assert!(!part.has_dynamic_abc());
@@ -132,13 +137,13 @@ fn hybrid_1_1_and_1_2_hap_reorders_modules_abc_before_modules_static_abc_determi
     //   rank 1: `ets/modules_static.abc`
     //   rank 2: remaining entries in central-directory order.
     let mut hap = StoredZipBuilder::new();
-    hap.add_file(MODULE_JSON, manifest)
+    hap.add_file("module.json", manifest)
         .expect("add module.json")
         .add_file("ets/workers/SyncWorker.abc", &secondary_worker)
         .expect("add worker.abc")
-        .add_file(MODULE_STATIC_ABC, &static_main)
+        .add_file("ets/modules_static.abc", &static_main)
         .expect("add ets/modules_static.abc before ets/modules.abc")
-        .add_file(MODULE_ABC, &dynamic_main)
+        .add_file("ets/modules.abc", &dynamic_main)
         .expect("add ets/modules.abc last");
     let hap_bytes = hap.into_bytes().expect("hybrid 1.1+1.2 .hap");
 
@@ -147,7 +152,11 @@ fn hybrid_1_1_and_1_2_hap_reorders_modules_abc_before_modules_static_abc_determi
     let abc_names: Vec<&str> = abc_mods.iter().map(|m| m.entry_name.as_str()).collect();
     assert_eq!(
         abc_names,
-        [MODULE_ABC, MODULE_STATIC_ABC, "ets/workers/SyncWorker.abc"]
+        [
+            "ets/modules.abc",
+            "ets/modules_static.abc",
+            "ets/workers/SyncWorker.abc"
+        ]
     );
     assert_eq!(
         abc_mods[0].abc_dialect_hint(),
@@ -160,12 +169,18 @@ fn hybrid_1_1_and_1_2_hap_reorders_modules_abc_before_modules_static_abc_determi
     );
 
     // 2. `pkg_modules` / `unpack_and_partition` ordering & hybrid query.
-    let (pkg_mods, partition) =
-        unpack_and_partition(&hap_bytes).expect("unpack_and_partition hybrid .hap");
+    let UnpackedPackage {
+        modules: pkg_mods,
+        partition,
+    } = unpack_and_partition(&hap_bytes).expect("unpack_and_partition hybrid .hap");
     let pkg_names: Vec<&str> = pkg_mods.iter().map(|m| m.entry_name.as_str()).collect();
     assert_eq!(
         pkg_names,
-        [MODULE_ABC, MODULE_STATIC_ABC, "ets/workers/SyncWorker.abc"]
+        [
+            "ets/modules.abc",
+            "ets/modules_static.abc",
+            "ets/workers/SyncWorker.abc"
+        ]
     );
     assert_eq!(
         pkg_mods[0].abc_dialect_hint(),
@@ -194,25 +209,27 @@ fn hybrid_1_1_and_1_2_hap_reorders_modules_abc_before_modules_static_abc_determi
     // 3. Triple-hybrid RNOH + ArkTS 1.1 + ArkTS 1.2 container (`rawfile` HBC placed first in CD).
     let mut triple_hap = StoredZipBuilder::new();
     triple_hap
-        .add_file(MODULE_JSON, manifest)
+        .add_file("module.json", manifest)
         .expect("add")
         .add_file("resources/rawfile/bundle.harmony.js", &rnoh_guest)
         .expect("add hbc first")
-        .add_file(MODULE_STATIC_ABC, &static_main)
+        .add_file("ets/modules_static.abc", &static_main)
         .expect("add static second")
         .add_file("ets/workers/SyncWorker.abc", &secondary_worker)
         .expect("add worker third")
-        .add_file(MODULE_ABC, &dynamic_main)
+        .add_file("ets/modules.abc", &dynamic_main)
         .expect("add dynamic main last");
     let triple_bytes = triple_hap.into_bytes().expect("triple .hap");
-    let (triple_mods, triple_part) =
-        unpack_and_partition(&triple_bytes).expect("unpack triple .hap");
+    let UnpackedPackage {
+        modules: triple_mods,
+        partition: triple_part,
+    } = unpack_and_partition(&triple_bytes).expect("unpack triple .hap");
     let triple_names: Vec<&str> = triple_mods.iter().map(|m| m.entry_name.as_str()).collect();
     assert_eq!(
         triple_names,
         [
-            MODULE_ABC,
-            MODULE_STATIC_ABC,
+            "ets/modules.abc",
+            "ets/modules_static.abc",
             "resources/rawfile/bundle.harmony.js",
             "ets/workers/SyncWorker.abc",
         ]
@@ -233,7 +250,7 @@ fn multi_module_app_with_dynamic_entry_hap_and_static_shared_hsp_detects_cross_m
     let mut entry_hap = StoredZipBuilder::new();
     entry_hap
         .add_file(
-            MODULE_JSON,
+            "module.json",
             br#"{
                 "module": {
                     "name": "entry",
@@ -245,14 +262,14 @@ fn multi_module_app_with_dynamic_entry_hap_and_static_shared_hsp_detects_cross_m
             }"#,
         )
         .expect("add entry module.json")
-        .add_file(MODULE_ABC, &dynamic_entry_abc)
+        .add_file("ets/modules.abc", &dynamic_entry_abc)
         .expect("add entry ets/modules.abc");
     let entry_hap_bytes = entry_hap.into_bytes().expect("entry.hap bytes");
 
     let mut shared_static_hsp = StoredZipBuilder::new();
     shared_static_hsp
         .add_file(
-            MODULE_JSON,
+            "module.json",
             br#"{
                 "module": {
                     "name": "shared_static",
@@ -263,7 +280,7 @@ fn multi_module_app_with_dynamic_entry_hap_and_static_shared_hsp_detects_cross_m
             }"#,
         )
         .expect("add hsp module.json")
-        .add_file(MODULE_STATIC_ABC, &static_shared_abc)
+        .add_file("ets/modules_static.abc", &static_shared_abc)
         .expect("add hsp ets/modules_static.abc");
     let shared_hsp_bytes = shared_static_hsp
         .into_bytes()
@@ -285,7 +302,7 @@ fn multi_module_app_with_dynamic_entry_hap_and_static_shared_hsp_detects_cross_m
     let abc_mods = abc_modules(&app_bytes).expect("abc_modules on hybrid .app");
     assert_eq!(abc_mods.len(), 2);
     assert_eq!(abc_mods[0].container_path, ["entry.hap".to_string()]);
-    assert_eq!(abc_mods[0].entry_name, MODULE_ABC);
+    assert_eq!(abc_mods[0].entry_name, "ets/modules.abc");
     assert_eq!(
         abc_mods[0].abc_dialect_hint(),
         Some(AbcDialectHint::DynamicModern)
@@ -294,11 +311,13 @@ fn multi_module_app_with_dynamic_entry_hap_and_static_shared_hsp_detects_cross_m
         abc_mods[1].container_path,
         ["shared_static.hsp".to_string()]
     );
-    assert_eq!(abc_mods[1].entry_name, MODULE_STATIC_ABC);
+    assert_eq!(abc_mods[1].entry_name, "ets/modules_static.abc");
     assert_eq!(abc_mods[1].abc_dialect_hint(), Some(AbcDialectHint::Static));
 
-    let (pkg_mods, partition) =
-        unpack_and_partition(&app_bytes).expect("unpack_and_partition hybrid .app");
+    let UnpackedPackage {
+        modules: pkg_mods,
+        partition,
+    } = unpack_and_partition(&app_bytes).expect("unpack_and_partition hybrid .app");
     assert_eq!(pkg_mods.len(), 2);
     assert_eq!(pkg_mods[0].container_kind, ContainerKind::HarmonyApp);
     assert_eq!(pkg_mods[0].container_path, ["entry.hap".to_string()]);
@@ -355,11 +374,11 @@ fn quickfix_0_0_0_3_hqf_and_legacy_0_0_0_2_hap_classify_as_dynamic_never_static(
 
     let mut hqf = StoredZipBuilder::new();
     hqf.add_file(
-        PATCH_JSON,
+        "patch.json",
         br#"{"app":{"bundleName":"com.example.demo"},"module":{"name":"entry","type":"patch"}}"#,
     )
     .expect("add patch.json")
-    .add_file(MODULE_ABC, &quickfix_abc)
+    .add_file("ets/modules.abc", &quickfix_abc)
     .expect("add 0.0.0.3 quickfix .abc");
     let hqf_bytes = hqf.into_bytes().expect("serialize .hqf");
 
@@ -371,7 +390,10 @@ fn quickfix_0_0_0_3_hqf_and_legacy_0_0_0_2_hap_classify_as_dynamic_never_static(
     );
     assert!(hqf_abc_mods[0].patch_json.is_some());
 
-    let (hqf_pkg_mods, hqf_part) = unpack_and_partition(&hqf_bytes).expect("unpack .hqf");
+    let UnpackedPackage {
+        modules: hqf_pkg_mods,
+        partition: hqf_part,
+    } = unpack_and_partition(&hqf_bytes).expect("unpack .hqf");
     assert_eq!(hqf_pkg_mods.len(), 1);
     assert_eq!(
         hqf_pkg_mods[0].abc_dialect_hint(),
@@ -396,8 +418,10 @@ fn quickfix_0_0_0_3_hqf_and_legacy_0_0_0_2_hap_classify_as_dynamic_never_static(
         .expect("add legacy 0.0.0.2 .abc");
     let legacy_bytes = legacy_hap.into_bytes().expect("legacy .hap");
 
-    let (legacy_mods, legacy_part) =
-        unpack_and_partition(&legacy_bytes).expect("unpack legacy .hap");
+    let UnpackedPackage {
+        modules: legacy_mods,
+        partition: legacy_part,
+    } = unpack_and_partition(&legacy_bytes).expect("unpack legacy .hap");
     assert_eq!(
         legacy_mods[0].abc_dialect_hint(),
         Some(AbcDialectHint::DynamicLegacy)
@@ -441,9 +465,9 @@ fn deeply_nested_arkts_1_2_module_json_survives_256_kib_thread_stack() {
 
     let static_abc = panda_abc_payload([0, 1, 0, 7], 0x7F, 64);
     let mut hap = StoredZipBuilder::new();
-    hap.add_file(MODULE_JSON, deep_json.as_bytes())
+    hap.add_file("module.json", deep_json.as_bytes())
         .expect("add deep module.json")
-        .add_file(MODULE_STATIC_ABC, &static_abc)
+        .add_file("ets/modules_static.abc", &static_abc)
         .expect("add static abc");
     let hap_bytes = hap.into_bytes().expect("deep static .hap");
 
@@ -464,7 +488,7 @@ fn deeply_nested_arkts_1_2_module_json_survives_256_kib_thread_stack() {
 
             let pkg_mods = pkg_modules(&hap_bytes).expect("pkg_modules on 256k stack");
             assert_eq!(pkg_mods.len(), 1);
-            assert_eq!(pkg_mods[0].entry_name, MODULE_STATIC_ABC);
+            assert_eq!(pkg_mods[0].entry_name, "ets/modules_static.abc");
             assert_eq!(pkg_mods[0].abc_dialect_hint(), Some(AbcDialectHint::Static));
             assert_eq!(pkg_mods[0].manifest_summary(), expected);
         })

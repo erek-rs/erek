@@ -3,10 +3,10 @@
 //! `peek_hbc_version`, and `peek_abc_version`).
 
 use crate::common::{ZipEntry, build_zip, hermes_hbc_payload, panda_abc_payload};
+use erek_pkg::zip::{ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC};
 use erek_pkg::{
     AbcDialectHint, BytecodeKind, HBC_DELTA_MAGIC_U64, HBC_MAGIC_U64, PANDA_MAGIC, PayloadKind,
-    ZIP_EMPTY_EOCD_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, classify_payload,
-    detect_bytecode_kind, peek_abc_dialect, peek_abc_version, peek_hbc_version,
+    classify_payload, detect_bytecode_kind, peek_abc_dialect, peek_abc_version, peek_hbc_version,
 };
 
 #[test]

@@ -1822,11 +1822,9 @@ fn ra4a_h2_h3_m3_m4_m8_semantics_and_cjs_numbering() {
 
     let dec = assert_v99_roundtrip(&b.m);
     let dbg = dec.debug_info.as_ref().expect("debug info emitted");
-    assert!(
-        dbg.file_regions.iter().all(|r| {
-            r.source_mapping_url_id == erek_hbc::DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID
-        })
-    );
+    assert!(dbg.file_regions.iter().all(|r| {
+        r.source_mapping_url_id == erek_hbc::debug::DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID
+    }));
     let dis = disassemble_hbc(&dec);
     assert!(dis.contains("DefineOwnGetterSetterByVal"), "dis:\n{dis}");
 

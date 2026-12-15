@@ -1,33 +1,82 @@
 //! Pure Safe Rust Meta Hermes Bytecode (`.hbc` `v84`–`v99`) ISA codec, container reader,
-//! programmatic `v99` [`HbcBuilder`], literal/string/regex/debug decoders, and `.hasm`
-//! disassembler (`ADR-26`, `ADR-27`, `#110`, `#111`, `#125`).
+//! deterministic [`HbcBuilder`] assembler, literal/string/regex/debug codecs, and `.hasm`
+//! disassembler.
 //!
-//! Operates in 100% pure Safe Rust (`#![forbid(unsafe_code)]`) with zero workspace, C/C++, or
-//! crypto crate dependencies, symmetric to `erek-abc`:
+//! `erek-hbc` operates in 100% pure Safe Rust (`#![forbid(unsafe_code)]`) with zero internal
+//! workspace, C/C++, crypto, or bignum crate dependencies.
 //!
-//! - [`isa`] (`erek_hbc::isa`) — multi-version (`v84`–`v99`) Hermes ISA tables, width-erased
-//!   [`HbcOp`] (`202` variants), [`isa::decode`] / [`isa::CodeSlice`], [`isa::decode_unlinked`],
-//!   and deterministic Fenwick-tree branch-relaxing [`isa::encode`] / [`isa::EncodedCode`].
-//! - [`HbcFile::decode`] & [`HbcFile::decode_with_options`] — parses Legacy (`v84`–`v96`) and
-//!   Hermes V1 (`v98` Early/Release & `v99`) containers (`BytecodeFileHeader` with/without
-//!   `BigInt` fields and `V98Variant` layout auto-detection, 4-byte aligned segment tables,
-//!   8-bit Latin-1/ASCII + 16-bit UTF-16LE strings with lossless lone-surrogate MUTF-8/CESU-8
-//!   preservation, `16B`/`31B` Legacy & `12B`/`37B`/`36B` V1 `SmallFuncHeader`/overflow
-//!   `FunctionHeader`, `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` tables,
-//!   `HBCExceptionHandlerInfo`, `v84`–`v90` / `v94`–`v96` / `v98`–`v99` `DebugInfo`, and
-//!   FIPS 180-4 SHA-1 `BytecodeFileFooter` verification) under [`DecodeMode::Strict`] or
-//!   [`DecodeMode::Forensic`].
-//! - [`inspect_summary`], [`is_hbc_magic`], & [`validate_footer_hash`] — lightweight header +
-//!   SHA-1 footer inspection without materializing global string or instruction tables.
-//! - [`HbcFile::decode_array_literal`], [`HbcFile::decode_object_literal`],
-//!   [`HbcFile::decode_v1_shape_keys`], & [`HbcFile::decode_v1_object_literal`] — `SLD` RLE
-//!   literal buffer & V1 `ShapeTableEntry` readers (`SerializedLiteralParser`).
-//! - [`HbcBuilder`] — deterministic (`N20`) programmatic `.hbc` container assembler across
-//!   `v84`–`v99` (including V1 `ShapeTable` deduplication, `12B`/`37B`/`36B` function packing,
-//!   `0xFF` property-cache auto-sizing, `StringSwitchImm` table-ID normalization, and `DebugInfo`
-//!   encoding) producing valid `.hbc` binaries directly executable by Meta's upstream `hermes` VM.
-//! - [`disassemble_hbc`], [`disassemble_hbc_to_writer`], & [`disassemble_function`] —
-//!   deterministic `hbcdump`-style `.hasm` disassembly across all `202` [`HbcOp`] variants.
+//! # Domain Submodules & Root Surface
+//!
+//! The crate root exports the primary container reader ([`HbcFile`]), header/footer summary
+//! inspectors ([`BytecodeFileHeader`], [`HbcSummary`], [`inspect_summary`],
+//! [`validate_footer_hash`]), programmatic container assembler ([`HbcBuilder`], [`FunctionSpec`]),
+//! `.hasm` disassemblers ([`disassemble_hbc`], [`disassemble_hbc_to_writer`],
+//! [`disassemble_function`]), and core instruction/entity identifiers ([`HbcVersion`], [`HbcOp`],
+//! [`Reg`], [`Label`], [`FunctionId`], [`StringId`], [`BigIntId`], [`RegExpId`], [`ShapeId`]).
+//! Specialized wire domains live under four dedicated submodules:
+//!
+//! - [`isa`] — Multi-version (`v84`–`v99`) opcode tables (`264` [`isa::RawMnemonic`]s,
+//!   [`HbcBuiltin`], [`isa::HbcRegexOpcode`]), width-erased [`HbcOp`] (`202` variants),
+//!   [`isa::CodeSlice`] + [`isa::decode`] / [`isa::decode_unlinked`], deterministic Fenwick-tree
+//!   branch-relaxing [`isa::encode`] / [`isa::EncodedCode`], and version-aware stack-frame
+//!   register helpers ([`call_this_reg_for`], [`call_arg_reg_for`]).
+//! - [`debug`] — Global [`HbcDebugInfo`] and per-function [`debug::FunctionDebugOffsets`] codecs
+//!   across `v84`–`v90` (`lexicalData`), `v94`–`v96` (`scopeDescData` + `textifiedCallees` +
+//!   `stringTable`), Early `v98`, and Release `v98`/`v99` (4-header SLEB128 `sourceLocations`
+//!   with explicit `(lineTag & 1) == 0` absent-location markers).
+//! - [`sld`] — Serialized Literal Buffer (`SLD`) run-length (`RLE`) decoders and encoders
+//!   ([`SldValue`]) across Legacy dual/triple literal buffers and Hermes V1 unified
+//!   `literalValueBuffer` + `objKeyBuffer` + [`ShapeTableEntry`] tables.
+//! - [`regex`] — Compiled `6`-byte [`regex::RegexBytecodeHeader`], [`regex::RegexSyntaxFlags`],
+//!   and all `29` [`isa::HbcRegexOpcode`] state-machine instruction decoders
+//!   ([`regex::parse_regex_bytecode`]).
+//!
+//! # Container Architecture: Legacy (`v84`–`v96`) vs. Hermes V1 (`v98`–`v99`)
+//!
+//! Every executable `.hbc` bundle begins with a `128`-byte [`BytecodeFileHeader`] ([`HEADER_SIZE`],
+//! carrying [`HBC_MAGIC`] = `0x1F19_03C1_03BC_1FC6`; non-executable binary diffs carry
+//! [`HBC_DELTA_MAGIC`] = `!HBC_MAGIC`), followed by `4`-byte (`alignof(uint32_t)`) aligned pool
+//! tables, unaligned function bytecode + aligned switch jump/string tables, per-function overflow
+//! headers / `HBCExceptionHandlerInfo` / `DebugOffsets`, optional global `DebugInfo` at
+//! `debug_info_offset`, a `20`-byte FIPS 180-4 SHA-1 `BytecodeFileFooter` over
+//! `bytes[..file_length - 20]`, and optional trailing `epilogue` metadata after `file_length`.
+//!
+//! | Architectural Feature | Legacy Hermes (`v84`, `v85`, `v89`, `v90`, `v94`, `v96`) | Hermes V1 (`v98` Early/Release & `v99`) |
+//! | :--- | :--- | :--- |
+//! | **Header & `BigInt` pool** | `v84`–`v85` omit `BigInt` fields (`27B` pad); `v89`–`v96` add `bigIntTable`/`bigIntStorage` (`19B` pad) | `V98Variant::Early` vs. `V98Variant::Release` (`numStringSwitchImms` added in Release `v98` & `v99`) |
+//! | **Function headers** | `16B` `SmallFuncHeader`; `31B` overflow `FunctionHeader` at `(infoOffset << 16) \| offset` | `12B` `SmallFuncHeader` (`FuncKind::{Normal, Generator, Async}`); `37B` (`v98`) / `36B` (`v99`) overflow header at `(functionName << 24) \| (offset & 0x00FF_FFFF)` |
+//! | **Literal & shape pools** | Separate `arrayBuffer`, `objKeyBuffer`, `objValueBuffer`; `0x60` = 1-byte `ByteStringTag` | Unified `literalValueBuffer` + `objKeyBuffer` + `8B` [`ShapeTableEntry`]; `0x60` = `Undefined`, `v99` key `0x00` = `PrivateName` |
+//! | **Inline-cache sentinels** | `highestReadCacheIndex` / `highestWriteCacheIndex` | [`V1_PROPERTY_CACHING_DISABLED`] (`0xFF`) marks uncached ops (`0` slots allocated) |
+//! | **Switch tables** | `SwitchImm` (`4B` file-aligned dense `i32` PC-relative table) | `UIntSwitchImm` (`4B` dense `i32` table) followed by `StringSwitchImm` (`8B` `(StringId, i32)` table) |
+//! | **Caller stack-frame tail** | `6` reserved metadata slots (`this` at `r_{frame_size - 7}`) | `7` reserved metadata slots including `SHLocals` (`this` at `r_{frame_size - 8}`) |
+//!
+//! # Strings, Unpaired UTF-16 Surrogates & Arbitrary-Precision `BigInt`s
+//!
+//! - **Dual Latin-1 & UTF-16LE storage**: Hermes packs ASCII/Latin-1 strings as 8-bit bytes and
+//!   non-Latin-1 strings as 2-byte-aligned UTF-16LE code units, indexed by `4`-byte
+//!   `SmallStringTableEntry` records (`length == 0xFF` redirects into `8`-byte
+//!   `OverflowStringTableEntry` records) and classified by RLE `StringKind` runs with unfinalized
+//!   Jenkins hashes on `Identifier` entries.
+//! - **Lossless lone-surrogate preservation**: [`HbcString`] provides exact `utf8: Option<String>`
+//!   whenever all UTF-16 code units form valid Unicode scalar values, and always preserves a
+//!   lossless CESU-8 / MUTF-8 byte representation (`raw_wtf8_or_cesu8`, encoding `U+0000` as
+//!   `C0 80` and unpaired surrogates `0xD800..=0xDFFF` as 3-byte CESU-8 units) so [`HbcString::to_utf16_units`]
+//!   round-trips every legal JS string bit-for-bit.
+//! - **Two's-complement `BigInt`s**: [`HbcBigInt`] decodes, encodes, and formats arbitrary-length
+//!   signed little-endian two's-complement integers into exact base-10 strings without external
+//!   bignum dependencies.
+//!
+//! # Strict vs. Forensic Decoding & Memory-Amplification Budgets
+//!
+//! - [`DecodeMode::Strict`] (the default of [`HbcFile::decode`]) enforces all header/section
+//!   bounds, RLE string-kind sums, Jenkins identifier hashes, SHA-1 footer digests, `RegExp`
+//!   streams, `DebugInfo` sub-table offsets, and linked branch targets.
+//! - [`DecodeMode::Forensic`] ([`DecodeOptions::forensic`]) records non-fatal container corruption
+//!   in [`HbcFile::diagnostics`] ([`DecodeDiagnostic`]) and falls back to
+//!   [`isa::decode_unlinked`] per function when jump or switch-table linking fails.
+//! - Both modes track cumulative decoded heap allocations against
+//!   [`DecodeOptions::max_decoded_bytes`] (`16x` input size clamped to `32 MiB..=1.5 GiB` by
+//!   default) to reject aliased overflow-string or RLE amplification bombs in `O(1)` memory.
 //!
 //! # Quick Start
 //!
@@ -61,7 +110,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod builder;
-mod debug;
+pub mod debug;
 mod debug_encode;
 mod decode;
 mod error;
@@ -72,49 +121,27 @@ mod hasm_inst;
 mod header;
 pub mod isa;
 mod model;
-mod regex;
+pub mod regex;
 mod sha1;
-mod sld;
+pub mod sld;
 mod strings;
 
 pub use builder::{FunctionSpec, HbcBuilder, LabelExceptionHandler};
-pub use debug::{
-    DEBUG_NO_OFFSET, DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DebugFileRegion, DebugSourceLocation,
-    FunctionDebugOffsets, FunctionSourceLocations, HbcDebugInfo, LexicalScopeEntry, ScopeDescEntry,
-    SourceLocationEntry, TextifiedCalleeEntry, parse_debug_info, parse_debug_info_v98,
-    read_sleb128, write_sleb128,
-};
-pub use error::{
-    DEFAULT_MAX_DECODE_BUDGET, DEFAULT_MIN_DECODE_BUDGET, DecodeDiagnostic, DecodeMode,
-    DecodeOptions, Error, HbcFormatError,
-};
+pub use debug::HbcDebugInfo;
+pub use error::{DecodeDiagnostic, DecodeMode, DecodeOptions, Error, HbcFormatError};
 pub use func_encode::V1_PROPERTY_CACHING_DISABLED;
 pub use hasm::{disassemble_function, disassemble_hbc, disassemble_hbc_to_writer};
 pub use header::{
-    BYTECODE_ALIGNMENT, BytecodeFileHeader, BytecodeOptions, FOOTER_SIZE, HBC_DELTA_MAGIC,
-    HBC_MAGIC, HEADER_SIZE, HbcSummary, MIN_FILE_SIZE, V98Variant, align4, inspect_summary,
-    is_hbc_magic, validate_footer_hash,
+    BytecodeFileHeader, BytecodeOptions, HBC_DELTA_MAGIC, HBC_MAGIC, HEADER_SIZE, HbcSummary,
+    V98Variant, inspect_summary, validate_footer_hash,
 };
 pub use isa::{
-    BigIntId, DecodedInst, FunctionId, HbcBuiltin, HbcBuiltinKind, HbcOp, HbcOpFlags,
-    HbcRegexOpcode, HbcVersion, IsaError, Label, RawMnemonic, RawOperand, Reg, RegExpId, ShapeId,
-    StringId, UnlinkedInst, call_arg_reg_for, call_this_reg_for, caller_extra_registers_at_end,
+    BigIntId, FunctionId, HbcBuiltin, HbcOp, HbcVersion, IsaError, Label, Reg, RegExpId, ShapeId,
+    StringId, call_arg_reg_for, call_this_reg_for,
 };
 pub use model::{
     CjsModuleEntry, ExceptionHandlerInfo, FuncKind, FunctionHeaderFlags, FunctionSourceEntry,
     HbcFile, HbcFunction, HbcRegExp, ProhibitInvoke, ShapeTableEntry,
 };
-pub use regex::{
-    BracketRange32, CompiledRegExp, REGEX_HEADER_SIZE, RegexBytecodeHeader, RegexInsn, RegexOp,
-    RegexSyntaxFlags, parse_regex_bytecode,
-};
-pub use sha1::sha1;
-pub use sld::{
-    MAX_SLD_DISASM_ITEMS, MAX_SLD_DUMP_ITEMS, SLD_SEQUENCE_MAX, SldValue, append_sld_items,
-    append_sld_items_for, decode_entire_sld_buffer, decode_entire_sld_buffer_for,
-    decode_sld_elements_for, decode_sld_slice, decode_sld_slice_for, encode_sld_elements_for,
-};
-pub use strings::{
-    HbcBigInt, HbcString, OverflowStringTableEntry, SmallStringTableEntry, StringKind,
-    StringKindEntry, jenkins_hash_ascii, jenkins_hash_str, jenkins_hash_utf16,
-};
+pub use sld::SldValue;
+pub use strings::{HbcBigInt, HbcString};

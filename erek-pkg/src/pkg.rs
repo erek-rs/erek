@@ -121,7 +121,7 @@ impl ContainerKind {
 
 /// One magic-verified bytecode payload (`.abc` or `.hbc`) unpacked from an
 /// application archive, paired with container provenance.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PkgModule<'a> {
     /// Magic-verified bytecode format (`Abc`, `Hbc`, or `HbcDelta`).
     pub kind: BytecodeKind,

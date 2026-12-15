@@ -23,6 +23,13 @@ enum PendingSwitchKind {
 }
 
 #[derive(Clone, Copy)]
+struct PendingJump {
+    inst_idx: usize,
+    from_offset: u32,
+    rel_disp: i32,
+}
+
+#[derive(Clone, Copy)]
 struct PendingSwitch {
     inst_idx: usize,
     byte_offset: u32,
@@ -39,7 +46,7 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
     }
 
     let mut out: Vec<DecodedInst> = Vec::with_capacity(slice.code.len() / 3);
-    let mut pending_jumps: Vec<(usize, u32, i32)> = Vec::new();
+    let mut pending_jumps: Vec<PendingJump> = Vec::new();
     let mut pending_switches: Vec<PendingSwitch> = Vec::new();
     let mut offset = 0usize;
 
@@ -88,13 +95,21 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
     }
     macro_rules! jmp1 {
         ($v:ident, $idx:expr, $off:expr, $o:expr) => {{
-            pending_jumps.push(($idx, $off, $o[0].as_addr()));
+            pending_jumps.push(PendingJump {
+                inst_idx: $idx,
+                from_offset: $off,
+                rel_disp: $o[0].as_addr(),
+            });
             HbcOp::$v { target: Label(0) }
         }};
     }
     macro_rules! jmp_cond1 {
         ($v:ident, $idx:expr, $off:expr, $o:expr) => {{
-            pending_jumps.push(($idx, $off, $o[0].as_addr()));
+            pending_jumps.push(PendingJump {
+                inst_idx: $idx,
+                from_offset: $off,
+                rel_disp: $o[0].as_addr(),
+            });
             HbcOp::$v {
                 target: Label(0),
                 cond: $o[1].as_reg(),
@@ -103,7 +118,11 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
     }
     macro_rules! jmp_cond2 {
         ($v:ident, $idx:expr, $off:expr, $o:expr) => {{
-            pending_jumps.push(($idx, $off, $o[0].as_addr()));
+            pending_jumps.push(PendingJump {
+                inst_idx: $idx,
+                from_offset: $off,
+                rel_disp: $o[0].as_addr(),
+            });
             HbcOp::$v {
                 target: Label(0),
                 lhs: $o[1].as_reg(),
@@ -739,8 +758,10 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
                 regexp_id: RegExpId(o[3].as_u32()),
             },
             RawMnemonic::SwitchImm => {
-                let (table_offset, default_rel, min, max) =
-                    (o[1].as_u32(), o[2].as_addr(), o[3].as_u32(), o[4].as_u32());
+                let table_offset = o[1].as_u32();
+                let default_rel = o[2].as_addr();
+                let min = o[3].as_u32();
+                let max = o[4].as_u32();
                 pending_switches.push(PendingSwitch {
                     inst_idx,
                     byte_offset: raw.byte_offset,
@@ -762,8 +783,10 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
                 }
             }
             RawMnemonic::UIntSwitchImm => {
-                let (table_offset, default_rel, min, max) =
-                    (o[1].as_u32(), o[2].as_addr(), o[3].as_u32(), o[4].as_u32());
+                let table_offset = o[1].as_u32();
+                let default_rel = o[2].as_addr();
+                let min = o[3].as_u32();
+                let max = o[4].as_u32();
                 pending_switches.push(PendingSwitch {
                     inst_idx,
                     byte_offset: raw.byte_offset,
@@ -784,8 +807,10 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
                 }
             }
             RawMnemonic::StringSwitchImm => {
-                let (table_id, table_offset, default_rel, num_cases) =
-                    (o[1].as_u32(), o[2].as_u32(), o[3].as_addr(), o[4].as_u32());
+                let table_id = o[1].as_u32();
+                let table_offset = o[2].as_u32();
+                let default_rel = o[3].as_addr();
+                let num_cases = o[4].as_u32();
                 pending_switches.push(PendingSwitch {
                     inst_idx,
                     byte_offset: raw.byte_offset,
@@ -835,7 +860,11 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
                 jmp_cond1!(JmpUndefined, inst_idx, raw.byte_offset, o)
             }
             RawMnemonic::JmpTypeOfIs => {
-                pending_jumps.push((inst_idx, raw.byte_offset, o[0].as_addr()));
+                pending_jumps.push(PendingJump {
+                    inst_idx,
+                    from_offset: raw.byte_offset,
+                    rel_disp: o[0].as_addr(),
+                });
                 HbcOp::JmpTypeOfIs {
                     target: Label(0),
                     cond: o[1].as_reg(),
@@ -843,7 +872,11 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
                 }
             }
             RawMnemonic::JmpBuiltinIs | RawMnemonic::JmpBuiltinIsLong => {
-                pending_jumps.push((inst_idx, raw.byte_offset, o[0].as_addr()));
+                pending_jumps.push(PendingJump {
+                    inst_idx,
+                    from_offset: raw.byte_offset,
+                    rel_disp: o[0].as_addr(),
+                });
                 HbcOp::JmpBuiltinIs {
                     target: Label(0),
                     builtin_idx: o[1].as_u32() as u8,
@@ -851,7 +884,11 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
                 }
             }
             RawMnemonic::JmpBuiltinIsNot | RawMnemonic::JmpBuiltinIsNotLong => {
-                pending_jumps.push((inst_idx, raw.byte_offset, o[0].as_addr()));
+                pending_jumps.push(PendingJump {
+                    inst_idx,
+                    from_offset: raw.byte_offset,
+                    rel_disp: o[0].as_addr(),
+                });
                 HbcOp::JmpBuiltinIsNot {
                     target: Label(0),
                     builtin_idx: o[1].as_u32() as u8,
@@ -937,9 +974,13 @@ pub fn decode(version: HbcVersion, slice: CodeSlice<'_>) -> Result<Vec<DecodedIn
         return Err(IsaError::TooManyInstructions { count: out.len() });
     }
 
-    for (inst_idx, from_off, rel) in pending_jumps {
-        let lbl = resolve_byte_target(&out, from_off, i64::from(from_off) + i64::from(rel))?;
-        set_jump_label(&mut out[inst_idx].op, lbl);
+    for jmp in pending_jumps {
+        let lbl = resolve_byte_target(
+            &out,
+            jmp.from_offset,
+            i64::from(jmp.from_offset) + i64::from(jmp.rel_disp),
+        )?;
+        set_jump_label(&mut out[jmp.inst_idx].op, lbl);
     }
 
     let mut total_switch_cases: usize = 0;

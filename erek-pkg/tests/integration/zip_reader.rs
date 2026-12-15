@@ -4,7 +4,8 @@ use std::borrow::Cow;
 
 use crate::common;
 use common::*;
-use erek_pkg::{Compression, EntryData, Error, Limits, METHOD_DEFLATE, METHOD_STORED, ZipArchive};
+use erek_pkg::zip::{EntryMeta, METHOD_DEFLATE, METHOD_STORED};
+use erek_pkg::{Compression, EntryData, Error, Limits, ZipArchive};
 
 #[test]
 fn crc32_helper_is_honest() {
@@ -25,7 +26,7 @@ fn stored_and_deflated_entries_roundtrip() {
     let names: Vec<&str> = archive.entries().map(|e| e.name.as_ref()).collect();
     assert_eq!(names, ["a.txt", "dir/b.txt"]);
 
-    let a = archive.entry("a.txt").expect("meta a");
+    let a: &EntryMeta<'_> = archive.entry("a.txt").expect("meta a");
     assert_eq!(a.method, METHOD_STORED);
     assert_eq!(a.compressed_size, stored_data.len() as u64);
     assert_eq!(a.uncompressed_size, stored_data.len() as u64);

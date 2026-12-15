@@ -9,7 +9,7 @@ use erek_decompile::{EmitOptions, decompile_module};
 use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcVersion, Reg};
 use erek_hbc_ir::lower::lower_to_hbc_v99;
 use erek_ir::verify::verify_module;
-use erek_pkg::unpack_and_partition;
+use erek_pkg::{UnpackedPackage, unpack_and_partition};
 
 #[test]
 fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
@@ -175,7 +175,10 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
         ("resources/rawfile/bundle.harmony.js", &hbc_bytes),
     ]);
 
-    let (pkg_mods, layout) = unpack_and_partition(&hap_bytes).expect("unpack RNOH hap");
+    let UnpackedPackage {
+        modules: pkg_mods,
+        partition: layout,
+    } = unpack_and_partition(&hap_bytes).expect("unpack RNOH hap");
     assert!(layout.is_hybrid_abc_hbc());
     assert_eq!(layout.abc_indices.len(), 1);
     assert_eq!(layout.hbc_indices.len(), 1);

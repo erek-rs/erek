@@ -7,11 +7,9 @@
 //!    while preserving inner-first priority (`R2-M7`) and laminar non-interleaving;
 //! 3. `DebugData::local_names` remaining empty for lexical `scopeDescData` / `lexicalData`.
 
+use erek_hbc::debug::{FunctionDebugOffsets, LexicalScopeEntry, ScopeDescEntry};
 use erek_hbc::isa::{HbcOp, HbcVersion, Label, Reg, call_arg_reg};
-use erek_hbc::{
-    FunctionDebugOffsets, FunctionSpec, HbcBuilder, HbcDebugInfo, HbcFile, LabelExceptionHandler,
-    LexicalScopeEntry, ScopeDescEntry,
-};
+use erek_hbc::{FunctionSpec, HbcBuilder, HbcDebugInfo, HbcFile, LabelExceptionHandler};
 use erek_hbc_ir::lift::{LiftOptions, lift_hbc_with_options};
 use erek_ir::{CallKind, FuncId, Module, Op, UnOp, modules_structurally_eq, verify_module};
 

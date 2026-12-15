@@ -1,18 +1,95 @@
-//! Global `DebugInfo` & per-function `DebugOffsets` codec across `v84`–`v99` (`DebugInfo.h`).
+//! Global `DebugInfo` and per-function `DebugOffsets` codec across `v84`–`v99`.
 //!
-//! Handles all four upstream layouts:
-//! - `v84`–`v90`: `20`-byte `DebugInfoHeader`, `8`-byte per-function `DebugOffsets`,
-//!   3/4-field SLEB128 `sourceLocations`, and inline SLEB128-prefixed `lexicalData`.
-//! - `v94`–`v96` (`version.has_scope_desc_debug()`): `28`-byte `DebugInfoHeader`, `12`-byte
-//!   per-function `DebugOffsets`, 5/6-field SLEB128 `sourceLocations` (`scopeAddress` + `envReg`),
-//!   `scopeDescData`, `textifiedCallees`, and shared `stringTable`.
-//! - Early `v98` (`V98Variant::Early`): `20`-byte `DebugInfoHeader` (`lexicalDataOffset`),
-//!   `4`-byte per-function `DebugOffsets { source_locations }`, and V1 4-header SLEB128
-//!   `sourceLocations`.
-//! - Release `v98` & `v99`: `16`-byte `DebugInfoHeader`, `4`-byte per-function
-//!   `DebugOffsets { source_locations }`, and V1 4-header SLEB128 `sourceLocations`
-//!   (`(ltag & 1)` presence bit, `(ltag & 2)` `hasStmt`, `(ltag & 4)` `hasEnv`, `ltag >> 3`
-//!   `lineDelta`).
+//! Every `.hbc` container with `header.debug_info_offset > 0` stores a global `DebugInfo` section
+//! spanning `bytes[debug_info_offset .. file_length - 20]`, referenced from overflowed
+//! per-function metadata via [`FunctionDebugOffsets`].
+//!
+//! # Four Upstream `DebugInfo` Wire Layouts
+//!
+//! 1. **Legacy `v84`–`v90`**:
+//!    - `20`-byte `DebugInfoHeader` (`filenameCount`, `filenameStorageSize`, `fileRegionCount`,
+//!      `lexicalDataOffset`, `debugDataSize`).
+//!    - `8`-byte per-function `DebugOffsets` (`sourceLocations`, `lexicalData`).
+//!    - 3-header SLEB128 `sourceLocations` blocks (`functionIndex`, `startLine`, `startColumn`),
+//!      followed by `(addressDelta, lineTag, columnDelta, [statementDelta])` entries terminated by
+//!      `addressDelta == -1` (`(lineTag & 1)` encodes `hasStatement`, `lineTag >> 1` encodes
+//!      `lineDelta`).
+//!    - Inline SLEB128-prefixed `lexicalData` variable-name tables ([`LexicalScopeEntry`]).
+//! 2. **Scoped Legacy `v94`–`v96`** (`version.has_scope_desc_debug()`):
+//!    - `28`-byte `DebugInfoHeader` adding monotonic sub-table offsets for `scopeDescData`,
+//!      `textifiedCallees`, and a shared UTF-8 `stringTable`.
+//!    - `12`-byte per-function `DebugOffsets` (`sourceLocations`, `scopeDescData`,
+//!      `textifiedCallees`).
+//!    - 5/6-field SLEB128 `sourceLocations` adding `scopeAddress` and `envReg` (`UINT32_MAX` =
+//!      [`DEBUG_NO_OFFSET`]), paired with [`ScopeDescEntry`] and [`TextifiedCalleeEntry`] tables.
+//! 3. **Hermes V1 Early `v98`** ([`V98Variant::Early`]):
+//!    - `20`-byte `DebugInfoHeader` retaining `lexicalDataOffset`, paired with `4`-byte
+//!      per-function `DebugOffsets { source_locations }` and V1 4-header SLEB128 `sourceLocations`.
+//! 4. **Hermes V1 Release `v98` & `v99`** ([`V98Variant::Release`]):
+//!    - `16`-byte `DebugInfoHeader` (`filenameCount`, `filenameStorageSize`, `fileRegionCount`,
+//!      `debugDataSize`) and `4`-byte per-function `DebugOffsets { source_locations }`.
+//!    - 4-header SLEB128 `sourceLocations` (`functionIndex`, `startLine`, `startColumn`,
+//!      `startEnvIdx`), where `lineTag` packs:
+//!      - `(lineTag & 1) == 0`: explicit V1 absent-location marker (`line = 0, column = 0`, no
+//!        trailing `columnDelta` / `statementDelta` / `envIdxDelta` SLEB128 operands),
+//!      - `(lineTag & 1) == 1`: present location with `(lineTag & 2)` = `hasStatement`,
+//!        `(lineTag & 4)` = `hasEnvIdx`, and `lineTag >> 3` = signed `lineDelta`.
+//!    - Absent `sourceMappingURL` in [`DebugFileRegion::source_mapping_url_id`] uses sentinel
+//!      [`DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID`] (`0`), whereas Legacy `v84`–`v96` uses
+//!      [`DEBUG_NO_OFFSET`] (`u32::MAX`).
+//!
+//! # Example
+//!
+//! ```
+//! use erek_hbc::debug::{
+//!     DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DebugFileRegion, DebugSourceLocation,
+//!     FunctionDebugOffsets, FunctionSourceLocations, HbcDebugInfo,
+//! };
+//! use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, HbcOp, HbcString, HbcVersion, Reg};
+//!
+//! let mut builder = HbcBuilder::new(HbcVersion::V99);
+//! let name = builder.add_string("global");
+//! let mut spec = FunctionSpec::new(
+//!     name,
+//!     1,
+//!     2,
+//!     vec![HbcOp::LoadConstZero { dst: Reg(0) }, HbcOp::Ret { value: Reg(0) }],
+//! );
+//! spec.debug_offsets = Some(FunctionDebugOffsets::source_only(0));
+//! builder.add_function(spec);
+//! builder.set_debug_info(HbcDebugInfo {
+//!     filenames: vec![HbcString::from_latin1(b"index.js", false, None)],
+//!     file_regions: vec![DebugFileRegion {
+//!         from_address: 0,
+//!         filename_id: 0,
+//!         source_mapping_url_id: DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID,
+//!     }],
+//!     function_locations: vec![FunctionSourceLocations {
+//!         offset: 0,
+//!         function_id: 0,
+//!         filename_id: 0,
+//!         start_line: 1,
+//!         start_column: 1,
+//!         start_env_idx: 0,
+//!         locations: vec![DebugSourceLocation {
+//!             address: 2,
+//!             filename_id: 0,
+//!             line: 2,
+//!             column: 5,
+//!             statement: 1,
+//!             scope_address: None,
+//!             env_reg: None,
+//!             env_idx: 0,
+//!         }],
+//!     }],
+//!     ..HbcDebugInfo::default()
+//! });
+//!
+//! let bytes = builder.build().unwrap();
+//! let file = HbcFile::decode(&bytes).unwrap();
+//! let dbg = file.debug_info.as_ref().unwrap();
+//! assert_eq!(dbg.location_for_bytecode(0, 2).unwrap().line, 2);
+//! ```
 
 use crate::error::{DecodeBudget, Error};
 use crate::header::V98Variant;
@@ -225,7 +302,11 @@ impl HbcDebugInfo {
 }
 
 /// Read a bounded signed LEB128 (`i64`, max 10 bytes) from `buf[*cursor..]`.
-pub fn read_sleb128(buf: &[u8], cursor: &mut usize, context: &'static str) -> Result<i64, Error> {
+pub(crate) fn read_sleb128(
+    buf: &[u8],
+    cursor: &mut usize,
+    context: &'static str,
+) -> Result<i64, Error> {
     let start = *cursor;
     let mut result = 0i64;
     let mut shift = 0u32;
@@ -259,7 +340,7 @@ pub fn read_sleb128(buf: &[u8], cursor: &mut usize, context: &'static str) -> Re
 }
 
 /// Append a signed LEB128 (`i64`) into `out`.
-pub fn write_sleb128(out: &mut Vec<u8>, mut value: i64) {
+pub(crate) fn write_sleb128(out: &mut Vec<u8>, mut value: i64) {
     loop {
         let mut byte = (value as u8) & 0x7F;
         value >>= 7;
@@ -300,6 +381,13 @@ pub fn parse_debug_info_v98(variant: V98Variant, section: &[u8]) -> Result<HbcDe
     parse_debug_info_with_budget(HbcVersion::V98, Some(variant), section, &mut budget)
 }
 
+struct DebugDataBounds {
+    src_end: usize,
+    scope_or_lex_end: usize,
+    callee_end: usize,
+    total_size: usize,
+}
+
 pub(crate) fn parse_debug_info_with_budget(
     version: HbcVersion,
     v98_variant: Option<V98Variant>,
@@ -330,7 +418,7 @@ pub(crate) fn parse_debug_info_with_budget(
     let filename_storage_size = u32_le(section, 4) as usize;
     let file_region_count = u32_le(section, 8) as usize;
 
-    let (src_end, scope_or_lex_end, callee_end, debug_data_size) = if is_v1 {
+    let bounds = if is_v1 {
         if is_early_v98 {
             let lex_off = u32_le(section, 12) as usize;
             let total_sz = u32_le(section, 16) as usize;
@@ -341,10 +429,20 @@ pub(crate) fn parse_debug_info_with_budget(
                     limit: total_sz,
                 });
             }
-            (lex_off, total_sz, total_sz, total_sz)
+            DebugDataBounds {
+                src_end: lex_off,
+                scope_or_lex_end: total_sz,
+                callee_end: total_sz,
+                total_size: total_sz,
+            }
         } else {
             let total_sz = u32_le(section, 12) as usize;
-            (total_sz, total_sz, total_sz, total_sz)
+            DebugDataBounds {
+                src_end: total_sz,
+                scope_or_lex_end: total_sz,
+                callee_end: total_sz,
+                total_size: total_sz,
+            }
         }
     } else if has_scope {
         let scope_off = u32_le(section, 12) as usize;
@@ -358,7 +456,12 @@ pub(crate) fn parse_debug_info_with_budget(
                 limit: total_sz,
             });
         }
-        (scope_off, callee_off, str_off, total_sz)
+        DebugDataBounds {
+            src_end: scope_off,
+            scope_or_lex_end: callee_off,
+            callee_end: str_off,
+            total_size: total_sz,
+        }
     } else {
         let lex_off = u32_le(section, 12) as usize;
         let total_sz = u32_le(section, 16) as usize;
@@ -369,7 +472,12 @@ pub(crate) fn parse_debug_info_with_budget(
                 limit: total_sz,
             });
         }
-        (lex_off, total_sz, total_sz, total_sz)
+        DebugDataBounds {
+            src_end: lex_off,
+            scope_or_lex_end: total_sz,
+            callee_end: total_sz,
+            total_size: total_sz,
+        }
     };
 
     let fn_table_bytes = filename_count
@@ -409,13 +517,14 @@ pub(crate) fn parse_debug_info_with_budget(
                 offset: regions_start,
                 limit: section.len(),
             })?;
-    let data_end = data_start
-        .checked_add(debug_data_size)
-        .ok_or(Error::DebugInfoOutOfBounds {
-            reason: "debugDataSize overflow",
-            offset: data_start,
-            limit: section.len(),
-        })?;
+    let data_end =
+        data_start
+            .checked_add(bounds.total_size)
+            .ok_or(Error::DebugInfoOutOfBounds {
+                reason: "debugDataSize overflow",
+                offset: data_start,
+                limit: section.len(),
+            })?;
     if data_end > section.len() {
         return Err(Error::DebugInfoOutOfBounds {
             reason: "DebugInfo tables exceed container footer boundary",
@@ -505,7 +614,7 @@ pub(crate) fn parse_debug_info_with_budget(
     }
 
     let debug_data = &section[data_start..data_end];
-    let src_slice = &debug_data[..src_end];
+    let src_slice = &debug_data[..bounds.src_end];
     let function_locations = if is_v1 {
         parse_v1_source_locations(src_slice, &file_regions, budget)?
     } else {
@@ -517,18 +626,18 @@ pub(crate) fn parse_debug_info_with_budget(
     let mut textified_callees = Vec::new();
 
     if is_v1 {
-        if is_early_v98 && src_end < scope_or_lex_end {
-            let lex_slice = &debug_data[src_end..scope_or_lex_end];
+        if is_early_v98 && bounds.src_end < bounds.scope_or_lex_end {
+            let lex_slice = &debug_data[bounds.src_end..bounds.scope_or_lex_end];
             lexical_entries = parse_lexical_entries(lex_slice, budget)?;
         }
     } else if has_scope {
-        let scope_slice = &debug_data[src_end..scope_or_lex_end];
-        let callee_slice = &debug_data[scope_or_lex_end..callee_end];
-        let str_slice = &debug_data[callee_end..];
+        let scope_slice = &debug_data[bounds.src_end..bounds.scope_or_lex_end];
+        let callee_slice = &debug_data[bounds.scope_or_lex_end..bounds.callee_end];
+        let str_slice = &debug_data[bounds.callee_end..];
         scope_descriptors = parse_scope_descriptors(scope_slice, str_slice, budget)?;
         textified_callees = parse_textified_callees(callee_slice, str_slice, budget)?;
     } else {
-        let lex_slice = &debug_data[src_end..scope_or_lex_end];
+        let lex_slice = &debug_data[bounds.src_end..bounds.scope_or_lex_end];
         lexical_entries = parse_lexical_entries(lex_slice, budget)?;
     }
 
@@ -963,4 +1072,98 @@ fn parse_lexical_entries(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleb128_roundtrips_boundary_values_and_rejects_malformed_sequences() {
+        let mut buf = Vec::new();
+        let values = [
+            0i64,
+            1,
+            -1,
+            63,
+            64,
+            -64,
+            -65,
+            16_384,
+            -16_385,
+            i64::from(i32::MAX),
+            i64::from(i32::MIN),
+            i64::MAX,
+            i64::MIN,
+        ];
+        for &v in &values {
+            write_sleb128(&mut buf, v);
+        }
+        let mut cur = 0usize;
+        for &expected in &values {
+            let got = read_sleb128(&buf, &mut cur, "test").unwrap();
+            assert_eq!(got, expected);
+        }
+        assert_eq!(cur, buf.len());
+
+        // Truncated SLEB128 (high bit set at EOF)
+        let mut tcur = 0usize;
+        assert!(matches!(
+            read_sleb128(&[0x80], &mut tcur, "trunc"),
+            Err(Error::InvalidLeb128 {
+                context: "trunc",
+                offset: 0
+            })
+        ));
+
+        // 10th byte with invalid upper bits (`0x02` instead of `0x00` or `0x7F`)
+        let bad10 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut bcur = 0usize;
+        assert!(matches!(
+            read_sleb128(&bad10, &mut bcur, "overlong"),
+            Err(Error::InvalidLeb128 {
+                context: "overlong",
+                offset: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn raw_v1_sleb128_absent_location_marker_parses_without_trailing_operands() {
+        let mut src_data = Vec::new();
+        write_sleb128(&mut src_data, 0); // func_idx = 0
+        write_sleb128(&mut src_data, 10); // line = 10
+        write_sleb128(&mut src_data, 1); // col = 1
+        write_sleb128(&mut src_data, 0); // env_idx = 0
+        // Entry 1: absent marker at bc +3 (`ltag = 0`, no column SLEB128)
+        write_sleb128(&mut src_data, 3);
+        write_sleb128(&mut src_data, 0);
+        // Entry 2: present location at bc +5 (`address = 8`), `line_delta = +2` -> `(2 << 3) | 1`, `col_delta = +4`
+        write_sleb128(&mut src_data, 5);
+        write_sleb128(&mut src_data, (2 << 3) | 1);
+        write_sleb128(&mut src_data, 4);
+        write_sleb128(&mut src_data, -1);
+
+        let mut raw_dbg = Vec::new();
+        let fname_bytes = b"absent.js";
+        raw_dbg.extend_from_slice(&1u32.to_le_bytes());
+        raw_dbg.extend_from_slice(&(fname_bytes.len() as u32).to_le_bytes());
+        raw_dbg.extend_from_slice(&1u32.to_le_bytes());
+        raw_dbg.extend_from_slice(&(src_data.len() as u32).to_le_bytes());
+        raw_dbg.extend_from_slice(&0u32.to_le_bytes());
+        raw_dbg.extend_from_slice(&(fname_bytes.len() as u32).to_le_bytes());
+        raw_dbg.extend_from_slice(fname_bytes);
+        raw_dbg.extend_from_slice(&0u32.to_le_bytes());
+        raw_dbg.extend_from_slice(&0u32.to_le_bytes());
+        raw_dbg.extend_from_slice(&DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID.to_le_bytes());
+        raw_dbg.extend_from_slice(&src_data);
+
+        let parsed = parse_debug_info_v98(V98Variant::Release, &raw_dbg).unwrap();
+        assert_eq!(parsed.function_locations.len(), 1);
+        assert_eq!(parsed.function_locations[0].locations.len(), 2);
+        let aloc = &parsed.function_locations[0].locations[0];
+        assert_eq!((aloc.address, aloc.line, aloc.column), (3, 0, 0));
+        let ploc = &parsed.function_locations[0].locations[1];
+        assert_eq!((ploc.address, ploc.line, ploc.column), (8, 12, 5));
+    }
 }

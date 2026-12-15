@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 
+use erek_hbc::SldValue;
 use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, HbcRegexOpcode, Reg};
-use erek_hbc::{RegexBytecodeHeader, RegexSyntaxFlags, SldValue};
+use erek_hbc::regex::{RegexBytecodeHeader, RegexSyntaxFlags};
 use erek_ir::{BinOp, CmpOp, Const, ConstId, Sym, UnOp, ValueId};
 
 use crate::lower::error::LowerError;

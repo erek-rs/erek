@@ -1,25 +1,36 @@
-//! Meta Hermes Bytecode (`.hbc`) multi-version ISA codec (`ADR-26` §2.1–§2.2, `#110`, `#111`).
+//! Meta Hermes Bytecode (`.hbc` `v84`–`v99`) multi-version ISA tables, width-erased [`HbcOp`],
+//! branch-linking decoder, Fenwick-tree branch-relaxing encoder, and stack-frame register layout.
 //!
-//! Operates in 100% pure Safe Rust (`#![forbid(unsafe_code)]`) with zero workspace,
-//! C, or C++ dependencies across both library and test targets:
+//! Operates in 100% pure Safe Rust (`#![forbid(unsafe_code)]`) with zero workspace, C, or C++
+//! dependencies across both library and test targets:
 //!
-//! - [`HbcVersion`] (`V84, V85, V89, V90, V94, V96, V98, V99`), [`RawMnemonic`] (`264` wire mnemonics),
-//!   [`OperandType`], [`HbcBuiltin`], [`HbcBuiltinKind`], and [`HbcRegexOpcode`] generated from
-//!   SHA-256-locked upstream Hermes `.def` headers via `python3 scripts/vendor-gen.py`.
-//! - [`HbcOp`] — single width-erased semantic instruction enum (`202` variants) paired with
-//!   side-band [`DecodedInst`] (`byte_offset`, `byte_len`, `raw_opcode`, `raw_mnemonic`) for
-//!   lossless `.hasm` disassembly and SSA lifting.
-//! - [`decode`] & [`CodeSlice`] — two-pass decoder resolving `Addr8`/`Addr32` branches and
-//!   4-byte file-aligned `SwitchImm` / `UIntSwitchImm` / `StringSwitchImm` tables (`base_align_mod4`)
-//!   without `.hbc` header coupling, plus [`decode_unlinked`] for raw forensic scanning.
-//! - [`encode`] & [`EncodedCode`] — deterministic (`N20`) narrowest-width assembler with
-//!   `O(N + P * J log N)` Fenwick-tree `Addr8 -> Addr32` branch relaxation and aligned
-//!   jump/string-switch table layout.
-//! - [`HbcOpFlags`], [`HbcOp::may_throw`], [`HbcOp::for_each_reg_read`],
-//!   [`HbcOp::for_each_reg_read_with_frame`], [`HbcOp::for_each_reg_read_with_frame_for`],
-//!   [`HbcOp::for_each_reg_write`], [`HbcOp::resolved_builtin`], and version-aware
-//!   `StackFrameLayout` helpers ([`call_this_reg`], [`call_this_reg_for`], [`call_arg_reg`],
-//!   [`call_arg_reg_for`], [`caller_extra_registers_at_end`]) verified against `spec/overlay.toml`.
+//! - **Pre-generated Multi-Version Tables**: [`HbcVersion`] (`V84, V85, V89, V90, V94, V96, V98, V99`),
+//!   [`RawMnemonic`] (`264` wire mnemonics), [`OperandType`], [`HbcBuiltin`], [`HbcBuiltinKind`],
+//!   and [`HbcRegexOpcode`], generated from SHA-256-locked upstream Hermes `.def` headers via
+//!   `python3 scripts/vendor-gen.py`.
+//! - **Width-Erased Semantic IR ([`HbcOp`])**: Single `202`-variant semantic instruction enum
+//!   collapsing register-width (`Mov`/`MovLong`), pool-index-width (`*Short`/`*`/`*Long`/`*L`/
+//!   `*LongIndex`), integer-width (`LoadConstUInt8`/`LoadConstInt`), and branch-displacement
+//!   (`Addr8`/`Addr32`) wire encodings while preserving exact wire metadata in [`DecodedInst`]
+//!   (`byte_offset`, `byte_len`, `raw_opcode`, `raw_mnemonic`). Instructions whose operand layout
+//!   or runtime semantics changed in Hermes V1 (`v98`–`v99`) carry explicit `*V98` variants
+//!   (`NewObjectWithBufferV98`, `CreateEnvironmentV98`, `GetEnvironmentV98`, `DelByValV98`).
+//! - **Two-Pass Linked & Unlinked Decoders ([`decode`], [`decode_unlinked`])**: Resolves signed
+//!   PC-relative `Addr8`/`Addr32` branches and 4-byte file-aligned `SwitchImm`, `UIntSwitchImm`,
+//!   and `StringSwitchImm` tables via [`CodeSlice`] (`base_align_mod4 = (func_offset & 3) as u8`)
+//!   without coupling the ISA layer to `.hbc` container headers, with `O(1)` pre-allocation
+//!   bounds checks ([`MAX_SWITCH_CASES`], [`MAX_FUNC_SWITCH_CASES`]).
+//! - **Deterministic Branch-Relaxing Assembler ([`encode`], [`EncodedCode`])**: Selects narrowest
+//!   valid operand widths, relaxes `Addr8 -> Addr32` jumps deterministically (`N20`) in
+//!   `O(N + P * J log N)` via a 1-indexed Fenwick tree, and emits 4-byte file-aligned dense `i32`
+//!   jump tables (`SwitchImm` / `UIntSwitchImm`) immediately followed by 8-byte
+//!   `(u32 string_id, i32 rel_offset)` `StringSwitchImm` tables.
+//! - **Operand Roles & Stack Frame Layout**: [`HbcOpFlags`], [`HbcOp::may_throw`],
+//!   [`HbcOp::for_each_reg_read`], [`HbcOp::for_each_reg_read_with_frame_for`],
+//!   [`HbcOp::for_each_reg_write`], and version-aware caller frame-tail argument register helpers
+//!   ([`call_this_reg_for`], [`call_arg_reg_for`], [`caller_extra_registers_at_end`]: `6` reserved
+//!   frame-top metadata slots in Legacy `v84`–`v96` vs. `7` slots including `SHLocals` in Hermes
+//!   V1 `v98`–`v99`).
 //!
 //! # Quick Start
 //!

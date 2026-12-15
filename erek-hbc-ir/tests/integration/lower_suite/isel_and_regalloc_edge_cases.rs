@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use erek_hbc::{DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DecodeOptions, HbcFile, HbcVersion};
+use erek_hbc::debug::DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID;
+use erek_hbc::{DecodeOptions, HbcFile, HbcVersion};
 use erek_hbc_ir::lift::lift_hbc;
 use erek_hbc_ir::lower::{
     LowerError, LowerOptions, lower_to_hbc_v99, lower_to_hbc_v99_with_options,

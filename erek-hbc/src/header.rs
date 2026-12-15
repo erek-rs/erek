@@ -15,18 +15,15 @@ pub const HBC_DELTA_MAGIC: u64 = !HBC_MAGIC;
 pub const HEADER_SIZE: usize = 128;
 
 /// Fixed byte size of `BytecodeFileFooter` (20-byte SHA-1 digest).
-pub const FOOTER_SIZE: usize = 20;
+pub(crate) const FOOTER_SIZE: usize = 20;
 
 /// Minimum valid `.hbc` container length (`128`-byte header + `20`-byte footer).
-pub const MIN_FILE_SIZE: usize = HEADER_SIZE + FOOTER_SIZE;
+pub(crate) const MIN_FILE_SIZE: usize = HEADER_SIZE + FOOTER_SIZE;
 
-/// Standard 4-byte (`alignof(uint32_t)`) section alignment inside `.hbc` containers.
-pub const BYTECODE_ALIGNMENT: usize = 4;
-
-/// Align `offset` upward to the next 4-byte (`BYTECODE_ALIGNMENT`) boundary.
+/// Align `offset` upward to the next 4-byte (`alignof(uint32_t)`) boundary.
 #[must_use]
 #[inline]
-pub const fn align4(offset: usize) -> Option<usize> {
+pub(crate) const fn align4(offset: usize) -> Option<usize> {
     match offset.checked_add(3) {
         Some(v) => Some(v & !3usize),
         None => None,
@@ -196,6 +193,30 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
+struct V1HeaderTail {
+    num_string_switch_imms: u32,
+    segment_id: u32,
+    cjs_module_count: u32,
+    function_source_count: u32,
+    debug_info_offset: u32,
+    options: BytecodeOptions,
+}
+
+struct LegacyHeaderTail {
+    bigint_count: u32,
+    bigint_storage_size: u32,
+    regexp_count: u32,
+    regexp_storage_size: u32,
+    array_buffer_size: u32,
+    obj_key_buffer_size: u32,
+    obj_value_buffer_size: u32,
+    segment_id: u32,
+    cjs_module_count: u32,
+    function_source_count: u32,
+    debug_info_offset: u32,
+    options: BytecodeOptions,
+}
+
 impl BytecodeFileHeader {
     /// Parse the 128-byte `BytecodeFileHeader` at the start of `bytes`.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
@@ -256,31 +277,24 @@ impl BytecodeFileHeader {
                 None
             };
 
-            let (
-                num_string_switch_imms,
-                segment_id,
-                cjs_module_count,
-                function_source_count,
-                debug_info_offset,
-                options,
-            ) = if v98_variant == Some(V98Variant::Early) {
-                (
-                    0,
-                    read_u32_le(bytes, 92),
-                    read_u32_le(bytes, 96),
-                    read_u32_le(bytes, 100),
-                    read_u32_le(bytes, 104),
-                    BytecodeOptions::from_u8_for(version, bytes[108]),
-                )
+            let tail = if v98_variant == Some(V98Variant::Early) {
+                V1HeaderTail {
+                    num_string_switch_imms: 0,
+                    segment_id: read_u32_le(bytes, 92),
+                    cjs_module_count: read_u32_le(bytes, 96),
+                    function_source_count: read_u32_le(bytes, 100),
+                    debug_info_offset: read_u32_le(bytes, 104),
+                    options: BytecodeOptions::from_u8_for(version, bytes[108]),
+                }
             } else {
-                (
-                    read_u32_le(bytes, 92),
-                    read_u32_le(bytes, 96),
-                    read_u32_le(bytes, 100),
-                    read_u32_le(bytes, 104),
-                    read_u32_le(bytes, 108),
-                    BytecodeOptions::from_u8_for(version, bytes[112]),
-                )
+                V1HeaderTail {
+                    num_string_switch_imms: read_u32_le(bytes, 92),
+                    segment_id: read_u32_le(bytes, 96),
+                    cjs_module_count: read_u32_le(bytes, 100),
+                    function_source_count: read_u32_le(bytes, 104),
+                    debug_info_offset: read_u32_le(bytes, 108),
+                    options: BytecodeOptions::from_u8_for(version, bytes[112]),
+                }
             };
 
             return Ok(Self {
@@ -303,59 +317,46 @@ impl BytecodeFileHeader {
                 obj_value_buffer_size: 0,
                 literal_value_buffer_size,
                 obj_shape_table_count,
-                num_string_switch_imms,
-                segment_id,
-                cjs_module_count,
-                function_source_count,
-                debug_info_offset,
-                options,
+                num_string_switch_imms: tail.num_string_switch_imms,
+                segment_id: tail.segment_id,
+                cjs_module_count: tail.cjs_module_count,
+                function_source_count: tail.function_source_count,
+                debug_info_offset: tail.debug_info_offset,
+                options: tail.options,
                 v98_variant,
             });
         }
 
-        let (
-            bigint_count,
-            bigint_storage_size,
-            regexp_count,
-            regexp_storage_size,
-            array_buffer_size,
-            obj_key_buffer_size,
-            obj_value_buffer_size,
-            segment_id,
-            cjs_module_count,
-            function_source_count,
-            debug_info_offset,
-            options,
-        ) = if version.has_bigint_table() {
-            (
-                read_u32_le(bytes, 64),
-                read_u32_le(bytes, 68),
-                read_u32_le(bytes, 72),
-                read_u32_le(bytes, 76),
-                read_u32_le(bytes, 80),
-                read_u32_le(bytes, 84),
-                read_u32_le(bytes, 88),
-                read_u32_le(bytes, 92),
-                read_u32_le(bytes, 96),
-                read_u32_le(bytes, 100),
-                read_u32_le(bytes, 104),
-                BytecodeOptions::from_u8(bytes[108]),
-            )
+        let tail = if version.has_bigint_table() {
+            LegacyHeaderTail {
+                bigint_count: read_u32_le(bytes, 64),
+                bigint_storage_size: read_u32_le(bytes, 68),
+                regexp_count: read_u32_le(bytes, 72),
+                regexp_storage_size: read_u32_le(bytes, 76),
+                array_buffer_size: read_u32_le(bytes, 80),
+                obj_key_buffer_size: read_u32_le(bytes, 84),
+                obj_value_buffer_size: read_u32_le(bytes, 88),
+                segment_id: read_u32_le(bytes, 92),
+                cjs_module_count: read_u32_le(bytes, 96),
+                function_source_count: read_u32_le(bytes, 100),
+                debug_info_offset: read_u32_le(bytes, 104),
+                options: BytecodeOptions::from_u8(bytes[108]),
+            }
         } else {
-            (
-                0,
-                0,
-                read_u32_le(bytes, 64),
-                read_u32_le(bytes, 68),
-                read_u32_le(bytes, 72),
-                read_u32_le(bytes, 76),
-                read_u32_le(bytes, 80),
-                read_u32_le(bytes, 84),
-                read_u32_le(bytes, 88),
-                read_u32_le(bytes, 92),
-                read_u32_le(bytes, 96),
-                BytecodeOptions::from_u8(bytes[100]),
-            )
+            LegacyHeaderTail {
+                bigint_count: 0,
+                bigint_storage_size: 0,
+                regexp_count: read_u32_le(bytes, 64),
+                regexp_storage_size: read_u32_le(bytes, 68),
+                array_buffer_size: read_u32_le(bytes, 72),
+                obj_key_buffer_size: read_u32_le(bytes, 76),
+                obj_value_buffer_size: read_u32_le(bytes, 80),
+                segment_id: read_u32_le(bytes, 84),
+                cjs_module_count: read_u32_le(bytes, 88),
+                function_source_count: read_u32_le(bytes, 92),
+                debug_info_offset: read_u32_le(bytes, 96),
+                options: BytecodeOptions::from_u8(bytes[100]),
+            }
         };
 
         Ok(Self {
@@ -369,21 +370,21 @@ impl BytecodeFileHeader {
             string_count,
             overflow_string_count,
             string_storage_size,
-            bigint_count,
-            bigint_storage_size,
-            regexp_count,
-            regexp_storage_size,
-            array_buffer_size,
-            obj_key_buffer_size,
-            obj_value_buffer_size,
+            bigint_count: tail.bigint_count,
+            bigint_storage_size: tail.bigint_storage_size,
+            regexp_count: tail.regexp_count,
+            regexp_storage_size: tail.regexp_storage_size,
+            array_buffer_size: tail.array_buffer_size,
+            obj_key_buffer_size: tail.obj_key_buffer_size,
+            obj_value_buffer_size: tail.obj_value_buffer_size,
             literal_value_buffer_size: 0,
             obj_shape_table_count: 0,
             num_string_switch_imms: 0,
-            segment_id,
-            cjs_module_count,
-            function_source_count,
-            debug_info_offset,
-            options,
+            segment_id: tail.segment_id,
+            cjs_module_count: tail.cjs_module_count,
+            function_source_count: tail.function_source_count,
+            debug_info_offset: tail.debug_info_offset,
+            options: tail.options,
             v98_variant: None,
         })
     }
@@ -469,16 +470,6 @@ pub struct HbcSummary {
     pub epilogue_len: usize,
 }
 
-/// Check whether `bytes` begins with execution-form `HBC_MAGIC`.
-#[must_use]
-#[inline]
-pub fn is_hbc_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= 8
-        && u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) == HBC_MAGIC
-}
-
 /// Verify whether a `.hbc` container's 20-byte SHA-1 `BytecodeFileFooter` matches its body.
 pub fn validate_footer_hash(bytes: &[u8]) -> Result<bool, Error> {
     let summary = inspect_summary(bytes)?;
@@ -515,4 +506,20 @@ pub fn inspect_summary(bytes: &[u8]) -> Result<HbcSummary, Error> {
         footer_valid: footer_hash == computed_hash,
         epilogue_len: bytes.len() - file_len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align4_and_min_file_size_boundaries() {
+        assert_eq!(MIN_FILE_SIZE, 148);
+        assert_eq!(align4(0), Some(0));
+        assert_eq!(align4(1), Some(4));
+        assert_eq!(align4(3), Some(4));
+        assert_eq!(align4(4), Some(4));
+        assert_eq!(align4(usize::MAX), None);
+        assert_eq!(align4(usize::MAX - 2), None);
+    }
 }

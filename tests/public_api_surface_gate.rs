@@ -44,8 +44,8 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
         name: "erek-pkg",
         publishable_lib: true,
         neutral_root: true,
-        approved_pub_mods: &[],
-        exact_root_exports: 43,
+        approved_pub_mods: &["zip"],
+        exact_root_exports: 31,
     },
     CrateSurfaceSpec {
         name: "erek-abc",
@@ -58,8 +58,8 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
         name: "erek-hbc",
         publishable_lib: true,
         neutral_root: true,
-        approved_pub_mods: &["isa"],
-        exact_root_exports: 104,
+        approved_pub_mods: &["debug", "isa", "regex", "sld"],
+        exact_root_exports: 48,
     },
     CrateSurfaceSpec {
         name: "erek-ir",

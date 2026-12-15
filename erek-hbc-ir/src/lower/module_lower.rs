@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use erek_hbc::debug::{
+    DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DebugFileRegion, DebugSourceLocation,
+    FunctionDebugOffsets, FunctionSourceLocations,
+};
 use erek_hbc::isa::{FunctionId, HbcOp, HbcVersion, Reg, encode as encode_isa};
 use erek_hbc::{
-    CjsModuleEntry, DebugFileRegion, DebugSourceLocation, FuncKind, FunctionDebugOffsets,
-    FunctionSourceLocations, FunctionSpec, HbcBuilder, HbcDebugInfo, HbcString, ProhibitInvoke,
+    CjsModuleEntry, FuncKind, FunctionSpec, HbcBuilder, HbcDebugInfo, HbcString, ProhibitInvoke,
 };
 use erek_ir::cfg::compute_rpo;
 use erek_ir::{
@@ -911,7 +914,7 @@ fn build_v99_container(
                 dbg_regions.push(DebugFileRegion {
                     from_address: dbg_cursor_bytes,
                     filename_id: blk.filename_id,
-                    source_mapping_url_id: erek_hbc::DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID,
+                    source_mapping_url_id: DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID,
                 });
             }
             debug_offsets = Some(FunctionDebugOffsets::source_only(dbg_cursor_bytes));

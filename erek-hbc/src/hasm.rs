@@ -164,26 +164,45 @@ fn emit_sld_buffers<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<()
         }
         return Ok(());
     }
-    for (label, kind, buf, is_key) in [
-        ("Array Buffer:", "array", &file.array_buffer, false),
-        (
-            "Object Key Buffer:",
-            "object key",
-            &file.obj_key_buffer,
-            true,
-        ),
-        (
-            "Object Value Buffer:",
-            "object value",
-            &file.obj_value_buffer,
-            false,
-        ),
+    struct LegacySldSection<'a> {
+        heading: &'static str,
+        buffer_kind: &'static str,
+        bytes: &'a [u8],
+        is_key_buffer: bool,
+    }
+
+    for section in [
+        LegacySldSection {
+            heading: "Array Buffer:",
+            buffer_kind: "array",
+            bytes: &file.array_buffer,
+            is_key_buffer: false,
+        },
+        LegacySldSection {
+            heading: "Object Key Buffer:",
+            buffer_kind: "object key",
+            bytes: &file.obj_key_buffer,
+            is_key_buffer: true,
+        },
+        LegacySldSection {
+            heading: "Object Value Buffer:",
+            buffer_kind: "object value",
+            bytes: &file.obj_value_buffer,
+            is_key_buffer: false,
+        },
     ] {
-        if buf.is_empty() {
+        if section.bytes.is_empty() {
             continue;
         }
-        writeln!(out, "\n{label}")?;
-        write_sld_buffer_hasm(out, buf, kind, sc, file.version, is_key)?;
+        writeln!(out, "\n{}", section.heading)?;
+        write_sld_buffer_hasm(
+            out,
+            section.bytes,
+            section.buffer_kind,
+            sc,
+            file.version,
+            section.is_key_buffer,
+        )?;
     }
     Ok(())
 }
@@ -398,7 +417,13 @@ fn fmt_opt_hex(v: Option<u32>) -> String {
 }
 
 fn emit_regexps<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<()> {
-    let mut pat_flags: Vec<Option<(StringId, StringId)>> = vec![None; file.regexps.len()];
+    #[derive(Clone, Copy)]
+    struct RegExpPatternFlags {
+        pattern_id: StringId,
+        flags_id: StringId,
+    }
+
+    let mut pat_flags: Vec<Option<RegExpPatternFlags>> = vec![None; file.regexps.len()];
     for f in &file.functions {
         for inst in &f.instructions {
             if let HbcOp::CreateRegExp {
@@ -410,16 +435,19 @@ fn emit_regexps<W: Write>(out: &mut W, file: &HbcFile) -> std::io::Result<()> {
                 && let Some(slot) = pat_flags.get_mut(rid as usize)
                 && slot.is_none()
             {
-                *slot = Some((pattern_id, flags_id));
+                *slot = Some(RegExpPatternFlags {
+                    pattern_id,
+                    flags_id,
+                });
             }
         }
     }
 
     writeln!(out, "\nRegExp Bytecodes:")?;
     for (idx, re) in file.regexps.iter().enumerate() {
-        if let Some((pid, fid)) = pat_flags[idx] {
-            let p = file.string_lossy(pid).unwrap_or_default();
-            let fl = file.string_lossy(fid).unwrap_or_default();
+        if let Some(pf) = pat_flags[idx] {
+            let p = file.string_lossy(pf.pattern_id).unwrap_or_default();
+            let fl = file.string_lossy(pf.flags_id).unwrap_or_default();
             writeln!(out, "{idx}: /{p}/{fl}")?;
         } else {
             writeln!(out, "{idx}:")?;

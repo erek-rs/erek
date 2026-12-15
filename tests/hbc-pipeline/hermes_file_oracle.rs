@@ -5,12 +5,14 @@
 use std::fs;
 use std::process::Command;
 
-use erek_hbc::{
+use erek_hbc::debug::{
     DEBUG_V1_INVALID_SOURCE_MAPPING_URL_ID, DebugFileRegion, DebugSourceLocation,
-    FunctionDebugOffsets, FunctionId, FunctionSourceLocations, FunctionSpec, HbcBuilder,
-    HbcDebugInfo, HbcFile, HbcOp, HbcString, HbcVersion, Label, LabelExceptionHandler, Reg,
-    ShapeId, SldValue, V1_PROPERTY_CACHING_DISABLED, call_arg_reg_for, call_this_reg_for,
-    disassemble_hbc,
+    FunctionDebugOffsets, FunctionSourceLocations,
+};
+use erek_hbc::{
+    FunctionId, FunctionSpec, HbcBuilder, HbcDebugInfo, HbcFile, HbcOp, HbcString, HbcVersion,
+    Label, LabelExceptionHandler, Reg, ShapeId, SldValue, V1_PROPERTY_CACHING_DISABLED,
+    call_arg_reg_for, call_this_reg_for, disassemble_hbc,
 };
 
 use crate::{hermes_cli_root, require_fixtures_strict};

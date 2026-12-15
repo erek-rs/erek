@@ -9,10 +9,17 @@ use crate::error::Error;
 use crate::header::V98Variant;
 use crate::isa::HbcVersion;
 
+/// Declared vs. encoded byte offsets of a function's `sourceLocations` block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FuncSourceBlockOffsets {
+    pub(crate) declared: u32,
+    pub(crate) encoded: u32,
+}
+
 pub(crate) struct PreencodedDebug {
     pub(crate) bytes: Vec<u8>,
-    /// Maps `function_id -> (declared_block_offset, actual_encoded_offset)` for unique per-function blocks.
-    pub(crate) func_src_offsets: BTreeMap<u32, (u32, u32)>,
+    /// Maps `function_id -> FuncSourceBlockOffsets` for unique per-function blocks.
+    pub(crate) func_src_offsets: BTreeMap<u32, FuncSourceBlockOffsets>,
 }
 
 pub(crate) fn preencode_debug_section(
@@ -66,7 +73,7 @@ pub(crate) fn preencode_debug_section(
     }
 
     let mut src_data = Vec::new();
-    let mut func_src_offsets: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut func_src_offsets: BTreeMap<u32, FuncSourceBlockOffsets> = BTreeMap::new();
 
     for block in &dbg.function_locations {
         let actual_block_off =
@@ -75,7 +82,10 @@ pub(crate) fn preencode_debug_section(
             })?;
         func_src_offsets
             .entry(block.function_id)
-            .or_insert((block.offset, actual_block_off));
+            .or_insert(FuncSourceBlockOffsets {
+                declared: block.offset,
+                encoded: actual_block_off,
+            });
 
         write_sleb128(&mut src_data, i64::from(block.function_id));
         write_sleb128(&mut src_data, i64::from(block.start_line));

@@ -175,7 +175,7 @@ pub struct HbcFunction {
     /// Declared parameter count **including implicit `this` at parameter slot `0`**!
     ///
     /// For example, `function add(a, b)` has `param_count_incl_this == 3` (`this`, `a`, `b`),
-    /// matching `SmallFuncHeader::paramCount` and `FrameAbi::HERMES_DEFAULT` (`ADR-05`).
+    /// matching `SmallFuncHeader::paramCount` in the Hermes VM frame ABI.
     /// Use [`Self::explicit_param_count`] for the number of source-level formal parameters.
     pub param_count_incl_this: u32,
     /// Virtual register frame size (`r0 .. r{frame_size - 1}`).
@@ -275,6 +275,12 @@ pub struct FunctionSourceEntry {
 }
 
 /// Fully decoded Meta Hermes Bytecode (`.hbc`) container (`v84`–`v99`).
+///
+/// Construct `HbcFile` values via [`HbcFile::decode`] or [`HbcFile::decode_with_options`]
+/// (or assemble bytes programmatically with [`HbcBuilder::build`](crate::HbcBuilder::build) and
+/// decode the resulting buffer). Raw wire RLE `stringKinds` runs are encapsulated internally;
+/// per-string identifier vs. literal classification is exposed directly via
+/// [`HbcString::is_identifier`] on each entry in [`Self::strings`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HbcFile {
     /// Validated HBC format version.
@@ -283,10 +289,11 @@ pub struct HbcFile {
     pub header: BytecodeFileHeader,
     /// Decoded function table (`0..header.function_count`).
     pub functions: Vec<HbcFunction>,
-    /// Global string table (`0..header.string_count`).
+    /// Global string table (`0..header.string_count`); inspect [`HbcString::is_identifier`] and
+    /// [`HbcString::identifier_hash`] for per-entry identifier classification.
     pub strings: Vec<HbcString>,
     /// Run-length encoded `StringKind` table.
-    pub string_kinds: Vec<StringKindEntry>,
+    pub(crate) string_kinds: Vec<StringKindEntry>,
     /// Jenkins hash table for `Identifier`-kind strings.
     pub identifier_hashes: Vec<u32>,
     /// Raw `arrayBuffer` (`v84`–`v96`) or unified `literalValueBuffer` (`v98`–`v99`) SLD bytes.

@@ -3,13 +3,18 @@
 //! `RegExp` bytecode, `CJS` modules, overflow `FunctionHeader`s, `SwitchImm`, `ExceptionHandlerInfo`,
 //! `DebugInfo` (`v84`–`v90` & `v94`–`v96`), `N20` determinism, and `.hasm` disassembly.
 
+use erek_hbc::debug::{
+    DebugFileRegion, DebugSourceLocation, FunctionDebugOffsets, FunctionSourceLocations,
+    LexicalScopeEntry, ScopeDescEntry, TextifiedCalleeEntry,
+};
+use erek_hbc::isa::HbcRegexOpcode;
+use erek_hbc::regex::{
+    REGEX_HEADER_SIZE, RegexBytecodeHeader, RegexOp, RegexSyntaxFlags, parse_regex_bytecode,
+};
 use erek_hbc::{
-    BytecodeOptions, CjsModuleEntry, DebugFileRegion, DebugSourceLocation, FunctionDebugOffsets,
-    FunctionId, FunctionSourceLocations, FunctionSpec, HbcBigInt, HbcBuilder, HbcDebugInfo,
-    HbcFile, HbcOp, HbcRegexOpcode, HbcString, HbcVersion, Label, LabelExceptionHandler,
-    LexicalScopeEntry, ProhibitInvoke, REGEX_HEADER_SIZE, Reg, RegexBytecodeHeader, RegexOp,
-    RegexSyntaxFlags, ScopeDescEntry, SldValue, TextifiedCalleeEntry, disassemble_function,
-    disassemble_hbc, inspect_summary, is_hbc_magic, jenkins_hash_str, parse_regex_bytecode,
+    BytecodeOptions, CjsModuleEntry, FunctionId, FunctionSpec, HBC_MAGIC, HbcBigInt, HbcBuilder,
+    HbcDebugInfo, HbcFile, HbcOp, HbcString, HbcVersion, Label, LabelExceptionHandler,
+    ProhibitInvoke, Reg, SldValue, disassemble_function, disassemble_hbc, inspect_summary,
     validate_footer_hash,
 };
 
@@ -181,7 +186,7 @@ fn roundtrip_across_all_legacy_versions_v84_to_v96() {
         let bytes = b.build().expect("build container");
         let bytes_again = b.build().expect("deterministic build");
         assert_eq!(bytes, bytes_again, "N20 bit-exact builder output");
-        assert!(is_hbc_magic(&bytes));
+        assert_eq!(&bytes[..8], &HBC_MAGIC.to_le_bytes());
         assert!(validate_footer_hash(&bytes).unwrap());
 
         let summary = inspect_summary(&bytes).unwrap();
@@ -214,13 +219,15 @@ fn roundtrip_across_all_legacy_versions_v84_to_v96() {
         assert_eq!(dec_lone.to_lossy_str(), "a\u{FFFD}b\u{FFFD}");
 
         // Verify Jenkins hashes.
+        let prop_str = file.string(id_prop).unwrap();
         assert_eq!(
-            file.string(id_prop).unwrap().identifier_hash,
-            Some(jenkins_hash_str("myProp"))
+            prop_str.identifier_hash,
+            Some(prop_str.compute_jenkins_hash())
         );
+        let u16_id_str = file.string(id_u16).unwrap();
         assert_eq!(
-            file.string(id_u16).unwrap().identifier_hash,
-            Some(jenkins_hash_str("键_𠮷"))
+            u16_id_str.identifier_hash,
+            Some(u16_id_str.compute_jenkins_hash())
         );
 
         // Verify SLD decoding (including -0.0 sign bit!).
