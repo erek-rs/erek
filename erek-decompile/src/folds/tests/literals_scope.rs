@@ -1289,4 +1289,68 @@ fn disambiguate_block_decls_stops_renaming_at_shadowing_inner_contours() {
     assert_eq!(nodes, expected);
 }
 
+#[test]
+fn disambiguate_block_decls_linear_suffix_cursor_preserves_exact_numbering() {
+    const COUNT: usize = 512;
+    let mut leaves = Vec::with_capacity(COUNT * 2 + 2);
+    // Pre-populate `tmp$3` so the monotonic suffix cursor must step cleanly over it.
+    leaves.push(Leaf::Raw(Stmt::Declare {
+        name: "tmp$3".to_string(),
+        mutable: false,
+        value: num(999.0),
+        value_id: ValueId::new(9_999),
+    }));
+    for i in 0..COUNT {
+        let vid = (i as u32) + 1;
+        leaves.push(Leaf::Raw(Stmt::Declare {
+            name: "tmp".to_string(),
+            mutable: false,
+            value: num(i as f64),
+            value_id: ValueId::new(vid),
+        }));
+        leaves.push(expr_stmt(Expr::Call {
+            callee: bx(ident("sink")),
+            this: None,
+            args: vec![Expr::Temp {
+                value: ValueId::new(vid),
+                name: "tmp".to_string(),
+            }],
+            kind: CallKind::Direct,
+        }));
+    }
+    let mut nodes = vec![run(leaves)];
+    disambiguate_block_decls(&mut nodes, &[], 0, false);
+
+    let SNode::Stmts(out_leaves) = &nodes[0] else {
+        panic!("expected single Stmts run");
+    };
+    let mut next_k = 1usize;
+    for i in 0..COUNT {
+        let expected_name = if i == 0 {
+            "tmp".to_string()
+        } else {
+            if next_k == 3 {
+                next_k += 1;
+            }
+            let s = format!("tmp${next_k}");
+            next_k += 1;
+            s
+        };
+        let decl_leaf = &out_leaves[1 + i * 2];
+        let use_leaf = &out_leaves[1 + i * 2 + 1];
+        assert!(
+            matches!(decl_leaf, Leaf::Raw(Stmt::Declare { name, .. }) if name == &expected_name),
+            "decl #{i} expected {expected_name}, got {decl_leaf:?}"
+        );
+        assert!(
+            matches!(
+                use_leaf,
+                Leaf::Raw(Stmt::Expr(Expr::Call { args, .. }))
+                    if matches!(&args[0], Expr::Temp { name, .. } if name == &expected_name)
+            ),
+            "use #{i} expected {expected_name}, got {use_leaf:?}"
+        );
+    }
+}
+
 // ── d-P11: the generator driver fold ───────────────────────────

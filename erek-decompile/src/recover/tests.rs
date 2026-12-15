@@ -873,3 +873,136 @@ fn parallel_phi_swap_cycle_and_bridge() {
         .collect();
     assert_eq!(synth_decls, vec!["phi"]);
 }
+
+#[test]
+fn single_block_8192_load_store_pairs_and_effect_conflict_eviction() {
+    let mut m = mk_module();
+    let f = add_fn(&mut m, "huge_ic_block");
+    let b = entry_of(&m, f);
+    let obj = add_param(&mut m, f);
+    let v = add_param(&mut m, f);
+    let prop_a = m.sym.intern("a");
+    let prop_b = m.sym.intern("b");
+
+    // 8,192 sequential single-use `LoadProp` + `StoreProp` pairs in one basic
+    // block (with interleaved single-use `LoadConst` / `BinaryOp` trees and
+    // periodic un-inlined `+this;` coercion conflicts to exercise batched
+    // fixed-point Check-1 evictions in linear time).
+    let mut conflict_vals = Vec::new();
+    for i in 0..8_192usize {
+        let loaded = emit_val(
+            &mut m,
+            b,
+            Op::LoadProp {
+                object: obj,
+                name: prop_a,
+            },
+        );
+        let stored_val = if i % 1024 == 511 {
+            let sum = emit_val(
+                &mut m,
+                b,
+                Op::BinaryOp {
+                    op: erek_ir::op::BinOp::Add,
+                    lhs: loaded,
+                    rhs: v,
+                },
+            );
+            // Unused `+obj` (`ToNumber`) coercion is not an `inline_barrier` in `compute_inline`,
+            // so `validate_inline_order` Check 1 must evict `sum` across it.
+            let _coercion = emit_val(
+                &mut m,
+                b,
+                Op::UnaryOp {
+                    op: erek_ir::op::UnOp::ToNumber,
+                    operand: obj,
+                },
+            );
+            conflict_vals.push(sum);
+            sum
+        } else if i % 2 == 0 {
+            let one = load_number(&mut m, b, 1.0);
+            emit_val(
+                &mut m,
+                b,
+                Op::BinaryOp {
+                    op: erek_ir::op::BinOp::Add,
+                    lhs: loaded,
+                    rhs: one,
+                },
+            )
+        } else {
+            loaded
+        };
+        push_inst(
+            &mut m,
+            b,
+            Op::StoreProp {
+                object: obj,
+                name: prop_b,
+                value: stored_val,
+            },
+        );
+    }
+
+    // Trailing effect-conflict pair: `t1 = LoadProp(obj, a); StoreProp(obj, a, v); Return(t1)`.
+    // `t1` must remain temp-bound before `StoreProp(obj, a, v)` rather than crossing it.
+    let t1 = emit_val(
+        &mut m,
+        b,
+        Op::LoadProp {
+            object: obj,
+            name: prop_a,
+        },
+    );
+    push_inst(
+        &mut m,
+        b,
+        Op::StoreProp {
+            object: obj,
+            name: prop_a,
+            value: v,
+        },
+    );
+    push_inst(&mut m, b, Op::Return { value: Some(t1) });
+
+    let rf = recover_func(&m, f);
+    let stmts = &rf.blocks[0].stmts;
+    assert!(stmts.len() >= 3);
+
+    // Every Check-1 conflict `BinaryOp` must have been evicted to its own `Stmt::Declare`.
+    for cv in conflict_vals {
+        assert!(
+            stmts
+                .iter()
+                .any(|s| matches!(s, Stmt::Declare { value_id, .. } if *value_id == cv)),
+            "conflicting BinaryOp {cv:?} must be evicted from inline across +this coercion"
+        );
+    }
+
+    let tail = &stmts[stmts.len() - 3..];
+    match (&tail[0], &tail[1], &tail[2]) {
+        (
+            Stmt::Declare {
+                name: decl_name,
+                value: Expr::PropName { name: field, .. },
+                value_id,
+                ..
+            },
+            Stmt::StoreProp { name: prop, .. },
+            Stmt::Return(Some(Expr::Temp {
+                value: ret_vid,
+                name: ret_name,
+            })),
+        ) => {
+            assert_eq!(field, "a");
+            assert_eq!(*value_id, t1);
+            assert_eq!(prop, "a");
+            assert_eq!(*ret_vid, t1);
+            assert_eq!(decl_name, ret_name);
+        }
+        other => {
+            panic!("expected temp-bound LoadProp before StoreProp and Return(t1), got {other:?}")
+        }
+    }
+}

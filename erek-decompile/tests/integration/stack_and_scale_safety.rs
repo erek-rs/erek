@@ -1034,3 +1034,78 @@ fn stage2_deep_abrupt_if_else_guard_chain_flattens_on_256k_stack() {
         assert!(text.contains("  return 1.0;\n"));
     });
 }
+
+#[test]
+fn single_block_8192_load_store_pairs_decompile_soundly_on_256k_stack() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "giant_ic_stress");
+    let b = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let obj = add_param(&mut m, f);
+    let v = add_param(&mut m, f);
+    let sym_a = m.sym.intern("a");
+    let sym_dst = m.sym.intern("dst");
+
+    for _ in 0..8_192 {
+        let lp = emit(
+            &mut m,
+            b,
+            Op::LoadProp {
+                object: obj,
+                name: sym_a,
+            },
+        );
+        emit_void(
+            &mut m,
+            b,
+            Op::StoreProp {
+                object: obj,
+                name: sym_dst,
+                value: lp,
+            },
+        );
+    }
+
+    // Interleaved effect-conflict tail: `t1 = obj.a; obj.a = v; return t1;`
+    // `t1` must stay temp-bound before `obj.a = v` rather than crossing `StoreProp`.
+    let t1 = emit(
+        &mut m,
+        b,
+        Op::LoadProp {
+            object: obj,
+            name: sym_a,
+        },
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreProp {
+            object: obj,
+            name: sym_a,
+            value: v,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: Some(t1) });
+
+    run_on_256k_stack("decompile-8192-ic-pairs", || {
+        let decompiled = decompile_module(&m, &EmitOptions::default());
+        let text = &decompiled.text;
+        assert_eq!(text.matches("  p1.dst = p1.a;\n").count(), 8_192);
+        assert!(
+            !text.contains("  return p1.a;\n"),
+            "t1 must never inline across conflicting StoreProp(obj, a, v)"
+        );
+        let store_a_pos = text
+            .find("  p1.a = p2;\n")
+            .expect("conflicting StoreProp(obj, a, v) must be emitted");
+        let after_pairs = text
+            .rfind("  p1.dst = p1.a;\n")
+            .map(|idx| idx + "  p1.dst = p1.a;\n".len())
+            .unwrap_or(0);
+        let decl_slice = &text[after_pairs..store_a_pos];
+        assert!(
+            decl_slice.contains("= p1.a;\n"),
+            "t1 must be temp-bound immediately before `p1.a = p2;`, got: {decl_slice:?}"
+        );
+    });
+}

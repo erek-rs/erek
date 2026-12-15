@@ -1967,45 +1967,48 @@ impl<'m> Recover<'m> {
             return;
         };
         let block_ids = f.blocks.clone();
+
+        // Pre-bucket outgoing phi-edge groups `(to, exceptional) -> Vec<(phi_res, val)>`
+        // per predecessor block once in deterministic target-block / inst order
+        // (`O(|blocks| + total_phi_entries)`).
+        let mut phi_roots_by_pred: HashMap<BlockId, Vec<Vec<(ValueId, ValueId)>>> = HashMap::new();
+        let mut phi_root_idx_by_pred: HashMap<BlockId, HashMap<(BlockId, bool), usize>> =
+            HashMap::new();
+        for &tb in &block_ids {
+            let Some(tblock) = self.module.block(tb) else {
+                continue;
+            };
+            for &tiid in &tblock.insts {
+                let Some(tinst) = self.module.inst(tiid) else {
+                    continue;
+                };
+                let Op::Phi { entries } = &tinst.op else {
+                    break;
+                };
+                let Some(phi_res) = tinst.result else {
+                    continue;
+                };
+                for (edge, val) in entries {
+                    let key = (tb, edge.kind == EdgeKind::Exceptional);
+                    let groups = phi_roots_by_pred.entry(edge.from).or_default();
+                    let idx_map = phi_root_idx_by_pred.entry(edge.from).or_default();
+                    let gi = *idx_map.entry(key).or_insert_with(|| {
+                        let idx = groups.len();
+                        groups.push(Vec::new());
+                        idx
+                    });
+                    groups[gi].push((phi_res, *val));
+                }
+            }
+        }
+
         for &b in &block_ids {
             let Some(block) = self.module.block(b) else {
                 continue;
             };
             let inst_ids = block.insts.clone();
             let block_len = inst_ids.len();
-
-            // Collect outgoing phi-edge groups `(to, exceptional) -> Vec<(phi_res, val)>`
-            // in deterministic target-block / inst order.
-            let mut phi_roots: Vec<Vec<(ValueId, ValueId)>> = Vec::new();
-            let mut phi_root_idx: HashMap<(BlockId, bool), usize> = HashMap::new();
-            for &tb in &block_ids {
-                let Some(tblock) = self.module.block(tb) else {
-                    continue;
-                };
-                for &tiid in &tblock.insts {
-                    let Some(tinst) = self.module.inst(tiid) else {
-                        continue;
-                    };
-                    let Op::Phi { entries } = &tinst.op else {
-                        break;
-                    };
-                    let Some(phi_res) = tinst.result else {
-                        continue;
-                    };
-                    for (edge, val) in entries {
-                        if edge.from != b {
-                            continue;
-                        }
-                        let key = (tb, edge.kind == EdgeKind::Exceptional);
-                        let gi = *phi_root_idx.entry(key).or_insert_with(|| {
-                            let idx = phi_roots.len();
-                            phi_roots.push(Vec::new());
-                            idx
-                        });
-                        phi_roots[gi].push((phi_res, *val));
-                    }
-                }
-            }
+            let phi_roots = phi_roots_by_pred.get(&b).map_or(&[][..], Vec::as_slice);
 
             // Precompute per-instruction effects and static elision/statement flags
             // once per block (invariant across eviction iterations).
@@ -2066,6 +2069,7 @@ impl<'m> Recover<'m> {
             let mut exec_pos: Vec<Option<usize>> = vec![None; block_len];
             let mut chained_root_pos: Vec<Option<usize>> = vec![None; block_len];
             let mut absorbed_mask: Vec<bool> = vec![false; block_len];
+            let mut backward_exec: Vec<usize> = Vec::new();
 
             loop {
                 let mut evicted = false;
@@ -2215,10 +2219,18 @@ impl<'m> Recover<'m> {
                     chained_root_pos[pos] = root_pos;
                 }
 
+                backward_exec.clear();
+                for (p, &ep) in exec_pos.iter().enumerate() {
+                    if ep.is_some_and(|ep_val| ep_val < p) {
+                        backward_exec.push(p);
+                    }
+                }
+
                 // Helper closure: validate one root consumer at `use_pos` with
-                // ordered root operand `ValueId`s (using a dense `absorbed_mask`
-                // plus sorted `partition_point` binary search for Check 1, and a
-                // linear monotonicity check + `suffix_min` pruning for Check 2).
+                // ordered root operand `ValueId`s (using `min_impure_pos` +
+                // `[min_impure_pos + 1, use_pos)` + `backward_exec` + sorted
+                // `partition_point` binary search for Check 1, and a linear
+                // monotonicity check + `suffix_min` pruning for Check 2).
                 let mut check_root =
                     |this: &mut Self, use_pos: usize, root_operands: &[ValueId]| -> bool {
                         // Explicit post-order traversal of inlined expression tree.
@@ -2268,44 +2280,59 @@ impl<'m> Recover<'m> {
                             return false;
                         }
 
-                        let mut min_pos = usize::MAX;
+                        let mut min_impure_pos = usize::MAX;
                         for &(_, pos) in &eval_seq {
-                            absorbed_mask[pos] = true;
-                            if pos < min_pos {
-                                min_pos = pos;
+                            if !eff_of[pos].is_pure() && pos < min_impure_pos {
+                                min_impure_pos = pos;
                             }
-                        }
-
-                        let mut unabsorbed_reordered: Vec<usize> = Vec::new();
-                        for pos_m in (min_pos + 1)..block_len {
-                            if absorbed_mask[pos_m] || pos_m == use_pos {
-                                continue;
-                            }
-                            if let Some(ep_m) = exec_pos[pos_m]
-                                && (ep_m < use_pos || (ep_m == use_pos && use_pos == block_len))
-                            {
-                                unabsorbed_reordered.push(pos_m);
-                            }
-                        }
-                        for &(_, pos) in &eval_seq {
-                            absorbed_mask[pos] = false;
                         }
 
                         // Check 1: moving `a` from `pos_a` to `use_pos` must commute
                         // with every un-absorbed live instruction `m` (`pos_m > pos_a`)
                         // that executes before (or on another phi edge at) `use_pos`.
-                        if !unabsorbed_reordered.is_empty() {
-                            for &(vid_a, pos_a) in &eval_seq {
-                                let eff_a = eff_of[pos_a];
-                                if eff_a.is_pure() {
-                                    continue;
+                        if min_impure_pos < usize::MAX {
+                            for &(_, pos) in &eval_seq {
+                                absorbed_mask[pos] = true;
+                            }
+
+                            let mut unabsorbed_reordered: Vec<usize> = Vec::new();
+                            for pos_m in (min_impure_pos + 1)..use_pos.min(block_len) {
+                                if !absorbed_mask[pos_m]
+                                    && let Some(ep_m) = exec_pos[pos_m]
+                                    && (ep_m < use_pos || (ep_m == use_pos && use_pos == block_len))
+                                {
+                                    unabsorbed_reordered.push(pos_m);
                                 }
-                                let start_idx =
-                                    unabsorbed_reordered.partition_point(|&pos_m| pos_m <= pos_a);
-                                for &pos_m in &unabsorbed_reordered[start_idx..] {
-                                    if effects_conflict(eff_a, eff_of[pos_m]) {
-                                        this.inline.remove(&vid_a);
-                                        return true;
+                            }
+                            if !backward_exec.is_empty() && use_pos < block_len {
+                                let floor = use_pos.max(min_impure_pos);
+                                let start = backward_exec.partition_point(|&p| p <= floor);
+                                for &pos_m in &backward_exec[start..] {
+                                    if !absorbed_mask[pos_m]
+                                        && exec_pos[pos_m].is_some_and(|ep_m| ep_m < use_pos)
+                                    {
+                                        unabsorbed_reordered.push(pos_m);
+                                    }
+                                }
+                            }
+
+                            for &(_, pos) in &eval_seq {
+                                absorbed_mask[pos] = false;
+                            }
+
+                            if !unabsorbed_reordered.is_empty() {
+                                for &(vid_a, pos_a) in &eval_seq {
+                                    let eff_a = eff_of[pos_a];
+                                    if eff_a.is_pure() {
+                                        continue;
+                                    }
+                                    let start_idx = unabsorbed_reordered
+                                        .partition_point(|&pos_m| pos_m <= pos_a);
+                                    for &pos_m in &unabsorbed_reordered[start_idx..] {
+                                        if effects_conflict(eff_a, eff_of[pos_m]) {
+                                            this.inline.remove(&vid_a);
+                                            return true;
+                                        }
                                     }
                                 }
                             }
@@ -2369,6 +2396,7 @@ impl<'m> Recover<'m> {
                         ..
                     } = &inst.op
                     {
+                        let mut super_evicted = false;
                         for unprinted in std::iter::once(*callee).chain(this.iter().copied()) {
                             if self.inline.contains(&unprinted)
                                 && let Some(Value {
@@ -2379,27 +2407,24 @@ impl<'m> Recover<'m> {
                                 && !uinst.op.effects_in(self.module).is_removable_if_unused()
                             {
                                 self.inline.remove(&unprinted);
-                                evicted = true;
+                                super_evicted = true;
                             }
                         }
-                        if evicted {
-                            break;
+                        if super_evicted {
+                            evicted = true;
+                            continue;
                         }
                     }
                     let ops = ordered_eval_operands(&inst.op);
                     if check_root(self, pos, &ops) {
                         evicted = true;
-                        break;
                     }
                 }
 
-                if !evicted {
-                    for group in &phi_roots {
-                        let ordered_vals = self.schedule_phi_eval_order(group);
-                        if check_root(self, block_len, &ordered_vals) {
-                            evicted = true;
-                            break;
-                        }
+                for group in phi_roots {
+                    let ordered_vals = self.schedule_phi_eval_order(group);
+                    if check_root(self, block_len, &ordered_vals) {
+                        evicted = true;
                     }
                 }
 
