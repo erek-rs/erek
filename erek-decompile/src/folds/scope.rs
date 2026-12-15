@@ -2145,9 +2145,18 @@ pub(crate) fn disambiguate_block_decls(
     root_seeds.extend(ldecls);
     root_seeds.extend(hoisted.iter().cloned());
 
+    let mut next_suffix: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut stack: Vec<(&mut Vec<SNode>, Vec<String>)> = vec![(nodes, root_seeds)];
     while let Some((seq, seeded)) = stack.pop() {
-        disambiguate_single_contour(seq, &seeded, &hoisted, &mut all_used, is_static);
+        disambiguate_single_contour(
+            seq,
+            &seeded,
+            &hoisted,
+            &mut all_used,
+            &mut next_suffix,
+            is_static,
+        );
 
         // Push child block contours iteratively (wrapping `for-of` / `for-in` /
         // `catch` bodies in an inner `{ ... }` block if their direct leaves
@@ -2282,12 +2291,17 @@ fn collect_phi_var_names_in_subtree(seq: &[SNode], out: &mut std::collections::H
     }
 }
 
-fn mint_disambiguated_name(base: &str, all_used: &mut BTreeSet<String>) -> String {
+fn mint_disambiguated_name(
+    base: &str,
+    all_used: &mut BTreeSet<String>,
+    next_suffix: &mut std::collections::HashMap<String, usize>,
+) -> String {
     let clean = crate::legalize::sanitize(base);
-    let mut k = 1usize;
+    let mut k = *next_suffix.get(&clean).unwrap_or(&1);
     loop {
         let cand = format!("{clean}${k}");
         if all_used.insert(cand.clone()) {
+            next_suffix.insert(clean, k + 1);
             return cand;
         }
         k += 1;
@@ -2539,6 +2553,7 @@ fn disambiguate_single_contour(
     seeded: &[String],
     hoisted: &BTreeSet<String>,
     all_used: &mut BTreeSet<String>,
+    next_suffix: &mut std::collections::HashMap<String, usize>,
     is_static: bool,
 ) {
     let mut non_ssa_names: std::collections::HashSet<String> = seeded.iter().cloned().collect();
@@ -2636,7 +2651,7 @@ fn disambiguate_single_contour(
             let Some((old_name, is_mut, vid)) = collision else {
                 continue;
             };
-            let fresh = mint_disambiguated_name(&old_name, all_used);
+            let fresh = mint_disambiguated_name(&old_name, all_used, next_suffix);
             taken_in_block.insert(fresh.clone());
             all_used.insert(fresh.clone());
             let mut cur_old_ident =

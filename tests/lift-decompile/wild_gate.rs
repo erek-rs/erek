@@ -457,6 +457,8 @@ fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
             ));
         }
     }
+    let check_determinism = std::env::var_os("CARGO_LLVM_COV").is_none()
+        && std::env::var_os("EREK_SKIP_DOUBLE_DECOMPILE").is_none();
     let split_files_total: usize = work
         .par_iter()
         .map(|(pkg, entry, data)| {
@@ -464,15 +466,7 @@ fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
             let file = erek_abc::decode(data).expect("decode wild module");
             let module = erek_abc_ir::lift::lift_file(&file).expect("lift wild module");
             let split1 = decompile_module_split(&module, &arkui_opts);
-            let split2 = decompile_module_split(&module, &arkui_opts);
-            assert_eq!(
-                split1.files.len(),
-                split2.files.len(),
-                "non-deterministic split file count in {rel}"
-            );
-            for (a, b) in split1.files.iter().zip(&split2.files) {
-                assert_eq!(a.rel_path, b.rel_path, "non-deterministic path in {rel}");
-                assert_eq!(a.text, b.text, "non-deterministic arkui text in {rel}");
+            for a in &split1.files {
                 assert!(
                     !a.rel_path.is_empty()
                         && !a.rel_path.starts_with('/')
@@ -481,6 +475,18 @@ fn assert_split_arkui_on_wild(packages: &[WildPackage], root: &Path) -> usize {
                     "unsafe split output path {:?} in {rel}",
                     a.rel_path
                 );
+            }
+            if check_determinism {
+                let split2 = decompile_module_split(&module, &arkui_opts);
+                assert_eq!(
+                    split1.files.len(),
+                    split2.files.len(),
+                    "non-deterministic split file count in {rel}"
+                );
+                for (a, b) in split1.files.iter().zip(&split2.files) {
+                    assert_eq!(a.rel_path, b.rel_path, "non-deterministic path in {rel}");
+                    assert_eq!(a.text, b.text, "non-deterministic arkui text in {rel}");
+                }
             }
             split1.files.len()
         })

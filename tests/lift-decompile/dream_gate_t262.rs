@@ -145,7 +145,8 @@ fn generate() -> usize {
         },
     }
 
-    let check_determinism = std::env::var_os("CARGO_LLVM_COV").is_none();
+    let check_determinism = std::env::var_os("CARGO_LLVM_COV").is_none()
+        && std::env::var_os("EREK_SKIP_DOUBLE_DECOMPILE").is_none();
     let outcomes: Vec<RowOutcome> = rows
         .par_iter()
         .map(|(abc, case, version, profile, cmode)| {
