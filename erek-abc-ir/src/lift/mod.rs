@@ -368,9 +368,9 @@ pub(crate) struct Lifter<'f> {
     /// Deduplicated `Arc<str>` debug source-code payloads keyed by `StringId` (`#58` `R3-A6`).
     pub(crate) source_code_cache: HashMap<erek_abc::StringId, Arc<str>>,
     /// `_ESModuleRecord` blobs, in class/field iteration order.
-    pub(crate) module_datas: Vec<&'f erek_abc::ModuleData>,
+    pub(crate) module_datas: Vec<&'f erek_abc::model::ModuleData>,
     /// `moduleRequestPhaseIdx` blobs, in class/field iteration order.
-    pub(crate) module_phases: Vec<&'f erek_abc::ModuleRequestPhase>,
+    pub(crate) module_phases: Vec<&'f erek_abc::model::ModuleRequestPhase>,
     /// `_ESScopeNamesRecord` fields: `source_file -> scope_names` (first-wins, `#103`).
     pub(crate) scope_name_fields: HashMap<Sym, ConstId>,
     /// Per-class `O(1)` legacy `0.0.0.2` module-var slot index (`#103`).

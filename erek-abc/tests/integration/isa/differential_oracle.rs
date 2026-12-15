@@ -52,7 +52,10 @@ fn issue_43_all_17_jump_mnemonics_over_40kib_forward_and_backward() {
         fwd.resize(filler + 1, insn::Ldundefined::new());
         fwd.push(insn::Returnundefined::new());
 
-        let (fwd_bytes, fwd_offsets) = encode(&fwd).expect("forward >40 KiB encode must succeed");
+        let erek_abc::isa::EncodedCode {
+            code: fwd_bytes,
+            inst_offsets: fwd_offsets,
+        } = encode(&fwd).expect("forward >40 KiB encode must succeed");
         assert_eq!(
             fwd_offsets.len(),
             fwd.len(),
@@ -93,7 +96,10 @@ fn issue_43_all_17_jump_mnemonics_over_40kib_forward_and_backward() {
         bwd.push(mk(Label(0))); // index filler + 1: >40 KiB backward jump
         bwd.push(insn::Returnundefined::new()); // index filler + 2: fallthrough target
 
-        let (bwd_bytes, bwd_offsets) = encode(&bwd).expect("backward >40 KiB encode must succeed");
+        let erek_abc::isa::EncodedCode {
+            code: bwd_bytes,
+            inst_offsets: bwd_offsets,
+        } = encode(&bwd).expect("backward >40 KiB encode must succeed");
         assert_eq!(
             bwd_offsets.len(),
             bwd.len(),
@@ -153,7 +159,10 @@ fn domino_cascade_forward_and_backward_at_imm8_boundary() {
         }
         prog.push(insn::Returnundefined::new());
 
-        let (bytes, offsets) = encode(&prog).unwrap();
+        let erek_abc::isa::EncodedCode {
+            code: bytes,
+            inst_offsets: offsets,
+        } = encode(&prog).unwrap();
         let dec = decode(&bytes).unwrap();
         assert_eq!(dec.len(), prog.len());
         for (orig, (d, _)) in prog.iter().zip(&dec) {
@@ -194,7 +203,10 @@ fn domino_cascade_forward_and_backward_at_imm8_boundary() {
         prog[b2_idx] = insn::Jnez::new(Label((8 + trigger) as u32));
         prog[b2_idx + 1] = insn::Returnundefined::new();
 
-        let (bytes, offsets) = encode(&prog).unwrap();
+        let erek_abc::isa::EncodedCode {
+            code: bytes,
+            inst_offsets: offsets,
+        } = encode(&prog).unwrap();
         let dec = decode(&bytes).unwrap();
         assert_eq!(dec.len(), prog.len());
         for (orig, (d, _)) in prog.iter().zip(&dec) {
@@ -226,7 +238,10 @@ fn terminal_widened_conditional_jumps_decode_cleanly() {
         prog.resize(filler + 1, insn::Ldundefined::new());
         prog.push(mk(Label(0))); // final instruction!
 
-        let (bytes, offsets) = encode(&prog).expect("terminal >40 KiB jump encode must succeed");
+        let erek_abc::isa::EncodedCode {
+            code: bytes,
+            inst_offsets: offsets,
+        } = encode(&prog).expect("terminal >40 KiB jump encode must succeed");
         assert_eq!(offsets.len(), prog.len());
         let dec = decode(&bytes).expect("terminal >40 KiB jump must decode without OOB target");
         match expected_inv {

@@ -86,7 +86,10 @@ fn decoded_methods_and_fields_carry_unique_offsets() {
     for v in &la.values {
         if let LiteralValue::Method(midx) = v {
             saw_method = true;
-            let (_, _, resolved) = file.method_by_idx(*midx).expect("method idx resolves");
+            let resolved = file
+                .method_by_idx(*midx)
+                .expect("method idx resolves")
+                .method;
             assert_eq!(
                 resolved.offset, a_foo.offset,
                 "literal array must reference the global foo"

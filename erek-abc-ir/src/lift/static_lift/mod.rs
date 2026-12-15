@@ -37,9 +37,10 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use rayon::prelude::*;
 
 use erek_abc::isa::{StaticBytecode, StaticEntityKind};
+use erek_abc::model::{AnnotationValue, Annotations};
 use erek_abc::{
-    AccessFlags, AnnotationValue, Class, Field, FieldValue, File, Method, MethodCode,
-    StaticEntityRef, StringId, Type,
+    AccessFlags, Class, Field, FieldValue, File, Method, MethodCode, StaticEntityRef, StringId,
+    Type,
 };
 use erek_ir::op::StaticElemTy;
 use erek_ir::ssa_build::LocalArenas;
@@ -387,13 +388,13 @@ impl Pass1Classes {
         }
     }
 
-    /// Iteratively scan an [`erek_abc::Annotations`] set (4 retention buckets +
+    /// Iteratively scan an [`erek_abc::model::Annotations`] set (4 retention buckets +
     /// nested `Record`, `Annotation`, and `Array` payloads) to pre-register all
     /// referenced class descriptors in deterministic order (zero recursion).
     fn ensure_annotations(
         &mut self,
         lf: &mut Lifter<'_>,
-        anns: &erek_abc::Annotations,
+        anns: &Annotations,
     ) -> Result<(), LiftError> {
         let mut val_stack: Vec<&[AnnotationValue]> = Vec::new();
         for ann in anns

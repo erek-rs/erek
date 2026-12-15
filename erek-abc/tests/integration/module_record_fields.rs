@@ -11,8 +11,8 @@
 //! relocate the field value to its new layout offset.
 
 use erek_abc::{
-    AccessFlags, Builder, FieldValue, ModuleRecord, ModuleRecordDef, SourceLang, Type, Version,
-    decode, encode,
+    AccessFlags, Builder, FieldValue, SourceLang, Type, Version, builder::ModuleRecordDef, decode,
+    encode, model::ModuleRecord,
 };
 
 /// Build a synthetic file with an `_ESModuleRecord` class (all five record
@@ -297,13 +297,13 @@ fn build_merge_abc_file(version: Option<Version>, include_json: bool) -> Vec<u8>
     b.class_set_source_lang(cls_a, SourceLang::EcmaScript);
     let mod_a_field = b.class_add_field(
         cls_a,
-        erek_abc::MODULE_RECORD_IDX_FIELD,
+        erek_abc::model::MODULE_RECORD_IDX_FIELD,
         Type::U32,
         AccessFlags::PUBLIC,
     );
     let scope_a_field = b.class_add_field(
         cls_a,
-        erek_abc::SCOPE_NAMES_FIELD,
+        erek_abc::model::SCOPE_NAMES_FIELD,
         Type::U32,
         AccessFlags::PUBLIC,
     );
@@ -340,19 +340,19 @@ fn build_merge_abc_file(version: Option<Version>, include_json: bool) -> Vec<u8>
     b.class_set_source_lang(cls_b, SourceLang::EcmaScript);
     let mod_b_field = b.class_add_field(
         cls_b,
-        erek_abc::MODULE_RECORD_IDX_FIELD,
+        erek_abc::model::MODULE_RECORD_IDX_FIELD,
         Type::U32,
         AccessFlags::PUBLIC,
     );
     let phase_b_field = b.class_add_field(
         cls_b,
-        erek_abc::MODULE_REQUEST_PHASE_FIELD,
+        erek_abc::model::MODULE_REQUEST_PHASE_FIELD,
         Type::U32,
         AccessFlags::PUBLIC,
     );
     let scope_b_field = b.class_add_field(
         cls_b,
-        erek_abc::SCOPE_NAMES_FIELD,
+        erek_abc::model::SCOPE_NAMES_FIELD,
         Type::U32,
         AccessFlags::PUBLIC,
     );
@@ -403,7 +403,7 @@ fn build_merge_abc_file(version: Option<Version>, include_json: bool) -> Vec<u8>
         b.class_set_source_lang(cls_json, SourceLang::EcmaScript);
         let json_field = b.class_add_field(
             cls_json,
-            erek_abc::JSON_FILE_CONTENT_FIELD,
+            erek_abc::model::JSON_FILE_CONTENT_FIELD,
             Type::U32,
             AccessFlags::PUBLIC,
         );
@@ -430,7 +430,7 @@ fn assert_merge_abc_decoded(file: &erek_abc::File, expect_json: bool) {
     let mod_a = cls_a
         .fields
         .iter()
-        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::MODULE_RECORD_IDX_FIELD))
+        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::model::MODULE_RECORD_IDX_FIELD))
         .expect("La.moduleRecordIdx");
     let Some(FieldValue::ModuleData(md_a)) = &mod_a.initial_value else {
         panic!(
@@ -444,7 +444,7 @@ fn assert_merge_abc_decoded(file: &erek_abc::File, expect_json: bool) {
     let scope_a = cls_a
         .fields
         .iter()
-        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::SCOPE_NAMES_FIELD))
+        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::model::SCOPE_NAMES_FIELD))
         .expect("La.scopeNames");
     let Some(FieldValue::LiteralArrayRef { index: idx_a, .. }) = scope_a.initial_value else {
         panic!(
@@ -458,7 +458,7 @@ fn assert_merge_abc_decoded(file: &erek_abc::File, expect_json: bool) {
     let mod_b = cls_b
         .fields
         .iter()
-        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::MODULE_RECORD_IDX_FIELD))
+        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::model::MODULE_RECORD_IDX_FIELD))
         .expect("Lb.moduleRecordIdx");
     let Some(FieldValue::ModuleData(md_b)) = &mod_b.initial_value else {
         panic!(
@@ -472,7 +472,7 @@ fn assert_merge_abc_decoded(file: &erek_abc::File, expect_json: bool) {
     let phase_b = cls_b
         .fields
         .iter()
-        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::MODULE_REQUEST_PHASE_FIELD))
+        .find(|f| file.strings.resolve(f.name) == Some(erek_abc::model::MODULE_REQUEST_PHASE_FIELD))
         .expect("Lb.moduleRequestPhaseIdx");
     let Some(FieldValue::ModuleRequestPhase(p_b)) = &phase_b.initial_value else {
         panic!("Lb.moduleRequestPhaseIdx must be ModuleRequestPhase");
@@ -484,7 +484,9 @@ fn assert_merge_abc_decoded(file: &erek_abc::File, expect_json: bool) {
         let json_f = cls_json
             .fields
             .iter()
-            .find(|f| file.strings.resolve(f.name) == Some(erek_abc::JSON_FILE_CONTENT_FIELD))
+            .find(|f| {
+                file.strings.resolve(f.name) == Some(erek_abc::model::JSON_FILE_CONTENT_FIELD)
+            })
             .expect("Lcfg.jsonFileContent");
         let Some(FieldValue::JsonFileContent {
             source_offset,
@@ -533,7 +535,9 @@ fn merge_abc_pandasm_dis_asm_roundtrip() {
         let phase_b = cls_b
             .fields
             .iter()
-            .find(|f| parsed.strings.resolve(f.name) == Some(erek_abc::MODULE_REQUEST_PHASE_FIELD))
+            .find(|f| {
+                parsed.strings.resolve(f.name) == Some(erek_abc::model::MODULE_REQUEST_PHASE_FIELD)
+            })
             .expect("Lb.moduleRequestPhaseIdx");
         let Some(FieldValue::ModuleRequestPhase(p_b)) = &phase_b.initial_value else {
             panic!("parsed phase field");

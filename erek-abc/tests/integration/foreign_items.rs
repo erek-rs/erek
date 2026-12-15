@@ -9,8 +9,10 @@
 //!   resolve their name through the foreign item's name offset.
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, SourceLang,
-    Type, decode,
+    AccessFlags, Builder, SourceLang, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode,
+    model::AnnotationValue,
 };
 
 fn build_foreign_members() -> Vec<u8> {

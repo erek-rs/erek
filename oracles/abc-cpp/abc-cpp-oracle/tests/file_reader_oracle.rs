@@ -3,14 +3,18 @@
 use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, insn};
+use erek_abc::builder::{
+    AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef, CodeEntity, ModuleRecordDef,
+};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, insn};
+use erek_abc::model::{
+    AnnotationValue, ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR,
+    JSON_FILE_CONTENT_FIELD, MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, ModuleRecord,
+    SCOPE_NAMES_FIELD, TYPE_SUMMARY_OFFSET_FIELD,
+};
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, CatchBlockDef,
-    CodeEntity, ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR, FieldValue,
-    FileType, FunctionKind, JSON_FILE_CONTENT_FIELD, MODULE_RECORD_IDX_FIELD,
-    MODULE_REQUEST_PHASE_FIELD, ModuleRecord, ModuleRecordDef, SCOPE_NAMES_FIELD, SourceLang,
-    StringId, TYPE_SUMMARY_OFFSET_FIELD, Type, Version, adler32_abc, decode, decode_lazy,
-    file_type, inspect_summary, validate_checksum,
+    AccessFlags, Builder, FieldValue, FileType, FunctionKind, SourceLang, StringId, Type, Version,
+    adler32_abc, decode, decode_lazy, file_type, inspect_summary, validate_checksum,
 };
 use erek_abc_file_sys as sys;
 
@@ -161,7 +165,9 @@ fn build_rich_api12_fixture(include_foreign_call_operand: bool) -> Vec<u8> {
 
     // Helper method on LDerived;.
     let helper_insns = [Bytecode::Ldai(Imm(123)), Bytecode::Return];
-    let (helper_bytes, _) = erek_abc::isa::encode(&helper_insns).expect("encode helper");
+    let helper_bytes = erek_abc::isa::encode(&helper_insns)
+        .expect("encode helper")
+        .code;
     let helper_m = b.class_add_method(
         derived_cls,
         "compute",
@@ -185,7 +191,10 @@ fn build_rich_api12_fixture(include_foreign_call_operand: bool) -> Vec<u8> {
         Bytecode::Return,
         Bytecode::Returnundefined,
     ];
-    let (main_bytes, main_offs) = erek_abc::isa::encode(&main_insns).expect("encode main");
+    let EncodedCode {
+        code: main_bytes,
+        inst_offsets: main_offs,
+    } = erek_abc::isa::encode(&main_insns).expect("encode main");
     let main_code = b.create_code(&main_bytes, 2, 3);
     // Try covers instructions [0..4), typed catch at instruction 5, catch-all at instruction 6.
     b.code_add_try_block(
@@ -232,8 +241,10 @@ fn build_rich_api12_fixture(include_foreign_call_operand: bool) -> Vec<u8> {
             insn::Definefunc::new(Imm(0), placeholder, Imm(0)),
             Bytecode::Returnundefined,
         ];
-        let (caller_bytes, caller_offs) =
-            erek_abc::isa::encode(&caller_insns).expect("encode caller");
+        let EncodedCode {
+            code: caller_bytes,
+            inst_offsets: caller_offs,
+        } = erek_abc::isa::encode(&caller_insns).expect("encode caller");
         let foreign_caller_m = b.class_add_method(
             global_cls,
             "call_ext",
@@ -822,7 +833,9 @@ fn proto_queries_preserve_arguments_in_any_order() {
     let class = builder.add_global_class();
     let args = [Type::I32, Type::F64, Type::Bool, Type::I64, Type::U8];
     let proto = builder.create_proto(Type::Tagged, &args);
-    let (code, _) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
+    let code = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined])
+        .unwrap()
+        .code;
     builder.class_add_method(
         class,
         "f",
@@ -1044,7 +1057,10 @@ fn d2_pure_rust_lnp_decoder_matches_cpp_extractor_field_for_field() {
         Bytecode::Nop,
         Bytecode::Returnundefined,
     ];
-    let (code, offsets) = erek_abc::isa::encode(&insns).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&insns).unwrap();
 
     // Instance method with Reference return + (I32, Reference, F64) args:
     // param 0 = implicit `this` (signature LWidget;), param 1 = x (I), param 2 = absent (""), param 3 = z (D).

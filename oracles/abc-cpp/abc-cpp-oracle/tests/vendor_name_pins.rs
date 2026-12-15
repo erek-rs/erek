@@ -15,7 +15,7 @@ fn type_summary_offset_field_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_type_summary_field_name() });
     assert_eq!(
-        erek_abc::TYPE_SUMMARY_OFFSET_FIELD,
+        erek_abc::model::TYPE_SUMMARY_OFFSET_FIELD,
         vendor,
         "vendor renamed typeSummaryOffset (ark::TYPE_SUMMARY_FIELD_NAME)"
     );
@@ -26,7 +26,7 @@ fn module_request_phase_field_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_module_request_phase_idx() });
     assert_eq!(
-        erek_abc::MODULE_REQUEST_PHASE_FIELD,
+        erek_abc::model::MODULE_REQUEST_PHASE_FIELD,
         vendor,
         "vendor renamed moduleRequestPhaseIdx (ark::MODULE_REQUEST_PAHSE_IDX)"
     );
@@ -37,7 +37,7 @@ fn scope_names_record_descriptor_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_scope_names_record() });
     assert_eq!(
-        erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR,
+        erek_abc::model::ES_SCOPE_NAMES_RECORD_DESCRIPTOR,
         format!("L{vendor};"),
         "vendor renamed _ESScopeNamesRecord (ark::SCOPE_NAME_RECORD)"
     );
@@ -48,7 +48,7 @@ fn scope_names_field_matches_vendor() {
     // SAFETY: pure FFI getter returning a static NUL-terminated vendor C string.
     let vendor = cstr(unsafe { sys::abc_vendor_scope_names_field_name() });
     assert_eq!(
-        erek_abc::SCOPE_NAMES_FIELD,
+        erek_abc::model::SCOPE_NAMES_FIELD,
         vendor,
         "vendor renamed scopeNames (ark::SCOPE_NAMES)"
     );
@@ -79,10 +79,13 @@ fn file_type_discriminants_match_sys_and_vendor() {
 
 #[test]
 fn annotation_value_type_all_tags_match_sys_and_vendor() {
+    use erek_abc::model::{
+        Annotation, AnnotationElem, AnnotationValue, Annotations, MethodHandleType,
+        ParamAnnotations, ResolvedMethodHandle,
+    };
     use erek_abc::{
-        AccessFlags, Annotation, AnnotationElem, AnnotationValue, Annotations, Class, Field, File,
-        FileType, FunctionKind, LiteralValue, Method, MethodHandleType, ParamAnnotations,
-        ResolvedMethodHandle, SourceLang, StringPool, Type, Version, decode, encode,
+        AccessFlags, Class, Field, File, FileType, FunctionKind, LiteralValue, Method, SourceLang,
+        StringPool, Type, Version, decode, encode,
     };
     use std::collections::BTreeMap;
     use sys::AnnotationValueType as Sys;

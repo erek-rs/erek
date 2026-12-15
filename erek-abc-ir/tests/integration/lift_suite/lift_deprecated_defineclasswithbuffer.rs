@@ -12,10 +12,13 @@
 
 use std::collections::HashMap;
 
-use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{
+    Bytecode, EncodedCode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_bytecodes,
+};
 use erek_abc::{
-    AccessFlags, Builder, CodeEntity, File, FileType, FunctionKind as FileFunctionKind,
-    LiteralValue, SourceLang as FileSourceLang, Type, Version, decode,
+    AccessFlags, Builder, File, FileType, FunctionKind as FileFunctionKind, LiteralValue,
+    SourceLang as FileSourceLang, Type, Version, decode,
 };
 use erek_abc_ir::lift::lift_file;
 use erek_ir::module::FunctionKind;
@@ -54,7 +57,7 @@ fn build_direct_index_file() -> File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (ret, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let ret = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let ctor = b.class_add_method(cls, "MyCtor", proto, AccessFlags::STATIC, &ret, 0, 3);
     let member = b.class_add_method(cls, "greet", proto, AccessFlags::STATIC, &ret, 0, 3);
 
@@ -73,7 +76,10 @@ fn build_direct_index_file() -> File {
         Bytecode::DeprecatedDefineclasswithbuffer(PLACEHOLDER, Imm(0), Imm(3), Reg(0), Reg(1)),
         Bytecode::Return,
     ];
-    let (code, offsets) = encode_bytecodes(&bytecodes).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&bytecodes).unwrap();
     let f = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 2, 0);
     b.relocate_code_id(f, offsets[4], 0, CodeEntity::Method(ctor))
         .unwrap();

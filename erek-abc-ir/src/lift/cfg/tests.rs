@@ -970,11 +970,14 @@ fn exhaustive_bytecode_cannot_throw_ir_matches_op_effects_may_throw() {
 fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
     use Bytecode::*;
     use erek_abc::isa::{EntityId, EntityKind, Version};
+    use erek_abc::model::{
+        Annotation, AnnotationElem, AnnotationValue, Annotations, MODULE_RECORD_IDX_FIELD,
+        ModuleData, ModuleRecord,
+    };
     use erek_abc::{
-        AccessFlags, Annotation, AnnotationElem, AnnotationValue, Annotations, Class, EntityRef,
-        Field, FieldValue, File, FileType, FunctionKind as FileFunctionKind, LiteralArray,
-        LiteralArrayIdx, LiteralValue, Method, MethodIdx, ModuleData, ModuleRecord,
-        SourceLang as FileSourceLang, StringPool,
+        AccessFlags, Class, EntityRef, Field, FieldValue, File, FileType,
+        FunctionKind as FileFunctionKind, LiteralArray, LiteralArrayIdx, LiteralValue, Method,
+        MethodIdx, SourceLang as FileSourceLang, StringPool,
     };
 
     #[derive(Clone, Copy)]
@@ -1546,7 +1549,7 @@ fn table_driven_cannot_throw_ir_shapes_all_emit_non_throwing_ops() {
         let helper_name = strings.get_or_intern("helper");
         let test_name = strings.get_or_intern("test_fn");
         let str_ent = strings.get_or_intern("123");
-        let mod_field = strings.get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
+        let mod_field = strings.get_or_intern(MODULE_RECORD_IDX_FIELD);
         let call_type_cls = strings.get_or_intern("L_ESCallTypeAnnotation;");
         let call_type_elem = strings.get_or_intern("callType");
 

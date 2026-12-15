@@ -37,20 +37,35 @@ pub const STATIC_JMP_IMM32_OPCODE: u8 = 0x24;
 /// Opcode byte for 1-byte static `nop` instruction.
 pub const STATIC_NOP_OPCODE: u8 = 0x00;
 
+/// `static_core` `TypeId::INVALID` wire discriminant (`0x00`).
 pub const STATIC_TYPE_ID_INVALID: u8 = 0x00;
+/// `static_core` `TypeId::VOID` wire discriminant (`0x01`).
 pub const STATIC_TYPE_ID_VOID: u8 = 0x01;
+/// `static_core` `TypeId::U1` wire discriminant (`0x02`).
 pub const STATIC_TYPE_ID_U1: u8 = 0x02;
+/// `static_core` `TypeId::I8` wire discriminant (`0x03`).
 pub const STATIC_TYPE_ID_I8: u8 = 0x03;
+/// `static_core` `TypeId::U8` wire discriminant (`0x04`).
 pub const STATIC_TYPE_ID_U8: u8 = 0x04;
+/// `static_core` `TypeId::I16` wire discriminant (`0x05`).
 pub const STATIC_TYPE_ID_I16: u8 = 0x05;
+/// `static_core` `TypeId::U16` wire discriminant (`0x06`).
 pub const STATIC_TYPE_ID_U16: u8 = 0x06;
+/// `static_core` `TypeId::I32` wire discriminant (`0x07`).
 pub const STATIC_TYPE_ID_I32: u8 = 0x07;
+/// `static_core` `TypeId::U32` wire discriminant (`0x08`).
 pub const STATIC_TYPE_ID_U32: u8 = 0x08;
+/// `static_core` `TypeId::F32` wire discriminant (`0x09`).
 pub const STATIC_TYPE_ID_F32: u8 = 0x09;
+/// `static_core` `TypeId::F64` wire discriminant (`0x0a`).
 pub const STATIC_TYPE_ID_F64: u8 = 0x0a;
+/// `static_core` `TypeId::I64` wire discriminant (`0x0b`).
 pub const STATIC_TYPE_ID_I64: u8 = 0x0b;
+/// `static_core` `TypeId::U64` wire discriminant (`0x0c`).
 pub const STATIC_TYPE_ID_U64: u8 = 0x0c;
+/// `static_core` `TypeId::TAGGED` wire discriminant (`0x0d`).
 pub const STATIC_TYPE_ID_TAGGED: u8 = 0x0d;
+/// `static_core` `TypeId::REFERENCE` wire discriminant (`0x0e`).
 pub const STATIC_TYPE_ID_REFERENCE: u8 = 0x0e;
 
 /// Prefix byte for `any` static extension opcodes (`0xeb`).
@@ -74,32 +89,59 @@ bitflags::bitflags! {
     /// Property flags for [`StaticBytecode::has_flag`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct StaticBytecodeFlags: u32 {
+        /// `type_id` static instruction property flag.
         const TYPE_ID = 0x1;
+        /// `method_id` static instruction property flag.
         const METHOD_ID = 0x2;
+        /// `static_method_id` static instruction property flag.
         const STATIC_METHOD_ID = 0x4;
+        /// `string_id` static instruction property flag.
         const STRING_ID = 0x8;
+        /// `literalarray_id` static instruction property flag.
         const LITERALARRAY_ID = 0x10;
+        /// `field_id` static instruction property flag.
         const FIELD_ID = 0x20;
+        /// `static_field_id` static instruction property flag.
         const STATIC_FIELD_ID = 0x40;
+        /// `short_long_range` static instruction property flag.
         const SHORT_LONG_RANGE = 0x80;
+        /// `call` static instruction property flag.
         const CALL = 0x100;
+        /// `call_virt` static instruction property flag.
         const CALL_VIRT = 0x200;
+        /// `any_call` static instruction property flag.
         const ANY_CALL = 0x400;
+        /// `id_shift` static instruction property flag.
         const ID_SHIFT = 0x800;
+        /// `return` static instruction property flag.
         const RETURN = 0x1000;
+        /// `suspend` static instruction property flag.
         const SUSPEND = 0x2000;
+        /// `jump` static instruction property flag.
         const JUMP = 0x4000;
+        /// `conditional` static instruction property flag.
         const CONDITIONAL = 0x8000;
+        /// `float` static instruction property flag.
         const FLOAT = 0x10000;
+        /// `dynamic` static instruction property flag.
         const DYNAMIC = 0x20000;
+        /// `maybe_dynamic` static instruction property flag.
         const MAYBE_DYNAMIC = 0x40000;
+        /// `language_type` static instruction property flag.
         const LANGUAGE_TYPE = 0x80000;
+        /// `initialize_type` static instruction property flag.
         const INITIALIZE_TYPE = 0x100000;
+        /// `init_obj` static instruction property flag.
         const INIT_OBJ = 0x200000;
+        /// `ic_slot` static instruction property flag.
         const IC_SLOT = 0x400000;
+        /// `dispatch` static instruction property flag.
         const DISPATCH = 0x800000;
+        /// `acc_none` static instruction property flag.
         const ACC_NONE = 0x1000000;
+        /// `acc_read` static instruction property flag.
         const ACC_READ = 0x2000000;
+        /// `acc_write` static instruction property flag.
         const ACC_WRITE = 0x4000000;
     }
 }
@@ -108,19 +150,33 @@ bitflags::bitflags! {
     /// Exception masks for [`StaticBytecode::is_throw_ex`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct StaticExceptionType: u32 {
+        /// `x_none` static exception classification flag.
         const X_NONE = 0x1;
+        /// `x_null` static exception classification flag.
         const X_NULL = 0x2;
+        /// `x_bounds` static exception classification flag.
         const X_BOUNDS = 0x4;
+        /// `x_negsize` static exception classification flag.
         const X_NEGSIZE = 0x8;
+        /// `x_store` static exception classification flag.
         const X_STORE = 0x10;
+        /// `x_abstract` static exception classification flag.
         const X_ABSTRACT = 0x20;
+        /// `x_arith` static exception classification flag.
         const X_ARITH = 0x40;
+        /// `x_cast` static exception classification flag.
         const X_CAST = 0x80;
+        /// `x_classdef` static exception classification flag.
         const X_CLASSDEF = 0x100;
+        /// `x_oom` static exception classification flag.
         const X_OOM = 0x200;
+        /// `x_init` static exception classification flag.
         const X_INIT = 0x400;
+        /// `x_call` static exception classification flag.
         const X_CALL = 0x800;
+        /// `x_throw` static exception classification flag.
         const X_THROW = 0x1000;
+        /// `x_link` static exception classification flag.
         const X_LINK = 0x2000;
     }
 }
@@ -6327,7 +6383,9 @@ impl StaticBytecode {
     /// Returns `(instruction, byte_len, raw_jump_offset)` where jump operands
     /// hold placeholder `Label(0)` and `raw_jump_offset` carries the signed
     /// byte displacement relative to the start of the instruction.
-    pub fn decode_one(bytes: &[u8]) -> Result<(Self, usize, Option<i64>), ModernDecodeFault> {
+    pub(crate) fn decode_one(
+        bytes: &[u8],
+    ) -> Result<(Self, usize, Option<i64>), ModernDecodeFault> {
         let opcode = read_static_opcode(bytes)?;
         match opcode {
             0x0000 => {
@@ -9391,7 +9449,7 @@ impl StaticBytecode {
         clippy::too_many_lines,
         reason = "generated per-mnemonic static encoder"
     )]
-    pub fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {
+    pub(crate) fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {
         match *self {
             Self::Nop => {
                 let mut bytes = [0u8; 16];
@@ -13454,2464 +13512,3080 @@ impl core::fmt::Debug for StaticBytecode {
 pub mod static_insn {
     use super::*;
 
+    /// Constructor namespace for `nop` ([`StaticBytecode::Nop`]).
     pub struct Nop;
     impl Nop {
+        /// Construct [`StaticBytecode::Nop`] (`nop`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::Nop
         }
     }
 
+    /// Constructor namespace for `mov` ([`StaticBytecode::Mov`]).
     pub struct Mov;
     impl Mov {
+        /// Construct [`StaticBytecode::Mov`] (`mov`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mov(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mov.64` ([`StaticBytecode::MovWide`]).
     pub struct MovWide;
     impl MovWide {
+        /// Construct [`StaticBytecode::MovWide`] (`mov.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::MovWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mov.obj` ([`StaticBytecode::MovObj`]).
     pub struct MovObj;
     impl MovObj {
+        /// Construct [`StaticBytecode::MovObj`] (`mov.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::MovObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `movi` ([`StaticBytecode::Movi`]).
     pub struct Movi;
     impl Movi {
+        /// Construct [`StaticBytecode::Movi`] (`movi`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::Movi(a0, a1)
         }
     }
 
+    /// Constructor namespace for `movi.64` ([`StaticBytecode::MoviWide`]).
     pub struct MoviWide;
     impl MoviWide {
+        /// Construct [`StaticBytecode::MoviWide`] (`movi.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::MoviWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fmovi.64` ([`StaticBytecode::FmoviWide`]).
     pub struct FmoviWide;
     impl FmoviWide {
+        /// Construct [`StaticBytecode::FmoviWide`] (`fmovi.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::FmoviWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mov.null` ([`StaticBytecode::MovNull`]).
     pub struct MovNull;
     impl MovNull {
+        /// Construct [`StaticBytecode::MovNull`] (`mov.null`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::MovNull(a0)
         }
     }
 
+    /// Constructor namespace for `lda` ([`StaticBytecode::Lda`]).
     pub struct Lda;
     impl Lda {
+        /// Construct [`StaticBytecode::Lda`] (`lda`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Lda(a0)
         }
     }
 
+    /// Constructor namespace for `lda.64` ([`StaticBytecode::LdaWide`]).
     pub struct LdaWide;
     impl LdaWide {
+        /// Construct [`StaticBytecode::LdaWide`] (`lda.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::LdaWide(a0)
         }
     }
 
+    /// Constructor namespace for `lda.obj` ([`StaticBytecode::LdaObj`]).
     pub struct LdaObj;
     impl LdaObj {
+        /// Construct [`StaticBytecode::LdaObj`] (`lda.obj`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::LdaObj(a0)
         }
     }
 
+    /// Constructor namespace for `ldai` ([`StaticBytecode::Ldai`]).
     pub struct Ldai;
     impl Ldai {
+        /// Construct [`StaticBytecode::Ldai`] (`ldai`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Ldai(a0)
         }
     }
 
+    /// Constructor namespace for `ldai.64` ([`StaticBytecode::LdaiWide`]).
     pub struct LdaiWide;
     impl LdaiWide {
+        /// Construct [`StaticBytecode::LdaiWide`] (`ldai.64`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::LdaiWide(a0)
         }
     }
 
+    /// Constructor namespace for `fldai.64` ([`StaticBytecode::FldaiWide`]).
     pub struct FldaiWide;
     impl FldaiWide {
+        /// Construct [`StaticBytecode::FldaiWide`] (`fldai.64`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::FldaiWide(a0)
         }
     }
 
+    /// Constructor namespace for `lda.str` ([`StaticBytecode::LdaStr`]).
     pub struct LdaStr;
     impl LdaStr {
+        /// Construct [`StaticBytecode::LdaStr`] (`lda.str`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::LdaStr(a0)
         }
     }
 
+    /// Constructor namespace for `lda.const` ([`StaticBytecode::LdaConst`]).
     pub struct LdaConst;
     impl LdaConst {
+        /// Construct [`StaticBytecode::LdaConst`] (`lda.const`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::LdaConst(a0, a1)
         }
     }
 
+    /// Constructor namespace for `lda.type` ([`StaticBytecode::LdaType`]).
     pub struct LdaType;
     impl LdaType {
+        /// Construct [`StaticBytecode::LdaType`] (`lda.type`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::LdaType(a0)
         }
     }
 
+    /// Constructor namespace for `lda.null` ([`StaticBytecode::LdaNull`]).
     pub struct LdaNull;
     impl LdaNull {
+        /// Construct [`StaticBytecode::LdaNull`] (`lda.null`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::LdaNull
         }
     }
 
+    /// Constructor namespace for `sta` ([`StaticBytecode::Sta`]).
     pub struct Sta;
     impl Sta {
+        /// Construct [`StaticBytecode::Sta`] (`sta`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Sta(a0)
         }
     }
 
+    /// Constructor namespace for `sta.64` ([`StaticBytecode::StaWide`]).
     pub struct StaWide;
     impl StaWide {
+        /// Construct [`StaticBytecode::StaWide`] (`sta.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::StaWide(a0)
         }
     }
 
+    /// Constructor namespace for `sta.obj` ([`StaticBytecode::StaObj`]).
     pub struct StaObj;
     impl StaObj {
+        /// Construct [`StaticBytecode::StaObj`] (`sta.obj`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::StaObj(a0)
         }
     }
 
+    /// Constructor namespace for `cmp.64` ([`StaticBytecode::CmpWide`]).
     pub struct CmpWide;
     impl CmpWide {
+        /// Construct [`StaticBytecode::CmpWide`] (`cmp.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::CmpWide(a0)
         }
     }
 
+    /// Constructor namespace for `fcmpl.64` ([`StaticBytecode::FcmplWide`]).
     pub struct FcmplWide;
     impl FcmplWide {
+        /// Construct [`StaticBytecode::FcmplWide`] (`fcmpl.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::FcmplWide(a0)
         }
     }
 
+    /// Constructor namespace for `fcmpg.64` ([`StaticBytecode::FcmpgWide`]).
     pub struct FcmpgWide;
     impl FcmpgWide {
+        /// Construct [`StaticBytecode::FcmpgWide`] (`fcmpg.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::FcmpgWide(a0)
         }
     }
 
+    /// Constructor namespace for `jmp` ([`StaticBytecode::Jmp`]).
     pub struct Jmp;
     impl Jmp {
+        /// Construct [`StaticBytecode::Jmp`] (`jmp`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jmp(a0)
         }
     }
 
+    /// Constructor namespace for `jeq.obj` ([`StaticBytecode::JeqObj`]).
     pub struct JeqObj;
     impl JeqObj {
+        /// Construct [`StaticBytecode::JeqObj`] (`jeq.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::JeqObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jne.obj` ([`StaticBytecode::JneObj`]).
     pub struct JneObj;
     impl JneObj {
+        /// Construct [`StaticBytecode::JneObj`] (`jne.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::JneObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jeqz.obj` ([`StaticBytecode::JeqzObj`]).
     pub struct JeqzObj;
     impl JeqzObj {
+        /// Construct [`StaticBytecode::JeqzObj`] (`jeqz.obj`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::JeqzObj(a0)
         }
     }
 
+    /// Constructor namespace for `jnez.obj` ([`StaticBytecode::JnezObj`]).
     pub struct JnezObj;
     impl JnezObj {
+        /// Construct [`StaticBytecode::JnezObj`] (`jnez.obj`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::JnezObj(a0)
         }
     }
 
+    /// Constructor namespace for `jeqz` ([`StaticBytecode::Jeqz`]).
     pub struct Jeqz;
     impl Jeqz {
+        /// Construct [`StaticBytecode::Jeqz`] (`jeqz`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jeqz(a0)
         }
     }
 
+    /// Constructor namespace for `jnez` ([`StaticBytecode::Jnez`]).
     pub struct Jnez;
     impl Jnez {
+        /// Construct [`StaticBytecode::Jnez`] (`jnez`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jnez(a0)
         }
     }
 
+    /// Constructor namespace for `jltz` ([`StaticBytecode::Jltz`]).
     pub struct Jltz;
     impl Jltz {
+        /// Construct [`StaticBytecode::Jltz`] (`jltz`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jltz(a0)
         }
     }
 
+    /// Constructor namespace for `jgtz` ([`StaticBytecode::Jgtz`]).
     pub struct Jgtz;
     impl Jgtz {
+        /// Construct [`StaticBytecode::Jgtz`] (`jgtz`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jgtz(a0)
         }
     }
 
+    /// Constructor namespace for `jlez` ([`StaticBytecode::Jlez`]).
     pub struct Jlez;
     impl Jlez {
+        /// Construct [`StaticBytecode::Jlez`] (`jlez`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jlez(a0)
         }
     }
 
+    /// Constructor namespace for `jgez` ([`StaticBytecode::Jgez`]).
     pub struct Jgez;
     impl Jgez {
+        /// Construct [`StaticBytecode::Jgez`] (`jgez`).
         #[inline]
         pub const fn new(a0: Label) -> StaticBytecode {
             StaticBytecode::Jgez(a0)
         }
     }
 
+    /// Constructor namespace for `jeq` ([`StaticBytecode::Jeq`]).
     pub struct Jeq;
     impl Jeq {
+        /// Construct [`StaticBytecode::Jeq`] (`jeq`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::Jeq(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jne` ([`StaticBytecode::Jne`]).
     pub struct Jne;
     impl Jne {
+        /// Construct [`StaticBytecode::Jne`] (`jne`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::Jne(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jlt` ([`StaticBytecode::Jlt`]).
     pub struct Jlt;
     impl Jlt {
+        /// Construct [`StaticBytecode::Jlt`] (`jlt`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::Jlt(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jgt` ([`StaticBytecode::Jgt`]).
     pub struct Jgt;
     impl Jgt {
+        /// Construct [`StaticBytecode::Jgt`] (`jgt`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::Jgt(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jle` ([`StaticBytecode::Jle`]).
     pub struct Jle;
     impl Jle {
+        /// Construct [`StaticBytecode::Jle`] (`jle`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::Jle(a0, a1)
         }
     }
 
+    /// Constructor namespace for `jge` ([`StaticBytecode::Jge`]).
     pub struct Jge;
     impl Jge {
+        /// Construct [`StaticBytecode::Jge`] (`jge`).
         #[inline]
         pub const fn new(a0: Reg, a1: Label) -> StaticBytecode {
             StaticBytecode::Jge(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fneg.64` ([`StaticBytecode::FnegWide`]).
     pub struct FnegWide;
     impl FnegWide {
+        /// Construct [`StaticBytecode::FnegWide`] (`fneg.64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::FnegWide
         }
     }
 
+    /// Constructor namespace for `neg` ([`StaticBytecode::Neg`]).
     pub struct Neg;
     impl Neg {
+        /// Construct [`StaticBytecode::Neg`] (`neg`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::Neg
         }
     }
 
+    /// Constructor namespace for `neg.64` ([`StaticBytecode::NegWide`]).
     pub struct NegWide;
     impl NegWide {
+        /// Construct [`StaticBytecode::NegWide`] (`neg.64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::NegWide
         }
     }
 
+    /// Constructor namespace for `add2` ([`StaticBytecode::Add2`]).
     pub struct Add2;
     impl Add2 {
+        /// Construct [`StaticBytecode::Add2`] (`add2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Add2(a0)
         }
     }
 
+    /// Constructor namespace for `add2.64` ([`StaticBytecode::Add2Wide`]).
     pub struct Add2Wide;
     impl Add2Wide {
+        /// Construct [`StaticBytecode::Add2Wide`] (`add2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Add2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `sub2` ([`StaticBytecode::Sub2`]).
     pub struct Sub2;
     impl Sub2 {
+        /// Construct [`StaticBytecode::Sub2`] (`sub2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Sub2(a0)
         }
     }
 
+    /// Constructor namespace for `sub2.64` ([`StaticBytecode::Sub2Wide`]).
     pub struct Sub2Wide;
     impl Sub2Wide {
+        /// Construct [`StaticBytecode::Sub2Wide`] (`sub2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Sub2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `mul2` ([`StaticBytecode::Mul2`]).
     pub struct Mul2;
     impl Mul2 {
+        /// Construct [`StaticBytecode::Mul2`] (`mul2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Mul2(a0)
         }
     }
 
+    /// Constructor namespace for `mul2.64` ([`StaticBytecode::Mul2Wide`]).
     pub struct Mul2Wide;
     impl Mul2Wide {
+        /// Construct [`StaticBytecode::Mul2Wide`] (`mul2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Mul2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `fadd2.64` ([`StaticBytecode::Fadd2Wide`]).
     pub struct Fadd2Wide;
     impl Fadd2Wide {
+        /// Construct [`StaticBytecode::Fadd2Wide`] (`fadd2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fadd2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `fsub2.64` ([`StaticBytecode::Fsub2Wide`]).
     pub struct Fsub2Wide;
     impl Fsub2Wide {
+        /// Construct [`StaticBytecode::Fsub2Wide`] (`fsub2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fsub2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `fmul2.64` ([`StaticBytecode::Fmul2Wide`]).
     pub struct Fmul2Wide;
     impl Fmul2Wide {
+        /// Construct [`StaticBytecode::Fmul2Wide`] (`fmul2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fmul2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `fdiv2.64` ([`StaticBytecode::Fdiv2Wide`]).
     pub struct Fdiv2Wide;
     impl Fdiv2Wide {
+        /// Construct [`StaticBytecode::Fdiv2Wide`] (`fdiv2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fdiv2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `fmod2.64` ([`StaticBytecode::Fmod2Wide`]).
     pub struct Fmod2Wide;
     impl Fmod2Wide {
+        /// Construct [`StaticBytecode::Fmod2Wide`] (`fmod2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fmod2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `div2` ([`StaticBytecode::Div2`]).
     pub struct Div2;
     impl Div2 {
+        /// Construct [`StaticBytecode::Div2`] (`div2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Div2(a0)
         }
     }
 
+    /// Constructor namespace for `div2.64` ([`StaticBytecode::Div2Wide`]).
     pub struct Div2Wide;
     impl Div2Wide {
+        /// Construct [`StaticBytecode::Div2Wide`] (`div2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Div2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `mod2` ([`StaticBytecode::Mod2`]).
     pub struct Mod2;
     impl Mod2 {
+        /// Construct [`StaticBytecode::Mod2`] (`mod2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Mod2(a0)
         }
     }
 
+    /// Constructor namespace for `mod2.64` ([`StaticBytecode::Mod2Wide`]).
     pub struct Mod2Wide;
     impl Mod2Wide {
+        /// Construct [`StaticBytecode::Mod2Wide`] (`mod2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Mod2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `addi` ([`StaticBytecode::Addi`]).
     pub struct Addi;
     impl Addi {
+        /// Construct [`StaticBytecode::Addi`] (`addi`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Addi(a0)
         }
     }
 
+    /// Constructor namespace for `subi` ([`StaticBytecode::Subi`]).
     pub struct Subi;
     impl Subi {
+        /// Construct [`StaticBytecode::Subi`] (`subi`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Subi(a0)
         }
     }
 
+    /// Constructor namespace for `muli` ([`StaticBytecode::Muli`]).
     pub struct Muli;
     impl Muli {
+        /// Construct [`StaticBytecode::Muli`] (`muli`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Muli(a0)
         }
     }
 
+    /// Constructor namespace for `andi` ([`StaticBytecode::Andi`]).
     pub struct Andi;
     impl Andi {
+        /// Construct [`StaticBytecode::Andi`] (`andi`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Andi(a0)
         }
     }
 
+    /// Constructor namespace for `ori` ([`StaticBytecode::Ori`]).
     pub struct Ori;
     impl Ori {
+        /// Construct [`StaticBytecode::Ori`] (`ori`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Ori(a0)
         }
     }
 
+    /// Constructor namespace for `shli` ([`StaticBytecode::Shli`]).
     pub struct Shli;
     impl Shli {
+        /// Construct [`StaticBytecode::Shli`] (`shli`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Shli(a0)
         }
     }
 
+    /// Constructor namespace for `shri` ([`StaticBytecode::Shri`]).
     pub struct Shri;
     impl Shri {
+        /// Construct [`StaticBytecode::Shri`] (`shri`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Shri(a0)
         }
     }
 
+    /// Constructor namespace for `ashri` ([`StaticBytecode::Ashri`]).
     pub struct Ashri;
     impl Ashri {
+        /// Construct [`StaticBytecode::Ashri`] (`ashri`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Ashri(a0)
         }
     }
 
+    /// Constructor namespace for `divi` ([`StaticBytecode::Divi`]).
     pub struct Divi;
     impl Divi {
+        /// Construct [`StaticBytecode::Divi`] (`divi`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Divi(a0)
         }
     }
 
+    /// Constructor namespace for `modi` ([`StaticBytecode::Modi`]).
     pub struct Modi;
     impl Modi {
+        /// Construct [`StaticBytecode::Modi`] (`modi`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Modi(a0)
         }
     }
 
+    /// Constructor namespace for `add` ([`StaticBytecode::Add`]).
     pub struct Add;
     impl Add {
+        /// Construct [`StaticBytecode::Add`] (`add`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Add(a0, a1)
         }
     }
 
+    /// Constructor namespace for `sub` ([`StaticBytecode::Sub`]).
     pub struct Sub;
     impl Sub {
+        /// Construct [`StaticBytecode::Sub`] (`sub`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Sub(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mul` ([`StaticBytecode::Mul`]).
     pub struct Mul;
     impl Mul {
+        /// Construct [`StaticBytecode::Mul`] (`mul`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mul(a0, a1)
         }
     }
 
+    /// Constructor namespace for `div` ([`StaticBytecode::Div`]).
     pub struct Div;
     impl Div {
+        /// Construct [`StaticBytecode::Div`] (`div`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Div(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mod` ([`StaticBytecode::Mod`]).
     pub struct Mod;
     impl Mod {
+        /// Construct [`StaticBytecode::Mod`] (`mod`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mod(a0, a1)
         }
     }
 
+    /// Constructor namespace for `inci` ([`StaticBytecode::Inci`]).
     pub struct Inci;
     impl Inci {
+        /// Construct [`StaticBytecode::Inci`] (`inci`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::Inci(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldarr.8` ([`StaticBytecode::Ldarr8`]).
     pub struct Ldarr8;
     impl Ldarr8 {
+        /// Construct [`StaticBytecode::Ldarr8`] (`ldarr.8`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ldarr8(a0)
         }
     }
 
+    /// Constructor namespace for `ldarru.8` ([`StaticBytecode::Ldarru8`]).
     pub struct Ldarru8;
     impl Ldarru8 {
+        /// Construct [`StaticBytecode::Ldarru8`] (`ldarru.8`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ldarru8(a0)
         }
     }
 
+    /// Constructor namespace for `ldarr.16` ([`StaticBytecode::Ldarr16`]).
     pub struct Ldarr16;
     impl Ldarr16 {
+        /// Construct [`StaticBytecode::Ldarr16`] (`ldarr.16`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ldarr16(a0)
         }
     }
 
+    /// Constructor namespace for `ldarru.16` ([`StaticBytecode::Ldarru16`]).
     pub struct Ldarru16;
     impl Ldarru16 {
+        /// Construct [`StaticBytecode::Ldarru16`] (`ldarru.16`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ldarru16(a0)
         }
     }
 
+    /// Constructor namespace for `ldarr` ([`StaticBytecode::Ldarr`]).
     pub struct Ldarr;
     impl Ldarr {
+        /// Construct [`StaticBytecode::Ldarr`] (`ldarr`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ldarr(a0)
         }
     }
 
+    /// Constructor namespace for `ldarr.64` ([`StaticBytecode::LdarrWide`]).
     pub struct LdarrWide;
     impl LdarrWide {
+        /// Construct [`StaticBytecode::LdarrWide`] (`ldarr.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::LdarrWide(a0)
         }
     }
 
+    /// Constructor namespace for `fldarr.32` ([`StaticBytecode::Fldarr32`]).
     pub struct Fldarr32;
     impl Fldarr32 {
+        /// Construct [`StaticBytecode::Fldarr32`] (`fldarr.32`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fldarr32(a0)
         }
     }
 
+    /// Constructor namespace for `fldarr.64` ([`StaticBytecode::FldarrWide`]).
     pub struct FldarrWide;
     impl FldarrWide {
+        /// Construct [`StaticBytecode::FldarrWide`] (`fldarr.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::FldarrWide(a0)
         }
     }
 
+    /// Constructor namespace for `ldarr.obj` ([`StaticBytecode::LdarrObj`]).
     pub struct LdarrObj;
     impl LdarrObj {
+        /// Construct [`StaticBytecode::LdarrObj`] (`ldarr.obj`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::LdarrObj(a0)
         }
     }
 
+    /// Constructor namespace for `starr.8` ([`StaticBytecode::Starr8`]).
     pub struct Starr8;
     impl Starr8 {
+        /// Construct [`StaticBytecode::Starr8`] (`starr.8`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Starr8(a0, a1)
         }
     }
 
+    /// Constructor namespace for `starr.16` ([`StaticBytecode::Starr16`]).
     pub struct Starr16;
     impl Starr16 {
+        /// Construct [`StaticBytecode::Starr16`] (`starr.16`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Starr16(a0, a1)
         }
     }
 
+    /// Constructor namespace for `starr` ([`StaticBytecode::Starr`]).
     pub struct Starr;
     impl Starr {
+        /// Construct [`StaticBytecode::Starr`] (`starr`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Starr(a0, a1)
         }
     }
 
+    /// Constructor namespace for `starr.64` ([`StaticBytecode::StarrWide`]).
     pub struct StarrWide;
     impl StarrWide {
+        /// Construct [`StaticBytecode::StarrWide`] (`starr.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::StarrWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fstarr.32` ([`StaticBytecode::Fstarr32`]).
     pub struct Fstarr32;
     impl Fstarr32 {
+        /// Construct [`StaticBytecode::Fstarr32`] (`fstarr.32`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fstarr32(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fstarr.64` ([`StaticBytecode::FstarrWide`]).
     pub struct FstarrWide;
     impl FstarrWide {
+        /// Construct [`StaticBytecode::FstarrWide`] (`fstarr.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::FstarrWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `starr.obj` ([`StaticBytecode::StarrObj`]).
     pub struct StarrObj;
     impl StarrObj {
+        /// Construct [`StaticBytecode::StarrObj`] (`starr.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::StarrObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `lenarr` ([`StaticBytecode::Lenarr`]).
     pub struct Lenarr;
     impl Lenarr {
+        /// Construct [`StaticBytecode::Lenarr`] (`lenarr`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Lenarr(a0)
         }
     }
 
+    /// Constructor namespace for `newarr` ([`StaticBytecode::Newarr`]).
     pub struct Newarr;
     impl Newarr {
+        /// Construct [`StaticBytecode::Newarr`] (`newarr`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::Newarr(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `newobj` ([`StaticBytecode::Newobj`]).
     pub struct Newobj;
     impl Newobj {
+        /// Construct [`StaticBytecode::Newobj`] (`newobj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::Newobj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `initobj.short` ([`StaticBytecode::InitobjShort`]).
     pub struct InitobjShort;
     impl InitobjShort {
+        /// Construct [`StaticBytecode::InitobjShort`] (`initobj.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg) -> StaticBytecode {
             StaticBytecode::InitobjShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `initobj` ([`StaticBytecode::Initobj`]).
     pub struct Initobj;
     impl Initobj {
+        /// Construct [`StaticBytecode::Initobj`] (`initobj`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Reg, a4: Reg) -> StaticBytecode {
             StaticBytecode::Initobj(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `initobj.range` ([`StaticBytecode::InitobjRange`]).
     pub struct InitobjRange;
     impl InitobjRange {
+        /// Construct [`StaticBytecode::InitobjRange`] (`initobj.range`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg) -> StaticBytecode {
             StaticBytecode::InitobjRange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldobj` ([`StaticBytecode::Ldobj`]).
     pub struct Ldobj;
     impl Ldobj {
+        /// Construct [`StaticBytecode::Ldobj`] (`ldobj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::Ldobj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldobj.64` ([`StaticBytecode::LdobjWide`]).
     pub struct LdobjWide;
     impl LdobjWide {
+        /// Construct [`StaticBytecode::LdobjWide`] (`ldobj.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::LdobjWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldobj.obj` ([`StaticBytecode::LdobjObj`]).
     pub struct LdobjObj;
     impl LdobjObj {
+        /// Construct [`StaticBytecode::LdobjObj`] (`ldobj.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::LdobjObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stobj` ([`StaticBytecode::Stobj`]).
     pub struct Stobj;
     impl Stobj {
+        /// Construct [`StaticBytecode::Stobj`] (`stobj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::Stobj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stobj.64` ([`StaticBytecode::StobjWide`]).
     pub struct StobjWide;
     impl StobjWide {
+        /// Construct [`StaticBytecode::StobjWide`] (`stobj.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::StobjWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `stobj.obj` ([`StaticBytecode::StobjObj`]).
     pub struct StobjObj;
     impl StobjObj {
+        /// Construct [`StaticBytecode::StobjObj`] (`stobj.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::StobjObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ldobj.v` ([`StaticBytecode::LdobjV`]).
     pub struct LdobjV;
     impl LdobjV {
+        /// Construct [`StaticBytecode::LdobjV`] (`ldobj.v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::LdobjV(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldobj.v.64` ([`StaticBytecode::LdobjVWide`]).
     pub struct LdobjVWide;
     impl LdobjVWide {
+        /// Construct [`StaticBytecode::LdobjVWide`] (`ldobj.v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::LdobjVWide(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldobj.v.obj` ([`StaticBytecode::LdobjVObj`]).
     pub struct LdobjVObj;
     impl LdobjVObj {
+        /// Construct [`StaticBytecode::LdobjVObj`] (`ldobj.v.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::LdobjVObj(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `stobj.v` ([`StaticBytecode::StobjV`]).
     pub struct StobjV;
     impl StobjV {
+        /// Construct [`StaticBytecode::StobjV`] (`stobj.v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::StobjV(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `stobj.v.64` ([`StaticBytecode::StobjVWide`]).
     pub struct StobjVWide;
     impl StobjVWide {
+        /// Construct [`StaticBytecode::StobjVWide`] (`stobj.v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::StobjVWide(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `stobj.v.obj` ([`StaticBytecode::StobjVObj`]).
     pub struct StobjVObj;
     impl StobjVObj {
+        /// Construct [`StaticBytecode::StobjVObj`] (`stobj.v.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId) -> StaticBytecode {
             StaticBytecode::StobjVObj(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ldstatic` ([`StaticBytecode::Ldstatic`]).
     pub struct Ldstatic;
     impl Ldstatic {
+        /// Construct [`StaticBytecode::Ldstatic`] (`ldstatic`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::Ldstatic(a0)
         }
     }
 
+    /// Constructor namespace for `ldstatic.64` ([`StaticBytecode::LdstaticWide`]).
     pub struct LdstaticWide;
     impl LdstaticWide {
+        /// Construct [`StaticBytecode::LdstaticWide`] (`ldstatic.64`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::LdstaticWide(a0)
         }
     }
 
+    /// Constructor namespace for `ldstatic.obj` ([`StaticBytecode::LdstaticObj`]).
     pub struct LdstaticObj;
     impl LdstaticObj {
+        /// Construct [`StaticBytecode::LdstaticObj`] (`ldstatic.obj`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::LdstaticObj(a0)
         }
     }
 
+    /// Constructor namespace for `ststatic` ([`StaticBytecode::Ststatic`]).
     pub struct Ststatic;
     impl Ststatic {
+        /// Construct [`StaticBytecode::Ststatic`] (`ststatic`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::Ststatic(a0)
         }
     }
 
+    /// Constructor namespace for `ststatic.64` ([`StaticBytecode::StstaticWide`]).
     pub struct StstaticWide;
     impl StstaticWide {
+        /// Construct [`StaticBytecode::StstaticWide`] (`ststatic.64`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::StstaticWide(a0)
         }
     }
 
+    /// Constructor namespace for `ststatic.obj` ([`StaticBytecode::StstaticObj`]).
     pub struct StstaticObj;
     impl StstaticObj {
+        /// Construct [`StaticBytecode::StstaticObj`] (`ststatic.obj`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::StstaticObj(a0)
         }
     }
 
+    /// Constructor namespace for `return` ([`StaticBytecode::Return`]).
     pub struct Return;
     impl Return {
+        /// Construct [`StaticBytecode::Return`] (`return`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::Return
         }
     }
 
+    /// Constructor namespace for `return.64` ([`StaticBytecode::ReturnWide`]).
     pub struct ReturnWide;
     impl ReturnWide {
+        /// Construct [`StaticBytecode::ReturnWide`] (`return.64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::ReturnWide
         }
     }
 
+    /// Constructor namespace for `return.obj` ([`StaticBytecode::ReturnObj`]).
     pub struct ReturnObj;
     impl ReturnObj {
+        /// Construct [`StaticBytecode::ReturnObj`] (`return.obj`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::ReturnObj
         }
     }
 
+    /// Constructor namespace for `return.void` ([`StaticBytecode::ReturnVoid`]).
     pub struct ReturnVoid;
     impl ReturnVoid {
+        /// Construct [`StaticBytecode::ReturnVoid`] (`return.void`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::ReturnVoid
         }
     }
 
+    /// Constructor namespace for `throw` ([`StaticBytecode::Throw`]).
     pub struct Throw;
     impl Throw {
+        /// Construct [`StaticBytecode::Throw`] (`throw`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Throw(a0)
         }
     }
 
+    /// Constructor namespace for `checkcast` ([`StaticBytecode::Checkcast`]).
     pub struct Checkcast;
     impl Checkcast {
+        /// Construct [`StaticBytecode::Checkcast`] (`checkcast`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::Checkcast(a0)
         }
     }
 
+    /// Constructor namespace for `isinstance` ([`StaticBytecode::Isinstance`]).
     pub struct Isinstance;
     impl Isinstance {
+        /// Construct [`StaticBytecode::Isinstance`] (`isinstance`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::Isinstance(a0)
         }
     }
 
+    /// Constructor namespace for `call.short` ([`StaticBytecode::CallShort`]).
     pub struct CallShort;
     impl CallShort {
+        /// Construct [`StaticBytecode::CallShort`] (`call.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg) -> StaticBytecode {
             StaticBytecode::CallShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `call` ([`StaticBytecode::Call`]).
     pub struct Call;
     impl Call {
+        /// Construct [`StaticBytecode::Call`] (`call`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Reg, a4: Reg) -> StaticBytecode {
             StaticBytecode::Call(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `call.range` ([`StaticBytecode::CallRange`]).
     pub struct CallRange;
     impl CallRange {
+        /// Construct [`StaticBytecode::CallRange`] (`call.range`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg) -> StaticBytecode {
             StaticBytecode::CallRange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `call.acc.short` ([`StaticBytecode::CallAccShort`]).
     pub struct CallAccShort;
     impl CallAccShort {
+        /// Construct [`StaticBytecode::CallAccShort`] (`call.acc.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::CallAccShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `call.acc` ([`StaticBytecode::CallAcc`]).
     pub struct CallAcc;
     impl CallAcc {
+        /// Construct [`StaticBytecode::CallAcc`] (`call.acc`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Reg, a4: Imm) -> StaticBytecode {
             StaticBytecode::CallAcc(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `call.virt.short` ([`StaticBytecode::CallVirtShort`]).
     pub struct CallVirtShort;
     impl CallVirtShort {
+        /// Construct [`StaticBytecode::CallVirtShort`] (`call.virt.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg) -> StaticBytecode {
             StaticBytecode::CallVirtShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `call.virt` ([`StaticBytecode::CallVirt`]).
     pub struct CallVirt;
     impl CallVirt {
+        /// Construct [`StaticBytecode::CallVirt`] (`call.virt`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Reg, a4: Reg) -> StaticBytecode {
             StaticBytecode::CallVirt(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `call.virt.range` ([`StaticBytecode::CallVirtRange`]).
     pub struct CallVirtRange;
     impl CallVirtRange {
+        /// Construct [`StaticBytecode::CallVirtRange`] (`call.virt.range`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg) -> StaticBytecode {
             StaticBytecode::CallVirtRange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `call.virt.acc.short` ([`StaticBytecode::CallVirtAccShort`]).
     pub struct CallVirtAccShort;
     impl CallVirtAccShort {
+        /// Construct [`StaticBytecode::CallVirtAccShort`] (`call.virt.acc.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::CallVirtAccShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `call.virt.acc` ([`StaticBytecode::CallVirtAcc`]).
     pub struct CallVirtAcc;
     impl CallVirtAcc {
+        /// Construct [`StaticBytecode::CallVirtAcc`] (`call.virt.acc`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Reg, a4: Imm) -> StaticBytecode {
             StaticBytecode::CallVirtAcc(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `mov.dyn` ([`StaticBytecode::MovDyn`]).
     pub struct MovDyn;
     impl MovDyn {
+        /// Construct [`StaticBytecode::MovDyn`] (`mov.dyn`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::MovDyn(a0, a1)
         }
     }
 
+    /// Constructor namespace for `lda.dyn` ([`StaticBytecode::LdaDyn`]).
     pub struct LdaDyn;
     impl LdaDyn {
+        /// Construct [`StaticBytecode::LdaDyn`] (`lda.dyn`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::LdaDyn(a0)
         }
     }
 
+    /// Constructor namespace for `sta.dyn` ([`StaticBytecode::StaDyn`]).
     pub struct StaDyn;
     impl StaDyn {
+        /// Construct [`StaticBytecode::StaDyn`] (`sta.dyn`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::StaDyn(a0)
         }
     }
 
+    /// Constructor namespace for `ldai.dyn` ([`StaticBytecode::LdaiDyn`]).
     pub struct LdaiDyn;
     impl LdaiDyn {
+        /// Construct [`StaticBytecode::LdaiDyn`] (`ldai.dyn`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::LdaiDyn(a0)
         }
     }
 
+    /// Constructor namespace for `fldai.dyn` ([`StaticBytecode::FldaiDyn`]).
     pub struct FldaiDyn;
     impl FldaiDyn {
+        /// Construct [`StaticBytecode::FldaiDyn`] (`fldai.dyn`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::FldaiDyn(a0)
         }
     }
 
+    /// Constructor namespace for `add2v` ([`StaticBytecode::Add2v`]).
     pub struct Add2v;
     impl Add2v {
+        /// Construct [`StaticBytecode::Add2v`] (`add2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Add2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `add2v.64` ([`StaticBytecode::Add2vWide`]).
     pub struct Add2vWide;
     impl Add2vWide {
+        /// Construct [`StaticBytecode::Add2vWide`] (`add2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Add2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `sub2v` ([`StaticBytecode::Sub2v`]).
     pub struct Sub2v;
     impl Sub2v {
+        /// Construct [`StaticBytecode::Sub2v`] (`sub2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Sub2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `sub2v.64` ([`StaticBytecode::Sub2vWide`]).
     pub struct Sub2vWide;
     impl Sub2vWide {
+        /// Construct [`StaticBytecode::Sub2vWide`] (`sub2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Sub2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `checkcast.nonnull` ([`StaticBytecode::CheckcastNonnull`]).
     pub struct CheckcastNonnull;
     impl CheckcastNonnull {
+        /// Construct [`StaticBytecode::CheckcastNonnull`] (`checkcast.nonnull`).
         #[inline]
         pub const fn new(a0: EntityId) -> StaticBytecode {
             StaticBytecode::CheckcastNonnull(a0)
         }
     }
 
+    /// Constructor namespace for `mul2v` ([`StaticBytecode::Mul2v`]).
     pub struct Mul2v;
     impl Mul2v {
+        /// Construct [`StaticBytecode::Mul2v`] (`mul2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mul2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mul2v.64` ([`StaticBytecode::Mul2vWide`]).
     pub struct Mul2vWide;
     impl Mul2vWide {
+        /// Construct [`StaticBytecode::Mul2vWide`] (`mul2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mul2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fadd2v.64` ([`StaticBytecode::Fadd2vWide`]).
     pub struct Fadd2vWide;
     impl Fadd2vWide {
+        /// Construct [`StaticBytecode::Fadd2vWide`] (`fadd2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fadd2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fsub2v.64` ([`StaticBytecode::Fsub2vWide`]).
     pub struct Fsub2vWide;
     impl Fsub2vWide {
+        /// Construct [`StaticBytecode::Fsub2vWide`] (`fsub2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fsub2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fmul2v.64` ([`StaticBytecode::Fmul2vWide`]).
     pub struct Fmul2vWide;
     impl Fmul2vWide {
+        /// Construct [`StaticBytecode::Fmul2vWide`] (`fmul2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fmul2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fdiv2v.64` ([`StaticBytecode::Fdiv2vWide`]).
     pub struct Fdiv2vWide;
     impl Fdiv2vWide {
+        /// Construct [`StaticBytecode::Fdiv2vWide`] (`fdiv2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fdiv2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fmod2v.64` ([`StaticBytecode::Fmod2vWide`]).
     pub struct Fmod2vWide;
     impl Fmod2vWide {
+        /// Construct [`StaticBytecode::Fmod2vWide`] (`fmod2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fmod2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `div2v` ([`StaticBytecode::Div2v`]).
     pub struct Div2v;
     impl Div2v {
+        /// Construct [`StaticBytecode::Div2v`] (`div2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Div2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `div2v.64` ([`StaticBytecode::Div2vWide`]).
     pub struct Div2vWide;
     impl Div2vWide {
+        /// Construct [`StaticBytecode::Div2vWide`] (`div2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Div2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mod2v` ([`StaticBytecode::Mod2v`]).
     pub struct Mod2v;
     impl Mod2v {
+        /// Construct [`StaticBytecode::Mod2v`] (`mod2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mod2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mod2v.64` ([`StaticBytecode::Mod2vWide`]).
     pub struct Mod2vWide;
     impl Mod2vWide {
+        /// Construct [`StaticBytecode::Mod2vWide`] (`mod2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mod2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `addiv` ([`StaticBytecode::Addiv`]).
     pub struct Addiv;
     impl Addiv {
+        /// Construct [`StaticBytecode::Addiv`] (`addiv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Addiv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `subiv` ([`StaticBytecode::Subiv`]).
     pub struct Subiv;
     impl Subiv {
+        /// Construct [`StaticBytecode::Subiv`] (`subiv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Subiv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `muliv` ([`StaticBytecode::Muliv`]).
     pub struct Muliv;
     impl Muliv {
+        /// Construct [`StaticBytecode::Muliv`] (`muliv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Muliv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `andiv` ([`StaticBytecode::Andiv`]).
     pub struct Andiv;
     impl Andiv {
+        /// Construct [`StaticBytecode::Andiv`] (`andiv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Andiv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `oriv` ([`StaticBytecode::Oriv`]).
     pub struct Oriv;
     impl Oriv {
+        /// Construct [`StaticBytecode::Oriv`] (`oriv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Oriv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `shliv` ([`StaticBytecode::Shliv`]).
     pub struct Shliv;
     impl Shliv {
+        /// Construct [`StaticBytecode::Shliv`] (`shliv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Shliv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `shriv` ([`StaticBytecode::Shriv`]).
     pub struct Shriv;
     impl Shriv {
+        /// Construct [`StaticBytecode::Shriv`] (`shriv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Shriv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `ashriv` ([`StaticBytecode::Ashriv`]).
     pub struct Ashriv;
     impl Ashriv {
+        /// Construct [`StaticBytecode::Ashriv`] (`ashriv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Ashriv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `diviv` ([`StaticBytecode::Diviv`]).
     pub struct Diviv;
     impl Diviv {
+        /// Construct [`StaticBytecode::Diviv`] (`diviv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Diviv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `modiv` ([`StaticBytecode::Modiv`]).
     pub struct Modiv;
     impl Modiv {
+        /// Construct [`StaticBytecode::Modiv`] (`modiv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Modiv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `addv` ([`StaticBytecode::Addv`]).
     pub struct Addv;
     impl Addv {
+        /// Construct [`StaticBytecode::Addv`] (`addv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Addv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `subv` ([`StaticBytecode::Subv`]).
     pub struct Subv;
     impl Subv {
+        /// Construct [`StaticBytecode::Subv`] (`subv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Subv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `mulv` ([`StaticBytecode::Mulv`]).
     pub struct Mulv;
     impl Mulv {
+        /// Construct [`StaticBytecode::Mulv`] (`mulv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Mulv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `divv` ([`StaticBytecode::Divv`]).
     pub struct Divv;
     impl Divv {
+        /// Construct [`StaticBytecode::Divv`] (`divv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Divv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `modv` ([`StaticBytecode::Modv`]).
     pub struct Modv;
     impl Modv {
+        /// Construct [`StaticBytecode::Modv`] (`modv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Modv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.ldbyname` ([`StaticBytecode::AnyLdbyname`]).
     pub struct AnyLdbyname;
     impl AnyLdbyname {
+        /// Construct [`StaticBytecode::AnyLdbyname`] (`any.ldbyname`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyLdbyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `fmovi` ([`StaticBytecode::Fmovi`]).
     pub struct Fmovi;
     impl Fmovi {
+        /// Construct [`StaticBytecode::Fmovi`] (`fmovi`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::Fmovi(a0, a1)
         }
     }
 
+    /// Constructor namespace for `i32tof64` ([`StaticBytecode::I32tof64`]).
     pub struct I32tof64;
     impl I32tof64 {
+        /// Construct [`StaticBytecode::I32tof64`] (`i32tof64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32tof64
         }
     }
 
+    /// Constructor namespace for `ucmp` ([`StaticBytecode::Ucmp`]).
     pub struct Ucmp;
     impl Ucmp {
+        /// Construct [`StaticBytecode::Ucmp`] (`ucmp`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ucmp(a0)
         }
     }
 
+    /// Constructor namespace for `not` ([`StaticBytecode::Not`]).
     pub struct Not;
     impl Not {
+        /// Construct [`StaticBytecode::Not`] (`not`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::Not
         }
     }
 
+    /// Constructor namespace for `ets.ldobj.name` ([`StaticBytecode::EtsLdobjName`]).
     pub struct EtsLdobjName;
     impl EtsLdobjName {
+        /// Construct [`StaticBytecode::EtsLdobjName`] (`ets.ldobj.name`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::EtsLdobjName(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.ldbyname.v` ([`StaticBytecode::AnyLdbynameV`]).
     pub struct AnyLdbynameV;
     impl AnyLdbynameV {
+        /// Construct [`StaticBytecode::AnyLdbynameV`] (`any.ldbyname.v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId, a3: Imm) -> StaticBytecode {
             StaticBytecode::AnyLdbynameV(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `fldai` ([`StaticBytecode::Fldai`]).
     pub struct Fldai;
     impl Fldai {
+        /// Construct [`StaticBytecode::Fldai`] (`fldai`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Fldai(a0)
         }
     }
 
+    /// Constructor namespace for `u32tof64` ([`StaticBytecode::U32tof64`]).
     pub struct U32tof64;
     impl U32tof64 {
+        /// Construct [`StaticBytecode::U32tof64`] (`u32tof64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32tof64
         }
     }
 
+    /// Constructor namespace for `ucmp.64` ([`StaticBytecode::UcmpWide`]).
     pub struct UcmpWide;
     impl UcmpWide {
+        /// Construct [`StaticBytecode::UcmpWide`] (`ucmp.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::UcmpWide(a0)
         }
     }
 
+    /// Constructor namespace for `not.64` ([`StaticBytecode::NotWide`]).
     pub struct NotWide;
     impl NotWide {
+        /// Construct [`StaticBytecode::NotWide`] (`not.64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::NotWide
         }
     }
 
+    /// Constructor namespace for `ets.ldobj.name.64` ([`StaticBytecode::EtsLdobjNameWide`]).
     pub struct EtsLdobjNameWide;
     impl EtsLdobjNameWide {
+        /// Construct [`StaticBytecode::EtsLdobjNameWide`] (`ets.ldobj.name.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::EtsLdobjNameWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.stbyname` ([`StaticBytecode::AnyStbyname`]).
     pub struct AnyStbyname;
     impl AnyStbyname {
+        /// Construct [`StaticBytecode::AnyStbyname`] (`any.stbyname`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyStbyname(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `fcmpl` ([`StaticBytecode::Fcmpl`]).
     pub struct Fcmpl;
     impl Fcmpl {
+        /// Construct [`StaticBytecode::Fcmpl`] (`fcmpl`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fcmpl(a0)
         }
     }
 
+    /// Constructor namespace for `i64tof64` ([`StaticBytecode::I64tof64`]).
     pub struct I64tof64;
     impl I64tof64 {
+        /// Construct [`StaticBytecode::I64tof64`] (`i64tof64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I64tof64
         }
     }
 
+    /// Constructor namespace for `divu2` ([`StaticBytecode::Divu2`]).
     pub struct Divu2;
     impl Divu2 {
+        /// Construct [`StaticBytecode::Divu2`] (`divu2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Divu2(a0)
         }
     }
 
+    /// Constructor namespace for `and2` ([`StaticBytecode::And2`]).
     pub struct And2;
     impl And2 {
+        /// Construct [`StaticBytecode::And2`] (`and2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::And2(a0)
         }
     }
 
+    /// Constructor namespace for `ets.ldobj.name.obj` ([`StaticBytecode::EtsLdobjNameObj`]).
     pub struct EtsLdobjNameObj;
     impl EtsLdobjNameObj {
+        /// Construct [`StaticBytecode::EtsLdobjNameObj`] (`ets.ldobj.name.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::EtsLdobjNameObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.stbyname.v` ([`StaticBytecode::AnyStbynameV`]).
     pub struct AnyStbynameV;
     impl AnyStbynameV {
+        /// Construct [`StaticBytecode::AnyStbynameV`] (`any.stbyname.v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: EntityId, a3: Imm) -> StaticBytecode {
             StaticBytecode::AnyStbynameV(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `fcmpg` ([`StaticBytecode::Fcmpg`]).
     pub struct Fcmpg;
     impl Fcmpg {
+        /// Construct [`StaticBytecode::Fcmpg`] (`fcmpg`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fcmpg(a0)
         }
     }
 
+    /// Constructor namespace for `u64tof64` ([`StaticBytecode::U64tof64`]).
     pub struct U64tof64;
     impl U64tof64 {
+        /// Construct [`StaticBytecode::U64tof64`] (`u64tof64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U64tof64
         }
     }
 
+    /// Constructor namespace for `divu2.64` ([`StaticBytecode::Divu2Wide`]).
     pub struct Divu2Wide;
     impl Divu2Wide {
+        /// Construct [`StaticBytecode::Divu2Wide`] (`divu2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Divu2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `and2.64` ([`StaticBytecode::And2Wide`]).
     pub struct And2Wide;
     impl And2Wide {
+        /// Construct [`StaticBytecode::And2Wide`] (`and2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::And2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `ets.stobj.name` ([`StaticBytecode::EtsStobjName`]).
     pub struct EtsStobjName;
     impl EtsStobjName {
+        /// Construct [`StaticBytecode::EtsStobjName`] (`ets.stobj.name`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::EtsStobjName(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.ldbyidx` ([`StaticBytecode::AnyLdbyidx`]).
     pub struct AnyLdbyidx;
     impl AnyLdbyidx {
+        /// Construct [`StaticBytecode::AnyLdbyidx`] (`any.ldbyidx`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::AnyLdbyidx(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fneg` ([`StaticBytecode::Fneg`]).
     pub struct Fneg;
     impl Fneg {
+        /// Construct [`StaticBytecode::Fneg`] (`fneg`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::Fneg
         }
     }
 
+    /// Constructor namespace for `f64toi32` ([`StaticBytecode::F64toi32`]).
     pub struct F64toi32;
     impl F64toi32 {
+        /// Construct [`StaticBytecode::F64toi32`] (`f64toi32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F64toi32
         }
     }
 
+    /// Constructor namespace for `modu2` ([`StaticBytecode::Modu2`]).
     pub struct Modu2;
     impl Modu2 {
+        /// Construct [`StaticBytecode::Modu2`] (`modu2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Modu2(a0)
         }
     }
 
+    /// Constructor namespace for `or2` ([`StaticBytecode::Or2`]).
     pub struct Or2;
     impl Or2 {
+        /// Construct [`StaticBytecode::Or2`] (`or2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Or2(a0)
         }
     }
 
+    /// Constructor namespace for `ets.stobj.name.64` ([`StaticBytecode::EtsStobjNameWide`]).
     pub struct EtsStobjNameWide;
     impl EtsStobjNameWide {
+        /// Construct [`StaticBytecode::EtsStobjNameWide`] (`ets.stobj.name.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::EtsStobjNameWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.stbyidx` ([`StaticBytecode::AnyStbyidx`]).
     pub struct AnyStbyidx;
     impl AnyStbyidx {
+        /// Construct [`StaticBytecode::AnyStbyidx`] (`any.stbyidx`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyStbyidx(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `fadd2` ([`StaticBytecode::Fadd2`]).
     pub struct Fadd2;
     impl Fadd2 {
+        /// Construct [`StaticBytecode::Fadd2`] (`fadd2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fadd2(a0)
         }
     }
 
+    /// Constructor namespace for `f64toi64` ([`StaticBytecode::F64toi64`]).
     pub struct F64toi64;
     impl F64toi64 {
+        /// Construct [`StaticBytecode::F64toi64`] (`f64toi64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F64toi64
         }
     }
 
+    /// Constructor namespace for `modu2.64` ([`StaticBytecode::Modu2Wide`]).
     pub struct Modu2Wide;
     impl Modu2Wide {
+        /// Construct [`StaticBytecode::Modu2Wide`] (`modu2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Modu2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `or2.64` ([`StaticBytecode::Or2Wide`]).
     pub struct Or2Wide;
     impl Or2Wide {
+        /// Construct [`StaticBytecode::Or2Wide`] (`or2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Or2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `ets.stobj.name.obj` ([`StaticBytecode::EtsStobjNameObj`]).
     pub struct EtsStobjNameObj;
     impl EtsStobjNameObj {
+        /// Construct [`StaticBytecode::EtsStobjNameObj`] (`ets.stobj.name.obj`).
         #[inline]
         pub const fn new(a0: Reg, a1: EntityId) -> StaticBytecode {
             StaticBytecode::EtsStobjNameObj(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.ldbyval` ([`StaticBytecode::AnyLdbyval`]).
     pub struct AnyLdbyval;
     impl AnyLdbyval {
+        /// Construct [`StaticBytecode::AnyLdbyval`] (`any.ldbyval`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyLdbyval(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `fsub2` ([`StaticBytecode::Fsub2`]).
     pub struct Fsub2;
     impl Fsub2 {
+        /// Construct [`StaticBytecode::Fsub2`] (`fsub2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fsub2(a0)
         }
     }
 
+    /// Constructor namespace for `f64tou32` ([`StaticBytecode::F64tou32`]).
     pub struct F64tou32;
     impl F64tou32 {
+        /// Construct [`StaticBytecode::F64tou32`] (`f64tou32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F64tou32
         }
     }
 
+    /// Constructor namespace for `divu2v` ([`StaticBytecode::Divu2v`]).
     pub struct Divu2v;
     impl Divu2v {
+        /// Construct [`StaticBytecode::Divu2v`] (`divu2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Divu2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xor2` ([`StaticBytecode::Xor2`]).
     pub struct Xor2;
     impl Xor2 {
+        /// Construct [`StaticBytecode::Xor2`] (`xor2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Xor2(a0)
         }
     }
 
+    /// Constructor namespace for `ets.call.name.short` ([`StaticBytecode::EtsCallNameShort`]).
     pub struct EtsCallNameShort;
     impl EtsCallNameShort {
+        /// Construct [`StaticBytecode::EtsCallNameShort`] (`ets.call.name.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg) -> StaticBytecode {
             StaticBytecode::EtsCallNameShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `any.stbyval` ([`StaticBytecode::AnyStbyval`]).
     pub struct AnyStbyval;
     impl AnyStbyval {
+        /// Construct [`StaticBytecode::AnyStbyval`] (`any.stbyval`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyStbyval(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `fmul2` ([`StaticBytecode::Fmul2`]).
     pub struct Fmul2;
     impl Fmul2 {
+        /// Construct [`StaticBytecode::Fmul2`] (`fmul2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fmul2(a0)
         }
     }
 
+    /// Constructor namespace for `f64tou64` ([`StaticBytecode::F64tou64`]).
     pub struct F64tou64;
     impl F64tou64 {
+        /// Construct [`StaticBytecode::F64tou64`] (`f64tou64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F64tou64
         }
     }
 
+    /// Constructor namespace for `divu2v.64` ([`StaticBytecode::Divu2vWide`]).
     pub struct Divu2vWide;
     impl Divu2vWide {
+        /// Construct [`StaticBytecode::Divu2vWide`] (`divu2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Divu2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xor2.64` ([`StaticBytecode::Xor2Wide`]).
     pub struct Xor2Wide;
     impl Xor2Wide {
+        /// Construct [`StaticBytecode::Xor2Wide`] (`xor2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Xor2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `ets.call.name` ([`StaticBytecode::EtsCallName`]).
     pub struct EtsCallName;
     impl EtsCallName {
+        /// Construct [`StaticBytecode::EtsCallName`] (`ets.call.name`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Reg, a4: Reg) -> StaticBytecode {
             StaticBytecode::EtsCallName(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `any.call.0` ([`StaticBytecode::AnyCall0`]).
     pub struct AnyCall0;
     impl AnyCall0 {
+        /// Construct [`StaticBytecode::AnyCall0`] (`any.call.0`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::AnyCall0(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fdiv2` ([`StaticBytecode::Fdiv2`]).
     pub struct Fdiv2;
     impl Fdiv2 {
+        /// Construct [`StaticBytecode::Fdiv2`] (`fdiv2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fdiv2(a0)
         }
     }
 
+    /// Constructor namespace for `i32tou1` ([`StaticBytecode::I32tou1`]).
     pub struct I32tou1;
     impl I32tou1 {
+        /// Construct [`StaticBytecode::I32tou1`] (`i32tou1`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32tou1
         }
     }
 
+    /// Constructor namespace for `modu2v` ([`StaticBytecode::Modu2v`]).
     pub struct Modu2v;
     impl Modu2v {
+        /// Construct [`StaticBytecode::Modu2v`] (`modu2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Modu2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shl2` ([`StaticBytecode::Shl2`]).
     pub struct Shl2;
     impl Shl2 {
+        /// Construct [`StaticBytecode::Shl2`] (`shl2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Shl2(a0)
         }
     }
 
+    /// Constructor namespace for `ets.call.name.range` ([`StaticBytecode::EtsCallNameRange`]).
     pub struct EtsCallNameRange;
     impl EtsCallNameRange {
+        /// Construct [`StaticBytecode::EtsCallNameRange`] (`ets.call.name.range`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg) -> StaticBytecode {
             StaticBytecode::EtsCallNameRange(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.call.range` ([`StaticBytecode::AnyCallRange`]).
     pub struct AnyCallRange;
     impl AnyCallRange {
+        /// Construct [`StaticBytecode::AnyCallRange`] (`any.call.range`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm, a3: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallRange(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `fmod2` ([`StaticBytecode::Fmod2`]).
     pub struct Fmod2;
     impl Fmod2 {
+        /// Construct [`StaticBytecode::Fmod2`] (`fmod2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Fmod2(a0)
         }
     }
 
+    /// Constructor namespace for `i64tou1` ([`StaticBytecode::I64tou1`]).
     pub struct I64tou1;
     impl I64tou1 {
+        /// Construct [`StaticBytecode::I64tou1`] (`i64tou1`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I64tou1
         }
     }
 
+    /// Constructor namespace for `modu2v.64` ([`StaticBytecode::Modu2vWide`]).
     pub struct Modu2vWide;
     impl Modu2vWide {
+        /// Construct [`StaticBytecode::Modu2vWide`] (`modu2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Modu2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shl2.64` ([`StaticBytecode::Shl2Wide`]).
     pub struct Shl2Wide;
     impl Shl2Wide {
+        /// Construct [`StaticBytecode::Shl2Wide`] (`shl2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Shl2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `ets.ldnullvalue` ([`StaticBytecode::EtsLdnullvalue`]).
     pub struct EtsLdnullvalue;
     impl EtsLdnullvalue {
+        /// Construct [`StaticBytecode::EtsLdnullvalue`] (`ets.ldnullvalue`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::EtsLdnullvalue
         }
     }
 
+    /// Constructor namespace for `any.call.short` ([`StaticBytecode::AnyCallShort`]).
     pub struct AnyCallShort;
     impl AnyCallShort {
+        /// Construct [`StaticBytecode::AnyCallShort`] (`any.call.short`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `i32tof32` ([`StaticBytecode::I32tof32`]).
     pub struct I32tof32;
     impl I32tof32 {
+        /// Construct [`StaticBytecode::I32tof32`] (`i32tof32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32tof32
         }
     }
 
+    /// Constructor namespace for `u32tou1` ([`StaticBytecode::U32tou1`]).
     pub struct U32tou1;
     impl U32tou1 {
+        /// Construct [`StaticBytecode::U32tou1`] (`u32tou1`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32tou1
         }
     }
 
+    /// Constructor namespace for `shr2` ([`StaticBytecode::Shr2`]).
     pub struct Shr2;
     impl Shr2 {
+        /// Construct [`StaticBytecode::Shr2`] (`shr2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Shr2(a0)
         }
     }
 
+    /// Constructor namespace for `ets.movnullvalue` ([`StaticBytecode::EtsMovnullvalue`]).
     pub struct EtsMovnullvalue;
     impl EtsMovnullvalue {
+        /// Construct [`StaticBytecode::EtsMovnullvalue`] (`ets.movnullvalue`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsMovnullvalue(a0)
         }
     }
 
+    /// Constructor namespace for `any.call.this.0` ([`StaticBytecode::AnyCallThis0`]).
     pub struct AnyCallThis0;
     impl AnyCallThis0 {
+        /// Construct [`StaticBytecode::AnyCallThis0`] (`any.call.this.0`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallThis0(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `u32tof32` ([`StaticBytecode::U32tof32`]).
     pub struct U32tof32;
     impl U32tof32 {
+        /// Construct [`StaticBytecode::U32tof32`] (`u32tof32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32tof32
         }
     }
 
+    /// Constructor namespace for `u64tou1` ([`StaticBytecode::U64tou1`]).
     pub struct U64tou1;
     impl U64tou1 {
+        /// Construct [`StaticBytecode::U64tou1`] (`u64tou1`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U64tou1
         }
     }
 
+    /// Constructor namespace for `shr2.64` ([`StaticBytecode::Shr2Wide`]).
     pub struct Shr2Wide;
     impl Shr2Wide {
+        /// Construct [`StaticBytecode::Shr2Wide`] (`shr2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Shr2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `ets.isnullvalue` ([`StaticBytecode::EtsIsnullvalue`]).
     pub struct EtsIsnullvalue;
     impl EtsIsnullvalue {
+        /// Construct [`StaticBytecode::EtsIsnullvalue`] (`ets.isnullvalue`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::EtsIsnullvalue
         }
     }
 
+    /// Constructor namespace for `any.call.this.range` ([`StaticBytecode::AnyCallThisRange`]).
     pub struct AnyCallThisRange;
     impl AnyCallThisRange {
+        /// Construct [`StaticBytecode::AnyCallThisRange`] (`any.call.this.range`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Imm, a4: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallThisRange(a0, a1, a2, a3, a4)
         }
     }
 
+    /// Constructor namespace for `i64tof32` ([`StaticBytecode::I64tof32`]).
     pub struct I64tof32;
     impl I64tof32 {
+        /// Construct [`StaticBytecode::I64tof32`] (`i64tof32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I64tof32
         }
     }
 
+    /// Constructor namespace for `i32toi64` ([`StaticBytecode::I32toi64`]).
     pub struct I32toi64;
     impl I32toi64 {
+        /// Construct [`StaticBytecode::I32toi64`] (`i32toi64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32toi64
         }
     }
 
+    /// Constructor namespace for `ashr2` ([`StaticBytecode::Ashr2`]).
     pub struct Ashr2;
     impl Ashr2 {
+        /// Construct [`StaticBytecode::Ashr2`] (`ashr2`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ashr2(a0)
         }
     }
 
+    /// Constructor namespace for `ets.equals` ([`StaticBytecode::EtsEquals`]).
     pub struct EtsEquals;
     impl EtsEquals {
+        /// Construct [`StaticBytecode::EtsEquals`] (`ets.equals`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::EtsEquals(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.call.this.short` ([`StaticBytecode::AnyCallThisShort`]).
     pub struct AnyCallThisShort;
     impl AnyCallThisShort {
+        /// Construct [`StaticBytecode::AnyCallThisShort`] (`any.call.this.short`).
         #[inline]
         pub const fn new(a0: EntityId, a1: Reg, a2: Reg, a3: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallThisShort(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `u64tof32` ([`StaticBytecode::U64tof32`]).
     pub struct U64tof32;
     impl U64tof32 {
+        /// Construct [`StaticBytecode::U64tof32`] (`u64tof32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U64tof32
         }
     }
 
+    /// Constructor namespace for `i32toi16` ([`StaticBytecode::I32toi16`]).
     pub struct I32toi16;
     impl I32toi16 {
+        /// Construct [`StaticBytecode::I32toi16`] (`i32toi16`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32toi16
         }
     }
 
+    /// Constructor namespace for `ashr2.64` ([`StaticBytecode::Ashr2Wide`]).
     pub struct Ashr2Wide;
     impl Ashr2Wide {
+        /// Construct [`StaticBytecode::Ashr2Wide`] (`ashr2.64`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::Ashr2Wide(a0)
         }
     }
 
+    /// Constructor namespace for `ets.strictequals` ([`StaticBytecode::EtsStrictequals`]).
     pub struct EtsStrictequals;
     impl EtsStrictequals {
+        /// Construct [`StaticBytecode::EtsStrictequals`] (`ets.strictequals`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::EtsStrictequals(a0, a1)
         }
     }
 
+    /// Constructor namespace for `any.call.new.0` ([`StaticBytecode::AnyCallNew0`]).
     pub struct AnyCallNew0;
     impl AnyCallNew0 {
+        /// Construct [`StaticBytecode::AnyCallNew0`] (`any.call.new.0`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallNew0(a0, a1)
         }
     }
 
+    /// Constructor namespace for `f32tof64` ([`StaticBytecode::F32tof64`]).
     pub struct F32tof64;
     impl F32tof64 {
+        /// Construct [`StaticBytecode::F32tof64`] (`f32tof64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F32tof64
         }
     }
 
+    /// Constructor namespace for `i32tou16` ([`StaticBytecode::I32tou16`]).
     pub struct I32tou16;
     impl I32tou16 {
+        /// Construct [`StaticBytecode::I32tou16`] (`i32tou16`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32tou16
         }
     }
 
+    /// Constructor namespace for `xori` ([`StaticBytecode::Xori`]).
     pub struct Xori;
     impl Xori {
+        /// Construct [`StaticBytecode::Xori`] (`xori`).
         #[inline]
         pub const fn new(a0: Imm) -> StaticBytecode {
             StaticBytecode::Xori(a0)
         }
     }
 
+    /// Constructor namespace for `ets.typeof` ([`StaticBytecode::EtsTypeof`]).
     pub struct EtsTypeof;
     impl EtsTypeof {
+        /// Construct [`StaticBytecode::EtsTypeof`] (`ets.typeof`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsTypeof(a0)
         }
     }
 
+    /// Constructor namespace for `any.call.new.range` ([`StaticBytecode::AnyCallNewRange`]).
     pub struct AnyCallNewRange;
     impl AnyCallNewRange {
+        /// Construct [`StaticBytecode::AnyCallNewRange`] (`any.call.new.range`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm, a3: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallNewRange(a0, a1, a2, a3)
         }
     }
 
+    /// Constructor namespace for `f32toi32` ([`StaticBytecode::F32toi32`]).
     pub struct F32toi32;
     impl F32toi32 {
+        /// Construct [`StaticBytecode::F32toi32`] (`f32toi32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F32toi32
         }
     }
 
+    /// Constructor namespace for `i32toi8` ([`StaticBytecode::I32toi8`]).
     pub struct I32toi8;
     impl I32toi8 {
+        /// Construct [`StaticBytecode::I32toi8`] (`i32toi8`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32toi8
         }
     }
 
+    /// Constructor namespace for `and` ([`StaticBytecode::And`]).
     pub struct And;
     impl And {
+        /// Construct [`StaticBytecode::And`] (`and`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::And(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.istrue` ([`StaticBytecode::EtsIstrue`]).
     pub struct EtsIstrue;
     impl EtsIstrue {
+        /// Construct [`StaticBytecode::EtsIstrue`] (`ets.istrue`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsIstrue(a0)
         }
     }
 
+    /// Constructor namespace for `any.call.new.short` ([`StaticBytecode::AnyCallNewShort`]).
     pub struct AnyCallNewShort;
     impl AnyCallNewShort {
+        /// Construct [`StaticBytecode::AnyCallNewShort`] (`any.call.new.short`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::AnyCallNewShort(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `f32toi64` ([`StaticBytecode::F32toi64`]).
     pub struct F32toi64;
     impl F32toi64 {
+        /// Construct [`StaticBytecode::F32toi64`] (`f32toi64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F32toi64
         }
     }
 
+    /// Constructor namespace for `i32tou8` ([`StaticBytecode::I32tou8`]).
     pub struct I32tou8;
     impl I32tou8 {
+        /// Construct [`StaticBytecode::I32tou8`] (`i32tou8`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I32tou8
         }
     }
 
+    /// Constructor namespace for `or` ([`StaticBytecode::Or`]).
     pub struct Or;
     impl Or {
+        /// Construct [`StaticBytecode::Or`] (`or`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Or(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.nullcheck` ([`StaticBytecode::EtsNullcheck`]).
     pub struct EtsNullcheck;
     impl EtsNullcheck {
+        /// Construct [`StaticBytecode::EtsNullcheck`] (`ets.nullcheck`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::EtsNullcheck
         }
     }
 
+    /// Constructor namespace for `any.isinstance` ([`StaticBytecode::AnyIsinstance`]).
     pub struct AnyIsinstance;
     impl AnyIsinstance {
+        /// Construct [`StaticBytecode::AnyIsinstance`] (`any.isinstance`).
         #[inline]
         pub const fn new(a0: Reg, a1: Imm) -> StaticBytecode {
             StaticBytecode::AnyIsinstance(a0, a1)
         }
     }
 
+    /// Constructor namespace for `f32tou32` ([`StaticBytecode::F32tou32`]).
     pub struct F32tou32;
     impl F32tou32 {
+        /// Construct [`StaticBytecode::F32tou32`] (`f32tou32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F32tou32
         }
     }
 
+    /// Constructor namespace for `i64toi32` ([`StaticBytecode::I64toi32`]).
     pub struct I64toi32;
     impl I64toi32 {
+        /// Construct [`StaticBytecode::I64toi32`] (`i64toi32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::I64toi32
         }
     }
 
+    /// Constructor namespace for `xor` ([`StaticBytecode::Xor`]).
     pub struct Xor;
     impl Xor {
+        /// Construct [`StaticBytecode::Xor`] (`xor`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Xor(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.async.await` ([`StaticBytecode::EtsAsyncAwait`]).
     pub struct EtsAsyncAwait;
     impl EtsAsyncAwait {
+        /// Construct [`StaticBytecode::EtsAsyncAwait`] (`ets.async.await`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsAsyncAwait(a0)
         }
     }
 
+    /// Constructor namespace for `f32tou64` ([`StaticBytecode::F32tou64`]).
     pub struct F32tou64;
     impl F32tou64 {
+        /// Construct [`StaticBytecode::F32tou64`] (`f32tou64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F32tou64
         }
     }
 
+    /// Constructor namespace for `u32toi64` ([`StaticBytecode::U32toi64`]).
     pub struct U32toi64;
     impl U32toi64 {
+        /// Construct [`StaticBytecode::U32toi64`] (`u32toi64`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32toi64
         }
     }
 
+    /// Constructor namespace for `shl` ([`StaticBytecode::Shl`]).
     pub struct Shl;
     impl Shl {
+        /// Construct [`StaticBytecode::Shl`] (`shl`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shl(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.async.dispatch` ([`StaticBytecode::EtsAsyncDispatch`]).
     pub struct EtsAsyncDispatch;
     impl EtsAsyncDispatch {
+        /// Construct [`StaticBytecode::EtsAsyncDispatch`] (`ets.async.dispatch`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::EtsAsyncDispatch
         }
     }
 
+    /// Constructor namespace for `f64tof32` ([`StaticBytecode::F64tof32`]).
     pub struct F64tof32;
     impl F64tof32 {
+        /// Construct [`StaticBytecode::F64tof32`] (`f64tof32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::F64tof32
         }
     }
 
+    /// Constructor namespace for `u32toi16` ([`StaticBytecode::U32toi16`]).
     pub struct U32toi16;
     impl U32toi16 {
+        /// Construct [`StaticBytecode::U32toi16`] (`u32toi16`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32toi16
         }
     }
 
+    /// Constructor namespace for `shr` ([`StaticBytecode::Shr`]).
     pub struct Shr;
     impl Shr {
+        /// Construct [`StaticBytecode::Shr`] (`shr`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shr(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.async.unpack` ([`StaticBytecode::EtsAsyncUnpack`]).
     pub struct EtsAsyncUnpack;
     impl EtsAsyncUnpack {
+        /// Construct [`StaticBytecode::EtsAsyncUnpack`] (`ets.async.unpack`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsAsyncUnpack(a0)
         }
     }
 
+    /// Constructor namespace for `fadd2v` ([`StaticBytecode::Fadd2v`]).
     pub struct Fadd2v;
     impl Fadd2v {
+        /// Construct [`StaticBytecode::Fadd2v`] (`fadd2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fadd2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `u32tou16` ([`StaticBytecode::U32tou16`]).
     pub struct U32tou16;
     impl U32tou16 {
+        /// Construct [`StaticBytecode::U32tou16`] (`u32tou16`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32tou16
         }
     }
 
+    /// Constructor namespace for `ashr` ([`StaticBytecode::Ashr`]).
     pub struct Ashr;
     impl Ashr {
+        /// Construct [`StaticBytecode::Ashr`] (`ashr`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Ashr(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.async.resolve` ([`StaticBytecode::EtsAsyncResolve`]).
     pub struct EtsAsyncResolve;
     impl EtsAsyncResolve {
+        /// Construct [`StaticBytecode::EtsAsyncResolve`] (`ets.async.resolve`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsAsyncResolve(a0)
         }
     }
 
+    /// Constructor namespace for `fsub2v` ([`StaticBytecode::Fsub2v`]).
     pub struct Fsub2v;
     impl Fsub2v {
+        /// Construct [`StaticBytecode::Fsub2v`] (`fsub2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fsub2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `u32toi8` ([`StaticBytecode::U32toi8`]).
     pub struct U32toi8;
     impl U32toi8 {
+        /// Construct [`StaticBytecode::U32toi8`] (`u32toi8`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32toi8
         }
     }
 
+    /// Constructor namespace for `and2v` ([`StaticBytecode::And2v`]).
     pub struct And2v;
     impl And2v {
+        /// Construct [`StaticBytecode::And2v`] (`and2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::And2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ets.async.reject` ([`StaticBytecode::EtsAsyncReject`]).
     pub struct EtsAsyncReject;
     impl EtsAsyncReject {
+        /// Construct [`StaticBytecode::EtsAsyncReject`] (`ets.async.reject`).
         #[inline]
         pub const fn new(a0: Reg) -> StaticBytecode {
             StaticBytecode::EtsAsyncReject(a0)
         }
     }
 
+    /// Constructor namespace for `fmul2v` ([`StaticBytecode::Fmul2v`]).
     pub struct Fmul2v;
     impl Fmul2v {
+        /// Construct [`StaticBytecode::Fmul2v`] (`fmul2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fmul2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `u32tou8` ([`StaticBytecode::U32tou8`]).
     pub struct U32tou8;
     impl U32tou8 {
+        /// Construct [`StaticBytecode::U32tou8`] (`u32tou8`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U32tou8
         }
     }
 
+    /// Constructor namespace for `and2v.64` ([`StaticBytecode::And2vWide`]).
     pub struct And2vWide;
     impl And2vWide {
+        /// Construct [`StaticBytecode::And2vWide`] (`and2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::And2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fdiv2v` ([`StaticBytecode::Fdiv2v`]).
     pub struct Fdiv2v;
     impl Fdiv2v {
+        /// Construct [`StaticBytecode::Fdiv2v`] (`fdiv2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fdiv2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `u64toi32` ([`StaticBytecode::U64toi32`]).
     pub struct U64toi32;
     impl U64toi32 {
+        /// Construct [`StaticBytecode::U64toi32`] (`u64toi32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U64toi32
         }
     }
 
+    /// Constructor namespace for `or2v` ([`StaticBytecode::Or2v`]).
     pub struct Or2v;
     impl Or2v {
+        /// Construct [`StaticBytecode::Or2v`] (`or2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Or2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `fmod2v` ([`StaticBytecode::Fmod2v`]).
     pub struct Fmod2v;
     impl Fmod2v {
+        /// Construct [`StaticBytecode::Fmod2v`] (`fmod2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Fmod2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `u64tou32` ([`StaticBytecode::U64tou32`]).
     pub struct U64tou32;
     impl U64tou32 {
+        /// Construct [`StaticBytecode::U64tou32`] (`u64tou32`).
         #[inline]
         pub const fn new() -> StaticBytecode {
             StaticBytecode::U64tou32
         }
     }
 
+    /// Constructor namespace for `or2v.64` ([`StaticBytecode::Or2vWide`]).
     pub struct Or2vWide;
     impl Or2vWide {
+        /// Construct [`StaticBytecode::Or2vWide`] (`or2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Or2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xor2v` ([`StaticBytecode::Xor2v`]).
     pub struct Xor2v;
     impl Xor2v {
+        /// Construct [`StaticBytecode::Xor2v`] (`xor2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Xor2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xor2v.64` ([`StaticBytecode::Xor2vWide`]).
     pub struct Xor2vWide;
     impl Xor2vWide {
+        /// Construct [`StaticBytecode::Xor2vWide`] (`xor2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Xor2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shl2v` ([`StaticBytecode::Shl2v`]).
     pub struct Shl2v;
     impl Shl2v {
+        /// Construct [`StaticBytecode::Shl2v`] (`shl2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shl2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shl2v.64` ([`StaticBytecode::Shl2vWide`]).
     pub struct Shl2vWide;
     impl Shl2vWide {
+        /// Construct [`StaticBytecode::Shl2vWide`] (`shl2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shl2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shr2v` ([`StaticBytecode::Shr2v`]).
     pub struct Shr2v;
     impl Shr2v {
+        /// Construct [`StaticBytecode::Shr2v`] (`shr2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shr2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shr2v.64` ([`StaticBytecode::Shr2vWide`]).
     pub struct Shr2vWide;
     impl Shr2vWide {
+        /// Construct [`StaticBytecode::Shr2vWide`] (`shr2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shr2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ashr2v` ([`StaticBytecode::Ashr2v`]).
     pub struct Ashr2v;
     impl Ashr2v {
+        /// Construct [`StaticBytecode::Ashr2v`] (`ashr2v`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Ashr2v(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ashr2v.64` ([`StaticBytecode::Ashr2vWide`]).
     pub struct Ashr2vWide;
     impl Ashr2vWide {
+        /// Construct [`StaticBytecode::Ashr2vWide`] (`ashr2v.64`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Ashr2vWide(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xoriv` ([`StaticBytecode::Xoriv`]).
     pub struct Xoriv;
     impl Xoriv {
+        /// Construct [`StaticBytecode::Xoriv`] (`xoriv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg, a2: Imm) -> StaticBytecode {
             StaticBytecode::Xoriv(a0, a1, a2)
         }
     }
 
+    /// Constructor namespace for `andv` ([`StaticBytecode::Andv`]).
     pub struct Andv;
     impl Andv {
+        /// Construct [`StaticBytecode::Andv`] (`andv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Andv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `orv` ([`StaticBytecode::Orv`]).
     pub struct Orv;
     impl Orv {
+        /// Construct [`StaticBytecode::Orv`] (`orv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Orv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `xorv` ([`StaticBytecode::Xorv`]).
     pub struct Xorv;
     impl Xorv {
+        /// Construct [`StaticBytecode::Xorv`] (`xorv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Xorv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shlv` ([`StaticBytecode::Shlv`]).
     pub struct Shlv;
     impl Shlv {
+        /// Construct [`StaticBytecode::Shlv`] (`shlv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shlv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `shrv` ([`StaticBytecode::Shrv`]).
     pub struct Shrv;
     impl Shrv {
+        /// Construct [`StaticBytecode::Shrv`] (`shrv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Shrv(a0, a1)
         }
     }
 
+    /// Constructor namespace for `ashrv` ([`StaticBytecode::Ashrv`]).
     pub struct Ashrv;
     impl Ashrv {
+        /// Construct [`StaticBytecode::Ashrv`] (`ashrv`).
         #[inline]
         pub const fn new(a0: Reg, a1: Reg) -> StaticBytecode {
             StaticBytecode::Ashrv(a0, a1)

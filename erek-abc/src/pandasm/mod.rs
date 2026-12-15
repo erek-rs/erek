@@ -1,44 +1,57 @@
-//! Pandasm whole-file text emitter, byte-identical to upstream `ark_disasm`.
+//! Pure Safe Rust `pandasm` (`.pa`) text disassembler and assembler for both
+//! dynamic (`ark_disasm`) and static ArkTS 1.2 (`static_core/ark_disasm`
+//! `.language eTS`) `.abc` files.
 //!
-//! Renders a decoded [`File`] as the complete `.pa` text that the vendored
-//! disassembler produces (`disassembler/disassembler.cpp`, default CLI flags:
-//! no `--verbose`, no `--quiet`/`--skip-string-literals`). The output is raw
-//! bytes, not `String`: upstream prints string contents unescaped, so valid
-//! output is not necessarily UTF-8 (the local/strings corpus fixtures are
-//! not).
+//! # Byte-Identical Dynamic Disassembly ([`emit_file`], [`emit_file_to_writer`])
 //!
-//! Replicated upstream quirks (all verified against
-//! `arkcompiler/arkcompiler_runtime_core-master/disassembler/disassembler.cpp`
-//! and the corpus reference files):
+//! Renders a decoded [`File`] as the exact `.pa` byte stream produced by
+//! upstream `libstdc++`-built `ark_disasm` (`disassembler/disassembler.cpp`,
+//! default CLI flags). The output is `Vec<u8>` rather than `String` because
+//! upstream prints raw MUTF-8 string contents unescaped (which need not be
+//! valid UTF-8 when lone surrogates or `C0 80` NULs appear).
 //!
-//! - Records/functions/literal tables live in `std::map`s keyed by STRINGS:
-//!   emission order is byte-wise lexicographic on the record name / function
-//!   signature / `"{index} 0x{offset}"` literal key (so `"10 0x…"` sorts
-//!   before `"2 0x…"`).
-//! - Duplicate record names / function signatures: first insertion wins, but
-//!   a duplicate-signature method still runs instruction processing (its
-//!   string operands land in the STRING section) before being dropped.
-//! - Integer immediates print as `0x` + lowercase hex of the value
-//!   reinterpreted as UNSIGNED 64-bit (C++ iostream hex of a signed
-//!   negative); float immediates print `std::scientific` precision 6.
-//! - Literal-array `f64` values and `f64` field/annotation values print with
-//!   the iostream default (`%g`, 6 significant digits).
-//! - Jump/try/catch labels share one table keyed by instruction index
-//!   (first name wins); try/catch labels are allocated BEFORE jump labels,
-//!   so `jump_label_N` numbering starts at the try/catch label count.
-//! - A try region ending exactly at the end of the code produces a label
-//!   bound past the last instruction, printed as a bare `:` line (upstream
-//!   `AddLabels` `LabelIns("")` quirk).
-//! - 13.x/24.x literal-array indexes are assigned in `std::unordered_set`
-//!   iteration order (libstdc++); `sim` reproduces that container's
-//!   insert/rehash/erase semantics bit-exactly.
+//! Upstream invariants replicated bit-for-bit:
 //!
-//! The emitter never panics on any [`File`] model: unresolvable entities
-//! render as deterministic `!invalid:…` placeholders. (Corpus-driven tests
-//! panic on mismatch by design — that is the gate's job, not the emitter's.)
+//! - **Lexicographic `std::map<std::string, ...>` Ordering**: records,
+//!   functions, and literal tables sort byte-wise by mangled record name,
+//!   function signature, and `"{index} 0x{offset}"` literal key (so
+//!   `"10 0x…"` precedes `"2 0x…"`), with raw MUTF-8 descriptor ordering.
+//! - **Duplicate Record / Signature Semantics**: first insertion wins, while
+//!   duplicate-signature methods still scan their instructions so their string
+//!   operands populate `# STRINGS` before the duplicate body is dropped.
+//! - **`sim::U32Set` GCC `libstdc++` `__prime_list` Simulation**: on
+//!   `13.0.1.0+` / `24.0.0.0` (where the header literal-array table is absent),
+//!   upstream assigns literal-array indices in `std::unordered_set<uint32_t>`
+//!   iteration order; `sim::U32Set` reproduces GCC `libstdc++`'s exact
+//!   `__prime_list` bucket counts, modulo hashing, and insert/rehash/erase
+//!   linked-list order through `u32::MAX`.
+//! - **Numeric, Label & Field Formatting**: integer immediates format as `0x` +
+//!   lowercase unsigned 64-bit hex; instruction float immediates format in
+//!   `std::scientific` precision `6`; literal/field/annotation `f64` values use
+//!   `%g` (6 significant digits); array-ranked `.record` fields preserve
+//!   upstream default printing; try/catch labels allocate before jump labels
+//!   (with past-end try ranges emitting upstream's bare `:` trailing label);
+//!   and unresolvable forensic entities render deterministic `!invalid:…`
+//!   placeholders instead of panicking.
 //!
-//! The inverse direction — whole-file pandasm text back to a [`File`]
-//! model, the `erek asm` foundation — lives in `parse` ([`parse_file`]).
+//! # Static ArkTS 1.2 Disassembly & `O(N)` Assembly ([`parse_file`], [`parse_file_with_version`])
+//!
+//! - **Dynamic & Static `.pa` Assembly**: [`parse_file`] and
+//!   [`parse_file_with_version`] scan `.pa` text in `O(N)` time into an owned
+//!   [`File`] ready for [`crate::encode`]. Versionless [`parse_file`] defaults
+//!   to [`DEFAULT_VERSION`] (`24.0.0.0`) for dynamic `.language ECMAScript` /
+//!   `JavaScript` / `TypeScript` / `ArkTS` files and auto-selects `0.1.0.7`
+//!   when `.language eTS` is declared (`0.0.0.6` and `0.1.0.7` are accepted via
+//!   [`parse_file_with_version`]).
+//! - **Static `.language eTS` Constructs**: supports homogeneous typed and
+//!   heterogeneous tagged `.array` blocks, `.record` declarations with
+//!   iterative `{U...}` canonical union and `T[]` array descriptor mangling,
+//!   `ets.annotation.*` class/method/field/parameter attributes (including
+//!   untyped empty `{}` `'H'` arrays), `.function` frames (`_ctor_` /
+//!   `_cctor_`, `<static>` call modifiers, `<native>` async wrapper pairing),
+//!   all `308` [`crate::isa::StaticBytecode`] mnemonics, `id_shift`
+//!   `Proto`-guided call argument trimming on emit and `v0` register padding on
+//!   parse, and `.catch` / `.catchall` blocks.
 
 #![forbid(unsafe_code)]
 
@@ -645,8 +658,8 @@ struct Emitter<'f> {
     next_synth_string_off: u32,
     /// `_ESModuleRecord`-style u32 field values (module blob offsets).
     module_literals: HashSet<u32>,
-    /// Dense `(owner_desc, class, method)` table indexed by [`MethodIdx`].
-    methods: Vec<(StringId, &'f Class, &'f Method)>,
+    /// Dense [`MethodEntry`] table indexed by [`MethodIdx`].
+    methods: Vec<crate::model::MethodEntry<'f>>,
     /// Dense `LiteralArrayIdx → effective u32 offset` (`source_offset` when
     /// present, otherwise a deterministic synthetic offset).
     literal_offsets: Vec<u32>,
@@ -724,8 +737,10 @@ impl<'f> Emitter<'f> {
     /// Signature text for a method reference (`GetMethodSignature`): full
     /// name + `:(` + param types + `)`.
     fn method_signature_by_idx(&self, idx: MethodIdx) -> Vec<u8> {
-        if let Some(&(desc, class, m)) = self.methods.get(idx.index()) {
-            return self.build_fn_header(desc, class, m).signature();
+        if let Some(&entry) = self.methods.get(idx.index()) {
+            return self
+                .build_fn_header(entry.class_descriptor, entry.class, entry.method)
+                .signature();
         }
         format!("!invalid:method:{:#x}:()", idx.0).into_bytes()
     }
@@ -1290,7 +1305,7 @@ impl<'f> Emitter<'f> {
         out.extend_from_slice(tag);
         out.push(b':');
         match self.methods.get(idx.index()) {
-            Some(&(_, _, m)) => out.extend_from_slice(&self.str_bytes(m.name)),
+            Some(&entry) => out.extend_from_slice(&self.str_bytes(entry.method.name)),
             None => {
                 let _ = write!(out, "!invalid:method:{:#x}", idx.0);
             }
@@ -1489,12 +1504,12 @@ impl<'f> Emitter<'f> {
                 let Some(offset) = self.field_u32_offset(field) else {
                     continue;
                 };
-                if name == crate::MODULE_REQUEST_PHASE_FIELD {
+                if name == crate::model::MODULE_REQUEST_PHASE_FIELD {
                     continue; // phase blobs: excluded from the listing
                 }
-                if name != crate::TYPE_SUMMARY_OFFSET_FIELD
+                if name != crate::model::TYPE_SUMMARY_OFFSET_FIELD
                     && !is_scope_record
-                    && name != crate::SCOPE_NAMES_FIELD
+                    && name != crate::model::SCOPE_NAMES_FIELD
                 {
                     self.module_literals.insert(offset);
                 }
@@ -1578,10 +1593,11 @@ impl<'f> Emitter<'f> {
             .values()
             .flat_map(|c| {
                 let c_is_scope = self.file.strings.resolve(c.descriptor)
-                    == Some(crate::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+                    == Some(crate::model::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
                 c.fields.iter().filter_map(move |f| {
                     let is_scope_field = c_is_scope
-                        || self.file.strings.resolve(f.name) == Some(crate::SCOPE_NAMES_FIELD);
+                        || self.file.strings.resolve(f.name)
+                            == Some(crate::model::SCOPE_NAMES_FIELD);
                     match (&f.initial_value, is_scope_field) {
                         (Some(FieldValue::LiteralArrayRef { index, .. }), true) => {
                             Some(index.index())
@@ -1640,8 +1656,8 @@ impl<'f> Emitter<'f> {
                 }
                 let name = self.file.strings.resolve(field.name).unwrap_or("");
                 if !(class_matches
-                    || name == crate::SCOPE_NAMES_FIELD
-                    || name == crate::MODULE_RECORD_IDX_FIELD)
+                    || name == crate::model::SCOPE_NAMES_FIELD
+                    || name == crate::model::MODULE_RECORD_IDX_FIELD)
                 {
                     continue;
                 }

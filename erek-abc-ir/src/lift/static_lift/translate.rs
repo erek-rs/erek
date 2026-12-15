@@ -21,9 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 
 use erek_abc::isa::{EntityId, Label, Reg, StaticBytecode, StaticEntityKind};
-use erek_abc::{
-    File, Method, MethodBody, MethodCode, StaticEntityRef, StaticMethodEntities, StringId,
-};
+use erek_abc::model::StaticMethodEntities;
+use erek_abc::{File, Method, MethodBody, MethodCode, StaticEntityRef, StringId};
 use erek_ir::op::{
     CallKind, CmpOp, EtsAsyncKind, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
     StaticScalarTy, StaticUnOp,

@@ -479,7 +479,7 @@ impl Parser {
             None => None,
             Some(text) => {
                 let name_str = lossy(&pf.name);
-                if name_str == crate::JSON_FILE_CONTENT_FIELD && field_type == Type::U32 {
+                if name_str == crate::model::JSON_FILE_CONTENT_FIELD && field_type == Type::U32 {
                     // Upstream ark_disasm prints `u32 jsonFileContent = 0x…`
                     // as a raw u32 scalar without emitting the target string
                     // into `# STRINGS`; assembling the raw offset would dangle
@@ -500,7 +500,7 @@ impl Parser {
                         message: format!("field value `{text}` does not parse as hex"),
                     })
                 };
-                if name_str == crate::TYPE_SUMMARY_OFFSET_FIELD && field_type == Type::U32 {
+                if name_str == crate::model::TYPE_SUMMARY_OFFSET_FIELD && field_type == Type::U32 {
                     let off = parse_hex_u32(text)?;
                     Some(if off == 0 {
                         FieldValue::I32(0)
@@ -510,7 +510,9 @@ impl Parser {
                             source_offset: Some(off),
                         }
                     })
-                } else if name_str == crate::MODULE_REQUEST_PHASE_FIELD && field_type == Type::U32 {
+                } else if name_str == crate::model::MODULE_REQUEST_PHASE_FIELD
+                    && field_type == Type::U32
+                {
                     let off = parse_hex_u32(text)?;
                     // In `--merge-abc`, pair with the sibling `moduleRecordIdx`
                     // on the same record first; fall back to the file's first
@@ -518,7 +520,7 @@ impl Parser {
                     let sibling_module = rec
                         .fields
                         .iter()
-                        .find(|f| f.name == crate::MODULE_RECORD_IDX_FIELD.as_bytes())
+                        .find(|f| f.name == crate::model::MODULE_RECORD_IDX_FIELD.as_bytes())
                         .and_then(|f| f.value.as_deref())
                         .and_then(|v| parse_hex_u32(v).ok())
                         .and_then(|mod_off| self.modules.get(&mod_off));
@@ -531,8 +533,8 @@ impl Parser {
                             .map(|m| vec![0u8; m.requests.len()])
                             .unwrap_or_default(),
                     }))
-                } else if (descriptor == crate::ES_MODULE_RECORD_DESCRIPTOR
-                    || name_str == crate::MODULE_RECORD_IDX_FIELD)
+                } else if (descriptor == crate::model::ES_MODULE_RECORD_DESCRIPTOR
+                    || name_str == crate::model::MODULE_RECORD_IDX_FIELD)
                     && field_type == Type::U32
                 {
                     let off = parse_hex_u32(text)?;
@@ -552,8 +554,8 @@ impl Parser {
                         }
                     };
                     Some(FieldValue::ModuleData(md))
-                } else if (descriptor == crate::ES_SCOPE_NAMES_RECORD_DESCRIPTOR
-                    || name_str == crate::SCOPE_NAMES_FIELD)
+                } else if (descriptor == crate::model::ES_SCOPE_NAMES_RECORD_DESCRIPTOR
+                    || name_str == crate::model::SCOPE_NAMES_FIELD)
                     && field_type == Type::U32
                 {
                     let off = parse_hex_u32(text)?;

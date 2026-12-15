@@ -3,9 +3,11 @@
 //! container writer (`Builder`) and re-encoder (`encode_with_options`).
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, Builder, CatchBlock,
-    CatchBlockDef, ClassHandle, EncodeOptions, SourceLang, TryBlock, Type, Version, decode,
-    encode_with_options, validate_checksum,
+    AccessFlags, Builder, CatchBlock, EncodeOptions, SourceLang, TryBlock, Type, Version,
+    builder::{
+        AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef, ClassHandle,
+    },
+    decode, encode_with_options, validate_checksum,
 };
 
 #[test]

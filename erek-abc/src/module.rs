@@ -10,25 +10,41 @@ use crate::literal::LiteralValue;
 /// (vendor `module_data_accessor.h`); the raw tag never crosses into Rust.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModuleRecord {
+    /// Named import (`import { import_name as local_name } from "..."`).
     RegularImport {
+        /// Local binding name inside this module.
         local_name: crate::StringId,
+        /// Exported symbol name in the target module (`"default"` for default imports).
         import_name: crate::StringId,
+        /// 0-based index into [`ModuleData::requests`].
         module_request_idx: u32,
     },
+    /// Namespace import (`import * as local_name from "..."`).
     NamespaceImport {
+        /// Local namespace binding name inside this module.
         local_name: crate::StringId,
+        /// 0-based index into [`ModuleData::requests`].
         module_request_idx: u32,
     },
+    /// Local export (`export { local_name as export_name }`).
     LocalExport {
+        /// Local symbol name defined in this module.
         local_name: crate::StringId,
+        /// Publicly exported symbol name (`"default"` for default exports).
         export_name: crate::StringId,
     },
+    /// Re-export from another module (`export { import_name as export_name } from "..."`).
     IndirectExport {
+        /// Publicly re-exported symbol name.
         export_name: crate::StringId,
+        /// Imported symbol name in the upstream module.
         import_name: crate::StringId,
+        /// 0-based index into [`ModuleData::requests`].
         module_request_idx: u32,
     },
+    /// Wildcard re-export (`export * from "..."`).
     StarExport {
+        /// 0-based index into [`ModuleData::requests`].
         module_request_idx: u32,
     },
 }

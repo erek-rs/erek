@@ -19,8 +19,9 @@
 //!
 //! Registered in `main.rs` as `mod readonly_globals;`.
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 
@@ -34,7 +35,10 @@ fn build_prop_temp(prop: &str) -> erek_ir::Module {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // acc = Number
         Bytecode::Sta(Reg(0)),                            // v0 = Number
         Bytecode::Lda(Reg(0)),
@@ -66,7 +70,10 @@ fn build_global_temp(name: &str) -> erek_ir::Module {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // acc = <global>
         Bytecode::Sta(Reg(0)),                            // v0 = the temp
         Bytecode::Lda(Reg(0)),

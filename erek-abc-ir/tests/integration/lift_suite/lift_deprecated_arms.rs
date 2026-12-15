@@ -16,8 +16,10 @@
 //! (lift_alloc_array_buffer.rs), and
 //! deprecated.defineclasswithbuffer (lift_deprecated_defineclasswithbuffer.rs).
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::model::{ModuleData, ModuleRecord};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_ir::{CallKind, Const, Op, SuperKey, UnOp, ValueDef, ValueId};
 
@@ -32,7 +34,7 @@ fn build(bytecodes: &[Bytecode], num_vregs: u32) -> erek_abc::File {
     b.set_api(9, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, num_vregs, 0);
     decode(&b.finalize().unwrap()).unwrap()
 }
@@ -49,7 +51,10 @@ fn build_with_string(
     b.set_api(9, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(bytecodes).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(bytecodes).unwrap();
     let m = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, num_vregs, 0);
     let sh = b.add_string(s);
     b.relocate_code_id(m, offsets[insn], 0, CodeEntity::String(sh))
@@ -937,29 +942,29 @@ fn deprecated_ldmodulevar_polarity_and_es_module_slot_resolution() {
             field_type: Type::U32,
             access_flags: AccessFlags::STATIC,
             is_external: false,
-            initial_value: Some(erek_abc::FieldValue::ModuleData(erek_abc::ModuleData {
+            initial_value: Some(erek_abc::FieldValue::ModuleData(ModuleData {
                 source_offset: 0,
                 requests: vec![req0, req1],
                 records: vec![
-                    erek_abc::ModuleRecord::NamespaceImport {
+                    ModuleRecord::NamespaceImport {
                         local_name: ns_local,
                         module_request_idx: 1,
                     },
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp0,
                         import_name: imp0,
                         module_request_idx: 0,
                     },
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp1,
                         import_name: imp1,
                         module_request_idx: 1,
                     },
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: exp0,
                         export_name: exp0,
                     },
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: exp1_local,
                         export_name: exp1_pub,
                     },
@@ -1120,68 +1125,68 @@ fn deprecated_module_var_slot_index_priority_and_deduplication() {
             field_type: Type::U32,
             access_flags: AccessFlags::STATIC,
             is_external: false,
-            initial_value: Some(erek_abc::FieldValue::ModuleData(erek_abc::ModuleData {
+            initial_value: Some(erek_abc::FieldValue::ModuleData(ModuleData {
                 source_offset: 0,
                 requests: vec![req0, collide_ns],
                 records: vec![
                     // Namespace imports interleaved with Regular imports:
-                    erek_abc::ModuleRecord::NamespaceImport {
+                    ModuleRecord::NamespaceImport {
                         local_name: collide_ns,
                         module_request_idx: 0,
                     },
                     // Regular slot 0:
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp_loc0,
                         import_name: collide_ext,
                         module_request_idx: 0,
                     },
-                    erek_abc::ModuleRecord::NamespaceImport {
+                    ModuleRecord::NamespaceImport {
                         local_name: ns_alias,
                         module_request_idx: 0,
                     },
                     // Regular slot 1:
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: collide_ext,
                         import_name: imp_other,
                         module_request_idx: 1,
                     },
                     // Regular slot 2:
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp_loc2,
                         import_name: dup_imp,
                         module_request_idx: 0,
                     },
                     // Regular slot 3:
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp_loc3,
                         import_name: dup_imp,
                         module_request_idx: 1,
                     },
                     // Local exports:
                     // Distinct local 0 (`expA`) exported under `collideLoc` AND `dupPub`:
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: exp_a,
                         export_name: collide_loc,
                     },
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: exp_a,
                         export_name: dup_pub,
                     },
                     // Indirect + Star exports must not perturb local slots:
-                    erek_abc::ModuleRecord::IndirectExport {
+                    ModuleRecord::IndirectExport {
                         export_name: imp_other,
                         import_name: imp_other,
                         module_request_idx: 0,
                     },
-                    erek_abc::ModuleRecord::StarExport {
+                    ModuleRecord::StarExport {
                         module_request_idx: 1,
                     },
                     // Distinct local 1 (`collideLoc`, NOT slot 2!) exported under `expOtherPub` AND `dupPub`:
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: collide_loc,
                         export_name: exp_other_pub,
                     },
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: collide_loc,
                         export_name: dup_pub,
                     },
@@ -1381,11 +1386,12 @@ fn deprecated_createobjecthavingmethod_lifts_to_alloc_object() {
     b.set_api(9, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[
+    let code = encode_bytecodes(&[
         Bytecode::DeprecatedCreateobjecthavingmethod(Imm(0)),
         Bytecode::Return,
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let la = b.add_literal_array("lit");
     let s = b.add_string("m");

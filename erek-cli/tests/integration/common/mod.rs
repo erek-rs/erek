@@ -131,7 +131,9 @@ pub fn tiny_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Return]).unwrap();
+    let code = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Return])
+        .unwrap()
+        .code;
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 0);
     b.deduplicate();
     b.finalize().expect("tiny_abc must finalize")
@@ -140,8 +142,9 @@ pub fn tiny_abc() -> Vec<u8> {
 /// Minimal valid `0.1.0.7` static (`static_core` / ArkTS 1.2) `.abc`:
 /// one defined class `LETSGLOBAL;` with one static method `main(): void { return.void; }`.
 pub fn tiny_static_abc() -> Vec<u8> {
+    use erek_abc::StaticAbcBuilder;
+    use erek_abc::isa::StaticBytecode;
     use erek_abc::static_builder::StaticType;
-    use erek_abc::{StaticAbcBuilder, StaticBytecode};
 
     let mut b = StaticAbcBuilder::new();
     let cls = b.add_class("LETSGLOBAL;", AccessFlags::PUBLIC);
@@ -169,11 +172,12 @@ pub fn lift_fail_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc::isa::encode(&[
+    let code = erek_abc::isa::encode(&[
         Bytecode::Jeqnull(Label(0)), // 0: unsupported fused compare-branch
         Bytecode::Returnundefined,   // 1
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 1, 0);
     b.deduplicate();
     b.finalize().expect("lift_fail_abc must finalize")
@@ -188,14 +192,15 @@ pub fn foldable_abc() -> Vec<u8> {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = erek_abc::isa::encode(&[
+    let code = erek_abc::isa::encode(&[
         Bytecode::Ldai(Imm(1)),         // 0: acc = 1
         Bytecode::Sta(Reg(0)),          // 1: v0 = 1
         Bytecode::Ldai(Imm(2)),         // 2: acc = 2
         Bytecode::Add2(Imm(0), Reg(0)), // 3: acc = 2 + v0
         Bytecode::Return,               // 4: return acc
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 4, 3);
     b.deduplicate();
     b.finalize().expect("foldable_abc must finalize")
@@ -219,8 +224,9 @@ pub const OBFUSCATED_NAME_CACHE_JSON: &str = r##"{
 /// Synthetic obfuscated `--merge-abc` fixture (`L&com.example.app/entry/ets/a/b&;`)
 /// containing `g1(obj) { obj.a = TAINT; print(obj); }` invoked from `func_main_0() { g1(BOX); }`.
 pub fn obfuscated_abc() -> Vec<u8> {
-    use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
-    use erek_abc::{CodeEntity, SourceLang};
+    use erek_abc::SourceLang;
+    use erek_abc::builder::CodeEntity;
+    use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg};
 
     let mut b = Builder::new();
     b.set_api(12, "");
@@ -230,7 +236,10 @@ pub fn obfuscated_abc() -> Vec<u8> {
     let placeholder = EntityId(u16::MAX as u32);
 
     // `num_vregs = 2, num_args = 4`: `Reg(5)` is formal parameter 0 (`obj`).
-    let (g1_code, g1_off) = erek_abc::isa::encode(&[
+    let EncodedCode {
+        code: g1_code,
+        inst_offsets: g1_off,
+    } = erek_abc::isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = TAINT
         Bytecode::Stobjbyname(Imm(1), placeholder, Reg(5)), // 1: obj.a = acc
         Bytecode::Tryldglobalbyname(Imm(2), placeholder), // 2: acc = print
@@ -249,7 +258,10 @@ pub fn obfuscated_abc() -> Vec<u8> {
     b.relocate_code_id(g1, g1_off[2], 0, CodeEntity::String(s_print))
         .unwrap();
 
-    let (main_code, main_off) = erek_abc::isa::encode(&[
+    let EncodedCode {
+        code: main_code,
+        inst_offsets: main_off,
+    } = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(1)), // 0: acc = g1
         Bytecode::Sta(Reg(0)),                             // 1: v0 = g1
         Bytecode::Tryldglobalbyname(Imm(1), placeholder),  // 2: acc = BOX

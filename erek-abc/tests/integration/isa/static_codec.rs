@@ -131,7 +131,10 @@ fn roundtrip_across_all_seven_static_opcode_groups_and_narrowest_widths() {
     );
     assert!(StaticBytecode::EtsAsyncAwait(Reg(0)).has_flag(StaticBytecodeFlags::SUSPEND));
 
-    let (bytes, offsets) = encode_static(&program).expect("encode_static");
+    let erek_abc::isa::EncodedCode {
+        code: bytes,
+        inst_offsets: offsets,
+    } = encode_static(&program).expect("encode_static");
     assert_eq!(offsets.len(), program.len());
     // Check narrowest format widths on leading `mov` instructions:
     // `nop` (1B) -> `mov v1,v2` (2B) -> `mov v20,v30` (3B) -> `mov v300,v400` (5B).
@@ -187,7 +190,10 @@ fn id_shift_operand_order_and_static_entity_relocation_across_all_five_domains()
         ]
     );
 
-    let (mut bytes, offsets) = encode_static(&program).expect("encode_static");
+    let erek_abc::isa::EncodedCode {
+        code: mut bytes,
+        inst_offsets: offsets,
+    } = encode_static(&program).expect("encode_static");
 
     // Patch all 5 static entity domains in place using `relocate_static_entity_id`:
     // 1) MethodId (`u16` on `call.short`),
@@ -277,7 +283,10 @@ fn fenwick_branch_relaxation_across_imm8_imm16_imm32_and_far_conditional_trampol
     program.push(StaticBytecode::Jmp(Label(2)));
     program.push(StaticBytecode::Jlt(Reg(2), Label(0))); // final insn -> needs trailing `nop`!
 
-    let (bytes, offsets) = encode_static(&program).expect("encode_static >40 KiB");
+    let erek_abc::isa::EncodedCode {
+        code: bytes,
+        inst_offsets: offsets,
+    } = encode_static(&program).expect("encode_static >40 KiB");
     assert!(bytes.len() > 42_500);
     // Final byte must be `STATIC_NOP_OPCODE` synthesized for the terminal trampoline!
     assert_eq!(bytes.last().copied(), Some(STATIC_NOP_OPCODE));

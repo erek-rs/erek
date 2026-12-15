@@ -13,10 +13,15 @@ use erek_abc::static_builder::{
     StaticMethodHandleTarget, StaticTryDef, StaticType, StaticTypedArray,
 };
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Dialect, EncodeOptions, EntityId,
-    Error, FieldValue, FileType, Imm, LiteralArrayIdx, LiteralValue, Reg, SourceLang,
-    StaticBytecode, Type, Version, decode, decode_lazy, encode, encode_with_options,
-    inspect_export_metadata, inspect_exported_classes, inspect_summary, validate_checksum,
+    AccessFlags, Dialect, EncodeOptions, Error, FieldValue, FileType, LiteralArrayIdx,
+    LiteralValue, SourceLang, Type, Version, decode, decode_lazy, encode, encode_with_options,
+    inspect_summary,
+    isa::{EntityId, Imm, Reg, StaticBytecode},
+    model::{
+        Annotation, AnnotationElem, AnnotationValue, inspect_export_metadata,
+        inspect_exported_classes,
+    },
+    validate_checksum,
 };
 
 fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
@@ -1970,8 +1975,11 @@ fn ets_native_async_wrapper_recovers_arkruntime_async_annotation() {
             ..
         } => {
             assert_eq!(dec.strings.resolve(*name), Some("%%async-fetch"));
-            let (owner_sid, _, resolved_m) =
-                dec.method_by_idx(*target_midx).expect("resolve MethodIdx");
+            let erek_abc::MethodEntry {
+                class_descriptor: owner_sid,
+                method: resolved_m,
+                ..
+            } = dec.method_by_idx(*target_midx).expect("resolve MethodIdx");
             assert_eq!(owner_sid, ets_sid);
             assert_eq!(dec.strings.resolve(resolved_m.name), Some("%%async-fetch"));
         }
@@ -2002,8 +2010,11 @@ fn ets_native_async_wrapper_recovers_arkruntime_async_annotation() {
             ..
         } => {
             assert_eq!(dec.strings.resolve(*name), Some("%%async-step"));
-            let (owner_sid, _, resolved_m) =
-                dec.method_by_idx(*target_midx).expect("resolve MethodIdx");
+            let erek_abc::MethodEntry {
+                class_descriptor: owner_sid,
+                method: resolved_m,
+                ..
+            } = dec.method_by_idx(*target_midx).expect("resolve MethodIdx");
             assert_eq!(owner_sid, worker_sid);
             assert_eq!(dec.strings.resolve(resolved_m.name), Some("%%async-step"));
         }
@@ -3015,7 +3026,10 @@ fn static_pandasm_type_directed_record_and_enum_arrays_preserve_literal_variants
 
 #[test]
 fn static_encode_unindexed_field_annotations_disambiguate_by_owner_and_staticness() {
-    use erek_abc::{FieldIdx, MethodHandleType, ResolvedMethodHandle};
+    use erek_abc::{
+        FieldIdx,
+        model::{MethodHandleType, ResolvedMethodHandle},
+    };
 
     let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
     let ann_cls = b.add_class(

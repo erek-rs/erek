@@ -6,8 +6,10 @@
 
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm};
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, AnnotationValue, Builder, CodeEntity,
-    SourceLang, Type, Version, decode,
+    AccessFlags, Builder, SourceLang, Type, Version,
+    builder::{AnnotationElemDefEx, AnnotationElemValue, CodeEntity},
+    decode,
+    model::AnnotationValue,
 };
 
 /// File::Header layout (unchanged since 3.1): magic(8) checksum(4)
@@ -105,7 +107,10 @@ fn build_with_foreign_method_operand() -> Vec<u8> {
     ];
     // Legroom for the longer legacy stream rewrite below.
     insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (code, offsets) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let caller = b.class_add_method(cls, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
     b.method_set_source_lang(caller, SourceLang::EcmaScript);
     b.relocate_code_id(caller, offsets[0], 0, CodeEntity::Method(foreign))

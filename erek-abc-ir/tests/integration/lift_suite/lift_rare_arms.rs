@@ -19,8 +19,9 @@
 //! semantics, the vendor interpreters FATAL/NOP-skip the family, and
 //! no producer emits it.
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::{LiftError, lift_file};
 use erek_ir::{CallKind, Const, Op, ValueDef, ValueId};
 
@@ -34,7 +35,7 @@ fn build(bytecodes: &[Bytecode], num_vregs: u32) -> erek_abc::File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, num_vregs, 0);
     decode(&b.finalize().unwrap()).unwrap()
 }
@@ -112,7 +113,10 @@ fn createregexpwithliteral_lifts_to_alloc_regexp() {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Createregexpwithliteral(Imm(0), PLACEHOLDER, Imm(5)),
         Bytecode::Return,
     ])

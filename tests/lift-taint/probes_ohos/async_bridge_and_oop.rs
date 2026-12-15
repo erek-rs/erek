@@ -507,13 +507,14 @@ fn probe_ohos_08_real_bytecode_multi_abc_cross_container_taint() {
         b.field_set_value_literalarray(es_field, mod_la).unwrap();
 
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = erek_abc::isa::encode(&[
+        let code = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)), // acc = getOAID
             Bytecode::Callarg0(Imm(0)),            // acc = getOAID()
             Bytecode::Stmodulevar(Imm(0)),         // slot 0 = oaidVal
             Bytecode::Returnundefined,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 2, 3);
         b.deduplicate();
         b.finalize().expect("hsp finalize")
@@ -553,7 +554,10 @@ fn probe_ohos_08_real_bytecode_multi_abc_cross_container_taint() {
         b.field_set_value_literalarray(es_field, mod_la).unwrap();
 
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, offsets) = erek_abc::isa::encode(&[
+        let erek_abc::isa::EncodedCode {
+            code,
+            inst_offsets: offsets,
+        } = erek_abc::isa::encode(&[
             Bytecode::Ldexternalmodulevar(Imm(0)),      // 0: acc = oaidVal
             Bytecode::Sta(Reg(0)),                      // 1: v0 = oaidVal
             Bytecode::Ldexternalmodulevar(Imm(1)),      // 2: acc = hilog

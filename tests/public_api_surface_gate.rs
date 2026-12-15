@@ -51,8 +51,15 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
         name: "erek-abc",
         publishable_lib: true,
         neutral_root: true,
-        approved_pub_mods: &["isa", "pandasm", "static_builder", "string_pool"],
-        exact_root_exports: 78,
+        approved_pub_mods: &[
+            "builder",
+            "isa",
+            "model",
+            "pandasm",
+            "static_builder",
+            "string_pool",
+        ],
+        exact_root_exports: 51,
     },
     CrateSurfaceSpec {
         name: "erek-hbc",
@@ -237,10 +244,10 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
 
 /// Self-cleaning Wave 1 target: publishable library crates not yet declaring
 /// `#![deny(missing_docs)]`.
-const LEGACY_MISSING_DOCS_ALLOWLIST: &[&str] = &["erek-abc"];
+const LEGACY_MISSING_DOCS_ALLOWLIST: &[&str] = &[];
 
 /// Self-cleaning Wave 1 target: expanded root glob re-export paths (`pub use ...::*;`).
-const LEGACY_ROOT_GLOB_ALLOWLIST: &[(&str, &str)] = &[("erek-abc", "model::*")];
+const LEGACY_ROOT_GLOB_ALLOWLIST: &[(&str, &str)] = &[];
 
 /// Self-cleaning Wave 5A target: expanded platform-model symbol paths re-exported
 /// directly into a neutral crate's root namespace.
@@ -254,10 +261,6 @@ const LEGACY_NEUTRAL_ROOT_MODEL_REEXPORTS: &[(&str, &str)] = &[
 /// `>= 3`-element tuple or a `bool`-carrying tuple `(..., bool ...)`, keyed by
 /// `(relative_file_path, scope_qualified_fn_name)` (`#148`).
 const LEGACY_TUPLE_RETURN_LEDGER: &[(&str, &str)] = &[
-    ("erek-abc/src/file.rs", "RawAnnotation::element"),
-    ("erek-abc/src/model.rs", "File::field_by_idx"),
-    ("erek-abc/src/model.rs", "File::method_by_idx"),
-    ("erek-abc/src/model.rs", "File::method_table"),
     (
         "erek-analysis/src/callgraph/reactive.rs",
         "ReactiveModelIndex::view_lifecycle_methods_of",

@@ -15,8 +15,9 @@
 //! corpus — es2abc reads the this slot directly — so every gate was
 //! blind).
 
+use erek_abc::builder::AnnotationElemDef;
 use erek_abc::isa::{Bytecode, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, AnnotationElemDef, Builder, Type, decode};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_ir::{Op, ValueDef};
 
@@ -27,7 +28,7 @@ fn build_file(bytecodes: &[Bytecode], num_args: u32) -> erek_abc::File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, num_args);
     decode(&b.finalize().unwrap()).unwrap()
 }
@@ -39,7 +40,7 @@ fn build_annotated(bytecodes: &[Bytecode], num_args: u32, call_type: u32) -> ere
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _offsets) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     let m = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, num_args);
     let ann_cls = b.add_class("L_ESCallTypeAnnotation;");
     let elem = b.add_string("callType");

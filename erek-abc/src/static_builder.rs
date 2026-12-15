@@ -1,10 +1,38 @@
 //! Programmatic Safe Rust static `.abc` (`static_core` / ArkTS 1.2) container
-//! builder for hermetic L1 test synthesis (`#69`).
+//! writer ([`StaticAbcBuilder`]).
 //!
 //! [`StaticAbcBuilder`] constructs valid, Adler-32-checksummed `0.1.0.7`
 //! (`72B` header, default), `0.0.0.6` (`72B` header), and `0.0.0.5` (`64B`
-//! header) static `.abc` byte buffers without external toolchains or binary
-//! test fixtures.
+//! header) static `.abc` byte buffers in 100% pure Safe Rust, powering both
+//! hermetic L1 fixture synthesis and [`crate::encode`] on
+//! [`crate::Dialect::Static`] models.
+//!
+//! # `static_core/libarkfile` Layout & Ordering Invariants
+//!
+//! - **`CompareMUtf8ToMUtf8` Binary-Search Tables**: sorts top-level
+//!   `header.class_idx` and `export_table` class descriptors by upstream
+//!   `CompareMUtf8ToMUtf8` so `libarkfile::File::GetClassId` and runtime export
+//!   lookups succeed, while allowing `RegionHeader`-only external classes to be
+//!   omitted from `header.class_idx` (`in_header_class_idx = false`).
+//! - **`MethodCompByName` Inline Method Ordering**: sorts defined inline
+//!   `ClassItem::methods` by `(utf16_len, mutf8_bytes)` without perturbing
+//!   caller-held [`StaticMethodId`] / `RegionHeader::method_idx` slots.
+//! - **`0.0.0.6` vs. `0.1.0.7` Export Table & 1-Byte-Aligned Metadata**: emits
+//!   `N × 4B` entry-count export tables on `0.0.0.6`, and byte-sized
+//!   `[has_metadata: u32, ...]` export tables on `0.1.0.7` (supporting unpadded
+//!   1-byte-aligned `export_metadata` blobs where `literalarray_idx_off`,
+//!   `index_section_off`, and `lnp_idx_off` follow immediately without 4-byte
+//!   padding when `meta_len % 4 != 0`).
+//! - **Multi-Region `IndexSection` Partitioning (`MAX_INDEX_16 = 65,534`)**:
+//!   automatically splits classes across multiple `ClassItem`-bounded `40`-byte
+//!   `IndexHeader` regions whenever `class_idx`, `method_idx`, `field_idx`, or
+//!   `proto_idx` exceeds `65,534` `u16` entries, relocating per-method static
+//!   bytecode operands via [`crate::isa::relocate_static_entity_id`].
+//! - **Full Static Wire Fidelity**: encodes swapped static `TypeId` (`TAGGED =
+//!   0x0d`, `REFERENCE = 0x0e`), `SourceLanguage::ETS = 5`, `SLEB128`
+//!   `INT_VALUE` and inline/8-byte `VALUE` fields, static `LiteralTag`
+//!   (`BIGINT = 0x06`, `ASYNCMETHOD = 0x18`, homogeneous `ARRAY_*`), full
+//!   scalar/array/nested annotations, and multi-row DWARF/LNP debug tables.
 
 #![forbid(unsafe_code)]
 
@@ -184,17 +212,29 @@ impl StaticAnnotationId {
 /// field declarations, and [`StaticEntityKind::TypeId`] operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StaticType {
+    /// `void` return type (`TypeId::VOID = 0x00`).
     Void,
+    /// 1-bit boolean (`u1`, `TypeId::U1 = 0x02`).
     Bool,
+    /// Signed 8-bit integer (`i8`, `TypeId::I8 = 0x03`).
     I8,
+    /// Unsigned 8-bit integer (`u8`, `TypeId::U8 = 0x04`).
     U8,
+    /// Signed 16-bit integer (`i16`, `TypeId::I16 = 0x05`).
     I16,
+    /// Unsigned 16-bit integer (`u16`, `TypeId::U16 = 0x06`).
     U16,
+    /// Signed 32-bit integer (`i32`, `TypeId::I32 = 0x07`).
     I32,
+    /// Unsigned 32-bit integer (`u32`, `TypeId::U32 = 0x08`).
     U32,
+    /// 32-bit IEEE-754 float (`f32`, `TypeId::F32 = 0x09`).
     F32,
+    /// 64-bit IEEE-754 float (`f64`, `TypeId::F64 = 0x0a`).
     F64,
+    /// Signed 64-bit integer (`i64`, `TypeId::I64 = 0x0b`).
     I64,
+    /// Unsigned 64-bit integer (`u64`, `TypeId::U64 = 0x0c`).
     U64,
     /// `static_core` `any` / `tagged` (`Proto` shorty `0x0d`, field encoding `0x0b`).
     Tagged,
@@ -270,12 +310,19 @@ pub enum StaticFieldInit {
 /// Single tagged entry inside a heterogeneous static `LiteralArrayItem`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StaticLiteralElem {
+    /// `static_core` `LiteralTag::TAGVALUE = 0x00` (`1` byte).
     TagValue(u8),
+    /// `static_core` `LiteralTag::BOOL = 0x01` (`1` byte).
     Bool(bool),
+    /// `static_core` `LiteralTag::INTEGER = 0x02` signed 32-bit integer.
     I32(i32),
+    /// `static_core` `LiteralTag::INTEGER = 0x02` unsigned 32-bit integer.
     U32(u32),
+    /// `static_core` `LiteralTag::FLOAT = 0x03` IEEE-754 `f32`.
     F32(f32),
+    /// `static_core` `LiteralTag::DOUBLE = 0x04` IEEE-754 `f64`.
     F64(f64),
+    /// `static_core` `LiteralTag::STRING = 0x05` `StringItem` offset.
     String(StaticStringId),
     /// `static_core` `LiteralTag::BIGINT = 0x06` (`8` bytes).
     BigInt(i64),
@@ -300,71 +347,124 @@ pub enum StaticLiteralElem {
 /// Homogeneous typed static `LiteralArrayItem` (`LiteralTag::ARRAY_*`, `0x0b..=0x16`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum StaticTypedArray {
+    /// `ARRAY_U1` (`0x0b`) boolean elements.
     U1(Vec<bool>),
+    /// `ARRAY_U8` (`0x0c`) unsigned 8-bit integer elements.
     U8(Vec<u8>),
+    /// `ARRAY_I8` (`0x0d`) signed 8-bit integer elements.
     I8(Vec<i8>),
+    /// `ARRAY_U16` (`0x0e`) unsigned 16-bit integer elements.
     U16(Vec<u16>),
+    /// `ARRAY_I16` (`0x0f`) signed 16-bit integer elements.
     I16(Vec<i16>),
+    /// `ARRAY_U32` (`0x10`) unsigned 32-bit integer elements.
     U32(Vec<u32>),
+    /// `ARRAY_I32` (`0x11`) signed 32-bit integer elements.
     I32(Vec<i32>),
+    /// `ARRAY_U64` (`0x12`) unsigned 64-bit integer elements.
     U64(Vec<u64>),
+    /// `ARRAY_I64` (`0x13`) signed 64-bit integer elements.
     I64(Vec<i64>),
+    /// `ARRAY_F32` (`0x14`) IEEE-754 `f32` elements.
     F32(Vec<f32>),
+    /// `ARRAY_F64` (`0x15`) IEEE-754 `f64` elements.
     F64(Vec<f64>),
+    /// `ARRAY_STRING` (`0x16`) `StringItem` handle elements.
     String(Vec<StaticStringId>),
 }
 
 /// Target of a method-handle annotation value in [`StaticAbcBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticMethodHandleTarget {
+    /// Method target (`INVOKE_*`).
     Method(StaticMethodId),
+    /// Field target (`PUT_*` / `GET_*`).
     Field(StaticFieldId),
 }
 
 /// Element value inside a static `AnnotationItem`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StaticAnnotationValue {
+    /// 1-bit boolean scalar (`'1'`).
     Bool(bool),
+    /// Signed 8-bit integer scalar (`'2'`).
     I8(i8),
+    /// Unsigned 8-bit integer scalar (`'3'`).
     U8(u8),
+    /// Signed 16-bit integer scalar (`'4'`).
     I16(i16),
+    /// Unsigned 16-bit integer scalar (`'5'`).
     U16(u16),
+    /// Signed 32-bit integer scalar (`'6'`).
     I32(i32),
+    /// Unsigned 32-bit integer scalar (`'7'`).
     U32(u32),
+    /// Signed 64-bit integer scalar (`'8'`).
     I64(i64),
+    /// Unsigned 64-bit integer scalar (`'9'`).
     U64(u64),
+    /// 32-bit IEEE-754 float scalar (`'A'`).
     F32(f32),
+    /// 64-bit IEEE-754 float scalar (`'B'`).
     F64(f64),
+    /// `StringItem` reference (`'C'`).
     String(StaticStringId),
+    /// `ClassItem` descriptor reference (`'D'`).
     Record(StaticClassId),
+    /// `MethodItem` reference (`'E'`).
     Method(StaticMethodId),
+    /// Enum `FieldItem` reference (`'F'`).
     Enum(StaticFieldId),
+    /// Nested `AnnotationItem` reference (`'G'`).
     Annotation(StaticAnnotationId),
+    /// `MethodHandleItem` reference (`'J'`).
     MethodHandle {
+        /// Raw `MethodHandleType` discriminant (`0..=8`).
         handle_type: u8,
+        /// Referenced method or field handle.
         target: StaticMethodHandleTarget,
     },
+    /// `LiteralArrayItem` reference (`'#'`).
     LiteralArray(StaticLiteralArrayId),
+    /// Void sentinel (`'I'`).
     Void,
+    /// Null string pointer sentinel (`'*'`).
     StringNullptr,
     /// Untyped empty annotation array (`tag = b'H'` / `TypeId::VOID`, `count = 0`).
     EmptyArray,
+    /// Typed `bool[]` annotation array (`'K'`).
     U1Array(Vec<bool>),
+    /// Typed `i8[]` annotation array (`'L'`).
     I8Array(Vec<i8>),
+    /// Typed `u8[]` annotation array (`'M'`).
     U8Array(Vec<u8>),
+    /// Typed `i16[]` annotation array (`'N'`).
     I16Array(Vec<i16>),
+    /// Typed `u16[]` annotation array (`'O'`).
     U16Array(Vec<u16>),
+    /// Typed `i32[]` annotation array (`'P'`).
     I32Array(Vec<i32>),
+    /// Typed `u32[]` annotation array (`'Q'`).
     U32Array(Vec<u32>),
+    /// Typed `i64[]` annotation array (`'R'`).
     I64Array(Vec<i64>),
+    /// Typed `u64[]` annotation array (`'S'`).
     U64Array(Vec<u64>),
+    /// Typed `f32[]` annotation array (`'T'`).
     F32Array(Vec<f32>),
+    /// Typed `f64[]` annotation array (`'U'`).
     F64Array(Vec<f64>),
+    /// Typed `StringItem[]` annotation array (`'V'`).
     StringArray(Vec<StaticStringId>),
+    /// Typed `ClassItem[]` annotation array (`'W'`).
     RecordArray(Vec<StaticClassId>),
+    /// Typed `MethodItem[]` annotation array (`'X'`).
     MethodArray(Vec<StaticMethodId>),
+    /// Typed enum `FieldItem[]` annotation array (`'Y'`).
     EnumArray(Vec<StaticFieldId>),
+    /// Typed nested `AnnotationItem[]` annotation array (`'Z'`).
     AnnotationArray(Vec<StaticAnnotationId>),
+    /// Typed `MethodHandleItem[]` annotation array (`'@'`).
     MethodHandleArray(Vec<(u8, StaticMethodHandleTarget)>),
 }
 
@@ -372,10 +472,15 @@ pub enum StaticAnnotationValue {
 /// ([`StaticAbcBuilder::method_set_body_with_relocs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticCodeEntity {
+    /// Relocate `StaticEntityKind::StringId` to a `StringItem` file byte offset.
     String(StaticStringId),
+    /// Relocate `StaticEntityKind::TypeId` to a per-region `class_idx` slot.
     Type(StaticType),
+    /// Relocate `StaticEntityKind::MethodId` to a per-region `method_idx` slot.
     Method(StaticMethodId),
+    /// Relocate `StaticEntityKind::FieldId` to a per-region `field_idx` slot.
     Field(StaticFieldId),
+    /// Relocate `StaticEntityKind::LiteralarrayId` to a header `literalarray_idx` slot.
     LiteralArray(StaticLiteralArrayId),
 }
 
@@ -383,15 +488,20 @@ pub enum StaticCodeEntity {
 /// `insn_index` (`entity_ordinal` in `StaticBytecode::entity_operands_inline`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticCodeReloc {
+    /// 0-based instruction index within the method's `StaticBytecode` slice.
     pub insn_index: u32,
+    /// 0-based entity-operand ordinal on that instruction.
     pub entity_ordinal: u32,
+    /// Symbolic builder handle to patch into the operand slot.
     pub target: StaticCodeEntity,
 }
 
 /// Named element of an `AnnotationItem`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StaticAnnotationElem {
+    /// Interned element key name handle.
     pub name: StaticStringId,
+    /// Element value payload.
     pub value: StaticAnnotationValue,
 }
 
@@ -410,36 +520,52 @@ pub struct StaticCatchDef {
 /// Try block specified by 0-based instruction indices `[start_insn..end_insn)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaticTryDef {
+    /// Inclusive start instruction index of the guarded try range.
     pub start_insn: u32,
+    /// Exclusive end instruction index of the guarded try range.
     pub end_insn: u32,
+    /// Ordered catch and catch-all handlers for this try range.
     pub catches: Vec<StaticCatchDef>,
 }
 
 /// Raw byte-PC catch handler for low-level or boundary/corrupt container tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticRawCatchDef {
+    /// Exception class handle, or `None` for `.catchall`.
     pub type_class: Option<StaticClassId>,
+    /// Raw handler byte PC inside the `CodeItem` instruction stream.
     pub handler_pc: u32,
+    /// Raw handler byte span inside the `CodeItem` instruction stream.
     pub code_size: u32,
 }
 
 /// Local variable scope entry for [`StaticMethodDebugDef`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticDebugLocalDef {
+    /// Virtual register number (`-1` for accumulator).
     pub reg: i32,
+    /// Local variable identifier string handle.
     pub name: StaticStringId,
+    /// Local variable display type string handle.
     pub type_name: StaticStringId,
+    /// Optional extended type signature (`START_LOCAL_EXTENDED`).
     pub type_signature: Option<StaticStringId>,
+    /// Inclusive start instruction index of the variable's live range.
     pub start_insn: u32,
+    /// Exclusive end instruction index of the variable's live range.
     pub end_insn: u32,
 }
 
 /// Optional DWARF / `LineNumberProgram` debug info attached to a defined method.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticMethodDebugDef {
+    /// Initial 1-based line number (`line_start` in `DebugInfoItem`).
     pub line_start: u32,
+    /// Optional per-method `SET_FILE` override string handle.
     pub source_file: Option<StaticStringId>,
+    /// Optional `SET_SOURCE_CODE` inline source text string handle.
     pub source_code: Option<StaticStringId>,
+    /// Ordered parameter name handles (`DebugInfoItem::parameters`).
     pub param_names: Vec<StaticStringId>,
     /// Additional `(insn_index, line)` rows emitted after `(0, line_start)`.
     pub lines: Vec<(u32, u32)>,
@@ -1068,6 +1194,7 @@ impl StaticAbcBuilder {
     /// Any [`StaticEntityKind::StringId`] operand carrying a
     /// [`StaticStringId::entity_id`] (`raw < strings.len()`) is automatically
     /// relocated to its final `StringItem` file offset during [`Self::finalize`].
+    /// Returns [`Error::BytecodeEncode`] if static ISA instruction encoding fails.
     pub fn method_set_body(
         &mut self,
         method: StaticMethodId,
@@ -1089,10 +1216,10 @@ impl StaticAbcBuilder {
             });
         }
         let sanitized = sanitize_wide_entity_operands_for_encode(program);
-        let (bytes, insn_offsets) = encode_static(&sanitized).map_err(|e| Error::Malformed {
-            field: "code",
-            context: format!("encode_static failed: {e}"),
-        })?;
+        let crate::isa::EncodedCode {
+            code: bytes,
+            inst_offsets: insn_offsets,
+        } = encode_static(&sanitized)?;
 
         let mut string_relocs = Vec::new();
         let mut multi_region_relocs = Vec::new();
@@ -1188,6 +1315,8 @@ impl StaticAbcBuilder {
     /// [`StaticCodeReloc`] entries across all 5 [`StaticEntityKind`]s, enabling
     /// per-region `u16` entity relocation when subtables exceed `MAX_INDEX_16`
     /// (`65,534`).
+    ///
+    /// Returns [`Error::BytecodeEncode`] if static ISA instruction encoding fails.
     pub fn method_set_body_with_relocs(
         &mut self,
         method: StaticMethodId,
@@ -1211,10 +1340,10 @@ impl StaticAbcBuilder {
             });
         }
         let sanitized = sanitize_wide_entity_operands_for_encode(program);
-        let (bytes, insn_offsets) = encode_static(&sanitized).map_err(|e| Error::Malformed {
-            field: "code",
-            context: format!("encode_static failed: {e}"),
-        })?;
+        let crate::isa::EncodedCode {
+            code: bytes,
+            inst_offsets: insn_offsets,
+        } = encode_static(&sanitized)?;
         let mut staged_relocs = Vec::with_capacity(relocs.len());
         for r in relocs {
             let Some(&byte_off) = insn_offsets.get(r.insn_index as usize) else {

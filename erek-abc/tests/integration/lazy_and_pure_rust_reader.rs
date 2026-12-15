@@ -22,13 +22,18 @@ use std::sync::Arc;
 
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Reg, insn};
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, Builder, CatchBlockDef, CodeEntity,
-    DecodeMode, DecodeOptions, Dialect, ES_MODULE_RECORD_DESCRIPTOR,
-    ES_SCOPE_NAMES_RECORD_DESCRIPTOR, EntityRef, Error, FileType, FunctionKind,
-    JSON_FILE_CONTENT_FIELD, MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, MethodCode,
-    MethodEntities, ModuleRecordDef, SCOPE_NAMES_FIELD, SourceLang, StringPool,
-    TYPE_SUMMARY_OFFSET_FIELD, Type, Version, adler32_abc, decode, decode_arc, decode_lazy,
-    decode_with_options, encode, file_type, inspect_summary, pandasm, validate_checksum,
+    AccessFlags, Builder, DecodeMode, DecodeOptions, Dialect, EntityRef, Error, FileType,
+    FunctionKind, MethodCode, MethodEntities, SourceLang, StringPool, Type, Version, adler32_abc,
+    builder::{
+        AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef, CodeEntity, ModuleRecordDef,
+    },
+    decode, decode_arc, decode_lazy, decode_with_options, encode, file_type, inspect_summary,
+    model::{
+        ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR, JSON_FILE_CONTENT_FIELD,
+        MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, SCOPE_NAMES_FIELD,
+        TYPE_SUMMARY_OFFSET_FIELD,
+    },
+    pandasm, validate_checksum,
 };
 
 // ===========================================================================
@@ -178,7 +183,10 @@ fn build_rich_api12_fixture(include_foreign_call_operand: bool) -> Vec<u8> {
 
     // Helper method on LDerived;.
     let helper_insns = [Bytecode::Ldai(Imm(123)), Bytecode::Return];
-    let (helper_bytes, _) = erek_abc::isa::encode(&helper_insns).expect("encode helper");
+    let erek_abc::isa::EncodedCode {
+        code: helper_bytes,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&helper_insns).expect("encode helper");
     let helper_m = b.class_add_method(
         derived_cls,
         "compute",
@@ -202,7 +210,10 @@ fn build_rich_api12_fixture(include_foreign_call_operand: bool) -> Vec<u8> {
         Bytecode::Return,
         Bytecode::Returnundefined,
     ];
-    let (main_bytes, main_offs) = erek_abc::isa::encode(&main_insns).expect("encode main");
+    let erek_abc::isa::EncodedCode {
+        code: main_bytes,
+        inst_offsets: main_offs,
+    } = erek_abc::isa::encode(&main_insns).expect("encode main");
     let main_code = b.create_code(&main_bytes, 2, 3);
     // Try covers instructions [0..4), typed catch at instruction 5, catch-all at instruction 6.
     b.code_add_try_block(
@@ -249,8 +260,10 @@ fn build_rich_api12_fixture(include_foreign_call_operand: bool) -> Vec<u8> {
             insn::Definefunc::new(Imm(0), placeholder, Imm(0)),
             Bytecode::Returnundefined,
         ];
-        let (caller_bytes, caller_offs) =
-            erek_abc::isa::encode(&caller_insns).expect("encode caller");
+        let erek_abc::isa::EncodedCode {
+            code: caller_bytes,
+            inst_offsets: caller_offs,
+        } = erek_abc::isa::encode(&caller_insns).expect("encode caller");
         let foreign_caller_m = b.class_add_method(
             global_cls,
             "call_ext",
@@ -384,7 +397,10 @@ fn lazy_and_eager_decode_produce_bit_identical_pandasm_and_encode() {
     let la24 = b24.add_literal_array("v24_lit");
     b24.literal_array_add_integer(la24, 2026);
     let s24 = b24.add_string("hello_v24");
-    let (code24, offs24) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code: code24,
+        inst_offsets: offs24,
+    } = erek_abc::isa::encode(&[
         insn::LdaStr::new(EntityId(0)),
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
         Bytecode::Return,
@@ -586,7 +602,10 @@ fn forensic_mode_recovers_healthy_methods_and_records_diagnostics() {
     let ok_str = b.add_string("recovered_ok_payload");
     let ok_la = b.add_literal_array("recovered_lit");
     b.literal_array_add_integer(ok_la, 0xCAFE);
-    let (healthy_code, healthy_offs) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code: healthy_code,
+        inst_offsets: healthy_offs,
+    } = erek_abc::isa::encode(&[
         insn::LdaStr::new(EntityId(0)),
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
         Bytecode::Return,
@@ -746,7 +765,10 @@ fn deep_nested_annotations_and_literal_arrays_pass_on_256kib_stack() {
     }
 
     let proto = b.create_proto(Type::Tagged, &[]);
-    let (code, offs) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offs,
+    } = erek_abc::isa::encode(&[
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
         Bytecode::Return,
     ])
@@ -985,7 +1007,10 @@ fn summary_strings_siphash_and_string_pool_drop_index_parity() {
     }
 
     let proto = b.create_proto(Type::Tagged, &[]);
-    let (code, offs) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offs,
+    } = erek_abc::isa::encode(&[
         insn::Createarraywithbuffer::new(Imm(0), EntityId(0)),
         Bytecode::Return,
     ])

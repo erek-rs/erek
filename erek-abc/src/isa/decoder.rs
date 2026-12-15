@@ -13,7 +13,12 @@ pub enum DecodeError {
     /// A jump instruction at `offset` targets byte offset `target` which
     /// does not land on an instruction boundary (or is out of range).
     #[error("jump at offset {offset} targets invalid offset {target}")]
-    InvalidJumpTarget { offset: usize, target: i64 },
+    InvalidJumpTarget {
+        /// Byte offset of the jump instruction within the input slice.
+        offset: usize,
+        /// Computed PC-relative target byte offset (`offset as i64 + disp`).
+        target: i64,
+    },
     /// Too many instructions to represent jump targets as `u32` indices.
     #[error("instruction count {0} exceeds Label index capacity")]
     TooManyInstructions(usize),

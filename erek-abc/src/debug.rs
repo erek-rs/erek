@@ -35,6 +35,7 @@ fn consume_lnp_budget(lnp_budget: &mut usize, debug_off: u32) -> Result<(), Erro
 pub struct LineEntry {
     /// Instruction index in the method's bytecode sequence.
     pub index: u32,
+    /// 1-based source line number recorded by the `LineNumberProgram`.
     pub line: u32,
 }
 
@@ -43,15 +44,20 @@ pub struct LineEntry {
 pub struct ColumnEntry {
     /// Instruction index in the method's bytecode sequence.
     pub index: u32,
+    /// 0-based source column number recorded by `SET_COLUMN` (`0x0b`).
     pub column: u32,
 }
 
 /// Local variable debug info.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalVarInfo {
+    /// Interned local variable identifier.
     pub name: crate::StringId,
+    /// Interned display type name (e.g. `"any"` or descriptor).
     pub type_name: crate::StringId,
+    /// Interned JVM/Panda type signature string.
     pub type_signature: crate::StringId,
+    /// Virtual register number holding the local variable (`-1` for accumulator).
     pub reg_number: i32,
     /// Instruction index where this variable's scope starts.
     pub start: u32,
@@ -62,7 +68,9 @@ pub struct LocalVarInfo {
 /// Parameter debug info.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParamInfo {
+    /// Interned parameter identifier (empty string when unnamed).
     pub name: crate::StringId,
+    /// Interned parameter type signature derived from the method prototype.
     pub signature: crate::StringId,
 }
 
@@ -211,7 +219,7 @@ impl<'s> ModelDebugSink<'s> {
         }
     }
 
-    pub(crate) fn into_debug_info(mut self, byte_offsets: &[u32]) -> crate::MethodDebugInfo {
+    pub(crate) fn into_debug_info(mut self, byte_offsets: &[u32]) -> crate::model::MethodDebugInfo {
         let to_index = |off: u32| -> u32 {
             if byte_offsets.is_empty() {
                 off
@@ -229,7 +237,7 @@ impl<'s> ModelDebugSink<'s> {
             var.start = to_index(var.start);
             var.end = to_index(var.end);
         }
-        crate::MethodDebugInfo {
+        crate::model::MethodDebugInfo {
             source_file: self.source_file,
             source_code: self.source_code,
             line_table: self.line_table,

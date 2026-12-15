@@ -12,8 +12,9 @@
 //! `RuntimeStGlobalRecord`); the record/object split is what the
 //! decl-lex-configurable-global test262 row needed.
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, Type, decode};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_ir::Op;
 
@@ -36,7 +37,10 @@ fn build(make: impl FnOnce(EntityId) -> Bytecode) -> erek_abc::File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Lda(Reg(0)),
         make(PLACEHOLDER),
         Bytecode::Returnundefined,

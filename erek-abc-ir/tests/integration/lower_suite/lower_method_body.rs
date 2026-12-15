@@ -7,10 +7,13 @@
 //! entity operands and tag-exact literal-array matching.
 
 use crate::lower_suite::common;
-use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{
+    Bytecode, EncodedCode, EntityId, EntityKind, Imm, Reg, encode as encode_bytecodes,
+};
 use erek_abc::{
-    AccessFlags, Builder, CodeEntity, EntityRef, File, LiteralArray, LiteralArrayIdx, LiteralValue,
-    MethodIdx, StringId, Type,
+    AccessFlags, Builder, EntityRef, File, LiteralArray, LiteralArrayIdx, LiteralValue, MethodIdx,
+    StringId, Type,
 };
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::{LayoutResult, LowerError, lower_function, to_method_body};
@@ -35,7 +38,10 @@ fn build_input_file() -> (File, SourceEntities) {
     let other_class = builder.add_class("LOther;");
     let proto = builder.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(2)),
         Bytecode::LdaStr(placeholder),
         Bytecode::Createarraywithbuffer(Imm(1), placeholder),
@@ -43,7 +49,7 @@ fn build_input_file() -> (File, SourceEntities) {
     ])
     .unwrap();
     let caller = builder.class_add_method(class, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
-    let (ret, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let ret = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let target = builder.class_add_method(
         other_class,
         "target",
@@ -81,7 +87,7 @@ fn build_input_file() -> (File, SourceEntities) {
     let body = file
         .method_by_idx(caller_idx)
         .unwrap()
-        .2
+        .method
         .body
         .as_ref()
         .unwrap();
@@ -234,7 +240,10 @@ fn string_first_name_collision_relocates_method_operand_to_the_method() {
     let class_a = builder.add_class("LA;");
     let proto = builder.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Returnundefined,
@@ -242,7 +251,7 @@ fn string_first_name_collision_relocates_method_operand_to_the_method() {
     .unwrap();
     let caller =
         builder.class_add_method(global, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
-    let (ret, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let ret = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let ctor = builder.class_add_method(class_a, "A", proto, AccessFlags::STATIC, &ret, 0, 0);
     let name = builder.add_string("A");
     builder
@@ -312,7 +321,10 @@ fn same_named_method_references_keep_their_own_offsets() {
     let class_b = builder.add_class("LB;");
     let proto = builder.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::LdaStr(placeholder),
         Bytecode::Definefunc(Imm(1), placeholder, Imm(0)),
@@ -321,9 +333,11 @@ fn same_named_method_references_keep_their_own_offsets() {
     .unwrap();
     let caller =
         builder.class_add_method(global, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
-    let (ret1, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let ret1 = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let m1 = builder.class_add_method(class_a, "f", proto, AccessFlags::STATIC, &ret1, 0, 0);
-    let (ret2, _) = encode_bytecodes(&[Bytecode::Ldai(Imm(7)), Bytecode::Returnundefined]).unwrap();
+    let ret2 = encode_bytecodes(&[Bytecode::Ldai(Imm(7)), Bytecode::Returnundefined])
+        .unwrap()
+        .code;
     let m2 = builder.class_add_method(class_b, "f", proto, AccessFlags::STATIC, &ret2, 0, 0);
     let name = builder.add_string("f");
     builder
@@ -464,7 +478,10 @@ fn copydataproperties_survives_lift_lower_encode_as_the_real_opcode() {
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Createemptyobject,
         Bytecode::Sta(Reg(0)),
         Bytecode::LdaStr(placeholder),
@@ -532,7 +549,7 @@ fn deprecated_copydataproperties_lifts_and_lowers_to_the_modern_opcode() {
     builder.set_api(24, "");
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[
+    let code = encode_bytecodes(&[
         Bytecode::Createemptyobject,
         Bytecode::Sta(Reg(0)),
         Bytecode::Createemptyobject,
@@ -540,7 +557,8 @@ fn deprecated_copydataproperties_lifts_and_lowers_to_the_modern_opcode() {
         Bytecode::DeprecatedCopydataproperties(Reg(0), Reg(1)),
         Bytecode::Returnundefined,
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     builder.class_add_method(class, "spread", proto, AccessFlags::STATIC, &code, 2, 0);
     builder.deduplicate();
     let file = erek_abc::decode(&builder.finalize().unwrap()).unwrap();
@@ -847,7 +865,10 @@ fn symbols_above_65536_compact_and_roundtrip_across_all_body_builders() {
     fb.class_set_source_lang(cls, SourceLang::EcmaScript);
     let proto = fb.create_proto(Type::Tagged, &[Type::Tagged]);
     let placeholder = EntityId(0);
-    let (stub_code, stub_offs) = encode_bytecodes(&[
+    let EncodedCode {
+        code: stub_code,
+        inst_offsets: stub_offs,
+    } = encode_bytecodes(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::Ldobjbyname(Imm(0), placeholder),
         Bytecode::Return,

@@ -126,13 +126,13 @@ fn dangling_references_render_placeholders() {
     };
     // Decode two real instructions via crate::isa and add a dangling
     // entity offset by hand.
-    let (bytes, _) = crate::isa::encode(&[
+    let encoded = crate::isa::encode(&[
         crate::isa::insn::Ldai::new(crate::isa::Imm(7)),
         crate::isa::insn::Returnundefined::new(),
     ])
     .expect("encode smoke body");
     body.code = crate::MethodCode::Decoded(
-        crate::isa::decode(&bytes)
+        crate::isa::decode(&encoded.code)
             .expect("decode smoke body")
             .into_iter()
             .map(|(bc, _)| bc)
@@ -350,7 +350,7 @@ fn field_value_offset_forms_and_unprintable_types() {
         bare_field(&mut file, "plain", Type::U32, Some(FieldValue::I32(0x2a))),
         bare_field(
             &mut file,
-            crate::TYPE_SUMMARY_OFFSET_FIELD,
+            crate::model::TYPE_SUMMARY_OFFSET_FIELD,
             Type::U32,
             Some(FieldValue::LiteralArrayRef {
                 index: LiteralArrayIdx(0),
@@ -444,7 +444,7 @@ fn header_table_skips_phase_slots_and_dangling_arrays() {
     file.literal_array_header_offsets = vec![0x10, 0x200, 0x99];
     let phase_field = bare_field(
         &mut file,
-        crate::MODULE_REQUEST_PHASE_FIELD,
+        crate::model::MODULE_REQUEST_PHASE_FIELD,
         Type::U32,
         Some(FieldValue::ModuleRequestPhase(ModuleRequestPhase {
             source_offset: 0x200,
@@ -706,7 +706,7 @@ fn array_and_string_field_defaults_and_dot_record_collision_roundtrip() {
     let elem_name = file.strings.get_or_intern("flags");
     m.annotations.compile_time.push(Annotation {
         class_descriptor: anno_desc,
-        elements: vec![crate::AnnotationElem {
+        elements: vec![crate::model::AnnotationElem {
             name: elem_name,
             value: AnnotationValue::LiteralArray(vec![
                 LiteralValue::LiteralArray(LiteralArrayIdx(5)),
@@ -778,7 +778,7 @@ fn cyclic_and_deep_literal_arrays_render_without_recursion_on_256k_stack() {
     let elem = cyc.strings.get_or_intern("a");
     m.annotations.compile_time.push(Annotation {
         class_descriptor: anno_desc,
-        elements: vec![crate::AnnotationElem {
+        elements: vec![crate::model::AnnotationElem {
             name: elem,
             value: AnnotationValue::LiteralArray(vec![LiteralValue::LiteralArray(
                 LiteralArrayIdx(0),
@@ -861,7 +861,7 @@ fn diamond_literal_array_dag_truncates_in_bounded_time_and_memory() {
     let elem_name = file.strings.get_or_intern("bomb_ann");
     m.annotations.compile_time.push(Annotation {
         class_descriptor: anno_desc,
-        elements: vec![crate::AnnotationElem {
+        elements: vec![crate::model::AnnotationElem {
             name: elem_name,
             value: AnnotationValue::LiteralArray(vec![
                 LiteralValue::LiteralArray(LiteralArrayIdx(39)),

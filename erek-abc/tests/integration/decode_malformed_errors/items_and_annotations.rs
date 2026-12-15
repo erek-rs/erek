@@ -1027,7 +1027,7 @@ fn try_and_catch_span_overflow_is_hard_error() {
             code_h,
             start_pc,
             length,
-            &[erek_abc::CatchBlockDef {
+            &[erek_abc::builder::CatchBlockDef {
                 type_class: None,
                 handler_pc,
                 code_size,

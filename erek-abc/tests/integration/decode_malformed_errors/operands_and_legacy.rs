@@ -17,7 +17,10 @@ fn modern_method_operand_index_oob_is_hard_error() {
     let proto = b.create_proto(Type::Void, &[]);
     // definefunc with a huge method-index operand, never relocated: the
     // method's index region has no such entry.
-    let (code, _) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), EntityId(0x7FFF), Imm(0)),
         Bytecode::Returnundefined,
     ])
@@ -53,7 +56,10 @@ fn build_with_foreign_method_operand() -> Vec<u8> {
         Bytecode::Returnundefined,
     ];
     insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (code, offsets) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let caller = b.class_add_method(cls, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
     b.method_set_source_lang(caller, SourceLang::EcmaScript);
     b.relocate_code_id(caller, offsets[0], 0, CodeEntity::Method(foreign))
@@ -194,7 +200,10 @@ fn legacy_string_operand_unreadable_is_hard_error() {
     let proto = b.create_proto(Type::Void, &[]);
     let mut insns = vec![Bytecode::Returnundefined];
     insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (code, _) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let caller = b.class_add_method(cls, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
     b.method_set_source_lang(caller, SourceLang::EcmaScript);
     let _decoy = b.add_string("decoystr");
@@ -297,7 +306,10 @@ fn build_operand_collision() -> Vec<u8> {
         Bytecode::Returnundefined,
     ];
     insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (code, offsets) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let caller = b.class_add_method(cls, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
     b.method_set_source_lang(caller, SourceLang::EcmaScript);
     let s_a = b.add_string_mutf8(&RAW_A).unwrap();
@@ -347,7 +359,10 @@ fn legacy_string_operand_pua_and_lone_surrogates_coexist() {
     b.method_set_source_lang(m2, SourceLang::EcmaScript);
     let mut insns = vec![Bytecode::Returnundefined];
     insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (code, _) = erek_abc::isa::encode(&insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&insns).unwrap();
     let caller = b.class_add_method(cls, "caller", proto, AccessFlags::STATIC, &code, 1, 0);
     b.method_set_source_lang(caller, SourceLang::EcmaScript);
     let _a = b.add_string_mutf8(&RAW_A).unwrap();

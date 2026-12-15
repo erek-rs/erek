@@ -16,17 +16,16 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Parser;
+use erek::abc::builder::{CodeEntity, ModuleRecordDef};
 use erek::abc::isa::{
-    EntityId, Imm, Reg, STATIC_ETS_CTOR_NAME, STATIC_ETS_STRING_CLASS_DESCRIPTOR,
-    StaticBytecode as S, Version, static_insn,
+    Bytecode, EncodedCode, EntityId, Imm, Reg, STATIC_ETS_CTOR_NAME,
+    STATIC_ETS_STRING_CLASS_DESCRIPTOR, StaticBytecode as S, Version, static_insn,
 };
 use erek::abc::static_builder::{
     StaticAbcBuilder, StaticCatchDef, StaticFieldInit, StaticMethodDebugDef, StaticTryDef,
     StaticType,
 };
-use erek::abc::{
-    AccessFlags, Builder, Bytecode, CodeEntity, ModuleRecordDef, SourceLang, Type, isa,
-};
+use erek::abc::{AccessFlags, Builder, SourceLang, Type, isa};
 use erek::pkg::StoredZipBuilder;
 use erek_cli::cli::Cli;
 use erek_cli::decompile::{self, DecompileOptions};
@@ -136,8 +135,9 @@ fn synth_dynamic_arkts_abc() -> Vec<u8> {
     let cls = b.add_global_class();
     b.class_set_source_lang(cls, SourceLang::EcmaScript);
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) =
-        isa::encode(&[Bytecode::Ldai(Imm(77)), Bytecode::Return]).expect("encode dynamic body");
+    let code = isa::encode(&[Bytecode::Ldai(Imm(77)), Bytecode::Return])
+        .expect("encode dynamic body")
+        .code;
     let main = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 0, 3);
     b.method_set_source_lang(main, SourceLang::EcmaScript);
     b.deduplicate();
@@ -2638,7 +2638,10 @@ fn synth_hybrid_dynamic_interop_abc() -> Vec<u8> {
     b.field_set_value_literalarray(prov_mod_field, prov_lit)
         .expect("bind dyn_provider moduleRecordIdx");
 
-    let (read_code, read_offsets) = isa::encode(&[
+    let EncodedCode {
+        code: read_code,
+        inst_offsets: read_offsets,
+    } = isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = __erek_dyn_source__
         Bytecode::Callarg0(Imm(1)),                       // 1: acc = __erek_dyn_source__()
         Bytecode::Return,                                 // 2: return acc
@@ -2663,7 +2666,10 @@ fn synth_hybrid_dynamic_interop_abc() -> Vec<u8> {
     )
     .expect("relocate __erek_dyn_source__");
 
-    let (prov_main_code, prov_main_offsets) = isa::encode(&[
+    let EncodedCode {
+        code: prov_main_code,
+        inst_offsets: prov_main_offsets,
+    } = isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Stmodulevar(Imm(0)),
         Bytecode::Returnundefined,
@@ -2711,7 +2717,10 @@ fn synth_hybrid_dynamic_interop_abc() -> Vec<u8> {
         .expect("bind dyn_sink moduleRecordIdx");
 
     // `num_vregs = 2, num_args = 4` -> `Reg(5)` is explicit JS formal parameter 0 (`x`).
-    let (fwd_code, fwd_offsets) = isa::encode(&[
+    let EncodedCode {
+        code: fwd_code,
+        inst_offsets: fwd_offsets,
+    } = isa::encode(&[
         Bytecode::Tryldglobalbyname(Imm(0), placeholder), // 0: acc = __erek_dyn_sink__
         Bytecode::Callarg1(Imm(1), Reg(5)),               // 1: __erek_dyn_sink__(x)
         Bytecode::Returnundefined,                        // 2
@@ -2731,7 +2740,10 @@ fn synth_hybrid_dynamic_interop_abc() -> Vec<u8> {
     b.relocate_code_id(m_fwd, fwd_offsets[0], 0, CodeEntity::String(s_dyn_sink))
         .expect("relocate __erek_dyn_sink__");
 
-    let (sink_main_code, sink_main_offsets) = isa::encode(&[
+    let EncodedCode {
+        code: sink_main_code,
+        inst_offsets: sink_main_offsets,
+    } = isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(1)),
         Bytecode::Stmodulevar(Imm(0)),
         Bytecode::Returnundefined,

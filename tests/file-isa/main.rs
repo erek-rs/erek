@@ -255,7 +255,8 @@ fn exported_corpus_method_bytecodes_roundtrip_through_isa() {
                     let Some(body) = &method.body else { continue };
                     let bcs = body.bytecodes();
                     let encoded = encode_isa(&bcs).expect("encode method bytecodes");
-                    let decoded = decode_isa(&encoded.0).expect("decode encoded method bytecodes");
+                    let decoded =
+                        decode_isa(&encoded.code).expect("decode encoded method bytecodes");
                     assert_eq!(decoded.len(), bcs.len());
                     methods += 1;
                 }
@@ -302,8 +303,8 @@ fn rewritten_corpus_preserves_arithmetic_entities() {
                                             f.strings.resolve(sid).unwrap().to_owned()
                                         }
                                         erek_abc::EntityRef::Method(midx) => {
-                                            let (_, _, m) = f.method_by_idx(midx).unwrap();
-                                            f.strings.resolve(m.name).unwrap().to_owned()
+                                            let entry = f.method_by_idx(midx).unwrap();
+                                            f.strings.resolve(entry.method.name).unwrap().to_owned()
                                         }
                                         erek_abc::EntityRef::ExternalMethod { name, .. } => {
                                             f.strings.resolve(name).unwrap().to_owned()
@@ -359,7 +360,7 @@ fn module_field_snapshots(f: &erek_abc::File) -> Vec<(String, String)> {
                         .records
                         .iter()
                         .map(|rec| {
-                            use erek_abc::ModuleRecord::*;
+                            use erek_abc::model::ModuleRecord::*;
                             let r = |sid: erek_abc::StringId| {
                                 f.strings.resolve(sid).unwrap_or("?").to_owned()
                             };
@@ -702,7 +703,7 @@ fn render_literal_array_structural(file: &erek_abc::File, root_index: u32) -> St
                 | LiteralValue::Setter(midx) => {
                     let name = file
                         .method_by_idx(*midx)
-                        .and_then(|(_, _, m)| file.strings.resolve(m.name))
+                        .and_then(|entry| file.strings.resolve(entry.method.name))
                         .unwrap_or("?");
                     out.push_str(&format!("m:{name}"));
                 }

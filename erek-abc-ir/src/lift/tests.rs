@@ -7,14 +7,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::builder::CatchBlockDef;
+use erek_abc::isa::{
+    Bytecode, EncodedCode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_bytecodes,
+};
+use erek_abc::model::{
+    Annotation as FileAnnotation, AnnotationElem, AnnotationValue, Annotations, ColumnEntry,
+    ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR, LineEntry, LocalVarInfo,
+    MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, MethodDebugInfo, ModuleData, ModuleRecord,
+    ModuleRequestPhase, ParamInfo, SCOPE_NAMES_FIELD,
+};
 use erek_abc::{
-    AccessFlags, Annotation as FileAnnotation, AnnotationElem, AnnotationValue, Builder,
-    CatchBlock, CatchBlockDef, ColumnEntry, EntityRef, Field, FieldValue, File, FileType,
-    FunctionKind as FileFunctionKind, LineEntry, LiteralArray, LiteralArrayIdx, LiteralValue,
-    LocalVarInfo, Method, MethodBody, MethodCode, MethodDebugInfo, MethodEntities, MethodIdx,
-    ModuleData, ModuleRecord, ModuleRequestPhase, ParamInfo, SourceLang as FileSourceLang,
-    StringPool, TryBlock, Type, Version, decode, decode_lazy,
+    AccessFlags, Builder, CatchBlock, EntityRef, Field, FieldValue, File, FileType,
+    FunctionKind as FileFunctionKind, LiteralArray, LiteralArrayIdx, LiteralValue, Method,
+    MethodBody, MethodCode, MethodEntities, MethodIdx, SourceLang as FileSourceLang, StringPool,
+    TryBlock, Type, Version, decode, decode_lazy,
 };
 use erek_ir::modules_structurally_eq;
 
@@ -29,7 +36,10 @@ fn lift_file_shrinks_arena_and_per_function_capacities() {
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     for idx in 0..8 {
-        let (insns, offsets) = encode_bytecodes(&[
+        let EncodedCode {
+            code: insns,
+            inst_offsets: offsets,
+        } = encode_bytecodes(&[
             Bytecode::Lda(Reg(0)),
             Bytecode::Throw,
             Bytecode::Sta(Reg(1)),
@@ -181,9 +191,9 @@ fn build_rich_parallel_fixture() -> File {
     let cls_b_desc = s.get_or_intern("Lpkg/Beta;");
     let cls_c_desc = s.get_or_intern("Lpkg/NativeDecl;");
 
-    let mod_field = s.get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
-    let phase_field = s.get_or_intern(erek_abc::MODULE_REQUEST_PHASE_FIELD);
-    let scope_field = s.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
+    let mod_field = s.get_or_intern(MODULE_RECORD_IDX_FIELD);
+    let phase_field = s.get_or_intern(MODULE_REQUEST_PHASE_FIELD);
+    let scope_field = s.get_or_intern(SCOPE_NAMES_FIELD);
 
     let req_dep = s.get_or_intern("./dep");
     let imp_local = s.get_or_intern("impVal");
@@ -339,7 +349,7 @@ fn build_rich_parallel_fixture() -> File {
             try_blocks: Vec::new(),
             ic_size: None,
         }),
-        annotations: erek_abc::Annotations {
+        annotations: Annotations {
             compile_time: vec![
                 FileAnnotation {
                     class_descriptor: foreign_call_ann,
@@ -751,12 +761,13 @@ fn decode_lazy_method_spans_lift_identically_to_eager_decode() {
     let g = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
     for idx in 0..6 {
-        let (insns, _) = encode_bytecodes(&[
+        let insns = encode_bytecodes(&[
             Bytecode::Ldai(Imm(idx)),
             Bytecode::Add2(Imm(0), Reg(0)),
             Bytecode::Return,
         ])
-        .unwrap();
+        .unwrap()
+        .code;
         b.class_add_method(
             g,
             &format!("fn_{idx}"),
@@ -803,13 +814,13 @@ fn legacy_module_slots_scope_names_and_local_vars_seq_vs_parallel_parity() {
     // 4. `debug.local_vars` with duplicate `(name, ty, scope)` entries AND same-`name`
     //    entries carrying distinct `scope` / `ty` (`O(L)` `HashSet` deduplication).
     let mut s = StringPool::new();
-    let esm_rec_desc = s.get_or_intern(erek_abc::ES_MODULE_RECORD_DESCRIPTOR);
-    let scope_rec_desc = s.get_or_intern(erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let esm_rec_desc = s.get_or_intern(ES_MODULE_RECORD_DESCRIPTOR);
+    let scope_rec_desc = s.get_or_intern(ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
     let cls_standalone_desc = s.get_or_intern("Lpkg/UsesStandalone;");
     let cls_merged_desc = s.get_or_intern("Lpkg/UsesMerged;");
     let cls_empty_esm_desc = s.get_or_intern("Lpkg/UsesEmptyEsm;");
 
-    let mod_field = s.get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
+    let mod_field = s.get_or_intern(MODULE_RECORD_IDX_FIELD);
     let standalone_mod_field = s.get_or_intern("standalone.js");
     let sf_one = s.get_or_intern("standalone_one.ts");
     let sf_two = s.get_or_intern("standalone_two.ts");
@@ -1255,7 +1266,7 @@ fn stage0_roles_modifiers_frame_abi_module_records_and_lhs_rhs_parallel_parity()
     let fn_cctor = s.get_or_intern("<cctor>");
     let fn_sub = s.get_or_intern("computeDiff");
     let fn_ext_native = s.get_or_intern("nativeHook");
-    let mod_field = s.get_or_intern(erek_abc::MODULE_RECORD_IDX_FIELD);
+    let mod_field = s.get_or_intern(MODULE_RECORD_IDX_FIELD);
     let dep_sid = s.get_or_intern("./dep");
     let exp_local = s.get_or_intern("val");
     let exp_name = s.get_or_intern("default");
@@ -1312,7 +1323,7 @@ fn stage0_roles_modifiers_frame_abi_module_records_and_lhs_rhs_parallel_parity()
     };
 
     // Module-record carrier `Lapp/Entry;`: owns `ModuleData` + `func_main_0` + `@Concurrent`/`@Sendable` `computeDiff`.
-    let mut diff_anns = erek_abc::Annotations::default();
+    let mut diff_anns = Annotations::default();
     diff_anns.compile_time.push(FileAnnotation {
         class_descriptor: ann_cls_desc,
         elements: Vec::new(),
@@ -1595,7 +1606,7 @@ fn function_kind_concurrent_and_sendable_set_modifiers_without_annotations_seq_a
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let code = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
 
     let m_concurrent =
         b.class_add_method(cls, "concurrentFn", proto, AccessFlags::STATIC, &code, 0, 3);
@@ -1845,9 +1856,9 @@ fn forensic_dynamic_function_kind_none_strips_0xff00_native_and_abstract_bits() 
 #[test]
 fn static_malformed_literal_arrays_match_sequential_and_forced_parallel_errors() {
     use erek_abc::isa::{EntityId, StaticBytecode as S, StaticEntityKind};
+    use erek_abc::model::{StaticCodeStorage, StaticMethodCode, StaticMethodEntities};
     use erek_abc::{
-        LiteralArray, LiteralArrayIdx, LiteralValue, MethodIdx, StaticCodeStorage, StaticEntityRef,
-        StaticMethodCode, StaticMethodEntities, StringId,
+        LiteralArray, LiteralArrayIdx, LiteralValue, MethodIdx, StaticEntityRef, StringId,
     };
 
     let build_case = |lit_arrays: Vec<LiteralArray>, with_forensic_stub: bool| -> File {

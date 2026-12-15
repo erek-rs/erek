@@ -21,8 +21,10 @@ pub enum Error {
     /// The builder produced bytes that the reader cannot decode.
     #[error("finalized ABC failed validation: {0}")]
     FinalizeValidation(String),
+    /// Bytecode or metadata entity relocation failed during serialization.
     #[error("cannot relocate code entity: {0}")]
     CodeRelocation(String),
+    /// Requested `.abc` container output version is unsupported by the writer.
     #[error("unsupported ABC output version {0}")]
     UnsupportedOutputVersion(crate::Version),
     /// Static `.abc` container version is outside the pinned `static_core`
@@ -31,16 +33,20 @@ pub enum Error {
     /// sub-opcode tables).
     #[error("static .abc version {found} is below minimum {minimum} required by static_core")]
     StaticVersionBelowMinimum {
+        /// Container format version found in the file header.
         found: crate::Version,
+        /// Minimum supported static `.abc` version (`0.0.0.6`).
         minimum: crate::Version,
     },
-    /// Bytecode encoding failed during encode.
+    /// Bytecode encoding failed during container serialization.
     #[error("bytecode encode error: {0}")]
-    BytecodeEncode(String),
+    BytecodeEncode(#[from] crate::isa::EncodeError),
     /// A method body contains bytes that the vendored ISA cannot decode.
     #[error("bytecode decode error in method {method_offset:#x}: {source}")]
     BytecodeDecode {
+        /// File byte offset of the failing `MethodItem`.
         method_offset: u32,
+        /// Underlying ISA decode failure.
         #[source]
         source: crate::isa::DecodeError,
     },
@@ -56,10 +62,12 @@ pub enum Error {
     /// Unknown literal tag discriminant.
     #[error("unknown literal tag {0}")]
     UnknownLiteralTag(u8),
-    /// A required field is missing (malformed ABC file).
+    /// A required field is missing or structurally invalid (malformed ABC file).
     #[error("missing required {field} in {context}")]
     Malformed {
+        /// Static name of the malformed or missing field.
         field: &'static str,
+        /// Human-readable location and diagnostic context.
         context: String,
     },
     /// Module-record blob decode/encode failure (never a silent fallback).

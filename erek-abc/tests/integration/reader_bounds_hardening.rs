@@ -21,10 +21,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use erek_abc::{
-    AccessFlags, AnnotationElemDefEx, AnnotationElemValue, Builder, Bytecode, CatchBlockDef,
-    ColumnEntry, DecodeMode, DecodeOptions, EntityRef, Error, LineEntry, LiteralArrayIdx,
-    LiteralValue, LocalVarInfo, MethodCode, MethodDebugInfo, MethodEntities, MethodIdx, SourceLang,
-    StringId, Type, adler32_abc, decode, decode_lazy, decode_with_options, encode, inspect_summary,
+    AccessFlags, Builder, DecodeMode, DecodeOptions, EntityRef, Error, LiteralArrayIdx,
+    LiteralValue, MethodCode, MethodEntities, MethodIdx, SourceLang, StringId, Type, adler32_abc,
+    builder::{AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef},
+    decode, decode_lazy, decode_with_options, encode, inspect_summary,
+    isa::Bytecode,
+    model::{ColumnEntry, LineEntry, LocalVarInfo, MethodDebugInfo},
 };
 
 fn refresh_size_and_checksum(buf: &mut [u8]) {
@@ -526,7 +528,10 @@ fn p3_file_4_method_entities_bulk_sort_last_wins_and_descending_decode_parity() 
         Bytecode::Createarraywithbuffer(erek_abc::isa::Imm(1), erek_abc::isa::EntityId(3)),
         Bytecode::Returnundefined,
     ];
-    let (code_bytes, offs) = erek_abc::isa::encode(&bcs).expect("encode isa");
+    let erek_abc::isa::EncodedCode {
+        code: code_bytes,
+        inst_offsets: offs,
+    } = erek_abc::isa::encode(&bcs).expect("encode isa");
     let m = b.class_add_method(
         cls,
         "desc_ops",
@@ -537,16 +542,26 @@ fn p3_file_4_method_entities_bulk_sort_last_wins_and_descending_decode_parity() 
         0,
     );
     b.method_set_source_lang(m, SourceLang::EcmaScript);
-    b.relocate_code_id(m, offs[0], 0, erek_abc::CodeEntity::String(s_hi))
+    b.relocate_code_id(m, offs[0], 0, erek_abc::builder::CodeEntity::String(s_hi))
         .unwrap();
-    b.relocate_code_id(m, offs[1], 0, erek_abc::CodeEntity::String(s_lo))
+    b.relocate_code_id(m, offs[1], 0, erek_abc::builder::CodeEntity::String(s_lo))
         .unwrap();
-    b.relocate_code_id(m, offs[2], 0, erek_abc::CodeEntity::String(s_hi))
+    b.relocate_code_id(m, offs[2], 0, erek_abc::builder::CodeEntity::String(s_hi))
         .unwrap();
-    b.relocate_code_id(m, offs[3], 0, erek_abc::CodeEntity::LiteralArray(la_hi))
-        .unwrap();
-    b.relocate_code_id(m, offs[4], 0, erek_abc::CodeEntity::LiteralArray(la_lo))
-        .unwrap();
+    b.relocate_code_id(
+        m,
+        offs[3],
+        0,
+        erek_abc::builder::CodeEntity::LiteralArray(la_hi),
+    )
+    .unwrap();
+    b.relocate_code_id(
+        m,
+        offs[4],
+        0,
+        erek_abc::builder::CodeEntity::LiteralArray(la_lo),
+    )
+    .unwrap();
 
     let wire = b.finalize().expect("finalize desc_ops");
     let eager = decode(&wire).expect("decode desc_ops");
@@ -580,15 +595,23 @@ fn p3_file_4_summary_vs_decode_parity_on_literal_buffer_index_target() {
     b.literal_array_add_u32(la_root, 0xDEAD_BEEF);
 
     let proto = b.create_proto(Type::Tagged, &[]);
-    let (code_bytes, offs) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code: code_bytes,
+        inst_offsets: offs,
+    } = erek_abc::isa::encode(&[
         Bytecode::Createarraywithbuffer(erek_abc::isa::Imm(0), erek_abc::isa::EntityId(0)),
         Bytecode::Returnundefined,
     ])
     .expect("encode isa");
     let m = b.class_add_method(cls, "main", proto, AccessFlags::PUBLIC, &code_bytes, 1, 0);
     b.method_set_source_lang(m, SourceLang::EcmaScript);
-    b.relocate_code_id(m, offs[0], 0, erek_abc::CodeEntity::LiteralArray(la_root))
-        .unwrap();
+    b.relocate_code_id(
+        m,
+        offs[0],
+        0,
+        erek_abc::builder::CodeEntity::LiteralArray(la_root),
+    )
+    .unwrap();
 
     let mut data = b.finalize().expect("finalize");
     let marker_pos = data
@@ -735,14 +758,17 @@ fn p3_file_4_find_region_binary_search_unsorted_and_overlapping_fallback() {
     b.class_set_source_lang(cls, SourceLang::EcmaScript);
     let s0 = b.add_string("hello_region");
     let proto = b.create_proto(Type::Tagged, &[]);
-    let (code_bytes, offs) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code: code_bytes,
+        inst_offsets: offs,
+    } = erek_abc::isa::encode(&[
         Bytecode::LdaStr(erek_abc::isa::EntityId(0)),
         Bytecode::Returnundefined,
     ])
     .unwrap();
     let m = b.class_add_method(cls, "rfn", proto, AccessFlags::PUBLIC, &code_bytes, 1, 0);
     b.method_set_source_lang(m, SourceLang::EcmaScript);
-    b.relocate_code_id(m, offs[0], 0, erek_abc::CodeEntity::String(s0))
+    b.relocate_code_id(m, offs[0], 0, erek_abc::builder::CodeEntity::String(s0))
         .unwrap();
     let base = b.finalize().expect("finalize");
 

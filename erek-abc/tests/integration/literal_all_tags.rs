@@ -246,7 +246,7 @@ fn canon_literal_slice(file: &erek_abc::File, root_values: &[LiteralValue]) -> S
     let r = |sid: erek_abc::StringId| file.strings.resolve(sid).unwrap_or("<dangling>");
     let method_name_by_idx = |idx: erek_abc::MethodIdx| {
         file.method_by_idx(idx)
-            .and_then(|(_, _, m)| file.strings.resolve(m.name))
+            .and_then(|entry| file.strings.resolve(entry.method.name))
             .unwrap_or("<unresolved>")
             .to_string()
     };
@@ -341,7 +341,7 @@ fn full_literal_tag_matrix_encodes() {
     let target_idx = erek_abc::MethodIdx(0);
     assert_eq!(
         file.method_by_idx(target_idx)
-            .and_then(|(_, _, m)| file.strings.resolve(m.name)),
+            .and_then(|entry| file.strings.resolve(entry.method.name)),
         Some("func_main_0")
     );
 

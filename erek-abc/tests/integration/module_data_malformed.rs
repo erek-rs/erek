@@ -3,7 +3,7 @@
 //! wrong-typed elements (the tagged pandasm-level representation is parsed
 //! by `ModuleData::from_literal_values`; on-disk blobs are untagged).
 
-use erek_abc::{Error, LiteralValue, ModuleData};
+use erek_abc::{Error, LiteralValue, model::ModuleData};
 
 fn sid() -> erek_abc::StringId {
     let mut pool = erek_abc::StringPool::default();

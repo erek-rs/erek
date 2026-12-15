@@ -122,7 +122,9 @@ fn dialect_routing_and_mismatch_error_matrix() {
     db.set_api(12, "");
     let g = db.add_global_class();
     let dp = db.create_proto(Type::Void, &[]);
-    let (dbc, _) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
+    let dbc = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined])
+        .unwrap()
+        .code;
     db.class_add_method(
         g,
         "func_main_0",

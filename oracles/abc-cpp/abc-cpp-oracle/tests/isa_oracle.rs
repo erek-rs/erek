@@ -5,8 +5,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::ptr;
 
 use erek_abc::isa::{
-    Bytecode, BytecodeFlags, DecodeError, EntityId, ExceptionType, Imm, Label, MIN_PREFIX_OPCODE,
-    ModernDecodeFault, Reg, RelocationError, Version, decode, encode, insn, relocate_entity_id,
+    Bytecode, BytecodeFlags, DecodeError, EncodedCode, EntityId, ExceptionType, Imm, Label,
+    MIN_PREFIX_OPCODE, ModernDecodeFault, Reg, RelocationError, Version, decode, encode, insn,
+    relocate_entity_id,
 };
 use erek_abc_isa_sys as sys;
 
@@ -318,7 +319,10 @@ fn exhaustive_all_u16_opcodes_match_cpp_oracle() {
                 let full_dec = decode(&buf[..cpp_size]).unwrap();
                 assert_eq!(full_dec, vec![(cpp_bc, 0)]);
 
-                let (rs_enc, rs_offs) = encode(&[rs_bc]).unwrap();
+                let EncodedCode {
+                    code: rs_enc,
+                    inst_offsets: rs_offs,
+                } = encode(&[rs_bc]).unwrap();
                 let cpp_enc = cpp_oracle_encode(&[rs_bc]);
                 assert_eq!(rs_offs, vec![0]);
                 assert_eq!(
@@ -418,7 +422,10 @@ fn encode_boundary_operands_and_jumps_match_cpp_byte_for_byte() {
         ));
     }
 
-    let (rs_bytes, rs_offsets) = encode(&non_jump_batch).unwrap();
+    let EncodedCode {
+        code: rs_bytes,
+        inst_offsets: rs_offsets,
+    } = encode(&non_jump_batch).unwrap();
     let cpp_bytes = cpp_oracle_encode(&non_jump_batch);
     assert_eq!(rs_offsets.len(), non_jump_batch.len());
     assert_eq!(rs_bytes, cpp_bytes, "non-jump boundary batch differs");
@@ -429,7 +436,7 @@ fn encode_boundary_operands_and_jumps_match_cpp_byte_for_byte() {
             fwd.push(mk(Label((filler + 1) as u32)));
             fwd.resize(filler + 1, insn::Ldundefined::new());
             fwd.push(insn::Returnundefined::new());
-            let (rs_fwd, _) = encode(&fwd).unwrap();
+            let rs_fwd = encode(&fwd).unwrap().code;
             let cpp_fwd = cpp_oracle_encode(&fwd);
             assert_eq!(
                 rs_fwd, cpp_fwd,
@@ -441,7 +448,7 @@ fn encode_boundary_operands_and_jumps_match_cpp_byte_for_byte() {
             bwd.resize(filler + 1, insn::Ldundefined::new());
             bwd.push(mk(Label(0)));
             bwd.push(insn::Returnundefined::new());
-            let (rs_bwd, _) = encode(&bwd).unwrap();
+            let rs_bwd = encode(&bwd).unwrap().code;
             let cpp_bwd = cpp_oracle_encode(&bwd);
             assert_eq!(
                 rs_bwd, cpp_bwd,
@@ -460,7 +467,7 @@ fn encode_boundary_operands_and_jumps_match_cpp_byte_for_byte() {
         prog.push(mk(Label((far_filler + 1) as u32)));
         prog.resize(far_filler + 1, insn::Ldundefined::new());
         prog.push(insn::Returnundefined::new());
-        let (rs_far, _) = encode(&prog).unwrap();
+        let rs_far = encode(&prog).unwrap().code;
         let cpp_far = cpp_oracle_encode(&prog);
         assert_eq!(rs_far, cpp_far, "native imm32 far jump differs from C++");
     }

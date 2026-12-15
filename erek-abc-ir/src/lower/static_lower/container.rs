@@ -6,12 +6,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use erek_abc::isa::EntityKind;
+use erek_abc::model::{
+    Annotations, ColumnEntry, LineEntry, MethodDebugInfo, ParamAnnotations, ParamInfo,
+    StaticCodeStorage, StaticMethodCode, StaticMethodEntities,
+};
 use erek_abc::{
-    AccessFlags, Annotations, CatchBlock, Class, ColumnEntry, Field, FieldIdx, FieldValue, File,
-    FileType, FunctionKind as FileFunctionKind, LineEntry, LiteralArrayIdx, Method, MethodBody,
-    MethodCode, MethodDebugInfo, MethodEntities, MethodIdx, ParamAnnotations, ParamInfo,
-    SourceLang as FileSourceLang, StaticCodeStorage, StaticEntityRef, StaticMethodCode,
-    StaticMethodEntities, StringId, StringPool, TryBlock, Type, Version,
+    AccessFlags, CatchBlock, Class, Field, FieldIdx, FieldValue, File, FileType,
+    FunctionKind as FileFunctionKind, LiteralArrayIdx, Method, MethodBody, MethodCode,
+    MethodEntities, MethodIdx, SourceLang as FileSourceLang, StaticEntityRef, StringId, StringPool,
+    TryBlock, Type, Version,
 };
 use erek_ir::{
     ClassData, ClassId, Const, ConstId, FieldData, FuncId, FunctionKind as IrFunctionKind, InstId,

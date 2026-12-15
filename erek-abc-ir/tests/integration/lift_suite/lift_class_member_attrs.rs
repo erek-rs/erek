@@ -11,8 +11,9 @@
 //! (`ecmascript/jspandafile/class_info_extractor.cpp:36-42`); pairs
 //! at-or-past that count are STATIC (`class_info_extractor.cpp:78`).
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CodeEntity, File, LiteralArrayHandle, Type, decode};
+use erek_abc::builder::{CodeEntity, LiteralArrayHandle, MethodHandle};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, File, Type, decode};
 use erek_abc_ir::lift::lift_file;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::{MemberAttrs, Op};
@@ -23,14 +24,12 @@ const L_PLACEHOLDER: EntityId = EntityId((u16::MAX - 1) as u32);
 
 /// Build a 12.x file: global class with ctor `A`, member method `has`,
 /// and `f` running `defineclasswithbuffer` over the given buffer.
-fn build_class_file(
-    fill: impl FnOnce(&mut Builder, LiteralArrayHandle, erek_abc::MethodHandle),
-) -> File {
+fn build_class_file(fill: impl FnOnce(&mut Builder, LiteralArrayHandle, MethodHandle)) -> File {
     let mut b = Builder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (ret, _) = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap();
+    let ret = encode_bytecodes(&[Bytecode::Returnundefined]).unwrap().code;
     let ctor = b.class_add_method(cls, "A", proto, AccessFlags::STATIC, &ret, 0, 3);
     let member = b.class_add_method(cls, "has", proto, AccessFlags::STATIC, &ret, 0, 4);
     let la = b.add_literal_array("members");
@@ -39,7 +38,10 @@ fn build_class_file(
         Bytecode::Defineclasswithbuffer(Imm(0), M_PLACEHOLDER, L_PLACEHOLDER, Imm(0), Reg(0)),
         Bytecode::Returnundefined,
     ];
-    let (code, offsets) = encode_bytecodes(&bytecodes).unwrap();
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&bytecodes).unwrap();
     let f = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 1, 3);
     b.relocate_code_id(f, offsets[0], 0, CodeEntity::Method(ctor))
         .unwrap();

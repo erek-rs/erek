@@ -120,7 +120,8 @@ fn static_version_header_reports_static_type() {
 
 #[test]
 fn hybrid_arkts_hap_orders_dynamic_before_static_across_info_and_dis() {
-    use erek::abc::{AccessFlags, Builder, Bytecode, SourceLang, Type, isa};
+    use erek::abc::isa::{self, Bytecode};
+    use erek::abc::{AccessFlags, Builder, SourceLang, Type};
     use erek::pkg::StoredZipBuilder;
     use erek_cli::dis;
 
@@ -130,7 +131,7 @@ fn hybrid_arkts_hap_orders_dynamic_before_static_across_info_and_dis() {
         let cls = b.add_global_class();
         b.class_set_source_lang(cls, SourceLang::EcmaScript);
         let proto = b.create_proto(Type::Void, &[]);
-        let (code, _) = isa::encode(&[Bytecode::Returnundefined]).unwrap();
+        let code = isa::encode(&[Bytecode::Returnundefined]).unwrap().code;
         let main = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 0, 3);
         b.method_set_source_lang(main, SourceLang::EcmaScript);
         b.deduplicate();

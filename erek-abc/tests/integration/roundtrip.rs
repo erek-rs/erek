@@ -1,5 +1,6 @@
 use erek_abc::{
-    AccessFlags, AnnotationElemDef, Builder, Bytecode, SourceLang, Type, decode, encode,
+    AccessFlags, Builder, SourceLang, Type, builder::AnnotationElemDef, decode, encode,
+    isa::Bytecode,
 };
 
 /// Build a minimal ABC file with one global class and one method.

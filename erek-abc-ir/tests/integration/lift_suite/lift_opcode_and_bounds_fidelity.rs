@@ -19,12 +19,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::builder::CodeEntity;
+use erek_abc::isa::{
+    Bytecode, EncodedCode, EntityId, EntityKind, Imm, Label, Reg, encode as encode_bytecodes,
+};
+use erek_abc::model::{ES_MODULE_RECORD_DESCRIPTOR, MethodDebugInfo, ModuleData, ModuleRecord};
 use erek_abc::{
-    AccessFlags, Builder, CatchBlock, CodeEntity, EntityRef, File, FileType,
-    FunctionKind as FileFunctionKind, LiteralArray, LiteralArrayIdx, LiteralValue, Method,
-    MethodBody, MethodDebugInfo, MethodIdx, SourceLang as FileSourceLang, StringPool, TryBlock,
-    Type, Version, decode,
+    AccessFlags, Builder, CatchBlock, EntityRef, File, FileType, FunctionKind as FileFunctionKind,
+    LiteralArray, LiteralArrayIdx, LiteralValue, Method, MethodBody, MethodIdx,
+    SourceLang as FileSourceLang, StringPool, TryBlock, Type, Version, decode,
 };
 use erek_abc_ir::lift::{LiftError, lift_file};
 use erek_ir::{
@@ -48,7 +51,7 @@ fn build_single(bytecodes: &[Bytecode], num_vregs: u32, num_args: u32) -> File {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = encode_bytecodes(bytecodes).unwrap();
+    let code = encode_bytecodes(bytecodes).unwrap().code;
     b.class_add_method(
         cls,
         "f",
@@ -456,7 +459,10 @@ fn r3_h1_h2_m4_superbyname_acc_gettersetter_set_name_and_deprecated_tonumeric() 
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Ldai(Imm(88)), // receiver in acc
         Bytecode::Ldsuperbyname(Imm(0), PLACEHOLDER),
         Bytecode::Sta(Reg(0)), // obj
@@ -528,7 +534,10 @@ fn r3_h3_own_store_kinds_distinguish_all_four_flavors() {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&[
         Bytecode::Lda(Reg(0)),
         Bytecode::Stownbyname(Imm(0), PLACEHOLDER, Reg(1)),
         Bytecode::Stownbynamewithnameset(Imm(0), PLACEHOLDER, Reg(1)),
@@ -1225,7 +1234,7 @@ fn module_dialect_and_pre_method_es_module_visibility() {
     //    is translated (`D3`).
     let mut strings = StringPool::default();
     let global_desc = strings.get_or_intern("L_GLOBAL;"); // StringId(0) — sorts FIRST!
-    let esm_desc = strings.get_or_intern(erek_abc::ES_MODULE_RECORD_DESCRIPTOR); // StringId(1) — sorts SECOND!
+    let esm_desc = strings.get_or_intern(ES_MODULE_RECORD_DESCRIPTOR); // StringId(1) — sorts SECOND!
     let mod_field_name = strings.get_or_intern("moduleRecordIdx");
     let main_name = strings.get_or_intern("func_main_0");
     let req_dep = strings.get_or_intern("./dep");
@@ -1292,25 +1301,25 @@ fn module_dialect_and_pre_method_es_module_visibility() {
             field_type: Type::U32,
             access_flags: AccessFlags::STATIC,
             is_external: false,
-            initial_value: Some(erek_abc::FieldValue::ModuleData(erek_abc::ModuleData {
+            initial_value: Some(erek_abc::FieldValue::ModuleData(ModuleData {
                 source_offset: 0,
                 requests: vec![req_dep],
                 records: vec![
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp_a,
                         import_name: imp_a,
                         module_request_idx: 0,
                     },
-                    erek_abc::ModuleRecord::RegularImport {
+                    ModuleRecord::RegularImport {
                         local_name: imp_b,
                         import_name: imp_b,
                         module_request_idx: 0,
                     },
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: exp_x,
                         export_name: exp_x,
                     },
-                    erek_abc::ModuleRecord::LocalExport {
+                    ModuleRecord::LocalExport {
                         local_name: exp_y,
                         export_name: exp_y,
                     },

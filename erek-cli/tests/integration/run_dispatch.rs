@@ -620,7 +620,9 @@ fn stdout_helpers_and_binary_treat_broken_pipe_as_clean_exit_zero() {
     b.set_api(12, "");
     let cls = b.add_global_class();
     let proto = b.create_proto(erek_abc::Type::Void, &[]);
-    let (code, _) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
+    let code = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined])
+        .unwrap()
+        .code;
     for i in 0..400 {
         b.class_add_method(
             cls,
@@ -806,8 +808,9 @@ fn timings_flag_writes_to_stderr_and_keeps_stdout_byte_identical() {
 
 #[test]
 fn forensic_flag_recovers_healthy_methods_on_corrupt_abc_and_rejects_writers() {
-    use erek_abc::isa::{Bytecode, EntityId, Imm};
-    use erek_abc::{AccessFlags, Builder, CodeEntity, SourceLang, Type};
+    use erek_abc::builder::CodeEntity;
+    use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm};
+    use erek_abc::{AccessFlags, Builder, SourceLang, Type};
 
     // Build a 2-method `.abc`: `func_main_0` (healthy) + `decoy_bad` (whose
     // bytecode we corrupt with invalid opcode `0xfe`), PLUS flip the header
@@ -820,8 +823,10 @@ fn forensic_flag_recovers_healthy_methods_on_corrupt_abc_and_rejects_writers() {
     let placeholder = EntityId(u16::MAX as u32);
 
     let s_ok = b.add_string("recovered_forensic_payload");
-    let (ok_code, ok_offs) =
-        erek_abc::isa::encode(&[Bytecode::LdaStr(placeholder), Bytecode::Return]).unwrap();
+    let EncodedCode {
+        code: ok_code,
+        inst_offsets: ok_offs,
+    } = erek_abc::isa::encode(&[Bytecode::LdaStr(placeholder), Bytecode::Return]).unwrap();
     let ok_m = b.class_add_method(
         cls,
         "func_main_0",
@@ -840,7 +845,7 @@ fn forensic_flag_recovers_healthy_methods_on_corrupt_abc_and_rejects_writers() {
         Bytecode::Ldai(Imm(0x42)),
         Bytecode::Return,
     ];
-    let (decoy_code, _) = erek_abc::isa::encode(&marker).unwrap();
+    let decoy_code = erek_abc::isa::encode(&marker).unwrap().code;
     b.class_add_method(
         cls,
         "decoy_bad",

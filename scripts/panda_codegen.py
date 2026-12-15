@@ -3039,6 +3039,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
         "    pub struct BytecodeFlags: u32 {",
     ]
     for idx, f in enumerate(isa.properties):
+        lines.append(f"        /// `{f['tag']}` instruction property flag.")
         lines.append(f"        const {f['tag'].upper()} = 0x{1 << idx:x};")
     lines.extend(
         [
@@ -3058,6 +3059,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
         ]
     )
     for idx, f in enumerate(isa.exceptions):
+        lines.append(f"        /// `{f['tag']}` exception classification flag.")
         lines.append(f"        const {f['tag'].upper()} = 0x{1 << idx:x};")
     lines.extend(
         [
@@ -3088,6 +3090,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
             if op.is_id and op.name not in seen_ek:
                 seen_ek.append(op.name)
     for ek in seen_ek:
+        lines.append(f"    /// `{ek}` entity operand role.")
         lines.append(f"    {entity_kind_variant_rs(ek)},")
     lines.extend(
         [
@@ -3130,7 +3133,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
             "",
             "/// Wide-displacement (`> i16`) encoding strategy for a jump mnemonic.",
             "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-            "pub enum WideJumpKind {",
+            "pub(crate) enum WideJumpKind {",
             "    /// Direct 5-byte `op_imm32 rel32` instruction (`jmp`, `jeqz`, `jnez`).",
             "    NativeImm32(u8),",
             "    /// 7-byte trampoline: `inv_op_imm8 +7; jmp_imm32 (target - (pc + 2))`.",
@@ -3141,7 +3144,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
             "",
             "/// Pure-Rust jump encoding metadata extracted from a [`Bytecode`] jump variant.",
             "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-            "pub struct JumpEncodeMeta {",
+            "pub(crate) struct JumpEncodeMeta {",
             "    /// Target instruction index in the input slice.",
             "    pub target: Label,",
             "    /// Optional 8-bit register operand (`jeq`, `jne`, `jstricteq`, `jnstricteq`).",
@@ -3156,10 +3159,12 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
             "",
             "/// Pure-Rust pre-encoded instruction classification for linear branch relaxation.",
             "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-            "pub enum EncodeInsnKind {",
+            "pub(crate) enum EncodeInsnKind {",
             "    /// Non-jump instruction pre-packed in its minimal legal format (`len <= 16`).",
             "    Fixed {",
+            "        /// Packed instruction bytes (`bytes[..len as usize]`).",
             "        bytes: [u8; 16],",
+            "        /// Encoded instruction byte length (`<= 16`).",
             "        len: u8,",
             "    },",
             "    /// Jump instruction whose byte width (`2..=8`) is resolved during branch relaxation.",
@@ -3678,7 +3683,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
             "    /// instructions into their narrowest legal ISA format, matching upstream",
             "    /// `BytecodeEmitter` format selection bit-for-bit.",
             '    #[allow(clippy::too_many_lines, reason = "generated per-mnemonic dispatch")]',
-            "    pub fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {",
+            "    pub(crate) fn classify_for_encode(&self) -> Result<EncodeInsnKind, ()> {",
             "        match *self {",
         ]
     )
@@ -3954,11 +3959,13 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
             for idx, op in enumerate(ops)
         ]
         args_list = ", ".join(f"a{idx}" for idx in range(len(ops)))
+        lines.append(f"    /// Constructor namespace for `{mnemonic}` ([`Bytecode::{vname}`]).")
         lines.append(f"    pub struct {vname};")
         lines.append(f"    impl {vname} {{")
         if not params:
             lines.extend(
                 [
+                    f"        /// Construct [`Bytecode::{vname}`] (`{mnemonic}`).",
                     "        #[inline]",
                     "        pub const fn new() -> Bytecode {",
                     f"            Bytecode::{vname}",
@@ -3968,6 +3975,7 @@ def gen_bytecode_rs(isa: PandaIsaModel) -> str:
         else:
             lines.extend(
                 [
+                    f"        /// Construct [`Bytecode::{vname}`] (`{mnemonic}`).",
                     "        #[inline]",
                     f"        pub const fn new({', '.join(params)}) -> Bytecode {{",
                     f"            Bytecode::{vname}({args_list})",

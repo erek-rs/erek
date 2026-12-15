@@ -5,9 +5,13 @@
 //! encode path over them is exercised only here.
 
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, CodeEntity, ColumnEntry,
-    FieldValue, FunctionKind, LineEntry, LocalVarInfo, MethodDebugInfo, ParamInfo, SourceLang,
-    Type, decode, encode,
+    AccessFlags, Builder, FieldValue, FunctionKind, SourceLang, Type,
+    builder::CodeEntity,
+    decode, encode,
+    model::{
+        Annotation, AnnotationElem, AnnotationValue, ColumnEntry, LineEntry, LocalVarInfo,
+        MethodDebugInfo, ParamInfo,
+    },
 };
 
 /// Minimal base: one global class with one trivial method, decoded to a
@@ -422,7 +426,10 @@ fn relocate_code_id_class_and_field_entities() {
     let fld = b.class_add_field(cls, "fld", Type::I32, AccessFlags::PUBLIC);
     let proto = b.create_proto(Type::Tagged, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::LdaStr(placeholder),
         Bytecode::Returnundefined,
@@ -467,10 +474,10 @@ fn param_type_annotation_wrappers() {
     let name = b.add_string("value");
     let ann = b.create_annotation_ex(
         cls,
-        &[erek_abc::AnnotationElemDefEx {
+        &[erek_abc::builder::AnnotationElemDefEx {
             name,
             tag: b'7',
-            value: erek_abc::AnnotationElemValue::Scalar(42),
+            value: erek_abc::builder::AnnotationElemValue::Scalar(42),
         }],
     );
     // The type/runtime-type wrappers exist for ABI parity; the vendored

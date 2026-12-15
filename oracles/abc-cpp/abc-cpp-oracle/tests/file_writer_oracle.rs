@@ -13,11 +13,15 @@
 use std::ffi::{CString, c_char};
 use std::sync::Mutex;
 
-use erek_abc::isa::{Bytecode, EntityId, Imm, Reg};
+use erek_abc::builder::{
+    AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, CatchBlockDef, CodeEntity,
+    ModuleRecordDef,
+};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Reg};
+use erek_abc::model::MethodHandleType;
 use erek_abc::{
-    AccessFlags, AnnotationElemDef, AnnotationElemDefEx, AnnotationElemValue, Builder,
-    CatchBlockDef, CodeEntity, EncodeOptions, FunctionKind, MethodHandleType, ModuleRecordDef,
-    SourceLang, StringId, Type, Version, decode, encode_with_options, validate_checksum,
+    AccessFlags, Builder, EncodeOptions, FunctionKind, SourceLang, StringId, Type, Version, decode,
+    encode_with_options, validate_checksum,
 };
 use erek_abc_file_sys as sys;
 
@@ -649,7 +653,10 @@ fn oracle_field_values_alignment_and_method_overload_sorting() {
 #[test]
 fn oracle_code_try_catch_staging_and_relocate_code_id() {
     let placeholder = EntityId(u16::MAX as u32);
-    let (caller_insns, offsets) = erek_abc::isa::encode(&[
+    let EncodedCode {
+        code: caller_insns,
+        inst_offsets: offsets,
+    } = erek_abc::isa::encode(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)),
         Bytecode::Definefunc(Imm(1), placeholder, Imm(0)),
@@ -659,12 +666,13 @@ fn oracle_code_try_catch_staging_and_relocate_code_id() {
     ])
     .expect("encode caller bytecodes");
 
-    let (ret_insns, _) = erek_abc::isa::encode(&[
+    let ret_insns = erek_abc::isa::encode(&[
         Bytecode::Ldundefined,
         Bytecode::Returnundefined,
         Bytecode::Returnundefined,
     ])
-    .expect("encode try/catch body");
+    .expect("encode try/catch body")
+    .code;
 
     // --- Pure-Rust Builder ---
     let mut rb = Builder::new();
@@ -963,7 +971,10 @@ fn oracle_code_try_catch_staging_and_relocate_code_id() {
     // Also test `CodeEntity::Class` and `CodeEntity::Field` (regular + foreign)
     // byte-for-byte against `AbcCodeEntityKind_ABC_CODE_CLASS` and `ABC_CODE_FIELD`
     // at API 9 (`[9, 0, 0, 0]`, where `FIELD` index tables are emitted!).
-    let (raw_ops, raw_offs) = erek_abc::isa::encode(&[
+    let EncodedCode {
+        code: raw_ops,
+        inst_offsets: raw_offs,
+    } = erek_abc::isa::encode(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::LdaStr(placeholder),
         Bytecode::LdaStr(placeholder),
@@ -2167,14 +2178,20 @@ fn oracle_multi_index_header_region_splitting_over_65534() {
         bcs_a.push(Bytecode::LdaStr(placeholder));
     }
     bcs_a.push(Bytecode::Returnundefined);
-    let (code_a, offs_a) = erek_abc::isa::encode(&bcs_a).expect("encode m0");
+    let EncodedCode {
+        code: code_a,
+        inst_offsets: offs_a,
+    } = erek_abc::isa::encode(&bcs_a).expect("encode m0");
 
     let mut bcs_b = Vec::with_capacity(N_B + 1);
     for _ in 0..N_B {
         bcs_b.push(Bytecode::LdaStr(placeholder));
     }
     bcs_b.push(Bytecode::Returnundefined);
-    let (code_b, offs_b) = erek_abc::isa::encode(&bcs_b).expect("encode m1");
+    let EncodedCode {
+        code: code_b,
+        inst_offsets: offs_b,
+    } = erek_abc::isa::encode(&bcs_b).expect("encode m1");
 
     // Pre-build CStrings once so both builders consume identical string bytes fast.
     let total = N_A + N_B;

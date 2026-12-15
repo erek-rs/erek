@@ -370,7 +370,9 @@ fn photos_hap_live_operands_compare_branch_rewrites_and_relifts_cleanly() {
     let cls = file_builder.add_global_class();
     file_builder.class_set_source_lang(cls, SourceLang::EcmaScript);
     let proto = file_builder.create_proto(Type::Tagged, &[Type::Tagged, Type::Tagged]);
-    let (stub_code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).expect("encode stub");
+    let stub_code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+        .expect("encode stub")
+        .code;
     let m_h = file_builder.class_add_method(cls, "f", proto, AccessFlags::STATIC, &stub_code, 0, 2);
     file_builder.method_set_source_lang(m_h, SourceLang::EcmaScript);
     let base_bytes = file_builder.finalize().expect("finalize base file");

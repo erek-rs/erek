@@ -5,8 +5,9 @@
 //! oracle (inlining must not change observable behavior).
 
 use crate::common;
-use erek_abc::isa::{Bytecode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CatchBlockDef, File, Type};
+use erek_abc::builder::{CatchBlockDef, CodeEntity};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
@@ -42,7 +43,7 @@ fn build_call_file() -> File {
     let proto_void = builder.create_proto(Type::Void, &[]);
     let proto_int = builder.create_proto(Type::Void, &[Type::I32]);
 
-    let (g_code, _) = encode_bytecodes(&[
+    let EncodedCode { code: g_code, .. } = encode_bytecodes(&[
         Bytecode::Ldai(Imm(1)),
         Bytecode::Add2(Imm(0), Reg(3)),
         Bytecode::Return,
@@ -51,7 +52,10 @@ fn build_call_file() -> File {
     let g = builder.class_add_method(class, "g", proto_int, AccessFlags::STATIC, &g_code, 0, 4);
 
     let placeholder = EntityId(u16::MAX as u32);
-    let (f_code, f_offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code: f_code,
+        inst_offsets: f_offsets,
+    } = encode_bytecodes(&[
         Bytecode::Ldai(Imm(41)),
         Bytecode::Sta(Reg(0)),
         Bytecode::Definefunc(Imm(0), placeholder, Imm(1)),
@@ -61,7 +65,7 @@ fn build_call_file() -> File {
     .unwrap();
     let f = builder.class_add_method(class, "f", proto_void, AccessFlags::STATIC, &f_code, 1, 3);
     builder
-        .relocate_code_id(f, f_offsets[2], 0, erek_abc::CodeEntity::Method(g))
+        .relocate_code_id(f, f_offsets[2], 0, CodeEntity::Method(g))
         .unwrap();
     builder.deduplicate();
     erek_abc::decode(&builder.finalize().unwrap()).unwrap()
@@ -149,11 +153,15 @@ fn build_try_call_file() -> File {
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
 
-    let (g_code, _) = encode_bytecodes(&[Bytecode::Ldai(Imm(42)), Bytecode::Return]).unwrap();
+    let EncodedCode { code: g_code, .. } =
+        encode_bytecodes(&[Bytecode::Ldai(Imm(42)), Bytecode::Return]).unwrap();
     let g = builder.class_add_method(class, "g", proto, AccessFlags::STATIC, &g_code, 0, 3);
 
     let placeholder = EntityId(u16::MAX as u32);
-    let (f_code, f_offsets) = encode_bytecodes(&[
+    let EncodedCode {
+        code: f_code,
+        inst_offsets: f_offsets,
+    } = encode_bytecodes(&[
         Bytecode::Definefunc(Imm(0), placeholder, Imm(0)), // 0
         Bytecode::Callarg0(Imm(0)),                        // 1
         Bytecode::Jmp(Label(5)),                           // 2
@@ -164,7 +172,7 @@ fn build_try_call_file() -> File {
     .unwrap();
     let f = builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &f_code, 0, 3);
     builder
-        .relocate_code_id(f, f_offsets[0], 0, erek_abc::CodeEntity::Method(g))
+        .relocate_code_id(f, f_offsets[0], 0, CodeEntity::Method(g))
         .unwrap();
     let code = builder.create_code(&f_code, 0, 0);
     builder.code_add_try_block(

@@ -103,12 +103,16 @@ impl LiteralArrayIdx {
 /// source-file offsets (`#50` `R3-D2`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiteralValue {
+    /// Boolean literal (`LiteralTag::BOOL = 0x01`).
     Bool(bool),
-    /// 8-bit integer literal (`TAGVALUE`/`INTEGER_8` tag 0x00; present in
-    /// real 12.x files — audit finding #A1).
+    /// 8-bit integer literal (`TAGVALUE`/`INTEGER_8` tag `0x00`; present in
+    /// real `12.x` files).
     Integer8(u8),
+    /// 32-bit integer literal (`LiteralTag::INTEGER = 0x02`).
     Integer(u32),
+    /// 32-bit IEEE-754 floating-point literal (`LiteralTag::FLOAT = 0x03`).
     Float(f32),
+    /// 64-bit IEEE-754 floating-point literal (`LiteralTag::DOUBLE = 0x04`).
     Double(f64),
     /// Interned string content.
     String(crate::StringId),

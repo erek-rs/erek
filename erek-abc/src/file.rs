@@ -2010,6 +2010,12 @@ pub(crate) struct RawCatchBlock {
     pub code_size: u32,
 }
 
+pub(crate) struct RawAnnotationElement {
+    pub name_off: u32,
+    pub tag: u8,
+    pub value_raw: u32,
+}
+
 pub(crate) struct RawAnnotation<'a> {
     pub class_off: u32,
     pub count: u16,
@@ -2019,16 +2025,20 @@ pub(crate) struct RawAnnotation<'a> {
 
 impl RawAnnotation<'_> {
     #[inline]
-    pub fn element(&self, index: u16) -> Option<(u32, u8, u32)> {
+    pub(crate) fn element(&self, index: u16) -> Option<RawAnnotationElement> {
         if index >= self.count {
             return None;
         }
         let idx = usize::from(index);
         let epos = idx * 8;
         let name_off = read_u32_at(self.elements_sp, epos)?;
-        let value = read_u32_at(self.elements_sp, epos + 4)?;
+        let value_raw = read_u32_at(self.elements_sp, epos + 4)?;
         let tag = *self.tags_sp.get(idx)?;
-        Some((name_off, tag, value))
+        Some(RawAnnotationElement {
+            name_off,
+            tag,
+            value_raw,
+        })
     }
 }
 

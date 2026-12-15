@@ -16,8 +16,8 @@
 //!   so `encode` relocates both levels cleanly.
 
 use erek_abc::{
-    AccessFlags, Builder, Error, FieldValue, LiteralValue, ModuleRecordDef, SourceLang, Type,
-    decode, encode, pandasm,
+    AccessFlags, Builder, Error, FieldValue, LiteralValue, SourceLang, Type,
+    builder::ModuleRecordDef, decode, encode, pandasm,
 };
 
 /// Build a minimal well-formed file (global class + entry method) and let
@@ -135,7 +135,7 @@ fn type_summary_offset_with_nested_literal_arrays_roundtrips_and_relocates() {
                 interfaces: Vec::new(),
                 methods: Vec::new(),
                 fields: Vec::new(),
-                annotations: erek_abc::Annotations::default(),
+                annotations: erek_abc::model::Annotations::default(),
             },
         );
     }

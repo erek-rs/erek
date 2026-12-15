@@ -4,6 +4,9 @@
 //! shapes, `_ESSlotNumberAnnotation` synchronization, `param_annotations`
 //! `MethodIdx` remapping, and multi-batch `decode_lazy` determinism.
 
+use erek_abc::model::{
+    ES_SCOPE_NAMES_RECORD_DESCRIPTOR, JSON_FILE_CONTENT_FIELD, TYPE_SUMMARY_OFFSET_FIELD,
+};
 use erek_abc::{FunctionKind as FileFunctionKind, LiteralValue, Method, MethodBody, MethodCode};
 use erek_ir::{
     AnnValue, Block, ClassData, ClassId, Const, FieldData, FunctionData,
@@ -177,7 +180,9 @@ fn rewrite_file_materializes_synthesized_entities() {
     let cls = b.add_global_class();
     b.class_set_source_lang(cls, FileSourceLang::EcmaScript);
     let proto = b.create_proto(Type::Tagged, &[]);
-    let (code, _) = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined]).unwrap();
+    let code = erek_abc::isa::encode(&[erek_abc::isa::Bytecode::Returnundefined])
+        .unwrap()
+        .code;
     let m_h = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 0, 0);
     b.method_set_source_lang(m_h, FileSourceLang::EcmaScript);
     let base_bytes = b.finalize().unwrap();
@@ -360,7 +365,7 @@ fn typed_array_literals_and_string_field_initializers_lower_losslessly() {
     cls.modifiers = Modifiers::PUBLIC;
 
     let str_field_name = m.sym.intern("GREETING");
-    let json_field_name = m.sym.intern(erek_abc::JSON_FILE_CONTENT_FIELD);
+    let json_field_name = m.sym.intern(JSON_FILE_CONTENT_FIELD);
     let hello_sym = m.sym.intern("hello-ark");
     let json_sym = m.sym.intern("{\"ok\":true}");
     let c_hello = m.consts.intern(Const::String(hello_sym));
@@ -827,11 +832,12 @@ fn rewrite_file_owned_and_lazy_span_base_file_are_byte_identical_across_batches(
     let cls = b.add_global_class();
     b.class_set_source_lang(cls, FileSourceLang::EcmaScript);
     let proto = b.create_proto(Type::Tagged, &[Type::Tagged]);
-    let (code, _) = erek_abc::isa::encode(&[
+    let code = erek_abc::isa::encode(&[
         erek_abc::isa::Bytecode::Lda(erek_abc::isa::Reg(0)),
         erek_abc::isa::Bytecode::Return,
     ])
-    .unwrap();
+    .unwrap()
+    .code;
     let m_h = b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 0, 1);
     b.method_set_source_lang(m_h, FileSourceLang::EcmaScript);
     let base_bytes = b.finalize().unwrap();
@@ -1764,7 +1770,7 @@ fn incompatible_and_conflicting_module_records_return_deterministic_errors() {
             lower_module(&m, Version::new(12, 0, 6, 0)).expect("single unowned ESM must lower");
         let rec_sid = lowered
             .strings
-            .get(erek_abc::ES_MODULE_RECORD_DESCRIPTOR)
+            .get(ES_MODULE_RECORD_DESCRIPTOR)
             .expect("_ESModuleRecord emitted");
         assert!(
             lowered.classes[&rec_sid]
@@ -2167,11 +2173,11 @@ fn rewrite_file_owned_preserves_mutates_clears_and_synthesizes_record_array_fiel
     let f64_arr_sid = strings.get_or_intern("[D");
     let f64_2d_sid = strings.get_or_intern("[[D");
     let str_arr_sid = strings.get_or_intern("[Lpanda/String;");
-    let scope_rec_sid = strings.get_or_intern(erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let scope_rec_sid = strings.get_or_intern(ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
     let scope_file_sid = strings.get_or_intern("entry.ets");
     let unit_sid = strings.get_or_intern("LModuleUnit;");
-    let scope_names_sid = strings.get_or_intern(erek_abc::SCOPE_NAMES_FIELD);
-    let type_summary_sid = strings.get_or_intern(erek_abc::TYPE_SUMMARY_OFFSET_FIELD);
+    let scope_names_sid = strings.get_or_intern(SCOPE_NAMES_FIELD);
+    let type_summary_sid = strings.get_or_intern(TYPE_SUMMARY_OFFSET_FIELD);
     let f_untouched_dup_sid = strings.get_or_intern("untouched_dup");
     let f_mutated_f64_sid = strings.get_or_intern("mutated_f64");
     let f_populated_sid = strings.get_or_intern("populated_from_none");
@@ -2402,7 +2408,7 @@ fn rewrite_file_owned_preserves_mutates_clears_and_synthesizes_record_array_fiel
     m.classes.push(ClassData::new(str_arr_sym, str_arr_sym));
 
     // `_ESScopeNamesRecord` (`ClassId(4)`)
-    let scope_rec_sym = m.sym.intern(erek_abc::ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
+    let scope_rec_sym = m.sym.intern(ES_SCOPE_NAMES_RECORD_DESCRIPTOR);
     let scope_file_sym = m.sym.intern("entry.ets");
     let mut scope_rec_cls = ClassData::new(scope_rec_sym, scope_rec_sym);
     scope_rec_cls.modifiers = Modifiers::PUBLIC;
@@ -2477,8 +2483,8 @@ fn rewrite_file_owned_preserves_mutates_clears_and_synthesizes_record_array_fiel
     unit_cls.scope_names = Some(scope_shape);
     unit_cls.methods.push(FuncId::new(0));
     let pub_static = Modifiers::PUBLIC | Modifiers::STATIC;
-    let sn_sym = m.sym.intern(erek_abc::SCOPE_NAMES_FIELD);
-    let ts_sym = m.sym.intern(erek_abc::TYPE_SUMMARY_OFFSET_FIELD);
+    let sn_sym = m.sym.intern(SCOPE_NAMES_FIELD);
+    let ts_sym = m.sym.intern(TYPE_SUMMARY_OFFSET_FIELD);
     let untouched_sym = m.sym.intern("untouched_dup");
     let mutated_sym = m.sym.intern("mutated_f64");
     let populated_sym = m.sym.intern("populated_from_none");

@@ -6,7 +6,7 @@ use super::generated::{HbcBuiltin, HbcVersion, RawMnemonic};
 use super::op::HbcOp;
 
 bitflags! {
-    /// Classification bitflags for [`RawMnemonic`] and [`HbcOp`] (symmetric to `erek_abc::BytecodeFlags`).
+    /// Classification bitflags for [`RawMnemonic`] and [`HbcOp`] (symmetric to `erek_abc::isa::BytecodeFlags`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct HbcOpFlags: u16 {
         /// Instruction may raise a JS-catchable exception in the Hermes VM.

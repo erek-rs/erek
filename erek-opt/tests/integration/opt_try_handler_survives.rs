@@ -10,8 +10,9 @@
 //! control-flow path.
 
 use crate::common;
-use erek_abc::isa::{Bytecode, EntityId, Imm, Label, encode as encode_bytecodes};
-use erek_abc::{AccessFlags, Builder, CatchBlockDef, CodeEntity, File, Type};
+use erek_abc::builder::{CatchBlockDef, CodeEntity};
+use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, encode as encode_bytecodes};
+use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
@@ -208,7 +209,10 @@ fn build_try_file() -> File {
         Bytecode::Return,
         Bytecode::Return,
     ];
-    let (bytes, offsets) = encode_bytecodes(&code_seq).unwrap();
+    let EncodedCode {
+        code: bytes,
+        inst_offsets: offsets,
+    } = encode_bytecodes(&code_seq).unwrap();
     // Try blocks attach via a separate CodeHandle (inline code would
     // orphan); see erek-abc's encode path for the same pattern.
     let method = builder.class_add_method(class, "f", proto, AccessFlags::STATIC, &[], 0, 0);

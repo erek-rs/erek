@@ -1095,7 +1095,9 @@ fn static_arkts_dialect_and_all_28_static_ops_return_unsupported_instruction() {
     dyn_builder.set_api(12, "");
     let g = dyn_builder.add_global_class();
     let p = dyn_builder.create_proto(Type::Void, &[]);
-    let (ret_bc, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let ret_bc = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+        .unwrap()
+        .code;
     dyn_builder.class_add_method(
         g,
         "main",

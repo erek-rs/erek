@@ -4,7 +4,11 @@
 //! individually.
 
 use erek_abc::isa::Bytecode;
-use erek_abc::{AccessFlags, AnnotationElemDefEx, AnnotationElemValue, Builder, Type, decode};
+use erek_abc::{
+    AccessFlags, Builder, Type,
+    builder::{AnnotationElemDefEx, AnnotationElemValue},
+    decode,
+};
 
 /// Two static methods with byte-identical bodies (a debug info item each,
 /// so the debug-info dedup arm is exercised too).
@@ -13,7 +17,10 @@ fn build_identical_methods(dedup: impl FnOnce(&mut Builder)) -> Vec<u8> {
     b.set_api(12, "beta1");
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     // The debug items must SET_FILE: a line program that never sets a
     // file in a class without a source-file record leaves the vendor
     // extractor's file_ = EntityId(0), which throws INVALID_FILE_OFFSET
@@ -62,7 +69,10 @@ fn build_identical_annotations(dedup: impl FnOnce(&mut Builder)) -> Vec<u8> {
     b.set_api(12, "beta1");
     let global = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     b.class_add_method(
         global,
         "func_main_0",

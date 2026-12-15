@@ -1,7 +1,10 @@
 use erek_abc::isa::*;
 
 pub fn assert_roundtrip(program: &[Bytecode]) {
-    let (bytes, _) = encode(program).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: bytes,
+        inst_offsets: _,
+    } = encode(program).unwrap();
     let decoded = decode(&bytes).unwrap();
     assert_eq!(decoded.len(), program.len(), "length mismatch");
     for (i, (a, (b, _))) in program.iter().zip(&decoded).enumerate() {

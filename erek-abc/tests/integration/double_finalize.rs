@@ -10,7 +10,7 @@
 //! append) fails loudly here instead of corrupting output.
 
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, encode};
-use erek_abc::{AccessFlags, Builder, CodeEntity, EntityRef, LiteralValue, Type, decode};
+use erek_abc::{AccessFlags, Builder, EntityRef, LiteralValue, Type, builder::CodeEntity, decode};
 
 #[test]
 fn second_finalize_produces_identical_bytes() {
@@ -20,7 +20,10 @@ fn second_finalize_produces_identical_bytes() {
     // Placeholder operands, relocated after layout below. The literal array
     // must be referenced by an instruction, or the writer does not emit it.
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode(&[
         Bytecode::LdaStr(placeholder),
         Bytecode::Createarraywithbuffer(Imm(1), placeholder),
         Bytecode::Returnundefined,
@@ -80,7 +83,10 @@ fn staged_items_added_after_finalize_accumulate() {
     let class = builder.add_global_class();
     let proto = builder.create_proto(Type::Void, &[]);
     let placeholder = EntityId(u16::MAX as u32);
-    let (code, offsets) = encode(&[
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: offsets,
+    } = encode(&[
         Bytecode::Createarraywithbuffer(Imm(1), placeholder),
         Bytecode::Returnundefined,
     ])

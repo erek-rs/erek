@@ -458,7 +458,7 @@ fn slot_number_annotation(file: &erek_abc::File, method: &erek_abc::Method) -> O
         .flat_map(|ann| &ann.elements)
         .filter(|e| file.strings.resolve(e.name) == Some("SlotNumber"))
         .find_map(|e| match e.value {
-            erek_abc::AnnotationValue::U32(v) => Some(v),
+            erek_abc::model::AnnotationValue::U32(v) => Some(v),
             _ => None,
         })
 }

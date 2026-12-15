@@ -8,7 +8,9 @@ use crate::model::Annotation;
 
 /// Annotation element with resolved name.
 pub struct AnnotationElem {
+    /// Interned element key name.
     pub name: crate::StringId,
+    /// Resolved typed element value.
     pub value: AnnotationValue,
 }
 
@@ -16,14 +18,23 @@ pub struct AnnotationElem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MethodHandleType {
+    /// Write a static field (`PUT_STATIC`).
     PutStatic = sys::MethodHandleType_PUT_STATIC,
+    /// Read a static field (`GET_STATIC`).
     GetStatic = sys::MethodHandleType_GET_STATIC,
+    /// Write an instance field (`PUT_INSTANCE`).
     PutInstance = sys::MethodHandleType_PUT_INSTANCE,
+    /// Read an instance field (`GET_INSTANCE`).
     GetInstance = sys::MethodHandleType_GET_INSTANCE,
+    /// Invoke a static method (`INVOKE_STATIC`).
     InvokeStatic = sys::MethodHandleType_INVOKE_STATIC,
+    /// Invoke a virtual/instance method (`INVOKE_INSTANCE`).
     InvokeInstance = sys::MethodHandleType_INVOKE_INSTANCE,
+    /// Invoke a constructor (`INVOKE_CONSTRUCTOR`).
     InvokeConstructor = sys::MethodHandleType_INVOKE_CONSTRUCTOR,
+    /// Invoke a direct/private method (`INVOKE_DIRECT`).
     InvokeDirect = sys::MethodHandleType_INVOKE_DIRECT,
+    /// Invoke an interface method (`INVOKE_INTERFACE`).
     InvokeInterface = sys::MethodHandleType_INVOKE_INTERFACE,
 }
 
@@ -53,6 +64,7 @@ impl MethodHandleType {
 /// A resolved method handle reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ResolvedMethodHandle {
+    /// Operation kind performed by this method handle.
     pub handle_type: MethodHandleType,
     /// Interned name of the referenced field or method.
     pub entity: crate::StringId,
@@ -74,7 +86,7 @@ pub struct ResolvedMethodHandle {
 /// All variants are fully resolved at decode time:
 /// - String, Record, Method, Enum → interned [`StringId`](crate::StringId)
 ///   (plus dense [`MethodIdx`](crate::MethodIdx) / [`FieldIdx`](crate::FieldIdx) handles)
-/// - Annotation → iteratively resolved nested [`Annotation`](crate::Annotation)
+/// - Annotation → iteratively resolved nested [`Annotation`](crate::model::Annotation)
 /// - MethodHandle → resolved [`ResolvedMethodHandle`]
 /// - LiteralArray → resolved [`LiteralValue`](crate::LiteralValue) items
 ///   (nested [`LiteralArrayIdx`](crate::LiteralArrayIdx) and
@@ -85,51 +97,72 @@ pub struct ResolvedMethodHandle {
 /// explicit heap workstacks so arbitrarily deep annotation trees never overflow
 /// the call stack.
 pub enum AnnotationValue {
+    /// 1-bit boolean scalar (`'1'`).
     Bool(bool),
+    /// Signed 8-bit integer scalar (`'2'`).
     I8(i8),
+    /// Unsigned 8-bit integer scalar (`'3'`).
     U8(u8),
+    /// Signed 16-bit integer scalar (`'4'`).
     I16(i16),
+    /// Unsigned 16-bit integer scalar (`'5'`).
     U16(u16),
+    /// Signed 32-bit integer scalar (`'6'`).
     I32(i32),
+    /// Unsigned 32-bit integer scalar (`'7'`).
     U32(u32),
+    /// Signed 64-bit integer scalar (`'8'`).
     I64(i64),
+    /// Unsigned 64-bit integer scalar (`'9'`).
     U64(u64),
+    /// 32-bit IEEE-754 float scalar (`'A'`).
     F32(f32),
+    /// 64-bit IEEE-754 float scalar (`'B'`).
     F64(f64),
-    /// Interned string content.
+    /// Interned string content (`'C'`).
     String(crate::StringId),
-    /// Interned class descriptor.
+    /// Interned class descriptor (`'D'`).
     Record(crate::StringId),
-    /// Referenced method: interned name, optional [`MethodIdx`](crate::MethodIdx)
+    /// Referenced method (`'E'`): interned name, optional [`MethodIdx`](crate::MethodIdx)
     /// into [`File::all_methods`](crate::File::all_methods), and source-file
     /// item offset (`0` when hand-built).
     Method {
+        /// Interned method name.
         name: crate::StringId,
+        /// Resolved [`MethodIdx`](crate::MethodIdx) when owned by a class in [`File::classes`](crate::File::classes).
         method: Option<crate::MethodIdx>,
+        /// Wire offset of the target `MethodItem` (`0` on hand-built models).
         offset: u32,
     },
-    /// Referenced enum field: interned name, optional [`FieldIdx`](crate::FieldIdx)
+    /// Referenced enum field (`'F'`): interned name, optional [`FieldIdx`](crate::FieldIdx)
     /// into [`File::all_fields`](crate::File::all_fields), and source-file
     /// item offset (`0` when hand-built).
     Enum {
+        /// Interned enum field name.
         name: crate::StringId,
+        /// Resolved [`FieldIdx`](crate::FieldIdx) when owned by a class in [`File::classes`](crate::File::classes).
         field: Option<crate::FieldIdx>,
+        /// Wire offset of the target `FieldItem` (`0` on hand-built models).
         offset: u32,
     },
-    /// Recursively resolved nested annotation.
+    /// Iteratively resolved nested annotation (`'G'`).
     Annotation(Box<crate::model::Annotation>),
-    /// Resolved method handle with type and entity reference.
+    /// Resolved method handle with type and entity reference (`'J'`).
     MethodHandle(ResolvedMethodHandle),
-    /// Resolved literal array contents.
+    /// Resolved literal array contents (`'#'`).
     LiteralArray(Vec<crate::LiteralValue>),
+    /// Void sentinel value (`'I'`).
     Void,
+    /// Null string pointer sentinel (`'*'`).
     StringNullptr,
-    /// Resolved typed array of annotation values.
+    /// Resolved typed array of annotation values (`'H'`, `'K'`..`'Z'`, `'@'`).
     ///
     /// `tag` preserves the original array element type tag from the ABC file
     /// (e.g. `ArrayU1`, `ArrayI8`, `ArrayString`, etc.).
     Array {
+        /// Original ASCII array-type tag byte from the `.abc` wire format.
         tag: u8,
+        /// Decoded array elements in wire order.
         values: Vec<AnnotationValue>,
     },
 }

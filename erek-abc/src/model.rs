@@ -1,6 +1,111 @@
-//! Data structures for a fully-decoded ABC file.
+//! Offset-decoupled owned data structures for a decoded `.abc` container.
 //!
-//! Every field is owned — no lifetimes, no raw pointers.
+//! Every public container type is owned (with zero lifetimes on [`File`],
+//! [`Class`], [`Method`], and [`Field`]) and resolves cross-item wire offsets
+//! into dense semantic indices ([`StringId`], [`MethodIdx`], [`FieldIdx`],
+//! [`LiteralArrayIdx`]) so downstream analyses and [`crate::encode`] never rely
+//! on raw source-file offsets. Optional `source_offset` fields are retained
+//! solely as provenance for byte-exact [`crate::pandasm`] disassembly.
+//!
+//! # Four Wire-Level Divergences: Dynamic `libpandafile` vs. Static `libarkfile`
+//!
+//! Container decoding and encoding branch explicitly on [`Dialect`] to respect
+//! four wire-level differences introduced by `static_core/libarkfile`:
+//!
+//! 1. **Swapped `TypeId::TAGGED` / `TypeId::REFERENCE`**:
+//!    Dynamic `libpandafile` assigns `REFERENCE = 0x0d` and `TAGGED = 0x0e`
+//!    (field encoding `0x0b = Reference`, `0x0c = Tagged`), whereas static
+//!    `libarkfile` assigns **`TAGGED (any) = 0x0d`** and **`REFERENCE = 0x0e`**
+//!    (field encoding `code - 2`: `0x00..=0x0a` = `u1..u64`, **`0x0b = Tagged`**,
+//!    `0x0c` or `>= header_size` = [`Type::Reference`]). Both `ProtoItem` shorty
+//!    nibbles and `FieldItem::type_idx` switch mappings under [`Dialect::Static`].
+//! 2. **`SourceLanguage::ETS = 5`**:
+//!    Static ArkTS 1.2 records and methods encode `ClassTag::SOURCE_LANG = 5`
+//!    ([`SourceLang::ArkTs`], disassembled as `.language eTS`), whereas dynamic
+//!    `libpandafile` uses `ARKTS = 4` (`0..=4`).
+//! 3. **`MethodItem::access_flags` Bits `8..15`**:
+//!    Dynamic `libpandafile` packs an 8-bit [`FunctionKind`] into method
+//!    `access_flags[8..15]`. Static `libarkfile` uses standard Panda access
+//!    flags across `0x0001..=0x8000` (`ACC_NATIVE = 0x0100`,
+//!    `ACC_INTERFACE = 0x0200`, `ACC_ABSTRACT = 0x0400`, `ACC_STRICT = 0x0800`,
+//!    `ACC_SYNTHETIC = 0x1000`, `ACC_ANNOTATION = 0x2000`,
+//!    `ACC_ENUM = 0x4000`); under [`Dialect::Static`], [`Method::function_kind`]
+//!    is always [`FunctionKind::None`], [`Method::access_flags`] retains the
+//!    full bitmask, and dynamic `es2abc` `Type::U32` field-offset heuristics
+//!    are never applied.
+//! 4. **Static `FieldValue` & `LiteralTag`**:
+//!    Static `FieldTag::INT_VALUE (0x01)` encodes a signed **`SLEB128`**
+//!    integer, while `FieldTag::VALUE (0x02)` stores `4` bytes inline for
+//!    `<= 32`-bit scalars, `String` (`Lstd/core/String;`), or `LiteralArray`
+//!    offsets, and a `4`-byte file offset to an `8`-byte little-endian item for
+//!    `I64` / `U64` / `F64` fields. Static `LiteralTag` inserts
+//!    `BIGINT = 0x06` (`8B`, [`LiteralValue::BigInt`]), shifting
+//!    `METHOD..ARRAY_STRING` to `0x07..=0x16`, `ASYNCGENERATORMETHOD = 0x17`,
+//!    `ASYNCMETHOD = 0x18` ([`LiteralValue::AsyncMethod`]),
+//!    `LITERALARRAY = 0x19`, and `NULLVALUE = 0xff`. Static homogeneous typed
+//!    arrays (`ARRAY_U1..ARRAY_STRING`, `0x0b..=0x16`) store compact
+//!    `[len_elems: u32, tag: u8, raw_elements...]` payloads (alongside
+//!    `AsmEmitter`'s canonical `[2 + len_elems: u32, tag: u8, len_elems: u32,
+//!    raw_elements...]` framing emitted by
+//!    [`crate::static_builder::StaticAbcBuilder`] and accepted transparently by
+//!    the static literal reader).
+//!
+//! # Entity Resolution (`EntityRef`, `StaticEntityRef`) & IC-Slot Sync
+//!
+//! - **Dynamic methods ([`MethodBody::entities`] / [`MethodEntities`])**:
+//!   sorted `(EntityKind, raw_operand_id) -> EntityRef` table queried via
+//!   binary search, resolving strings, methods, and literal arrays without
+//!   per-method `HashMap` overhead. When [`MethodBody::ic_size`] is `Some(n)`,
+//!   [`crate::encode`] updates `_ESSlotNumberAnnotation` (`SlotNumber`) to `n`.
+//! - **Static methods ([`StaticMethodCode::entities`] / [`StaticMethodEntities`])**:
+//!   isolated sorted `(StaticEntityKind, raw_operand_id) -> StaticEntityRef`
+//!   table covering all five static entity index domains:
+//!
+//! | [`StaticEntityKind`] | ISA Properties | Raw Operand Semantics | Resolved [`StaticEntityRef`] |
+//! | :--- | :--- | :--- | :--- |
+//! | [`StaticEntityKind::TypeId`] | `type_id` | `u16` index into `RegionHeader::class_idx` | [`StaticEntityRef::Type`] |
+//! | [`StaticEntityKind::MethodId`] | `method_id`, `static_method_id` | `u16` index into `RegionHeader::method_idx` | [`StaticEntityRef::Method`] (or forensic `ExternalMethod`) |
+//! | [`StaticEntityKind::FieldId`] | `field_id`, `static_field_id` | `u16` index into `RegionHeader::field_idx` (`u32` zero-extended in `ets.{ld,st}obj.name*`) | [`StaticEntityRef::Field`] (or forensic `ExternalField`) |
+//! | [`StaticEntityKind::StringId`] | `string_id` | `u32` file offset of MUTF-8 `StringItem` | [`StaticEntityRef::String`] |
+//! | [`StaticEntityKind::LiteralarrayId`] | `literalarray_id` | `u32`/`u16` index into header `literalarray_idx` | [`StaticEntityRef::LiteralArray`] |
+//!
+//! # Five Structural Dynamic `Type::U32` Field-Blob Relocations
+//!
+//! Upstream `es2abc` stores raw container offsets inside five [`Type::U32`]
+//! fields on dynamic module/record classes. [`crate::decode`] parses all five
+//! structurally into [`FieldValue`] so [`crate::encode`] relocates them cleanly:
+//!
+//! 1. [`TYPE_SUMMARY_OFFSET_FIELD`] (`"typeSummaryOffset"`) →
+//!    [`FieldValue::LiteralArrayRef`] (or [`FieldValue::I32`]`(0)` when `0`).
+//! 2. [`MODULE_REQUEST_PHASE_FIELD`] (`"moduleRequestPhaseIdx"`) →
+//!    [`FieldValue::ModuleRequestPhase`] (untagged `ModuleLazyImportFlagAccessor`
+//!    lazy-import byte array).
+//! 3. [`ES_MODULE_RECORD_DESCRIPTOR`] (`"L_ESModuleRecord;"`) /
+//!    [`MODULE_RECORD_IDX_FIELD`] (`"moduleRecordIdx"`) →
+//!    [`FieldValue::ModuleData`] (untagged `ModuleDataAccessor` ES import/export
+//!    declarations).
+//! 4. [`ES_SCOPE_NAMES_RECORD_DESCRIPTOR`] (`"L_ESScopeNamesRecord;"`) /
+//!    [`SCOPE_NAMES_FIELD`] (`"scopeNames"`) → [`FieldValue::LiteralArrayRef`].
+//! 5. [`JSON_FILE_CONTENT_FIELD`] (`"jsonFileContent"`) →
+//!    [`FieldValue::JsonFileContent`] (relocated `StringItem` reference).
+//!
+//! # Two-Pass Nested `LiteralArray` Recovery & Bounded DWARF/LNP Debug Info
+//!
+//! - **Transitive `LiteralArray` Discovery**: [`crate::decode`] walks header
+//!   tables (`<= 12.0.6.0`), method index regions, `scopeNames`,
+//!   `typeSummaryOffset`, and annotation-embedded literal arrays iteratively to
+//!   recover every transitive [`LiteralValue::LiteralArray`] target—required on
+//!   `13.0.1.0+` / `24.0.0.0` where the header literal-array table is empty.
+//! - **Iterative `AnnotationValue` Traits**: `Drop`, `Clone`, `PartialEq`, and
+//!   `Debug` on [`AnnotationValue`], [`AnnotationElem`], and [`Annotation`] run
+//!   on explicit heap workstacks (zero call-stack recursion).
+//! - **Bounded Pure-Rust DWARF/LNP State Machine**: [`MethodDebugInfo`]
+//!   (`line_table`, `column_table`, `local_vars`, `params`, `source_file`,
+//!   `source_code`) is decoded by a bounded pure-Rust `LineNumberProgram`
+//!   processor shared between [`crate::decode`] and [`crate::inspect_summary`]
+//!   (preserving `ProcessBegin()` row-0 emission, `LINE_BASE = -4`,
+//!   `LINE_RANGE = 15`, and [`crate::Error::DebugInfoExtraction`] when a debug
+//!   item leaves `file_ = EntityId(0)`).
 
 #![forbid(unsafe_code)]
 
@@ -10,19 +115,26 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Index;
 use std::sync::Arc;
 
-use crate::FileType;
 use crate::isa::{Bytecode, StaticBytecode, StaticEntityKind, Version};
-use crate::types::{AccessFlags, FunctionKind, HasAccessFlags, SourceLang, Type};
 use crate::{StringId, StringPool};
 
-// Re-export leaf types that are already owned.
+// Re-export leaf and classification types belonging to the container model.
 pub use crate::annotation::{
     AnnotationElem, AnnotationValue, MethodHandleType, ResolvedMethodHandle,
 };
 pub use crate::code::{CatchBlock, TryBlock};
 pub use crate::debug::{ColumnEntry, LineEntry, LocalVarInfo, ParamInfo};
+pub use crate::decode::{
+    ES_MODULE_RECORD_DESCRIPTOR, ES_SCOPE_NAMES_RECORD_DESCRIPTOR, JSON_FILE_CONTENT_FIELD,
+    MODULE_RECORD_IDX_FIELD, MODULE_REQUEST_PHASE_FIELD, SCOPE_NAMES_FIELD,
+    TYPE_SUMMARY_OFFSET_FIELD,
+};
+pub use crate::file::{inspect_export_metadata, inspect_exported_classes};
 pub use crate::literal::{LiteralArrayIdx, LiteralValue};
 pub use crate::module::{ModuleData, ModuleRecord, ModuleRequestPhase};
+pub use crate::types::{
+    AccessFlags, Dialect, FileType, FunctionKind, HasAccessFlags, SourceLang, Type,
+};
 
 // ---------------------------------------------------------------------------
 // Dense entity indices & typed bytecode entity references (`#50` `R3-D2`)
@@ -56,6 +168,28 @@ impl FieldIdx {
     }
 }
 
+/// Class-qualified method entry returned by [`File::method_table`] and [`File::method_by_idx`].
+#[derive(Clone, Copy, Debug)]
+pub struct MethodEntry<'a> {
+    /// Interned descriptor of the owning [`Class`] (e.g. `"L_GLOBAL;"`).
+    pub class_descriptor: StringId,
+    /// Owning [`Class`] record in [`File::classes`].
+    pub class: &'a Class,
+    /// Decoded [`Method`] record.
+    pub method: &'a Method,
+}
+
+/// Class-qualified field entry returned by [`File::field_table`] and [`File::field_by_idx`].
+#[derive(Clone, Copy, Debug)]
+pub struct FieldEntry<'a> {
+    /// Interned descriptor of the owning [`Class`].
+    pub class_descriptor: StringId,
+    /// Owning [`Class`] record in [`File::classes`].
+    pub class: &'a Class,
+    /// Decoded [`Field`] record.
+    pub field: &'a Field,
+}
+
 /// Typed target of a bytecode entity operand in [`MethodBody::entities`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EntityRef {
@@ -64,7 +198,9 @@ pub enum EntityRef {
     /// `ark_disasm` `# STRING` `[offset:0x…]` byte-identity; `None` on
     /// hand-built / lowered models).
     String {
+        /// Interned string handle in [`File::strings`].
         id: StringId,
+        /// Optional wire offset of the source `StringItem`.
         source_offset: Option<u32>,
     },
     /// Method entity (`EntityKind::MethodId`) → [`MethodIdx`] in [`File::all_methods`].
@@ -72,7 +208,12 @@ pub enum EntityRef {
     /// Foreign/unowned method item not present in `Class::methods` (retains
     /// interned name + source offset for `ark_disasm` fallback signature
     /// rendering; rejected with `Error::CodeRelocation` on `encode`).
-    ExternalMethod { name: StringId, source_offset: u32 },
+    ExternalMethod {
+        /// Interned foreign method name.
+        name: StringId,
+        /// Wire offset of the unowned `ForeignMethodItem`.
+        source_offset: u32,
+    },
     /// Literal-array entity (`EntityKind::LiteralarrayId`) → [`LiteralArrayIdx`]
     /// in [`File::literal_arrays`].
     LiteralArray(LiteralArrayIdx),
@@ -124,14 +265,19 @@ pub enum StaticEntityRef {
     /// String entity (`StaticEntityKind::StringId`): interned string + optional
     /// wire offset provenance.
     String {
+        /// Interned string handle in [`File::strings`].
         id: StringId,
+        /// Optional wire offset of the source `StringItem`.
         source_offset: Option<u32>,
     },
     /// Type/class entity (`StaticEntityKind::TypeId`): resolved [`Type`] +
     /// interned descriptor + optional wire offset provenance.
     Type {
+        /// Resolved primitive, tagged, or reference [`Type`].
         ty: Type,
+        /// Interned class or primitive descriptor string.
         descriptor: StringId,
+        /// Optional wire offset of the source `ClassItem` / `ForeignClassItem`.
         source_offset: Option<u32>,
     },
     /// Method entity (`StaticEntityKind::MethodId`) → [`MethodIdx`] in
@@ -141,8 +287,11 @@ pub enum StaticEntityRef {
     /// Forensic fallback when an unowned external method cannot be placed on a
     /// [`Class`].
     ExternalMethod {
+        /// Interned owner class descriptor.
         class: StringId,
+        /// Interned method name.
         name: StringId,
+        /// Wire offset of the unowned `ForeignMethodItem`.
         source_offset: u32,
     },
     /// Field entity (`StaticEntityKind::FieldId`) → [`FieldIdx`] in
@@ -152,10 +301,15 @@ pub enum StaticEntityRef {
     /// Forensic fallback when an unowned external field cannot be placed on a
     /// [`Class`].
     ExternalField {
+        /// Interned owner class descriptor.
         class: StringId,
+        /// Interned field name.
         name: StringId,
+        /// Resolved field [`Type`].
         field_type: Type,
+        /// Whether the referencing bytecode instruction was a static field op (`ldstatic*` / `ststatic*`).
         is_static: bool,
+        /// Wire offset of the unowned `ForeignFieldItem`.
         source_offset: u32,
     },
     /// Literal-array entity (`StaticEntityKind::LiteralarrayId`) →
@@ -462,10 +616,15 @@ impl IntoIterator for MethodEntities {
 /// buffer for lazy method-body decoding (`#49`).
 #[derive(Clone, Debug)]
 pub struct MethodSpan {
+    /// Shared `.abc` file buffer owning the method's instruction bytes.
     pub backing: Arc<[u8]>,
+    /// Starting byte offset of the instruction stream inside [`Self::backing`].
     pub offset: u32,
+    /// Byte length of the instruction stream (`CodeItem::code_size`).
     pub len: u32,
+    /// Validated instruction count decoded during container scan.
     pub insn_count: u32,
+    /// `true` when the container uses the legacy `0.0.0.2` dynamic ISA.
     pub legacy: bool,
 }
 
@@ -510,9 +669,13 @@ impl Eq for MethodSpan {}
 /// backing buffer for lazy static method-body decoding (`#63`).
 #[derive(Clone, Debug)]
 pub struct StaticMethodSpan {
+    /// Shared static `.abc` file buffer owning the method's instruction bytes.
     pub backing: Arc<[u8]>,
+    /// Starting byte offset of the instruction stream inside [`Self::backing`].
     pub offset: u32,
+    /// Byte length of the instruction stream (`CodeItem::code_size`).
     pub len: u32,
+    /// Validated static instruction count decoded during container scan.
     pub insn_count: u32,
 }
 
@@ -767,7 +930,9 @@ impl IntoIterator for StaticMethodEntities {
 /// [`StaticBytecode`]s or a validated zero-copy [`StaticMethodSpan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StaticCodeStorage {
+    /// Eagerly materialized static instructions.
     Decoded(Vec<StaticBytecode>),
+    /// Zero-copy validated byte range inside the backing `.abc` buffer.
     Span(StaticMethodSpan),
 }
 
@@ -827,7 +992,9 @@ impl StaticCodeStorage {
 /// [`StaticCodeStorage`] with [`StaticMethodEntities`] (`#63`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticMethodCode {
+    /// Eager or zero-copy static instruction sequence.
     pub storage: StaticCodeStorage,
+    /// `(StaticEntityKind, raw_operand_id) -> StaticEntityRef` lookup table.
     pub entities: StaticMethodEntities,
 }
 
@@ -836,8 +1003,11 @@ pub struct StaticMethodCode {
 /// isolated [`StaticMethodCode`] for `Dialect::Static` containers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MethodCode {
+    /// Eagerly materialized dynamic [`Bytecode`] instructions.
     Decoded(Vec<Bytecode>),
+    /// Zero-copy validated dynamic [`MethodSpan`].
     Span(MethodSpan),
+    /// Isolated static ArkTS 1.2 / `static_core` method code and entity table.
     Static(StaticMethodCode),
 }
 
@@ -985,9 +1155,13 @@ impl MethodCode {
 /// Fully-decoded ABC file.
 #[derive(Clone, Debug)]
 pub struct File {
+    /// 4-byte container format version (`M.m.p.b`).
     pub version: Version,
+    /// Declared Adler-32 checksum from the file header (`+0x08`).
     pub checksum: u32,
+    /// Logical container byte size (`header.file_size`, `+0x10`).
     pub size: u32,
+    /// Classified container file type (`Dynamic` vs. `Static`).
     pub file_type: FileType,
     /// String interner — all string data lives here.
     pub strings: StringPool,
@@ -1014,37 +1188,58 @@ pub struct File {
 /// A decoded class with nested methods, fields, and annotations.
 #[derive(Clone, Debug)]
 pub struct Class {
+    /// Interned Panda descriptor (e.g. `"L_GLOBAL;"`, `"Lcom/example/Foo;"`, `"[I"`).
     pub descriptor: StringId,
+    /// Interned display/record name stripped of surrounding `L` and `;` with `/` → `.`.
     pub name: StringId,
+    /// Access flags (`ACC_PUBLIC`, `ACC_FINAL`, `ACC_INTERFACE`, `ACC_ANNOTATION`, etc.).
     pub access_flags: AccessFlags,
+    /// Source language tag (`ClassTag::SOURCE_LANG`).
     pub source_lang: SourceLang,
+    /// Optional source file path (`ClassTag::SOURCE_FILE`).
     pub source_file: Option<StringId>,
+    /// `true` when decoded from `ForeignClassItem` inside `foreign_off..foreign_off + foreign_size`.
     pub is_external: bool,
+    /// Optional superclass descriptor (`None` when `super_class_off == 0`).
     pub super_class: Option<StringId>,
+    /// Implemented interface descriptors (`ClassTag::INTERFACES`).
     pub interfaces: Vec<StringId>,
+    /// Methods owned by (or attached to) this class.
     pub methods: Vec<Method>,
+    /// Fields owned by (or attached to) this class.
     pub fields: Vec<Field>,
+    /// Class-level annotations grouped by retention policy.
     pub annotations: Annotations,
 }
 
 /// A decoded method.
 #[derive(Clone, Debug)]
 pub struct Method {
+    /// Interned method name (e.g. `"func_main_0"`, `".ctor"`, `"_ctor_"`).
     pub name: StringId,
     /// Offset of the method item in the source file; 0 for hand-built
     /// models. This is the file's unique method identity — names are not
     /// unique across classes.
     pub offset: u32,
+    /// Method access flags (`ACC_PUBLIC`, `ACC_STATIC`, `ACC_NATIVE`, etc.).
     pub access_flags: AccessFlags,
+    /// Dynamic ECMAScript function kind (`access_flags[8..15]`; `FunctionKind::None` on `Dialect::Static`).
     pub function_kind: FunctionKind,
+    /// Source language tag (`MethodTag::SOURCE_LANG` or inherited from owning [`Class`]).
     pub source_lang: SourceLang,
+    /// `true` when decoded from `ForeignMethodItem` without an inline `MethodItem` definition.
     pub is_external: bool,
+    /// Prototype return type (`Some(Type::Void)` / `Some(Type::Tagged)` / etc.).
     pub return_type: Option<Type>,
+    /// Explicit prototype parameter types (excluding implicit receiver `this`).
     pub arg_types: Vec<Type>,
+    /// Method instruction body and exception handlers (`None` for external/abstract/native methods).
     pub body: Option<MethodBody>,
+    /// Method-level annotations grouped by retention policy.
     pub annotations: Annotations,
     /// Per-parameter annotations, indexed by parameter position.
     pub param_annotations: ParamAnnotations,
+    /// Optional DWARF / `LineNumberProgram` debug information (`MethodTag::DEBUG_INFO`).
     pub debug: Option<MethodDebugInfo>,
 }
 
@@ -1055,31 +1250,43 @@ pub struct Method {
 /// independently on [`crate::encode`] without cross-bucket folding.
 #[derive(Clone, Debug, Default)]
 pub struct ParamAnnotations {
+    /// Compile-time parameter annotations (`MethodTag::PARAM_ANNOTATION`), indexed by parameter slot.
     pub compile_time: Vec<Vec<Annotation>>,
+    /// Runtime-visible parameter annotations (`MethodTag::RUNTIME_PARAM_ANNOTATION`), indexed by parameter slot.
     pub runtime: Vec<Vec<Annotation>>,
 }
 
 /// A decoded field.
 #[derive(Clone, Debug)]
 pub struct Field {
+    /// Interned field name.
     pub name: StringId,
     /// Offset of the field item in the source file; 0 for hand-built
     /// models. This is the file's unique field identity — names are not
     /// unique across classes.
     pub offset: u32,
+    /// Declared scalar, tagged, or reference [`Type`].
     pub field_type: Type,
+    /// Field access flags (`ACC_PUBLIC`, `ACC_STATIC`, `ACC_FINAL`, etc.).
     pub access_flags: AccessFlags,
+    /// `true` when decoded from `ForeignFieldItem`.
     pub is_external: bool,
+    /// Optional constant or structural blob value (`FieldTag::INT_VALUE` / `FieldTag::VALUE`).
     pub initial_value: Option<FieldValue>,
+    /// Field-level annotations grouped by retention policy.
     pub annotations: Annotations,
 }
 
 /// Initial value of a field.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
+    /// 32-bit integer value (`FieldTag::INT_VALUE` or `<= 32`-bit `FieldTag::VALUE`).
     I32(i32),
+    /// 64-bit integer value (`FieldTag::VALUE` pointing to an 8-byte `ValueItem`).
     I64(i64),
+    /// 32-bit IEEE-754 float value (`FieldTag::VALUE`).
     F32(f32),
+    /// 64-bit IEEE-754 float value (`FieldTag::VALUE` pointing to an 8-byte `ValueItem`).
     F64(f64),
     /// String item reference (`FieldTag::VALUE` + `u32` `StringItem` offset),
     /// used for static/constant string fields (`Type::Reference` or `Type::U32`).
@@ -1099,7 +1306,9 @@ pub enum FieldValue {
     /// `source_offset` optionally retains the wire offset for `pandasm`
     /// byte-identity with `ark_disasm`.
     LiteralArrayRef {
+        /// Target index inside [`File::literal_arrays`].
         index: LiteralArrayIdx,
+        /// Optional wire byte offset from the source `.abc` file.
         source_offset: Option<u32>,
     },
     /// `moduleRequestPhaseIdx` field (on `_ModuleRequestPhaseRecord`, or on
@@ -1117,7 +1326,9 @@ pub enum FieldValue {
     /// byte-identity with `ark_disasm`); encode re-emits a `ScalarValueItem`
     /// `Type::ID` over the `StringItem` so the offset relocates automatically.
     JsonFileContent {
+        /// Original wire byte offset of the JSON `StringItem` in the source `.abc` file.
         source_offset: u32,
+        /// Interned raw JSON text string handle.
         content: StringId,
     },
 }
@@ -1148,6 +1359,7 @@ pub struct MethodBody {
     /// retain their raw immediate/index operands while semantic consumers and
     /// [`crate::encode`] consult this compact sorted table directly.
     pub entities: MethodEntities,
+    /// Ordered exception-handler ranges in instruction-index coordinates.
     pub try_blocks: Vec<TryBlock>,
     /// Total IC-slot consumption of this bytecode, as computed by the
     /// lower that produced it (N73).
@@ -1198,26 +1410,38 @@ impl MethodBody {
 /// Four kinds of annotations grouped by retention policy.
 #[derive(Clone, Debug, Default)]
 pub struct Annotations {
+    /// Compile-time invisible annotations (`ANNOTATION`).
     pub compile_time: Vec<Annotation>,
+    /// Runtime-visible annotations (`RUNTIME_ANNOTATION`).
     pub runtime: Vec<Annotation>,
+    /// Compile-time type annotations (`TYPE_ANNOTATION`).
     pub compile_time_type: Vec<Annotation>,
+    /// Runtime-visible type annotations (`RUNTIME_TYPE_ANNOTATION`).
     pub runtime_type: Vec<Annotation>,
 }
 
 /// A single decoded annotation.
 pub struct Annotation {
+    /// Interned descriptor of the annotation record/class (e.g. `"L_ESSlotNumberAnnotation;"`).
     pub class_descriptor: StringId,
+    /// Ordered key/value annotation elements.
     pub elements: Vec<AnnotationElem>,
 }
 
 /// Per-method debug information.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MethodDebugInfo {
+    /// Optional per-method source file path (`SET_FILE` or inherited from [`Class::source_file`]).
     pub source_file: Option<StringId>,
+    /// Optional embedded source code text (`SET_SOURCE_CODE`).
     pub source_code: Option<StringId>,
+    /// Instruction-index → 1-based line number table.
     pub line_table: Vec<LineEntry>,
+    /// Instruction-index → 0-based column number table.
     pub column_table: Vec<ColumnEntry>,
+    /// Local variable live-range scopes.
     pub local_vars: Vec<LocalVarInfo>,
+    /// Parameter debug names and derived prototype signatures.
     pub params: Vec<ParamInfo>,
 }
 
@@ -1227,6 +1451,7 @@ pub struct LiteralArray {
     /// Optional wire offset in the source `.abc` / `.pa` file (`None` on
     /// hand-built or lowered models).
     pub source_offset: Option<u32>,
+    /// Ordered decoded literal values.
     pub values: Vec<LiteralValue>,
 }
 
@@ -1285,37 +1510,66 @@ impl File {
             .flat_map(|(&desc, c)| c.fields.iter().map(move |f| (desc, f)))
     }
 
-    /// Dense `(class_descriptor, class, method)` table indexed by [`MethodIdx`].
+    /// Dense [`MethodEntry`] table indexed by [`MethodIdx`].
     #[must_use]
-    pub fn method_table(&self) -> Vec<(StringId, &Class, &Method)> {
+    pub fn method_table(&self) -> Vec<MethodEntry<'_>> {
         self.classes
             .iter()
-            .flat_map(|(&desc, c)| c.methods.iter().map(move |m| (desc, c, m)))
+            .flat_map(|(&class_descriptor, class)| {
+                class.methods.iter().map(move |method| MethodEntry {
+                    class_descriptor,
+                    class,
+                    method,
+                })
+            })
             .collect()
     }
 
-    /// Look up `(class_descriptor, class, method)` by [`MethodIdx`].
+    /// Look up [`MethodEntry`] by [`MethodIdx`].
     #[must_use]
-    pub fn method_by_idx(&self, idx: MethodIdx) -> Option<(StringId, &Class, &Method)> {
+    pub fn method_by_idx(&self, idx: MethodIdx) -> Option<MethodEntry<'_>> {
         let mut rem = idx.index();
-        for (&desc, cls) in &self.classes {
-            if rem < cls.methods.len() {
-                return Some((desc, cls, &cls.methods[rem]));
+        for (&class_descriptor, class) in &self.classes {
+            if rem < class.methods.len() {
+                return Some(MethodEntry {
+                    class_descriptor,
+                    class,
+                    method: &class.methods[rem],
+                });
             }
-            rem -= cls.methods.len();
+            rem -= class.methods.len();
         }
         None
     }
 
-    /// Look up `(class_descriptor, class, field)` by [`FieldIdx`].
+    /// Dense [`FieldEntry`] table indexed by [`FieldIdx`].
     #[must_use]
-    pub fn field_by_idx(&self, idx: FieldIdx) -> Option<(StringId, &Class, &Field)> {
+    pub fn field_table(&self) -> Vec<FieldEntry<'_>> {
+        self.classes
+            .iter()
+            .flat_map(|(&class_descriptor, class)| {
+                class.fields.iter().map(move |field| FieldEntry {
+                    class_descriptor,
+                    class,
+                    field,
+                })
+            })
+            .collect()
+    }
+
+    /// Look up [`FieldEntry`] by [`FieldIdx`].
+    #[must_use]
+    pub fn field_by_idx(&self, idx: FieldIdx) -> Option<FieldEntry<'_>> {
         let mut rem = idx.index();
-        for (&desc, cls) in &self.classes {
-            if rem < cls.fields.len() {
-                return Some((desc, cls, &cls.fields[rem]));
+        for (&class_descriptor, class) in &self.classes {
+            if rem < class.fields.len() {
+                return Some(FieldEntry {
+                    class_descriptor,
+                    class,
+                    field: &class.fields[rem],
+                });
             }
-            rem -= cls.fields.len();
+            rem -= class.fields.len();
         }
         None
     }

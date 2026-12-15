@@ -1658,9 +1658,10 @@ mod tests {
     fn entity_resolver_borrowed_mutf8_table_resolves_ascii_pua_nul_astral_and_lone_surrogates() {
         use std::collections::BTreeMap;
 
+        use erek_abc::model::{Annotations, ParamAnnotations};
         use erek_abc::{
-            AccessFlags, Annotations, Class, FileType, FunctionKind as FileFunctionKind, Method,
-            ParamAnnotations, SourceLang, Type, Version,
+            AccessFlags, Class, FileType, FunctionKind as FileFunctionKind, Method, SourceLang,
+            Type, Version,
         };
         use erek_ir::{ClassData, ClassId, FunctionData, FunctionKind};
 

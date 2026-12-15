@@ -10,6 +10,7 @@ pub struct TryBlock {
     pub start: u32,
     /// Number of instructions covered by the try region.
     pub len: u32,
+    /// Ordered catch and catch-all handlers guarding this try region.
     pub catches: Vec<CatchBlock>,
 }
 

@@ -19,13 +19,13 @@
 //! offset` (phase-blob offset mis-routed); the control passed.
 
 use erek_abc::{
-    AccessFlags, Builder, FieldValue, ModuleRecord, ModuleRecordDef, SourceLang, Type, decode,
-    encode,
+    AccessFlags, Builder, FieldValue, SourceLang, Type, builder::ModuleRecordDef, decode, encode,
+    model::ModuleRecord,
 };
 
 /// Module record payload: one request + all five record kinds.
 /// Returns the literal-array handle the blob was staged into.
-fn add_module_records(b: &mut Builder) -> erek_abc::LiteralArrayHandle {
+fn add_module_records(b: &mut Builder) -> erek_abc::builder::LiteralArrayHandle {
     let dep = b.add_string("dep1");
     let records = vec![
         ModuleRecordDef::RegularImport {

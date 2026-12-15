@@ -9,9 +9,13 @@
 
 use erek_abc::isa::{Bytecode, EntityId, EntityKind};
 use erek_abc::{
-    AccessFlags, Annotation, AnnotationElem, AnnotationValue, Builder, CodeEntity, Error,
-    FieldValue, LiteralValue, MethodDebugInfo, ModuleData, ModuleRecord, ParamInfo, SourceLang,
-    Type, decode, encode,
+    AccessFlags, Builder, Error, FieldValue, LiteralValue, SourceLang, Type,
+    builder::CodeEntity,
+    decode, encode,
+    model::{
+        Annotation, AnnotationElem, AnnotationValue, MethodDebugInfo, ModuleData, ModuleRecord,
+        ParamInfo,
+    },
 };
 
 /// Minimal base: one global class with one trivial method, decoded to a
@@ -119,7 +123,7 @@ fn module_data_staging_rejected() {
         .literal_array_add_module_data(
             la1,
             &[],
-            &[erek_abc::ModuleRecordDef::NamespaceImport {
+            &[erek_abc::builder::ModuleRecordDef::NamespaceImport {
                 local_name: foreign_name,
                 module_request_idx: 0,
             }],
@@ -159,7 +163,10 @@ fn relocate_code_id_rejects_bad_location() {
     let mut b = Builder::new();
     let cls = b.add_global_class();
     let proto = b.create_proto(Type::Void, &[]);
-    let (code, _) = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[Bytecode::Returnundefined]).unwrap();
     let owner = b.class_add_method(cls, "f", proto, AccessFlags::STATIC, &code, 0, 0);
     let text = b.add_string("unused");
     let err = b
@@ -328,7 +335,7 @@ fn field_annotation_dangling_element_name() {
         access_flags: AccessFlags::PUBLIC,
         is_external: false,
         initial_value: None,
-        annotations: erek_abc::Annotations {
+        annotations: erek_abc::model::Annotations {
             compile_time: vec![Annotation {
                 class_descriptor: desc,
                 elements: vec![AnnotationElem {
@@ -430,8 +437,8 @@ fn annotation_array_method_handle_elem_unresolvable() {
         AnnotationValue::Array {
             tag: b'@',
             values: vec![AnnotationValue::MethodHandle(
-                erek_abc::ResolvedMethodHandle {
-                    handle_type: erek_abc::MethodHandleType::InvokeStatic,
+                erek_abc::model::ResolvedMethodHandle {
+                    handle_type: erek_abc::model::MethodHandleType::InvokeStatic,
                     entity: name,
                     target_method: None,
                     target_field: None,
@@ -619,7 +626,7 @@ fn embedded_nested_literal_array_owner_contexts() {
         access_flags: AccessFlags::PUBLIC,
         is_external: false,
         initial_value: None,
-        annotations: erek_abc::Annotations {
+        annotations: erek_abc::model::Annotations {
             compile_time_type: vec![ann],
             ..Default::default()
         },
@@ -657,7 +664,7 @@ fn embedded_nested_literal_array_owner_contexts() {
         access_flags: AccessFlags::PUBLIC,
         is_external: false,
         initial_value: None,
-        annotations: erek_abc::Annotations {
+        annotations: erek_abc::model::Annotations {
             compile_time_type: vec![bad_ann],
             ..Default::default()
         },

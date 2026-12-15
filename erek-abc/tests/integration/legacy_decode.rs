@@ -29,7 +29,8 @@
 
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm};
 use erek_abc::{
-    AccessFlags, Builder, CodeEntity, EntityRef, Error, LiteralValue, Type, Version, decode, encode,
+    AccessFlags, Builder, EntityRef, Error, LiteralValue, Type, Version, builder::CodeEntity,
+    decode, encode,
 };
 
 /// File::Header layout (unchanged since 3.1): magic(8) checksum(4)
@@ -145,7 +146,10 @@ fn build_synthetic_legacy() -> SyntheticLegacy {
         Bytecode::Returnundefined,
     ];
     caller_insns.extend(std::iter::repeat_n(Bytecode::Nop, 32));
-    let (caller_code, caller_offsets) = erek_abc::isa::encode(&caller_insns).unwrap();
+    let erek_abc::isa::EncodedCode {
+        code: caller_code,
+        inst_offsets: caller_offsets,
+    } = erek_abc::isa::encode(&caller_insns).unwrap();
     let caller = builder.class_add_method(
         class,
         "caller",
@@ -155,7 +159,10 @@ fn build_synthetic_legacy() -> SyntheticLegacy {
         1,
         0,
     );
-    let (target_code, _) = erek_abc::isa::encode(&[
+    let erek_abc::isa::EncodedCode {
+        code: target_code,
+        inst_offsets: _,
+    } = erek_abc::isa::encode(&[
         Bytecode::Ldai(Imm(0x0bad_f00d)), // distinctive marker for the byte search
         Bytecode::Returnundefined,
     ])
@@ -200,7 +207,7 @@ fn build_synthetic_legacy() -> SyntheticLegacy {
         panic!("expected EntityRef::Method");
     };
     assert_eq!(
-        modern.method_by_idx(target_idx).unwrap().2.offset,
+        modern.method_by_idx(target_idx).unwrap().method.offset,
         target_offset
     );
     let method_index = u16::try_from(mid.0).unwrap();
@@ -360,7 +367,7 @@ fn legacy_ir_contents() {
         panic!("expected EntityRef::Method");
     };
     assert_eq!(
-        file.method_by_idx(target_idx).unwrap().2.offset,
+        file.method_by_idx(target_idx).unwrap().method.offset,
         syn.target_offset
     );
 
