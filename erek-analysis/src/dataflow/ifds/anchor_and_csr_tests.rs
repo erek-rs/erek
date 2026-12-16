@@ -1450,6 +1450,23 @@ fn try_raw_path_edges_enforces_u32_ceiling_and_reserves_unreached_global_origins
         edges
     );
 
+    // Exercise `ExecutionError::ResourceLimit` across all pointer widths (`32`-bit
+    // hits `Vec::try_reserve(usize::MAX)` `CapacityOverflow` with zero allocation;
+    // `64`-bit hits `total_path_edges > u32::MAX as usize`).
+    {
+        let mut over_max = res.clone();
+        over_max.ordered_edges = std::sync::OnceLock::new();
+        over_max.total_path_edges = usize::MAX;
+        let err = over_max
+            .try_raw_path_edges()
+            .expect_err("must reject usize::MAX raw path edges");
+        assert!(matches!(
+            err,
+            ExecutionError::ResourceLimit { stage: "ifds", .. }
+        ));
+        assert!(over_max.ordered_edges.get().is_none());
+    }
+
     #[cfg(target_pointer_width = "64")]
     {
         let mut over = res.clone();
