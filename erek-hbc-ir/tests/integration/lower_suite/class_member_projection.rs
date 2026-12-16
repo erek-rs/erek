@@ -1,6 +1,7 @@
 //! L1 integration tests for cross-format class-member projection in `erek_hbc_ir::lower`:
-//! `LiteralBufferRef`-wrapped `DefineSendableClass` buffers, `ObjectLiteral` class members,
-//! identifier string-kind pre-scanning, and authoritative `MemberAttrs::kind` precedence.
+//! `DefineSendableClass` `ArrayLiteral` buffers with trailing field-layout arrays, `ObjectLiteral`
+//! class members, identifier string-kind pre-scanning, and authoritative `MemberAttrs::kind`
+//! precedence.
 
 use erek_hbc::{DecodeOptions, HbcFile, HbcOp, HbcVersion, ProhibitInvoke};
 use erek_hbc_ir::lift::lift_hbc;
@@ -134,7 +135,7 @@ fn string_is_identifier(dec: &HbcFile, needle: &str) -> Option<bool> {
 }
 
 #[test]
-fn literal_buffer_ref_wrapped_sendable_class_lowers_affiliates_static_boundary_and_field_layout() {
+fn sendable_class_array_buffer_lowers_affiliates_static_boundary_and_field_layout() {
     let mut f = ClassLowerFixture::new();
     let (gfid, gbb, _) = f.add_func("global", FuncRole::ModuleInit, FunctionKind::Function, 0);
     let (ctor_fid, ctor_bb, ctor_p) = f.add_func(
@@ -164,7 +165,7 @@ fn literal_buffer_ref_wrapped_sendable_class_lowers_affiliates_static_boundary_a
     );
 
     // Instance method uses `Op::LoadSuper`, requiring `module_lower` to discover it through
-    // `LiteralBufferRef` + `DefineSendableClass` and wrap it with a home-object environment.
+    // `DefineSendableClass`'s `ArrayLiteral` buffer and wrap it with a home-object environment.
     let (inst_fid, inst_bb, inst_p) =
         f.add_func("instRun", FuncRole::Normal, FunctionKind::Function, 0);
     let base_tag_sym = f.m.sym.intern("baseTag");
@@ -220,7 +221,7 @@ fn literal_buffer_ref_wrapped_sendable_class_lowers_affiliates_static_boundary_a
     });
 
     // Trailing `nonStaticNum = 4` (pairs 0..4 are instance; pair 4 is static) followed by
-    // trailing sendable field-layout `LiteralBufferRef`.
+    // trailing sendable field-layout `ArrayLiteral`.
     let non_static_num = f.m.consts.intern(Const::Int32(4));
     let sym_layout_field = f.m.sym.intern("sendableLayoutOnlyField");
     let c_layout_field = f.m.consts.intern(Const::String(sym_layout_field));
@@ -228,7 +229,6 @@ fn literal_buffer_ref_wrapped_sendable_class_lowers_affiliates_static_boundary_a
     let layout_arr =
         f.m.consts
             .intern(Const::ArrayLiteral(vec![c_layout_field, c_layout_mask]));
-    let layout_ref = f.m.consts.push(Const::LiteralBufferRef(layout_arr));
 
     let raw_members = f.m.consts.intern(Const::ArrayLiteral(vec![
         k_field_tag,
@@ -246,18 +246,16 @@ fn literal_buffer_ref_wrapped_sendable_class_lowers_affiliates_static_boundary_a
         m_stat,
         aff_0,
         non_static_num,
-        layout_ref,
+        layout_arr,
     ]));
-    let wrapped_once = f.m.consts.push(Const::LiteralBufferRef(raw_members));
-    let wrapped_members = f.m.consts.push(Const::LiteralBufferRef(wrapped_once));
 
     let cls_v = f.emit_val(
         gbb,
         Op::DefineSendableClass(Box::new(DefineClassData {
             ctor: ctor_fid,
             heritage: None,
-            members: wrapped_members,
-            // Leave `member_attrs` empty so `nonStaticNum` after stripping `layout_ref`
+            members: raw_members,
+            // Leave `member_attrs` empty so `nonStaticNum` after stripping `layout_arr`
             // governs instance vs static placement.
             member_attrs: Vec::new(),
             count: 0,
@@ -361,7 +359,7 @@ fn literal_buffer_ref_wrapped_sendable_class_lowers_affiliates_static_boundary_a
     );
 
     // Verify `pool.rs` marked class member keys (including the leading non-method data pair key)
-    // as `Identifier`s through `LiteralBufferRef`, without marking data values or stripped layout strings.
+    // as `Identifier`s in `DefineSendableClass`, without marking data values or stripped layout strings.
     for ident_key in ["fieldTag", "val", "instRun", "statBuild"] {
         assert_eq!(
             string_is_identifier(&dec, ident_key),
@@ -689,7 +687,7 @@ fn conflicting_member_attrs_kind_overrides_lit_method_kind_getter_with_define_ow
 #[test]
 fn trailing_data_members_overwrite_methods_in_buffer_order_skip_accessor_and_reject_composites() {
     // 1. Trailing instance & static data members overwrite earlier same-key methods in buffer
-    //    order, while `Const::Accessor` placeholder slots are skipped cleanly.
+    //    order, while `Const::AccessorPlaceholder` slots are skipped cleanly.
     {
         let mut f = ClassLowerFixture::new();
         let (gfid, gbb, _) = f.add_func("global", FuncRole::ModuleInit, FunctionKind::Function, 0);
@@ -725,7 +723,7 @@ fn trailing_data_members_overwrite_methods_in_buffer_order_skip_accessor_and_rej
         let k_acc_placeholder =
             f.m.consts
                 .intern(Const::String(f.m.sym.intern("runtimeAccPlaceholder")));
-        let v_acc_placeholder = f.m.consts.intern(Const::Accessor(0));
+        let v_acc_placeholder = f.m.consts.intern(Const::AccessorPlaceholder);
 
         let k_dup_static =
             f.m.consts
@@ -808,7 +806,7 @@ fn trailing_data_members_overwrite_methods_in_buffer_order_skip_accessor_and_rej
                     reg_tags.insert(dst.0, RegTag::Str(s));
                 }
                 HbcOp::DefineOwnGetterSetterByVal { .. } => {
-                    panic!("Accessor placeholder must not emit DefineOwnGetterSetterByVal");
+                    panic!("AccessorPlaceholder must not emit DefineOwnGetterSetterByVal");
                 }
                 HbcOp::DefineOwnByVal {
                     obj,
@@ -843,7 +841,7 @@ fn trailing_data_members_overwrite_methods_in_buffer_order_skip_accessor_and_rej
                     RegTag::Str("static_data_override".to_owned()),
                 ),
             ],
-            "trailing data members must overwrite earlier same-key methods in buffer order while skipping Accessor placeholders"
+            "trailing data members must overwrite earlier same-key methods in buffer order while skipping AccessorPlaceholder slots"
         );
     }
 

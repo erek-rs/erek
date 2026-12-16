@@ -219,7 +219,6 @@ pub const fn is_sccp_lattice_const(c: ConstView<'_>) -> bool {
         ConstView::Undefined
             | ConstView::Null
             | ConstView::Bool(_)
-            | ConstView::Int8(_)
             | ConstView::Int32(_)
             | ConstView::Float32(_)
             | ConstView::Number(_)
@@ -254,7 +253,7 @@ pub fn const_of_value(module: &Module, val: ValueId) -> Option<Const> {
 }
 
 /// ECMA-262 `ToNumber` over primitive scalar constants (`Number`, `Float32`,
-/// `Int8`, `Int32`, `Bool`, `Null -> +0.0`, `Undefined -> NaN`).
+/// `Int32`, `Bool`, `Null -> +0.0`, `Undefined -> NaN`).
 ///
 /// Strings, BigInts, 64-bit static integers, TDZ holes, and literal buffers
 /// return `None`.
@@ -263,7 +262,6 @@ pub fn const_to_number(c: ConstView<'_>) -> Option<f64> {
     match c {
         ConstView::Number(bits) => Some(f64::from_bits(bits)),
         ConstView::Float32(bits) => Some(f64::from(f32::from_bits(bits))),
-        ConstView::Int8(v) => Some(f64::from(v)),
         ConstView::Int32(v) => Some(f64::from(v as i32)),
         ConstView::Bool(true) => Some(1.0),
         ConstView::Bool(false) | ConstView::Null => Some(0.0),
@@ -322,7 +320,7 @@ fn normalize_decimal_bigint(s: &str) -> Option<(bool, &str)> {
 /// ECMA-262 §7.1.2 `ToBoolean` over [`ConstView`] entries:
 /// - `Bool(b)` -> `b`
 /// - `Null` / `Undefined` -> `false`
-/// - `Int8` / `Int32` / `Int64` / `UInt64` -> `!= 0`
+/// - `Int32` / `Int64` / `UInt64` -> `!= 0`
 /// - `Float32` / `Number` -> `!= ±0.0 && !is_nan()`
 /// - `String` -> `!is_empty()` (`""` is `false`, non-empty is `true`)
 /// - `BigInt` -> `!= 0n` (`"0"` is `false`, non-zero is `true`)
@@ -333,7 +331,6 @@ pub fn const_to_boolean(sym_table: &SymbolTable, c: ConstView<'_>) -> Option<boo
     match c {
         ConstView::Bool(b) => Some(b),
         ConstView::Null | ConstView::Undefined => Some(false),
-        ConstView::Int8(v) => Some(v != 0),
         ConstView::Int32(v) => Some(v != 0),
         ConstView::Int64(v) => Some(v != 0),
         ConstView::UInt64(v) => Some(v != 0),
@@ -351,13 +348,7 @@ pub fn const_to_boolean(sym_table: &SymbolTable, c: ConstView<'_>) -> Option<boo
         | ConstView::TypedArrayLiteral { .. }
         | ConstView::ObjectLiteral(_)
         | ConstView::MethodRef { .. } => Some(true),
-        ConstView::Hole
-        | ConstView::Accessor(_)
-        | ConstView::MethodAffiliate(_)
-        | ConstView::BuiltinTypeIndex(_)
-        | ConstView::EtsImplements(_)
-        | ConstView::LitNull(_)
-        | ConstView::LiteralBufferRef(_) => None,
+        ConstView::Hole | ConstView::AccessorPlaceholder | ConstView::MethodAffiliate(_) => None,
     }
 }
 
@@ -436,7 +427,6 @@ pub fn eval_truthiness(
             | StaticTy::I64
             | StaticTy::U64 => match known_const? {
                 ConstView::Bool(b) => Some(b),
-                ConstView::Int8(v) => Some(v != 0),
                 ConstView::Int32(v) => Some(v != 0),
                 ConstView::Int64(v) => Some(v != 0),
                 ConstView::UInt64(v) => Some(v != 0),
@@ -497,7 +487,6 @@ fn classify_js_prim(sym_table: &SymbolTable, c: ConstView<'_>) -> Option<JsPrimV
         ConstView::Bool(b) => Some(JsPrimVal::Bool(b)),
         ConstView::Number(bits) => Some(JsPrimVal::Number(f64::from_bits(bits))),
         ConstView::Float32(bits) => Some(JsPrimVal::Number(f64::from(f32::from_bits(bits)))),
-        ConstView::Int8(v) => Some(JsPrimVal::Number(f64::from(v))),
         ConstView::Int32(v) => Some(JsPrimVal::Number(f64::from(v as i32))),
         ConstView::String(s) if sym_table.resolve(s).is_some() => Some(JsPrimVal::String(s)),
         ConstView::BigInt(s) if sym_table.as_str(s).is_some() => Some(JsPrimVal::BigInt(s)),
@@ -557,13 +546,9 @@ pub fn eval_compare_op(
         CmpOp::StrictNotEq => eval_strict_eq(sym_table, lhs, rhs).map(|eq| Const::Bool(!eq)),
         CmpOp::Eq | CmpOp::NotEq => {
             // N38(iii) / N41: never ToNumber-coerce nullish operands in loose `==` / `!=`.
-            if matches!(
-                lhs,
-                ConstView::Null | ConstView::Undefined | ConstView::LitNull(_)
-            ) || matches!(
-                rhs,
-                ConstView::Null | ConstView::Undefined | ConstView::LitNull(_)
-            ) {
+            if matches!(lhs, ConstView::Null | ConstView::Undefined)
+                || matches!(rhs, ConstView::Null | ConstView::Undefined)
+            {
                 return None;
             }
             if let (ConstView::String(sa), ConstView::String(sb)) = (lhs, rhs) {
@@ -588,7 +573,6 @@ pub fn eval_compare_op(
 pub fn eval_jump_eqz(c: ConstView<'_>) -> Option<bool> {
     match c {
         ConstView::Bool(b) => Some(!b),
-        ConstView::Int8(v) => Some(v == 0),
         ConstView::Int32(v) => Some(v == 0),
         ConstView::Float32(bits) => Some(f32::from_bits(bits) == 0.0),
         ConstView::Number(bits) => Some(f64::from_bits(bits) == 0.0),
@@ -611,7 +595,6 @@ pub fn eval_jump_eqz(c: ConstView<'_>) -> Option<bool> {
 pub fn eval_jump_nez(c: ConstView<'_>) -> Option<bool> {
     match c {
         ConstView::Bool(b) => Some(b),
-        ConstView::Int8(v) => Some(v != 0),
         ConstView::Int32(v) => Some(v != 0),
         ConstView::Float32(bits) => Some(f32::from_bits(bits) != 0.0),
         ConstView::Number(bits) => Some(f64::from_bits(bits) != 0.0),
@@ -693,8 +676,8 @@ pub fn eval_unary_op(
 const fn const_to_static_u1(c: ConstView<'_>) -> Option<bool> {
     match c {
         ConstView::Bool(b) => Some(b),
-        ConstView::Int32(0) | ConstView::Int8(0) => Some(false),
-        ConstView::Int32(1) | ConstView::Int8(1) => Some(true),
+        ConstView::Int32(0) => Some(false),
+        ConstView::Int32(1) => Some(true),
         _ => None,
     }
 }
@@ -703,7 +686,6 @@ const fn const_to_static_u1(c: ConstView<'_>) -> Option<bool> {
 const fn const_to_static_bits32(c: ConstView<'_>) -> Option<u32> {
     match c {
         ConstView::Int32(bits) => Some(bits),
-        ConstView::Int8(v) => Some(v as u32),
         ConstView::Bool(b) => Some(b as u32),
         _ => None,
     }
@@ -724,7 +706,6 @@ const fn const_to_static_shift64_rhs(c: ConstView<'_>) -> Option<u32> {
         ConstView::Int64(v) => Some((v as u32) & 0x3f),
         ConstView::UInt64(v) => Some((v as u32) & 0x3f),
         ConstView::Int32(v) => Some((((v as i32) as i64) as u32) & 0x3f),
-        ConstView::Int8(v) => Some((v as u32) & 0x3f),
         ConstView::Bool(b) => Some(b as u32),
         _ => None,
     }
@@ -1810,11 +1791,37 @@ mod tests {
         assert_eq!(const_to_boolean(&sym, ConstView::Null), Some(false));
         assert_eq!(const_to_boolean(&sym, ConstView::Undefined), Some(false));
         assert_eq!(const_to_boolean(&sym, ConstView::Hole), None);
+        assert_eq!(const_to_boolean(&sym, ConstView::AccessorPlaceholder), None);
+        assert_eq!(const_to_boolean(&sym, ConstView::MethodAffiliate(0)), None);
 
-        assert_eq!(const_to_boolean(&sym, ConstView::Int8(0)), Some(false));
-        assert_eq!(const_to_boolean(&sym, ConstView::Int8(1)), Some(true));
         assert_eq!(const_to_boolean(&sym, ConstView::Int32(0)), Some(false));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int32(1)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int32(7)), Some(true));
+        assert_eq!(const_to_boolean(&sym, ConstView::Int32(255)), Some(true));
+        assert_eq!(
+            const_to_boolean(&sym, ConstView::Int32((-1i32) as u32)),
+            Some(true)
+        );
         assert_eq!(const_to_boolean(&sym, ConstView::Int32(42)), Some(true));
+
+        assert_eq!(const_to_number(ConstView::Int32(0)), Some(0.0));
+        assert_eq!(const_to_number(ConstView::Int32(1)), Some(1.0));
+        assert_eq!(const_to_number(ConstView::Int32(7)), Some(7.0));
+        assert_eq!(const_to_number(ConstView::Int32(255)), Some(255.0));
+        assert_eq!(
+            const_to_number(ConstView::Int32((-1i32) as u32)),
+            Some(-1.0)
+        );
+        assert_eq!(const_to_number(ConstView::AccessorPlaceholder), None);
+
+        assert_eq!(eval_jump_eqz(ConstView::Int32(0)), Some(true));
+        assert_eq!(eval_jump_eqz(ConstView::Int32(255)), Some(false));
+        assert_eq!(eval_jump_eqz(ConstView::Int32((-1i32) as u32)), Some(false));
+        assert_eq!(eval_jump_eqz(ConstView::AccessorPlaceholder), None);
+        assert_eq!(eval_jump_nez(ConstView::Int32(0)), Some(false));
+        assert_eq!(eval_jump_nez(ConstView::Int32(7)), Some(true));
+        assert_eq!(eval_jump_nez(ConstView::Int32((-1i32) as u32)), Some(true));
+        assert_eq!(eval_jump_nez(ConstView::AccessorPlaceholder), None);
         assert_eq!(const_to_boolean(&sym, ConstView::Int64(0)), Some(false));
         assert_eq!(const_to_boolean(&sym, ConstView::Int64(-1)), Some(true));
         assert_eq!(const_to_boolean(&sym, ConstView::UInt64(0)), Some(false));
@@ -1959,8 +1966,16 @@ mod tests {
             Some(i32_c(-5))
         );
         assert_eq!(
-            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U8, ConstView::Int8(0)),
+            eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::U8, ConstView::Int32(0)),
             Some(u32_c(255))
+        );
+        assert_eq!(
+            eval_static_unary_op(
+                StaticUnOp::BitNot,
+                StaticScalarTy::U8,
+                ConstView::Int32(255)
+            ),
+            Some(u32_c(0))
         );
         assert_eq!(
             eval_static_unary_op(StaticUnOp::BitNot, StaticScalarTy::I32, i32_v(0)),
@@ -2405,5 +2420,22 @@ mod tests {
             const_of_value(&m, obj_val),
             Some(Const::ObjectLiteral(vec![entry]))
         );
+
+        let acc_cid = m.consts.intern(Const::AccessorPlaceholder);
+        let acc_val = ValueId::new(2);
+        m.values.push(Value {
+            def: ValueDef::Const(acc_cid),
+            ty: Ty::Any,
+        });
+        assert_eq!(
+            const_ref_of_value(&m, acc_val),
+            Some(ConstView::AccessorPlaceholder)
+        );
+        assert_eq!(
+            const_of_value(&m, acc_val),
+            Some(Const::AccessorPlaceholder)
+        );
+        assert!(!is_sccp_lattice_const(ConstView::AccessorPlaceholder));
+        assert!(!is_loadable_scalar_const(ConstView::AccessorPlaceholder));
     }
 }

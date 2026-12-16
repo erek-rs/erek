@@ -593,7 +593,6 @@ pub(crate) fn const_u32_from_val(module: &Module, val: ValueId) -> Option<u32> {
 pub(crate) fn const_u32_from_const(module: &Module, cid: ConstId) -> Option<u32> {
     match module.consts.get(cid)? {
         ConstView::Int32(n) => Some(n),
-        ConstView::Int8(n) => Some(u32::from(n)),
         ConstView::Int64(n) => u32::try_from(n).ok(),
         ConstView::UInt64(n) => u32::try_from(n).ok(),
         ConstView::Number(bits) => {

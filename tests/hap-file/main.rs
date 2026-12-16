@@ -178,17 +178,19 @@ fn exported_corpus_wild_hap_gates() {
     );
 }
 
-fn splice_and_encode(file: &erek_abc::File, module: &erek_ir::Module) -> Result<Vec<u8>, String> {
-    let rebuilt =
-        erek_abc_ir::lower::rewrite_file(module, file, erek_abc_ir::lower::LowerOptions::default())
-            .map_err(|e| format!("rewrite_file: {e}"))?;
+fn splice_and_encode(
+    file: &erek_abc::File,
+    lifted: &erek_abc_ir::LiftedAbc,
+) -> Result<Vec<u8>, String> {
+    let rebuilt = erek_abc_ir::rewrite_lossless(lifted, file, erek_abc_ir::LowerOptions::default())
+        .map_err(|e| format!("rewrite_lossless: {e}"))?;
     erek_abc::encode(&rebuilt).map_err(|e| format!("encode: {e}"))
 }
 
 /// Full wild-OHOS `.hap` rewrite & legacy analysis gate (#32, #38):
 /// - Modern `.abc` modules (`242` across `9.0.0.0`..`24.0.0.0`, including all
-///   `77` `typeSummaryOffset`-bearing system apps): exercises `decode → lift →
-///   verify → [opt → verify →] rewrite_file → encode → decode → lift → verify`
+///   `77` `typeSummaryOffset`-bearing system apps): exercises `decode → lift_lossless →
+///   verify → [opt → verify →] rewrite_lossless → encode → decode → lift → verify`
 ///   with zero skips (`242/242` rewritten end-to-end).
 /// - Legacy `0.0.0.2` `.abc` modules (`34` across OpenHarmony 3.2/4.0,
 ///   including all `20` `deprecated.defineclasswithbuffer` modules): exercises
@@ -281,14 +283,15 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                     continue;
                 }
 
-                let ir = match erek_abc_ir::lift::lift_file(&file) {
-                    Ok(ir) => ir,
-                    Err(e) => {
-                        tally.failures.push(format!("{label}: lift: {e}"));
-                        continue;
-                    }
-                };
-                let pre = erek_ir::verify_module(&ir);
+                let lifted =
+                    match erek_abc_ir::lift_lossless(&file, &erek_abc_ir::LiftOptions::default()) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            tally.failures.push(format!("{label}: lift: {e}"));
+                            continue;
+                        }
+                    };
+                let pre = erek_ir::verify_module(&lifted.module);
                 if !pre.is_ok() {
                     tally
                         .failures
@@ -297,7 +300,7 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                 }
 
                 // 1) v2lift roundtrip + re-lift + re-verify
-                let v2lift_bytes = match splice_and_encode(&file, &ir) {
+                let v2lift_bytes = match splice_and_encode(&file, &lifted) {
                     Ok(b) => b,
                     Err(e) => {
                         tally.failures.push(format!("{label}: v2lift {e}"));
@@ -325,16 +328,16 @@ fn exported_corpus_wild_hap_rewrite_gates() {
                 }
 
                 // 2) v2opt roundtrip + re-lift + re-verify
-                let mut opt_ir = ir;
-                erek_opt::optimize_module(&mut opt_ir);
-                let post_opt = erek_ir::verify_module(&opt_ir);
+                let mut opt_lifted = lifted;
+                erek_opt::optimize_module(&mut opt_lifted.module);
+                let post_opt = erek_ir::verify_module(&opt_lifted.module);
                 if !post_opt.is_ok() {
                     tally
                         .failures
                         .push(format!("{label}: post-opt verify: {:?}", post_opt.errors));
                     continue;
                 }
-                let v2opt_bytes = match splice_and_encode(&file, &opt_ir) {
+                let v2opt_bytes = match splice_and_encode(&file, &opt_lifted) {
                     Ok(b) => b,
                     Err(e) => {
                         tally.failures.push(format!("{label}: v2opt {e}"));

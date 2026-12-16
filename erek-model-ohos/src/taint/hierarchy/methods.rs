@@ -128,7 +128,10 @@ impl LocalViewHierarchy {
                     }
                     ClassMemberValue::Value(val_cid) => {
                         if !m.is_static {
-                            if !matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+                            if !matches!(
+                                module.consts.get(val_cid),
+                                Some(ConstView::AccessorPlaceholder)
+                            ) {
                                 inst_methods_by_class.remove(&(cls_site, name_sym));
                             }
                             if !bridged_prop_set.contains(&(cls_site, name_sym)) {

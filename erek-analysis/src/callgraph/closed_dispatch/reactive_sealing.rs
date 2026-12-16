@@ -848,12 +848,13 @@ pub(super) fn is_clean_plain_container_val(
         && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
     {
         for entry in entries {
-            if matches!(module.consts.get(entry.value), Some(ConstView::Accessor(_)))
-                || matches!(
-                    resolve_const_prop_key(module, entry.key),
-                    ConstPropKey::Sym(s) if module.sym.resolve(s) == Some("__proto__")
-                )
-            {
+            if matches!(
+                module.consts.get(entry.value),
+                Some(ConstView::AccessorPlaceholder)
+            ) || matches!(
+                resolve_const_prop_key(module, entry.key),
+                ConstPropKey::Sym(s) if module.sym.resolve(s) == Some("__proto__")
+            ) {
                 return false;
             }
         }

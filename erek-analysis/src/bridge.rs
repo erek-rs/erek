@@ -287,7 +287,6 @@ pub fn const_u32_of(module: &Module, val: ValueId) -> Option<u32> {
         ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
     };
     match module.consts.get(cid)? {
-        ConstView::Int8(v) if (v as i8) >= 0 => Some(u32::from(v)),
         ConstView::Int32(v) if (v as i32) >= 0 => Some(v),
         ConstView::Int64(v) => u32::try_from(v).ok(),
         ConstView::UInt64(v) => u32::try_from(v).ok(),
@@ -1434,9 +1433,9 @@ mod tests {
         );
         let b = alloc_block(&mut m, fid);
 
-        let c_i8 = m.consts.push(Const::Int8(7));
-        let v_i8 = emit_block_val(&mut m, b, Op::LoadConst(c_i8));
-        let v_mov = emit_block_val(&mut m, b, Op::Mov { src: v_i8 });
+        let c_i32 = m.consts.push(Const::Int32(7));
+        let v_i32 = emit_block_val(&mut m, b, Op::LoadConst(c_i32));
+        let v_mov = emit_block_val(&mut m, b, Op::Mov { src: v_i32 });
         assert_eq!(const_u32_of(&m, v_mov), Some(7));
 
         let c_neg = m.consts.push(Const::Int32((-1i32) as u32));

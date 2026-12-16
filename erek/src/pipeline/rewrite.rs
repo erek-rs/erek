@@ -127,9 +127,9 @@ fn rewrite_core(
     }
 
     let t_lift = timings.then(Instant::now);
-    let mut ir = erek_abc_ir::lift::lift_file(&file)
+    let mut lifted = erek_abc_ir::lift_lossless(&file, &erek_abc_ir::LiftOptions::default())
         .map_err(|e| ErekError::processing(format!("{}: lift failed: {e}", ctx())))?;
-    let report = verify_module(&ir);
+    let report = verify_module(&lifted.module);
     if !report.is_ok() {
         return Err(ErekError::processing(format!(
             "{}: IR verify failed: {:?}",
@@ -146,9 +146,9 @@ fn rewrite_core(
     }
 
     let t_rw = timings.then(Instant::now);
-    let optimized_changed = opts.optimize && erek_opt::optimize_module(&mut ir);
+    let optimized_changed = opts.optimize && erek_opt::optimize_module(&mut lifted.module);
     if optimized_changed {
-        let opt_report = verify_module(&ir);
+        let opt_report = verify_module(&lifted.module);
         if !opt_report.is_ok() {
             return Err(ErekError::processing(format!(
                 "{}: post-optimize IR verify failed: {:?}",
@@ -172,11 +172,17 @@ fn rewrite_core(
         } else {
             Vec::new()
         };
-    let lowered = ir.functions.iter().filter(|f| !f.blocks.is_empty()).count();
+    let lowered = lifted
+        .module
+        .functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty())
+        .count();
 
-    let rewritten_file = erek_abc_ir::lower::rewrite_file_owned(&ir, file, LowerOptions::default())
-        .map_err(|e| ErekError::processing(format!("{}: lower failed: {e}", ctx())))?;
-    drop(ir);
+    let rewritten_file =
+        erek_abc_ir::rewrite_lossless_owned(&lifted, file, LowerOptions::default())
+            .map_err(|e| ErekError::processing(format!("{}: lower failed: {e}", ctx())))?;
+    drop(lifted);
 
     let unchecked_output_instructions = if opts.check {
         0

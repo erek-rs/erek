@@ -192,6 +192,8 @@ pub(crate) struct FnLift<'l, 'f, B: LiftBackend<'f>> {
     pub body: &'f MethodBody,
     /// Owning class-table slot.
     pub class_id: ClassId,
+    /// Owning function-table slot (`#148`).
+    pub func_id: FuncId,
     /// Decoded instruction count of `body`.
     pub bytecode_len: usize,
     /// Total valid register count (`num_vregs + num_args`, `R3-M3`).
@@ -231,6 +233,7 @@ impl<'l, 'f, B: LiftBackend<'f>> FnLift<'l, 'f, B> {
         method: &'f Method,
         body: &'f MethodBody,
         class_id: ClassId,
+        func_id: FuncId,
         bytecode_len: usize,
         frame_limit: u16,
         block_base: usize,
@@ -257,6 +260,7 @@ impl<'l, 'f, B: LiftBackend<'f>> FnLift<'l, 'f, B> {
             method,
             body,
             class_id,
+            func_id,
             bytecode_len,
             frame_limit,
             block_map,
@@ -332,6 +336,35 @@ impl<'l, 'f, B: LiftBackend<'f>> FnLift<'l, 'f, B> {
     /// Emit a void instruction (no result).
     pub fn emit_void(&mut self, block: BlockId, op: Op, pc: Option<u32>) {
         self.emit(block, op, pc);
+    }
+
+    /// Emit a value-producing literal-array instruction and record its wire occurrence (`#148`).
+    pub(crate) fn emit_val_with_lit(
+        &mut self,
+        block: BlockId,
+        op: Op,
+        pc: Option<u32>,
+        op_kind: crate::fidelity::LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    ) -> ValueId {
+        let (iid, res) = self.emit(block, op, pc);
+        self.lf
+            .backend_record_lit_occurrence(self.func_id, iid, op_kind, orig_idx);
+        res.expect("instruction has no result")
+    }
+
+    /// Emit a void literal-array instruction and record its wire occurrence (`#148`).
+    pub(crate) fn emit_void_with_lit(
+        &mut self,
+        block: BlockId,
+        op: Op,
+        pc: Option<u32>,
+        op_kind: crate::fidelity::LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    ) {
+        let (iid, _) = self.emit(block, op, pc);
+        self.lf
+            .backend_record_lit_occurrence(self.func_id, iid, op_kind, orig_idx);
     }
 
     /// Read the accumulator SSA value.
@@ -432,9 +465,12 @@ impl<'l, 'f, B: LiftBackend<'f>> FnLift<'l, 'f, B> {
         resolve::resolve_method(self.lf, self.body, eid)
     }
 
-    /// Resolve a literal-array entity to its pooled shape constant.
-    pub fn resolve_literal(&mut self, eid: EntityId) -> Result<ConstId, LiftError> {
-        resolve::resolve_literal_const(self.lf, self.body, eid)
+    /// Resolve a literal-array entity to its pooled shape constant and original [`erek_abc::LiteralArrayIdx`].
+    pub fn resolve_literal_with_idx(
+        &mut self,
+        eid: EntityId,
+    ) -> Result<(ConstId, erek_abc::LiteralArrayIdx), LiftError> {
+        resolve::resolve_literal_const_with_idx(self.lf, self.body, eid)
     }
 
     /// Parse the per-member attribute payloads (B2) of a class member
@@ -671,13 +707,25 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             // N59: the ARRAY tag is opcode-carried — never recoverable
             // from the flat literal-buffer content (v0.1
             // `InstData::CreateArrayWithBuffer`).
-            let shape = fx.resolve_literal(*eid)?;
-            let v = fx.emit_val(block, Op::AllocArray { shape: Some(shape) }, loc);
+            let (shape, orig_idx) = fx.resolve_literal_with_idx(*eid)?;
+            let v = fx.emit_val_with_lit(
+                block,
+                Op::AllocArray { shape: Some(shape) },
+                loc,
+                crate::fidelity::LitOpKind::AllocArray,
+                orig_idx,
+            );
             fx.write_acc(block, v);
         }
         Bytecode::Createobjectwithbuffer(_ic, eid) => {
-            let shape = fx.resolve_literal(*eid)?;
-            let v = fx.emit_val(block, Op::AllocObject { shape }, loc);
+            let (shape, orig_idx) = fx.resolve_literal_with_idx(*eid)?;
+            let v = fx.emit_val_with_lit(
+                block,
+                Op::AllocObject { shape },
+                loc,
+                crate::fidelity::LitOpKind::AllocObject,
+                orig_idx,
+            );
             fx.write_acc(block, v);
         }
         Bytecode::Createregexpwithliteral(_ic, eid, flags_imm) => {
@@ -1136,8 +1184,8 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             fx.write_acc(block, v);
         }
         Bytecode::Newlexenvwithname(num, eid) | Bytecode::WideNewlexenvwithname(num, eid) => {
-            let scope_names = fx.resolve_literal(*eid)?;
-            let v = fx.emit_val(
+            let (scope_names, orig_idx) = fx.resolve_literal_with_idx(*eid)?;
+            let v = fx.emit_val_with_lit(
                 block,
                 Op::NewLexEnvWithName {
                     parent: EnvBase::Current,
@@ -1145,6 +1193,8 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
                     scope_names,
                 },
                 loc,
+                crate::fidelity::LitOpKind::NewLexEnvWithName,
+                orig_idx,
             );
             fx.write_acc(block, v);
         }
@@ -1246,10 +1296,10 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
         }
         Bytecode::Defineclasswithbuffer(_ic, method_eid, lit_eid, count, base_reg) => {
             let (_name, ctor) = fx.resolve_method(*method_eid)?;
-            let members = fx.resolve_literal(*lit_eid)?;
+            let (members, orig_idx) = fx.resolve_literal_with_idx(*lit_eid)?;
             let member_attrs = fx.resolve_class_member_attrs(*lit_eid, false)?;
             let base = fx.read_reg(*base_reg, block)?;
-            let v = fx.emit_val(
+            let v = fx.emit_val_with_lit(
                 block,
                 Op::DefineClass(Box::new(erek_ir::DefineClassData {
                     ctor,
@@ -1259,6 +1309,8 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
                     count: count.0 as u16,
                 })),
                 loc,
+                crate::fidelity::LitOpKind::DefineClass,
+                orig_idx,
             );
             fx.write_acc(block, v);
         }
@@ -1912,14 +1964,16 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             );
         }
         Bytecode::CallruntimeCreateprivateproperty(count, eid) => {
-            let names = fx.resolve_literal(*eid)?;
-            fx.emit_void(
+            let (names, orig_idx) = fx.resolve_literal_with_idx(*eid)?;
+            fx.emit_void_with_lit(
                 block,
                 Op::CreatePrivateNames {
                     count: count.0 as u16,
                     names,
                 },
                 loc,
+                crate::fidelity::LitOpKind::CreatePrivateNames,
+                orig_idx,
             );
         }
         Bytecode::CallruntimeDefineprivateproperty(_ic, level, slot, obj_reg) => {
@@ -1955,10 +2009,10 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
         }
         Bytecode::CallruntimeDefinesendableclass(_ic, method_eid, lit_eid, count, base_reg) => {
             let (_name, ctor) = fx.resolve_method(*method_eid)?;
-            let members = fx.resolve_literal(*lit_eid)?;
+            let (members, orig_idx) = fx.resolve_literal_with_idx(*lit_eid)?;
             let member_attrs = fx.resolve_class_member_attrs(*lit_eid, true)?;
             let base = fx.read_reg(*base_reg, block)?;
-            let v = fx.emit_val(
+            let v = fx.emit_val_with_lit(
                 block,
                 Op::DefineSendableClass(Box::new(erek_ir::DefineClassData {
                     ctor,
@@ -1968,6 +2022,8 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
                     count: count.0 as u16,
                 })),
                 loc,
+                crate::fidelity::LitOpKind::DefineSendableClass,
+                orig_idx,
             );
             fx.write_acc(block, v);
         }
@@ -2153,19 +2209,29 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             fx.write_acc(block, v);
         }
         Bytecode::DeprecatedCreatearraywithbuffer(idx) => {
-            let shape = fx
-                .lf
-                .backend_resolve_lit_array(idx.0 as u32, resolve::LitWrap::PlainArray)?;
-            let v = fx.emit_val(block, Op::AllocArray { shape: Some(shape) }, loc);
+            let raw_idx = idx.0 as u32;
+            let shape = fx.lf.backend_resolve_lit_array(raw_idx)?;
+            let v = fx.emit_val_with_lit(
+                block,
+                Op::AllocArray { shape: Some(shape) },
+                loc,
+                crate::fidelity::LitOpKind::AllocArray,
+                erek_abc::LiteralArrayIdx(raw_idx),
+            );
             fx.write_acc(block, v);
         }
         Bytecode::DeprecatedCreateobjectwithbuffer(idx) => {
             // `R3-M4`: `deprecated.createobjectwithbuffer` allocates an OBJECT
             // literal (`AllocObject`), never an array.
-            let shape = fx
-                .lf
-                .backend_resolve_lit_array(idx.0 as u32, resolve::LitWrap::PlainArray)?;
-            let v = fx.emit_val(block, Op::AllocObject { shape }, loc);
+            let raw_idx = idx.0 as u32;
+            let shape = fx.lf.backend_resolve_lit_array(raw_idx)?;
+            let v = fx.emit_val_with_lit(
+                block,
+                Op::AllocObject { shape },
+                loc,
+                crate::fidelity::LitOpKind::AllocObject,
+                erek_abc::LiteralArrayIdx(raw_idx),
+            );
             fx.write_acc(block, v);
         }
         Bytecode::DeprecatedTonumber(src) => {
@@ -2393,26 +2459,24 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
         ) => {
             let (_name, ctor) = fx.resolve_method(*method_eid)?;
             let raw_lit = lit_imm.0 as u32;
-            let (members, member_attrs) = if fx
+            let (members, orig_idx, member_attrs) = if fx
                 .body
                 .entities
                 .contains_key(&(EntityKind::LiteralarrayId, raw_lit))
             {
                 let lit_eid = EntityId(raw_lit);
-                let members = fx.resolve_literal(lit_eid)?;
+                let (members, orig_idx) = fx.resolve_literal_with_idx(lit_eid)?;
                 let member_attrs = fx.resolve_class_member_attrs(lit_eid, false)?;
-                (members, member_attrs)
+                (members, orig_idx, member_attrs)
             } else {
-                let members = fx
-                    .lf
-                    .backend_resolve_lit_array(raw_lit, resolve::LitWrap::PlainArray)?;
+                let members = fx.lf.backend_resolve_lit_array(raw_lit)?;
                 let member_attrs =
                     resolve::class_member_attrs_for_index(fx.lf.file(), raw_lit, false)?;
-                (members, member_attrs)
+                (members, erek_abc::LiteralArrayIdx(raw_lit), member_attrs)
             };
             let _lexenv = fx.read_reg(*lexenv_reg, block)?;
             let base = fx.read_reg(*proto_reg, block)?;
-            let v = fx.emit_val(
+            let v = fx.emit_val_with_lit(
                 block,
                 Op::DefineClass(Box::new(erek_ir::DefineClassData {
                     ctor,
@@ -2422,6 +2486,8 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
                     count: count_imm.0 as u16,
                 })),
                 loc,
+                crate::fidelity::LitOpKind::DefineClass,
+                orig_idx,
             );
             fx.write_acc(block, v);
         }
@@ -2610,10 +2676,15 @@ pub(crate) fn translate_bytecode<'f, B: LiftBackend<'f>>(
             );
         }
         Bytecode::DeprecatedCreateobjecthavingmethod(idx) => {
-            let shape = fx
-                .lf
-                .backend_resolve_lit_array(idx.0 as u32, resolve::LitWrap::PlainArray)?;
-            let v = fx.emit_val(block, Op::AllocObject { shape }, loc);
+            let raw_idx = idx.0 as u32;
+            let shape = fx.lf.backend_resolve_lit_array(raw_idx)?;
+            let v = fx.emit_val_with_lit(
+                block,
+                Op::AllocObject { shape },
+                loc,
+                crate::fidelity::LitOpKind::AllocObject,
+                erek_abc::LiteralArrayIdx(raw_idx),
+            );
             fx.write_acc(block, v);
         }
         Bytecode::DeprecatedDynamicimport(spec_reg) => {

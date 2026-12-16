@@ -506,7 +506,7 @@ fn format_lit_iterative(module: &Module, root: &Lit) -> String {
             LitTask::Raw(s) => out.push_str(s),
             LitTask::RawOwned(s) => out.push_str(&s),
             LitTask::Eval(lit) => match lit {
-                Lit::Undefined | Lit::Hole => out.push_str("undefined"),
+                Lit::Undefined | Lit::Hole | Lit::AccessorPlaceholder => out.push_str("undefined"),
                 Lit::Null => out.push_str("null"),
                 Lit::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
                 Lit::Int64(n) => out.push_str(&n.to_string()),
@@ -1663,7 +1663,7 @@ fn is_pure_static_field_init_expr(root: &Expr, disallowed: &BTreeSet<String>) ->
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         match cur {
-            Expr::Lit(Lit::Hole) => return false,
+            Expr::Lit(Lit::Hole | Lit::AccessorPlaceholder) => return false,
             Expr::Lit(_) => {}
             Expr::ArrayBuild { elements } => {
                 for el in elements {

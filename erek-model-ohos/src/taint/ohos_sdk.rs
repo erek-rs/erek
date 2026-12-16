@@ -42,12 +42,7 @@ pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
             ValueDef::Const(cid) => {
                 if matches!(
                     module.consts.get(cid),
-                    Some(
-                        ConstView::Hole
-                            | ConstView::Null
-                            | ConstView::LitNull(_)
-                            | ConstView::Undefined
-                    )
+                    Some(ConstView::Hole | ConstView::Null | ConstView::Undefined)
                 ) {
                     saw_leaf = true;
                 } else {
@@ -58,12 +53,7 @@ pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
                 Some(Op::LoadConst(cid))
                     if matches!(
                         module.consts.get(*cid),
-                        Some(
-                            ConstView::Hole
-                                | ConstView::Null
-                                | ConstView::LitNull(_)
-                                | ConstView::Undefined
-                        )
+                        Some(ConstView::Hole | ConstView::Null | ConstView::Undefined)
                     ) =>
                 {
                     saw_leaf = true;

@@ -51,7 +51,7 @@ pub fn is_nullish_val(module: &Module, v: ValueId) -> bool {
     cid.is_some_and(|c| {
         matches!(
             module.consts.get(c),
-            Some(ConstView::Undefined | ConstView::Null | ConstView::LitNull(_) | ConstView::Hole)
+            Some(ConstView::Undefined | ConstView::Null | ConstView::Hole)
         )
     })
 }
@@ -196,9 +196,7 @@ fn is_pure_primitive_const(module: &Module, cid: ConstId) -> bool {
             ConstView::Undefined
                 | ConstView::Hole
                 | ConstView::Null
-                | ConstView::LitNull(_)
                 | ConstView::Bool(_)
-                | ConstView::Int8(_)
                 | ConstView::Int32(_)
                 | ConstView::Float32(_)
                 | ConstView::Number(_)
@@ -206,10 +204,8 @@ fn is_pure_primitive_const(module: &Module, cid: ConstId) -> bool {
                 | ConstView::UInt64(_)
                 | ConstView::String(_)
                 | ConstView::BigInt(_)
-                | ConstView::Accessor(_)
+                | ConstView::AccessorPlaceholder
                 | ConstView::MethodAffiliate(_)
-                | ConstView::BuiltinTypeIndex(_)
-                | ConstView::EtsImplements(_)
         )
     )
 }
@@ -228,8 +224,7 @@ fn is_definitely_numeric_const(module: &Module, val: ValueId) -> bool {
         matches!(
             module.consts.get(c),
             Some(
-                ConstView::Int8(_)
-                    | ConstView::Int32(_)
+                ConstView::Int32(_)
                     | ConstView::Float32(_)
                     | ConstView::Number(_)
                     | ConstView::Int64(_)

@@ -122,16 +122,38 @@ fn scale_256kib_stack_cfg_const_and_ty_chains() {
             assert_eq!(emap.handlers_of(eh), &[handler]);
             assert!(verify_func(&mh, fh).is_ok());
 
-            // 3. 10,000-deep Const::ArrayLiteral chain through verify_module.
+            // 3. 10,000-deep nested ArrayLiteral / ObjectLiteral chain + 128-deep diamond DAG
+            //    through verify_module and ConstMethodIndex on a 256 KiB stack.
             let mut mc = mk_module();
             let fc = add_func(&mut mc);
             let ec = mc.func(fc).unwrap().blocks[0];
             emit_void(&mut mc, ec, Op::Return { value: None });
-            let mut prev_cid = mc.consts.push(Const::Null);
-            for _ in 0..10_000 {
-                prev_cid = mc.consts.push_array(vec![prev_cid]);
+            let acc_cid = mc.consts.push(Const::AccessorPlaceholder);
+            let leaf_mref = mc.consts.push(Const::method_ref(fc));
+            let mut diamond = leaf_mref;
+            for _ in 0..128 {
+                let left = mc
+                    .consts
+                    .push_object([erek_ir::ObjectEntry::new(acc_cid, diamond)]);
+                let right = mc.consts.push_array([diamond]);
+                diamond = mc.consts.push_array([left, right]);
+            }
+            let mut prev_cid = diamond;
+            for step in 0..10_000u32 {
+                prev_cid = if step % 2 == 0 {
+                    mc.consts.push_array(vec![prev_cid])
+                } else {
+                    mc.consts
+                        .push_object([erek_ir::ObjectEntry::new(acc_cid, prev_cid)])
+                };
             }
             assert!(verify_module(&mc).is_ok());
+            assert!(mc.consts.contains_method_ref(prev_cid));
+            let mut mrefs = Vec::new();
+            mc.consts.collect_method_refs(prev_cid, &mut mrefs);
+            assert_eq!(mrefs, vec![fc]);
+            let cm_idx = erek_ir::consts::ConstMethodIndex::build(&mc.consts);
+            assert_eq!(cm_idx.get(prev_cid), &[fc]);
 
             // 4. 10,000-deep nested raw `Ty::Union` + canonical `Ty::union`:
             //    clone, ==, Hash, Debug, canonicalize, and Drop on 256 KiB stack.

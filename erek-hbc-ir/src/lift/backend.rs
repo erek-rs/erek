@@ -419,7 +419,6 @@ pub(crate) trait HbcLiftBackend {
                 let signed = raw as i32;
                 u32::try_from(signed).ok()
             }
-            ConstView::Int8(b) => Some(u32::from(b)),
             ConstView::Number(bits) => {
                 let f = f64::from_bits(bits);
                 if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {

@@ -144,8 +144,7 @@ fn family_of_alloc(op: &Op) -> Option<ProtoFamily> {
 fn family_of_const(c: ConstView<'_>) -> Option<ProtoFamily> {
     match c {
         ConstView::String(_) => Some(ProtoFamily::String),
-        ConstView::Int8(_)
-        | ConstView::Int32(_)
+        ConstView::Int32(_)
         | ConstView::Float32(_)
         | ConstView::Number(_)
         | ConstView::Int64(_)

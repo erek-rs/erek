@@ -15,7 +15,7 @@ use crate::frame::frame_slots_of;
 
 /// Whether `value` is provably NOT callable: every leaf of its `Mov` / `Phi`
 /// def chain is a non-function scalar constant (`String`, numeric, `Bool`,
-/// `Null`, `LitNull`, `Undefined`, `Hole`, `BigInt`).
+/// `Null`, `Undefined`, `Hole`, `BigInt`).
 ///
 /// Anything not proven to be a non-callable constant (global loads, parameters,
 /// call results, allocations, and `Const::MethodRef` constants) returns `false`.
@@ -26,7 +26,6 @@ pub fn definitely_not_callable(module: &Module, value: ValueId) -> bool {
             module.consts.get(c),
             Some(
                 ConstView::String(_)
-                    | ConstView::Int8(_)
                     | ConstView::Int32(_)
                     | ConstView::Float32(_)
                     | ConstView::Number(_)
@@ -34,7 +33,6 @@ pub fn definitely_not_callable(module: &Module, value: ValueId) -> bool {
                     | ConstView::UInt64(_)
                     | ConstView::Bool(_)
                     | ConstView::Null
-                    | ConstView::LitNull(_)
                     | ConstView::Undefined
                     | ConstView::Hole
                     | ConstView::BigInt(_)
@@ -103,8 +101,7 @@ pub fn classify_dyn_prop_key(module: &Module, key: ValueId) -> FieldKey {
         matches!(
             module.consts.get(cid),
             Some(
-                ConstView::Int8(_)
-                    | ConstView::Int32(_)
+                ConstView::Int32(_)
                     | ConstView::Float32(_)
                     | ConstView::Number(_)
                     | ConstView::Int64(_)

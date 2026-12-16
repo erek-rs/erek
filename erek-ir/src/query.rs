@@ -505,12 +505,11 @@ fn resolve_float_prop_key(module: &Module, f: f64) -> ConstPropKey {
 /// index).
 ///
 /// - [`ConstView::String`] resolves directly to [`ConstPropKey::Sym`].
-/// - [`ConstView::Null`] and [`ConstView::LitNull`] probe `"null"`;
-///   [`ConstView::Undefined`] probes `"undefined"`; [`ConstView::Bool`] probes
-///   `"true"` / `"false"`.
-/// - Signed [`ConstView::Int8`] (`as i8`), signed [`ConstView::Int32`] (`as i32`),
-///   [`ConstView::Int64`], and [`ConstView::UInt64`] probe their base-10 decimal
-///   strings, returning [`ConstPropKey::UninternedScalar`] when absent.
+/// - [`ConstView::Null`] probes `"null"`; [`ConstView::Undefined`] probes
+///   `"undefined"`; [`ConstView::Bool`] probes `"true"` / `"false"`.
+/// - Signed [`ConstView::Int32`] (`as i32`), [`ConstView::Int64`], and
+///   [`ConstView::UInt64`] probe their base-10 decimal strings, returning
+///   [`ConstPropKey::UninternedScalar`] when absent.
 /// - [`ConstView::BigInt`] returns [`ConstPropKey::Sym`] directly with zero
 ///   allocation when its symbol text is already canonical base-10 (`"0"` or
 ///   optional `"-"` + `'1'..='9'` + ASCII digits), normalizes non-canonical
@@ -521,16 +520,16 @@ fn resolve_float_prop_key(module: &Module, f: f64) -> ConstPropKey {
 ///   `±Infinity`, `±0.0` (`"0"`), and exact integers within
 ///   `[-9_007_199_254_740_991, 9_007_199_254_740_991]` (`Number.MAX_SAFE_INTEGER`),
 ///   returning [`ConstPropKey::Opaque`] on fractional or larger magnitudes.
-/// - All non-scalar/tag/composite [`ConstView`] variants and out-of-bounds
-///   [`ConstId`]s return [`ConstPropKey::Opaque`].
+/// - All non-scalar/placeholder/composite [`ConstView`] variants (including
+///   [`ConstView::AccessorPlaceholder`]) and out-of-bounds [`ConstId`]s return
+///   [`ConstPropKey::Opaque`].
 #[must_use]
 pub fn resolve_const_prop_key(module: &Module, cid: ConstId) -> ConstPropKey {
     match module.consts.get(cid) {
         Some(ConstView::String(s)) => ConstPropKey::Sym(s),
-        Some(ConstView::Null | ConstView::LitNull(_)) => lookup_scalar_key(module, "null"),
+        Some(ConstView::Null) => lookup_scalar_key(module, "null"),
         Some(ConstView::Undefined) => lookup_scalar_key(module, "undefined"),
         Some(ConstView::Bool(b)) => lookup_scalar_key(module, if b { "true" } else { "false" }),
-        Some(ConstView::Int8(v)) => lookup_scalar_key(module, &(v as i8).to_string()),
         Some(ConstView::Int32(v)) => lookup_scalar_key(module, &(v as i32).to_string()),
         Some(ConstView::Int64(v)) => lookup_scalar_key(module, &v.to_string()),
         Some(ConstView::UInt64(v)) => lookup_scalar_key(module, &v.to_string()),
@@ -552,14 +551,11 @@ pub fn resolve_const_prop_key(module: &Module, cid: ConstId) -> ConstPropKey {
         Some(ConstView::Number(bits)) => resolve_float_prop_key(module, f64::from_bits(bits)),
         Some(
             ConstView::Hole
-            | ConstView::Accessor(_)
+            | ConstView::AccessorPlaceholder
             | ConstView::MethodAffiliate(_)
-            | ConstView::BuiltinTypeIndex(_)
-            | ConstView::EtsImplements(_)
             | ConstView::ArrayLiteral(_)
             | ConstView::TypedArrayLiteral { .. }
             | ConstView::ObjectLiteral(_)
-            | ConstView::LiteralBufferRef(_)
             | ConstView::MethodRef { .. },
         )
         | None => ConstPropKey::Opaque,
@@ -1117,23 +1113,21 @@ mod tests {
         // 1. Uninterned scalar keys must report `UninternedScalar` (never mutating `module.sym`!).
         let mut m_uninterned = Module::new();
         let c_null_u = m_uninterned.consts.intern(Const::Null);
-        let c_lit_null_u = m_uninterned.consts.intern(Const::LitNull(0));
         let c_undef_u = m_uninterned.consts.intern(Const::Undefined);
         let c_true_u = m_uninterned.consts.intern(Const::Bool(true));
         let c_false_u = m_uninterned.consts.intern(Const::Bool(false));
-        let c_i8_neg_u = m_uninterned.consts.intern(Const::Int8(0xFF));
-        let c_i32_neg_u = m_uninterned.consts.intern(Const::Int32(u32::MAX));
+        let c_i32_255_u = m_uninterned.consts.intern(Const::Int32(255));
+        let c_i32_neg_u = m_uninterned.consts.intern(Const::Int32((-1i32) as u32));
         let c_nan_u = m_uninterned.consts.intern(Const::number(f64::NAN));
         let s_hex_big_u = m_uninterned.sym.intern("0x10");
         let c_hex_big_u = m_uninterned.consts.intern(Const::BigInt(s_hex_big_u));
 
         for cid in [
             c_null_u,
-            c_lit_null_u,
             c_undef_u,
             c_true_u,
             c_false_u,
-            c_i8_neg_u,
+            c_i32_255_u,
             c_i32_neg_u,
             c_nan_u,
             c_hex_big_u,
@@ -1157,6 +1151,7 @@ mod tests {
         let sym_false = m.sym.intern("false");
         let sym_neg1 = m.sym.intern("-1");
         let sym_127 = m.sym.intern("127");
+        let sym_255 = m.sym.intern("255");
         let sym_i64_min = m.sym.intern(&i64::MIN.to_string());
         let sym_u64_max = m.sym.intern(&u64::MAX.to_string());
         let sym_zero = m.sym.intern("0");
@@ -1183,18 +1178,15 @@ mod tests {
         let raw_big_invalid = m.sym.intern("not_a_bigint");
         let raw_big_overflow_hex = m.sym.intern("0xffffffffffffffffffffffffffffffff");
         let raw_big_lossy = m.sym.intern_lossy_raw("123", &[0xED, 0xA0, 0x80]);
-        let sym_ets_impl = m.sym.intern("Lpkg/IFoo;");
 
         let c_str = m.consts.intern(Const::String(sym_hello));
         let c_null = m.consts.intern(Const::Null);
-        let c_lit_null_0 = m.consts.intern(Const::LitNull(0));
-        let c_lit_null_1 = m.consts.intern(Const::LitNull(1));
         let c_undef = m.consts.intern(Const::Undefined);
         let c_true = m.consts.intern(Const::Bool(true));
         let c_false = m.consts.intern(Const::Bool(false));
-        let c_i8_neg = m.consts.intern(Const::Int8(0xFF));
-        let c_i8_pos = m.consts.intern(Const::Int8(127));
-        let c_i32_neg = m.consts.intern(Const::Int32(u32::MAX));
+        let c_i32_pos = m.consts.intern(Const::Int32(127));
+        let c_i32_255 = m.consts.intern(Const::Int32(255));
+        let c_i32_neg = m.consts.intern(Const::Int32((-1i32) as u32));
         let c_i64_min = m.consts.intern(Const::Int64(i64::MIN));
         let c_u64_max = m.consts.intern(Const::UInt64(u64::MAX));
         let c_uninterned_int = m.consts.intern(Const::Int32(77_777));
@@ -1233,30 +1225,25 @@ mod tests {
         let c_f32_huge = m.consts.intern(Const::float32(1e22));
 
         let c_hole = m.consts.intern(Const::Hole);
-        let c_acc = m.consts.intern(Const::Accessor(0));
+        let c_acc = m.consts.intern(Const::AccessorPlaceholder);
         let c_aff = m.consts.intern(Const::MethodAffiliate(1));
-        let c_bti = m.consts.intern(Const::BuiltinTypeIndex(2));
-        let c_ets = m.consts.intern(Const::EtsImplements(sym_ets_impl));
         let c_arr = m.consts.push_array([c_str]);
         let c_tarr = m.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::I32,
-            items: vec![c_i8_pos],
+            items: vec![c_i32_pos],
         });
         let c_obj = m.consts.push_object([ObjectEntry::new(c_str, c_null)]);
-        let c_lref = m.consts.intern(Const::LiteralBufferRef(c_arr));
         let c_mref = m.consts.intern(Const::method_ref(FuncId::new(0)));
 
         let check_all = |module: &Module| {
             let expected_syms = [
                 (c_str, sym_hello),
                 (c_null, sym_null),
-                (c_lit_null_0, sym_null),
-                (c_lit_null_1, sym_null),
                 (c_undef, sym_undef),
                 (c_true, sym_true),
                 (c_false, sym_false),
-                (c_i8_neg, sym_neg1),
-                (c_i8_pos, sym_127),
+                (c_i32_pos, sym_127),
+                (c_i32_255, sym_255),
                 (c_i32_neg, sym_neg1),
                 (c_i64_min, sym_i64_min),
                 (c_u64_max, sym_u64_max),
@@ -1306,12 +1293,9 @@ mod tests {
                 c_hole,
                 c_acc,
                 c_aff,
-                c_bti,
-                c_ets,
                 c_arr,
                 c_tarr,
                 c_obj,
-                c_lref,
                 c_mref,
                 ConstId::new(99_999),
             ];

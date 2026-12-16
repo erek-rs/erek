@@ -15,10 +15,16 @@
 //!    encodable [`erek_abc::File`] with zero source `File` dependency and zero
 //!    fabricated file offsets (`#50`, `#84`).
 
+mod lossless;
 mod materialize;
 mod metadata;
 #[cfg(test)]
 mod tests;
+
+pub use self::lossless::{lower_lossless, rewrite_lossless, rewrite_lossless_owned};
+pub(crate) use self::lossless::{
+    match_field_template, remap_renamed_class_sids_in_file, replay_or_rebuild_entity_annotations,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -40,10 +46,12 @@ use erek_ir::{
 use rayon::prelude::*;
 
 pub(crate) use self::materialize::Materializer;
-pub(crate) use self::metadata::build_annotations;
+pub(crate) use self::metadata::{
+    build_annotations, file_annotations_match_ir, source_lang_to_file,
+};
 use self::metadata::{
-    build_field_shell, build_method_shell, build_module_data, is_external_class,
-    modifiers_to_access_flags, source_lang_to_file, ty_to_file,
+    build_field_shell, build_method_shell, build_module_data, function_kind_to_file,
+    is_external_class, method_access_flags, modifiers_to_access_flags, ty_to_file,
 };
 use crate::lower::layout::LayoutResult;
 use crate::lower::method_body::BaseEntityIndex;
@@ -69,11 +77,30 @@ const MAX_LOWER_BATCH_FUNCS: usize = 512;
 /// `module.functions`, `ConstId` outside `module.consts` or non-shape
 /// constants in `LiteralarrayId` slots) fail loudly with
 /// [`LowerError::UntraceableEntity`].
+///
+/// # Canonical Rewrite vs. Wire-Fidelity Rewrite
+///
+/// Canonical rewriting matches `base_file` literal arrays by strict
+/// tag-exactness on canonical [`erek_ir::Const`] shapes and materializes new or
+/// non-canonical literal shapes from [`erek_ir::ConstPool`]. Callers that need
+/// to preserve non-canonical wire literal tags (`Integer8`, `BuiltinTypeIndex`,
+/// `EtsImplements`, `LiteralBufferIndex`, `AsyncMethod`), per-instruction
+/// duplicate literal-array slots, or multi-bucket annotation scalar widths
+/// should lift with [`crate::lift_lossless`] and lower with
+/// [`crate::rewrite_lossless`], [`crate::rewrite_lossless_owned`], or
+/// [`crate::lower_lossless`].
 pub fn rewrite_file(
     module: &Module,
     base_file: &File,
     options: LowerOptions,
 ) -> Result<File, LowerError> {
+    if module.dialect == Dialect::StaticArkTS {
+        crate::lower::static_lower::container::validate_static_rewrite_preflight(
+            module, base_file,
+        )?;
+    } else {
+        validate_dynamic_rewrite_preflight(module, base_file)?;
+    }
     rewrite_file_owned(module, base_file.clone(), options)
 }
 
@@ -81,6 +108,12 @@ pub fn rewrite_file(
 /// consumes `base_file`, drops replaced [`erek_abc::MethodBody`] buffers
 /// before lowering, and lowers + relocates functions in bounded parallel
 /// batches with zero duplicate bytecode vector clones.
+///
+/// Like [`rewrite_file`], canonical entity matching uses strict tag-exactness on
+/// canonical [`erek_ir::Const`] shapes; callers requiring wire-tag preservation
+/// (`Integer8`, `BuiltinTypeIndex`, `EtsImplements`, `LiteralBufferIndex`,
+/// `AsyncMethod`) should use [`crate::lift_lossless`] with
+/// [`crate::rewrite_lossless_owned`] or [`crate::lower_lossless`].
 pub fn rewrite_file_owned(
     module: &Module,
     base_file: File,
@@ -91,15 +124,7 @@ pub fn rewrite_file_owned(
             module, base_file, options,
         );
     }
-    crate::lower::reject_static_dialect_module(module)?;
-    if base_file.dialect() == Some(erek_abc::Dialect::Static) {
-        return Err(LowerError::UnsupportedInstruction {
-            func: FuncId::new(0),
-            message:
-                "Dialect::Static base .abc container cannot be rewritten via dynamic .abc lowering"
-                    .to_string(),
-        });
-    }
+    validate_dynamic_rewrite_preflight(module, &base_file)?;
     let standalone_esm = validate_and_resolve_standalone_es_module(module)?;
     let mut out = base_file;
     // Index `out`'s original strings (`HashTable<u32>`), `source_offset`
@@ -111,15 +136,17 @@ pub fn rewrite_file_owned(
     // immediately freeing `m.body` on every method that `module` will replace
     // with a lowered body (`#84`).
     let mut base_method_locs: Vec<(StringId, usize)> = Vec::new();
+    let mut base_method_had_body: Vec<bool> = Vec::new();
     let mut base_field_locs: Vec<(StringId, usize)> = Vec::new();
     for (&desc_sid, cls) in &mut out.classes {
         for (mi, m) in cls.methods.iter_mut().enumerate() {
             let fi = base_method_locs.len();
             base_method_locs.push((desc_sid, mi));
+            base_method_had_body.push(m.body.is_some());
             if module
                 .functions
                 .get(fi)
-                .is_some_and(|f| !f.blocks.is_empty())
+                .is_some_and(|f| !f.blocks.is_empty() || f.is_bodyless())
             {
                 m.body = None;
             }
@@ -145,11 +172,17 @@ pub fn rewrite_file_owned(
 
     // Ensure every class in `module.classes` exists in `out.classes` and
     // materialize synthesized classes' fields, `scope_names`, and `es_module`.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FieldSlotKind {
+        Base,
+        SynthFirst,
+        DuplicateSynth,
+    }
     type FieldSlotMap = HashMap<(StringId, Type), usize>;
 
     let mut is_synth_class: Vec<bool> = Vec::with_capacity(module.classes.len());
     let mut field_slots: Vec<Vec<(StringId, usize)>> = Vec::with_capacity(module.classes.len());
-    let mut synth_field_flags: Vec<Vec<bool>> = Vec::with_capacity(module.classes.len());
+    let mut field_slot_kinds: Vec<Vec<FieldSlotKind>> = Vec::with_capacity(module.classes.len());
     let mut deferred_lit_field_slots: Vec<(StringId, usize, ConstId)> = Vec::new();
     let mut class_field_indices: HashMap<StringId, (FieldSlotMap, usize)> = HashMap::new();
 
@@ -163,7 +196,12 @@ pub fn rewrite_file_owned(
             let name_sid =
                 intern_sym(&module.sym, &mut out.strings, cls_data.name).unwrap_or(desc_sid);
             let is_external = is_external_class(cid, cls_data, module);
-            let flags = modifiers_to_access_flags(cls_data.modifiers);
+            let mut flags = modifiers_to_access_flags(cls_data.modifiers);
+            if (cls_data.role.is_global() || out.strings.as_str(desc_sid) == Some("L_GLOBAL;"))
+                && standalone_esm.is_some()
+            {
+                flags |= AccessFlags::PUBLIC;
+            }
             let super_class = cls_data
                 .super_class
                 .and_then(|sc| class_desc_sids.get(sc.index()).copied());
@@ -194,7 +232,7 @@ pub fn rewrite_file_owned(
         }
 
         let mut cls_field_slots = Vec::with_capacity(cls_data.fields.len());
-        let mut cls_synth_flags = Vec::with_capacity(cls_data.fields.len());
+        let mut cls_slot_kinds = Vec::with_capacity(cls_data.fields.len());
         if !cls_data.fields.is_empty() {
             let base_cls_fields_len = if is_new_cls {
                 0
@@ -288,7 +326,11 @@ pub fn rewrite_file_owned(
                         }
                     }
                     cls_field_slots.push((desc_sid, pos));
-                    cls_synth_flags.push(false);
+                    cls_slot_kinds.push(if pos < base_field_count {
+                        FieldSlotKind::Base
+                    } else {
+                        FieldSlotKind::DuplicateSynth
+                    });
                 } else {
                     let shell =
                         build_field_shell(module, fdata, f_sid, &class_desc_sids, &mut out.strings);
@@ -310,12 +352,12 @@ pub fn rewrite_file_owned(
                         deferred_lit_field_slots.push((desc_sid, pos, iv_cid));
                     }
                     cls_field_slots.push((desc_sid, pos));
-                    cls_synth_flags.push(true);
+                    cls_slot_kinds.push(FieldSlotKind::SynthFirst);
                 }
             }
         }
         field_slots.push(cls_field_slots);
-        synth_field_flags.push(cls_synth_flags);
+        field_slot_kinds.push(cls_slot_kinds);
 
         if is_new_cls {
             if let Some(sn_cid) = cls_data.scope_names {
@@ -383,12 +425,8 @@ pub fn rewrite_file_owned(
 
     // Synthesize standalone `_ESModuleRecord` if `module` carries top-level ES
     // module declarations (or a single unowned `ModuleRecordKind::Esm` record)
-    // and `out` has no existing `FieldValue::ModuleData`.
-    let has_existing_mod_record = out.classes.values().any(|c| {
-        c.fields
-            .iter()
-            .any(|f| matches!(f.initial_value, Some(FieldValue::ModuleData(_))))
-    });
+    // and `out` has no existing standalone `FieldValue::ModuleData` carrier.
+    let has_existing_mod_record = file_has_standalone_module_data(&out);
     if let Some(esm) = standalone_esm {
         if has_existing_mod_record {
             if let Some(mrid) = esm.unowned_record {
@@ -398,6 +436,14 @@ pub fn rewrite_file_owned(
                 });
             }
         } else {
+            for (ci, cls_data) in module.classes.iter().enumerate() {
+                let desc_sid = class_desc_sids[ci];
+                if (cls_data.role.is_global() || out.strings.as_str(desc_sid) == Some("L_GLOBAL;"))
+                    && let Some(cls) = out.classes.get_mut(&desc_sid)
+                {
+                    cls.access_flags |= AccessFlags::PUBLIC;
+                }
+            }
             let (md, phase_opt) = build_module_data(
                 &module.sym,
                 &mut out.strings,
@@ -451,6 +497,31 @@ pub fn rewrite_file_owned(
     let mut func_slots: Vec<(StringId, usize)> = Vec::with_capacity(module.functions.len());
     for (fi, func_data) in module.functions.iter().enumerate() {
         if let Some(&(desc_sid, mi)) = base_method_locs.get(fi) {
+            let want_ext =
+                func_data.is_external || func_data.modifiers.contains(erek_ir::Modifiers::EXTERNAL);
+            if want_ext && func_data.blocks.is_empty() {
+                if let Some(cls) = out.classes.get_mut(&desc_sid)
+                    && let Some(m) = cls.methods.get_mut(mi)
+                {
+                    m.is_external = true;
+                    m.body = None;
+                }
+            } else if !want_ext && !func_data.blocks.is_empty() {
+                let new_flags = method_access_flags(func_data);
+                let new_fkind = function_kind_to_file(func_data.kind, func_data.modifiers);
+                if let Some(cls) = out.classes.get_mut(&desc_sid) {
+                    if cls.is_external {
+                        cls.is_external = false;
+                    }
+                    if let Some(m) = cls.methods.get_mut(mi)
+                        && m.is_external
+                    {
+                        m.is_external = false;
+                        m.access_flags = new_flags;
+                        m.function_kind = new_fkind;
+                    }
+                }
+            }
             func_slots.push((desc_sid, mi));
         } else {
             let desc_sid = match class_desc_sids.get(func_data.class_id.index()).copied() {
@@ -496,36 +567,17 @@ pub fn rewrite_file_owned(
     }
 
     // Ensure `_ESSlotNumberAnnotation` / `_ESCallTypeAnnotation` class records
-    // BEFORE computing final `func_to_method_idx` / `field_to_field_idx` and
-    // running `Materializer` so `out.strings` `StringId` order and `out.classes`
-    // match verbatim!
+    // BEFORE running `Materializer` so `out.strings` `StringId` order and
+    // `out.classes` match verbatim. Both annotation class records carry zero
+    // methods and zero fields, so `func_to_method_idx` / `field_to_field_idx`
+    // and existing entity remapping can run immediately before checking
+    // post-mutation method annotations (`#148` `B1`).
     let need_slot_ann_record = crate::lower::isel::module_emits_any_ic(module);
     let slot_ann_sids = if need_slot_ann_record {
         Some(ensure_slot_number_ann_record(&mut out))
     } else if let Some(desc_sid) = out.strings.get(SLOT_NUMBER_ANN_DESC) {
         let elem_sid = out.strings.get_or_intern(SLOT_NUMBER_ELEM);
         Some((desc_sid, elem_sid))
-    } else {
-        None
-    };
-
-    let need_call_type_ann_record = module.functions.iter().enumerate().any(|(fi, fd)| {
-        if !func_needs_synth_call_type_ann(module, fd) {
-            return false;
-        }
-        if fi < base_method_locs.len() {
-            let (desc_sid, mi) = func_slots[fi];
-            if let Some(cls) = out.classes.get(&desc_sid)
-                && let Some(m) = cls.methods.get(mi)
-                && file_anns_has_call_type(&m.annotations, &out.strings, None)
-            {
-                return false;
-            }
-        }
-        true
-    });
-    let call_type_ann_sids = if need_call_type_ann_record {
-        Some(ensure_call_type_ann_record(&mut out))
     } else {
         None
     };
@@ -538,6 +590,35 @@ pub fn rewrite_file_owned(
     let field_to_field_idx = compute_field_indices(&out.classes, &field_slots);
     remap_existing_method_indices(&mut out, base_method_locs.len(), &func_to_method_idx);
     remap_existing_field_indices(&mut out, &base_field_locs);
+
+    let should_rebuild_m_anns: Vec<bool> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(fi, func_data)| {
+            let is_synth_fn = fi >= base_method_locs.len();
+            if is_synth_fn {
+                !func_data.annotations.is_empty()
+            } else {
+                let (desc_sid, mi) = func_slots[fi];
+                out.classes
+                    .get(&desc_sid)
+                    .and_then(|c| c.methods.get(mi))
+                    .is_some_and(|m| {
+                        !file_annotations_match_ir(
+                            module,
+                            &out.strings,
+                            &out.literal_arrays,
+                            &class_desc_sids,
+                            &func_to_method_idx,
+                            &field_to_field_idx,
+                            &m.annotations,
+                            &func_data.annotations,
+                        )
+                    })
+            }
+        })
+        .collect();
 
     // Phase A: Lower functions in bounded Rayon batches, relocating bytecodes
     // in-place and attaching `MethodBody`s directly onto `out.classes` while
@@ -561,6 +642,7 @@ pub fn rewrite_file_owned(
             literal_arrays,
             &func_to_method_idx,
             Some(&base_index),
+            false,
         );
         for batch in build_lower_batches(module) {
             let lowered_batch = lower_batch_parallel(module, batch.clone(), options);
@@ -606,90 +688,155 @@ pub fn rewrite_file_owned(
         }
     }
 
-    // Populate annotations on synthesized classes and synthesized fields.
-    for (ci, cls_data) in module.classes.iter().enumerate() {
-        let desc_sid = class_desc_sids[ci];
-        if is_synth_class[ci] && !cls_data.annotations.is_empty() {
-            let cls_anns = build_annotations(
-                module,
-                &cls_data.annotations,
-                &class_desc_sids,
-                &func_to_method_idx,
-                &field_to_field_idx,
-                &mut out.strings,
-            )?;
-            if let Some(cls) = out.classes.get_mut(&desc_sid) {
-                cls.annotations = cls_anns;
-            }
-        }
-        for (fi, fdata) in cls_data.fields.iter().enumerate() {
-            if synth_field_flags[ci][fi] && !fdata.annotations.is_empty() {
-                let f_anns = build_annotations(
+    // Populate annotations on synthesized or mutated/cleared classes, fields,
+    // and methods with a single shared `Materializer`, then synchronize
+    // `_ESSlotNumberAnnotation` and `_ESCallTypeAnnotation`.
+    {
+        let File {
+            strings,
+            classes,
+            literal_arrays,
+            ..
+        } = &mut out;
+        let mut mat = Materializer::new(
+            module,
+            strings,
+            literal_arrays,
+            &func_to_method_idx,
+            Some(&base_index),
+            false,
+        );
+
+        for (ci, cls_data) in module.classes.iter().enumerate() {
+            let desc_sid = class_desc_sids[ci];
+            let should_rebuild_cls_anns = if is_synth_class[ci] {
+                !cls_data.annotations.is_empty()
+            } else {
+                classes.get(&desc_sid).is_some_and(|cls| {
+                    !file_annotations_match_ir(
+                        module,
+                        mat.strings(),
+                        mat.literal_arrays(),
+                        &class_desc_sids,
+                        &func_to_method_idx,
+                        &field_to_field_idx,
+                        &cls.annotations,
+                        &cls_data.annotations,
+                    )
+                })
+            };
+            if should_rebuild_cls_anns {
+                let cls_anns = build_annotations(
                     module,
-                    &fdata.annotations,
+                    &cls_data.annotations,
                     &class_desc_sids,
                     &func_to_method_idx,
                     &field_to_field_idx,
-                    &mut out.strings,
+                    &mut mat,
                 )?;
+                if let Some(cls) = classes.get_mut(&desc_sid) {
+                    cls.annotations = cls_anns;
+                }
+            }
+            for (fi, fdata) in cls_data.fields.iter().enumerate() {
                 let (f_desc, f_pos) = field_slots[ci][fi];
-                if let Some(cls) = out.classes.get_mut(&f_desc)
-                    && let Some(field) = cls.fields.get_mut(f_pos)
-                {
-                    field.annotations = f_anns;
+                let should_rebuild_field_anns = match field_slot_kinds[ci][fi] {
+                    FieldSlotKind::SynthFirst => !fdata.annotations.is_empty(),
+                    FieldSlotKind::DuplicateSynth => !fdata.annotations.is_empty(),
+                    FieldSlotKind::Base => classes
+                        .get(&f_desc)
+                        .and_then(|c| c.fields.get(f_pos))
+                        .is_some_and(|field| {
+                            !file_annotations_match_ir(
+                                module,
+                                mat.strings(),
+                                mat.literal_arrays(),
+                                &class_desc_sids,
+                                &func_to_method_idx,
+                                &field_to_field_idx,
+                                &field.annotations,
+                                &fdata.annotations,
+                            )
+                        }),
+                };
+                if should_rebuild_field_anns {
+                    let f_anns = build_annotations(
+                        module,
+                        &fdata.annotations,
+                        &class_desc_sids,
+                        &func_to_method_idx,
+                        &field_to_field_idx,
+                        &mut mat,
+                    )?;
+                    if let Some(cls) = classes.get_mut(&f_desc)
+                        && let Some(field) = cls.fields.get_mut(f_pos)
+                    {
+                        field.annotations = f_anns;
+                    }
                 }
             }
         }
-    }
 
-    // Phase B: Intern method annotations & debug strings in exact `0..N` order
-    // and synchronize `_ESSlotNumberAnnotation`.
-    for (fi, func_data) in module.functions.iter().enumerate() {
-        let (desc_sid, mi) = func_slots[fi];
-        let is_synth_fn = fi >= base_method_locs.len();
-        let had_layout = body_ic_sizes[fi].is_some();
-        let synth_m_anns = if is_synth_fn && !func_data.annotations.is_empty() {
-            Some(build_annotations(
-                module,
-                &func_data.annotations,
-                &class_desc_sids,
-                &func_to_method_idx,
-                &field_to_field_idx,
-                &mut out.strings,
-            )?)
-        } else {
-            None
-        };
-        let debug_rebuilt = if had_layout || is_synth_fn {
-            Some(finalize_method_debug(
-                module,
+        // Phase B: Intern method annotations & debug strings in exact `0..N` order
+        // and synchronize `_ESSlotNumberAnnotation` / `_ESCallTypeAnnotation`.
+        let mut call_type_ann_sids: Option<(StringId, StringId)> = None;
+        for (fi, func_data) in module.functions.iter().enumerate() {
+            let (desc_sid, mi) = func_slots[fi];
+            let is_synth_fn = fi >= base_method_locs.len();
+            let had_layout = body_ic_sizes[fi].is_some();
+            let became_bodyless = base_method_had_body.get(fi).copied().unwrap_or(false)
+                && func_data.blocks.is_empty()
+                && func_data.is_bodyless();
+            let synth_m_anns = if should_rebuild_m_anns[fi] {
+                Some(build_annotations(
+                    module,
+                    &func_data.annotations,
+                    &class_desc_sids,
+                    &func_to_method_idx,
+                    &field_to_field_idx,
+                    &mut mat,
+                )?)
+            } else {
+                None
+            };
+            let debug_rebuilt = if had_layout || is_synth_fn || became_bodyless {
+                Some(finalize_method_debug(
+                    module,
+                    func_data,
+                    prepared_debug[fi].take(),
+                    mat.strings_mut(),
+                ))
+            } else {
+                None
+            };
+            if let Some(cls) = classes.get_mut(&desc_sid)
+                && let Some(m) = cls.methods.get_mut(mi)
+            {
+                if let Some(m_anns) = synth_m_anns {
+                    m.annotations = m_anns;
+                }
+                if let Some(dbg) = debug_rebuilt {
+                    m.debug = dbg;
+                }
+                if let Some(ic) = body_ic_sizes[fi] {
+                    sync_method_slot_annotation(
+                        &mut m.annotations,
+                        mat.strings(),
+                        slot_ann_sids,
+                        ic,
+                    );
+                } else if became_bodyless {
+                    strip_method_slot_annotation(&mut m.annotations, mat.strings(), slot_ann_sids);
+                }
+            }
+            sync_explicit_dynamic_call_type_annotation(
                 func_data,
-                prepared_debug[fi].take(),
-                &mut out.strings,
-            ))
-        } else {
-            None
-        };
-        if let Some(cls) = out.classes.get_mut(&desc_sid)
-            && let Some(m) = cls.methods.get_mut(mi)
-        {
-            if let Some(m_anns) = synth_m_anns {
-                m.annotations = m_anns;
-            }
-            if let Some(dbg) = debug_rebuilt {
-                m.debug = dbg;
-            }
-            if let Some(ic) = body_ic_sizes[fi] {
-                sync_method_slot_annotation(&mut m.annotations, &out.strings, slot_ann_sids, ic);
-            }
-            if func_needs_synth_call_type_ann(module, func_data) {
-                attach_synth_call_type_annotation(
-                    &mut m.annotations,
-                    &out.strings,
-                    call_type_ann_sids,
-                    func_data.frame_abi,
-                );
-            }
+                desc_sid,
+                mi,
+                mat.strings_mut(),
+                classes,
+                &mut call_type_ann_sids,
+            );
         }
     }
 
@@ -699,12 +846,31 @@ pub fn rewrite_file_owned(
 /// Standalone whole-module lowering with default [`LowerOptions`] (#30):
 /// lowers `module` directly into a complete, encodable [`File`] at `version`
 /// without requiring an original source `File`.
+///
+/// # Bodyless Method Representability (`Dialect::DynamicEcma` vs. `Dialect::StaticArkTS`)
+///
+/// - **`Dialect::StaticArkTS`** (`FileType::Static`): bodyless (`blocks.is_empty()`)
+///   declarations may carry [`erek_ir::Modifiers::ABSTRACT`],
+///   [`erek_ir::Modifiers::NATIVE`], or external linkage (`is_external = true` /
+///   [`erek_ir::Modifiers::EXTERNAL`]).
+/// - **`Dialect::DynamicEcma`** (`FileType::Dynamic`): dynamic `libpandafile`
+///   reserves `MethodItem::access_flags[8..15]` (`0xFF00`) for the 8-bit
+///   `FunctionKind`, so non-external [`erek_ir::Modifiers::ABSTRACT`] or
+///   [`erek_ir::Modifiers::NATIVE`] bodyless declarations have no wire
+///   `MethodItem` representation and return
+///   [`LowerError::UnsupportedInstruction`]; dynamic bodyless declarations must
+///   be external (`is_external = true` or [`erek_ir::Modifiers::EXTERNAL`],
+///   encoded as `ForeignMethodItem`). Non-bodyless empty functions
+///   (`blocks.is_empty() && !is_bodyless()`) return [`LowerError::EmptyFunction`].
 pub fn lower_module(module: &Module, version: Version) -> Result<File, LowerError> {
     lower_module_with_options(module, version, LowerOptions::default())
 }
 
 /// Standalone whole-module lowering with explicit [`LowerOptions`] (#30, `#50`,
 /// `#57`, `#84`).
+///
+/// Enforces the same dynamic vs. static bodyless declaration contract as
+/// [`lower_module`].
 pub fn lower_module_with_options(
     module: &Module,
     version: Version,
@@ -722,6 +888,7 @@ pub fn lower_module_with_options(
             message: format!("static .abc version {version} has no dynamic lowering target"),
         });
     }
+    validate_dynamic_bodyless_functions(module, None)?;
     let standalone_esm = validate_and_resolve_standalone_es_module(module)?;
     let mut file = File {
         version,
@@ -999,8 +1166,14 @@ pub fn lower_module_with_options(
             literal_arrays,
             ..
         } = &mut file;
-        let mut materializer =
-            Materializer::new(module, strings, literal_arrays, &func_to_method_idx, None);
+        let mut materializer = Materializer::new(
+            module,
+            strings,
+            literal_arrays,
+            &func_to_method_idx,
+            None,
+            false,
+        );
         for batch in build_lower_batches(module) {
             let lowered_batch = lower_batch_parallel(module, batch.clone(), options);
             for (offset, item_res) in lowered_batch.into_iter().enumerate() {
@@ -1043,88 +1216,106 @@ pub fn lower_module_with_options(
         }
     }
 
-    // 6. Populate class, field, and method annotations + sync `SlotNumber`.
-    for (ci, cls_data) in module.classes.iter().enumerate() {
-        let desc_sid = class_desc_sids[ci];
-        let cls_anns = build_annotations(
+    // 6. Populate class, field, and method annotations + sync `SlotNumber` /
+    //    `callType` using a single shared `Materializer`.
+    {
+        let File {
+            strings,
+            classes,
+            literal_arrays,
+            ..
+        } = &mut file;
+        let mut mat = Materializer::new(
             module,
-            &cls_data.annotations,
-            &class_desc_sids,
+            strings,
+            literal_arrays,
             &func_to_method_idx,
-            &field_to_field_idx,
-            &mut file.strings,
-        )?;
-        if let Some(cls) = file.classes.get_mut(&desc_sid) {
-            cls.annotations = cls_anns;
-        }
-        for (fi, fdata) in cls_data.fields.iter().enumerate() {
-            let f_anns = build_annotations(
+            None,
+            false,
+        );
+        for (ci, cls_data) in module.classes.iter().enumerate() {
+            let desc_sid = class_desc_sids[ci];
+            let cls_anns = build_annotations(
                 module,
-                &fdata.annotations,
+                &cls_data.annotations,
                 &class_desc_sids,
                 &func_to_method_idx,
                 &field_to_field_idx,
-                &mut file.strings,
+                &mut mat,
             )?;
-            let (f_desc, f_pos) = field_slots[ci][fi];
-            if let Some(cls) = file.classes.get_mut(&f_desc)
-                && let Some(field) = cls.fields.get_mut(f_pos)
-            {
-                field.annotations = f_anns;
+            if let Some(cls) = classes.get_mut(&desc_sid) {
+                cls.annotations = cls_anns;
+            }
+            for (fi, fdata) in cls_data.fields.iter().enumerate() {
+                let f_anns = build_annotations(
+                    module,
+                    &fdata.annotations,
+                    &class_desc_sids,
+                    &func_to_method_idx,
+                    &field_to_field_idx,
+                    &mut mat,
+                )?;
+                let (f_desc, f_pos) = field_slots[ci][fi];
+                if let Some(cls) = classes.get_mut(&f_desc)
+                    && let Some(field) = cls.fields.get_mut(f_pos)
+                {
+                    field.annotations = f_anns;
+                }
             }
         }
-    }
 
-    let need_slot_ann = body_ic_sizes.iter().flatten().any(|&ic| ic > 0);
-    let slot_ann_sids = if need_slot_ann {
-        Some(ensure_slot_number_ann_record(&mut file))
-    } else if let Some(desc_sid) = file.strings.get(SLOT_NUMBER_ANN_DESC) {
-        let elem_sid = file.strings.get_or_intern(SLOT_NUMBER_ELEM);
-        Some((desc_sid, elem_sid))
-    } else {
-        None
-    };
+        let need_slot_ann = body_ic_sizes.iter().flatten().any(|&ic| ic > 0);
+        let slot_ann_sids = if need_slot_ann {
+            Some(ensure_slot_number_ann_record_in_parts(
+                mat.strings_mut(),
+                classes,
+            ))
+        } else if let Some(desc_sid) = mat.strings().get(SLOT_NUMBER_ANN_DESC) {
+            let elem_sid = mat.strings_mut().get_or_intern(SLOT_NUMBER_ELEM);
+            Some((desc_sid, elem_sid))
+        } else {
+            None
+        };
 
-    let need_call_type_ann = module
-        .functions
-        .iter()
-        .any(|fd| func_needs_synth_call_type_ann(module, fd));
-    let call_type_ann_sids = if need_call_type_ann {
-        Some(ensure_call_type_ann_record(&mut file))
-    } else {
-        None
-    };
+        let mut call_type_ann_sids: Option<(StringId, StringId)> = None;
 
-    for (fi, func_data) in module.functions.iter().enumerate() {
-        let m_anns = build_annotations(
-            module,
-            &func_data.annotations,
-            &class_desc_sids,
-            &func_to_method_idx,
-            &field_to_field_idx,
-            &mut file.strings,
-        )?;
-        let (desc_sid, mi) = func_slots[fi];
-        if let Some(cls) = file.classes.get_mut(&desc_sid)
-            && let Some(method) = cls.methods.get_mut(mi)
-        {
-            method.annotations = m_anns;
-            if let Some(ic) = body_ic_sizes[fi] {
-                sync_method_slot_annotation(
-                    &mut method.annotations,
-                    &file.strings,
-                    slot_ann_sids,
-                    ic,
-                );
+        for (fi, func_data) in module.functions.iter().enumerate() {
+            let m_anns = build_annotations(
+                module,
+                &func_data.annotations,
+                &class_desc_sids,
+                &func_to_method_idx,
+                &field_to_field_idx,
+                &mut mat,
+            )?;
+            let (desc_sid, mi) = func_slots[fi];
+            if let Some(cls) = classes.get_mut(&desc_sid)
+                && let Some(method) = cls.methods.get_mut(mi)
+            {
+                method.annotations = m_anns;
+                if let Some(ic) = body_ic_sizes[fi] {
+                    sync_method_slot_annotation(
+                        &mut method.annotations,
+                        mat.strings(),
+                        slot_ann_sids,
+                        ic,
+                    );
+                } else if func_data.blocks.is_empty() && func_data.is_bodyless() {
+                    strip_method_slot_annotation(
+                        &mut method.annotations,
+                        mat.strings(),
+                        slot_ann_sids,
+                    );
+                }
             }
-            if func_needs_synth_call_type_ann(module, func_data) {
-                attach_synth_call_type_annotation(
-                    &mut method.annotations,
-                    &file.strings,
-                    call_type_ann_sids,
-                    func_data.frame_abi,
-                );
-            }
+            sync_explicit_dynamic_call_type_annotation(
+                func_data,
+                desc_sid,
+                mi,
+                mat.strings_mut(),
+                classes,
+                &mut call_type_ann_sids,
+            );
         }
     }
 
@@ -1573,9 +1764,7 @@ fn remap_ann_slice(elems: &mut [AnnotationElem], remap: &impl Fn(&mut MethodIdx)
 pub(crate) const fn is_literal_array_field_const(c: ConstView<'_>) -> bool {
     matches!(
         c,
-        ConstView::ArrayLiteral(_)
-            | ConstView::TypedArrayLiteral { .. }
-            | ConstView::LiteralBufferRef(_)
+        ConstView::ArrayLiteral(_) | ConstView::TypedArrayLiteral { .. }
     )
 }
 
@@ -1622,9 +1811,16 @@ fn ensure_global_class(file: &mut File) -> StringId {
 }
 
 fn ensure_slot_number_ann_record(file: &mut File) -> (StringId, StringId) {
-    let desc = file.strings.get_or_intern(SLOT_NUMBER_ANN_DESC);
-    let elem = file.strings.get_or_intern(SLOT_NUMBER_ELEM);
-    file.classes.entry(desc).or_insert_with(|| Class {
+    ensure_slot_number_ann_record_in_parts(&mut file.strings, &mut file.classes)
+}
+
+fn ensure_slot_number_ann_record_in_parts(
+    strings: &mut StringPool,
+    classes: &mut BTreeMap<StringId, Class>,
+) -> (StringId, StringId) {
+    let desc = strings.get_or_intern(SLOT_NUMBER_ANN_DESC);
+    let elem = strings.get_or_intern(SLOT_NUMBER_ELEM);
+    classes.entry(desc).or_insert_with(|| Class {
         descriptor: desc,
         name: desc,
         access_flags: AccessFlags::PUBLIC | AccessFlags::ANNOTATION,
@@ -1638,6 +1834,38 @@ fn ensure_slot_number_ann_record(file: &mut File) -> (StringId, StringId) {
         annotations: Annotations::default(),
     });
     (desc, elem)
+}
+
+#[inline]
+pub(crate) fn file_has_standalone_module_data(file: &File) -> bool {
+    file.classes.iter().any(|(&sid, c)| {
+        matches!(
+            file.strings.as_str(sid),
+            Some(ES_MODULE_RECORD_DESCRIPTOR | "L_ModuleRequestPhaseRecord;")
+        ) && c
+            .fields
+            .iter()
+            .any(|f| matches!(f.initial_value, Some(FieldValue::ModuleData(_))))
+    })
+}
+
+pub(crate) fn strip_method_slot_annotation(
+    anns: &mut Annotations,
+    strings: &StringPool,
+    slot_ann_sids: Option<(StringId, StringId)>,
+) {
+    let is_slot_ann = |ann: &Annotation| {
+        slot_ann_sids.is_some_and(|(desc, _)| ann.class_descriptor == desc)
+            || strings.as_str(ann.class_descriptor) == Some(SLOT_NUMBER_ANN_DESC)
+    };
+    for bucket in [
+        &mut anns.compile_time,
+        &mut anns.runtime,
+        &mut anns.compile_time_type,
+        &mut anns.runtime_type,
+    ] {
+        bucket.retain(|ann| !is_slot_ann(ann));
+    }
 }
 
 fn sync_method_slot_annotation(
@@ -1794,22 +2022,13 @@ fn frame_abi_to_call_type_bits(abi: FrameAbi) -> u32 {
     bits
 }
 
-fn func_needs_synth_call_type_ann(module: &Module, func_data: &erek_ir::FunctionData) -> bool {
-    if func_data.dialect != Dialect::DynamicEcma || !func_data.frame_abi.explicit {
-        return false;
-    }
-    !func_data.annotations.iter().any(|ann| {
-        module
-            .class(ann.class)
-            .and_then(|c| module.sym.as_str(c.descriptor))
-            == Some(CALL_TYPE_ANN_DESC)
-    })
-}
-
-fn ensure_call_type_ann_record(file: &mut File) -> (StringId, StringId) {
-    let desc = file.strings.get_or_intern(CALL_TYPE_ANN_DESC);
-    let elem = file.strings.get_or_intern(CALL_TYPE_ELEM);
-    file.classes.entry(desc).or_insert_with(|| Class {
+fn ensure_call_type_ann_record_in_parts(
+    strings: &mut StringPool,
+    classes: &mut BTreeMap<StringId, Class>,
+) -> (StringId, StringId) {
+    let desc = strings.get_or_intern(CALL_TYPE_ANN_DESC);
+    let elem = strings.get_or_intern(CALL_TYPE_ELEM);
+    classes.entry(desc).or_insert_with(|| Class {
         descriptor: desc,
         name: desc,
         access_flags: AccessFlags::PUBLIC | AccessFlags::ANNOTATION,
@@ -1825,10 +2044,56 @@ fn ensure_call_type_ann_record(file: &mut File) -> (StringId, StringId) {
     (desc, elem)
 }
 
-fn file_anns_has_call_type(
+pub(crate) fn sync_explicit_dynamic_call_type_annotation(
+    func_data: &erek_ir::FunctionData,
+    desc_sid: StringId,
+    mi: usize,
+    strings: &mut StringPool,
+    classes: &mut BTreeMap<StringId, Class>,
+    call_type_ann_sids: &mut Option<(StringId, StringId)>,
+) {
+    if func_data.dialect != Dialect::DynamicEcma || !func_data.frame_abi.explicit {
+        return;
+    }
+    let already_matches = classes
+        .get(&desc_sid)
+        .and_then(|c| c.methods.get(mi))
+        .is_none_or(|m| {
+            file_anns_has_matching_call_type(
+                &m.annotations,
+                strings,
+                *call_type_ann_sids,
+                func_data.frame_abi,
+            )
+        });
+    if already_matches {
+        return;
+    }
+    let sids = match *call_type_ann_sids {
+        Some(s) => s,
+        None => {
+            let s = ensure_call_type_ann_record_in_parts(strings, classes);
+            *call_type_ann_sids = Some(s);
+            s
+        }
+    };
+    if let Some(cls) = classes.get_mut(&desc_sid)
+        && let Some(m) = cls.methods.get_mut(mi)
+    {
+        attach_synth_call_type_annotation(
+            &mut m.annotations,
+            strings,
+            Some(sids),
+            func_data.frame_abi,
+        );
+    }
+}
+
+fn file_anns_has_matching_call_type(
     anns: &Annotations,
     strings: &StringPool,
     call_type_sids: Option<(StringId, StringId)>,
+    expected_abi: FrameAbi,
 ) -> bool {
     for bucket in [
         &anns.compile_time,
@@ -1837,10 +2102,32 @@ fn file_anns_has_call_type(
         &anns.runtime_type,
     ] {
         for ann in bucket {
-            if call_type_sids.is_some_and(|(desc, _)| ann.class_descriptor == desc)
-                || strings.as_str(ann.class_descriptor) == Some(CALL_TYPE_ANN_DESC)
-            {
-                return true;
+            let is_call_type_ann = call_type_sids
+                .is_some_and(|(desc, _)| ann.class_descriptor == desc)
+                || strings.as_str(ann.class_descriptor) == Some(CALL_TYPE_ANN_DESC);
+            if !is_call_type_ann {
+                continue;
+            }
+            for elem in &ann.elements {
+                let is_call_type_elem = call_type_sids.is_some_and(|(_, ename)| elem.name == ename)
+                    || strings.as_str(elem.name) == Some(CALL_TYPE_ELEM);
+                if !is_call_type_elem {
+                    continue;
+                }
+                let bits = match &elem.value {
+                    AnnotationValue::U32(v) => *v,
+                    AnnotationValue::I32(v) => *v as u32,
+                    AnnotationValue::U16(v) => u32::from(*v),
+                    AnnotationValue::I16(v) => (*v as i32) as u32,
+                    AnnotationValue::U8(v) => u32::from(*v),
+                    AnnotationValue::I8(v) => (*v as i32) as u32,
+                    AnnotationValue::U64(v) => *v as u32,
+                    AnnotationValue::I64(v) => *v as u32,
+                    AnnotationValue::F32(v) if v.is_finite() => (*v as i64) as u32,
+                    AnnotationValue::F64(v) if v.is_finite() => (*v as i64) as u32,
+                    _ => continue,
+                };
+                return FrameAbi::from_call_type_bits(bits) == expected_abi;
             }
         }
     }
@@ -1853,16 +2140,114 @@ fn attach_synth_call_type_annotation(
     call_type_sids: Option<(StringId, StringId)>,
     abi: FrameAbi,
 ) {
-    if file_anns_has_call_type(anns, strings, call_type_sids) {
+    if file_anns_has_matching_call_type(anns, strings, call_type_sids, abi) {
         return;
+    }
+    let bits = frame_abi_to_call_type_bits(abi);
+    for bucket in [
+        &mut anns.compile_time,
+        &mut anns.runtime,
+        &mut anns.compile_time_type,
+        &mut anns.runtime_type,
+    ] {
+        for ann in bucket {
+            let is_call_type_ann = call_type_sids
+                .is_some_and(|(desc, _)| ann.class_descriptor == desc)
+                || strings.as_str(ann.class_descriptor) == Some(CALL_TYPE_ANN_DESC);
+            if !is_call_type_ann {
+                continue;
+            }
+            let mut updated_elem = false;
+            for el in &mut ann.elements {
+                let is_call_type_elem = call_type_sids.is_some_and(|(_, ename)| el.name == ename)
+                    || strings.as_str(el.name) == Some(CALL_TYPE_ELEM);
+                if is_call_type_elem {
+                    el.value = AnnotationValue::U32(bits);
+                    updated_elem = true;
+                }
+            }
+            if !updated_elem
+                && let Some(elem_name) = call_type_sids
+                    .map(|(_, ename)| ename)
+                    .or_else(|| strings.get(CALL_TYPE_ELEM))
+            {
+                ann.elements.push(AnnotationElem {
+                    name: elem_name,
+                    value: AnnotationValue::U32(bits),
+                });
+            }
+            return;
+        }
     }
     if let Some((ann_desc, elem_name)) = call_type_sids {
         anns.compile_time.push(Annotation {
             class_descriptor: ann_desc,
             elements: vec![AnnotationElem {
                 name: elem_name,
-                value: AnnotationValue::U32(frame_abi_to_call_type_bits(abi)),
+                value: AnnotationValue::U32(bits),
             }],
         });
     }
+}
+
+fn validate_dynamic_rewrite_preflight(module: &Module, base_file: &File) -> Result<(), LowerError> {
+    crate::lower::reject_static_dialect_module(module)?;
+    if base_file.dialect() == Some(erek_abc::Dialect::Static) {
+        return Err(LowerError::UnsupportedInstruction {
+            func: FuncId::new(0),
+            message:
+                "Dialect::Static base .abc container cannot be rewritten via dynamic .abc lowering"
+                    .to_string(),
+        });
+    }
+    validate_dynamic_bodyless_functions(module, Some(base_file))
+}
+
+/// Enforce the dynamic `.abc` bodyless declaration representability contract
+/// across all dynamic module lowering/rewriting entrypoints (`#148`).
+///
+/// Dynamic `libpandafile` reserves `MethodItem::access_flags[8..15]` (`0xFF00`)
+/// for the 8-bit `FunctionKind` (`0x0100 == Function == ACC_NATIVE`,
+/// `0x0400 == AsyncFunction == ACC_ABSTRACT`), so a bodyless dynamic function
+/// (`fd.blocks.is_empty()`) has a wire representation **only** as an external
+/// `ForeignMethodItem` (`fd.is_external || fd.modifiers.contains(Modifiers::EXTERNAL)`).
+pub(crate) fn validate_dynamic_bodyless_functions(
+    module: &Module,
+    passthrough_base: Option<&File>,
+) -> Result<(), LowerError> {
+    let mut base_methods: Option<Vec<bool>> = None;
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if !fd.blocks.is_empty() {
+            continue;
+        }
+        let is_ext = fd.is_external || fd.modifiers.contains(erek_ir::Modifiers::EXTERNAL);
+        if is_ext {
+            continue;
+        }
+        if fd
+            .modifiers
+            .intersects(erek_ir::Modifiers::ABSTRACT.union(erek_ir::Modifiers::NATIVE))
+        {
+            return Err(LowerError::UnsupportedInstruction {
+                func: FuncId::new(fi as u32),
+                message: "non-external Modifiers::ABSTRACT / Modifiers::NATIVE bodyless declaration has no dynamic .abc MethodItem representation (access_flags[8..15] is reserved for FunctionKind; dynamic foreign declarations require is_external = true or Modifiers::EXTERNAL)".to_string(),
+            });
+        }
+        if let Some(base) = passthrough_base {
+            let methods = base_methods.get_or_insert_with(|| {
+                let mut v = Vec::new();
+                for cls in base.classes.values() {
+                    for m in &cls.methods {
+                        v.push(m.body.is_some() && !m.is_external && !cls.is_external);
+                    }
+                }
+                v
+            });
+            if methods.get(fi).copied().unwrap_or(false) {
+                continue;
+            }
+        }
+        return Err(LowerError::EmptyFunction(FuncId::new(fi as u32)));
+    }
+    Ok(())
 }

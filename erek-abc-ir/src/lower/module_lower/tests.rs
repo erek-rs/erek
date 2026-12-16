@@ -392,7 +392,7 @@ fn typed_array_literals_and_string_field_initializers_lower_losslessly() {
 
     let c_true = m.consts.intern(Const::Bool(true));
     let c_false = m.consts.intern(Const::Bool(false));
-    let c_u8 = m.consts.intern(Const::Int8(200));
+    let c_u8 = m.consts.intern(Const::Int32(200));
     let c_i8 = m.consts.intern(Const::Int32((-5_i32) as u32));
     let c_u16 = m.consts.intern(Const::Int32(50_000));
     let c_i16 = m.consts.intern(Const::Int32((-1234_i32) as u32));
@@ -526,9 +526,14 @@ fn typed_array_literals_and_string_field_initializers_lower_losslessly() {
     for (i, expected) in expected_roots.iter().enumerate() {
         assert_eq!(file.literal_arrays[i].values, vec![expected.clone()]);
     }
+    // `B5`: `TypedArrayLiteral` inside a multi-element `ArrayLiteral` materializes
+    // into its own wire-legal 1-element `LiteralArray([ArrayU8([200])])` (`LiteralArrayIdx(1)`).
     assert_eq!(
         file.literal_arrays[12].values,
-        vec![LiteralValue::Bool(true), LiteralValue::ArrayU8(vec![200])]
+        vec![
+            LiteralValue::Bool(true),
+            LiteralValue::LiteralArray(LiteralArrayIdx(1))
+        ]
     );
 
     // Verify EntityResolver matches all 12 root TypedArrayLiterals + trailing shape!
@@ -544,27 +549,17 @@ fn typed_array_literals_and_string_field_initializers_lower_losslessly() {
         Some(LiteralArrayIdx(12))
     );
 
-    // Encode & decode roundtrip across all 12 wire-legal standalone typed literal arrays!
-    let mut wire_file = file.clone();
-    wire_file.literal_arrays.truncate(12);
-    for m_item in wire_file
-        .classes
-        .get_mut(&g_sid)
-        .unwrap()
-        .methods
-        .iter_mut()
-    {
-        if let Some(body) = &mut m_item.body {
-            for ent in body.entities.values_mut() {
-                if *ent == EntityRef::LiteralArray(LiteralArrayIdx(12)) {
-                    *ent = EntityRef::LiteralArray(LiteralArrayIdx(1));
-                }
-            }
-        }
-    }
-    let bytes = erek_abc::encode(&wire_file).expect("encode typed array file");
+    // Encode & decode roundtrip across ALL 13 literal arrays (including `trailing_ta_shape`, `B5`)!
+    let bytes = erek_abc::encode(&file).expect("encode typed array file");
     let decoded = erek_abc::decode(&bytes).expect("decode typed array file");
-    assert_eq!(decoded.literal_arrays.len(), 12);
+    assert_eq!(decoded.literal_arrays.len(), 13);
+    assert_eq!(
+        decoded.literal_arrays[12].values,
+        vec![
+            LiteralValue::Bool(true),
+            LiteralValue::LiteralArray(LiteralArrayIdx(1))
+        ]
+    );
     for (i, expected) in expected_roots.iter().enumerate() {
         if let LiteralValue::ArrayString(_) = expected {
             let LiteralValue::ArrayString(sids) = &decoded.literal_arrays[i].values[0] else {
@@ -1377,16 +1372,24 @@ fn rewrite_file_multi_field_class_merging_preserves_order_annotations_and_remaps
     t_cls.methods.push(FuncId::new(0));
 
     let ann_cid = ClassId::new(2);
+    let mut tracked_ir_fid = None;
     for i in 0..EXISTING_COUNT {
         // Reverse order for existing fields so `field_map` exercises random-access lookup.
         let rev = EXISTING_COUNT - 1 - i;
+        if rev == tracked_existing_idx {
+            tracked_ir_fid = Some(erek_ir::FieldId::new(t_cls.fields.len() as u32));
+        }
         let ex_sym = m.sym.intern(&format!("existing_{rev}"));
+        let ex_ann_val = m.consts.intern(Const::Int32(10_000 + rev as u32));
         t_cls.fields.push(FieldData {
             name: ex_sym,
             ty: Ty::Static(StaticTy::I32),
             modifiers: Modifiers::PUBLIC.union(Modifiers::STATIC),
             initial_value: Some(m.consts.intern(Const::Int32(999_999))),
-            annotations: Vec::new(),
+            annotations: vec![erek_ir::Annotation {
+                class: ann_cid,
+                elements: vec![(elem_sym, AnnValue::Const(ex_ann_val))],
+            }],
         });
 
         let sy_sym = m.sym.intern(&format!("synth_{i}"));
@@ -1434,6 +1437,13 @@ fn rewrite_file_multi_field_class_merging_preserves_order_annotations_and_remaps
 
     let mut f0 = FunctionData::new(ClassId::new(0), fn_sym, IrFunctionKind::Function);
     f0.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+    f0.annotations = vec![erek_ir::Annotation {
+        class: ann_cid,
+        elements: vec![(
+            elem_sym,
+            AnnValue::Field(ClassId::new(0), tracked_ir_fid.expect("tracked field")),
+        )],
+    }];
     let b0 = erek_ir::BlockId::new(0);
     m.blocks.push(Block::default());
     f0.blocks.push(b0);
@@ -1961,7 +1971,7 @@ fn standalone_lower_module_record_array_field_defaults_encode_and_decode() {
     let matrix_f64_shape = m.consts.push_array(vec![row0_arr, row1_arr]);
 
     // (d) `panda.String[]` (`[Lpanda/String;`) via `ArrayLiteral` wrapping `TypedArrayLiteral`:
-    //     `["alpha", "beta"]`, plus `Const::LiteralBufferRef` wrapping `["gamma"]`.
+    //     `["alpha", "beta"]`, plus direct `TypedArrayLiteral` `["gamma"]`.
     let s_alpha = m.sym.intern("alpha");
     let s_beta = m.sym.intern("beta");
     let s_gamma = m.sym.intern("gamma");
@@ -1973,11 +1983,10 @@ fn standalone_lower_module_record_array_field_defaults_encode_and_decode() {
         items: vec![c_alpha, c_beta],
     });
     let arr_strs = m.consts.push_array(vec![ta_strs]);
-    let ta_gamma = m.consts.push(Const::TypedArrayLiteral {
+    let buf_ref_strs = m.consts.push(Const::TypedArrayLiteral {
         tag: TypedArrayTag::String,
         items: vec![c_gamma],
     });
-    let buf_ref_strs = m.consts.push(Const::LiteralBufferRef(ta_gamma));
 
     // 3: `.record LConfigRecord;` with typed array field defaults + unset `[Z` field.
     let rec_desc = m.sym.intern("LConfigRecord;");

@@ -1276,7 +1276,7 @@ fn locked_screen_boolean_singleton_does_not_escape_while_direct_boolean_coercion
 }
 
 #[test]
-fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to_end() {
+fn sendable_and_object_literal_classes_with_deep_nested_composites_flow_end_to_end() {
     use crate::common::TestHostModel;
     use erek_ir::consts::ObjectEntry;
     use erek_ir::module::{
@@ -1318,12 +1318,20 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
     let cid_a = ClassId::new(0);
     let cid_b = ClassId::new(1);
 
-    let wrap_refs = |m: &mut Module, mut cur: ConstId, hops: usize| -> ConstId {
-        for _ in 0..hops {
-            cur = push_const(m, Const::LiteralBufferRef(cur));
-        }
-        cur
-    };
+    let wrap_nested_composites =
+        |m: &mut Module, key: ConstId, mut cur: ConstId, hops: usize| -> ConstId {
+            for i in 0..hops {
+                if i % 2 == 0 {
+                    cur = push_const(m, Const::ArrayLiteral(vec![cur]));
+                } else {
+                    cur = push_const(
+                        m,
+                        Const::ObjectLiteral(vec![ObjectEntry { key, value: cur }]),
+                    );
+                }
+            }
+            cur
+        };
     let add_method = |m: &mut Module,
                       cid: ClassId,
                       name: &str,
@@ -1347,8 +1355,8 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
     let sym_bind_bridge = intern(&mut m, "bindNativeBridge");
     let sym_create = intern(&mut m, "create");
 
-    // 1. `ExportedSendable`: `DefineSendableClass` wrapped in 40 `LiteralBufferRef` hops +
-    //    trailing sendable field-layout `LiteralBufferRef` + `member_attrs = []` (`nonStaticNum = 0`).
+    // 1. `ExportedSendable`: `DefineSendableClass` with trailing sendable field-layout
+    //    `ArrayLiteral` + `member_attrs = []` (`nonStaticNum = 0`).
     //    `static publishSecret()` writes `this.box = { staticEscToken: TAINT }`.
     let (exp_send_ctor, b_esc_ctor, _) = add_method(
         &mut m,
@@ -1369,8 +1377,8 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
         emit_void(&mut m, b_pub, Op::Return { value: None });
     }
 
-    // 2. `SendableToJson`: `DefineSendableClass` wrapped in 40 `LiteralBufferRef` hops +
-    //    trailing sendable layout ref + `"toJSON"` method in KEY position.
+    // 2. `SendableToJson`: `DefineSendableClass` with trailing sendable layout `ArrayLiteral` +
+    //    `"toJSON"` method in KEY position.
     let (stj_ctor, b_stj_c, _) = add_method(
         &mut m,
         cid_a,
@@ -1460,7 +1468,7 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
         emit_void(&mut m, b_rdec, Op::Return { value: None });
     }
 
-    // 4. `ObjectLitView extends BaseView`: 24-hop `LiteralBufferRef`-wrapped `ObjectLiteral`
+    // 4. `ObjectLitView extends BaseView`: `ObjectLiteral` class
     //    with reactive getter/setter (`stateMsg` <-> `__stateMsg`), `aboutToAppear`, and
     //    `initialRender` spawning a nested `Op::DefineFunc` closure reading `this.__stateMsg.get()`.
     let (view_ctor, b_vc, vc_this) =
@@ -1660,8 +1668,8 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
         emit_void(&mut m, b_vr, Op::Return { value: None });
     }
 
-    // 5. `SendableBridge` (40-hop `LiteralBufferRef` `DefineSendableClass` + trailing layout)
-    //    and `ObjectLitBridge` (24-hop `LiteralBufferRef` `ObjectLiteral` `DefineClass`).
+    // 5. `SendableBridge` (`DefineSendableClass` + trailing layout `ArrayLiteral`)
+    //    and `ObjectLitBridge` (`ObjectLiteral` `DefineClass` with 40-hop nested composite metadata).
     let (sbridge_ctor, b_sbc, _) = add_method(
         &mut m,
         cid_a,
@@ -1831,17 +1839,15 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
     );
     {
         let layout_arr_stj = push_const(&mut m, Const::ArrayLiteral(Vec::new()));
-        let layout_ref_stj = push_const(&mut m, Const::LiteralBufferRef(layout_arr_stj));
         let c_aff0_stj = push_const(&mut m, Const::MethodAffiliate(0));
         let c_one_stj = push_const(&mut m, Const::Int32(1));
         let sym_to_json = intern(&mut m, "toJSON");
         let k_tj = push_const(&mut m, Const::String(sym_to_json));
         let v_stj = push_const(&mut m, Const::method_ref(stj_method));
-        let stj_raw = push_const(
+        let stj_members = push_const(
             &mut m,
-            Const::ArrayLiteral(vec![k_tj, v_stj, c_aff0_stj, c_one_stj, layout_ref_stj]),
+            Const::ArrayLiteral(vec![k_tj, v_stj, c_aff0_stj, c_one_stj, layout_arr_stj]),
         );
-        let stj_members = wrap_refs(&mut m, stj_raw, 40);
         let stj_cls = emit(
             &mut m,
             b_rstj,
@@ -1896,20 +1902,18 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
     m.module_records[0].entry_func = Some(main_a_fid);
     {
         let layout_arr = push_const(&mut m, Const::ArrayLiteral(Vec::new()));
-        let layout_ref = push_const(&mut m, Const::LiteralBufferRef(layout_arr));
         let c_aff0 = push_const(&mut m, Const::MethodAffiliate(0));
         let c_aff1 = push_const(&mut m, Const::MethodAffiliate(1));
         let c_zero = push_const(&mut m, Const::Int32(0));
         let c_two = push_const(&mut m, Const::Int32(2));
 
-        // `ExportedSendable` (40-hop `LiteralBufferRef`, `nonStaticNum = 0`, trailing `layout_ref`).
+        // `ExportedSendable` (`nonStaticNum = 0`, trailing `layout_arr`).
         let k_pub = push_const(&mut m, Const::String(sym_publish));
         let v_pub = push_const(&mut m, Const::method_ref(publish_fid));
-        let exp_raw = push_const(
+        let exp_members = push_const(
             &mut m,
-            Const::ArrayLiteral(vec![k_pub, v_pub, c_aff0, c_zero, layout_ref]),
+            Const::ArrayLiteral(vec![k_pub, v_pub, c_aff0, c_zero, layout_arr]),
         );
-        let exp_members = wrap_refs(&mut m, exp_raw, 40);
         let exp_cls = emit(
             &mut m,
             b_ma,
@@ -1973,7 +1977,7 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
             },
         );
 
-        // `ObjectLitView extends BaseView` (24-hop `LiteralBufferRef` + `ObjectLiteral`).
+        // `ObjectLitView extends BaseView` (`ObjectLiteral` + 24-hop nested composite metadata).
         let base_view = try_get_global(&mut m, b_ma, "BaseView");
         let k_st = push_const(&mut m, Const::String(sym_state));
         let v_vg = push_const(
@@ -1996,7 +2000,11 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
         let s_vr = intern(&mut m, "initialRender");
         let k_vr = push_const(&mut m, Const::String(s_vr));
         let v_vr = push_const(&mut m, Const::method_ref(view_render));
-        let view_obj_raw = push_const(
+        let s_view_meta = intern(&mut m, "viewMeta");
+        let k_view_meta = push_const(&mut m, Const::String(s_view_meta));
+        let c_acc_ph = push_const(&mut m, Const::AccessorPlaceholder);
+        let v_view_meta = wrap_nested_composites(&mut m, k_view_meta, c_acc_ph, 24);
+        let view_members = push_const(
             &mut m,
             Const::ObjectLiteral(vec![
                 ObjectEntry {
@@ -2015,9 +2023,12 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
                     key: k_vr,
                     value: v_vr,
                 },
+                ObjectEntry {
+                    key: k_view_meta,
+                    value: v_view_meta,
+                },
             ]),
         );
-        let view_members = wrap_refs(&mut m, view_obj_raw, 24);
         let view_cls = emit(
             &mut m,
             b_ma,
@@ -2058,20 +2069,19 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
             },
         );
 
-        // `SendableBridge` (40-hop `LiteralBufferRef` + trailing layout) & `ObjectLitBridge` (24-hop `LiteralBufferRef` + `ObjectLiteral`).
+        // `SendableBridge` (trailing `layout_arr`) & `ObjectLitBridge` (`ObjectLiteral` + 40-hop nested composite metadata).
         let s_sb_hit = intern(&mut m, "onSendablePayload");
         let k_sb_hit = push_const(&mut m, Const::String(s_sb_hit));
         let v_sb_hit = push_const(&mut m, Const::method_ref(sbridge_hit_fn));
         let s_sb_cln = intern(&mut m, "unlistedSendable");
         let k_sb_cln = push_const(&mut m, Const::String(s_sb_cln));
         let v_sb_cln = push_const(&mut m, Const::method_ref(sbridge_clean_fn));
-        let sb_raw = push_const(
+        let sb_members = push_const(
             &mut m,
             Const::ArrayLiteral(vec![
-                k_sb_hit, v_sb_hit, c_aff1, k_sb_cln, v_sb_cln, c_aff1, c_two, layout_ref,
+                k_sb_hit, v_sb_hit, c_aff1, k_sb_cln, v_sb_cln, c_aff1, c_two, layout_arr,
             ]),
         );
-        let sb_members = wrap_refs(&mut m, sb_raw, 40);
         let sb_cls = emit(
             &mut m,
             b_ma,
@@ -2097,14 +2107,22 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
         let s_ob_hit = intern(&mut m, "onObjPayload");
         let k_ob_hit = push_const(&mut m, Const::String(s_ob_hit));
         let v_ob_hit = push_const(&mut m, Const::method_ref(obridge_hit_fn));
-        let ob_raw = push_const(
+        let s_ob_meta = intern(&mut m, "bridgeMeta");
+        let k_ob_meta = push_const(&mut m, Const::String(s_ob_meta));
+        let v_ob_meta = wrap_nested_composites(&mut m, k_ob_meta, c_acc_ph, 40);
+        let ob_members = push_const(
             &mut m,
-            Const::ObjectLiteral(vec![ObjectEntry {
-                key: k_ob_hit,
-                value: v_ob_hit,
-            }]),
+            Const::ObjectLiteral(vec![
+                ObjectEntry {
+                    key: k_ob_hit,
+                    value: v_ob_hit,
+                },
+                ObjectEntry {
+                    key: k_ob_meta,
+                    value: v_ob_meta,
+                },
+            ]),
         );
-        let ob_members = wrap_refs(&mut m, ob_raw, 24);
         let ob_cls = emit(
             &mut m,
             b_ma,
@@ -2214,12 +2232,12 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
 
     assert!(
         rep.hits.iter().any(|h| h.call == escaped_static_sink),
-        "40-hop LiteralBufferRef DefineSendableClass static method (`nonStaticNum` fallback) must propagate container escape to `escaped_static_sink`: {:?}",
+        "DefineSendableClass static method (`nonStaticNum` fallback + trailing layout) must propagate container escape to `escaped_static_sink`: {:?}",
         rep.hits
     );
     assert!(
         rep.hits.iter().any(|h| h.call == escaped_tojson_sink),
-        "40-hop LiteralBufferRef DefineSendableClass `toJSON` hazard must mark `JSON.stringify` operand escaped: {:?}",
+        "DefineSendableClass `toJSON` hazard must mark `JSON.stringify` operand escaped: {:?}",
         rep.hits
     );
     assert!(
@@ -2229,12 +2247,12 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
     );
     assert!(
         rep.hits.iter().any(|h| h.call == reactive_obj_view_sink),
-        "24-hop LiteralBufferRef ObjectLiteral BaseView reactive bridge must flow `this.stateMsg = TAINT` to nested closure `this.__stateMsg.get()`: {:?}",
+        "ObjectLiteral BaseView reactive bridge must flow `this.stateMsg = TAINT` to nested closure `this.__stateMsg.get()`: {:?}",
         rep.hits
     );
     assert!(
         rep.hits.iter().any(|h| h.call == send_bridge_hit_sink),
-        "40-hop LiteralBufferRef DefineSendableClass JSBridge method must be seeded: {:?}",
+        "DefineSendableClass JSBridge method must be seeded: {:?}",
         rep.hits
     );
     assert!(
@@ -2244,7 +2262,7 @@ fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to
     );
     assert!(
         rep.hits.iter().any(|h| h.call == obj_bridge_hit_sink),
-        "24-hop LiteralBufferRef ObjectLiteral JSBridge method must be seeded: {:?}",
+        "ObjectLiteral JSBridge method must be seeded: {:?}",
         rep.hits
     );
 }

@@ -2514,7 +2514,6 @@ fn const_module_id_u32(module: &Module, specifier: ValueId) -> Option<u32> {
         erek_ir::ValueDef::Param(_) | erek_ir::ValueDef::ExceptionParam(_) => return None,
     };
     match module.consts.get(cid)? {
-        ConstView::Int8(v) => Some(u32::from(v)),
         ConstView::Int32(v) => Some(v),
         ConstView::Int64(v) => u32::try_from(v).ok(),
         ConstView::UInt64(v) => u32::try_from(v).ok(),
@@ -3137,7 +3136,6 @@ fn remap_consts_into(
         FinishArray(ConstId, &'a [ConstId]),
         FinishTypedArray(ConstId, erek_ir::TypedArrayTag, &'a [ConstId]),
         FinishObject(ConstId, &'a [ObjectEntry]),
-        FinishBufferRef(ConstId, ConstId),
     }
 
     let mut map_sym = |s: Sym| -> Sym {
@@ -3175,21 +3173,15 @@ fn remap_consts_into(
                         Some(ConstView::Hole) => Some(ConstView::Hole),
                         Some(ConstView::Null) => Some(ConstView::Null),
                         Some(ConstView::Bool(b)) => Some(ConstView::Bool(b)),
-                        Some(ConstView::Int8(v)) => Some(ConstView::Int8(v)),
                         Some(ConstView::Int32(v)) => Some(ConstView::Int32(v)),
                         Some(ConstView::Float32(bits)) => Some(ConstView::Float32(bits)),
                         Some(ConstView::Number(bits)) => Some(ConstView::Number(bits)),
                         Some(ConstView::Int64(v)) => Some(ConstView::Int64(v)),
                         Some(ConstView::UInt64(v)) => Some(ConstView::UInt64(v)),
-                        Some(ConstView::Accessor(v)) => Some(ConstView::Accessor(v)),
+                        Some(ConstView::AccessorPlaceholder) => {
+                            Some(ConstView::AccessorPlaceholder)
+                        }
                         Some(ConstView::MethodAffiliate(v)) => Some(ConstView::MethodAffiliate(v)),
-                        Some(ConstView::BuiltinTypeIndex(v)) => {
-                            Some(ConstView::BuiltinTypeIndex(v))
-                        }
-                        Some(ConstView::EtsImplements(s)) => {
-                            Some(ConstView::EtsImplements(map_sym(s)))
-                        }
-                        Some(ConstView::LitNull(v)) => Some(ConstView::LitNull(v)),
                         Some(ConstView::String(s)) => Some(ConstView::String(map_sym(s))),
                         Some(ConstView::BigInt(s)) => Some(ConstView::BigInt(map_sym(s))),
                         Some(ConstView::MethodRef { func, kind }) => Some(ConstView::MethodRef {
@@ -3225,13 +3217,6 @@ fn remap_consts_into(
                                 if mapped.get(entry.key.index()).is_some_and(Option::is_none) {
                                     stack.push(ConstVisit::Enter(entry.key));
                                 }
-                            }
-                            None
-                        }
-                        Some(ConstView::LiteralBufferRef(inner)) => {
-                            stack.push(ConstVisit::FinishBufferRef(cid, inner));
-                            if mapped.get(inner.index()).is_some_and(Option::is_none) {
-                                stack.push(ConstVisit::Enter(inner));
                             }
                             None
                         }
@@ -3290,17 +3275,6 @@ fn remap_consts_into(
                         };
                     }
                     mapped[cid.index()] = Some(dst_consts.push_object(&out_entries));
-                }
-                ConstVisit::FinishBufferRef(cid, inner) => {
-                    in_progress.remove(&cid);
-                    let m = match mapped.get(inner.index()).copied().flatten() {
-                        Some(id) => id,
-                        None => {
-                            *undef_fallback.get_or_insert_with(|| dst_consts.push(Const::Undefined))
-                        }
-                    };
-                    mapped[cid.index()] =
-                        Some(dst_consts.push_view(ConstView::LiteralBufferRef(m)));
                 }
             }
         }

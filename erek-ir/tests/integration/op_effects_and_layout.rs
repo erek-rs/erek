@@ -215,9 +215,9 @@ fn named_op_payloads_and_class_member_projection_end_to_end_verify() {
         b.finish()
     };
 
-    // Assemble a sendable literal buffer wrapped in `LiteralBufferRef` with leading `"NAME"`
+    // Assemble a sendable literal buffer (`ArrayLiteral`) with leading `"NAME"`
     // string pair, getter + affiliate, static async method + affiliate, `nonStaticNum = 2`,
-    // and trailing sendable field-layout `LiteralBufferRef`.
+    // and trailing sendable field-layout `ArrayLiteral`.
     let s_name = module.sym.intern("NAME");
     let s_tag = module.sym.intern("tag");
     let k_name = module.consts.intern(Const::String(s_name));
@@ -231,11 +231,9 @@ fn named_op_payloads_and_class_member_projection_end_to_end_verify() {
     let m_stat = module.consts.intern(Const::method_ref(stat_id));
     let c_two = module.consts.intern(Const::Number(2.0f64.to_bits()));
     let layout_arr = module.consts.push_array([k_tag]);
-    let layout_ref = module.consts.intern(Const::LiteralBufferRef(layout_arr));
     let class_arr = module.consts.push_array([
-        k_name, v_name, k_tag, m_get, aff0, k_stat, m_stat, aff0, c_two, layout_ref,
+        k_name, v_name, k_tag, m_get, aff0, k_stat, m_stat, aff0, c_two, layout_arr,
     ]);
-    let class_buf_ref = module.consts.intern(Const::LiteralBufferRef(class_arr));
 
     // Build outer host function exercising `SwitchCase`, `PhiInput`, `Capture`, `DefineSendableClass`,
     // and `CoroutineTransfer` through `verify_module`.
@@ -267,7 +265,7 @@ fn named_op_payloads_and_class_member_projection_end_to_end_verify() {
             Op::DefineSendableClass(Box::new(DefineClassData {
                 ctor: ctor_id,
                 heritage: None,
-                members: class_buf_ref,
+                members: class_arr,
                 member_attrs: Vec::new(),
                 count: 0,
             })),

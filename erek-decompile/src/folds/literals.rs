@@ -817,14 +817,36 @@ pub(in crate::folds) fn fold_literal_builders_with_uses(
                                     if let Some(st) = setter {
                                         acc_entries.push(ObjEntry::Setter(k.clone(), st));
                                     }
-                                    if let crate::expr::ObjKey::Name(ref name_s) = k
-                                        && let Some(prev_idx) = out.iter().rposition(|en| {
-                                            matches!(
-                                                en,
-                                                ObjEntry::KeyValue(Lit::String(pk), Expr::Lit(_))
-                                                    if pk == name_s
-                                            )
-                                        })
+                                    let prev_placeholder_or_lit = match &k {
+                                        crate::expr::ObjKey::Name(name_s) => {
+                                            out.iter().rposition(|en| {
+                                                matches!(
+                                                    en,
+                                                    ObjEntry::KeyValue(Lit::String(pk), Expr::Lit(_))
+                                                        if pk == name_s
+                                                ) || matches!(
+                                                    en,
+                                                    ObjEntry::Computed(
+                                                        Expr::Lit(Lit::String(pk)),
+                                                        Expr::Lit(Lit::AccessorPlaceholder),
+                                                    ) if pk == name_s
+                                                )
+                                            })
+                                        }
+                                        crate::expr::ObjKey::Computed(ke) => match ke.as_ref() {
+                                            Expr::Lit(klit) => out.iter().rposition(|en| {
+                                                matches!(
+                                                    en,
+                                                    ObjEntry::KeyValue(
+                                                        pk,
+                                                        Expr::Lit(Lit::AccessorPlaceholder),
+                                                    ) if pk == klit
+                                                )
+                                            }),
+                                            _ => None,
+                                        },
+                                    };
+                                    if let Some(prev_idx) = prev_placeholder_or_lit
                                         && out[prev_idx + 1..].iter().all(|en| {
                                             matches!(
                                                 en,

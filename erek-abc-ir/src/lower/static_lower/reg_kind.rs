@@ -389,7 +389,7 @@ fn classify_const(
     has_dyn_const: bool,
 ) -> RegKind {
     match module.consts.get(cid) {
-        Some(ConstView::Bool(_) | ConstView::Int8(_) | ConstView::Float32(_)) => RegKind::Bits32,
+        Some(ConstView::Bool(_) | ConstView::Float32(_)) => RegKind::Bits32,
         Some(ConstView::Int64(_) | ConstView::UInt64(_)) => RegKind::Bits64,
         Some(ConstView::Int32(_)) => {
             if has_dyn_const && val_ty_is_any {

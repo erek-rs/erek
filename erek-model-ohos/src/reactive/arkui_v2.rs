@@ -2401,7 +2401,6 @@ fn const_array_index(module: &Module, v: ValueId) -> Option<usize> {
         _ => return None,
     };
     match module.consts.get(cid)? {
-        ConstView::Int8(n) => Some(n as usize),
         ConstView::Int32(n) => ((n as i32) >= 0).then_some(n as usize),
         ConstView::Int64(n) => usize::try_from(n).ok(),
         ConstView::UInt64(n) => usize::try_from(n).ok(),
@@ -3475,7 +3474,6 @@ fn is_const_primitive_val(module: &Module, val: ValueId) -> bool {
                 | ConstView::Null
                 | ConstView::Hole
                 | ConstView::Bool(_)
-                | ConstView::Int8(_)
                 | ConstView::Int32(_)
                 | ConstView::Int64(_)
                 | ConstView::UInt64(_)
@@ -4438,8 +4436,8 @@ mod tests {
         m.classes.push(ClassData::new(g, g));
         let cid = ClassId::new(0);
 
-        // Class A: `DefineSendableClass` extending `ViewV2` wrapped in 20 `LiteralBufferRef` hops
-        // (> 16 hops) with trailing `nonStaticNum = 3` and sendable layout ref.
+        // Class A: `DefineSendableClass` extending `ViewV2` with trailing `nonStaticNum = 3`
+        // and a 20-hop nested `ArrayLiteral` sendable layout array (> 16 hops).
         let (ctor_a, b_ca) = add_fn(
             &mut m,
             cid,
@@ -4524,12 +4522,14 @@ mod tests {
             func: f_nested_meta,
             kind: LitMethodKind::Method,
         });
-        let c_layout_arr = m
+        let mut c_layout_arr = m
             .consts
             .push_array(vec![c_k_mon, c_m_nested_meta, c_non_static]);
-        let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout_arr));
+        for _ in 0..20 {
+            c_layout_arr = m.consts.push_array(vec![c_layout_arr]);
+        }
 
-        let mut members_a = m.consts.push_array(vec![
+        let members_a = m.consts.push_array(vec![
             c_k_appear,
             c_m_appear,
             c_aff0,
@@ -4543,13 +4543,10 @@ mod tests {
             c_m_static,
             c_aff0,
             c_non_static,
-            c_layout_ref,
+            c_layout_arr,
         ]);
-        for _ in 0..20 {
-            members_a = m.consts.push(Const::LiteralBufferRef(members_a));
-        }
 
-        // Class B: `DefineClass` extending `ViewV2` backed by a `LiteralBufferRef` -> `ObjectLiteral`.
+        // Class B: `DefineClass` extending `ViewV2` backed by an `ObjectLiteral`.
         let (ctor_b, b_cb) = add_fn(&mut m, cid, "ObjLiteralView", FunctionKind::Constructor, 3);
         emit_void(&mut m, b_cb, Op::Return { value: None });
 
@@ -4580,12 +4577,11 @@ mod tests {
             func: f_obj_static,
             kind: LitMethodKind::Method,
         });
-        let raw_obj = m.consts.push_object([
+        let members_b = m.consts.push_object([
             ObjectEntry::new(c_k_dis, c_m_dis),
             ObjectEntry::new(c_k_lbl, c_m_lbl),
             ObjectEntry::new(c_k_mkd, c_m_mkd),
         ]);
-        let members_b = m.consts.push(Const::LiteralBufferRef(raw_obj));
 
         let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
         let s_view = m.sym.intern("ViewV2");
@@ -4638,7 +4634,7 @@ mod tests {
 
         assert!(verify_module(&m).is_ok());
 
-        // ArkUI V2 `collect_class_instance_methods` across >16 `LiteralBufferRef` hops & `ObjectLiteral`.
+        // ArkUI V2 `collect_class_instance_methods` across sendable `ArrayLiteral` & `ObjectLiteral`.
         let inst_a = collect_class_instance_methods(&m, cls_a_site, &HashMap::new());
         assert_eq!(inst_a.get(&s_appear), Some(&vec![f_appear]));
         assert_eq!(inst_a.get(&s_mon), Some(&vec![f_mon]));
@@ -4659,7 +4655,7 @@ mod tests {
             assert_eq!(
                 func_owners.get(&f),
                 Some(&vec![cls_a_site]),
-                "20-hop LiteralBufferRef class methods & nested MethodRefs must populate func_owners"
+                "sendable class methods & 20-hop nested ArrayLiteral MethodRefs must populate func_owners"
             );
         }
         for f in [ctor_b, f_disappear, f_set_label, f_obj_static] {

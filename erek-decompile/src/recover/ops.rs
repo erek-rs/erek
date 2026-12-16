@@ -1530,11 +1530,19 @@ impl<'a> Recover<'a> {
         self.lit_of_dialect(cid).map(Expr::Lit)
     }
 
+    fn expr_of_static_array_elem_const(&self, cid: ConstId) -> Option<Expr> {
+        if let Some(erek_ir::ConstView::Float32(bits)) = self.module.consts.get(cid) {
+            return Some(static_float32_expr(bits));
+        }
+        crate::consts::lit_of_static_child(self.module, cid).map(Expr::Lit)
+    }
+
     fn is_inline_scalar_static_lit(lit: &Lit) -> bool {
         matches!(
             lit,
             Lit::Undefined
                 | Lit::Hole
+                | Lit::AccessorPlaceholder
                 | Lit::Null
                 | Lit::Bool(_)
                 | Lit::Number(_)
@@ -1856,12 +1864,17 @@ impl<'a> Recover<'a> {
                         },
                     }),
                     Op::AllocObject { shape } => {
+                        let raw_cids = match self.module.consts.get(*shape) {
+                            Some(erek_ir::ConstView::ArrayLiteral(cids)) => Some(cids),
+                            _ => None,
+                        };
                         let expr = match lit_of(self.module, *shape) {
                             Some(mut lit) => match &mut lit {
                                 Lit::Object(entries) => Expr::ObjectLit {
                                     entries: std::mem::take(entries),
                                 },
-                                Lit::Array(items) => match self.parse_shape_buffer(items) {
+                                Lit::Array(items) => match self.parse_shape_buffer(items, raw_cids)
+                                {
                                     Some(expr) => expr,
                                     None => Expr::Fallback {
                                         op: "AllocObject",
@@ -2973,12 +2986,19 @@ impl<'a> Recover<'a> {
     }
 
     /// Parse a `createobjectwithbuffer` flat shape buffer: plain
-    /// `[key, value]` pairs, plus `[name, MethodRef, attrs]` method
-    /// entries (attrs dropped — runtime metadata). Pure key/value
-    /// buffers stay [`Expr::ObjectLit`]; method-bearing buffers become
+    /// `[key, value]` pairs, plus `[name, MethodRef]` or
+    /// `[name, MethodRef, MethodAffiliate]` method entries (affiliate
+    /// dropped — runtime `.length` metadata). Pure key/value buffers stay
+    /// [`Expr::ObjectLit`]; method-bearing buffers become
     /// [`Expr::ObjectBuild`] directly. `None` when the shape is
     /// unrecognizable (the caller falls back loudly).
-    fn parse_shape_buffer(&mut self, items: &[Lit]) -> Option<Expr> {
+    fn parse_shape_buffer(&mut self, items: &[Lit], raw_cids: Option<&[ConstId]>) -> Option<Expr> {
+        let is_raw_affiliate = |idx: usize| -> bool {
+            raw_cids
+                .and_then(|cids| cids.get(idx))
+                .and_then(|&cid| self.module.consts.get(cid))
+                .is_some_and(|c| matches!(c, erek_ir::ConstView::MethodAffiliate(_)))
+        };
         let mut plain: Vec<(Lit, Lit)> = Vec::new();
         let mut build: Vec<ObjEntry> = Vec::new();
         let mut has_methods = false;
@@ -2986,7 +3006,7 @@ impl<'a> Recover<'a> {
         while i < items.len() {
             let key = match &items[i] {
                 Lit::String(s) => s.clone(),
-                Lit::Number(_) | Lit::Int64(_) | Lit::UInt64(_) => {
+                Lit::Number(_) | Lit::Int64(_) | Lit::UInt64(_) if !is_raw_affiliate(i) => {
                     // Numeric key of a plain pair.
                     if i + 1 < items.len() && !matches!(items[i + 1], Lit::MethodRef(_)) {
                         plain.push((items[i].clone(), items[i + 1].clone()));
@@ -3025,15 +3045,9 @@ impl<'a> Recover<'a> {
                             captures: Vec::new(),
                         },
                     ));
-                    // Skip the trailing attributes payload when present.
-                    i += if matches!(
-                        items.get(i + 2),
-                        Some(Lit::Number(_) | Lit::Int64(_) | Lit::UInt64(_))
-                    ) {
-                        3
-                    } else {
-                        2
-                    };
+                    // Skip the trailing `ConstView::MethodAffiliate` payload if and only if
+                    // `raw_cids[i + 2]` is explicitly tagged `MethodAffiliate`.
+                    i += if is_raw_affiliate(i + 2) { 3 } else { 2 };
                 }
                 Some(v) => {
                     plain.push((items[i].clone(), v.clone()));
@@ -4722,7 +4736,6 @@ impl<'a> Recover<'a> {
                 (Some(TypedArrayTag::U1), Some(c)) => {
                     let b = match c {
                         ConstView::Bool(b) => b,
-                        ConstView::Int8(n) => n != 0,
                         ConstView::Int32(n) => n != 0,
                         ConstView::Int64(n) => n != 0,
                         ConstView::UInt64(n) => n != 0,
@@ -4731,30 +4744,39 @@ impl<'a> Recover<'a> {
                     };
                     Expr::Lit(Lit::Bool(b))
                 }
-                (Some(TypedArrayTag::I8), Some(ConstView::Int8(n))) => {
+                (Some(TypedArrayTag::I8), Some(ConstView::Int32(n))) => {
                     build_static_conv_call(Expr::Lit(Lit::Int64(i64::from(n as i8))), "toByte")
+                }
+                (Some(TypedArrayTag::U8), Some(ConstView::Int32(n))) => {
+                    build_static_conv_call(Expr::Lit(Lit::Int64(i64::from(n as u8))), "toByte")
                 }
                 (Some(TypedArrayTag::I8 | TypedArrayTag::U8), _) => {
                     let base = self
-                        .expr_of_const_dialect(ecid)
+                        .expr_of_static_array_elem_const(ecid)
                         .unwrap_or(Expr::Lit(Lit::Int64(0)));
                     build_static_conv_call(base, "toByte")
                 }
+                (Some(TypedArrayTag::I16), Some(ConstView::Int32(n))) => {
+                    build_static_conv_call(Expr::Lit(Lit::Int64(i64::from(n as i16))), "toShort")
+                }
                 (Some(TypedArrayTag::I16), _) => {
                     let base = self
-                        .expr_of_const_dialect(ecid)
+                        .expr_of_static_array_elem_const(ecid)
                         .unwrap_or(Expr::Lit(Lit::Int64(0)));
                     build_static_conv_call(base, "toShort")
                 }
+                (Some(TypedArrayTag::U16), Some(ConstView::Int32(n))) => {
+                    build_static_conv_call(Expr::Lit(Lit::Int64(i64::from(n as u16))), "toChar")
+                }
                 (Some(TypedArrayTag::U16), _) => {
                     let base = self
-                        .expr_of_const_dialect(ecid)
+                        .expr_of_static_array_elem_const(ecid)
                         .unwrap_or(Expr::Lit(Lit::Int64(0)));
                     build_static_conv_call(base, "toChar")
                 }
                 (Some(TypedArrayTag::I64 | TypedArrayTag::U64), _) => {
                     let base = self
-                        .expr_of_const_dialect(ecid)
+                        .expr_of_static_array_elem_const(ecid)
                         .unwrap_or(Expr::Lit(Lit::Int64(0)));
                     if matches!(base, Expr::Lit(Lit::Int64(v)) if (i32::MIN as i64..=i32::MAX as i64).contains(&v))
                     {
@@ -4766,14 +4788,14 @@ impl<'a> Recover<'a> {
                 (Some(TypedArrayTag::F32), Some(ConstView::Number(bits))) => {
                     static_float32_expr((f64::from_bits(bits) as f32).to_bits())
                 }
+                (Some(TypedArrayTag::F32), Some(ConstView::Int32(n))) => {
+                    static_float32_expr(((n as i32) as f32).to_bits())
+                }
                 (Some(TypedArrayTag::F64), Some(ConstView::Int32(n))) => {
                     Expr::Lit(Lit::Number(f64::from(n as i32).to_bits()))
                 }
-                (Some(TypedArrayTag::F64), Some(ConstView::Int8(n))) => {
-                    Expr::Lit(Lit::Number(f64::from(n).to_bits()))
-                }
                 _ => self
-                    .expr_of_const_dialect(ecid)
+                    .expr_of_static_array_elem_const(ecid)
                     .unwrap_or(Expr::Lit(Lit::Undefined)),
             };
             elems.push(crate::expr::ArrayElem::Item(elem_expr));

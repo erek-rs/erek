@@ -458,7 +458,7 @@ pub(super) fn is_pure_hoistable_expr(root: &Expr) -> bool {
                     | Lit::String(_)
                     | Lit::Utf16(_) => true,
                     Lit::Array(_) | Lit::Object(_) | Lit::MethodRef(_) => false,
-                    Lit::Hole => return false,
+                    Lit::Hole | Lit::AccessorPlaceholder => return false,
                 };
                 if req_prim && !is_prim {
                     return false;

@@ -22,12 +22,13 @@ pub mod module_lower;
 pub mod regalloc;
 pub mod static_lower;
 
-use erek_ir::{BlockId, Dialect, FuncId, Module, ModuleRecordId, ValueId};
+use erek_ir::{BlockId, ClassId, Dialect, FuncId, Module, ModuleRecordId, Sym, ValueId};
 
 pub use self::layout::{LayoutResult, LoweredCatchBlock, LoweredTryBlock};
 pub use self::method_body::{EntityResolver, lower_module_bodies, to_method_body};
 pub use self::module_lower::{
-    lower_module, lower_module_with_options, rebuild_method_debug, rewrite_file, rewrite_file_owned,
+    lower_lossless, lower_module, lower_module_with_options, rebuild_method_debug, rewrite_file,
+    rewrite_file_owned, rewrite_lossless, rewrite_lossless_owned,
 };
 pub use self::regalloc::RegAlloc;
 pub use self::static_lower::{
@@ -286,6 +287,49 @@ pub enum LowerError {
         /// Conflict explanation.
         reason: &'static str,
     },
+    /// [`lower_lossless`] requires `version` to match the lifted `.abc`
+    /// container's source version (`#148` `M5`); use [`lower_module`] for
+    /// intentional cross-version retargeting.
+    #[error(
+        "lossless lowering requires source .abc version {expected}, got {requested} \
+         (use `lower_module` for cross-version retargeting)"
+    )]
+    IncompatibleLosslessVersion {
+        /// Original `.abc` version recorded in [`crate::LiftedAbc`].
+        expected: erek_abc::Version,
+        /// Requested target version passed to [`lower_lossless`].
+        requested: erek_abc::Version,
+    },
+    /// [`rewrite_lossless`] or [`rewrite_lossless_owned`] rejected `base_file`
+    /// or an incompatible [`crate::LiftedAbc::module`] prefix before mutating
+    /// any method bodies (`#148` `B4`).
+    #[error("incompatible base .abc file for lossless rewrite: {reason}")]
+    IncompatibleBaseFile {
+        /// Human-readable mismatch explanation.
+        reason: String,
+    },
+    /// [`lower_lossless`] rejected a [`crate::LiftedAbc`] whose
+    /// [`erek_ir::Module::dialect`] was mutated away from its lifted dialect (`#148`).
+    #[error("lossless lowering requires lifted module dialect {expected:?}, got {actual:?}")]
+    IncompatibleLosslessDialect {
+        /// Original [`erek_ir::Dialect`] captured by [`crate::lift_lossless`].
+        expected: Dialect,
+        /// Current [`erek_ir::Module::dialect`] on [`crate::LiftedAbc::module`].
+        actual: Dialect,
+    },
+    /// An annotation or parameter annotation could not be materialized into a
+    /// valid `.abc` wire annotation value (`#148`).
+    #[error(
+        "invalid annotation value on annotation class {class:?} (element {element:?}): {reason}"
+    )]
+    InvalidAnnotationValue {
+        /// Annotation [`erek_ir::ClassId`] (`ClassId(u32::MAX)` when a wire-only template had no mapped `ClassId`).
+        class: ClassId,
+        /// Optional element name [`erek_ir::Sym`].
+        element: Option<Sym>,
+        /// Human-readable reason the annotation could not be materialized.
+        reason: String,
+    },
 }
 
 pub(crate) fn reject_static_dialect_func(
@@ -342,6 +386,15 @@ pub fn lower_function_with_options(
     func_id: FuncId,
     options: LowerOptions,
 ) -> Result<LayoutResult, LowerError> {
+    lower_function_with_occurrences(module, func_id, options, None).map(|(layout, _)| layout)
+}
+
+pub(crate) fn lower_function_with_occurrences(
+    module: &Module,
+    func_id: FuncId,
+    options: LowerOptions,
+    valid_occs: Option<&crate::fidelity::ValidOccurrences>,
+) -> Result<(LayoutResult, Vec<isel::SymbolicLiteral>), LowerError> {
     let func = module
         .func(func_id)
         .ok_or(LowerError::EmptyFunction(func_id))?;
@@ -375,8 +428,15 @@ pub fn lower_function_with_options(
     let rpo = regalloc::compute_rpo(module, func_id);
 
     // Step 3: Instruction selection.
-    let mut isel_result =
-        isel::select_with_options(module, func_id, &alloc, &rpo, &suppression, options)?;
+    let (mut isel_result, symbolic_lits) = isel::select_with_occurrences(
+        module,
+        func_id,
+        &alloc,
+        &rpo,
+        &suppression,
+        options,
+        valid_occs,
+    )?;
     if let Some(message) = isel_result.unsupported.take() {
         return Err(LowerError::UnsupportedInstruction {
             func: func_id,
@@ -385,7 +445,8 @@ pub fn lower_function_with_options(
     }
 
     // Step 4: Layout and jump resolution (consumes `isel_result` in-place).
-    layout::layout_owned(module, func_id, isel_result, &alloc, &rpo)
+    let layout = layout::layout_owned(module, func_id, isel_result, &alloc, &rpo)?;
+    Ok((layout, symbolic_lits))
 }
 
 #[cfg(test)]

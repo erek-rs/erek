@@ -226,7 +226,7 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
                 inline: None,
             };
             // Front-end stage shared by all variants.
-            let (file, module) = match guarded(|| front_end(&root.join(relative))) {
+            let (file, lifted) = match guarded(|| front_end(&root.join(relative))) {
                 Ok(pair) => pair,
                 Err((category, reason)) => {
                     let key = category.to_string();
@@ -240,7 +240,7 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
             };
 
             // Variant: lift-only.
-            match guarded(|| rewrite_fixture(&module, &file, LowerOptions::default())) {
+            match guarded(|| rewrite_fixture(&lifted, &file, LowerOptions::default())) {
                 Ok((encoded, functions)) => {
                     out.lines
                         .push(format!("WROTE v2lift {relative} ({functions} functions)"));
@@ -254,9 +254,9 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
             // re-verify before lowering — the N27/N28 post-opt hygiene
             // gate).
             let opt_result = guarded(|| {
-                let mut optimized = module.clone();
-                optimize_module(&mut optimized);
-                let report = verify_module(&optimized);
+                let mut optimized = lifted.clone();
+                optimize_module(&mut optimized.module);
+                let report = verify_module(&optimized.module);
                 if !report.is_ok() {
                     return Err((
                         SkipCategory::Verify,
@@ -287,9 +287,9 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
             // verifier errors is the hard gate). LowerOptions::default():
             // inline does not optimize, so no frame-init pruning.
             let inline_result = guarded(|| {
-                let mut inlined = module.clone();
-                let report = inline_module(&mut inlined, &InlinePolicy::default());
-                let verify = verify_module(&inlined);
+                let mut inlined = lifted.clone();
+                let report = inline_module(&mut inlined.module, &InlinePolicy::default());
+                let verify = verify_module(&inlined.module);
                 if !verify.is_ok() {
                     return Err((
                         SkipCategory::Verify,
@@ -315,10 +315,9 @@ fn passed_corpus_lowered_bodies_written_for_vm_oracle() {
                         // byte-identical (fresh front-end: decode → lift →
                         // inline → lower → encode again).
                         let second = guarded(|| {
-                            let (file2, module2) = front_end(&root.join(relative))?;
-                            let mut inlined2 = module2;
-                            inline_module(&mut inlined2, &InlinePolicy::default());
-                            let verify2 = verify_module(&inlined2);
+                            let (file2, mut inlined2) = front_end(&root.join(relative))?;
+                            inline_module(&mut inlined2.module, &InlinePolicy::default());
+                            let verify2 = verify_module(&inlined2.module);
                             if !verify2.is_ok() {
                                 return Err((
                                     SkipCategory::Verify,
@@ -532,30 +531,30 @@ fn not_applicable_async_ic_slot_and_wide_reg_corpus_gates() {
     );
 
     async_paths.par_iter().for_each(|relative| {
-        let (file, module) = front_end(&root.join(relative))
+        let (file, lifted) = front_end(&root.join(relative))
             .unwrap_or_else(|(cat, reason)| panic!("{relative}: front-end {cat} | {reason}"));
-        let (enc_a, fns) = rewrite_fixture(&module, &file, LowerOptions::default())
+        let (enc_a, fns) = rewrite_fixture(&lifted, &file, LowerOptions::default())
             .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2lift {cat} | {reason}"));
         assert!(fns > 0);
-        let (enc_b, _) = rewrite_fixture(&module, &file, LowerOptions::default())
+        let (enc_b, _) = rewrite_fixture(&lifted, &file, LowerOptions::default())
             .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2lift repeat {cat} | {reason}"));
         assert_eq!(enc_a, enc_b, "N20 determinism on {relative}");
         assert_ic_slots_covered(&enc_a, relative);
     });
 
     ic_and_wide_paths.par_iter().for_each(|relative| {
-        let (file, module) = front_end(&root.join(relative))
+        let (file, lifted) = front_end(&root.join(relative))
             .unwrap_or_else(|(cat, reason)| panic!("{relative}: front-end {cat} | {reason}"));
-        let (enc_lift, fns) = rewrite_fixture(&module, &file, LowerOptions::default())
+        let (enc_lift, fns) = rewrite_fixture(&lifted, &file, LowerOptions::default())
             .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2lift {cat} | {reason}"));
         assert!(fns > 0);
         assert_ic_slots_covered(&enc_lift, &format!("{relative} v2lift"));
 
-        let mut opt_mod = module;
-        optimize_module(&mut opt_mod);
-        let rep = verify_module(&opt_mod);
+        let mut opt_lifted = lifted;
+        optimize_module(&mut opt_lifted.module);
+        let rep = verify_module(&opt_lifted.module);
         assert!(rep.is_ok(), "{relative}: post-opt verify: {:?}", rep.errors);
-        let (enc_opt, _) = rewrite_fixture(&opt_mod, &file, LowerOptions::default())
+        let (enc_opt, _) = rewrite_fixture(&opt_lifted, &file, LowerOptions::default())
             .unwrap_or_else(|(cat, reason)| panic!("{relative}: v2opt {cat} | {reason}"));
         assert_ic_slots_covered(&enc_opt, &format!("{relative} v2opt"));
     });

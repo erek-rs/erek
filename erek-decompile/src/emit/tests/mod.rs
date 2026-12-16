@@ -932,8 +932,8 @@ fn p3_dec1_shared_diamond_const_dag_depth_48_method_refs_memoized_o_const_pool()
     }
 
     // Build a 48-level shared diamond ConstId DAG (`2^48` virtual paths) over
-    // two `MethodRef` leaves, mixing `ObjectLiteral`, `ArrayLiteral`,
-    // `TypedArrayLiteral`, and `LiteralBufferRef`.
+    // two `MethodRef` leaves, mixing `ObjectLiteral`, `ArrayLiteral`, and
+    // `TypedArrayLiteral`.
     let k0_sym = m.sym.intern("m0");
     let k1_sym = m.sym.intern("m1");
     let k0 = m.consts.intern(Const::String(k0_sym));
@@ -959,7 +959,7 @@ fn p3_dec1_shared_diamond_const_dag_depth_48_method_refs_memoized_o_const_pool()
             ]),
             _ => {
                 let pair = m.consts.push_array(vec![cur, cur]);
-                m.consts.push(Const::LiteralBufferRef(pair))
+                m.consts.push_object([erek_ir::ObjectEntry::new(k0, pair)])
             }
         };
     }

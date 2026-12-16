@@ -189,7 +189,10 @@ pub(super) fn collect_prototypes_and_accessors(
                     }
                 },
                 ClassMemberValue::Value(val_cid) => {
-                    if !matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+                    if !matches!(
+                        module.consts.get(val_cid),
+                        Some(ConstView::AccessorPlaceholder)
+                    ) {
                         inline_getters.remove(&(m.is_static, name_sym));
                         inline_setters.remove(&(m.is_static, name_sym));
                         if !m.is_static
@@ -521,8 +524,8 @@ mod tests {
 
         // BaseView:
         // - `ReactiveAccessorBridge` on `bridgedTitle` (`this.__bridgedTitle.get()` / `.set(v)`)
-        //   plus an `Accessor(0)` placeholder in the literal buffer (ensuring `Accessor(0)` on
-        //   the defining class itself does not block its own bridge),
+        //   plus an `AccessorPlaceholder` in the literal buffer (ensuring `AccessorPlaceholder`
+        //   on the defining class itself does not block its own bridge),
         // - non-bridge getter on `namedProp` (allocates `site_named`),
         // - non-bridge getter on `"0"` (allocates `site_zero`),
         // - non-bridge getter on `unshadowedProp` (allocates `site_unsh`).
@@ -677,7 +680,7 @@ mod tests {
         );
 
         let c_k_bridged = m.consts.push(Const::String(s_bridged));
-        let c_acc_placeholder = m.consts.push(Const::Accessor(0));
+        let c_acc_placeholder = m.consts.push(Const::AccessorPlaceholder);
         let c_m_br_get = m.consts.push(Const::MethodRef {
             func: f_br_get,
             kind: LitMethodKind::Getter,
@@ -725,7 +728,7 @@ mod tests {
             c_ns_base,
         ]);
 
-        // SubView extends BaseView (`DefineSendableClass` wrapped in `LiteralBufferRef`):
+        // SubView extends BaseView (`DefineSendableClass`):
         // - Pair 0 (instance data): `("bridgedTitle", String("ownTitle"))` -> shadows inherited bridge!
         // - Pair 1 (instance data): `("namedProp", Int32(7))` -> shadows inherited getter!
         // - Pair 2 (instance data, canonical scalar `Int32(0)` key): `(Int32(0), Int32(42))` -> shadows `"0"` getter!
@@ -758,8 +761,7 @@ mod tests {
         let c_v_ninety_nine = m.consts.push(Const::Int32(99));
         let c_ns_sub = m.consts.push(Const::Int32(3));
         let c_layout = m.consts.push_array(vec![c_k_named, c_v_seven]);
-        let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout));
-        let sub_arr = m.consts.push_array(vec![
+        let sub_members = m.consts.push_array(vec![
             c_k_bridged,
             c_v_own_title,
             c_k_named,
@@ -769,9 +771,8 @@ mod tests {
             c_k_unsh,
             c_v_ninety_nine,
             c_ns_sub,
-            c_layout_ref,
+            c_layout,
         ]);
-        let sub_members = m.consts.push(Const::LiteralBufferRef(sub_arr));
 
         let (_, b_main) = add_js_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
         let s_view_pu = m.sym.intern("ViewPU");
@@ -849,7 +850,7 @@ mod tests {
         let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
         let reactive = build_ohos_reactive_index(&m, &links);
 
-        // `BaseView` retains its own `ReactiveAccessorBridge` despite the `Accessor(0)` slot.
+        // `BaseView` retains its own `ReactiveAccessorBridge` despite the `AccessorPlaceholder` slot.
         assert!(reactive.bridge_on(base_cls_site, s_bridged).is_some());
         assert!(!reactive.has_own_non_bridge_inst_member(base_cls_site, s_bridged));
         assert!(reactive.is_reactive_view_setter_free_prop(s_backing));
@@ -1078,7 +1079,7 @@ mod tests {
         //    overwrites `dataShadowed` in the SAME buffer with `Const::Int32(7)`.
         // 2) Declares reactive-bridge-shaped `getter` on `methodShadowed`, then overwrites
         //    `methodShadowed` in the SAME buffer with a plain method `f_plain_override`.
-        // 3) Declares `(Const::LitNull(0), Const::Int32(42))` which resolves via
+        // 3) Declares `(Const::Null, Const::Int32(42))` which resolves via
         //    `erek_ir::query::resolve_const_prop_key` to `"null"` and shadows `BaseView`'s getter.
         let (ctor_sub, b_csub) = add_js_fn(&mut m, cid, "SubView", FunctionKind::Constructor, 3);
         let p_csub_fn = m.functions[ctor_sub.index()].params[0];
@@ -1126,7 +1127,7 @@ mod tests {
             func: f_plain_override,
             kind: LitMethodKind::Method,
         });
-        let c_k_lit_null = m.consts.push(Const::LitNull(0));
+        let c_k_lit_null = m.consts.push(Const::Null);
         let c_v_forty_two = m.consts.push(Const::Int32(42));
         let c_ns_sub = m.consts.push(Const::Int32(6));
 
@@ -1220,7 +1221,7 @@ mod tests {
         // `SubView` must expose zero stale `AttachedClassAccessor`s or `ReactiveAccessorBridge`s
         // for the overwritten properties, retain `own_non_bridge_inst_members` shadowing markers
         // so `BaseView`'s bridges do not leak through `bridge_for(sub_cls_site, ...)`, and
-        // resolve `Const::LitNull(0)` to `"null"`.
+        // resolve `Const::Null` to `"null"`.
         assert!(
             reactive.accessors_of_class(sub_cls_site).is_empty(),
             "overwritten inline getters/setters must not emit stale AttachedClassAccessors"
@@ -1259,7 +1260,7 @@ mod tests {
                 .query(v_sub_null, load_null_iid)
                 .sites
                 .contains(site_null_obj),
-            "Const::LitNull(0) own instance data member must shadow BaseView `null` getter in PTA"
+            "Const::Null own instance data member must shadow BaseView `null` getter in PTA"
         );
     }
 
@@ -1288,15 +1289,15 @@ mod tests {
         let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
         let c_aff1 = m.consts.push(Const::MethodAffiliate(1));
         let c_seven = m.consts.push(Const::Int32(7));
-        let c_accessor_placeholder = m.consts.push(Const::Accessor(0));
+        let c_accessor_placeholder = m.consts.push(Const::AccessorPlaceholder);
 
         // 1. `StandaloneView extends ViewPU`:
         //    - `[String("1.5") -> bridge getter/setter, Number(1.5) -> Int32(7)]`
         //      (`Opaque` invalidates `"1.5"`'s earlier inline getter/setter and bridge)
         //    - `[String("kept") -> bridge getter/setter, Int32(88888) -> Int32(7)]`
         //      (`UninternedScalar` does NOT invalidate `"kept"`'s bridge)
-        //    - `[String("withAccessorPlaceholder") -> bridge getter, Accessor(0)]`
-        //      (`Accessor(0)` placeholder does NOT clear the preceding getter/bridge)
+        //    - `[String("withAccessorPlaceholder") -> bridge getter, AccessorPlaceholder]`
+        //      (`AccessorPlaceholder` does NOT clear the preceding getter/bridge)
         let (ctor_standalone, b_cst) =
             add_js_fn(&mut m, cid, "StandaloneView", FunctionKind::Constructor, 3);
         emit_void(&mut m, b_cst, Op::Return { value: None });
@@ -1601,12 +1602,12 @@ mod tests {
                 })
         );
 
-        // `[Getter, Accessor(0)]` order must preserve the preceding getter and its bridge.
+        // `[Getter, AccessorPlaceholder]` order must preserve the preceding getter and its bridge.
         assert!(
             reactive
                 .bridge_for(standalone_cls_site, s_placeholder)
                 .is_some(),
-            "Const::Accessor(0) placeholder must not wipe out preceding inline getter/bridge"
+            "Const::AccessorPlaceholder must not wipe out preceding inline getter/bridge"
         );
         assert!(
             reactive

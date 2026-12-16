@@ -276,9 +276,7 @@ impl<'m> TaintProblem<'m> {
                     ConstView::Undefined
                         | ConstView::Hole
                         | ConstView::Null
-                        | ConstView::LitNull(_)
                         | ConstView::Bool(_)
-                        | ConstView::Int8(_)
                         | ConstView::Int32(_)
                         | ConstView::Int64(_)
                         | ConstView::UInt64(_)
@@ -605,9 +603,7 @@ impl<'m> TaintProblem<'m> {
                     ConstView::Undefined
                         | ConstView::Hole
                         | ConstView::Null
-                        | ConstView::LitNull(_)
                         | ConstView::Bool(_)
-                        | ConstView::Int8(_)
                         | ConstView::Int32(_)
                         | ConstView::Int64(_)
                         | ConstView::UInt64(_)

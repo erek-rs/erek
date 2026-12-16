@@ -41,7 +41,6 @@ pub struct Suppression {
 #[must_use]
 pub(crate) fn const_u32_index(c: ConstView<'_>) -> Option<u32> {
     match c {
-        ConstView::Int8(n) => Some(u32::from(n)),
         ConstView::Int32(n) if (n as i32) >= 0 => Some(n),
         ConstView::Number(bits) => {
             let n = f64::from_bits(bits);

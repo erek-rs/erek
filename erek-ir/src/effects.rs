@@ -201,25 +201,21 @@ fn proven_prim(module: &Module, v: ValueId) -> Option<PrimKind> {
     }
     match proven_const(module, v)? {
         ConstView::Undefined => Some(PrimKind::Dyn(DynPrim::Undefined)),
-        ConstView::Null | ConstView::LitNull(_) => Some(PrimKind::Dyn(DynPrim::Null)),
+        ConstView::Null => Some(PrimKind::Dyn(DynPrim::Null)),
         ConstView::Bool(_) => Some(PrimKind::Dyn(DynPrim::Bool)),
         ConstView::Number(_) => Some(PrimKind::Dyn(DynPrim::Number)),
         ConstView::Float32(_) => Some(PrimKind::Static(StaticTy::F32)),
-        ConstView::Int8(_) => Some(PrimKind::Static(StaticTy::U8)),
         ConstView::Int32(_) => Some(PrimKind::Static(StaticTy::I32)),
         ConstView::String(_) => Some(PrimKind::Dyn(DynPrim::String)),
         ConstView::BigInt(_) => Some(PrimKind::Dyn(DynPrim::BigInt)),
         ConstView::Int64(_) => Some(PrimKind::Static(StaticTy::I64)),
         ConstView::UInt64(_) => Some(PrimKind::Static(StaticTy::U64)),
         ConstView::Hole
-        | ConstView::Accessor(_)
+        | ConstView::AccessorPlaceholder
         | ConstView::MethodAffiliate(_)
-        | ConstView::BuiltinTypeIndex(_)
-        | ConstView::EtsImplements(_)
         | ConstView::ArrayLiteral(_)
         | ConstView::TypedArrayLiteral { .. }
         | ConstView::ObjectLiteral(_)
-        | ConstView::LiteralBufferRef(_)
         | ConstView::MethodRef { .. } => None,
     }
 }
@@ -261,7 +257,6 @@ const fn signed_static_int_min(s: StaticTy) -> Option<i128> {
 
 fn static_int_const_val(module: &Module, v: ValueId, ty: StaticTy) -> Option<i128> {
     let raw: i128 = match proven_const(module, v)? {
-        ConstView::Int8(n) => i128::from(n),
         ConstView::Int32(n) => i128::from(n as i32),
         ConstView::Int64(n) => i128::from(n),
         ConstView::UInt64(n) => i128::from(n),

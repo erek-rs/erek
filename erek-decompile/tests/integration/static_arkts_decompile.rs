@@ -5677,11 +5677,11 @@ fn static_arkts_lossless_integer_float32_float64_and_boolean_const_recovery() {
     );
 
     // Exact `Const::Int32(4)` (not `Int64`), `Const::Float32(1.5f)`, `Const::Number(2.5)`,
-    // `Const::Int8(1)` on `U1`, and `Const::Int32(65)` on `U16`:
+    // `Const::Int32(1)` on `U1`, and `Const::Int32(65)` on `U16`:
     let cid_i32_4 = m.consts.intern(Const::Int32(4));
     let cid_f32_1_5 = m.consts.intern(Const::Float32(1.5_f32.to_bits()));
     let cid_f64_2_5 = m.consts.intern(Const::Number(2.5_f64.to_bits()));
-    let cid_u1_1 = m.consts.intern(Const::Int8(1));
+    let cid_u1_1 = m.consts.intern(Const::Int32(1));
     let cid_ch_65 = m.consts.intern(Const::Int32(65));
 
     add_field(
@@ -5761,7 +5761,7 @@ fn static_arkts_lossless_integer_float32_float64_and_boolean_const_recovery() {
     {
         let b = add_block(&mut m, fn_test);
         let c_i8 = {
-            let cid = m.consts.intern(Const::Int8(7));
+            let cid = m.consts.intern(Const::Int32(7));
             push_val(&mut m, b, Ty::Static(StaticTy::I32), Op::LoadConst(cid))
         };
         let c_neg4 = {
@@ -8064,8 +8064,8 @@ fn static_arkts_bool_array_narrowing_single_field_value_anno_and_enum_anno_value
 
         // `b_else`: `LoadElem` (`StaticElemTy::I8`) from `Op::AllocArray` (`TypedArrayTag::U1`)
         // passed to `Boolean.<ctor>(this, u1)` must also NOT emit `!= 0`.
-        let c_true = m.consts.intern(Const::Int8(1));
-        let c_false = m.consts.intern(Const::Int8(0));
+        let c_true = m.consts.intern(Const::Int32(1));
+        let c_false = m.consts.intern(Const::Int32(0));
         let c_u1_arr = m.consts.intern(Const::TypedArrayLiteral {
             tag: TypedArrayTag::U1,
             items: vec![c_true, c_false],
@@ -8465,6 +8465,163 @@ fn static_arkts_checkcast_object_vs_nullcheck_string_fixed_array_u8_and_supertyp
     assert!(
         dec.text.contains("status != 0"),
         "ambiguous `status` (`boolean` vs `int` across classes) on `Object` must keep `!= 0`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_annotation_nullptr_and_enum_array_null_rendering() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str_arr = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_base_enum = add_class(
+        &mut m,
+        "Lstd/core/BaseEnum;",
+        "BaseEnum",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    // `enum MyEnum { A = 0, B = 1 }`
+    let cls_enum = add_class(
+        &mut m,
+        "LMyEnum;",
+        "MyEnum",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_enum.index()].super_class = Some(cls_base_enum);
+    for variant in ["A", "B"] {
+        add_field(
+            &mut m,
+            cls_enum,
+            variant,
+            Ty::Static(StaticTy::Reference(cls_enum)),
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+            None,
+        );
+    }
+    let cls_enum_arr = add_class(
+        &mut m,
+        "[LMyEnum;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let cls_null_anno = add_class(
+        &mut m,
+        "LNullMeta;",
+        "NullMeta",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION,
+    );
+    let c_zero = m.consts.intern(Const::Int32(0));
+    let c_null = m.consts.intern(Const::Null);
+    let c_undef = m.consts.intern(Const::Undefined);
+    let c_null_arr = m.consts.intern(Const::ArrayLiteral(vec![c_null]));
+    let c_enum_and_null = m.consts.intern(Const::ArrayLiteral(vec![c_zero, c_null]));
+
+    add_field(
+        &mut m,
+        cls_null_anno,
+        "label",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    add_field(
+        &mut m,
+        cls_null_anno,
+        "voidSlot",
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    add_field(
+        &mut m,
+        cls_null_anno,
+        "tags",
+        Ty::Static(StaticTy::Reference(cls_str_arr)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    add_field(
+        &mut m,
+        cls_null_anno,
+        "choices",
+        Ty::Static(StaticTy::Reference(cls_enum_arr)),
+        Modifiers::PUBLIC,
+        Some(c_enum_and_null),
+    );
+
+    let sym_label = m.sym.intern("label");
+    let sym_void = m.sym.intern("voidSlot");
+    let sym_tags = m.sym.intern("tags");
+    let sym_choices = m.sym.intern("choices");
+
+    let cls_holder = add_class(
+        &mut m,
+        "LHolder;",
+        "Holder",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_holder.index()].super_class = Some(cls_obj);
+    m.classes[cls_holder.index()].annotations.push(Annotation {
+        class: cls_null_anno,
+        elements: vec![
+            (sym_label, AnnValue::Const(c_null)),
+            (sym_void, AnnValue::Const(c_undef)),
+            (sym_tags, AnnValue::Const(c_null_arr)),
+            (sym_choices, AnnValue::Const(c_enum_and_null)),
+        ],
+    });
+    add_field(
+        &mut m,
+        cls_holder,
+        "items",
+        Ty::Static(StaticTy::Reference(cls_enum_arr)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(c_enum_and_null),
+    );
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains(
+            "@NullMeta({ label: null, voidSlot: undefined, tags: [null], choices: [MyEnum.A, null] })"
+        ),
+        "annotation scalar/array Const::Null must render `null`, Const::Undefined `undefined`, and enum+null `[MyEnum.A, null]`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("choices: FixedArray<MyEnum> = [MyEnum.A, null]")
+            && dec
+                .text
+                .contains("static items: FixedArray<MyEnum> = [MyEnum.A, null];"),
+        "static enum array initializers with `[EnumMember, Const::Null]` must render `[MyEnum.A, null]`:\n{}",
         dec.text
     );
 }

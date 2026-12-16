@@ -18,8 +18,8 @@
 //! - **Complete transitive closure / lexical-environment scan**: nested
 //!   functions referenced via `Op::for_each_func_id`, `Op::AllocClosure`,
 //!   `Op::DefineMethod`, and transitive `ConstPool` literal shapes
-//!   (`ArrayLiteral` / `TypedArrayLiteral` / `ObjectLiteral` /
-//!   `LiteralBufferRef` → `Const::MethodRef`) are inspected iteratively with
+//!   (`ArrayLiteral` / `TypedArrayLiteral` / `ObjectLiteral` →
+//!   `Const::MethodRef`) are inspected iteratively with
 //!   cycle guards so no lexical-environment capture is missed.
 //! - **Inline-cache (`ic8` / `u16`) & instruction budgets**: callers stay
 //!   within valid 8-bit (`< 0xFF` `IC_SLOT_INVALID`) and 16-bit (`<= 0xFFFE`)
@@ -527,7 +527,7 @@ fn resolve_closure_operand_func(module: &Module, start: ValueId) -> Option<FuncI
 }
 
 /// Append every [`Const::MethodRef`] [`FuncId`] reachable from `root_cid`
-/// (`ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`, `LiteralBufferRef`)
+/// (`ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`)
 /// into `out_funcs`, memoizing composite `ConstPool` literal DAGs across the
 /// module via [`ConstMethodIndex`] (`#103`, `#148`).
 ///

@@ -297,9 +297,9 @@ fn literal_value_rare_kinds() {
         ]],
     );
     let (mut m, shape) = lifted_array_shape(&file);
-    let c7 = m.consts.intern(Const::Int8(7));
+    let c7 = m.consts.intern(Const::Int32(7));
     let c25 = m.consts.intern(Const::float32(2.5));
-    let c4 = m.consts.intern(Const::BuiltinTypeIndex(4));
+    let c4 = m.consts.intern(Const::Int32(4));
     let cag = m.consts.intern(Const::method_ref_with_kind(
         erek_ir::FuncId::new(0),
         LitMethodKind::AsyncGeneratorMethod,
@@ -311,7 +311,23 @@ fn literal_value_rare_kinds() {
     assert_eq!(
         m.consts.get(shape),
         Some(erek_ir::ConstView::ArrayLiteral(&[c7, c25, c4, cag, cget])),
-        "every literal value kind becomes a lossless typed Const (`R3-H9`)"
+        "rare literal tags normalize to purified semantic Const variants (`#148`)"
+    );
+    let lifted_abc =
+        erek_abc_ir::lift_lossless(&file, &erek_abc_ir::LiftOptions::default()).expect("lossless");
+    let lowered = erek_abc_ir::lower_lossless(
+        &lifted_abc,
+        file.version,
+        erek_abc_ir::LowerOptions::default(),
+    )
+    .expect("lower_lossless");
+    assert_eq!(
+        lowered.literal_arrays[0].values[0],
+        LiteralValue::Integer8(7)
+    );
+    assert_eq!(
+        lowered.literal_arrays[0].values[2],
+        LiteralValue::BuiltinTypeIndex(4)
     );
 }
 
@@ -397,15 +413,15 @@ fn typed_array_payloads_preserve_exact_typed_array_tags() {
         intern_ta(
             &mut m,
             TypedArrayTag::U8,
-            vec![Const::Int8(0), Const::Int8(255)],
+            vec![Const::Int32(0), Const::Int32(255)],
         ),
         intern_ta(
             &mut m,
             TypedArrayTag::I8,
             vec![
-                Const::Int8(i8::MIN as u8),
-                Const::Int8(-1i8 as u8),
-                Const::Int8(i8::MAX as u8),
+                Const::Int32(i32::from(i8::MIN) as u32),
+                Const::Int32((-1_i32) as u32),
+                Const::Int32(i32::from(i8::MAX) as u32),
             ],
         ),
         intern_ta(
@@ -486,7 +502,7 @@ fn typed_array_payloads_preserve_exact_typed_array_tags() {
 }
 
 #[test]
-fn literal_buffer_index_wraps_in_literal_buffer_ref() {
+fn literal_buffer_index_resolves_directly_to_pooled_target_const() {
     let inner = vec![LiteralValue::Integer(9)];
     let outer = vec![LiteralValue::LiteralBufferIndex(LiteralArrayIdx(1))];
     let file = literal_consumer_file(
@@ -499,10 +515,26 @@ fn literal_buffer_index_wraps_in_literal_buffer_ref() {
     let (mut m, shape) = lifted_array_shape(&file);
     let c9 = m.consts.intern(Const::Int32(9));
     let inner_cid = m.consts.intern(Const::ArrayLiteral(vec![c9]));
-    let buf_ref_cid = m.consts.intern(Const::LiteralBufferRef(inner_cid));
     assert_eq!(
         m.consts.get(shape),
-        Some(erek_ir::ConstView::ArrayLiteral(&[buf_ref_cid]))
+        Some(erek_ir::ConstView::ArrayLiteral(&[inner_cid]))
+    );
+
+    let lifted_abc =
+        erek_abc_ir::lift_lossless(&file, &erek_abc_ir::LiftOptions::default()).expect("lossless");
+    let lowered = erek_abc_ir::lower_lossless(
+        &lifted_abc,
+        file.version,
+        erek_abc_ir::LowerOptions::default(),
+    )
+    .expect("lower_lossless");
+    let has_buf_idx = lowered
+        .literal_arrays
+        .iter()
+        .any(|la| matches!(la.values.as_slice(), [LiteralValue::LiteralBufferIndex(_)]));
+    assert!(
+        has_buf_idx,
+        "lossless lowering must preserve LiteralBufferIndex edge on the wire"
     );
 }
 

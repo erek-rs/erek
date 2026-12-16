@@ -725,11 +725,40 @@ pub(crate) fn lift_static_file_impl(
     options: &LiftOptions,
     force_parallel: bool,
 ) -> Result<Module, LiftError> {
+    lift_static_core(file, options, force_parallel, false).map(|lf| lf.module)
+}
+
+pub(crate) fn lift_static_lossless_impl(
+    file: &File,
+    options: &LiftOptions,
+    force_parallel: bool,
+) -> Result<crate::fidelity::LiftedAbc, LiftError> {
+    let lf = lift_static_core(file, options, force_parallel, true)?;
+    let fidelity = crate::fidelity::AbcFidelity::capture(
+        file,
+        &lf.module,
+        &lf.sid_to_sym,
+        &lf.class_to_id,
+        &lf.field_ids,
+        lf.raw_occurrences,
+    );
+    Ok(crate::fidelity::LiftedAbc {
+        module: lf.module,
+        fidelity,
+    })
+}
+
+fn lift_static_core<'f>(
+    file: &'f File,
+    options: &LiftOptions,
+    force_parallel: bool,
+    record_fidelity: bool,
+) -> Result<Lifter<'f>, LiftError> {
     if file.dialect() != Some(erek_abc::Dialect::Static) {
         return Err(LiftError::ExpectedStaticFile);
     }
 
-    let mut lf = Lifter::new(file);
+    let mut lf = Lifter::new_with_fidelity(file, record_fidelity);
     debug_assert_eq!(lf.module.dialect, Dialect::StaticArkTS);
 
     let total_file_classes = file.classes.len();
@@ -1284,6 +1313,7 @@ pub(crate) fn lift_static_file_impl(
                             Some(body) => lift_static_method_body(
                                 &mut backend,
                                 class_id,
+                                func_id,
                                 method,
                                 body,
                                 &mut fd,
@@ -1331,7 +1361,7 @@ pub(crate) fn lift_static_file_impl(
         lf.module.values.shrink_to_fit();
     }
 
-    Ok(lf.module)
+    Ok(lf)
 }
 
 /// Completed per-method fragment produced by a Rayon worker during static Pass 2b.
@@ -1339,6 +1369,7 @@ pub(super) struct StaticMethodFragment {
     pub(super) fd: FunctionData,
     pub(super) arenas: LocalArenas,
     pub(super) const_events: Vec<StaticConstEvent>,
+    pub(super) raw_occurrences: Vec<crate::fidelity::RawLitOccurrence>,
     pub(super) debug_source_code_sid: Option<StringId>,
     pub(super) local_const_overflow: bool,
 }
@@ -1361,6 +1392,7 @@ pub(super) fn finalize_static_worker_fragment(
         fd,
         arenas: backend.arenas,
         const_events: backend.const_events,
+        raw_occurrences: backend.raw_occurrences,
         debug_source_code_sid: backend.debug_source_code_sid,
         local_const_overflow: backend.local_const_overflow,
     })
@@ -1542,6 +1574,7 @@ fn lift_static_methods_parallel<'f>(
         let base_sid_to_sym = &lf.sid_to_sym;
         let base_lit_cache = &lf.lit_cache;
         let total_method_count = lf.method_names.len();
+        let record_fidelity = lf.record_fidelity;
 
         jobs.into_par_iter()
             .map(|(job_idx, class_id, method, mut fd)| {
@@ -1558,14 +1591,20 @@ fn lift_static_methods_parallel<'f>(
                     &lit_valid_cache,
                     total_method_count,
                     insn_hint,
+                    record_fidelity,
                 );
                 let res = if fd.is_bodyless() {
                     populate_bodyless_params(&mut backend, class_id, method, &mut fd)
                 } else {
                     match method.body.as_ref() {
-                        Some(body) => {
-                            lift_static_method_body(&mut backend, class_id, method, body, &mut fd)
-                        }
+                        Some(body) => lift_static_method_body(
+                            &mut backend,
+                            class_id,
+                            FuncId::new(job_idx as u32),
+                            method,
+                            body,
+                            &mut fd,
+                        ),
                         None => Err(LiftError::NoBody),
                     }
                 };
@@ -1666,6 +1705,18 @@ fn lift_static_methods_parallel<'f>(
         }
         for val in &mut frag.arenas.values {
             val.remap_ids(&mut remapper);
+        }
+
+        if lf.record_fidelity && !frag.raw_occurrences.is_empty() {
+            lf.raw_occurrences.reserve(frag.raw_occurrences.len());
+            for occ in frag.raw_occurrences {
+                lf.raw_occurrences.push(crate::fidelity::RawLitOccurrence {
+                    func: occ.func,
+                    inst: remapper.remap_inst(occ.inst),
+                    op_kind: occ.op_kind,
+                    orig_idx: occ.orig_idx,
+                });
+            }
         }
 
         if let Some(sid) = frag.debug_source_code_sid

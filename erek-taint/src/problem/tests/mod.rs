@@ -3460,8 +3460,7 @@ fn explicit_ssa_deep_new_lex_env_overflow_and_pop_propagates_conservatively() {
 }
 
 #[test]
-fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_and_object_literals()
-{
+fn canonical_class_member_projection_handles_sendable_object_literals_and_deep_nested_composites() {
     use crate::problem::indexes::collect_class_static_method_sites;
     use crate::problem::liveness::{build_proxy_bridge_prop_index, collect_proxy_bridge_seeds};
     use crate::reactive::ReactiveTaintIndex;
@@ -3522,12 +3521,19 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
         m.blocks[bid.index()].insts.push(iid);
         (iid, rv.unwrap_or(ValueId::new(0)))
     };
-    let wrap_lit_refs = |m: &mut Module, mut cur: ConstId, hops: usize| -> ConstId {
-        for _ in 0..hops {
-            cur = m.consts.push(Const::LiteralBufferRef(cur));
-        }
-        cur
-    };
+    let wrap_nested_composites =
+        |m: &mut Module, key: ConstId, mut cur: ConstId, hops: usize| -> ConstId {
+            for i in 0..hops {
+                if i % 2 == 0 {
+                    cur = m.consts.push(Const::ArrayLiteral(vec![cur]));
+                } else {
+                    cur = m
+                        .consts
+                        .push(Const::ObjectLiteral(vec![ObjectEntry::new(key, cur)]));
+                }
+            }
+            cur
+        };
 
     // 1. Sendable class functions (1 instance bridge method, 1 `toJSON`, 1 static method, 1 nested closure).
     let (send_ctor, b_sc) = add_fn(&mut m, "SendableCtor", FunctionKind::Constructor, 3);
@@ -3681,7 +3687,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
 
     // Sendable buffer: 3 non-static methods (`onSendableMsg`, `toJSON`, `unlistedSendable`) +
     // 1 static method (`sendableStatic`) with `nonStaticNum = 3`, `member_attrs = []`,
-    // a trailing sendable field-layout `LiteralBufferRef`, and 40 outer `LiteralBufferRef` hops!
+    // and a trailing sendable field-layout `ArrayLiteral`!
     let k_send_msg = intern_str(&mut m, "onSendableMsg");
     let v_send_msg = m.consts.push(Const::method_ref(send_inst_m));
     let c_aff = m.consts.push(Const::MethodAffiliate(1));
@@ -3694,8 +3700,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     let v_send_stat = m.consts.push(Const::method_ref(send_static_m));
     let c_non_static_3 = m.consts.push(Const::Int32(3));
     let field_layout_arr = m.consts.push_array(Vec::new());
-    let field_layout_ref = m.consts.push(Const::LiteralBufferRef(field_layout_arr));
-    let send_raw_arr = m.consts.push_array(vec![
+    let send_members = m.consts.push_array(vec![
         k_send_msg,
         v_send_msg,
         c_aff,
@@ -3709,16 +3714,15 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
         v_send_stat,
         c_aff0,
         c_non_static_3,
-        field_layout_ref,
+        field_layout_arr,
     ]);
-    let send_members_40 = wrap_lit_refs(&mut m, send_raw_arr, 40);
     let (send_cls_iid, v_send_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineSendableClass(Box::new(DefineClassData {
             ctor: send_ctor,
             heritage: None,
-            members: send_members_40,
+            members: send_members,
             member_attrs: Vec::new(),
             count: 0,
         })),
@@ -3736,7 +3740,8 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
         true,
     );
 
-    // ObjectLiteral buffer wrapped in 40 `LiteralBufferRef` hops (> 16 reactive cap and > 32 escape cap).
+    // ObjectLiteral class buffer with a 40-hop nested `ArrayLiteral`/`ObjectLiteral` data member
+    // carrying `Const::AccessorPlaceholder`.
     let k_state = intern_str(&mut m, "stateVal");
     let v_og = m.consts.push(Const::MethodRef {
         func: obj_getter,
@@ -3751,7 +3756,10 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     let v_obj_tj = m.consts.push(Const::method_ref(obj_to_json));
     let k_obj_stat = intern_str(&mut m, "objStatic");
     let v_obj_stat = m.consts.push(Const::method_ref(obj_static_m));
-    let obj_raw = m.consts.push(Const::ObjectLiteral(vec![
+    let k_nested_meta = intern_str(&mut m, "nestedMeta");
+    let c_acc_ph = m.consts.push(Const::AccessorPlaceholder);
+    let v_nested_40 = wrap_nested_composites(&mut m, k_nested_meta, c_acc_ph, 40);
+    let obj_members = m.consts.push(Const::ObjectLiteral(vec![
         ObjectEntry {
             key: k_state,
             value: v_og,
@@ -3772,15 +3780,18 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
             key: k_obj_stat,
             value: v_obj_stat,
         },
+        ObjectEntry {
+            key: k_nested_meta,
+            value: v_nested_40,
+        },
     ]));
-    let obj_members_40 = wrap_lit_refs(&mut m, obj_raw, 40);
     let (obj_cls_iid, v_obj_cls) = push_op(
         &mut m,
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
             ctor: obj_ctor,
             heritage: None,
-            members: obj_members_40,
+            members: obj_members,
             member_attrs: vec![
                 MemberAttrs {
                     is_static: false,
@@ -3800,6 +3811,10 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
                 },
                 MemberAttrs {
                     is_static: true,
+                    kind: FunctionKind::Function,
+                },
+                MemberAttrs {
+                    is_static: false,
                     kind: FunctionKind::Function,
                 },
             ],
@@ -3882,7 +3897,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     assert_eq!(
         static_sites.get(&send_static_m).map(Vec::as_slice),
         Some(&[send_cls_iid][..]),
-        "DefineSendableClass 40-hop LiteralBufferRef + trailing layout + nonStaticNum fallback must discover static method"
+        "DefineSendableClass trailing layout + nonStaticNum fallback must discover static method"
     );
     assert!(
         !static_sites.contains_key(&send_inst_m) && !static_sites.contains_key(&send_to_json),
@@ -3891,7 +3906,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     assert_eq!(
         static_sites.get(&obj_static_m).map(Vec::as_slice),
         Some(&[obj_cls_iid][..]),
-        "ObjectLiteral 40-hop LiteralBufferRef class must discover static method"
+        "ObjectLiteral class must discover static method"
     );
     assert!(!static_sites.contains_key(&obj_inst_m));
 
@@ -3910,11 +3925,11 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     );
     assert!(
         !prob.is_non_escaping_json_stringify(&[v_send_inst], Some(send_new_iid)),
-        "40-hop LiteralBufferRef DefineSendableClass `toJSON` must be flagged as a toJSON hazard"
+        "DefineSendableClass `toJSON` must be flagged as a toJSON hazard"
     );
     assert!(
         !prob.is_non_escaping_json_stringify(&[v_obj_inst], Some(obj_new_iid)),
-        "40-hop LiteralBufferRef ObjectLiteral `toJSON` must be flagged as a toJSON hazard"
+        "ObjectLiteral `toJSON` must be flagged as a toJSON hazard"
     );
     assert!(
         prob.is_non_escaping_json_stringify(&[v_decoy_inst], Some(decoy_new_iid)),
@@ -3949,7 +3964,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
             (send_inst_m, vec![p_send_msg]),
             (obj_inst_m, vec![p_obj_msg]),
         ],
-        "proxy bridge seed discovery must unwrap 40-hop LiteralBufferRef Sendable & Mov-peeled ObjectLiteral classes while filtering unlisted methods"
+        "proxy bridge seed discovery must handle Sendable & Mov-peeled ObjectLiteral classes while filtering unlisted methods"
     );
 
     // Check 4: `ReactiveTaintIndex::init_class_bridges` (`reactive.rs`)
@@ -3965,7 +3980,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     assert_eq!(
         r_idx.func_class_sites[send_nested_cb.index()],
         Some(send_cls_iid),
-        "nested closure inside 40-hop LiteralBufferRef DefineSendableClass method must inherit class site"
+        "nested closure inside DefineSendableClass method must inherit class site"
     );
     assert_eq!(
         r_idx.func_class_sites[obj_inst_m.index()],
@@ -3974,7 +3989,7 @@ fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_a
     assert_eq!(
         r_idx.func_class_sites[obj_nested_cb.index()],
         Some(obj_cls_iid),
-        "nested closure inside 40-hop LiteralBufferRef ObjectLiteral class method must inherit class site"
+        "nested closure inside ObjectLiteral class method must inherit class site"
     );
     let state_sym = m.sym.intern("stateVal");
     assert_eq!(

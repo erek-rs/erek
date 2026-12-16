@@ -12,7 +12,7 @@ use std::collections::HashSet;
 #[cfg(test)]
 use std::sync::Arc;
 
-use erek_ir::consts::{Const, ConstMethodIndex, ConstView, ObjectEntry};
+use erek_ir::consts::{Const, ConstMethodIndex, ConstView, ObjectEntry, TypedArrayTag};
 use erek_ir::module::Module;
 use erek_ir::{ConstId, FuncId, Sym};
 
@@ -33,16 +33,24 @@ pub fn sym_str(module: &Module, sym: Sym) -> String {
 pub fn lit_of(module: &Module, id: ConstId) -> Option<Lit> {
     let mut active = HashSet::new();
     active.insert(id);
-    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, false)
+    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, false, false)
 }
 
 /// Convert a pooled constant to a lossless `Dialect::StaticArkTS` [`Lit`]
-/// (`Const::Int8` / `Const::Int32` -> [`Lit::Int64`], and raw Panda
-/// `Const::Null` -> [`Lit::Undefined`]).
+/// (`Const::Int32` -> [`Lit::Int64`], top-level `Const::Null` ->
+/// [`Lit::Undefined`], and composite child `Const::Null` -> [`Lit::Null`]).
 pub fn lit_of_static(module: &Module, id: ConstId) -> Option<Lit> {
     let mut active = HashSet::new();
     active.insert(id);
-    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, true)
+    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, true, false)
+}
+
+/// Convert a pooled constant occurring inside a composite literal in
+/// `Dialect::StaticArkTS` (`Const::Null` -> [`Lit::Null`]).
+pub(crate) fn lit_of_static_child(module: &Module, id: ConstId) -> Option<Lit> {
+    let mut active = HashSet::new();
+    active.insert(id);
+    const_to_lit_with_active(module, module.consts.get(id)?, &mut active, true, true)
 }
 
 /// Convert a [`Sym`] to its lossless [`Lit`] (`Lit::String` for valid UTF-8,
@@ -61,7 +69,7 @@ pub fn lit_of_sym(module: &Module, sym: Sym) -> Lit {
 /// to a [`Lit`] tree iteratively with an active-ancestor cycle guard.
 pub fn const_to_lit(module: &Module, c: &Const) -> Option<Lit> {
     let mut active = HashSet::new();
-    const_to_lit_with_active(module, c.as_view(), &mut active, false)
+    const_to_lit_with_active(module, c.as_view(), &mut active, false, false)
 }
 
 enum ConstBuildFrame<'a> {
@@ -78,33 +86,26 @@ enum ConstBuildFrame<'a> {
         pending_key: Option<Lit>,
         out: Vec<(Lit, Lit)>,
     },
-    Ref {
-        owner: Option<ConstId>,
-        target: ConstId,
-        resolved: bool,
-    },
 }
 
-fn scalar_const_to_lit(module: &Module, c: ConstView<'_>, static_dialect: bool) -> Option<Lit> {
+fn scalar_const_to_lit(
+    module: &Module,
+    c: ConstView<'_>,
+    static_dialect: bool,
+    in_composite: bool,
+) -> Option<Lit> {
     Some(match c {
         ConstView::Undefined => Lit::Undefined,
         ConstView::Hole => Lit::Hole,
+        ConstView::AccessorPlaceholder => Lit::AccessorPlaceholder,
         ConstView::Null => {
-            if static_dialect {
+            if static_dialect && !in_composite {
                 Lit::Undefined
             } else {
                 Lit::Null
             }
         }
-        ConstView::LitNull(_) => Lit::Null,
         ConstView::Bool(b) => Lit::Bool(b),
-        ConstView::Int8(n) => {
-            if static_dialect {
-                Lit::Int64(i64::from(n))
-            } else {
-                Lit::Number(f64::from(n).to_bits())
-            }
-        }
         ConstView::Int32(n) => {
             if static_dialect {
                 Lit::Int64(i64::from(n as i32))
@@ -116,13 +117,6 @@ fn scalar_const_to_lit(module: &Module, c: ConstView<'_>, static_dialect: bool) 
         ConstView::Number(bits) => Lit::Number(bits),
         ConstView::Int64(v) => Lit::Int64(v),
         ConstView::UInt64(v) => Lit::UInt64(v),
-        ConstView::Accessor(n) | ConstView::BuiltinTypeIndex(n) => {
-            if static_dialect {
-                Lit::Int64(i64::from(n))
-            } else {
-                Lit::Number(f64::from(n).to_bits())
-            }
-        }
         ConstView::MethodAffiliate(n) => {
             if static_dialect {
                 Lit::Int64(i64::from(n))
@@ -130,13 +124,12 @@ fn scalar_const_to_lit(module: &Module, c: ConstView<'_>, static_dialect: bool) 
                 Lit::Number(f64::from(n).to_bits())
             }
         }
-        ConstView::String(s) | ConstView::EtsImplements(s) => lit_of_sym(module, s),
+        ConstView::String(s) => lit_of_sym(module, s),
         ConstView::BigInt(s) => Lit::BigInt(sym_str(module, s)),
         ConstView::MethodRef { func, .. } => Lit::MethodRef(func),
         ConstView::ArrayLiteral(_)
         | ConstView::TypedArrayLiteral { .. }
-        | ConstView::ObjectLiteral(_)
-        | ConstView::LiteralBufferRef(_) => return None,
+        | ConstView::ObjectLiteral(_) => return None,
     })
 }
 
@@ -161,11 +154,6 @@ fn push_const_frame<'a>(
             pending_key: None,
             out: Vec::with_capacity(entries.len()),
         }),
-        ConstView::LiteralBufferRef(target) => frames.push(ConstBuildFrame::Ref {
-            owner,
-            target,
-            resolved: false,
-        }),
         _ => {}
     }
 }
@@ -184,8 +172,9 @@ fn const_to_lit_with_active<'a>(
     root: ConstView<'a>,
     active: &mut HashSet<ConstId>,
     static_dialect: bool,
+    root_in_composite: bool,
 ) -> Option<Lit> {
-    if let Some(lit) = scalar_const_to_lit(module, root, static_dialect) {
+    if let Some(lit) = scalar_const_to_lit(module, root, static_dialect, root_in_composite) {
         return Some(lit);
     }
     let mut expanded_nodes: usize = 1;
@@ -212,7 +201,7 @@ fn const_to_lit_with_active<'a>(
                         return None;
                     }
                     let child = module.consts.get(cid)?;
-                    if let Some(lit) = scalar_const_to_lit(module, child, static_dialect) {
+                    if let Some(lit) = scalar_const_to_lit(module, child, static_dialect, true) {
                         out.push(lit);
                     } else {
                         if !active.insert(cid) {
@@ -253,7 +242,7 @@ fn const_to_lit_with_active<'a>(
                     }
                     let vcid = entries[*idx - 1].value;
                     let vchild = module.consts.get(vcid)?;
-                    if let Some(vlit) = scalar_const_to_lit(module, vchild, static_dialect) {
+                    if let Some(vlit) = scalar_const_to_lit(module, vchild, static_dialect, true) {
                         out.push((k_lit, vlit));
                     } else {
                         *pending_key = Some(k_lit);
@@ -270,7 +259,7 @@ fn const_to_lit_with_active<'a>(
                     let kcid = entries[*idx].key;
                     *idx += 1;
                     let kchild = module.consts.get(kcid)?;
-                    if let Some(klit) = scalar_const_to_lit(module, kchild, static_dialect) {
+                    if let Some(klit) = scalar_const_to_lit(module, kchild, static_dialect, true) {
                         *pending_key = Some(klit);
                     } else {
                         if !active.insert(kcid) {
@@ -288,39 +277,6 @@ fn const_to_lit_with_active<'a>(
                         return Some(done);
                     }
                     completed = Some(done);
-                }
-            }
-            ConstBuildFrame::Ref {
-                owner,
-                target,
-                resolved,
-            } => {
-                if *resolved {
-                    if let Some(id) = *owner {
-                        active.remove(&id);
-                    }
-                    let done = completed.take()?;
-                    frames.pop();
-                    if frames.is_empty() {
-                        return Some(done);
-                    }
-                    completed = Some(done);
-                } else {
-                    *resolved = true;
-                    expanded_nodes += 1;
-                    if expanded_nodes > MAX_LIT_NODES {
-                        return None;
-                    }
-                    let tcid = *target;
-                    let child = module.consts.get(tcid)?;
-                    if let Some(lit) = scalar_const_to_lit(module, child, static_dialect) {
-                        completed = Some(lit);
-                    } else {
-                        if !active.insert(tcid) {
-                            return None;
-                        }
-                        push_const_frame(child, Some(tcid), &mut frames);
-                    }
                 }
             }
         }
@@ -735,60 +691,120 @@ pub fn render_static_float64(bits: u64) -> String {
     s
 }
 
-/// Render a pooled [`ConstId`] directly as an ArkTS 1.2 constant expression
-/// string (preserving `Const::Float32` `1.5f` / `Float.*` literals as well as
-/// nested array/object literal elements iteratively).
+/// Render a pooled [`ConstId`] directly as a top-level ArkTS 1.2 constant
+/// expression string (preserving `Const::Float32` `1.5f` / `Float.*` literals
+/// as well as nested array/object literal elements iteratively, with top-level
+/// scalar `Const::Null` rendered as `"undefined"`).
 pub(crate) fn render_const_static(module: &Module, id: ConstId) -> Option<String> {
-    if let Some(ConstView::Float32(bits)) = module.consts.get(id) {
-        return Some(render_static_float32(bits));
-    }
-    if let Some(ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. }) =
-        module.consts.get(id)
-    {
-        enum Task<'a> {
-            Cid(ConstId),
-            EndArr(usize),
-            Slice(&'a [ConstId]),
+    render_const_static_impl(module, id, false)
+}
+
+/// Render a pooled [`ConstId`] occurring inside a composite literal or static
+/// annotation element as an ArkTS 1.2 constant expression string (`Const::Null`
+/// renders as `"null"`, while `Const::Undefined` renders as `"undefined"`).
+pub(crate) fn render_const_static_child(module: &Module, id: ConstId) -> Option<String> {
+    render_const_static_impl(module, id, true)
+}
+
+fn render_const_static_impl(module: &Module, id: ConstId, in_composite: bool) -> Option<String> {
+    let (root_tag, items) = match module.consts.get(id)? {
+        ConstView::Float32(bits) => return Some(render_static_float32(bits)),
+        ConstView::TypedArrayLiteral { tag, items } => (Some(tag), items),
+        ConstView::ArrayLiteral(items) => (None, items),
+        _ => {
+            let lit = if in_composite {
+                lit_of_static_child(module, id)?
+            } else {
+                lit_of_static(module, id)?
+            };
+            return Some(render_lit_static(&lit));
         }
-        let mut active = HashSet::new();
-        active.insert(id);
-        let mut tasks = vec![Task::EndArr(items.len()), Task::Slice(items)];
-        let mut vals: Vec<String> = Vec::new();
-        while let Some(t) = tasks.pop() {
-            match t {
-                Task::Slice(slice) => {
-                    for &child in slice.iter().rev() {
-                        tasks.push(Task::Cid(child));
-                    }
-                }
-                Task::Cid(cid) => {
-                    let c = module.consts.get(cid)?;
-                    match c {
-                        ConstView::Float32(bits) => vals.push(render_static_float32(bits)),
-                        ConstView::ArrayLiteral(sub)
-                        | ConstView::TypedArrayLiteral { items: sub, .. } => {
-                            if !active.insert(cid) {
-                                return None;
-                            }
-                            tasks.push(Task::EndArr(sub.len()));
-                            tasks.push(Task::Slice(sub));
-                        }
-                        _ => {
-                            let lit = lit_of_static(module, cid)?;
-                            vals.push(render_lit_static(&lit));
-                        }
-                    }
-                }
-                Task::EndArr(n) => {
-                    let start = vals.len().saturating_sub(n);
-                    let elems = vals.split_off(start);
-                    vals.push(format!("[{}]", elems.join(", ")));
+    };
+    enum Task<'a> {
+        Cid(Option<TypedArrayTag>, ConstId),
+        EndArr(Option<ConstId>, usize),
+        Slice(Option<TypedArrayTag>, &'a [ConstId]),
+    }
+    let mut active = HashSet::new();
+    active.insert(id);
+    let mut expanded_nodes: usize = 1;
+    let mut tasks = vec![
+        Task::EndArr(Some(id), items.len()),
+        Task::Slice(root_tag, items),
+    ];
+    let mut vals: Vec<String> = Vec::new();
+    while let Some(t) = tasks.pop() {
+        match t {
+            Task::Slice(tag, slice) => {
+                for &child in slice.iter().rev() {
+                    tasks.push(Task::Cid(tag, child));
                 }
             }
+            Task::Cid(tag, cid) => {
+                expanded_nodes += 1;
+                if expanded_nodes > MAX_LIT_NODES {
+                    return None;
+                }
+                let c = module.consts.get(cid)?;
+                match (tag, c) {
+                    (Some(TypedArrayTag::U1), ConstView::Int32(n)) => {
+                        vals.push((n != 0).to_string());
+                    }
+                    (Some(TypedArrayTag::I8), ConstView::Int32(n)) => {
+                        vals.push((n as i8).to_string());
+                    }
+                    (Some(TypedArrayTag::U8), ConstView::Int32(n)) => {
+                        vals.push((n as u8).to_string());
+                    }
+                    (Some(TypedArrayTag::F32), ConstView::Int32(n)) => {
+                        vals.push(render_static_float32(((n as i32) as f32).to_bits()));
+                    }
+                    (Some(TypedArrayTag::F32), ConstView::Number(bits)) => {
+                        vals.push(render_static_float32(
+                            (f64::from_bits(bits) as f32).to_bits(),
+                        ));
+                    }
+                    (Some(TypedArrayTag::F64), ConstView::Int32(n)) => {
+                        vals.push(render_static_float64(f64::from(n as i32).to_bits()));
+                    }
+                    (_, ConstView::Float32(bits)) => vals.push(render_static_float32(bits)),
+                    (_, ConstView::ArrayLiteral(sub)) => {
+                        if !active.insert(cid) {
+                            return None;
+                        }
+                        tasks.push(Task::EndArr(Some(cid), sub.len()));
+                        tasks.push(Task::Slice(None, sub));
+                    }
+                    (
+                        _,
+                        ConstView::TypedArrayLiteral {
+                            tag: sub_tag,
+                            items: sub,
+                        },
+                    ) => {
+                        if !active.insert(cid) {
+                            return None;
+                        }
+                        tasks.push(Task::EndArr(Some(cid), sub.len()));
+                        tasks.push(Task::Slice(Some(sub_tag), sub));
+                    }
+                    _ => {
+                        let lit = lit_of_static_child(module, cid)?;
+                        vals.push(render_lit_static(&lit));
+                    }
+                }
+            }
+            Task::EndArr(owner, n) => {
+                if let Some(oid) = owner {
+                    active.remove(&oid);
+                }
+                let start = vals.len().saturating_sub(n);
+                let elems = vals.split_off(start);
+                vals.push(format!("[{}]", elems.join(", ")));
+            }
         }
-        return vals.pop();
     }
-    lit_of_static(module, id).map(|l| render_lit_static(&l))
+    vals.pop()
 }
 
 /// Iterative [`Lit`] renderer for `Dialect::StaticArkTS` (lossless `int`/`long`
@@ -819,7 +835,7 @@ fn render_lit_impl(root: &Lit, js_method_ref: bool, static_dialect: bool) -> Str
     }
     let scalar = |lit: &Lit| -> Option<String> {
         Some(match lit {
-            Lit::Undefined => "undefined".to_string(),
+            Lit::Undefined | Lit::AccessorPlaceholder => "undefined".to_string(),
             Lit::Hole => {
                 if static_dialect {
                     "undefined".to_string()
@@ -1195,20 +1211,74 @@ mod tests {
     }
 
     #[test]
-    fn round3_const_variants_and_literal_buffer_ref_cycles_and_256k_stack() {
+    fn static_null_top_level_vs_composite_and_accessor_placeholder() {
+        let mut m = Module::new();
+        let c_null = m.consts.intern(Const::Null);
+        let c_undef = m.consts.intern(Const::Undefined);
+        let k_sym = m.sym.intern("k");
+        let c_k = m.consts.intern(Const::String(k_sym));
+        let arr_null = m.consts.push_array(vec![c_null]);
+        let typed_null = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::String,
+            items: vec![c_null],
+        });
+        let obj_null = m.consts.push_object([ObjectEntry::new(c_k, c_null)]);
+
+        // M3 Part A: top-level `Const::Null` in StaticArkTS is `Lit::Undefined`,
+        // while `Const::Null` inside composite literals / annotation metadata is `Lit::Null`.
+        assert_eq!(lit_of(&m, c_null), Some(Lit::Null));
+        assert_eq!(lit_of_static(&m, c_null), Some(Lit::Undefined));
+        assert_eq!(
+            render_const_static(&m, c_null),
+            Some("undefined".to_string())
+        );
+        assert_eq!(
+            render_const_static_child(&m, c_null),
+            Some("null".to_string())
+        );
+        assert_eq!(
+            render_const_static_child(&m, c_undef),
+            Some("undefined".to_string())
+        );
+
+        assert_eq!(
+            lit_of_static(&m, arr_null),
+            Some(Lit::Array(vec![Lit::Null]))
+        );
+        assert_eq!(
+            render_const_static(&m, arr_null),
+            Some("[null]".to_string())
+        );
+        assert_eq!(
+            lit_of_static(&m, typed_null),
+            Some(Lit::Array(vec![Lit::Null]))
+        );
+        assert_eq!(
+            lit_of_static(&m, obj_null),
+            Some(Lit::Object(vec![(Lit::String("k".to_string()), Lit::Null)]))
+        );
+
+        // M3 Part B: `Const::AccessorPlaceholder` lowers to `Lit::AccessorPlaceholder`
+        // and renders as `"undefined"` (never `"0"` / `"0.0"`) if left unfolded.
+        let c_acc = m.consts.push(Const::AccessorPlaceholder);
+        assert_eq!(lit_of(&m, c_acc), Some(Lit::AccessorPlaceholder));
+        assert_eq!(lit_of_static(&m, c_acc), Some(Lit::AccessorPlaceholder));
+        assert_eq!(render_lit(&Lit::AccessorPlaceholder), "undefined");
+        assert_eq!(render_lit_static(&Lit::AccessorPlaceholder), "undefined");
+    }
+
+    #[test]
+    fn purified_const_variants_composite_cycles_and_256k_stack() {
         use erek_ir::FuncId;
         use erek_ir::consts::{LitMethodKind, TypedArrayTag};
 
         let mut m = Module::new();
-        let iface = m.sym.intern("IFoo");
-        let c_i8 = m.consts.push(Const::Int8(255));
+        let c_u8 = m.consts.push(Const::Int32(255));
         let c_i32_neg = m.consts.push(Const::Int32((-7i32) as u32));
         let c_f32 = m.consts.push(Const::Float32(1.5f32.to_bits()));
-        let c_acc = m.consts.push(Const::Accessor(0));
+        let c_acc = m.consts.push(Const::AccessorPlaceholder);
         let c_aff = m.consts.push(Const::MethodAffiliate(3));
-        let c_bti = m.consts.push(Const::BuiltinTypeIndex(21));
-        let c_ets = m.consts.push(Const::EtsImplements(iface));
-        let c_null = m.consts.push(Const::LitNull(0));
+        let c_null = m.consts.push(Const::Null);
         let c_mref = m.consts.push(Const::method_ref_with_kind(
             FuncId::new(9),
             LitMethodKind::GeneratorMethod,
@@ -1217,38 +1287,79 @@ mod tests {
 
         let typed = m.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::I32,
-            items: vec![c_i8, c_i32_neg, c_f32, c_acc, c_aff, c_bti, c_ets, c_null],
+            items: vec![c_u8, c_i32_neg, c_f32, c_acc, c_aff, c_null],
         });
-        let buf_ref = m.consts.push(Const::LiteralBufferRef(typed));
-        let resolved = lit_of(&m, buf_ref).expect("resolve LiteralBufferRef -> TypedArrayLiteral");
+        let outer = m.consts.push_array(vec![typed]);
+        let resolved = lit_of(&m, outer).expect("resolve ArrayLiteral -> TypedArrayLiteral");
         assert_eq!(
             render_lit(&resolved),
-            "[255.0, -7.0, 1.5, 0.0, 3.0, 21.0, \"IFoo\", null]"
+            "[[255.0, -7.0, 1.5, undefined, 3.0, null]]"
         );
 
-        // Cycle safety: `cyc_a -> cyc_b -> cyc_a` returns `None` without panicking.
-        let cyc_a = m.consts.push(Const::Undefined);
-        let cyc_b = m.consts.push(Const::LiteralBufferRef(cyc_a));
-        // Overwrite via fresh pool or direct cycle check: self-referential ref.
+        let c_i8_neg = m.consts.push(Const::Int32((-5i8 as i32) as u32));
+        let typed_i8 = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::I8,
+            items: vec![c_i8_neg, c_u8],
+        });
+        let typed_u8 = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U8,
+            items: vec![c_i8_neg, c_u8],
+        });
+        let c_u1_one = m.consts.intern(Const::Int32(1));
+        let c_u1_zero = m.consts.intern(Const::Int32(0));
+        let typed_u1 = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::U1,
+            items: vec![c_u1_one, c_u1_zero],
+        });
+        assert_eq!(
+            render_const_static(&m, typed_i8),
+            Some("[-5, -1]".to_string())
+        );
+        assert_eq!(
+            render_const_static(&m, typed_u8),
+            Some("[251, 255]".to_string())
+        );
+        assert_eq!(
+            render_const_static(&m, typed_u1),
+            Some("[true, false]".to_string())
+        );
+
+        // Cycle safety: self-referential `ArrayLiteral` and 2-node `ArrayLiteral <-> ObjectLiteral`
+        // cycle both return `None` without panicking or recursing.
         let mut cyc_mod = Module::new();
         let self_ref = erek_ir::ConstId::new(0);
-        let pushed = cyc_mod.consts.push(Const::LiteralBufferRef(self_ref));
+        let pushed = cyc_mod.consts.push_array(vec![self_ref]);
         assert_eq!(pushed, self_ref);
         assert_eq!(lit_of(&cyc_mod, self_ref), None);
-        let _ = cyc_b;
 
-        // Deep 3,000-node `LiteralBufferRef` chain on a 256 KiB stack.
-        let mut deep_ref = c_i32_neg;
-        for _ in 0..3_000 {
-            deep_ref = m.consts.push(Const::LiteralBufferRef(deep_ref));
+        let k_sym = cyc_mod.sym.intern("next");
+        let ck = cyc_mod.consts.push(Const::String(k_sym));
+        let cyc_arr = cyc_mod.consts.push_array(vec![ConstId::new(3)]);
+        let cyc_obj = cyc_mod.consts.push_object([ObjectEntry::new(ck, cyc_arr)]);
+        assert_eq!(cyc_obj, ConstId::new(3));
+        assert_eq!(lit_of(&cyc_mod, cyc_arr), None);
+        assert_eq!(lit_of(&cyc_mod, cyc_obj), None);
+
+        // Deep 3,000-node alternating `ObjectLiteral` / `ArrayLiteral` chain on a 256 KiB stack.
+        let k_deep = m.sym.intern("v");
+        let ck_deep = m.consts.intern(Const::String(k_deep));
+        let mut deep_cid = c_i32_neg;
+        for step in 0..3_000 {
+            if step % 2 == 0 {
+                deep_cid = m.consts.push_object([ObjectEntry::new(ck_deep, deep_cid)]);
+            } else {
+                deep_cid = m.consts.push_array(vec![deep_cid]);
+            }
         }
         std::thread::scope(|s| {
             let handle = std::thread::Builder::new()
-                .name("consts-ref-256k".to_string())
+                .name("consts-nested-256k".to_string())
                 .stack_size(256 * 1024)
                 .spawn_scoped(s, || {
-                    let deep_lit = lit_of(&m, deep_ref).expect("deep LiteralBufferRef");
-                    assert_eq!(render_lit(&deep_lit), "-7.0");
+                    let deep_lit = lit_of(&m, deep_cid).expect("deep nested Array/Object literal");
+                    let rendered = render_lit(&deep_lit);
+                    assert!(rendered.contains("-7.0"));
+                    drop(deep_lit);
                 })
                 .expect("spawn 256k thread");
             handle.join().expect("256k thread must not stack-overflow");
@@ -1258,15 +1369,17 @@ mod tests {
     #[test]
     fn const_method_ref_cache_handles_forward_and_cyclic_edges() {
         let mut m = Module::new();
-        // 0 -> [1, 3] (forward edges), 1 -> 2, 2 -> 0 (3-cycle), 3 -> MethodRef(7), 4 -> LiteralBufferRef(0)
+        let k_sym = m.sym.intern("sub");
+        // 0 -> [1, 3] (forward edges), 1 -> [2], 2 -> [0, 5] (3-cycle), 3 -> MethodRef(7), 4 -> {sub: 0}
         let c0 = m
             .consts
             .push_array(vec![ConstId::new(1), ConstId::new(3), ConstId::new(999)]);
-        let c1 = m.consts.push(Const::LiteralBufferRef(ConstId::new(2)));
+        let c1 = m.consts.push_array(vec![ConstId::new(2)]);
         let c2 = m.consts.push_array(vec![ConstId::new(0), ConstId::new(5)]);
         let c3 = m.consts.push(Const::method_ref(FuncId::new(7)));
-        let c4 = m.consts.push(Const::LiteralBufferRef(c0));
+        let ck = m.consts.push(Const::String(k_sym));
         let c5 = m.consts.push(Const::method_ref(FuncId::new(3)));
+        let c4 = m.consts.push_object([ObjectEntry::new(ck, c0)]);
 
         let cache = ConstMethodRefCache::build(&m);
         let want = &[FuncId::new(3), FuncId::new(7)];
@@ -1285,10 +1398,12 @@ mod tests {
     #[test]
     fn const_method_ref_cache_diamond_arc_sharing_and_256k_stack() {
         let mut m = Module::new();
+        let k_sym = m.sym.intern("k");
+        let ck = m.consts.intern(Const::String(k_sym));
         let leaf = m.consts.intern(Const::method_ref(FuncId::new(42)));
         let mut layer = leaf;
         for _ in 0..48 {
-            let left = m.consts.push(Const::LiteralBufferRef(layer));
+            let left = m.consts.push_object([ObjectEntry::new(ck, layer)]);
             let right = m.consts.push_array(vec![layer]);
             layer = m.consts.push_array(vec![left, right]);
         }
@@ -1305,9 +1420,7 @@ mod tests {
             .spawn(|| {
                 let mut fwd = Module::new();
                 for i in 0..3_000u32 {
-                    let _ = fwd
-                        .consts
-                        .push(Const::LiteralBufferRef(ConstId::new(i + 1)));
+                    let _ = fwd.consts.push_array(vec![ConstId::new(i + 1)]);
                 }
                 let tail = fwd.consts.push(Const::method_ref(FuncId::new(77)));
                 let head = ConstId::new(0);

@@ -129,7 +129,7 @@ pub enum ClassMemberValue {
 
 /// Projected semantic member `(key, value)` of a [`DefineClassData`] buffer across
 /// both Panda `ArrayLiteral` (with `MethodAffiliate`, trailing `nonStaticNum`, and
-/// sendable trailing layout ref) and semantic `ObjectLiteral` representations.
+/// sendable trailing layout array) and semantic `ObjectLiteral` representations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClassMember {
     /// 0-based logical `(key, value)` pair index in the class buffer.
@@ -313,10 +313,6 @@ impl<'a> ArrayMemberCursor<'a> {
 
 fn decode_non_static_count(view: Option<ConstView<'_>>, pair_count: usize) -> Option<usize> {
     match view? {
-        ConstView::Int8(v) => {
-            let s = v as i8;
-            (s >= 0).then_some(s as usize).filter(|&c| c <= pair_count)
-        }
         ConstView::Int32(v) => {
             let s = v as i32;
             (s >= 0).then_some(s as usize).filter(|&c| c <= pair_count)
@@ -397,10 +393,8 @@ impl DefineClassData {
     ///
     /// # Edge Cases & Malformed-Buffer Fallback
     ///
-    /// - **Root [`ConstView::LiteralBufferRef`] unwrapping**: follows nested
-    ///   `LiteralBufferRef` indirections iteratively for at most
-    ///   `module.consts.len()` hops; missing/out-of-bounds roots, cyclic
-    ///   `LiteralBufferRef` chains, scalars, and [`ConstView::TypedArrayLiteral`]
+    /// - **Non-member-shape roots**: missing/out-of-bounds roots, scalars,
+    ///   [`ConstView::AccessorPlaceholder`], and [`ConstView::TypedArrayLiteral`]
     ///   roots terminate cleanly and emit `0` members (`Ok(())`).
     /// - **Authoritative [`Self::member_attrs`]**: when `self.member_attrs.get(pair_index)`
     ///   is present, its `is_static` placement and callable `kind` take precedence.
@@ -421,23 +415,7 @@ impl DefineClassData {
     where
         F: FnMut(ClassMember) -> Result<(), E>,
     {
-        let max_hops = module.consts.len();
-        let mut cur = self.members;
-        let mut hops = 0usize;
-        let root_view = loop {
-            match module.consts.get(cur) {
-                Some(ConstView::LiteralBufferRef(inner)) => {
-                    if hops >= max_hops {
-                        return Ok(());
-                    }
-                    cur = inner;
-                    hops += 1;
-                }
-                other => break other,
-            }
-        };
-
-        match root_view {
+        match module.consts.get(self.members) {
             Some(ConstView::ObjectLiteral(entries)) => {
                 for (pair_index, entry) in entries.iter().enumerate() {
                     let method = match module.consts.get(entry.value) {
@@ -463,7 +441,7 @@ impl DefineClassData {
                     && raw_items.last().is_some_and(|&last_cid| {
                         matches!(
                             module.consts.get(last_cid),
-                            Some(ConstView::LiteralBufferRef(_) | ConstView::ArrayLiteral(_))
+                            Some(ConstView::ArrayLiteral(_))
                         )
                     }) {
                     &raw_items[..raw_items.len() - 1]

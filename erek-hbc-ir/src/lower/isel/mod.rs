@@ -393,7 +393,6 @@ impl<'m> IselCtx<'_, 'm> {
     /// Return `Some(u32)` if `val` is a constant integer in `0..=u32::MAX`.
     pub fn const_u32_of_val(&self, val: ValueId) -> Option<u32> {
         match self.const_of_val(val)? {
-            ConstView::Int8(b) => Some(u32::from(b)),
             ConstView::Int32(raw) => ((raw as i32) >= 0).then_some(raw),
             ConstView::Number(bits) => {
                 let f = f64::from_bits(bits);

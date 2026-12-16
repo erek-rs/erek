@@ -103,7 +103,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
         publishable_lib: true,
         neutral_root: true,
         approved_pub_mods: &["lift", "lower"],
-        exact_root_exports: 27,
+        exact_root_exports: 32,
     },
     CrateSurfaceSpec {
         name: "erek-hbc-ir",

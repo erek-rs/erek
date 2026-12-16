@@ -3571,7 +3571,6 @@ fn resolve_require_module_record(
             });
             (Some(sym), owner)
         }
-        Some(ConstView::Int8(n)) => find_metro(u32::from(n)),
         Some(ConstView::Int32(n)) => find_metro(n),
         Some(ConstView::Int64(n)) if n >= 0 && n <= i64::from(u32::MAX) => find_metro(n as u32),
         Some(ConstView::UInt64(n)) if n <= u64::from(u32::MAX) => find_metro(n as u32),

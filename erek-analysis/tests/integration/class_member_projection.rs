@@ -25,7 +25,7 @@ fn emit_inst(m: &mut erek_ir::Module, b: erek_ir::BlockId, op: Op) -> InstId {
 fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses() {
     let mut m = mk_module();
 
-    // ── (A) `DefineSendableClass` wrapped in `LiteralBufferRef(ArrayLiteral)` ──
+    // ── (A) `DefineSendableClass` with direct `ArrayLiteral` + nested layout ──
     // Layout:
     //   pair 0 (instance data):   ("dataTag", Int32(42))
     //   pair 1 (instance method): ("run", MethodRef(send_run_fn, Method), MethodAffiliate(0))
@@ -35,7 +35,7 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
     //   pair 5 (static method):   ("key", MethodRef(send_static_key_fn, Method), MethodAffiliate(0))
     //   pair 6 (static getter):   ("staticAcc", MethodRef(send_static_get_fn, Getter), MethodAffiliate(0))
     //   nonStaticNum:             Int32(5)  -> pairs 0..5 instance, pairs 5..7 static
-    //   trailing sendable layout: LiteralBufferRef(ArrayLiteral(["field", Int32(1)]))
+    //   trailing sendable layout: ArrayLiteral(["field", Int32(1)])
     let (send_ctor, send_ctor_p) = add_static_func(&mut m, "SendCls", 0);
     {
         let b = entry_of(&m, send_ctor);
@@ -156,7 +156,7 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
         emit_void(&mut m, b, Op::Return { value: Some(s) });
     }
 
-    // ── (B) `DefineClass` wrapped in `LiteralBufferRef(ObjectLiteral)` ────────
+    // ── (B) `DefineClass` with direct `ObjectLiteral` ─────────────────────────
     let (obj_ctor, obj_ctor_p) = add_static_func(&mut m, "ObjCls", 0);
     {
         let b = entry_of(&m, obj_ctor);
@@ -335,7 +335,6 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
 
     let c_layout_fk = m.consts.intern(Const::String(s_layout_field));
     let c_layout_arr = m.consts.push_array(vec![c_layout_fk, c_one]);
-    let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout_arr));
 
     let send_arr = m.consts.push_array(vec![
         c_data_k,
@@ -359,9 +358,8 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
         c_sacc_m,
         c_aff0,
         c_non_static_5,
-        c_layout_ref,
+        c_layout_arr,
     ]);
-    let send_members_ref = m.consts.push(Const::LiteralBufferRef(send_arr));
 
     let send_cls_val = emit(
         &mut m,
@@ -369,7 +367,7 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
         Op::DefineSendableClass(Box::new(DefineClassData {
             ctor: send_ctor,
             heritage: None,
-            members: send_members_ref,
+            members: send_arr,
             member_attrs: Vec::new(),
             count: 0,
         })),
@@ -500,7 +498,7 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
         },
     );
 
-    // ── Emit `ObjCls` (`LiteralBufferRef(ObjectLiteral)`) ────────────────────
+    // ── Emit `ObjCls` (`ObjectLiteral`) ───────────────────────────────────────
     let s_work = intern(&mut m, "work");
     let s_val = intern(&mut m, "val");
     let s_tag = intern(&mut m, "tag");
@@ -525,14 +523,13 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
         ObjectEntry::new(c_val_k, c_obj_set_m),
         ObjectEntry::new(c_tag_k, c_tag_m),
     ]);
-    let obj_members_ref = m.consts.push(Const::LiteralBufferRef(obj_lit));
     let obj_cls_val = emit(
         &mut m,
         mb,
         Op::DefineClass(Box::new(DefineClassData {
             ctor: obj_ctor,
             heritage: None,
-            members: obj_members_ref,
+            members: obj_lit,
             member_attrs: vec![
                 MemberAttrs {
                     is_static: false,
@@ -827,14 +824,13 @@ fn pta_json_stringify_honors_projected_to_json_getter_returning_callable() {
     ));
     let c_one = m.consts.intern(Const::Int32(1));
     let arr = m.consts.push_array(vec![c_tj_k, c_tj_m, c_one]);
-    let buf_ref = m.consts.push(Const::LiteralBufferRef(arr));
     let _ = emit(
         &mut m,
         mb,
         Op::DefineClass(Box::new(DefineClassData {
             ctor: cls_ctor,
             heritage: None,
-            members: buf_ref,
+            members: arr,
             member_attrs: Vec::new(),
             count: 0,
         })),
@@ -1095,14 +1091,13 @@ fn unpaired_and_nested_method_refs_in_class_members_preserve_lexical_capture_in_
         c_nested_arr,
         c_unpaired_m,
     ]);
-    let buf_ref = m.consts.push(Const::LiteralBufferRef(raw_arr));
     let _ = emit(
         &mut m,
         mb,
         Op::DefineSendableClass(Box::new(DefineClassData {
             ctor: cls_ctor,
             heritage: Some(base_send_cls),
-            members: buf_ref,
+            members: raw_arr,
             member_attrs: Vec::new(),
             count: 0,
         })),
@@ -2302,7 +2297,7 @@ fn method_and_accessor_conflicts_stay_open_while_valid_pairs_and_accessor_placeh
     let c_srw_k = m.consts.intern(Const::String(s_srw));
     let c_p_k = m.consts.intern(Const::String(s_p));
     let c_conf_attach_k = m.consts.intern(Const::String(s_conf_attach));
-    let c_acc0 = m.consts.intern(Const::Accessor(0));
+    let c_acc0 = m.consts.intern(Const::AccessorPlaceholder);
     let c_zero = m.consts.intern(Const::Int32(0));
     let c_two = m.consts.intern(Const::Int32(2));
     let c_four = m.consts.intern(Const::Int32(4));
@@ -2399,7 +2394,7 @@ fn method_and_accessor_conflicts_stay_open_while_valid_pairs_and_accessor_placeh
         })),
     );
 
-    // 4. `[String("p"), Accessor(0), String("conflictAttach"), Method(B)]` +
+    // 4. `[String("p"), AccessorPlaceholder, String("conflictAttach"), Method(B)]` +
     //    `DefineGetterSetterByValue` on `"p"` (must close!) and `"conflictAttach"` (must NOT close!).
     let ph_arr = m
         .consts
@@ -2619,7 +2614,7 @@ fn method_and_accessor_conflicts_stay_open_while_valid_pairs_and_accessor_placeh
     for valid_getter_call in [valid_rw_call, valid_srw_call, ph_p_call] {
         assert!(
             closed.is_call_closed(valid_getter_call),
-            "valid getter+setter pair or Accessor(0)+DefineGetterSetterByValue {valid_getter_call:?} must close"
+            "valid getter+setter pair or AccessorPlaceholder+DefineGetterSetterByValue {valid_getter_call:?} must close"
         );
         assert_eq!(
             closed.resolved_callees(valid_getter_call),
@@ -2668,8 +2663,8 @@ fn field_provenance_fallback_checks_full_ancestor_chain_for_opaque_keys_lit_null
     let base_opaque_ctor = mk_ret_this_ctor(&mut m, "BaseOpaque");
     let sub_opaque_ctor = mk_super_ctor(&mut m, "SubOpaque");
 
-    let base_litnull_ctor = mk_ret_this_ctor(&mut m, "BaseLitNull");
-    let sub_litnull_ctor = mk_super_ctor(&mut m, "SubLitNull");
+    let base_litnull_ctor = mk_ret_this_ctor(&mut m, "BaseNullKey");
+    let sub_litnull_ctor = mk_super_ctor(&mut m, "SubNullKey");
 
     let base_foo_ctor = mk_ret_this_ctor(&mut m, "BaseFoo");
     let sub_foo_ctor = mk_super_ctor(&mut m, "SubFoo");
@@ -2712,7 +2707,7 @@ fn field_provenance_fallback_checks_full_ancestor_chain_for_opaque_keys_lit_null
     let c_zero = m.consts.intern(Const::Int32(0));
     let c_one = m.consts.intern(Const::Int32(1));
     let c_f64_1_5 = m.consts.intern(Const::number(1.5));
-    let c_lit_null = m.consts.intern(Const::LitNull(0));
+    let c_lit_null = m.consts.intern(Const::Null);
     let c_foo_k = m.consts.intern(Const::String(s_foo));
     let c_b_null_m = m.consts.intern(Const::method_ref(func_b_null));
     let c_b_foo_m = m.consts.intern(Const::method_ref(func_b_foo));
@@ -2744,7 +2739,7 @@ fn field_provenance_fallback_checks_full_ancestor_chain_for_opaque_keys_lit_null
         })),
     );
 
-    // 2. `BaseLitNull` (`LitNull(0) -> func_b_null`) + `SubLitNull extends BaseLitNull`.
+    // 2. `BaseNullKey` (`Null -> func_b_null`) + `SubNullKey extends BaseNullKey`.
     let base_litnull_arr = m.consts.push_array(vec![c_lit_null, c_b_null_m, c_one]);
     let base_litnull_cls = emit(
         &mut m,
@@ -2937,12 +2932,12 @@ fn field_provenance_fallback_checks_full_ancestor_chain_for_opaque_keys_lit_null
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
 
-    // `Const::LitNull(0)` on `BaseLitNull` must resolve canonically to `"null"` in CHA!
+    // `Const::Null` on `BaseNullKey` must resolve canonically to `"null"` in CHA!
     match &base_cg.edge_at(litnull_y_dir).unwrap().targets {
         CallTargets::Resolved(targets) => {
             assert!(
                 targets.contains(&func_b_null),
-                "CHA must resolve LitNull(0)-keyed method to 'null': {targets:?}"
+                "CHA must resolve Null-keyed method to 'null': {targets:?}"
             );
         }
         other => panic!("expected CHA Resolved targets including func_b_null, got {other:?}"),
@@ -2959,7 +2954,7 @@ fn field_provenance_fallback_checks_full_ancestor_chain_for_opaque_keys_lit_null
     ] {
         assert!(
             !closed.is_call_closed(unclosed),
-            "inst_field_prov fallback {unclosed:?} must NOT bypass ancestor opaque/method/LitNull descriptors"
+            "inst_field_prov fallback {unclosed:?} must NOT bypass ancestor opaque/method/Null descriptors"
         );
         assert_eq!(closed.resolved_callees(unclosed), None);
     }
@@ -3007,7 +3002,7 @@ fn reactive_later_data_or_method_member_clears_earlier_inline_accessor_except_ac
     let c_p_k = m.consts.intern(Const::String(s_p));
     let c_m_k = m.consts.intern(Const::String(s_m));
     let c_42 = m.consts.intern(Const::Int32(42));
-    let c_acc0 = m.consts.intern(Const::Accessor(0));
+    let c_acc0 = m.consts.intern(Const::AccessorPlaceholder);
     let c_two = m.consts.intern(Const::Int32(2));
     let c_four = m.consts.intern(Const::Int32(4));
 
@@ -3049,7 +3044,7 @@ fn reactive_later_data_or_method_member_clears_earlier_inline_accessor_except_ac
     );
     let overwritten_site = inst_of(&m, overwritten_cls);
 
-    // 2. `[Accessor(0) for p, getter for p]`: `Accessor(0)` placeholder preserves the getter.
+    // 2. `[AccessorPlaceholder for p, getter for p]`: `AccessorPlaceholder` preserves the getter.
     let ph_arr = m
         .consts
         .push_array(vec![c_p_k, c_acc0, c_p_k, c_g_valid, c_two]);
@@ -4250,7 +4245,7 @@ fn reactive_opaque_vs_uninterned_scalar_and_getter_before_accessor_placeholder()
     let c_kept_str = m.consts.intern(Const::String(s_kept));
     let c_uninterned_98765 = m.consts.intern(Const::Int32(98765));
     let c_ga_str = m.consts.intern(Const::String(s_ga));
-    let c_acc0 = m.consts.intern(Const::Accessor(0));
+    let c_acc0 = m.consts.intern(Const::AccessorPlaceholder);
     let c_zero = m.consts.intern(Const::Int32(0));
     let c_one = m.consts.intern(Const::Int32(1));
     let c_two = m.consts.intern(Const::Int32(2));
@@ -4300,8 +4295,8 @@ fn reactive_opaque_vs_uninterned_scalar_and_getter_before_accessor_placeholder()
     );
     let ovs_site = inst_of(&m, ovs_cls);
 
-    // 2. `[String("ga") -> Getter(g_before_acc), String("ga") -> Accessor(0)]`:
-    //    trailing `Accessor(0)` placeholder MUST NOT clobber the earlier `Getter`!
+    // 2. `[String("ga") -> Getter(g_before_acc), String("ga") -> AccessorPlaceholder]`:
+    //    trailing `AccessorPlaceholder` MUST NOT clobber the earlier `Getter`!
     let ga_arr = m
         .consts
         .push_array(vec![c_ga_str, c_g_before_acc, c_ga_str, c_acc0, c_two]);
@@ -4466,7 +4461,7 @@ fn reactive_opaque_vs_uninterned_scalar_and_getter_before_accessor_placeholder()
         None
     );
 
-    // Verify (2): `[Getter, Accessor(0)]` preserves `Getter` in BOTH `ReactiveModelIndex` and `ClosedDispatchIndex`!
+    // Verify (2): `[Getter, AccessorPlaceholder]` preserves `Getter` in BOTH `ReactiveModelIndex` and `ClosedDispatchIndex`!
     let ga_accs = reactive.accessors_of_class(ga_site);
     assert_eq!(ga_accs.len(), 1);
     assert_eq!(ga_accs[0].prop, s_ga);
@@ -4477,7 +4472,7 @@ fn reactive_opaque_vs_uninterned_scalar_and_getter_before_accessor_placeholder()
     let closed = ClosedDispatchIndex::build_default(&m, &links, &base_cg, &NoAliasOracle, None);
     assert!(
         closed.is_call_closed(ga_call),
-        "[Getter, Accessor(0)] order must still close getter call"
+        "[Getter, AccessorPlaceholder] order must still close getter call"
     );
     assert_eq!(closed.resolved_callees(ga_call), Some([fn_a].as_slice()));
 

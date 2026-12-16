@@ -625,7 +625,6 @@ pub(crate) fn resolve_namespace_import_sources(
 pub(crate) fn const_uint_specifier(module: &Module, v: ValueId) -> Option<u32> {
     let cid = erek_ir::query::const_id_of(module, v)?;
     match module.consts.get(cid)? {
-        ConstView::Int8(n) => Some(u32::from(n)),
         ConstView::Int32(n) => Some(n),
         ConstView::Int64(n) => u32::try_from(n).ok(),
         ConstView::UInt64(n) => u32::try_from(n).ok(),

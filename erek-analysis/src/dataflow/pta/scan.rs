@@ -92,8 +92,7 @@ pub(super) fn const_prop_slot(module: &Module, mut key: ValueId) -> Option<Slot>
         ConstView::String(sym) if numeric_coerced && is_numeric_prop_sym(module, sym) => {
             Some(Slot::Index)
         }
-        ConstView::Int8(_)
-        | ConstView::Int32(_)
+        ConstView::Int32(_)
         | ConstView::Int64(_)
         | ConstView::UInt64(_)
         | ConstView::Float32(_)
@@ -294,9 +293,7 @@ pub(super) fn is_pure_primitive_op(module: &Module, op: &Op) -> bool {
                 ConstView::Undefined
                     | ConstView::Hole
                     | ConstView::Null
-                    | ConstView::LitNull(_)
                     | ConstView::Bool(_)
-                    | ConstView::Int8(_)
                     | ConstView::Int32(_)
                     | ConstView::Float32(_)
                     | ConstView::Number(_)
@@ -304,10 +301,8 @@ pub(super) fn is_pure_primitive_op(module: &Module, op: &Op) -> bool {
                     | ConstView::UInt64(_)
                     | ConstView::String(_)
                     | ConstView::BigInt(_)
-                    | ConstView::Accessor(_)
+                    | ConstView::AccessorPlaceholder
                     | ConstView::MethodAffiliate(_)
-                    | ConstView::BuiltinTypeIndex(_)
-                    | ConstView::EtsImplements(_)
             )
         ),
         Op::BinaryOp { .. }
@@ -1157,8 +1152,7 @@ impl<'m> Pta<'m> {
                                             Some(
                                                 ConstView::ObjectLiteral(_)
                                                 | ConstView::ArrayLiteral(_)
-                                                | ConstView::TypedArrayLiteral { .. }
-                                                | ConstView::LiteralBufferRef(_),
+                                                | ConstView::TypedArrayLiteral { .. },
                                             ) => {
                                                 self.add_fact(
                                                     Ptr::Field(obj_loc, slot),

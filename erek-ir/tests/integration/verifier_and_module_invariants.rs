@@ -279,20 +279,25 @@ fn r3_stage1_call_lex_ownstore_and_const_verifier_checks() {
     );
     emit_void(&mut m, b, Op::Return { value: None });
 
-    // Const checks: EtsImplements(SymOutOfRange), MethodRef { func, kind } (FuncOutOfRange),
-    // TypedArrayLiteral -> LiteralBufferRef cycle (`ConstCycle`).
-    m.consts.push(Const::EtsImplements(Sym::new(555)));
+    // Const checks: String & BigInt (SymOutOfRange), MethodRef { func, kind } (FuncOutOfRange),
+    // 2-node TypedArrayLiteral -> ObjectLiteral cycle + self-referential ArrayLiteral (`ConstCycle`).
+    m.consts.push(Const::String(Sym::new(555)));
+    m.consts.push(Const::BigInt(Sym::new(556)));
     m.consts.push(Const::method_ref_with_kind(
         FuncId::new(666),
         LitMethodKind::Setter,
     ));
+    let c_acc = m.consts.push(Const::AccessorPlaceholder);
     let cyc_a = ConstId::new(m.consts.len() as u32);
     let cyc_b = ConstId::new(m.consts.len() as u32 + 1);
     m.consts.push(Const::TypedArrayLiteral {
         tag: TypedArrayTag::I32,
         items: vec![cyc_b],
     });
-    m.consts.push(Const::LiteralBufferRef(cyc_a));
+    m.consts
+        .push_object([erek_ir::ObjectEntry::new(c_acc, cyc_a)]);
+    let self_cyc = ConstId::new(m.consts.len() as u32);
+    m.consts.push_array([self_cyc]);
 
     let r = verify_module(&m);
     assert!(
@@ -329,6 +334,11 @@ fn r3_stage1_call_lex_ownstore_and_const_verifier_checks() {
             .any(|e| matches!(e.kind, VerifyErrorKind::SymOutOfRange(s) if s == Sym::new(555)))
     );
     assert!(
+        r.errors
+            .iter()
+            .any(|e| matches!(e.kind, VerifyErrorKind::SymOutOfRange(s) if s == Sym::new(556)))
+    );
+    assert!(
         r.errors.iter().any(
             |e| matches!(e.kind, VerifyErrorKind::FuncOutOfRange(id) if id == FuncId::new(666))
         )
@@ -337,6 +347,11 @@ fn r3_stage1_call_lex_ownstore_and_const_verifier_checks() {
         r.errors
             .iter()
             .any(|e| matches!(e.kind, VerifyErrorKind::ConstCycle(c) if c == cyc_a))
+    );
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| matches!(e.kind, VerifyErrorKind::ConstCycle(c) if c == self_cyc))
     );
 }
 

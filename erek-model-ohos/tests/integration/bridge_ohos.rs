@@ -514,13 +514,12 @@ fn sendable_literal_buffer_ref_name_pair_and_static_arkts_override_extract_bridg
     m.classes.push(ClassData::new(g_sym, g_sym));
     let cid = ClassId::new(0);
 
-    // 1) Sendable `UITurboModule` subclass whose buffer is wrapped in 20 `LiteralBufferRef` hops
-    //    and carries:
+    // 1) Sendable `UITurboModule` subclass whose buffer carries:
     //    - instance method `"invokeSync"` (`pair_index = 0 < nonStaticNum = 2`)
     //    - `StaticArkTS` `Modifiers::STATIC` `"getName"` (`pair_index = 1 < nonStaticNum = 2`,
     //      proving the `StaticArkTS` static modifier overrides buffer placement)
     //    - static `"NAME"` string data pair (`pair_index = 2 >= nonStaticNum = 2`)
-    //    - trailing `Int32(2)` `nonStaticNum` + sendable field-layout `LiteralBufferRef`
+    //    - trailing `Int32(2)` `nonStaticNum` + sendable field-layout `ArrayLiteral`
     let (ctor_send, b_csend, _) = push_fn(
         &mut m,
         cid,
@@ -588,9 +587,8 @@ fn sendable_literal_buffer_ref_name_pair_and_static_arkts_override_extract_bridg
     let c_layout_field = m.consts.push(Const::String(m.sym.intern("token")));
     let c_layout_ty = m.consts.push(Const::Int32(0));
     let c_layout_arr = m.consts.push_array(vec![c_layout_field, c_layout_ty]);
-    let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout_arr));
 
-    let mut members_send = m.consts.push_array(vec![
+    let members_send = m.consts.push_array(vec![
         c_k_invoke,
         c_m_invoke,
         c_aff1,
@@ -600,11 +598,8 @@ fn sendable_literal_buffer_ref_name_pair_and_static_arkts_override_extract_bridg
         c_k_name,
         c_v_send_name,
         c_non_static,
-        c_layout_ref,
+        c_layout_arr,
     ]);
-    for _ in 0..20 {
-        members_send = m.consts.push(Const::LiteralBufferRef(members_send));
-    }
 
     // 2) `ObjectLiteral`-backed `UITurboModule` subclass with `"NAME"` data pair,
     //    instance `"ping"` method, and static `"helper"` method.

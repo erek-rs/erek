@@ -808,7 +808,10 @@ pub(super) fn lower_define_class(
                 });
             }
         } else if let ClassMemberValue::Value(val_cid) = m.value {
-            if matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+            if matches!(
+                module.consts.get(val_cid),
+                Some(ConstView::AccessorPlaceholder)
+            ) {
                 return Ok(());
             }
             let s_val = ISEL_SCRATCH_REGS[3];

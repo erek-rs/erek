@@ -361,12 +361,7 @@ fn scan_function_needs(
                     for &SwitchCase { value: cid, .. } in &data.cases {
                         if !matches!(
                             module.consts.get(cid),
-                            Some(
-                                ConstView::Int32(0)
-                                    | ConstView::Bool(false)
-                                    | ConstView::Int8(0)
-                                    | ConstView::Null
-                            )
+                            Some(ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Null)
                         ) {
                             always_needs_low_scratch = true;
                             break;

@@ -278,9 +278,6 @@ fn collect_const_class_members(module: &Module, members: ConstId) -> BTreeMap<St
         }
         nested.clear();
         match module.consts.get(cid) {
-            Some(ConstView::LiteralBufferRef(inner)) if !seen.contains(inner.raw()) => {
-                cids.push(inner);
-            }
             Some(ConstView::ArrayLiteral(items)) => {
                 let mut pending: Option<String> = None;
                 for &ic in items {
@@ -898,14 +895,15 @@ mod tests {
     }
 
     #[test]
-    fn collect_const_class_members_handles_deep_buffer_refs_and_object_literals_past_16_cap() {
+    fn collect_const_class_members_handles_deep_nested_composites_and_object_literals_past_16_cap()
+    {
         let mut m = Module::new();
         let f_render = FuncId::new(10);
         let f_mount = FuncId::new(11);
         let f_unmount = FuncId::new(12);
 
         // Build an ObjectLiteral with 24 methods + 1 nested ObjectLiteral + 1 nested ArrayLiteral
-        // wrapped behind 20 `LiteralBufferRef` hops (well past the legacy 16-constant cap).
+        // wrapped behind 20 nested composite hops (well past the legacy 16-constant cap).
         let mount_k = m.sym.intern("componentDidMount");
         let mount_kc = m.consts.intern(Const::String(mount_k));
         let mount_vc = m.consts.intern(Const::method_ref(f_mount));
@@ -939,8 +937,14 @@ mod tests {
         ));
 
         let mut root = m.consts.push_object(entries);
-        for _ in 0..20 {
-            root = m.consts.push(Const::LiteralBufferRef(root));
+        for i in 0..20u32 {
+            if i % 2 == 0 {
+                let hop_k = m.sym.intern(&format!("__nested_hop_{i}"));
+                let hop_kc = m.consts.intern(Const::String(hop_k));
+                root = m.consts.push_object([ObjectEntry::new(hop_kc, root)]);
+            } else {
+                root = m.consts.push_array([root]);
+            }
         }
 
         let members = collect_const_class_members(&m, root);

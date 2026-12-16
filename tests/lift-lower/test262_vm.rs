@@ -203,7 +203,7 @@ fn test262_corpus_lowered_bodies_written_for_vm_oracle() {
         .par_lines()
         .map(|relative| {
             // Front-end stage (shared pipeline with corpus_lower_oracle).
-            let (file, module) = match guarded(|| front_end(&root.join(relative))) {
+            let (file, lifted) = match guarded(|| front_end(&root.join(relative))) {
                 Ok(pair) => pair,
                 Err((category, reason)) => {
                     let key = category.to_string();
@@ -216,7 +216,7 @@ fn test262_corpus_lowered_bodies_written_for_vm_oracle() {
             };
 
             // The single v2lift variant: default LowerOptions.
-            match guarded(|| rewrite_fixture(&module, &file, LowerOptions::default())) {
+            match guarded(|| rewrite_fixture(&lifted, &file, LowerOptions::default())) {
                 Ok((encoded, functions)) => RowOut {
                     line: format!("WROTE v2lift {relative} ({functions} functions)"),
                     skip: None,

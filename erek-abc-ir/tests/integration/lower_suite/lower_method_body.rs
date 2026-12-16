@@ -634,35 +634,57 @@ fn resolved_lit_idx(body: &erek_abc::MethodBody) -> LiteralArrayIdx {
     }
 }
 
-/// Tag-exact scalar matching (`R3-H9`): `Integer8`, `Float`, and
-/// `BuiltinTypeIndex` match their exact `Const` counterparts and NEVER collide
-/// with `Const::Number` / `Const::Int32` of equal numeric value.
+/// Strict tag-exact canonical `BaseEntityIndex` matching (`M6`):
+/// `Const::Int32` matches `LiteralValue::Integer` (NEVER `Integer8` or
+/// `BuiltinTypeIndex`), `AccessorPlaceholder` matches `Accessor(0)`,
+/// `Null` matches `NullValue(0)`, and `Number` NEVER collides with `Integer`/`Float`.
 #[test]
 fn literal_dedup_matches_rare_scalar_kinds_with_tag_exactness() {
     let (mut file, _) = build_input_file();
+    let _non_canonical_i8 = push_array(&mut file, vec![LiteralValue::Integer8(99)]);
+    let _non_canonical_bti = push_array(&mut file, vec![LiteralValue::BuiltinTypeIndex(99)]);
+    let _non_canonical_acc = push_array(&mut file, vec![LiteralValue::Accessor(3)]);
+    let _non_canonical_null = push_array(&mut file, vec![LiteralValue::NullValue(7)]);
     let expected_idx = push_array(
         &mut file,
         vec![
-            LiteralValue::Integer8(42),
+            LiteralValue::Integer(42),
             LiteralValue::Float(2.5),
-            LiteralValue::BuiltinTypeIndex(7),
+            LiteralValue::Accessor(0),
+            LiteralValue::NullValue(0),
+            LiteralValue::MethodAffiliate(7),
         ],
     );
 
     let mut module = Module::new();
-    let c42 = module.consts.push(Const::Int8(42));
+    let c42 = module.consts.push(Const::Int32(42));
+    let c99 = module.consts.push(Const::Int32(99));
     let c25 = module.consts.push(Const::float32(2.5));
-    let c7 = module.consts.push(Const::BuiltinTypeIndex(7));
-    let shape = module.consts.push_array(vec![c42, c25, c7]);
-    let body = resolve_shape(&file, &module, shape).expect("tag-exact rare scalars must match");
+    let c_acc = module.consts.push(Const::AccessorPlaceholder);
+    let c_null = module.consts.push(Const::Null);
+    let c_aff = module.consts.push(Const::MethodAffiliate(7));
+    let shape = module
+        .consts
+        .push_array(vec![c42, c25, c_acc, c_null, c_aff]);
+    let body =
+        resolve_shape(&file, &module, shape).expect("tag-exact canonical scalars must match");
     assert_eq!(resolved_lit_idx(&body), expected_idx);
+
+    // `Const::Int32(99)` must NOT match `[Integer8(99)]` or `[BuiltinTypeIndex(99)]` (`M6`)!
+    let only_i32 = module.consts.push_array(vec![c99]);
+    assert!(matches!(
+        resolve_shape(&file, &module, only_i32),
+        Err(LowerError::UntraceableEntity {
+            kind: EntityKind::LiteralarrayId,
+            ..
+        })
+    ));
 
     // Same numeric values with `Const::Number` (`Double` tag) must NOT collide!
     let mut wrong_tag_mod = Module::new();
     let d42 = wrong_tag_mod.consts.push(Const::number(42.0));
     let d25 = wrong_tag_mod.consts.push(Const::number(2.5));
-    let d7 = wrong_tag_mod.consts.push(Const::number(7.0));
-    let wrong_tag = wrong_tag_mod.consts.push_array(vec![d42, d25, d7]);
+    let wrong_tag = wrong_tag_mod.consts.push_array(vec![d42, d25]);
     assert!(matches!(
         resolve_shape(&file, &wrong_tag_mod, wrong_tag),
         Err(LowerError::UntraceableEntity {
@@ -673,27 +695,49 @@ fn literal_dedup_matches_rare_scalar_kinds_with_tag_exactness() {
 }
 
 #[test]
-fn literal_dedup_matches_ets_implements_without_colliding_with_plain_string() {
-    let (mut file, _) = build_input_file();
+fn literal_dedup_rejects_ets_implements_and_async_method_against_canonical_consts() {
+    let (mut file, entities) = build_input_file();
     let sid = file.strings.get("payload").unwrap();
-    let ets_idx = push_array(&mut file, vec![LiteralValue::EtsImplements(sid)]);
+    let _ets_idx = push_array(&mut file, vec![LiteralValue::EtsImplements(sid)]);
+    let _async_idx = push_array(
+        &mut file,
+        vec![LiteralValue::AsyncMethod(entities.target_idx)],
+    );
 
-    let mut module = Module::new();
-    let sym = module.sym.intern("payload");
-    let c_ets = module.consts.push(Const::EtsImplements(sym));
-    let shape = module.consts.push_array(vec![c_ets]);
-    let body = resolve_shape(&file, &module, shape).expect("EtsImplements matches tag-exactly");
-    assert_eq!(resolved_lit_idx(&body), ets_idx);
-
-    // Plain `Const::String` with identical text must NOT match `EtsImplements`.
+    // Plain `Const::String` must NOT match `LiteralValue::EtsImplements` (`M6`).
     let mut plain_str_mod = Module::new();
     let psym = plain_str_mod.sym.intern("payload");
     let c_str = plain_str_mod.consts.push(Const::String(psym));
-    let wrong = plain_str_mod.consts.push_array(vec![c_str]);
+    let wrong_str = plain_str_mod.consts.push_array(vec![c_str]);
     assert!(matches!(
-        resolve_shape(&file, &plain_str_mod, wrong),
+        resolve_shape(&file, &plain_str_mod, wrong_str),
         Err(LowerError::UntraceableEntity { .. })
     ));
+
+    // Canonical `Const::method_ref` (`LitMethodKind::Method`) must NOT match `AsyncMethod` (`M6`).
+    let mut plain_mref_mod = Module::new();
+    let c_mref = plain_mref_mod
+        .consts
+        .push(Const::method_ref(FuncId::new(entities.target_idx.0)));
+    let wrong_mref = plain_mref_mod.consts.push_array(vec![c_mref]);
+    assert!(matches!(
+        resolve_shape(&file, &plain_mref_mod, wrong_mref),
+        Err(LowerError::UntraceableEntity { .. })
+    ));
+
+    // Adding the canonical `LiteralValue::String` and `LiteralValue::Method` entries succeeds.
+    let str_idx = push_array(&mut file, vec![LiteralValue::String(sid)]);
+    let mref_idx = push_array(&mut file, vec![LiteralValue::Method(entities.target_idx)]);
+    assert_eq!(
+        resolved_lit_idx(&resolve_shape(&file, &plain_str_mod, wrong_str).expect("String matches")),
+        str_idx
+    );
+    assert_eq!(
+        resolved_lit_idx(
+            &resolve_shape(&file, &plain_mref_mod, wrong_mref).expect("Method matches")
+        ),
+        mref_idx
+    );
 }
 
 #[test]
@@ -729,25 +773,28 @@ fn literal_dedup_matches_rare_method_kinds_tag_exactly() {
 }
 
 #[test]
-fn literal_dedup_matches_the_typed_array_and_buffer_ref_family() {
+fn literal_dedup_matches_the_typed_array_family_standalone_and_nested() {
     let (mut file, _) = build_input_file();
     let str_sid = file.strings.get_or_intern("ta-elem");
     let inner = push_array(&mut file, vec![LiteralValue::Integer(7)]);
-    let outer_values = vec![
-        LiteralValue::LiteralBufferIndex(inner),
-        LiteralValue::ArrayU1(vec![true]),
-        LiteralValue::ArrayU8(vec![7]),
-        LiteralValue::ArrayI8(vec![-7]),
-        LiteralValue::ArrayU16(vec![7]),
-        LiteralValue::ArrayI16(vec![-7]),
-        LiteralValue::ArrayU32(vec![7]),
-        LiteralValue::ArrayI32(vec![-7]),
-        LiteralValue::ArrayU64(vec![7]),
-        LiteralValue::ArrayI64(vec![-7]),
-        LiteralValue::ArrayF32(vec![1.5]),
-        LiteralValue::ArrayF64(vec![2.5]),
-        LiteralValue::ArrayString(vec![str_sid]),
+    // Child `LiteralBufferIndex(inner)` must NOT match canonical `ArrayLiteral` (`M6`).
+    let _buf_outer = push_array(&mut file, vec![LiteralValue::LiteralBufferIndex(inner)]);
+    let ta_slots = [
+        push_array(&mut file, vec![LiteralValue::ArrayU1(vec![true])]),
+        push_array(&mut file, vec![LiteralValue::ArrayU8(vec![7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayI8(vec![-7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayU16(vec![7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayI16(vec![-7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayU32(vec![7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayI32(vec![-7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayU64(vec![7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayI64(vec![-7])]),
+        push_array(&mut file, vec![LiteralValue::ArrayF32(vec![1.5])]),
+        push_array(&mut file, vec![LiteralValue::ArrayF64(vec![2.5])]),
+        push_array(&mut file, vec![LiteralValue::ArrayString(vec![str_sid])]),
     ];
+    let mut outer_values = vec![LiteralValue::LiteralArray(inner)];
+    outer_values.extend(ta_slots.iter().copied().map(LiteralValue::LiteralArray));
     let outer = push_array(&mut file, outer_values);
 
     let mut module = Module::new();
@@ -761,9 +808,7 @@ fn literal_dedup_matches_the_typed_array_and_buffer_ref_family() {
     let c_f64 = module.consts.push(Const::number(2.5));
     let c_str = module.consts.push(Const::String(sym));
     let plain_inner = module.consts.push_array(vec![c7]);
-    let buf_ref = module.consts.push(Const::LiteralBufferRef(plain_inner));
-    let children = vec![
-        buf_ref,
+    let ta_consts = [
         module.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::U1,
             items: vec![c_true],
@@ -813,9 +858,27 @@ fn literal_dedup_matches_the_typed_array_and_buffer_ref_family() {
             items: vec![c_str],
         }),
     ];
+    for (&ta_cid, &expected_slot) in ta_consts.iter().zip(ta_slots.iter()) {
+        assert_eq!(
+            resolved_lit_idx(&resolve_shape(&file, &module, ta_cid).expect("root TypedArray")),
+            expected_slot
+        );
+        let wrapped = module.consts.push_array(vec![ta_cid]);
+        assert_eq!(
+            resolved_lit_idx(&resolve_shape(&file, &module, wrapped).expect("1-elem ArrayLiteral")),
+            expected_slot
+        );
+    }
+
+    // 1-element `[plain_inner]` must NOT match `_buf_outer` (`LiteralBufferIndex(inner)`).
+    let one_elem_nested = module.consts.push_array(vec![plain_inner]);
+    assert!(resolve_shape(&file, &module, one_elem_nested).is_err());
+
+    let mut children = vec![plain_inner];
+    children.extend(ta_consts);
     let shape = module.consts.push_array(children);
-    let body = resolve_shape(&file, &module, shape)
-        .expect("every typed-array and buffer-ref payload resolves tag-exactly");
+    let body =
+        resolve_shape(&file, &module, shape).expect("every typed-array child resolves tag-exactly");
     assert_eq!(resolved_lit_idx(&body), outer);
 }
 
@@ -834,13 +897,12 @@ fn literal_dedup_rejects_non_array_trees_and_oob_nested_indices() {
 
     push_array(
         &mut file,
-        vec![LiteralValue::LiteralBufferIndex(LiteralArrayIdx(999))],
+        vec![LiteralValue::LiteralArray(LiteralArrayIdx(999))],
     );
     let mut module = Module::new();
     let c0 = module.consts.push(Const::Int32(0));
     let inner = module.consts.push_array(vec![c0]);
-    let buf_ref = module.consts.push(Const::LiteralBufferRef(inner));
-    let shape = module.consts.push_array(vec![buf_ref]);
+    let shape = module.consts.push_array(vec![inner]);
     assert!(matches!(
         resolve_shape(&file, &module, shape),
         Err(LowerError::UntraceableEntity {
