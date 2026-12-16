@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use erek_ir::{
     BinOp, BlockId, CmpOp, Const, ConstId, ConstView, Edge, EdgeKind, FuncId, InstId, LocalScope,
     Module, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticScalarTy, StaticTy, StaticUnOp,
-    SwitchData, Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
+    SwitchCase, SwitchData, Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
 };
 
 /// Canonical quiet `f64` `NaN` bit pattern (`+qNaN`, `#60`).
@@ -1535,7 +1535,14 @@ pub(crate) fn eval_switch(
     disc_const: ConstView<'_>,
     data: &SwitchData,
 ) -> SwitchEval {
-    for (idx, &(case_cid, target_bb)) in data.cases.iter().enumerate() {
+    for (
+        idx,
+        &SwitchCase {
+            value: case_cid,
+            target: target_bb,
+        },
+    ) in data.cases.iter().enumerate()
+    {
         let Some(case_c) = module.consts.get(case_cid) else {
             return SwitchEval::UnknownFrom(idx);
         };
@@ -1607,7 +1614,7 @@ pub(crate) fn fold_terminator_to_jump(
                 if let Some(phi_inst) = module.inst_mut(phi_id)
                     && let Op::Phi { entries } = &mut phi_inst.op
                 {
-                    entries.retain(|(edge, _)| *edge != norm_edge);
+                    entries.retain(|entry| entry.edge != norm_edge);
                 }
             }
         }
@@ -1630,8 +1637,8 @@ pub(crate) fn fold_terminator_to_jump(
             && let Op::Phi { entries } = &mut phi_inst.op
         {
             let mut seen_norm = false;
-            entries.retain(|(edge, _)| {
-                if *edge == norm_edge {
+            entries.retain(|entry| {
+                if entry.edge == norm_edge {
                     if seen_norm {
                         return false;
                     }
@@ -1882,7 +1889,11 @@ mod tests {
 
         let data = SwitchData {
             discriminant: ValueId::new(0),
-            cases: vec![(c_pos_zero, b0), (c_nan, b1), (c_two, b2)],
+            cases: vec![
+                SwitchCase::new(c_pos_zero, b0),
+                SwitchCase::new(c_nan, b1),
+                SwitchCase::new(c_two, b2),
+            ],
             default_dest: b_def,
         };
         assert_eq!(
@@ -1900,7 +1911,11 @@ mod tests {
 
         let data_with_hole = SwitchData {
             discriminant: ValueId::new(0),
-            cases: vec![(c_pos_zero, b0), (c_hole, b1), (c_two, b2)],
+            cases: vec![
+                SwitchCase::new(c_pos_zero, b0),
+                SwitchCase::new(c_hole, b1),
+                SwitchCase::new(c_two, b2),
+            ],
             default_dest: b_def,
         };
         // Match before `Const::Hole` resolves immediately.

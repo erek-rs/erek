@@ -1497,20 +1497,8 @@ fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption()
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b_left,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    v_ext_pd,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_right,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    p_this,
-                ),
+                erek_ir::PhiInput::normal(b_left, v_ext_pd),
+                erek_ir::PhiInput::normal(b_right, p_this),
             ],
         },
         true,

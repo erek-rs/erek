@@ -576,14 +576,14 @@ fn loop_cut_bail_test_with_phi() {
             lc.exit,
             Op::Phi {
                 entries: vec![
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: lc.test,
                             kind: EdgeKind::Normal,
                         },
                         x9,
                     ),
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: lc.chk,
                             kind: EdgeKind::Normal,
@@ -1750,14 +1750,14 @@ fn loop_cut_rethrow_chain_prop_cond_exit_phi_and_xarm_exit() {
         test,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: midt,
                         kind: EdgeKind::Normal,
                     },
                     norm_v,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: h0,
                         kind: EdgeKind::Normal,
@@ -1793,14 +1793,14 @@ fn loop_cut_rethrow_chain_prop_cond_exit_phi_and_xarm_exit() {
         exit,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b0,
                         kind: EdgeKind::Normal,
                     },
                     init_v,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: test,
                         kind: EdgeKind::Normal,

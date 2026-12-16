@@ -22,7 +22,7 @@ use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
-use erek_ir::{BlockId, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, ValueId};
+use erek_ir::{BlockId, FuncId, FunctionKind, Module, Op, PhiInput, ValueId};
 use erek_opt::optimize_module;
 
 use common::{Halt, Machine, UNDEFINED, V2Builder};
@@ -78,12 +78,8 @@ fn build_converging_module(distinct: bool) -> (Module, FuncId, BlockId, BlockId,
         bd.emit_void(Op::Branch { dest: t });
 
         bd.set_insert_block(t);
-        let n = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Normal,
-        };
         phi = bd.emit_val(Op::Phi {
-            entries: vec![(n(p), v_old), (n(b), v_new)],
+            entries: vec![PhiInput::normal(p, v_old), PhiInput::normal(b, v_new)],
         });
         bd.emit_void(Op::Return { value: Some(phi) });
     }
@@ -124,8 +120,8 @@ fn elimination_refused_when_converging_edges_carry_distinct_values() {
     let value_of = |pred: BlockId| {
         entries
             .iter()
-            .find(|(e, _)| e.from == pred)
-            .map(|(_, v)| *v)
+            .find(|entry| entry.edge.from == pred)
+            .map(|entry| entry.value)
     };
     let v_b = value_of(b).expect("B-mediated phi entry must survive");
     let v_p = value_of(p).expect("direct-edge phi entry must survive");

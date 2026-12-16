@@ -8,7 +8,7 @@ use erek_ir::ssa_build::{emit_inst, shrink_function_data};
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, ConstId, Dialect, Edge,
     EdgeKind, EnvBase, FrameAbi, FuncRole, FunctionData, FunctionKind, LexEnvKind, Module, Op,
-    OwnStoreKind, PropKey, Sym, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
+    OwnStoreKind, PhiInput, PropKey, Sym, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
 };
 
 use crate::lift::backend::SharedModuleBase;
@@ -580,20 +580,8 @@ fn push_spawn_async_helpers(
             b_after_try,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_next_call,
-                            kind: EdgeKind::Normal,
-                        },
-                        res_next,
-                    ),
-                    (
-                        Edge {
-                            from: b_throw_call,
-                            kind: EdgeKind::Normal,
-                        },
-                        res_throw,
-                    ),
+                    PhiInput::normal(b_next_call, res_next),
+                    PhiInput::normal(b_throw_call, res_throw),
                 ],
             },
         );
@@ -1341,20 +1329,8 @@ fn build_init_derived_class_helper(
         b_wire,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_super_null,
-                        kind: EdgeKind::Normal,
-                    },
-                    fn_proto,
-                ),
-                (
-                    Edge {
-                        from: b_super_ok,
-                        kind: EdgeKind::Normal,
-                    },
-                    p_super,
-                ),
+                PhiInput::normal(b_super_null, fn_proto),
+                PhiInput::normal(b_super_ok, p_super),
             ],
         },
     );
@@ -1363,20 +1339,8 @@ fn build_init_derived_class_helper(
         b_wire,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_super_null,
-                        kind: EdgeKind::Normal,
-                    },
-                    null_v,
-                ),
-                (
-                    Edge {
-                        from: b_super_ok,
-                        kind: EdgeKind::Normal,
-                    },
-                    sp,
-                ),
+                PhiInput::normal(b_super_null, null_v),
+                PhiInput::normal(b_super_ok, sp),
             ],
         },
     );
@@ -1892,27 +1856,9 @@ fn build_set_function_name_helper(
         b_join_base,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_sym_empty,
-                        kind: EdgeKind::Normal,
-                    },
-                    empty_s1,
-                ),
-                (
-                    Edge {
-                        from: b_sym_brack,
-                        kind: EdgeKind::Normal,
-                    },
-                    bracketed,
-                ),
-                (
-                    Edge {
-                        from: b_str,
-                        kind: EdgeKind::Normal,
-                    },
-                    str_k,
-                ),
+                PhiInput::normal(b_sym_empty, empty_s1),
+                PhiInput::normal(b_sym_brack, bracketed),
+                PhiInput::normal(b_str, str_k),
             ],
         },
     );
@@ -1971,27 +1917,9 @@ fn build_set_function_name_helper(
         b_define,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_get,
-                        kind: EdgeKind::Normal,
-                    },
-                    g_name,
-                ),
-                (
-                    Edge {
-                        from: b_set,
-                        kind: EdgeKind::Normal,
-                    },
-                    s_name,
-                ),
-                (
-                    Edge {
-                        from: b_plain,
-                        kind: EdgeKind::Normal,
-                    },
-                    base_name,
-                ),
+                PhiInput::normal(b_get, g_name),
+                PhiInput::normal(b_set, s_name),
+                PhiInput::normal(b_plain, base_name),
             ],
         },
     );

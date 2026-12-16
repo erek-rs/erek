@@ -22,12 +22,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use erek_ir::cfg::ExceptionHandlerMap;
-use erek_ir::op::{EtsAsyncKind, LexEnvKind, MemberAttrs, ModuleVarKind, SuperKey};
-use erek_ir::query::peel_closure_func;
+use erek_ir::collections::HybridBitSet;
+use erek_ir::op::{DefineClassData, EtsAsyncKind, LexEnvKind, ModuleVarKind, SuperKey};
+use erek_ir::query::{peel_closure_func, resolve_const_prop_key};
 use erek_ir::ty::{StaticTy, Ty};
 use erek_ir::{
-    BlockId, CallKind, ClassId, ConstId, ConstView, FieldId, FuncId, FunctionData, FunctionKind,
-    InstId, Modifiers, Module, Op, SourceLang, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, ConstView, FieldId, FuncId, FunctionData, FunctionKind, InstId,
+    Modifiers, Module, Op, SourceLang, Sym, ValueDef, ValueId,
 };
 
 use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
@@ -133,8 +134,8 @@ pub(crate) struct ClassHierarchyIndex<'m> {
     record_to_class_def: Vec<Option<ClassDefId>>,
     canonical_static_record: Vec<ClassId>,
     ctor_to_classes: Vec<Vec<ClassDefId>>,
-    method_owner: Vec<Option<(ClassDefId, bool)>>,
-    super_owner: Vec<Option<(ClassDefId, bool)>>,
+    method_owner: Vec<Vec<(ClassDefId, bool)>>,
+    super_owner: Vec<Vec<(ClassDefId, bool)>>,
     this_param_of: Vec<Option<ValueId>>,
     func_obj_param_of: Vec<Option<ValueId>>,
     enclosing_sendable_class: Vec<Option<ClassDefId>>,
@@ -217,7 +218,7 @@ impl<'m> ClassHierarchyIndex<'m> {
         let mut class_def_inst: Vec<Option<InstId>> = Vec::new();
         let mut record_to_class_def: Vec<Option<ClassDefId>> = vec![None; module.classes.len()];
         let mut ctor_to_classes: Vec<Vec<ClassDefId>> = vec![Vec::new(); num_funcs];
-        let mut method_owner: Vec<Option<(ClassDefId, bool)>> = vec![None; num_funcs];
+        let mut method_owner: Vec<Vec<(ClassDefId, bool)>> = vec![Vec::new(); num_funcs];
         let mut enclosing_sendable_class: Vec<Option<ClassDefId>> = vec![None; num_funcs];
         let mut obj_lits: BTreeMap<(InstId, Sym), ObjLitProp> = BTreeMap::new();
 
@@ -289,39 +290,14 @@ impl<'m> ClassHierarchyIndex<'m> {
                     };
                     let mut mark_lex_or_cap = false;
                     match &inst.op {
-                        Op::DefineClass(cls) => {
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            let is_sendable = matches!(inst.op, Op::DefineSendableClass(_));
                             mark_lex_or_cap = true;
                             let cid = index_class_def(
                                 module,
                                 fid,
-                                cls.ctor,
-                                cls.heritage,
-                                cls.members,
-                                &cls.member_attrs,
-                                false,
-                                &mut classes,
-                                &mut ctor_to_classes,
-                                &mut method_owner,
-                                &mut enclosing_sendable_class,
-                                &mut capture_sites,
-                                &mut child_funcs_of[fi],
-                                iid,
-                            );
-                            class_def_inst.push(Some(iid));
-                            if let Some(slot) = class_by_inst.get_mut(iid.index()) {
-                                *slot = Some(cid);
-                            }
-                        }
-                        Op::DefineSendableClass(cls) => {
-                            mark_lex_or_cap = true;
-                            let cid = index_class_def(
-                                module,
-                                fid,
-                                cls.ctor,
-                                cls.heritage,
-                                cls.members,
-                                &cls.member_attrs,
-                                true,
+                                cls,
+                                is_sendable,
                                 &mut classes,
                                 &mut ctor_to_classes,
                                 &mut method_owner,
@@ -562,11 +538,7 @@ impl<'m> ClassHierarchyIndex<'m> {
             };
             let cls = &mut classes[cid.index()];
             if let Some(gfid) = acc.getter {
-                if let Some(slot) = method_owner.get_mut(gfid.index())
-                    && slot.is_none()
-                {
-                    *slot = Some((cid, acc.is_static));
-                }
+                record_cha_method_owner(&mut method_owner, gfid, (cid, acc.is_static));
                 if cls.is_sendable
                     && let Some(slot) = enclosing_sendable_class.get_mut(gfid.index())
                     && slot.is_none()
@@ -581,11 +553,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                 map.entry(acc.prop).or_default().push(gfid);
             }
             if let Some(sfid) = acc.setter {
-                if let Some(slot) = method_owner.get_mut(sfid.index())
-                    && slot.is_none()
-                {
-                    *slot = Some((cid, acc.is_static));
-                }
+                record_cha_method_owner(&mut method_owner, sfid, (cid, acc.is_static));
                 if cls.is_sendable
                     && let Some(slot) = enclosing_sendable_class.get_mut(sfid.index())
                     && slot.is_none()
@@ -644,23 +612,31 @@ impl<'m> ClassHierarchyIndex<'m> {
         let mut super_wl: Vec<FuncId> = super_owner
             .iter()
             .enumerate()
-            .filter_map(|(fi, s)| s.map(|_| FuncId::new(fi as u32)))
+            .filter_map(|(fi, owners)| (!owners.is_empty()).then_some(FuncId::new(fi as u32)))
             .collect();
         while let Some(parent) = super_wl.pop() {
-            let Some(owner) = super_owner.get(parent.index()).copied().flatten() else {
+            let Some(parent_owners) = super_owner.get(parent.index()).cloned() else {
                 continue;
             };
+            if parent_owners.is_empty() {
+                continue;
+            }
             if let Some(children) = child_funcs_of.get(parent.index()) {
                 for &child in children {
                     let is_arrow = module.func(child).is_some_and(|fd| {
                         matches!(fd.kind, FunctionKind::Arrow | FunctionKind::AsyncArrow)
                     });
-                    if is_arrow
-                        && let Some(slot) = super_owner.get_mut(child.index())
-                        && slot.is_none()
-                    {
-                        *slot = Some(owner);
-                        super_wl.push(child);
+                    if is_arrow && let Some(child_owners) = super_owner.get_mut(child.index()) {
+                        let mut added = false;
+                        for &owner in &parent_owners {
+                            if !child_owners.contains(&owner) {
+                                child_owners.push(owner);
+                                added = true;
+                            }
+                        }
+                        if added {
+                            super_wl.push(child);
+                        }
                     }
                 }
             }
@@ -1178,25 +1154,30 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 }
                             }
                             Prov::ClassObj(sc) => {
-                                let caller_cls = self
+                                let caller_owners = self
                                     .super_owner
                                     .get(caller.index())
-                                    .copied()
-                                    .flatten()
-                                    .map(|(c, _)| c);
-                                if caller_cls == Some(sc) {
-                                    if let Some(cls) = self.classes.get(sc.index()) {
-                                        for &sup in &cls.super_classes {
-                                            if let Some(ctor) =
-                                                self.classes.get(sup.index()).and_then(|s| s.ctor)
-                                                && ctor != caller
-                                            {
-                                                targets.insert(ctor);
-                                            }
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let matches_caller_owner =
+                                    caller_owners.iter().any(|&(c, _)| c == sc);
+                                let has_other_owner = caller_owners.is_empty()
+                                    || caller_owners.iter().any(|&(c, _)| c != sc);
+                                if matches_caller_owner
+                                    && let Some(cls) = self.classes.get(sc.index())
+                                {
+                                    for &sup in &cls.super_classes {
+                                        if let Some(ctor) =
+                                            self.classes.get(sup.index()).and_then(|s| s.ctor)
+                                            && ctor != caller
+                                        {
+                                            targets.insert(ctor);
                                         }
                                     }
-                                } else if let Some(ctor) =
-                                    self.classes.get(sc.index()).and_then(|scls| scls.ctor)
+                                }
+                                if has_other_owner
+                                    && let Some(ctor) =
+                                        self.classes.get(sc.index()).and_then(|scls| scls.ctor)
                                     && ctor != caller
                                 {
                                     targets.insert(ctor);
@@ -1206,16 +1187,18 @@ impl<'m> ClassHierarchyIndex<'m> {
                         }
                     }
                     if targets.is_empty()
-                        && let Some((cid, _)) =
-                            self.super_owner.get(caller.index()).copied().flatten()
-                        && let Some(cls) = self.classes.get(cid.index())
+                        && let Some(owners) = self.super_owner.get(caller.index())
                     {
-                        for &sc in &cls.super_classes {
-                            if let Some(ctor) =
-                                self.classes.get(sc.index()).and_then(|scls| scls.ctor)
-                                && ctor != caller
-                            {
-                                targets.insert(ctor);
+                        for &(cid, _) in owners {
+                            if let Some(cls) = self.classes.get(cid.index()) {
+                                for &sc in &cls.super_classes {
+                                    if let Some(ctor) =
+                                        self.classes.get(sc.index()).and_then(|scls| scls.ctor)
+                                        && ctor != caller
+                                    {
+                                        targets.insert(ctor);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1416,22 +1399,24 @@ impl<'m> ClassHierarchyIndex<'m> {
                 match v.def {
                     ValueDef::Param(_) => {
                         if self.this_param_of.get(func.index()).copied().flatten() == Some(val) {
-                            if let Some((cid, is_static)) =
-                                self.method_owner.get(func.index()).copied().flatten()
+                            if let Some(owners) = self.method_owner.get(func.index())
+                                && !owners.is_empty()
                             {
-                                let p = if is_static {
-                                    Prov::ClassObj(cid)
-                                } else if self
-                                    .classes
-                                    .get(cid.index())
-                                    .is_some_and(|c| c.static_record.is_some())
-                                {
-                                    Prov::ConeInst(cid)
-                                } else {
-                                    Prov::ClassInst(cid)
-                                };
                                 let fr = &mut frames[top_idx];
-                                insert_prov_checked(&mut fr.out, p, &mut fr.truncated);
+                                for &(cid, is_static) in owners {
+                                    let p = if is_static {
+                                        Prov::ClassObj(cid)
+                                    } else if self
+                                        .classes
+                                        .get(cid.index())
+                                        .is_some_and(|c| c.static_record.is_some())
+                                    {
+                                        Prov::ConeInst(cid)
+                                    } else {
+                                        Prov::ClassInst(cid)
+                                    };
+                                    insert_prov_checked(&mut fr.out, p, &mut fr.truncated);
+                                }
                             } else {
                                 add_static_ty_fallback = true;
                             }
@@ -1567,8 +1552,8 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 if entries.is_empty() {
                                     frames[top_idx].incomplete = true;
                                 } else {
-                                    for (_, incoming) in entries {
-                                        frames[top_idx].work.push((func, *incoming));
+                                    for entry in entries {
+                                        frames[top_idx].work.push((func, entry.value));
                                     }
                                 }
                             }
@@ -1699,15 +1684,15 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 ..
                             } => {
                                 frames[top_idx].incomplete = true;
-                                if let Some((cid, is_static)) =
-                                    self.super_owner.get(func.index()).copied().flatten()
-                                {
-                                    self.lookup_super_member(
-                                        cid,
-                                        is_static,
-                                        *name,
-                                        &mut frames[top_idx].out,
-                                    );
+                                if let Some(owners) = self.super_owner.get(func.index()) {
+                                    for &(cid, is_static) in owners {
+                                        self.lookup_super_member(
+                                            cid,
+                                            is_static,
+                                            *name,
+                                            &mut frames[top_idx].out,
+                                        );
+                                    }
                                 }
                             }
                             Op::LoadProp { object, name }
@@ -1911,7 +1896,9 @@ impl<'m> ClassHierarchyIndex<'m> {
                                         | CallKind::SuperSpread
                                         | CallKind::SuperArrow
                                 ) {
-                                    if let Some(cids) = self.ctor_to_classes.get(func.index()) {
+                                    if let Some(cids) = self.ctor_to_classes.get(func.index())
+                                        && !cids.is_empty()
+                                    {
                                         for &cid in cids {
                                             insert_prov(
                                                 &mut frames[top_idx].out,
@@ -1934,10 +1921,32 @@ impl<'m> ClassHierarchyIndex<'m> {
                                                 }
                                             }
                                         }
-                                    } else if let Some((cid, false)) =
-                                        self.super_owner.get(func.index()).copied().flatten()
+                                    } else if let Some(owners) = self.super_owner.get(func.index())
                                     {
-                                        insert_prov(&mut frames[top_idx].out, Prov::ClassInst(cid));
+                                        for &(cid, is_static) in owners {
+                                            if !is_static {
+                                                insert_prov(
+                                                    &mut frames[top_idx].out,
+                                                    Prov::ClassInst(cid),
+                                                );
+                                                if let Some(cls) = self.classes.get(cid.index()) {
+                                                    for &sc in &cls.super_classes {
+                                                        if let Some(sctor) = self
+                                                            .classes
+                                                            .get(sc.index())
+                                                            .and_then(|s| s.ctor)
+                                                            && let Some(srets) =
+                                                                self.func_returns.get(sctor.index())
+                                                        {
+                                                            union_prov_set(
+                                                                &mut frames[top_idx].out,
+                                                                srets,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
@@ -2712,8 +2721,8 @@ impl<'m> ClassHierarchyIndex<'m> {
                         if entries.is_empty() {
                             return None;
                         }
-                        for (_, inc) in entries {
-                            frames[top_idx].work.push((func, *inc));
+                        for entry in entries {
+                            frames[top_idx].work.push((func, entry.value));
                         }
                     }
                     Op::CheckCast {
@@ -4403,13 +4412,26 @@ fn eval_named_class_chain_memoized(
     acc
 }
 
+#[inline]
+fn record_cha_method_owner(
+    method_owner: &mut [Vec<(ClassDefId, bool)>],
+    mfid: FuncId,
+    owner: (ClassDefId, bool),
+) {
+    if let Some(owners) = method_owner.get_mut(mfid.index())
+        && !owners.contains(&owner)
+    {
+        owners.push(owner);
+    }
+}
+
 fn index_static_class_data(
     module: &Module,
     rcid: ClassId,
     cls_data: &erek_ir::ClassData,
     classes: &mut Vec<ClassDef>,
     ctor_to_classes: &mut [Vec<ClassDefId>],
-    method_owner: &mut [Option<(ClassDefId, bool)>],
+    method_owner: &mut [Vec<(ClassDefId, bool)>],
 ) -> ClassDefId {
     let cid = ClassDefId(classes.len() as u32);
     let mut ctor: Option<FuncId> = None;
@@ -4432,22 +4454,14 @@ fn index_static_class_data(
             if let Some(list) = ctor_to_classes.get_mut(mfid.index()) {
                 list.push(cid);
             }
-            if let Some(slot) = method_owner.get_mut(mfid.index())
-                && slot.is_none()
-            {
-                *slot = Some((cid, false));
-            }
+            record_cha_method_owner(method_owner, mfid, (cid, false));
             continue;
         }
         if crate::module_link::is_singleton_init_func(module, fd) {
             continue;
         }
         let is_static = fd.modifiers.contains(Modifiers::STATIC);
-        if let Some(slot) = method_owner.get_mut(mfid.index())
-            && slot.is_none()
-        {
-            *slot = Some((cid, is_static));
-        }
+        record_cha_method_owner(method_owner, mfid, (cid, is_static));
         match fd.kind {
             FunctionKind::Setter => {
                 let map = if is_static {
@@ -4501,31 +4515,29 @@ fn index_static_class_data(
 fn index_class_def(
     module: &Module,
     enclosing_func: FuncId,
-    ctor: FuncId,
-    heritage: Option<ValueId>,
-    members: ConstId,
-    member_attrs: &[MemberAttrs],
+    cls: &DefineClassData,
     is_sendable: bool,
     classes: &mut Vec<ClassDef>,
     ctor_to_classes: &mut [Vec<ClassDefId>],
-    method_owner: &mut [Option<(ClassDefId, bool)>],
+    method_owner: &mut [Vec<(ClassDefId, bool)>],
     enclosing_sendable_class: &mut [Option<ClassDefId>],
     capture_sites: &mut Vec<(InstId, FuncId)>,
     parent_children: &mut Vec<FuncId>,
     def_iid: InstId,
 ) -> ClassDefId {
+    let ctor = cls.ctor;
     let cid = ClassDefId(classes.len() as u32);
     if let Some(list) = ctor_to_classes.get_mut(ctor.index()) {
         list.push(cid);
     }
-    if let Some(slot) = method_owner.get_mut(ctor.index()) {
-        *slot = Some((cid, false));
-    }
+    record_cha_method_owner(method_owner, ctor, (cid, false));
     if is_sendable && let Some(slot) = enclosing_sendable_class.get_mut(ctor.index()) {
         *slot = Some(cid);
     }
     capture_sites.push((def_iid, ctor));
     push_unique_func(parent_children, ctor);
+    let mut recorded_capture_funcs = HybridBitSet::new();
+    let _ = recorded_capture_funcs.insert(ctor.raw());
 
     let mut instance_methods: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut static_methods: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
@@ -4534,106 +4546,62 @@ fn index_class_def(
     let mut instance_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let mut static_setters: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
 
-    if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(members) {
-        let tail_count = items
-            .last()
-            .and_then(|&tail_cid| match module.consts.get(tail_cid) {
-                Some(ConstView::Int8(v)) => Some(v as usize),
-                Some(ConstView::Int32(v)) => ((v as i32) >= 0).then_some(v as usize),
-                Some(ConstView::Number(bits)) => {
-                    let v = f64::from_bits(bits);
-                    (v.is_finite() && v >= 0.0).then_some(v as usize)
-                }
-                Some(ConstView::Int64(v)) => (v >= 0).then_some(v as usize),
-                Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
-                _ => None,
-            });
-        let mut idx = 0usize;
-        let mut pair_idx = 0usize;
-        while idx + 1 < items.len() {
-            if let (
-                Some(ConstView::String(name_sym)),
-                Some(ConstView::MethodRef {
-                    func: mfid,
-                    kind: lit_kind,
-                }),
-            ) = (
-                module.consts.get(items[idx]),
-                module.consts.get(items[idx + 1]),
-            ) {
-                let fallback_kind = || match lit_kind {
-                    erek_ir::LitMethodKind::Getter => Some(FunctionKind::Getter),
-                    erek_ir::LitMethodKind::Setter => Some(FunctionKind::Setter),
-                    _ => module.func(mfid).map(|f| f.kind),
-                };
-                let (is_static, kind_opt) = if let Some(attr) = member_attrs.get(pair_idx) {
-                    (attr.is_static, Some(attr.kind))
-                } else if member_attrs.is_empty() {
-                    let static_by_tail = tail_count.is_some_and(|n| pair_idx >= n);
-                    (static_by_tail, fallback_kind())
-                } else {
-                    (false, fallback_kind())
-                };
-
-                if let Some(slot) = method_owner.get_mut(mfid.index()) {
-                    *slot = Some((cid, is_static));
-                }
-                if is_sendable && let Some(slot) = enclosing_sendable_class.get_mut(mfid.index()) {
-                    *slot = Some(cid);
-                }
-                capture_sites.push((def_iid, mfid));
-                push_unique_func(parent_children, mfid);
-
-                match kind_opt {
-                    Some(FunctionKind::Setter) => {
-                        let map = if is_static {
-                            &mut static_setters
-                        } else {
-                            &mut instance_setters
-                        };
-                        map.entry(name_sym).or_default().push(mfid);
-                    }
-                    Some(FunctionKind::Getter) => {
-                        let map = if is_static {
-                            &mut static_getters
-                        } else {
-                            &mut instance_getters
-                        };
-                        map.entry(name_sym).or_default().push(mfid);
-                    }
-                    _ => {
-                        let map = if is_static {
-                            &mut static_methods
-                        } else {
-                            &mut instance_methods
-                        };
-                        map.entry(name_sym).or_default().push(mfid);
-                    }
-                }
-                pair_idx += 1;
-                idx += 2;
-            } else {
-                if let Some(ConstView::MethodRef { func: mfid, .. }) = module.consts.get(items[idx])
-                {
-                    capture_sites.push((def_iid, mfid));
-                    push_unique_func(parent_children, mfid);
-                }
-                idx += 1;
-            }
+    cls.for_each_method_member(module, is_sendable, |m| {
+        let mfid = m.func;
+        record_cha_method_owner(method_owner, mfid, (cid, m.is_static));
+        if is_sendable && let Some(slot) = enclosing_sendable_class.get_mut(mfid.index()) {
+            *slot = Some(cid);
         }
-        if idx < items.len()
-            && let Some(ConstView::MethodRef { func: mfid, .. }) = module.consts.get(items[idx])
-        {
+        if recorded_capture_funcs.insert(mfid.raw()) {
             capture_sites.push((def_iid, mfid));
-            push_unique_func(parent_children, mfid);
         }
-    }
+        push_unique_func(parent_children, mfid);
+
+        if let Some(name_sym) = m
+            .key_sym
+            .or_else(|| resolve_const_prop_key(module, m.key).as_sym())
+        {
+            let map = match m.kind {
+                FunctionKind::Setter => {
+                    if m.is_static {
+                        &mut static_setters
+                    } else {
+                        &mut instance_setters
+                    }
+                }
+                FunctionKind::Getter => {
+                    if m.is_static {
+                        &mut static_getters
+                    } else {
+                        &mut instance_getters
+                    }
+                }
+                _ => {
+                    if m.is_static {
+                        &mut static_methods
+                    } else {
+                        &mut instance_methods
+                    }
+                }
+            };
+            map.entry(name_sym).or_default().push(mfid);
+        }
+    });
+
+    // Preserve lexical-child / capture-site discovery for any unpaired or nested
+    // `MethodRef` inside `cls.members` without duplicating paired method entries.
+    module.consts.visit_method_refs(cls.members, |mfid, _kind| {
+        if recorded_capture_funcs.insert(mfid.raw()) {
+            capture_sites.push((def_iid, mfid));
+        }
+        push_unique_func(parent_children, mfid);
+    });
 
     classes.push(ClassDef {
         ctor: Some(ctor),
         enclosing_func: Some(enclosing_func),
         static_record: None,
-        heritage,
+        heritage: cls.heritage,
         is_sendable,
         super_classes: Vec::new(),
         sub_classes: Vec::new(),
@@ -4658,14 +4626,10 @@ fn attach_class_member(
     name: Sym,
     mfid: FuncId,
     is_static: bool,
-    method_owner: &mut [Option<(ClassDefId, bool)>],
+    method_owner: &mut [Vec<(ClassDefId, bool)>],
     enclosing_sendable_class: &mut [Option<ClassDefId>],
 ) {
-    if let Some(slot) = method_owner.get_mut(mfid.index())
-        && slot.is_none()
-    {
-        *slot = Some((cid, is_static));
-    }
+    record_cha_method_owner(method_owner, mfid, (cid, is_static));
     if cls.is_sendable
         && let Some(slot) = enclosing_sendable_class.get_mut(mfid.index())
         && slot.is_none()

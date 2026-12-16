@@ -69,9 +69,9 @@ pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
                     saw_leaf = true;
                 }
                 Some(Op::Phi { entries }) if !entries.is_empty() => {
-                    for (_, inc) in entries {
-                        if *inc != pv {
-                            stack.push(*inc);
+                    for entry in entries {
+                        if entry.value != pv {
+                            stack.push(entry.value);
                         }
                     }
                 }

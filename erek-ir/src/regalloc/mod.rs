@@ -48,7 +48,7 @@ mod tests {
     use super::*;
     use crate::build::FuncBuilder;
     use crate::frame::FrameAbi;
-    use crate::function::{Catch, Edge, EdgeKind, TryRegion};
+    use crate::function::{Catch, TryRegion};
     use crate::id::BlockId;
     use crate::module::{Dialect, FunctionKind, Module};
     use crate::op::{BinOp, CallKind, Op};
@@ -122,20 +122,8 @@ mod tests {
         b.switch_to_block(handler);
         let h_phi = b.emit_phi_edges(
             vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v_entry,
-                ),
-                (
-                    Edge {
-                        from: prot_b,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    p0,
-                ),
+                crate::PhiInput::exceptional(entry, v_entry),
+                crate::PhiInput::exceptional(prot_b, p0),
             ],
             Ty::Any,
         );

@@ -439,8 +439,8 @@ impl<'m> TaintProblem<'m> {
                         if entries.is_empty() {
                             return false;
                         }
-                        for (_, inc) in entries {
-                            stack.push((*inc, depth));
+                        for entry in entries {
+                            stack.push((entry.value, depth));
                         }
                     }
                     Some(Op::LoadProp { object, name }) => {

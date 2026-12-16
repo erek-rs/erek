@@ -52,9 +52,9 @@ fn awaited_mentions_val(module: &Module, start: ValueId, target: ValueId) -> boo
             | Op::ThrowUndefinedIfHoleWithName { value: src, .. }
             | Op::AwaitUncaught { value: src, .. } => stack.push(*src),
             Op::Phi { entries } => {
-                for &(_, inc) in entries {
-                    if inc != cur {
-                        stack.push(inc);
+                for entry in entries {
+                    if entry.value != cur {
+                        stack.push(entry.value);
                     }
                 }
             }
@@ -91,9 +91,9 @@ fn awaited_traces_exclusively_to(module: &Module, start: ValueId, target: ValueI
                 if entries.is_empty() {
                     return false;
                 }
-                for &(_, inc) in entries {
-                    if inc != cur {
-                        stack.push(inc);
+                for entry in entries {
+                    if entry.value != cur {
+                        stack.push(entry.value);
                     }
                 }
             }
@@ -312,7 +312,7 @@ fn check_clean_dynamic_import(
                         }
                     }
                 }
-                Op::Phi { entries } if entries.iter().any(|&(_, inc)| inc == cur_ns) => {
+                Op::Phi { entries } if entries.iter().any(|entry| entry.value == cur_ns) => {
                     if let Some(r) = u_inst.result
                         && ns_seen.insert(r)
                     {
@@ -500,11 +500,11 @@ impl NsImportIndex {
                         Op::Phi { entries } if !entries.is_empty() => {
                             let mut merged = Vec::new();
                             let mut all_valid = true;
-                            for &(_, inc) in entries {
-                                if is_nullish_val(module, inc) {
+                            for entry in entries {
+                                if is_nullish_val(module, entry.value) {
                                     continue;
                                 }
-                                if let Some(cids) = ns_val_to_cids.get(&inc) {
+                                if let Some(cids) = ns_val_to_cids.get(&entry.value) {
                                     push_unique_cids(&mut merged, cids);
                                 } else {
                                     all_valid = false;

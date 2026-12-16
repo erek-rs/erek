@@ -15,9 +15,10 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, Const, ConstView, Edge,
-    EdgeKind, EnvBase, EsModule, FrameAbi, FuncId, FunctionData, FunctionKind, InstId, Modifiers,
-    Module, ModuleRecord, ModuleRecordKind, ModuleRequest, Op, SwitchData, ValueDef, verify_module,
+    BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, Const, ConstView, EnvBase,
+    EsModule, FrameAbi, FuncId, FunctionData, FunctionKind, InstId, Modifiers, Module,
+    ModuleRecord, ModuleRecordKind, ModuleRequest, Op, PhiInput, SwitchCase, SwitchData, ValueDef,
+    verify_module,
 };
 use erek_opt::dce::{Adce, CfgSimplify};
 use erek_opt::inline::{InlinePolicy, SkipReason, inline_module};
@@ -132,57 +133,38 @@ fn sccp_folds_switch_case_hit_shared_target_and_default_with_phi_pruning() {
             // so folding to `arm_hit` must NOT prune `arm_hit`'s own edge!
             b.emit_void(Op::Switch(Box::new(SwitchData {
                 discriminant: disc,
-                cases: vec![(c_ten_a, arm_hit), (c_ten_b, arm_dead), (c_twenty, arm_hit)],
+                cases: vec![
+                    SwitchCase::new(c_ten_a, arm_hit),
+                    SwitchCase::new(c_ten_b, arm_dead),
+                    SwitchCase::new(c_twenty, arm_hit),
+                ],
                 default_dest: arm_def,
             })));
 
-            let norm_entry = Edge {
-                from: entry,
-                kind: EdgeKind::Normal,
-            };
-
             b.set_insert_block(arm_hit);
             let p_hit = b.emit_val(Op::Phi {
-                entries: vec![(norm_entry, seed_hit)],
+                entries: vec![PhiInput::normal(entry, seed_hit)],
             });
             b.emit_void(Op::Branch { dest: join });
 
             b.set_insert_block(arm_dead);
             let p_dead = b.emit_val(Op::Phi {
-                entries: vec![(norm_entry, seed_dead)],
+                entries: vec![PhiInput::normal(entry, seed_dead)],
             });
             b.emit_void(Op::Branch { dest: join });
 
             b.set_insert_block(arm_def);
             let p_def = b.emit_val(Op::Phi {
-                entries: vec![(norm_entry, seed_def)],
+                entries: vec![PhiInput::normal(entry, seed_def)],
             });
             b.emit_void(Op::Branch { dest: join });
 
             b.set_insert_block(join);
             let (jp_id, jp_val) = b.emit(Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: arm_hit,
-                            kind: EdgeKind::Normal,
-                        },
-                        p_hit,
-                    ),
-                    (
-                        Edge {
-                            from: arm_dead,
-                            kind: EdgeKind::Normal,
-                        },
-                        p_dead,
-                    ),
-                    (
-                        Edge {
-                            from: arm_def,
-                            kind: EdgeKind::Normal,
-                        },
-                        p_def,
-                    ),
+                    PhiInput::normal(arm_hit, p_hit),
+                    PhiInput::normal(arm_dead, p_dead),
+                    PhiInput::normal(arm_def, p_def),
                 ],
             });
             join_phi_iid = jp_id;
@@ -262,7 +244,10 @@ fn sccp_switch_signed_zero_nan_unknown_case_and_bottom_discriminant() {
             let c_nan = b.konst(Const::number(f64::NAN));
             b.emit_void(Op::Switch(Box::new(SwitchData {
                 discriminant: disc,
-                cases: vec![(c_pos_zero, b_zero), (c_nan, b_nan)],
+                cases: vec![
+                    SwitchCase::new(c_pos_zero, b_zero),
+                    SwitchCase::new(c_nan, b_nan),
+                ],
                 default_dest: b_def,
             })));
 
@@ -331,7 +316,11 @@ fn sccp_switch_signed_zero_nan_unknown_case_and_bottom_discriminant() {
         let c_two = b.konst(Const::number(2.0));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: disc,
-            cases: vec![(c_one, arm_false), (c_i64, arm_unk), (c_two, arm_after)],
+            cases: vec![
+                SwitchCase::new(c_one, arm_false),
+                SwitchCase::new(c_i64, arm_unk),
+                SwitchCase::new(c_two, arm_after),
+            ],
             default_dest: arm_def,
         })));
 
@@ -356,34 +345,10 @@ fn sccp_switch_signed_zero_nan_unknown_case_and_bottom_discriminant() {
         b.set_insert_block(join);
         let (jp_id, jp_val) = b.emit(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: arm_false,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_dead,
-                ),
-                (
-                    Edge {
-                        from: arm_unk,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_u,
-                ),
-                (
-                    Edge {
-                        from: arm_after,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_a,
-                ),
-                (
-                    Edge {
-                        from: arm_def,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_d,
-                ),
+                PhiInput::normal(arm_false, v_dead),
+                PhiInput::normal(arm_unk, v_u),
+                PhiInput::normal(arm_after, v_a),
+                PhiInput::normal(arm_def, v_d),
             ],
         });
         join_phi = jp_id;
@@ -418,7 +383,7 @@ fn sccp_switch_signed_zero_nan_unknown_case_and_bottom_discriminant() {
         let c1 = b.konst(Const::number(1.0));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: p,
-            cases: vec![(c1, a1)],
+            cases: vec![SwitchCase::new(c1, a1)],
             default_dest: a2,
         })));
         b.set_insert_block(a1);
@@ -469,19 +434,13 @@ fn peephole_and_cfg_simplify_collapse_and_remap_switch_targets() {
             let c2 = b.konst(Const::number(2.0));
             b.emit_void(Op::Switch(Box::new(SwitchData {
                 discriminant: disc.unwrap(),
-                cases: vec![(c1, dest), (c2, dest)],
+                cases: vec![SwitchCase::new(c1, dest), SwitchCase::new(c2, dest)],
                 default_dest: dest,
             })));
 
             b.set_insert_block(dest);
             let pv = b.emit_val(Op::Phi {
-                entries: vec![(
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v42,
-                )],
+                entries: vec![PhiInput::normal(entry, v42)],
             });
             b.emit_void(Op::Return { value: Some(pv) });
         }
@@ -532,7 +491,7 @@ fn peephole_and_cfg_simplify_collapse_and_remap_switch_targets() {
         let c1 = b.konst(Const::number(1.0));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: p,
-            cases: vec![(c1, j1)],
+            cases: vec![SwitchCase::new(c1, j1)],
             default_dest: j2,
         })));
 
@@ -577,31 +536,19 @@ fn peephole_and_cfg_simplify_collapse_and_remap_switch_targets() {
         let c_zero = b.konst(Const::number(0.0));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: p,
-            cases: vec![(c_zero, arm_a)],
+            cases: vec![SwitchCase::new(c_zero, arm_a)],
             default_dest: arm_b,
         })));
 
         b.set_insert_block(arm_a);
         let pa = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: mid,
-                    kind: EdgeKind::Normal,
-                },
-                v1,
-            )],
+            entries: vec![PhiInput::normal(mid, v1)],
         });
         b.emit_void(Op::Return { value: Some(pa) });
 
         b.set_insert_block(arm_b);
         let pb = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: mid,
-                    kind: EdgeKind::Normal,
-                },
-                v2,
-            )],
+            entries: vec![PhiInput::normal(mid, v2)],
         });
         b.emit_void(Op::Return { value: Some(pb) });
     }
@@ -648,7 +595,7 @@ fn inline_splices_callee_with_switch_and_rekeys_caller_post_call_switch() {
         let k2 = b.konst(Const::number(2.0));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: x_p,
-            cases: vec![(k1, c1_bb), (k2, c2_bb)],
+            cases: vec![SwitchCase::new(k1, c1_bb), SwitchCase::new(k2, c2_bb)],
             default_dest: def_bb,
         })));
 
@@ -709,17 +656,13 @@ fn inline_splices_callee_with_switch_and_rekeys_caller_post_call_switch() {
         let k15 = b.konst(Const::number(15.0));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: call_res,
-            cases: vec![(k15, s_15)],
+            cases: vec![SwitchCase::new(k15, s_15)],
             default_dest: s_other,
         })));
 
-        let norm_call = Edge {
-            from: call_bb,
-            kind: EdgeKind::Normal,
-        };
         b.set_insert_block(s_15);
         let ok_phi = b.emit_val(Op::Phi {
-            entries: vec![(norm_call, call_res)],
+            entries: vec![PhiInput::normal(call_bb, call_res)],
         });
         let hundred = b.emit_number(100.0);
         let out = b.emit_val(Op::BinaryOp {
@@ -731,7 +674,7 @@ fn inline_splices_callee_with_switch_and_rekeys_caller_post_call_switch() {
 
         b.set_insert_block(s_other);
         let bad_phi = b.emit_val(Op::Phi {
-            entries: vec![(norm_call, recv)],
+            entries: vec![PhiInput::normal(call_bb, recv)],
         });
         b.emit_void(Op::Return {
             value: Some(bad_phi),
@@ -1032,7 +975,7 @@ fn inline_counts_switch_cases_toward_ic8_slot_budget() {
             let mut cases = Vec::with_capacity(num_cases);
             for i in 0..num_cases {
                 let c = b.konst(Const::Int32(i as u32));
-                cases.push((c, hit_bb));
+                cases.push(SwitchCase::new(c, hit_bb));
             }
             b.emit_void(Op::Switch(Box::new(SwitchData {
                 discriminant: disc,

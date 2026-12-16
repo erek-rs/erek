@@ -438,11 +438,11 @@ pub(super) fn lower_switch(ctx: &mut IselCtx<'_, '_>, sw: &SwitchData) -> Result
     // 1. Dense `UIntSwitchImm` fast path (`>= 2` distinct `u32` cases, dense span).
     let mut all_u32 = true;
     let mut u_map: BTreeMap<u32, BlockId> = BTreeMap::new();
-    for &(cid, target_bb) in &sw.cases {
-        if let Some(c) = ctx.module.consts.get(cid)
+    for case in &sw.cases {
+        if let Some(c) = ctx.module.consts.get(case.value)
             && let Some(uv) = const_as_switch_u32(c)
         {
-            u_map.entry(uv).or_insert(target_bb);
+            u_map.entry(uv).or_insert(case.target);
         } else {
             all_u32 = false;
             break;
@@ -481,11 +481,11 @@ pub(super) fn lower_switch(ctx: &mut IselCtx<'_, '_>, sw: &SwitchData) -> Result
     let mut all_strings = true;
     let mut seen_strs: HashSet<StringId> = HashSet::new();
     let mut str_cases_raw: Vec<(StringId, BlockId)> = Vec::new();
-    for &(cid, target_bb) in &sw.cases {
-        if let Some(ConstView::String(sym)) = ctx.module.consts.get(cid) {
+    for case in &sw.cases {
+        if let Some(ConstView::String(sym)) = ctx.module.consts.get(case.value) {
             let sid = ctx.pool.intern_sym(ctx.module, sym, false);
             if seen_strs.insert(sid) {
-                str_cases_raw.push((sid, target_bb));
+                str_cases_raw.push((sid, case.target));
             }
         } else {
             all_strings = false;
@@ -514,7 +514,9 @@ pub(super) fn lower_switch(ctx: &mut IselCtx<'_, '_>, sw: &SwitchData) -> Result
     // 3. General `JStrictEqual` cascade preserving first-match-wins order (`N20`).
     let val_r = ctx.read_reg8(sw.discriminant, 0)?;
     let mut seen_cids: HashSet<ConstId> = HashSet::new();
-    for &(cid, target_bb) in &sw.cases {
+    for case in &sw.cases {
+        let cid = case.value;
+        let target_bb = case.target;
         if !seen_cids.insert(cid) {
             continue;
         }

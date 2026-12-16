@@ -654,20 +654,8 @@ fn es2abc_name_unmangling_inferred_name_and_default_param_length() {
             b_join,
             Op::Phi {
                 entries: vec![
-                    (
-                        erek_ir::Edge {
-                            from: b0,
-                            kind: erek_ir::EdgeKind::Normal,
-                        },
-                        p_b,
-                    ),
-                    (
-                        erek_ir::Edge {
-                            from: b_dflt,
-                            kind: erek_ir::EdgeKind::Normal,
-                        },
-                        five,
-                    ),
+                    erek_ir::PhiInput::normal(b0, p_b),
+                    erek_ir::PhiInput::normal(b_dflt, five),
                 ],
             },
         );

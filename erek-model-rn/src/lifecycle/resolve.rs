@@ -96,8 +96,8 @@ pub(super) fn resolve_component_values(
         };
         match &inst.op {
             Op::Phi { entries } => {
-                for (_, inc) in entries {
-                    stack.push((in_fid, *inc));
+                for entry in entries {
+                    stack.push((in_fid, entry.value));
                 }
             }
             Op::LoadModuleVar { index, kind } => {
@@ -191,11 +191,31 @@ pub(super) fn index_module_class_defs(module: &Module) -> BTreeMap<ValueId, Clas
                 match &inst.op {
                     Op::DefineClass(dc) | Op::DefineSendableClass(dc) => {
                         if let Some(res) = inst.result {
+                            let mut methods = BTreeMap::<String, Vec<FuncId>>::new();
+                            inst.op.for_each_class_method(module, |m| {
+                                if let Some(key_sym) = m.key_sym {
+                                    let mname = sym_str(module, key_sym);
+                                    if !mname.is_empty() {
+                                        let list = methods.entry(mname.to_owned()).or_default();
+                                        if !list.contains(&m.func) {
+                                            list.push(m.func);
+                                        }
+                                    }
+                                }
+                            });
+                            for (mname, funcs) in collect_const_class_members(module, dc.members) {
+                                let list = methods.entry(mname).or_default();
+                                for func in funcs {
+                                    if !list.contains(&func) {
+                                        list.push(func);
+                                    }
+                                }
+                            }
                             out.insert(
                                 res,
                                 ClassDefSummary {
                                     ctor: dc.ctor,
-                                    methods: collect_const_class_members(module, dc.members),
+                                    methods,
                                 },
                             );
                         }
@@ -284,7 +304,9 @@ fn collect_const_class_members(module: &Module, members: ConstId) -> BTreeMap<St
                                 nested.push(ic);
                             }
                         }
-                        _ => {}
+                        _ => {
+                            pending = None;
+                        }
                     }
                 }
                 for &child in nested.iter().rev() {
@@ -926,5 +948,113 @@ mod tests {
         assert_eq!(members.get("componentDidMount"), Some(&vec![f_mount]));
         assert_eq!(members.get("componentWillUnmount"), Some(&vec![f_unmount]));
         assert_eq!(members.get("helper_23"), Some(&vec![FuncId::new(123)]));
+    }
+
+    #[test]
+    fn index_module_class_defs_combines_for_each_class_method_and_nested_composites() {
+        let mut m = Module::new();
+        let desc = m.sym.intern("L_GLOBAL;");
+        let gname = m.sym.intern("_GLOBAL");
+        let mut cls = ClassData::new(desc, gname);
+        cls.role = ClassRole::Global;
+        let cid = ClassId::new(0);
+        m.classes.push(cls);
+
+        let make_stub_fn = |m: &mut Module, name: &str| {
+            let fn_sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+            fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+            fd.blocks.push(bid);
+            let ret_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::Return { value: None },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            m.blocks[bid.index()].insts.push(ret_iid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            (fid, bid)
+        };
+
+        let (f_init, b_init) = make_stub_fn(&mut m, "init");
+        m.functions[f_init.index()].role = FuncRole::ModuleInit;
+        let (f_ctor, _) = make_stub_fn(&mut m, "ScreenCtor");
+        let (f_render, _) = make_stub_fn(&mut m, "render");
+        let (f_computed, _) = make_stub_fn(&mut m, "computed_7");
+        let (f_mount, _) = make_stub_fn(&mut m, "componentDidMount");
+
+        // Remove the early return from `b_init` so we can emit `DefineClass` + `Return`.
+        m.blocks[b_init.index()].insts.clear();
+
+        let render_kc = {
+            let s = m.sym.intern("render");
+            m.consts.intern(Const::String(s))
+        };
+        let render_vc = m.consts.intern(Const::method_ref(f_render));
+        let aff_c = m.consts.intern(Const::MethodAffiliate(0));
+        let prop_kc = {
+            let s = m.sym.intern("nonMethodProp");
+            m.consts.intern(Const::String(s))
+        };
+        let prop_vc = m.consts.intern(Const::Int32(42));
+        let idx_kc = m.consts.intern(Const::Int32(7));
+        let computed_vc = m.consts.intern(Const::method_ref(f_computed));
+        let mount_kc = {
+            let s = m.sym.intern("componentDidMount");
+            m.consts.intern(Const::String(s))
+        };
+        let mount_vc = m.consts.intern(Const::method_ref(f_mount));
+        let nested_obj = m.consts.push_object([ObjectEntry::new(mount_kc, mount_vc)]);
+        let nested_kc = {
+            let s = m.sym.intern("__lifecycle_nested");
+            m.consts.intern(Const::String(s))
+        };
+        let members = m.consts.push_array([
+            render_kc,
+            render_vc,
+            aff_c,
+            prop_kc,
+            prop_vc,
+            idx_kc,
+            computed_vc,
+            nested_kc,
+            nested_obj,
+        ]);
+
+        let cls_v = emit_val(
+            &mut m,
+            b_init,
+            Op::DefineClass(Box::new(erek_ir::op::DefineClassData {
+                ctor: f_ctor,
+                heritage: None,
+                members,
+                member_attrs: Vec::new(),
+                count: 4,
+            })),
+        );
+        let ret_iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: b_init,
+            loc: None,
+        });
+        m.blocks[b_init.index()].insts.push(ret_iid);
+        assert!(verify_module(&m).is_ok());
+
+        let defs = index_module_class_defs(&m);
+        let summary = defs.get(&cls_v).expect("DefineClass summary must exist");
+        assert_eq!(summary.ctor, f_ctor);
+        assert_eq!(summary.methods.get("render"), Some(&vec![f_render]));
+        assert_eq!(
+            summary.methods.get("componentDidMount"),
+            Some(&vec![f_mount])
+        );
+        assert_eq!(summary.methods.get("nonMethodProp"), None);
     }
 }

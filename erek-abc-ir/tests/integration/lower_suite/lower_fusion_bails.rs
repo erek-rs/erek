@@ -14,7 +14,7 @@ use erek_abc::isa::Bytecode;
 use erek_abc_ir::lower::fusion::{self, Suppression};
 use erek_abc_ir::lower::lower_function;
 use erek_ir::{
-    BinOp, Const, FuncId, FunctionKind, InstId, Module, Op, Ty, Value, ValueDef, ValueId,
+    BinOp, Capture, Const, FuncId, FunctionKind, InstId, Module, Op, Ty, Value, ValueDef, ValueId,
 };
 
 use common::V2Builder;
@@ -394,7 +394,7 @@ fn define_chain_bails_on_explicit_captures() {
         let df = b.emit_val(Op::DefineFunc {
             env: erek_ir::EnvBase::Current,
             body: FuncId::new(0),
-            captures: vec![(cap, p)],
+            captures: vec![Capture::new(cap, p)],
             length: 0,
         });
         b.emit_val(Op::AllocClosure { func: df });

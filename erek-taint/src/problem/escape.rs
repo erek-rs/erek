@@ -134,7 +134,7 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::Phi { entries } => {
-                            if entries.iter().any(|(_, inc)| tracked.contains(inc))
+                            if entries.iter().any(|entry| tracked.contains(&entry.value))
                                 && let Some(r) = inst.result
                             {
                                 changed |= tracked.insert(r);
@@ -686,34 +686,12 @@ impl<'m> TaintProblem<'m> {
             let iid = InstId::new(raw_idx as u32);
             match &inst.op {
                 Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                    let mut cstack = vec![cls.members];
-                    let mut cseen = Vec::new();
-                    while let Some(cid) = cstack.pop() {
-                        if cseen.contains(&cid) || cseen.len() >= 32 {
-                            continue;
+                    inst.op.for_each_class_member(self.module, |m| {
+                        if m.key_sym == Some(tj_sym) {
+                            tj_ctors.insert(cls.ctor);
+                            tj_sites.insert(iid);
                         }
-                        cseen.push(cid);
-                        match self.module.consts.get(cid) {
-                            Some(ConstView::LiteralBufferRef(inner)) => cstack.push(inner),
-                            Some(ConstView::ArrayLiteral(items))
-                                if items.iter().any(|&ic| {
-                                    self.module.consts.get(ic) == Some(ConstView::String(tj_sym))
-                                }) =>
-                            {
-                                tj_ctors.insert(cls.ctor);
-                                tj_sites.insert(iid);
-                            }
-                            Some(ConstView::ObjectLiteral(entries))
-                                if entries.iter().any(|e| {
-                                    self.module.consts.get(e.key) == Some(ConstView::String(tj_sym))
-                                }) =>
-                            {
-                                tj_ctors.insert(cls.ctor);
-                                tj_sites.insert(iid);
-                            }
-                            _ => {}
-                        }
-                    }
+                    });
                 }
                 Op::AllocObject { shape } => {
                     let mut cstack = vec![*shape];
@@ -1199,7 +1177,7 @@ impl<'m> TaintProblem<'m> {
                             }
                             Op::Phi { entries } => {
                                 let any_hit = tracked_by_func.get(&cur_fid).is_some_and(|s| {
-                                    entries.iter().any(|(_, inc)| s.contains(inc))
+                                    entries.iter().any(|entry| s.contains(&entry.value))
                                 });
                                 if any_hit
                                     && let Some(r) = inst.result

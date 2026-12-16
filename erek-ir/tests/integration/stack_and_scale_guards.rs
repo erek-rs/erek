@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use erek_ir::cfg::{DomTree, NormalSuccs};
 use erek_ir::remap::{FragmentRemapper, remap_module_body};
 use erek_ir::{
-    BlockId, Const, DynPrim, Edge, EdgeKind, EnvBase, ExceptionHandlerMap, LexEnvKind, Op,
-    SwitchData, Ty, ValueId, modules_structurally_eq, normal_succs, verify_func, verify_module,
+    BlockId, Const, DynPrim, EdgeKind, EnvBase, ExceptionHandlerMap, LexEnvKind, Op, PhiInput,
+    SwitchCase, SwitchData, Ty, modules_structurally_eq, normal_succs, verify_func, verify_module,
 };
 
 use crate::common::{
@@ -96,17 +96,9 @@ fn scale_256kib_stack_cfg_const_and_ty_chains() {
             );
             let exc = add_exc_param(&mut mh, handler);
             add_try(&mut mh, fh, p_blocks.clone(), handler, exc);
-            let phi_entries: Vec<(Edge, ValueId)> = p_blocks
+            let phi_entries: Vec<PhiInput> = p_blocks
                 .iter()
-                .map(|&pb| {
-                    (
-                        Edge {
-                            from: pb,
-                            kind: EdgeKind::Exceptional,
-                        },
-                        v_init,
-                    )
-                })
+                .map(|&pb| PhiInput::exceptional(pb, v_init))
                 .collect();
             let mut last_phi = v_init;
             for _ in 0..16 {
@@ -211,7 +203,7 @@ fn scale_256kib_stack_cfg_const_and_ty_chains() {
                         value: Some(loaded),
                     },
                 );
-                cases.push((cid, target));
+                cases.push(SwitchCase::new(cid, target));
             }
             let default_dest = add_block(&mut ms, fs);
             link(&mut ms, es, default_dest, EdgeKind::Normal);

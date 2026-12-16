@@ -743,22 +743,7 @@ fn valid_phi_on_edges_passes() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    v2,
-                ),
-            ],
+            entries: vec![PhiInput::normal(b1, v1), PhiInput::normal(b2, v2)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -784,22 +769,7 @@ fn phi_arity_mismatch_is_an_error() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v,
-                ),
-                (
-                    Edge {
-                        from: join,
-                        kind: EdgeKind::Normal,
-                    },
-                    v,
-                ),
-            ],
+            entries: vec![PhiInput::normal(entry, v), PhiInput::normal(join, v)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: None });
@@ -856,7 +826,7 @@ fn phi_duplicate_edge_is_error() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![(e1, v1), (e1, v1)],
+            entries: vec![PhiInput::new(e1, v1), PhiInput::new(e1, v1)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -903,7 +873,7 @@ fn phi_entry_from_foreign_block_is_error() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![(foreign_edge, v1)],
+            entries: vec![PhiInput::new(foreign_edge, v1)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -1145,13 +1115,7 @@ fn undefined_phi_entry_value_is_error() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: b1,
-                    kind: EdgeKind::Normal,
-                },
-                bogus,
-            )],
+            entries: vec![PhiInput::normal(b1, bogus)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -1281,20 +1245,8 @@ fn phi_entry_with_dangling_or_foreign_def_is_error() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    dangling,
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    foreign,
-                ),
+                PhiInput::normal(b1, dangling),
+                PhiInput::normal(b2, foreign),
             ],
         },
     );
@@ -1359,8 +1311,6 @@ fn const_defined_value_ownership_is_checked() {
 
 #[test]
 fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() {
-    use crate::op::SwitchData;
-
     // 1. Valid 4-target Switch (`entry -> {b1, b2, b3}` with duplicate case target `b1`).
     let mut m = mk_module();
     let f = add_func(&mut m);
@@ -1378,7 +1328,11 @@ fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() 
         entry,
         Op::Switch(Box::new(SwitchData {
             discriminant: disc,
-            cases: vec![(c1, b1), (c2, b2), (c3, b1)],
+            cases: vec![
+                SwitchCase::new(c1, b1),
+                SwitchCase::new(c2, b2),
+                SwitchCase::new(c3, b1),
+            ],
             default_dest: b3,
         })),
     );
@@ -1427,7 +1381,11 @@ fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() 
     let sw_iid = m.block(entry).unwrap().insts[0];
     m.inst_mut(sw_iid).unwrap().op = Op::Switch(Box::new(SwitchData {
         discriminant: disc,
-        cases: vec![(c_arr, b1), (c_acc, b2), (ConstId::new(999), b3)],
+        cases: vec![
+            SwitchCase::new(c_arr, b1),
+            SwitchCase::new(c_acc, b2),
+            SwitchCase::new(ConstId::new(999), b3),
+        ],
         default_dest: gx,
     }));
 
@@ -1476,8 +1434,6 @@ fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() 
 
 #[test]
 fn wide_switch_predecessor_lookup_verifies_targets_and_catches_spurious_pred() {
-    use crate::op::SwitchData;
-
     let mut m = mk_module();
     let f = add_func(&mut m);
     let entry = entry_of(&m, f);
@@ -1492,7 +1448,7 @@ fn wide_switch_predecessor_lookup_verifies_targets_and_catches_spurious_pred() {
         let bb = add_block(&mut m, f);
         link(&mut m, entry, bb);
         emit_void(&mut m, bb, Op::Return { value: None });
-        cases.push((cid, bb));
+        cases.push(SwitchCase::new(cid, bb));
         targets.push(bb);
     }
     let default_dest = add_block(&mut m, f);

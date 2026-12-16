@@ -1853,20 +1853,8 @@ fn rung2_oracle_is_func_externally_invocable_classifies_closed_vs_open_targets()
             b_join,
             Op::Phi {
                 entries: vec![
-                    (
-                        erek_ir::Edge {
-                            from: b_left,
-                            kind: erek_ir::EdgeKind::Normal,
-                        },
-                        inc_clo,
-                    ),
-                    (
-                        erek_ir::Edge {
-                            from: b_right,
-                            kind: erek_ir::EdgeKind::Normal,
-                        },
-                        unk_cal,
-                    ),
+                    erek_ir::PhiInput::normal(b_left, inc_clo),
+                    erek_ir::PhiInput::normal(b_right, unk_cal),
                 ],
             },
         );

@@ -142,8 +142,8 @@ fn may_reach_builtin_roots(module: &Module, val: ValueId) -> u8 {
         match module.inst(iid).map(|i| &i.op) {
             Some(Op::Mov { src }) => stack.push(*src),
             Some(Op::Phi { entries }) => {
-                for &(_, inc) in entries {
-                    stack.push(inc);
+                for entry in entries {
+                    stack.push(entry.value);
                 }
             }
             _ => {
@@ -173,9 +173,9 @@ fn must_be_single_builtin_root(module: &Module, val: ValueId, expected_bit: u8) 
                 if entries.is_empty() {
                     return false;
                 }
-                for &(_, inc) in entries {
-                    if inc != cur {
-                        stack.push(inc);
+                for entry in entries {
+                    if entry.value != cur {
+                        stack.push(entry.value);
                     }
                 }
             }
@@ -1284,18 +1284,13 @@ impl<'m> Pta<'m> {
                             }
                         }
                     }
-                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                        let methods = class_named_methods(self.module, cls);
-                        for (sym, mfid, _is_static, _is_acc) in methods {
-                            if self.to_json_syms.contains(&sym) {
-                                let is_getter = matches!(
-                                    self.module.func(mfid).map(|f| f.kind),
-                                    Some(FunctionKind::Getter)
-                                );
+                    Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                        for m in class_named_methods(self.module, &op) {
+                            if self.to_json_syms.contains(&m.sym) {
                                 add_hook(
                                     self,
-                                    mfid,
-                                    is_getter,
+                                    m.func,
+                                    m.is_getter,
                                     &mut newly_added,
                                     &mut became_hazardous,
                                 );

@@ -14,7 +14,7 @@ mod worklist_convergence;
 
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey, Rung0AliasOracle};
 use erek_analysis::dataflow::ifds::IfdsProblem;
-use erek_ir::{CallKind, Const, Edge, EdgeKind, ValueDef};
+use erek_ir::{CallKind, Const, ValueDef};
 
 use super::*;
 use crate::fact::{TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
@@ -954,20 +954,8 @@ fn classify_dyn_prop_key_rejects_string_concat_and_non_numeric_phi_seeds() {
     );
     m.insts[phi_str_iid.index()].op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: b_entry,
-                    kind: EdgeKind::Normal,
-                },
-                v_pref,
-            ),
-            (
-                Edge {
-                    from: b_loop_str,
-                    kind: EdgeKind::Normal,
-                },
-                v_str_step,
-            ),
+            erek_ir::PhiInput::normal(b_entry, v_pref),
+            erek_ir::PhiInput::normal(b_loop_str, v_str_step),
         ],
     };
     assert_eq!(classify_dyn_prop_key(&m, v_phi_str), FieldKey::AnyDynamic);
@@ -999,20 +987,8 @@ fn classify_dyn_prop_key_rejects_string_concat_and_non_numeric_phi_seeds() {
     );
     m.insts[phi_num_iid.index()].op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: b_entry,
-                    kind: EdgeKind::Normal,
-                },
-                v_zero,
-            ),
-            (
-                Edge {
-                    from: b_loop_num,
-                    kind: EdgeKind::Normal,
-                },
-                v_num_step,
-            ),
+            erek_ir::PhiInput::normal(b_entry, v_zero),
+            erek_ir::PhiInput::normal(b_loop_num, v_num_step),
         ],
     };
     assert_eq!(classify_dyn_prop_key(&m, v_phi_num), FieldKey::AnyIndex);
@@ -2160,7 +2136,11 @@ fn switch_terminator_branch_propagates_taint_to_sink() {
         b_entry,
         Op::Switch(Box::new(SwitchData {
             discriminant: v_disc,
-            cases: vec![(c0, b_case0), (c1, b_case1), (c2, b_case2)],
+            cases: vec![
+                erek_ir::SwitchCase::new(c0, b_case0),
+                erek_ir::SwitchCase::new(c1, b_case1),
+                erek_ir::SwitchCase::new(c2, b_case2),
+            ],
             default_dest: b_default,
         })),
     );
@@ -2215,34 +2195,10 @@ fn switch_terminator_branch_propagates_taint_to_sink() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_case0,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_c0,
-                ),
-                (
-                    Edge {
-                        from: b_case1,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_c1,
-                ),
-                (
-                    Edge {
-                        from: b_case2,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_c2,
-                ),
-                (
-                    Edge {
-                        from: b_default,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_def,
-                ),
+                erek_ir::PhiInput::normal(b_case0, v_c0),
+                erek_ir::PhiInput::normal(b_case1, v_c1),
+                erek_ir::PhiInput::normal(b_case2, v_c2),
+                erek_ir::PhiInput::normal(b_default, v_def),
             ],
         },
     );
@@ -3501,4 +3457,528 @@ fn explicit_ssa_deep_new_lex_env_overflow_and_pop_propagates_conservatively() {
             rep_sparse.hits
         );
     }
+}
+
+#[test]
+fn canonical_class_member_projection_handles_deep_literal_buffer_refs_sendable_and_object_literals()
+{
+    use crate::problem::indexes::collect_class_static_method_sites;
+    use crate::problem::liveness::{build_proxy_bridge_prop_index, collect_proxy_bridge_seeds};
+    use crate::reactive::ReactiveTaintIndex;
+    use erek_analysis::callgraph::ReactiveModelIndex;
+    use erek_analysis::dataflow::StaticLexEnvIndex;
+    use erek_ir::consts::ObjectEntry;
+    use erek_ir::op::{DefineClassData, MemberAttrs};
+    use erek_ir::{ConstId, LitMethodKind};
+
+    let mut m = Module::new();
+    let rec_sym = m.sym.intern("Lproj_test;");
+    let mut rec_cls = ClassData::new(rec_sym, rec_sym);
+    rec_cls.role = erek_ir::module::ClassRole::ModuleRecord;
+    let cid = ClassId::new(0);
+    m.classes.push(rec_cls);
+
+    let add_fn =
+        |m: &mut Module, name: &str, kind: FunctionKind, n_params: u16| -> (FuncId, BlockId) {
+            let s = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, s, kind);
+            fd.frame_abi = erek_ir::FrameAbi::DYNAMIC_DEFAULT;
+            fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            if name == "func_main_0" {
+                fd.role = erek_ir::module::FuncRole::ModuleInit;
+            }
+            for i in 0..n_params {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            (fid, bid)
+        };
+    let push_op = |m: &mut Module, bid: BlockId, op: Op, has_res: bool| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let rv = has_res.then(|| {
+            let v = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            v
+        });
+        m.insts.push(Inst {
+            op,
+            result: rv,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[bid.index()].insts.push(iid);
+        (iid, rv.unwrap_or(ValueId::new(0)))
+    };
+    let wrap_lit_refs = |m: &mut Module, mut cur: ConstId, hops: usize| -> ConstId {
+        for _ in 0..hops {
+            cur = m.consts.push(Const::LiteralBufferRef(cur));
+        }
+        cur
+    };
+
+    // 1. Sendable class functions (1 instance bridge method, 1 `toJSON`, 1 static method, 1 nested closure).
+    let (send_ctor, b_sc) = add_fn(&mut m, "SendableCtor", FunctionKind::Constructor, 3);
+    let _ = push_op(&mut m, b_sc, Op::Return { value: None }, false);
+
+    let (send_nested_cb, b_snc) = add_fn(&mut m, "sendableNestedCb", FunctionKind::Function, 3);
+    let _ = push_op(&mut m, b_snc, Op::Return { value: None }, false);
+
+    let (send_inst_m, b_sim) = add_fn(&mut m, "onSendableMsg", FunctionKind::Function, 4);
+    let p_send_msg = m.functions[send_inst_m.index()].params[3];
+    let _ = push_op(
+        &mut m,
+        b_sim,
+        Op::DefineFunc {
+            body: send_nested_cb,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = push_op(&mut m, b_sim, Op::Return { value: None }, false);
+
+    let (send_to_json, b_stj) = add_fn(&mut m, "sendableToJson", FunctionKind::Function, 3);
+    let _ = push_op(&mut m, b_stj, Op::Return { value: None }, false);
+
+    let (send_unlisted, b_sul) = add_fn(&mut m, "unlistedSendable", FunctionKind::Function, 4);
+    let _ = push_op(&mut m, b_sul, Op::Return { value: None }, false);
+
+    let (send_static_m, b_ssm) = add_fn(&mut m, "sendableStatic", FunctionKind::Function, 3);
+    let _ = push_op(&mut m, b_ssm, Op::Return { value: None }, false);
+
+    // 2. ObjectLiteral class functions (getter/setter bridge + instance method + nested closure + static method + `toJSON`).
+    let (obj_ctor, b_oc) = add_fn(&mut m, "ObjCtor", FunctionKind::Constructor, 3);
+    let _ = push_op(&mut m, b_oc, Op::Return { value: None }, false);
+
+    let s_backing = m.sym.intern("__stateVal");
+    let s_get = m.sym.intern("get");
+    let s_set = m.sym.intern("set");
+    let (obj_getter, b_og) = add_fn(&mut m, "get_stateVal", FunctionKind::Getter, 3);
+    {
+        let this_v = m.functions[obj_getter.index()].params[2];
+        let (_, w) = push_op(
+            &mut m,
+            b_og,
+            Op::LoadProp {
+                object: this_v,
+                name: s_backing,
+            },
+            true,
+        );
+        let (_, gf) = push_op(
+            &mut m,
+            b_og,
+            Op::LoadProp {
+                object: w,
+                name: s_get,
+            },
+            true,
+        );
+        let (_, rv) = push_op(
+            &mut m,
+            b_og,
+            Op::Call {
+                callee: gf,
+                this: Some(w),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+            true,
+        );
+        let _ = push_op(&mut m, b_og, Op::Return { value: Some(rv) }, false);
+    }
+    let (obj_setter, b_os) = add_fn(&mut m, "set_stateVal", FunctionKind::Setter, 4);
+    {
+        let this_v = m.functions[obj_setter.index()].params[2];
+        let nv = m.functions[obj_setter.index()].params[3];
+        let (_, w) = push_op(
+            &mut m,
+            b_os,
+            Op::LoadProp {
+                object: this_v,
+                name: s_backing,
+            },
+            true,
+        );
+        let (_, sf) = push_op(
+            &mut m,
+            b_os,
+            Op::LoadProp {
+                object: w,
+                name: s_set,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_os,
+            Op::Call {
+                callee: sf,
+                this: Some(w),
+                args: vec![nv],
+                kind: CallKind::Dynamic,
+            },
+            true,
+        );
+        let _ = push_op(&mut m, b_os, Op::Return { value: None }, false);
+    }
+
+    let (obj_nested_cb, b_onc) = add_fn(&mut m, "objNestedCb", FunctionKind::Function, 3);
+    let _ = push_op(&mut m, b_onc, Op::Return { value: None }, false);
+
+    let (obj_inst_m, b_oim) = add_fn(&mut m, "onObjectMsg", FunctionKind::Function, 4);
+    let p_obj_msg = m.functions[obj_inst_m.index()].params[3];
+    let _ = push_op(
+        &mut m,
+        b_oim,
+        Op::DefineFunc {
+            body: obj_nested_cb,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = push_op(&mut m, b_oim, Op::Return { value: None }, false);
+
+    let (obj_to_json, b_otj) = add_fn(&mut m, "objToJson", FunctionKind::Function, 3);
+    let _ = push_op(&mut m, b_otj, Op::Return { value: None }, false);
+
+    let (obj_static_m, b_osm) = add_fn(&mut m, "objStatic", FunctionKind::Function, 3);
+    let _ = push_op(&mut m, b_osm, Op::Return { value: None }, false);
+
+    // 3. Decoy class with `"toJSON"` only in VALUE position of `ArrayLiteral`.
+    let (decoy_ctor, b_dc) = add_fn(&mut m, "DecoyCtor", FunctionKind::Constructor, 3);
+    let _ = push_op(&mut m, b_dc, Op::Return { value: None }, false);
+
+    // Build `func_main_0`.
+    let (f_main, b_main) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(erek_ir::module::ModuleRecord {
+        name: rec_sym,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: erek_ir::module::ModuleRecordKind::Esm(erek_ir::module::EsModule::default()),
+    });
+
+    let intern_str = |m: &mut Module, s: &str| -> ConstId {
+        let sym = m.sym.intern(s);
+        m.consts.intern(Const::String(sym))
+    };
+
+    // Sendable buffer: 3 non-static methods (`onSendableMsg`, `toJSON`, `unlistedSendable`) +
+    // 1 static method (`sendableStatic`) with `nonStaticNum = 3`, `member_attrs = []`,
+    // a trailing sendable field-layout `LiteralBufferRef`, and 40 outer `LiteralBufferRef` hops!
+    let k_send_msg = intern_str(&mut m, "onSendableMsg");
+    let v_send_msg = m.consts.push(Const::method_ref(send_inst_m));
+    let c_aff = m.consts.push(Const::MethodAffiliate(1));
+    let k_to_json = intern_str(&mut m, "toJSON");
+    let v_send_tj = m.consts.push(Const::method_ref(send_to_json));
+    let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
+    let k_unlisted = intern_str(&mut m, "unlistedSendable");
+    let v_unlisted = m.consts.push(Const::method_ref(send_unlisted));
+    let k_send_stat = intern_str(&mut m, "sendableStatic");
+    let v_send_stat = m.consts.push(Const::method_ref(send_static_m));
+    let c_non_static_3 = m.consts.push(Const::Int32(3));
+    let field_layout_arr = m.consts.push_array(Vec::new());
+    let field_layout_ref = m.consts.push(Const::LiteralBufferRef(field_layout_arr));
+    let send_raw_arr = m.consts.push_array(vec![
+        k_send_msg,
+        v_send_msg,
+        c_aff,
+        k_to_json,
+        v_send_tj,
+        c_aff0,
+        k_unlisted,
+        v_unlisted,
+        c_aff,
+        k_send_stat,
+        v_send_stat,
+        c_aff0,
+        c_non_static_3,
+        field_layout_ref,
+    ]);
+    let send_members_40 = wrap_lit_refs(&mut m, send_raw_arr, 40);
+    let (send_cls_iid, v_send_cls) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineSendableClass(Box::new(DefineClassData {
+            ctor: send_ctor,
+            heritage: None,
+            members: send_members_40,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let (send_new_iid, v_send_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_send_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+
+    // ObjectLiteral buffer wrapped in 40 `LiteralBufferRef` hops (> 16 reactive cap and > 32 escape cap).
+    let k_state = intern_str(&mut m, "stateVal");
+    let v_og = m.consts.push(Const::MethodRef {
+        func: obj_getter,
+        kind: LitMethodKind::Getter,
+    });
+    let v_os = m.consts.push(Const::MethodRef {
+        func: obj_setter,
+        kind: LitMethodKind::Setter,
+    });
+    let k_obj_msg = intern_str(&mut m, "onObjectMsg");
+    let v_obj_msg = m.consts.push(Const::method_ref(obj_inst_m));
+    let v_obj_tj = m.consts.push(Const::method_ref(obj_to_json));
+    let k_obj_stat = intern_str(&mut m, "objStatic");
+    let v_obj_stat = m.consts.push(Const::method_ref(obj_static_m));
+    let obj_raw = m.consts.push(Const::ObjectLiteral(vec![
+        ObjectEntry {
+            key: k_state,
+            value: v_og,
+        },
+        ObjectEntry {
+            key: k_state,
+            value: v_os,
+        },
+        ObjectEntry {
+            key: k_obj_msg,
+            value: v_obj_msg,
+        },
+        ObjectEntry {
+            key: k_to_json,
+            value: v_obj_tj,
+        },
+        ObjectEntry {
+            key: k_obj_stat,
+            value: v_obj_stat,
+        },
+    ]));
+    let obj_members_40 = wrap_lit_refs(&mut m, obj_raw, 40);
+    let (obj_cls_iid, v_obj_cls) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: obj_ctor,
+            heritage: None,
+            members: obj_members_40,
+            member_attrs: vec![
+                MemberAttrs {
+                    is_static: false,
+                    kind: FunctionKind::Getter,
+                },
+                MemberAttrs {
+                    is_static: false,
+                    kind: FunctionKind::Setter,
+                },
+                MemberAttrs {
+                    is_static: false,
+                    kind: FunctionKind::Function,
+                },
+                MemberAttrs {
+                    is_static: false,
+                    kind: FunctionKind::Function,
+                },
+                MemberAttrs {
+                    is_static: true,
+                    kind: FunctionKind::Function,
+                },
+            ],
+            count: 0,
+        })),
+        true,
+    );
+    let (_, v_obj_cls_mov) = push_op(&mut m, b_main, Op::Mov { src: v_obj_cls }, true);
+    let (obj_new_iid, v_obj_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_obj_cls_mov,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+
+    // Decoy buffer: `"label" -> "toJSON"` in VALUE position!
+    let k_label = intern_str(&mut m, "label");
+    let c_non_static_1 = m.consts.push(Const::Int32(1));
+    let decoy_arr = m
+        .consts
+        .push_array(vec![k_label, k_to_json, c_non_static_1]);
+    let (_, v_decoy_cls) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: decoy_ctor,
+            heritage: None,
+            members: decoy_arr,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let (decoy_new_iid, v_decoy_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_decoy_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+
+    // Allowed method list `["onSendableMsg", "onObjectMsg"]` for proxy bridge seed discovery.
+    let list_arr = m.consts.push_array(vec![k_send_msg, k_obj_msg]);
+    let (_, v_method_list) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocArray {
+            shape: Some(list_arr),
+        },
+        true,
+    );
+    let (ret_iid, _) = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let vrep = erek_ir::verify_module(&m);
+    assert!(vrep.is_ok(), "fixture must pass verify_module: {vrep:?}");
+
+    // Check 1: `collect_class_static_method_sites`
+    let mut static_sites = std::collections::HashMap::new();
+    collect_class_static_method_sites(
+        &m,
+        &m.inst(send_cls_iid).unwrap().op,
+        send_cls_iid,
+        &mut static_sites,
+    );
+    collect_class_static_method_sites(
+        &m,
+        &m.inst(obj_cls_iid).unwrap().op,
+        obj_cls_iid,
+        &mut static_sites,
+    );
+    assert_eq!(
+        static_sites.get(&send_static_m).map(Vec::as_slice),
+        Some(&[send_cls_iid][..]),
+        "DefineSendableClass 40-hop LiteralBufferRef + trailing layout + nonStaticNum fallback must discover static method"
+    );
+    assert!(
+        !static_sites.contains_key(&send_inst_m) && !static_sites.contains_key(&send_to_json),
+        "non-static sendable methods must not be classified as static"
+    );
+    assert_eq!(
+        static_sites.get(&obj_static_m).map(Vec::as_slice),
+        Some(&[obj_cls_iid][..]),
+        "ObjectLiteral 40-hop LiteralBufferRef class must discover static method"
+    );
+    assert!(!static_sites.contains_key(&obj_inst_m));
+
+    // Check 2: `ensure_to_json_hazard_sites` / `is_non_escaping_json_stringify`
+    let links = ModuleLinkTable::build(&m);
+    let cg = CallGraph::build_with_links(&m, &links);
+    let reg = SummaryRegistry::with_builtins();
+    let cfg_prob = TaintConfig::default();
+    let prob = TaintProblem::new_with_links(
+        &m,
+        links.clone(),
+        &cg,
+        Oracle::Rung0(Rung0AliasOracle::new(&m)),
+        &reg,
+        &cfg_prob,
+    );
+    assert!(
+        !prob.is_non_escaping_json_stringify(&[v_send_inst], Some(send_new_iid)),
+        "40-hop LiteralBufferRef DefineSendableClass `toJSON` must be flagged as a toJSON hazard"
+    );
+    assert!(
+        !prob.is_non_escaping_json_stringify(&[v_obj_inst], Some(obj_new_iid)),
+        "40-hop LiteralBufferRef ObjectLiteral `toJSON` must be flagged as a toJSON hazard"
+    );
+    assert!(
+        prob.is_non_escaping_json_stringify(&[v_decoy_inst], Some(decoy_new_iid)),
+        "`\"toJSON\"` in ArrayLiteral VALUE position must NOT be falsely flagged as a toJSON hazard"
+    );
+
+    // Check 3: `collect_proxy_bridge_seeds` (`liveness.rs`)
+    let prop_idx = build_proxy_bridge_prop_index(&m);
+    let oracle = Oracle::Rung0(Rung0AliasOracle::new(&m));
+    let mut seeds = Vec::new();
+    collect_proxy_bridge_seeds(
+        &m,
+        &oracle,
+        &prop_idx,
+        v_send_inst,
+        Some(v_method_list),
+        ret_iid,
+        &mut seeds,
+    );
+    collect_proxy_bridge_seeds(
+        &m,
+        &oracle,
+        &prop_idx,
+        v_obj_inst,
+        Some(v_method_list),
+        ret_iid,
+        &mut seeds,
+    );
+    assert_eq!(
+        seeds,
+        vec![
+            (send_inst_m, vec![p_send_msg]),
+            (obj_inst_m, vec![p_obj_msg]),
+        ],
+        "proxy bridge seed discovery must unwrap 40-hop LiteralBufferRef Sendable & Mov-peeled ObjectLiteral classes while filtering unlisted methods"
+    );
+
+    // Check 4: `ReactiveTaintIndex::init_class_bridges` (`reactive.rs`)
+    let lex_env = StaticLexEnvIndex::build(&m, &links);
+    let mut rm = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+    rm.ctor_to_class_site.insert(obj_ctor, obj_cls_iid);
+    crate::platform::test_support::populate_test_reactive_bridges(&m, &mut rm);
+    let r_idx = ReactiveTaintIndex::from_reactive_model_bridges(&m, &rm);
+    assert_eq!(
+        r_idx.func_class_sites[send_inst_m.index()],
+        Some(send_cls_iid)
+    );
+    assert_eq!(
+        r_idx.func_class_sites[send_nested_cb.index()],
+        Some(send_cls_iid),
+        "nested closure inside 40-hop LiteralBufferRef DefineSendableClass method must inherit class site"
+    );
+    assert_eq!(
+        r_idx.func_class_sites[obj_inst_m.index()],
+        Some(obj_cls_iid)
+    );
+    assert_eq!(
+        r_idx.func_class_sites[obj_nested_cb.index()],
+        Some(obj_cls_iid),
+        "nested closure inside 40-hop LiteralBufferRef ObjectLiteral class method must inherit class site"
+    );
+    let state_sym = m.sym.intern("stateVal");
+    assert_eq!(
+        r_idx.bridged_peers.get(&state_sym).map(Vec::as_slice),
+        Some(&[s_backing][..])
+    );
 }

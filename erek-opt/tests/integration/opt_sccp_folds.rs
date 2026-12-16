@@ -8,8 +8,8 @@
 
 use crate::common;
 use erek_ir::{
-    BinOp, BlockId, CmpOp, Const, ConstView, Edge, EdgeKind, FuncId, FunctionKind, Module, Op,
-    UnOp, ValueId,
+    BinOp, BlockId, CmpOp, Const, ConstView, FuncId, FunctionKind, Module, Op, PhiInput, UnOp,
+    ValueId,
 };
 use erek_opt::FuncPass;
 use erek_opt::sccp::Sccp;
@@ -54,13 +54,7 @@ fn entry_block_phi_folds_after_latch_edge() {
         // Now fill the phi's entry (needed c first).
         let _ = phi_val;
         if let Op::Phi { entries } = &mut b.module.insts[phi_iid.index()].op {
-            entries.push((
-                Edge {
-                    from: latch,
-                    kind: EdgeKind::Normal,
-                },
-                c,
-            ));
+            entries.push(PhiInput::normal(latch, c));
         }
     }
 
@@ -228,22 +222,7 @@ fn null_phi_materializes_and_is_falsy() {
         b.add_predecessor(j, e);
         b.set_insert_block(j);
         let (iid, p) = b.emit(Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    n1,
-                ),
-                (
-                    Edge {
-                        from: e,
-                        kind: EdgeKind::Normal,
-                    },
-                    n2,
-                ),
-            ],
+            entries: vec![PhiInput::normal(t, n1), PhiInput::normal(e, n2)],
         });
         phi_iid = iid;
         let p = p.expect("the phi has a result");
@@ -510,22 +489,7 @@ fn resultless_phi_and_dangling_ids_are_tolerated() {
         b.set_insert_block(j);
         // A result-less phi at the head of the join.
         let (iid, _) = b.emit(Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: a,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: bb,
-                        kind: EdgeKind::Normal,
-                    },
-                    v2,
-                ),
-            ],
+            entries: vec![PhiInput::normal(a, v1), PhiInput::normal(bb, v2)],
         });
         phi_iid = iid;
         // A dangling operand value: Top forever, never folded.

@@ -212,14 +212,14 @@ pub(super) fn collect_local_storage_and_shadowing(
                 Op::Phi { entries } => {
                     if let Some(r) = inst.result
                         && !entries.is_empty()
-                        && entries.iter().all(|(_, inc)| {
-                            *inc == r
-                                || local_storage_vals.contains(inc)
-                                || is_nullish_val(module, *inc)
+                        && entries.iter().all(|e| {
+                            e.value == r
+                                || local_storage_vals.contains(&e.value)
+                                || is_nullish_val(module, e.value)
                         })
                         && entries
                             .iter()
-                            .any(|(_, inc)| *inc != r && local_storage_vals.contains(inc))
+                            .any(|e| e.value != r && local_storage_vals.contains(&e.value))
                     {
                         changed |= local_storage_vals.insert(r);
                     }

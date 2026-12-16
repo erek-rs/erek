@@ -15,7 +15,7 @@ mod collapse;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{BlockId, ConstId, Edge, EdgeKind, InstId, Op, Ty, Value, ValueDef, ValueId};
+use crate::{BlockId, ConstId, Edge, EdgeKind, InstId, Op, PhiInput, Ty, Value, ValueDef, ValueId};
 
 use crate::ssa_build::arenas::{IrArenas, emit_inst};
 use crate::ssa_build::cfg::RawBlock;
@@ -41,7 +41,7 @@ enum SsaFrame {
         phi_val: ValueId,
         preds: Vec<Edge>,
         next_idx: usize,
-        entries: Vec<(Edge, ValueId)>,
+        entries: Vec<PhiInput>,
     },
 }
 
@@ -261,7 +261,7 @@ impl SsaBuilder {
                                     _ => unreachable!("phi_val must be an instruction result"),
                                 };
                                 arenas.insts_mut()[phi_inst.index()].op = Op::Phi {
-                                    entries: vec![(pred_edge, phi_val)],
+                                    entries: vec![PhiInput::new(pred_edge, phi_val)],
                                 };
                                 self.write_variable(loc, cur, phi_val);
                                 break Some(phi_val);
@@ -369,7 +369,7 @@ impl SsaBuilder {
                     mut entries,
                 } => {
                     if let Some(val) = returned.take() {
-                        entries.push((preds[next_idx - 1], val));
+                        entries.push(PhiInput::new(preds[next_idx - 1], val));
                     }
 
                     while next_idx < preds.len() {
@@ -380,14 +380,14 @@ impl SsaBuilder {
                             && let Some(&exc_val) = self.mixed_handler_exc_acc.get(&block)
                         {
                             let canonical = self.resolve_alias(exc_val);
-                            entries.push((edge, canonical));
+                            entries.push(PhiInput::new(edge, canonical));
                             continue;
                         }
                         if let Some(val) =
                             self.defs.get(&edge.from).and_then(|m| m.get(&loc)).copied()
                         {
                             let canonical = self.resolve_alias(val);
-                            entries.push((edge, canonical));
+                            entries.push(PhiInput::new(edge, canonical));
                         } else {
                             let child_block = edge.from;
                             stack.push(SsaFrame::FillPhi {
@@ -410,9 +410,9 @@ impl SsaBuilder {
                         ValueDef::Inst(inst) => inst,
                         _ => unreachable!("phi_val must be an instruction result"),
                     };
-                    for (_, op_val) in &mut entries {
-                        let resolved = self.resolve_alias(*op_val);
-                        *op_val = resolved;
+                    for entry in &mut entries {
+                        let resolved = self.resolve_alias(entry.value);
+                        entry.value = resolved;
                         if resolved != phi_val && self.phi_insts.contains_key(&resolved) {
                             let users = self.phi_users.entry(resolved).or_default();
                             if !users.contains(&phi_val) {

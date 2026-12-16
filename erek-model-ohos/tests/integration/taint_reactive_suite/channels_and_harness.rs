@@ -594,8 +594,9 @@ fn arkui_custom_calls_app_storage_heap_and_any_index_channel() {
     let (_, v_vp) = get_global(&mut m, b_m, s_view_pu);
     let c_w_ref = m.consts.push(Const::method_ref(f_watch));
     let c_r_ref = m.consts.push(Const::method_ref(f_render));
+    let c_aff2 = m.consts.push(Const::MethodAffiliate(2));
     let mem = m.consts.push_array(vec![
-        c_watch_s, c_w_ref, c_two, c_render_s, c_r_ref, c_two, c_two,
+        c_watch_s, c_w_ref, c_aff2, c_render_s, c_r_ref, c_aff2, c_two,
     ]);
     let (_, v_view_cls) = push_op(
         &mut m,

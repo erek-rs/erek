@@ -229,8 +229,7 @@ pub(crate) fn allocate_registers_ext(
 mod tests {
     use super::*;
     use erek_ir::{
-        BinOp, Catch, Edge, EdgeKind, FrameAbi, FuncBuilder, FunctionKind, LexEnvKind, TryRegion,
-        Ty,
+        BinOp, Catch, FrameAbi, FuncBuilder, FunctionKind, LexEnvKind, PhiInput, TryRegion, Ty,
     };
 
     #[test]
@@ -330,16 +329,7 @@ mod tests {
             }],
         });
         b.switch_to_block(handler);
-        let phi = b.emit_phi_edges(
-            vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Exceptional,
-                },
-                v_mov,
-            )],
-            Ty::Any,
-        );
+        let phi = b.emit_phi_edges(vec![PhiInput::exceptional(entry, v_mov)], Ty::Any);
         let res = b.emit_val(
             Op::BinaryOp {
                 op: BinOp::Add,

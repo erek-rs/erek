@@ -574,8 +574,8 @@ fn seed_inst_carrier_tags(
             }
         }
         Op::Phi { entries } => {
-            for (_, inc) in entries {
-                if let Some(ts) = tags.get(inc).cloned() {
+            for entry in entries {
+                if let Some(ts) = tags.get(&entry.value).cloned() {
                     insert_all(tags.entry(res).or_default(), &ts);
                 }
             }
@@ -814,11 +814,11 @@ fn propagate_rn_carriers(
                 }
                 Op::Phi { entries } => {
                     if let Some(res) = inst.result {
-                        for (_, inc) in entries {
-                            if let Some(ts) = val_tags.get(inc).cloned() {
+                        for entry in entries {
+                            if let Some(ts) = val_tags.get(&entry.value).cloned() {
                                 changed |= insert_all(val_tags.entry(res).or_default(), &ts);
                             }
-                            if let Some(rs) = req_targets.get(inc).cloned() {
+                            if let Some(rs) = req_targets.get(&entry.value).cloned() {
                                 changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
                             }
                         }

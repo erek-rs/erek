@@ -169,8 +169,8 @@ fn ctor_has_no_custom_return(
                                 if entries.is_empty() {
                                     return false;
                                 }
-                                for &(_, inc) in entries {
-                                    stack.push(inc);
+                                for entry in entries {
+                                    stack.push(entry.value);
                                 }
                             }
                             op if is_pure_primitive_op(module, op) => {}
@@ -385,11 +385,11 @@ impl ThisFilterIndex {
                         {
                             let mut acc: Option<Option<InstId>> = None;
                             let mut bad = entries.is_empty();
-                            for (_, inc) in entries {
-                                if is_nullish_const(module, *inc) {
+                            for entry in entries {
+                                if is_nullish_const(module, entry.value) {
                                     continue;
                                 }
-                                if let Some(&cs) = must_cls.get(inc) {
+                                if let Some(&cs) = must_cls.get(&entry.value) {
                                     merge_cls(&mut acc, cs);
                                 } else {
                                     bad = true;
@@ -603,19 +603,19 @@ impl ThisFilterIndex {
 
         for &(cls_site, _in_fn, ctor, _heritage) in raw_class_defs {
             non_exclusive_funcs.insert(ctor);
-            if let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
+            if let Some(op @ (Op::DefineClass(_) | Op::DefineSendableClass(_))) =
                 module.inst(cls_site).map(|i| &i.op)
             {
-                for (sym, mfid, is_static, is_accessor) in class_named_methods(module, cls) {
-                    indexed_class_member_funcs.insert((cls_site, mfid));
-                    if is_static {
-                        non_exclusive_funcs.insert(mfid);
-                    } else if is_accessor {
-                        class_inst_has_accessor.insert((cls_site, sym));
-                        non_exclusive_funcs.insert(mfid);
+                for m in class_named_methods(module, op) {
+                    indexed_class_member_funcs.insert((cls_site, m.func));
+                    if m.is_static {
+                        non_exclusive_funcs.insert(m.func);
+                    } else if m.is_accessor {
+                        class_inst_has_accessor.insert((cls_site, m.sym));
+                        non_exclusive_funcs.insert(m.func);
                     } else {
-                        push_unique_fn(methods_tmp.entry((cls_site, sym)).or_default(), mfid);
-                        push_unique_cls(method_owners_tmp.entry(mfid).or_default(), cls_site);
+                        push_unique_fn(methods_tmp.entry((cls_site, m.sym)).or_default(), m.func);
+                        push_unique_cls(method_owners_tmp.entry(m.func).or_default(), cls_site);
                     }
                 }
             }
@@ -713,11 +713,13 @@ impl ThisFilterIndex {
                                 Op::Phi { entries } => {
                                     if entries
                                         .iter()
-                                        .any(|(_, v)| untracked_fn_proto_vals.contains(v))
+                                        .any(|entry| untracked_fn_proto_vals.contains(&entry.value))
                                     {
                                         changed |= untracked_fn_proto_vals.insert(r);
                                     }
-                                    if entries.iter().any(|(_, v)| instance_proto_vals.contains(v))
+                                    if entries
+                                        .iter()
+                                        .any(|entry| instance_proto_vals.contains(&entry.value))
                                     {
                                         changed |= instance_proto_vals.insert(r);
                                     }

@@ -349,7 +349,9 @@ fn collect_used_values<H: RegAllocHooks>(
                 continue;
             };
             if let Op::Phi { entries } = &inst.op {
-                for &(edge, v) in entries {
+                for entry in entries {
+                    let edge = entry.edge;
+                    let v = entry.value;
                     if hooks.skip_value(v)
                         || (topo.is_exc_phi_entry(edge.from, b_idx, edge.kind)
                             && topo.is_own_exc_param(module, b_idx, bb, v))
@@ -748,7 +750,9 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
             let Some(&res_bit) = val_to_bit.get(&res) else {
                 continue;
             };
-            let has_prethrow_exc = entries.iter().any(|&(edge, src)| {
+            let has_prethrow_exc = entries.iter().any(|entry| {
+                let edge = entry.edge;
+                let src = entry.value;
                 src != res
                     && !is_own_exc_param(b_idx, bb, src)
                     && is_exc_phi_entry(edge.from, b_idx, edge.kind)
@@ -759,7 +763,9 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
                 continue;
             }
             is_pinned_handler_phi[res_bit] = true;
-            for &(edge, src) in entries {
+            for entry in entries {
+                let edge = entry.edge;
+                let src = entry.value;
                 if src == res
                     || is_own_exc_param(b_idx, bb, src)
                     || !is_exc_phi_entry(edge.from, b_idx, edge.kind)
@@ -830,15 +836,17 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
                     && let Some(&r_bit) = val_to_bit.get(&res)
                 {
                     bit_set(&mut block_def[b_idx], r_bit);
-                    if entries.iter().any(|&(edge, src)| {
-                        is_exc_phi_entry(edge.from, b_idx, edge.kind)
-                            && is_own_exc_param(b_idx, bb, src)
+                    if entries.iter().any(|entry| {
+                        is_exc_phi_entry(entry.edge.from, b_idx, entry.edge.kind)
+                            && is_own_exc_param(b_idx, bb, entry.value)
                     }) {
                         bit_set(&mut handler_exc_bits[b_idx], r_bit);
                     }
                 }
                 if node.result.is_some_and(|r| used.contains(&r)) {
-                    for &(edge, val) in entries {
+                    for entry in entries {
+                        let edge = entry.edge;
+                        let val = entry.value;
                         if is_exc_phi_entry(edge.from, b_idx, edge.kind) {
                             continue;
                         }
@@ -949,7 +957,9 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
             };
             match &inst.op {
                 Op::Phi { entries } => {
-                    for &(edge, src) in entries {
+                    for entry in entries {
+                        let edge = entry.edge;
+                        let src = entry.value;
                         if !is_exc_phi_entry(edge.from, b_idx, edge.kind)
                             && let Some(&src_bit) = val_to_bit.get(&src)
                         {
@@ -1177,7 +1187,9 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
                 continue;
             }
             let dst_reg = allocation.get(&dst_val).copied();
-            for &(edge, src_val) in entries {
+            for entry in entries {
+                let edge = entry.edge;
+                let src_val = entry.value;
                 if is_exc_phi_entry(edge.from, b_idx, edge.kind) {
                     continue;
                 }

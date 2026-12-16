@@ -55,6 +55,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
     let class_accessors = &acc_state.class_accessors;
     let sealed_accessor_attach_insts = &acc_state.sealed_accessor_attach_insts;
     let own_non_bridge_inst_members = &mut acc_state.own_non_bridge_inst_members;
+    let opaque_inst_member_classes = &acc_state.opaque_inst_member_classes;
     let view_related_funcs = &acc_state.view_related_funcs;
     let view_inst_func_owners = &acc_state.view_inst_func_owners;
     let proto_to_cls = &acc_state.proto_to_cls;
@@ -99,6 +100,10 @@ pub(super) fn finalize_bridges_and_escaped_views(
         }
     }
 
+    for &(cls_site, prop) in bridges_by_class_prop.keys() {
+        own_non_bridge_inst_members.remove(&(cls_site, prop));
+    }
+
     let mut by_cls_tmp: HashMap<InstId, Vec<AttachedClassAccessor>> = HashMap::new();
     let mut accessor_lookup: HashMap<AccessorKey, AccessorPair> = HashMap::new();
     for &acc in class_accessors {
@@ -133,6 +138,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
         val_cls,
         class_super_site,
         own_non_bridge_inst_members,
+        opaque_inst_member_classes,
         &bridges_by_class_prop,
         &accessor_lookup,
     );
@@ -153,6 +159,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
         proto_to_cls,
         val_cls,
         own_non_bridge_inst_members,
+        opaque_inst_member_classes,
         &bridges_by_class_prop,
         &accessor_lookup,
         observed_decorator_calls,

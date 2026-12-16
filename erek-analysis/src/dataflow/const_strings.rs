@@ -8,9 +8,10 @@ mod ns_imports;
 
 use std::collections::{HashMap, HashSet};
 
+use erek_ir::query::resolve_const_prop_key;
 use erek_ir::{
-    BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind,
-    LitMethodKind, Module, Op, Sym, Ty, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, InstId, LexEnvKind, Module, Op, Sym,
+    Ty, ValueDef, ValueId,
 };
 
 use crate::dataflow::callable::const_string_sym;
@@ -285,9 +286,9 @@ pub fn is_definitely_pure_primitive_val(module: &Module, val: ValueId) -> bool {
                         if entries.is_empty() {
                             return false;
                         }
-                        for (_, inc) in entries {
-                            if *inc != cur {
-                                stack.push(*inc);
+                        for entry in entries {
+                            if entry.value != cur {
+                                stack.push(entry.value);
                             }
                         }
                     }
@@ -324,80 +325,17 @@ fn lex_kind_tag(kind: LexEnvKind) -> u8 {
     }
 }
 
-fn extract_class_static_methods(
-    module: &Module,
-    cls: &erek_ir::DefineClassData,
-) -> Vec<(Sym, FuncId, bool)> {
+fn extract_class_static_methods(module: &Module, op: &Op) -> Vec<(Sym, FuncId, bool)> {
     let mut out = Vec::new();
-    match module.consts.get(cls.members) {
-        Some(ConstView::ArrayLiteral(items)) => {
-            let tail_count = items.last().and_then(|&cid| match module.consts.get(cid) {
-                Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
-                Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
-                Some(ConstView::Number(bits)) => {
-                    let v = f64::from_bits(bits);
-                    (v.is_finite() && v >= 0.0).then_some(v as usize)
-                }
-                _ => None,
-            });
-            let mut pending_name: Option<Sym> = None;
-            let mut pair_idx = 0usize;
-            for &item_cid in items {
-                match module.consts.get(item_cid) {
-                    Some(ConstView::String(s)) => pending_name = Some(s),
-                    Some(ConstView::MethodRef {
-                        func: mfid,
-                        kind: lit_kind,
-                    }) => {
-                        let (is_static, is_acc) = match cls.member_attrs.get(pair_idx) {
-                            Some(attr) => (
-                                attr.is_static,
-                                matches!(attr.kind, FunctionKind::Getter | FunctionKind::Setter),
-                            ),
-                            None => (
-                                tail_count.is_some_and(|n| pair_idx >= n),
-                                matches!(lit_kind, LitMethodKind::Getter | LitMethodKind::Setter),
-                            ),
-                        };
-                        if let Some(sym) = pending_name.take()
-                            && is_static
-                        {
-                            out.push((sym, mfid, is_acc));
-                        }
-                        pair_idx += 1;
-                    }
-                    _ => {}
-                }
-            }
+    op.for_each_class_method(module, |m| {
+        if m.is_static
+            && let Some(sym) = m
+                .key_sym
+                .or_else(|| resolve_const_prop_key(module, m.key).as_sym())
+        {
+            out.push((sym, m.func, m.is_accessor()));
         }
-        Some(ConstView::ObjectLiteral(entries)) => {
-            for (idx, entry) in entries.iter().enumerate() {
-                if let (
-                    Some(ConstView::String(sym)),
-                    Some(ConstView::MethodRef {
-                        func: mfid,
-                        kind: lit_kind,
-                    }),
-                ) = (module.consts.get(entry.key), module.consts.get(entry.value))
-                {
-                    let (is_static, is_acc) = match cls.member_attrs.get(idx) {
-                        Some(attr) => (
-                            attr.is_static,
-                            matches!(attr.kind, FunctionKind::Getter | FunctionKind::Setter),
-                        ),
-                        None => (
-                            false,
-                            matches!(lit_kind, LitMethodKind::Getter | LitMethodKind::Setter),
-                        ),
-                    };
-                    if is_static {
-                        out.push((sym, mfid, is_acc));
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    });
     out
 }
 
@@ -543,12 +481,12 @@ fn build_const_string_carriers(
                     Op::AllocObject { .. } => {
                         carrier_sites.insert(iid);
                     }
-                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                    Op::DefineClass(_) | Op::DefineSendableClass(_) => {
                         carrier_sites.insert(iid);
                         if let Some(&sup_cs) = class_super_site.get(&iid) {
                             subclassed_sites.insert(sup_cs);
                         }
-                        for (msym, mfid, is_acc) in extract_class_static_methods(module, cls) {
+                        for (msym, mfid, is_acc) in extract_class_static_methods(module, &inst.op) {
                             poisoned_carrier_props.insert((iid, msym));
                             if is_acc {
                                 non_exclusive_static_funcs.insert(mfid);
@@ -889,14 +827,14 @@ fn build_const_string_carriers(
                                 changed |= must_carrier[r.index()].join(ValLat::Poisoned);
                                 continue;
                             }
-                            for (_, inc_v) in entries {
-                                if let Some(src_cs) = val_carriers.get(inc_v).cloned() {
+                            for entry in entries {
+                                if let Some(src_cs) = val_carriers.get(&entry.value).cloned() {
                                     let dst = val_carriers.entry(r).or_default();
                                     for cs in src_cs {
                                         push_may(dst, cs, &mut disqualified_carriers, &mut changed);
                                     }
                                 }
-                                let inc = must_carrier[inc_v.index()];
+                                let inc = must_carrier[entry.value.index()];
                                 changed |= must_carrier[r.index()].join(inc);
                             }
                         }
@@ -2006,8 +1944,8 @@ fn build_const_string_carriers(
                         if entries.is_empty() {
                             changed |= str_state[r.index()].join(ValLat::Poisoned);
                         } else {
-                            for (_, inc_v) in entries {
-                                let inc = str_state[inc_v.index()];
+                            for entry in entries {
+                                let inc = str_state[entry.value.index()];
                                 changed |= str_state[r.index()].join(inc);
                             }
                         }
@@ -2253,6 +2191,7 @@ fn eval_carrier_prop_load(
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use erek_ir::FunctionKind;
     use erek_ir::consts::Const;
     use erek_ir::verify_module;
 

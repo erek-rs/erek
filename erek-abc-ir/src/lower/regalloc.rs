@@ -378,7 +378,7 @@ mod tests {
     use erek_abc::isa::Bytecode;
     use erek_ir::{
         BinOp, Block, Catch, ClassData, ClassId, Const, Edge, EdgeKind, FunctionData, FunctionKind,
-        Inst, TryRegion, Ty, Value,
+        Inst, PhiInput, TryRegion, Ty, Value,
     };
 
     fn mk_module_and_func() -> (Module, FuncId) {
@@ -500,20 +500,8 @@ mod tests {
             handler,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: entry,
-                            kind: EdgeKind::Exceptional,
-                        },
-                        v_exc,
-                    ),
-                    (
-                        Edge {
-                            from: entry,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_norm,
-                    ),
+                    PhiInput::exceptional(entry, v_exc),
+                    PhiInput::normal(entry, v_norm),
                 ],
             },
         );
@@ -660,22 +648,7 @@ mod tests {
             &mut m,
             join,
             Op::Phi {
-                entries: vec![
-                    (
-                        Edge {
-                            from: left,
-                            kind: EdgeKind::Normal,
-                        },
-                        a1,
-                    ),
-                    (
-                        Edge {
-                            from: right,
-                            kind: EdgeKind::Normal,
-                        },
-                        b0,
-                    ),
-                ],
+                entries: vec![PhiInput::normal(left, a1), PhiInput::normal(right, b0)],
             },
         );
         emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -717,13 +690,7 @@ mod tests {
                         &mut m,
                         bb,
                         Op::Phi {
-                            entries: vec![(
-                                Edge {
-                                    from: pred,
-                                    kind: EdgeKind::Normal,
-                                },
-                                prev_val,
-                            )],
+                            entries: vec![PhiInput::normal(pred, prev_val)],
                         },
                     );
                     let one = emit_val(&mut m, bb, Op::LoadConst(c1));

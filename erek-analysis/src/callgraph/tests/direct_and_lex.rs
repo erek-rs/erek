@@ -139,20 +139,8 @@ fn phi_of_closures_resolves_to_both() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: t,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    d1,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: e,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    d2,
-                ),
+                erek_ir::PhiInput::normal(t, d1),
+                erek_ir::PhiInput::normal(e, d2),
             ],
         },
     );

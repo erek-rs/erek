@@ -1347,9 +1347,9 @@ fn peel_value_to_funcs(module: &Module, root_val: ValueId, out: &mut Vec<FuncId>
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
                 Some(Op::Phi { entries }) => {
                     if visited_phis.insert(root.raw()) {
-                        for &(_, inc) in entries.iter().rev() {
-                            if !visited_phis.contains(inc.raw()) {
-                                stack.push(inc);
+                        for entry in entries.iter().rev() {
+                            if !visited_phis.contains(entry.value.raw()) {
+                                stack.push(entry.value);
                             }
                         }
                     }
@@ -1454,8 +1454,8 @@ fn resolve_value_to_class_sites(
                 stack.push((func, *src));
             }
             Op::Phi { entries } => {
-                for (_, inc) in entries.iter().rev() {
-                    stack.push((func, *inc));
+                for entry in entries.iter().rev() {
+                    stack.push((func, entry.value));
                 }
             }
             Op::GetLexVar {
@@ -1683,8 +1683,8 @@ fn resolve_class_or_proto_sites_complete(
                 if entries.is_empty() {
                     return SiteResolution::Incomplete;
                 }
-                for (_, inc) in entries.iter().rev() {
-                    stack.push((func, *inc, can_proto));
+                for entry in entries.iter().rev() {
+                    stack.push((func, entry.value, can_proto));
                 }
             }
             Op::GetLexVar {
@@ -1988,8 +1988,8 @@ fn resolve_new_instance_sites_complete(
                 }
                 Some(Op::Phi { entries }) if !entries.is_empty() => {
                     if let Some(top) = frames.last_mut() {
-                        for (_, inc) in entries.iter().rev() {
-                            top.work.push((func, *inc, prop_depth));
+                        for entry in entries.iter().rev() {
+                            top.work.push((func, entry.value, prop_depth));
                         }
                     }
                 }
@@ -2140,8 +2140,8 @@ fn is_strict_class_self_receiver(
                     stack.push((cur_fid, *inner));
                 }
                 Some(Op::Phi { entries }) if !entries.is_empty() => {
-                    for (_, inc) in entries.iter().rev() {
-                        stack.push((cur_fid, *inc));
+                    for entry in entries.iter().rev() {
+                        stack.push((cur_fid, entry.value));
                     }
                 }
                 Some(Op::GetLexVar {
@@ -2517,10 +2517,10 @@ fn resolve_iterative(
                         }
                     }
                     Some(Op::Phi { entries }) => {
-                        for (_, incoming) in entries.iter().rev() {
+                        for entry in entries.iter().rev() {
                             stack.push(ResolveStep::Enter {
                                 func,
-                                value: *incoming,
+                                value: entry.value,
                             });
                         }
                     }
@@ -2897,8 +2897,8 @@ fn collect_local_callback_funcs(module: &Module, arg_val: ValueId) -> Vec<FuncId
                     stack.push(*src);
                 }
                 Some(Op::Phi { entries }) => {
-                    for (_, incoming) in entries.iter().rev() {
-                        stack.push(*incoming);
+                    for entry in entries.iter().rev() {
+                        stack.push(entry.value);
                     }
                 }
                 Some(Op::DefineFunc { body, .. }) => {
@@ -3379,10 +3379,10 @@ fn resolve_namespace_classes_inner(
                 match op {
                     Op::Mov { src } => stack.push(NsEvalStep::Enter { func, value: *src }),
                     Op::Phi { entries } => {
-                        for (_, incoming) in entries.iter().rev() {
+                        for entry in entries.iter().rev() {
                             stack.push(NsEvalStep::Enter {
                                 func,
-                                value: *incoming,
+                                value: entry.value,
                             });
                         }
                     }
@@ -3738,8 +3738,8 @@ fn leaf_through_movs(module: &Module, value: ValueId) -> Option<Sym> {
         match op {
             Op::Mov { src } => stack.push(*src),
             Op::Phi { entries } => {
-                for (_, incoming) in entries.iter().rev() {
-                    stack.push(*incoming);
+                for entry in entries.iter().rev() {
+                    stack.push(entry.value);
                 }
             }
             Op::LoadProp { name, .. } => return Some(*name),
@@ -4254,7 +4254,7 @@ pub fn call_inst_name_candidates_with_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value};
+    use erek_ir::function::{Block, FunctionData, Inst, Value};
     use erek_ir::module::{
         ClassData, ClassRole, EsModule, ExportDecl, FuncRole, FunctionKind, ImportDecl, Modifiers,
         ModuleRecord, ModuleRecordKind, ModuleRequest,
@@ -4556,20 +4556,8 @@ mod tests {
         );
         m.insts[phi_iid.index()].op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_m1,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_helper,
-                ),
-                (
-                    Edge {
-                        from: b_m1,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_phi_next,
-                ),
+                erek_ir::PhiInput::normal(b_m1, v_helper),
+                erek_ir::PhiInput::normal(b_m1, v_phi_next),
             ],
         };
         let v_phi_method = emit_val(
@@ -7426,15 +7414,7 @@ mod tests {
             t70_load(&mut m, b_chk, nh_pc, "send"),
         );
         let entries = [p_chk, v_new_h]
-            .map(|v| {
-                (
-                    Edge {
-                        from: b_chk,
-                        kind: EdgeKind::Normal,
-                    },
-                    v,
-                )
-            })
+            .map(|v| erek_ir::PhiInput::normal(b_chk, v))
             .to_vec();
         let v_phi = emit_val(&mut m, b_chk, Op::Phi { entries });
         let phi_pc = t70_load(&mut m, b_chk, v_phi, "pclient");
@@ -7763,7 +7743,7 @@ mod tests {
             let mut cases = Vec::with_capacity(47);
             for (idx, &arm_bb) in arm_blocks[..47].iter().enumerate() {
                 let case_cid = b.module_mut().consts.intern(Const::Int32(idx as u32));
-                cases.push((case_cid, arm_bb));
+                cases.push(erek_ir::SwitchCase::new(case_cid, arm_bb));
             }
             b.emit_void(Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: discr,
@@ -7817,20 +7797,8 @@ mod tests {
             let (loop_phi_iid, loop_phi) = b.emit_val_with_id(
                 Op::Phi {
                     entries: vec![
-                        (
-                            erek_ir::Edge {
-                                from: preheader_bb,
-                                kind: erek_ir::EdgeKind::Normal,
-                            },
-                            chain_cur,
-                        ),
-                        (
-                            erek_ir::Edge {
-                                from: b_loop_latch,
-                                kind: erek_ir::EdgeKind::Normal,
-                            },
-                            chain_cur,
-                        ),
+                        erek_ir::PhiInput::normal(preheader_bb, chain_cur),
+                        erek_ir::PhiInput::normal(b_loop_latch, chain_cur),
                     ],
                 },
                 Ty::Any,
@@ -7848,7 +7816,7 @@ mod tests {
             if let Some(Op::Phi { entries }) =
                 b.module_mut().inst_mut(loop_phi_iid).map(|i| &mut i.op)
             {
-                entries[1].1 = latch_mov;
+                entries[1].value = latch_mov;
             }
 
             b.switch_to_block(b_exit);

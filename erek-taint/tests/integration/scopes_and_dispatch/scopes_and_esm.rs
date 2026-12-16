@@ -12,9 +12,7 @@ use erek_ir::consts::Const;
 use erek_ir::function::FunctionData;
 use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRequest};
 use erek_ir::op::{DefineClassData, MemberAttrs, ModuleVarKind, SuperKey};
-use erek_ir::{
-    CallKind, ClassId, Edge, EdgeKind, FuncId, LexEnvKind, LitMethodKind, Modifiers, Module, Op,
-};
+use erek_ir::{CallKind, ClassId, FuncId, LexEnvKind, LitMethodKind, Modifiers, Module, Op};
 use erek_taint::driver::run_taint;
 use erek_taint::fact::Fact;
 use erek_taint::names::{call_base_value, callee_name_candidates, normalize_specifier_with_rules};
@@ -671,20 +669,8 @@ fn names_and_prototype_diamond_dag_sharing_and_call_base_mov_peeling() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    lp1,
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    lp2,
-                ),
+                erek_ir::PhiInput::normal(b1, lp1),
+                erek_ir::PhiInput::normal(b2, lp2),
             ],
         },
     );
@@ -693,20 +679,8 @@ fn names_and_prototype_diamond_dag_sharing_and_call_base_mov_peeling() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    a1,
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    a2,
-                ),
+                erek_ir::PhiInput::normal(b1, a1),
+                erek_ir::PhiInput::normal(b2, a2),
             ],
         },
     );

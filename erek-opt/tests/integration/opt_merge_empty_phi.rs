@@ -36,7 +36,7 @@ use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
 use erek_ir::{
-    BlockId, CallKind, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, ValueId,
+    BlockId, CallKind, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, PhiInput, ValueId,
 };
 use erek_opt::sccp::Sccp;
 use erek_opt::{FuncPass, optimize_module};
@@ -89,15 +89,11 @@ fn build_namespace_shape() -> (Module, FuncId, BlockId, BlockId, BlockId, ValueI
 
         // bb_3: join with a trivial phi (v_13) and the two-value phi (v_14).
         b.set_insert_block(bb_3);
-        let n = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Normal,
-        };
         b.emit_val(Op::Phi {
-            entries: vec![(n(bb_1), v_9), (n(bb_2), v_9)],
+            entries: vec![PhiInput::normal(bb_1, v_9), PhiInput::normal(bb_2, v_9)],
         });
         v_14 = b.emit_val(Op::Phi {
-            entries: vec![(n(bb_1), v_8), (n(bb_2), v_12)],
+            entries: vec![PhiInput::normal(bb_1, v_8), PhiInput::normal(bb_2, v_12)],
         });
         b.emit_val(Op::Call {
             callee: v_9,
@@ -154,13 +150,7 @@ fn sccp_branch_fold_removes_dead_edge_phi_entries() {
     };
     assert_eq!(
         entries,
-        &[(
-            Edge {
-                from: bb_2,
-                kind: EdgeKind::Normal
-            },
-            v_12
-        )],
+        &[PhiInput::normal(bb_2, v_12)],
         "stale bb_1 entry must be dropped with the dead edge (N23)"
     );
 }

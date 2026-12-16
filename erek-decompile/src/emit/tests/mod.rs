@@ -3,10 +3,10 @@
     reason = "emit unit tests import sibling submodule items via wildcard"
 )]
 use super::{decl::*, expr::*, *};
-use erek_ir::Const;
 use erek_ir::function::{Block, FunctionData, Inst, Value};
 use erek_ir::id::{BlockId, ClassId, InstId, ValueId};
 use erek_ir::module::ClassData;
+use erek_ir::{Const, PhiInput, SwitchCase as IrSwitchCase};
 
 // ── Hand-built module scaffolding (mirrors tests/common) ─────────
 
@@ -1855,7 +1855,11 @@ fn adr26_op_switch_multi_case_default_merge_and_labeled_loop_break() {
             b_entry,
             Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: x,
-                cases: vec![(c_one, b_shared), (c_two, b_shared), (c_fast, b_fast)],
+                cases: vec![
+                    IrSwitchCase::new(c_one, b_shared),
+                    IrSwitchCase::new(c_two, b_shared),
+                    IrSwitchCase::new(c_fast, b_fast),
+                ],
                 default_dest: b_def,
             })),
         );
@@ -1877,20 +1881,8 @@ fn adr26_op_switch_multi_case_default_merge_and_labeled_loop_break() {
             b_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_shared,
-                            kind: EdgeKind::Normal,
-                        },
-                        v10,
-                    ),
-                    (
-                        Edge {
-                            from: b_def,
-                            kind: EdgeKind::Normal,
-                        },
-                        v99,
-                    ),
+                    PhiInput::normal(b_shared, v10),
+                    PhiInput::normal(b_def, v99),
                 ],
             },
         );
@@ -1990,7 +1982,10 @@ fn adr26_op_switch_multi_case_default_merge_and_labeled_loop_break() {
             b_sw,
             Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: step,
-                cases: vec![(c_case0, b_quit), (c_case1, b_work)],
+                cases: vec![
+                    IrSwitchCase::new(c_case0, b_quit),
+                    IrSwitchCase::new(c_case1, b_work),
+                ],
                 default_dest: b_latch,
             })),
         );
@@ -2118,7 +2113,12 @@ fn adr26_op_switch_cascading_fallthrough_and_multi_entry_irreducible_soundness()
             b0,
             Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: x,
-                cases: vec![(c1, b1), (c2, b2), (c3, b3), (c4, b4)],
+                cases: vec![
+                    IrSwitchCase::new(c1, b1),
+                    IrSwitchCase::new(c2, b2),
+                    IrSwitchCase::new(c3, b3),
+                    IrSwitchCase::new(c4, b4),
+                ],
                 default_dest: b5,
             })),
         );
@@ -2247,7 +2247,11 @@ fn adr26_op_switch_cascading_fallthrough_and_multi_entry_irreducible_soundness()
             b_sw,
             Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: x,
-                cases: vec![(c0, b_pre), (c1, b_u), (c2, b_v)],
+                cases: vec![
+                    IrSwitchCase::new(c0, b_pre),
+                    IrSwitchCase::new(c1, b_u),
+                    IrSwitchCase::new(c2, b_v),
+                ],
                 default_dest: b_epilogue,
             })),
         );
@@ -2435,10 +2439,10 @@ fn adr26_op_switch_strict_eq_signed_zero_and_nan_dedup() {
             Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: x,
                 cases: vec![
-                    (c_pos_zero, b_def),
-                    (c_neg_zero, b_wrong),
-                    (c_nan, b_nan),
-                    (c_one, b_one),
+                    IrSwitchCase::new(c_pos_zero, b_def),
+                    IrSwitchCase::new(c_neg_zero, b_wrong),
+                    IrSwitchCase::new(c_nan, b_nan),
+                    IrSwitchCase::new(c_one, b_one),
                 ],
                 default_dest: b_def,
             })),

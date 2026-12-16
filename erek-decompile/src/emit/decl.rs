@@ -1856,8 +1856,8 @@ fn reachable_blocks(module: &Module, fd: &erek_ir::FunctionData) -> HashSet<erek
                 }
                 Op::Switch(sw) => {
                     stack.push(sw.default_dest);
-                    for &(_, dest) in &sw.cases {
-                        stack.push(dest);
+                    for case in &sw.cases {
+                        stack.push(case.target);
                     }
                 }
                 _ => {}

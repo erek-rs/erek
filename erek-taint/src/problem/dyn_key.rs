@@ -8,12 +8,12 @@ use erek_analysis::callgraph::ClosedDispatchOracle;
 use erek_analysis::dataflow::classify_dyn_prop_key;
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-use erek_ir::op::SuperKey;
+use erek_ir::op::{ClassMemberValue, SuperKey};
 use erek_ir::query::const_string_sym;
 use erek_ir::ty::{DynPrim, StaticTy, Ty};
 use erek_ir::{
-    BinOp, BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, InstId, LexEnvKind,
-    LitMethodKind, Module, ObjectEntry, Op, Sym, UnOp, ValueDef, ValueId,
+    BinOp, BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, FunctionKind, InstId,
+    LexEnvKind, LitMethodKind, Module, ObjectEntry, Op, Sym, UnOp, ValueDef, ValueId,
 };
 
 use crate::names::{callee_name_candidates_indexed_with_rules, resolve_namespace_classes_cached};
@@ -634,12 +634,23 @@ impl<'m> TaintProblem<'m> {
                                 has_any_dyn_accessor = true;
                             }
                         }
-                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                            record_const_accessors(
-                                module,
-                                cls.members,
-                                &mut getter_or_dyn_accessor_props,
-                            );
+                        Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                            inst.op.for_each_class_member(module, |m| match m.value {
+                                ClassMemberValue::Method { kind, .. } => {
+                                    if matches!(kind, FunctionKind::Getter | FunctionKind::Setter)
+                                        && let Some(s) = m.key_sym
+                                    {
+                                        getter_or_dyn_accessor_props.insert(s);
+                                    }
+                                }
+                                ClassMemberValue::Value(val_cid) => {
+                                    record_const_accessors(
+                                        module,
+                                        val_cid,
+                                        &mut getter_or_dyn_accessor_props,
+                                    );
+                                }
+                            });
                         }
                         Op::AllocObject { shape } => {
                             record_const_accessors(
@@ -1283,8 +1294,8 @@ impl<'m> TaintProblem<'m> {
                                     && !entries.is_empty()
                                     && entries
                                         .iter()
-                                        .all(|(_, inc)| *inc == r || this_aliases.contains(inc))
-                                    && entries.iter().any(|(_, inc)| *inc != r)
+                                        .all(|e| e.value == r || this_aliases.contains(&e.value))
+                                    && entries.iter().any(|e| e.value != r)
                                 {
                                     this_aliases.insert(r);
                                 }
@@ -1538,12 +1549,12 @@ impl<'m> TaintProblem<'m> {
                                 break;
                             }
                             let mut any_base_arm = false;
-                            for (_, inc) in entries {
-                                if is_induction_step_of(module, *inc, v) {
+                            for entry in entries {
+                                if is_induction_step_of(module, entry.value, v) {
                                     continue;
                                 }
                                 any_base_arm = true;
-                                stack.push((*inc, param_depth));
+                                stack.push((entry.value, param_depth));
                             }
                             if !any_base_arm {
                                 all_numeric = false;
@@ -2181,5 +2192,215 @@ mod tests {
             !out.contains(&normal_sym),
             "non-accessor LitMethodKind::Method must not be recorded as an accessor"
         );
+    }
+
+    #[test]
+    fn define_class_member_attrs_override_raw_getter_tag_while_value_members_scan_nested_accessors()
+    {
+        use std::borrow::Cow;
+
+        use erek_analysis::callgraph::CallGraph;
+        use erek_analysis::dataflow::heap::FieldKey;
+        use erek_analysis::dataflow::pta::{
+            PtaConfig, Rung2AliasOracle, analyze_with_links_and_roots,
+        };
+        use erek_analysis::module_link::ModuleLinkTable;
+        use erek_ir::op::{DefineClassData, MemberAttrs};
+        use erek_ir::{ClassId, EsModule, Modifiers, ModuleRecord, ModuleRecordKind, Op};
+
+        use crate::driver::TaintConfig;
+        use crate::names::ClassPropStores;
+        use crate::oracle::Oracle;
+        use crate::problem::TaintProblem;
+        use crate::summary::SummaryRegistry;
+
+        let mut module = Module::new();
+        let rec_sym = module.sym.intern("Ldyn_key_member_attrs;");
+        let mut rec_cls = ClassData::new(rec_sym, rec_sym);
+        rec_cls.role = ClassRole::ModuleRecord;
+        module.classes.push(rec_cls);
+        let mrid = module.add_module_record(ModuleRecord {
+            name: rec_sym,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let dyn_params = [Ty::Any, Ty::Any, Ty::Any];
+        let mut mk_fn = |name: &str, kind: FunctionKind| {
+            let sym = module.sym.intern(name);
+            let mut b = FuncBuilder::new(
+                &mut module,
+                sym,
+                kind,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            let fid = b.finish();
+            module.functions[fid.index()].modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            fid
+        };
+
+        let ctor_fid = mk_fn("Cls_ctor", FunctionKind::Constructor);
+        let overridden_fn_fid = mk_fn("idx_fn", FunctionKind::Function);
+        let real_get_fid = mk_fn("real_getter", FunctionKind::Getter);
+        let nested_get_fid = mk_fn("nested_data_getter", FunctionKind::Getter);
+
+        let sym_idx = module.sym.intern("idx");
+        let sym_real_get = module.sym.intern("realGetter");
+        let sym_data_bag = module.sym.intern("dataBag");
+        let sym_nested_acc = module.sym.intern("nestedAcc");
+
+        let k_idx = module.consts.intern(Const::String(sym_idx));
+        let k_real_get = module.consts.intern(Const::String(sym_real_get));
+        let k_data_bag = module.consts.intern(Const::String(sym_data_bag));
+        let k_nested_acc = module.consts.intern(Const::String(sym_nested_acc));
+
+        // Raw `LitMethodKind::Getter` tag on `"idx"`, overridden to `FunctionKind::Function`
+        // via `DefineClassData::member_attrs[0]`!
+        let v_raw_getter_tag = module.consts.intern(Const::method_ref_with_kind(
+            overridden_fn_fid,
+            LitMethodKind::Getter,
+        ));
+        // Raw `LitMethodKind::Method` tag on `"realGetter"`, overridden to `FunctionKind::Getter`
+        // via `DefineClassData::member_attrs[1]`!
+        let v_raw_method_tag = module.consts.intern(Const::method_ref(real_get_fid));
+        // Nested `ObjectLiteral` inside a `ClassMemberValue::Value` data member containing a getter:
+        let v_nested_getter = module.consts.intern(Const::method_ref_with_kind(
+            nested_get_fid,
+            LitMethodKind::Getter,
+        ));
+        let nested_obj = module
+            .consts
+            .push_object([ObjectEntry::new(k_nested_acc, v_nested_getter)]);
+        let nested_obj_ref = module.consts.push(Const::LiteralBufferRef(nested_obj));
+
+        let cls_obj_raw = module.consts.push_object([
+            ObjectEntry::new(k_idx, v_raw_getter_tag),
+            ObjectEntry::new(k_real_get, v_raw_method_tag),
+            ObjectEntry::new(k_data_bag, nested_obj_ref),
+        ]);
+        let cls_members = module.consts.push(Const::LiteralBufferRef(cls_obj_raw));
+
+        let c_zero = module.consts.intern(Const::Int32(0));
+        let box_shape = module.consts.push_object([
+            ObjectEntry::new(k_idx, c_zero),
+            ObjectEntry::new(k_real_get, c_zero),
+            ObjectEntry::new(k_nested_acc, c_zero),
+        ]);
+
+        let main_sym = module.sym.intern("func_main_0");
+        let (f_main, v_idx_load, v_real_load, v_nested_load) = {
+            let mut b = FuncBuilder::new(
+                &mut module,
+                main_sym,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &dyn_params,
+            );
+            b.set_role(FuncRole::ModuleInit);
+            let _cls = b.emit_val(
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: ctor_fid,
+                    heritage: None,
+                    members: cls_members,
+                    member_attrs: vec![
+                        MemberAttrs {
+                            is_static: false,
+                            kind: FunctionKind::Function,
+                        },
+                        MemberAttrs {
+                            is_static: false,
+                            kind: FunctionKind::Getter,
+                        },
+                        MemberAttrs {
+                            is_static: false,
+                            kind: FunctionKind::Function,
+                        },
+                    ],
+                    count: 0,
+                })),
+                Ty::Any,
+            );
+            let box_obj = b.emit_val(Op::AllocObject { shape: box_shape }, Ty::Any);
+            let v_idx = b.emit_val(
+                Op::LoadProp {
+                    object: box_obj,
+                    name: sym_idx,
+                },
+                Ty::Any,
+            );
+            let v_real = b.emit_val(
+                Op::LoadProp {
+                    object: box_obj,
+                    name: sym_real_get,
+                },
+                Ty::Any,
+            );
+            let v_nested = b.emit_val(
+                Op::LoadProp {
+                    object: box_obj,
+                    name: sym_nested_acc,
+                },
+                Ty::Any,
+            );
+            let u = b.const_undefined();
+            b.ret(Some(u));
+            (b.finish(), v_idx, v_real, v_nested)
+        };
+        module.functions[f_main.index()].modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        module
+            .module_record_mut(mrid)
+            .expect("module record")
+            .entry_func = Some(f_main);
+
+        let vrep = verify_module(&module);
+        assert!(vrep.is_ok(), "fixture must verify cleanly: {vrep:?}");
+
+        let links = ModuleLinkTable::build(&module);
+        let prop_stores = ClassPropStores::build(&module);
+        let base_cg = CallGraph::build_with_links(&module, &links);
+        let (cg, tables, stats) =
+            analyze_with_links_and_roots(&module, &links, &base_cg, &PtaConfig::default(), None)
+                .into_parts();
+        let oracle = Oracle::rung2(Rung2AliasOracle::new(&module, tables, stats));
+        let reg = SummaryRegistry::with_builtins();
+        let cfg = TaintConfig::default();
+        let prob = TaintProblem::new_with_indexed(
+            &module,
+            Cow::Borrowed(&links),
+            prop_stores,
+            &cg,
+            oracle,
+            &reg,
+            &cfg,
+            None,
+        );
+
+        assert_eq!(
+            prob.classify_dyn_prop_key_precise(v_idx_load),
+            FieldKey::AnyIndex,
+            "raw LitMethodKind::Getter overridden by MemberAttrs(Function) must NOT poison numeric-key precision on `idx`"
+        );
+        assert_eq!(
+            prob.classify_dyn_prop_key_precise(v_real_load),
+            FieldKey::AnyDynamic,
+            "projected FunctionKind::Getter via MemberAttrs must block numeric-key classification on `realGetter`"
+        );
+        assert_eq!(
+            prob.classify_dyn_prop_key_precise(v_nested_load),
+            FieldKey::AnyDynamic,
+            "nested getter inside ClassMemberValue::Value composite literal must block numeric-key classification on `nestedAcc`"
+        );
+
+        let dw_borrow = prob.dyn_key_writes.borrow();
+        let dw = dw_borrow.as_ref().expect("dyn_key_writes initialized");
+        assert!(!dw.getter_or_dyn_accessor_props.contains(&sym_idx));
+        assert!(dw.getter_or_dyn_accessor_props.contains(&sym_real_get));
+        assert!(dw.getter_or_dyn_accessor_props.contains(&sym_nested_acc));
     }
 }

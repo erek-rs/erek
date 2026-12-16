@@ -1367,20 +1367,8 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
     m.insts.push(Inst {
         op: Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_m,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_concrete,
-                ),
-                (
-                    Edge {
-                        from: b_loop,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_unk,
-                ),
+                erek_ir::PhiInput::normal(b_m, v_concrete),
+                erek_ir::PhiInput::normal(b_loop, v_unk),
             ],
         },
         result: Some(v_node),

@@ -131,8 +131,8 @@ impl<'m> Pta<'m> {
                             if entries.is_empty() {
                                 self.add_edge(Ptr::Local(cur, ctx), Ptr::CtorCustomRet(func, ctx));
                             } else {
-                                for &(_, inc) in entries {
-                                    stack.push(inc);
+                                for entry in entries {
+                                    stack.push(entry.value);
                                 }
                             }
                         }

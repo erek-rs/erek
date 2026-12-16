@@ -9,7 +9,7 @@ use crate::common;
 use erek_decompile::emit::{EmitOptions, decompile_module};
 use erek_ir::module::{ExportDecl, FunctionKind, ImportDecl};
 use erek_ir::op::{BinOp, CmpOp, UnOp};
-use erek_ir::{Const, Edge, EdgeKind, Op};
+use erek_ir::{Const, Edge, EdgeKind, Op, PhiInput};
 
 use common::*;
 
@@ -106,22 +106,7 @@ fn s01_diamond_phi() {
         &mut m,
         b3,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    x,
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    y,
-                ),
-            ],
+            entries: vec![PhiInput::normal(b1, x), PhiInput::normal(b2, y)],
         },
     );
     emit_void(&mut m, b3, Op::Return { value: Some(phi) });
@@ -345,27 +330,9 @@ fn s06_switch_cascade() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: a1,
-                        kind: EdgeKind::Normal,
-                    },
-                    r1,
-                ),
-                (
-                    Edge {
-                        from: a2,
-                        kind: EdgeKind::Normal,
-                    },
-                    r2,
-                ),
-                (
-                    Edge {
-                        from: a3,
-                        kind: EdgeKind::Normal,
-                    },
-                    r3,
-                ),
+                PhiInput::normal(a1, r1),
+                PhiInput::normal(a2, r2),
+                PhiInput::normal(a3, r3),
             ],
         },
     );
@@ -641,20 +608,8 @@ fn s12_for_in_fold() {
         hdr,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b0,
-                        kind: EdgeKind::Normal,
-                    },
-                    gpi,
-                ),
-                (
-                    Edge {
-                        from: body,
-                        kind: EdgeKind::Normal,
-                    },
-                    gpi, // placeholder; replaced by self below
-                ),
+                PhiInput::normal(b0, gpi),
+                PhiInput::normal(body, gpi), // placeholder; replaced by self below
             ],
         },
     );
@@ -664,7 +619,7 @@ fn s12_for_in_fold() {
         _ => panic!("phi must be an inst"),
     };
     if let Op::Phi { entries } = &mut m.inst_mut(phi_iid).expect("inst").op {
-        entries[1].1 = it_phi;
+        entries[1].value = it_phi;
     }
     let k = emit(&mut m, hdr, Op::NextPropName { iterator: it_phi });
     let undef = load_const(&mut m, hdr, Const::Undefined);
@@ -741,20 +696,8 @@ fn s13_for_of_fold() {
         hdr,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: pre,
-                        kind: EdgeKind::Normal,
-                    },
-                    next,
-                ),
-                (
-                    Edge {
-                        from: back,
-                        kind: EdgeKind::Normal,
-                    },
-                    next, // replaced by self below
-                ),
+                PhiInput::normal(pre, next),
+                PhiInput::normal(back, next), // replaced by self below
             ],
         },
     );
@@ -763,20 +706,8 @@ fn s13_for_of_fold() {
         hdr,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: pre,
-                        kind: EdgeKind::Normal,
-                    },
-                    it,
-                ),
-                (
-                    Edge {
-                        from: back,
-                        kind: EdgeKind::Normal,
-                    },
-                    it, // replaced by self below
-                ),
+                PhiInput::normal(pre, it),
+                PhiInput::normal(back, it), // replaced by self below
             ],
         },
     );
@@ -785,20 +716,8 @@ fn s13_for_of_fold() {
         hdr,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: pre,
-                        kind: EdgeKind::Normal,
-                    },
-                    flag0,
-                ),
-                (
-                    Edge {
-                        from: back,
-                        kind: EdgeKind::Normal,
-                    },
-                    flag0, // replaced by self below
-                ),
+                PhiInput::normal(pre, flag0),
+                PhiInput::normal(back, flag0), // replaced by self below
             ],
         },
     );
@@ -809,7 +728,7 @@ fn s13_for_of_fold() {
             _ => panic!("phi must be an inst"),
         };
         if let Op::Phi { entries } = &mut m.inst_mut(iid).expect("inst").op {
-            entries[1].1 = v;
+            entries[1].value = v;
         }
     }
     // res = next(); done = res.done; if (done) exit else body.

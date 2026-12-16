@@ -599,7 +599,7 @@ fn object_family_ops() {
         Op::DefineFunc {
             body: meth,
             env: erek_ir::EnvBase::Current,
-            captures: vec![(cap, p)],
+            captures: vec![erek_ir::Capture::new(cap, p)],
             length: 0,
         },
     );
@@ -1258,20 +1258,8 @@ fn mini_gap_tag_overapprox_direct_call() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: t,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    arr,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: els,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    p,
-                ),
+                erek_ir::PhiInput::normal(t, arr),
+                erek_ir::PhiInput::normal(els, p),
             ],
         },
     );

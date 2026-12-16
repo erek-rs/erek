@@ -137,9 +137,9 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
                     let Some(rv) = inst.result else { continue };
                     let propagates = match &inst.op {
                         Op::Mov { src } => ssa_env_vals.contains(src),
-                        Op::Phi { entries } => {
-                            entries.iter().any(|(_, inc)| ssa_env_vals.contains(inc))
-                        }
+                        Op::Phi { entries } => entries
+                            .iter()
+                            .any(|entry| ssa_env_vals.contains(&entry.value)),
                         _ => false,
                     };
                     if propagates {
@@ -167,7 +167,7 @@ fn func_disqualifies_local_env_scope(module: &Module, fd: &FunctionData) -> bool
                         }
                     }
                     Op::DefineFunc { captures, .. } => {
-                        if captures.iter().any(|&(_, cv)| ssa_env_vals.contains(&cv)) {
+                        if captures.iter().any(|c| ssa_env_vals.contains(&c.value)) {
                             return true;
                         }
                     }
@@ -504,8 +504,8 @@ impl ExplicitLexEnvIndex {
                         }
                         Op::Phi { entries } => {
                             if let Some(res) = inst.result {
-                                for (_, incoming) in entries {
-                                    if let Some(outs) = copy_edges.get_mut(incoming.index()) {
+                                for entry in entries {
+                                    if let Some(outs) = copy_edges.get_mut(entry.value.index()) {
                                         outs.push(res);
                                     }
                                 }
@@ -843,9 +843,9 @@ impl ExplicitLexEnvIndex {
                                     if entries.is_empty() {
                                         has_unknown = true;
                                     } else {
-                                        for (_, inc) in entries.iter().rev() {
+                                        for entry in entries.iter().rev() {
                                             stack.push(EnvHopTask::Value {
-                                                val: *inc,
+                                                val: entry.value,
                                                 kind,
                                                 hops,
                                             });
@@ -1096,8 +1096,8 @@ impl ExplicitLexEnvIndex {
                                 ssa_copy_outs.entry(*src).or_default().push(rv);
                             }
                             Op::Phi { entries } => {
-                                for (_, inc) in entries {
-                                    ssa_copy_outs.entry(*inc).or_default().push(rv);
+                                for entry in entries {
+                                    ssa_copy_outs.entry(entry.value).or_default().push(rv);
                                 }
                             }
                             _ => {}
@@ -1177,8 +1177,8 @@ impl ExplicitLexEnvIndex {
                                         }
                                     }
                                 }
-                                for &(_, cv) in captures {
-                                    if let Some(sites) = val_to_sites.get(&cv) {
+                                for c in captures {
+                                    if let Some(sites) = val_to_sites.get(&c.value) {
                                         non_lex_escaped_sites.extend(sites.iter().copied());
                                     }
                                 }
@@ -1910,7 +1910,7 @@ impl<'m> TaintProblem<'m> {
                             }
                             Op::Phi { entries } => {
                                 let any_hit = tracked_by_func.get(&cur_fid).is_some_and(|s| {
-                                    entries.iter().any(|(_, inc)| s.contains(inc))
+                                    entries.iter().any(|entry| s.contains(&entry.value))
                                 });
                                 if any_hit
                                     && let Some(r) = inst.result
@@ -2886,8 +2886,8 @@ impl<'m> TaintProblem<'m> {
                     any_leaf = true;
                 }
                 Some(Op::Phi { entries }) if !entries.is_empty() => {
-                    for (_, inc) in entries {
-                        stack.push(*inc);
+                    for entry in entries {
+                        stack.push(entry.value);
                     }
                 }
                 _ => return false,

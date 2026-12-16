@@ -60,8 +60,8 @@ pub fn definitely_not_callable(module: &Module, value: ValueId) -> bool {
             ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
                 Some(Op::Mov { src }) => stack.push(*src),
                 Some(Op::Phi { entries }) => {
-                    for (_, incoming) in entries.iter().rev() {
-                        stack.push(*incoming);
+                    for entry in entries.iter().rev() {
+                        stack.push(entry.value);
                     }
                 }
                 Some(Op::LoadConst(c)) => {
@@ -201,12 +201,12 @@ pub fn classify_dyn_prop_key(module: &Module, key: ValueId) -> FieldKey {
                             break;
                         }
                         let mut any_base_arm = false;
-                        for (_, inc) in entries {
-                            if is_induction_step_of(module, *inc, v) {
+                        for entry in entries {
+                            if is_induction_step_of(module, entry.value, v) {
                                 continue;
                             }
                             any_base_arm = true;
-                            stack.push(*inc);
+                            stack.push(entry.value);
                         }
                         if !any_base_arm {
                             all_numeric = false;
@@ -341,8 +341,8 @@ fn base_through_movs(module: &Module, value: ValueId) -> Option<ValueId> {
         match op {
             Op::Mov { src } => stack.push(*src),
             Op::Phi { entries } => {
-                for (_, incoming) in entries.iter().rev() {
-                    stack.push(*incoming);
+                for entry in entries.iter().rev() {
+                    stack.push(entry.value);
                 }
             }
             _ => {}
@@ -562,7 +562,10 @@ mod tests {
             panic!("expected Inst def for phi_any");
         };
         m.inst_mut(phi_any_iid).unwrap().op = Op::Phi {
-            entries: vec![(e_entry, p_start), (e_latch, inc_any)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_entry, p_start),
+                erek_ir::PhiInput::new(e_latch, inc_any),
+            ],
         };
         assert_eq!(classify_dyn_prop_key(&m, phi_any), FieldKey::AnyDynamic);
 
@@ -590,7 +593,10 @@ mod tests {
             panic!("expected Inst def for phi");
         };
         m.inst_mut(phi_iid).unwrap().op = Op::Phi {
-            entries: vec![(e_entry, zero_start), (e_latch, inc)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_entry, zero_start),
+                erek_ir::PhiInput::new(e_latch, inc),
+            ],
         };
         assert_eq!(classify_dyn_prop_key(&m, phi), FieldKey::AnyIndex);
 
@@ -617,7 +623,10 @@ mod tests {
             panic!("expected Inst def for phi_dec");
         };
         m.inst_mut(phi_dec_iid).unwrap().op = Op::Phi {
-            entries: vec![(e_entry, zero_start), (e_latch, mov_dec)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_entry, zero_start),
+                erek_ir::PhiInput::new(e_latch, mov_dec),
+            ],
         };
         assert_eq!(classify_dyn_prop_key(&m, phi_dec), FieldKey::AnyIndex);
 
@@ -637,7 +646,10 @@ mod tests {
             panic!("expected Inst def for phi_str");
         };
         m.inst_mut(phi_str_iid).unwrap().op = Op::Phi {
-            entries: vec![(e_entry, str_start), (e_latch, inc_str)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_entry, str_start),
+                erek_ir::PhiInput::new(e_latch, inc_str),
+            ],
         };
         assert_eq!(classify_dyn_prop_key(&m, phi_str), FieldKey::AnyDynamic);
 
@@ -655,7 +667,7 @@ mod tests {
             panic!("expected Inst def for phi_self");
         };
         m.inst_mut(phi_self_iid).unwrap().op = Op::Phi {
-            entries: vec![(e_latch, inc_self)],
+            entries: vec![erek_ir::PhiInput::new(e_latch, inc_self)],
         };
         assert_eq!(classify_dyn_prop_key(&m, phi_self), FieldKey::AnyDynamic);
 
@@ -664,7 +676,10 @@ mod tests {
             &mut m,
             b_loop,
             Op::Phi {
-                entries: vec![(e_entry, p_start), (e_latch, p_other)],
+                entries: vec![
+                    erek_ir::PhiInput::new(e_entry, p_start),
+                    erek_ir::PhiInput::new(e_latch, p_other),
+                ],
             },
         );
         assert_eq!(classify_dyn_prop_key(&m, plain_phi), FieldKey::AnyDynamic);

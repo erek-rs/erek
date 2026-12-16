@@ -208,11 +208,11 @@ impl fmt::Display for Op {
                 write!(f, "define_func {body}, env=")?;
                 fmt_env_prefix(f, *env)?;
                 write!(f, ", len={length}, caps=[")?;
-                for (i, (sym, val)) in captures.iter().enumerate() {
+                for (i, cap) in captures.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{sym}:{val}")?;
+                    write!(f, "{}:{}", cap.name, cap.value)?;
                 }
                 f.write_str("]")
             }
@@ -411,11 +411,11 @@ impl fmt::Display for Op {
                     "switch {}, default={}, [",
                     d.discriminant, d.default_dest
                 )?;
-                for (i, (cid, bid)) in d.cases.iter().enumerate() {
+                for (i, case) in d.cases.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{cid} -> {bid}")?;
+                    write!(f, "{} -> {}", case.value, case.target)?;
                 }
                 f.write_str("]")
             }
@@ -423,11 +423,15 @@ impl fmt::Display for Op {
             Return { value: None } => f.write_str("ret"),
             Phi { entries } => {
                 f.write_str("phi [")?;
-                for (i, (edge, val)) in entries.iter().enumerate() {
+                for (i, entry) in entries.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "({}:{:?}, {val})", edge.from, edge.kind)?;
+                    write!(
+                        f,
+                        "({}:{:?}, {})",
+                        entry.edge.from, entry.edge.kind, entry.value
+                    )?;
                 }
                 f.write_str("]")
             }

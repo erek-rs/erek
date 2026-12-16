@@ -563,11 +563,12 @@ impl<'m> Pta<'m> {
                             self.class_sites.insert(iid);
                             raw_class_defs.push((iid, fid, cls.ctor, cls.heritage));
                             let entry = self.ctor_inst_methods.entry(cls.ctor).or_default();
-                            for (sym, mfid, is_static, is_accessor) in
-                                class_named_methods(module, cls)
-                            {
-                                if !is_static && !is_accessor && !entry.contains(&(sym, mfid)) {
-                                    entry.push((sym, mfid));
+                            for m in class_named_methods(module, &inst.op) {
+                                if !m.is_static
+                                    && !m.is_accessor
+                                    && !entry.contains(&(m.sym, m.func))
+                                {
+                                    entry.push((m.sym, m.func));
                                 }
                             }
                         }
@@ -668,8 +669,8 @@ impl<'m> Pta<'m> {
                         }
                         Op::Phi { entries } => {
                             if let Some(r) = inst.result {
-                                for &(_, inc) in entries {
-                                    env_copy_outs.entry(inc).or_default().push(r);
+                                for entry in entries {
+                                    env_copy_outs.entry(entry.value).or_default().push(r);
                                 }
                             }
                         }
@@ -776,7 +777,7 @@ impl<'m> Pta<'m> {
                                     }
                                     Op::DefineFunc { env, captures, .. } => {
                                         *env == EnvBase::Value(ov)
-                                            && !captures.iter().any(|&(_, cv)| cv == ov)
+                                            && !captures.iter().any(|cap| cap.value == ov)
                                     }
                                     _ => false,
                                 };

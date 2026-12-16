@@ -6,7 +6,7 @@ use crate::common::*;
 use erek_ir::consts::Const;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::{DefineClassData, MemberAttrs};
-use erek_ir::{CallKind, Edge, EdgeKind, LitMethodKind, Modifiers, Op};
+use erek_ir::{CallKind, LitMethodKind, Modifiers, Op};
 use erek_taint::driver::{run_taint, run_taint_full};
 use erek_taint::fact::{Fact, TaintBase};
 use erek_taint::summary::{Endpoint, Summary};
@@ -105,20 +105,8 @@ fn r1_loop_allocation_weak_update_preserves_taint_across_rungs() {
         loop_latch,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: set_taint,
-                        kind: EdgeKind::Normal,
-                    },
-                    o,
-                ),
-                (
-                    Edge {
-                        from: set_clean,
-                        kind: EdgeKind::Normal,
-                    },
-                    prev_phi,
-                ),
+                erek_ir::PhiInput::normal(set_taint, o),
+                erek_ir::PhiInput::normal(set_clean, prev_phi),
             ],
         },
     );
@@ -131,20 +119,8 @@ fn r1_loop_allocation_weak_update_preserves_taint_across_rungs() {
     };
     m.inst_mut(phi_iid).unwrap().op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Normal,
-                },
-                init_prev,
-            ),
-            (
-                Edge {
-                    from: loop_latch,
-                    kind: EdgeKind::Normal,
-                },
-                next_prev,
-            ),
+            erek_ir::PhiInput::normal(entry, init_prev),
+            erek_ir::PhiInput::normal(loop_latch, next_prev),
         ],
     };
 
@@ -501,20 +477,8 @@ fn r3_partly_unknown_store_receiver_preserves_local_and_heap_facts() {
             join,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: t_blk,
-                            kind: EdgeKind::Normal,
-                        },
-                        concrete,
-                    ),
-                    (
-                        Edge {
-                            from: f_blk,
-                            kind: EdgeKind::Normal,
-                        },
-                        ext,
-                    ),
+                    erek_ir::PhiInput::normal(t_blk, concrete),
+                    erek_ir::PhiInput::normal(f_blk, ext),
                 ],
             },
         );
@@ -1539,10 +1503,9 @@ fn baseview_overflow_proto_accessor_and_static_apply_closed_dispatch() {
                 kind: LitMethodKind::Method,
             },
         );
-        let n_stat = push_const(&mut m, Const::Int32(2));
         push_const(
             &mut m,
-            Const::ArrayLiteral(vec![n_inst, k_join, v_join, k_info, v_info, n_stat]),
+            Const::ArrayLiteral(vec![k_join, v_join, k_info, v_info, n_inst]),
         )
     };
 

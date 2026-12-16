@@ -16,7 +16,7 @@ use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
-use erek_ir::{BlockId, Edge, EdgeKind, FuncId, FunctionKind, Module, Op};
+use erek_ir::{BlockId, FuncId, FunctionKind, Module, Op, PhiInput};
 use erek_opt::optimize_module;
 
 use common::{Halt, Machine, V2Builder};
@@ -295,12 +295,8 @@ fn build_merge_candidate_module(distinct: bool) -> (Module, FuncId, BlockId, Blo
         bd.emit_void(Op::Return { value: None });
 
         bd.set_insert_block(handler);
-        let exc = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Exceptional,
-        };
         let phi = bd.emit_val(Op::Phi {
-            entries: vec![(exc(a), va), (exc(b), vb)],
+            entries: vec![PhiInput::exceptional(a, va), PhiInput::exceptional(b, vb)],
         });
         bd.emit_void(Op::Return { value: Some(phi) });
 

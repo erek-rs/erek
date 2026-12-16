@@ -737,9 +737,9 @@ fn traces_to_async_enter(module: &Module, handle: ValueId) -> bool {
                 if entries.is_empty() {
                     return false;
                 }
-                for (_, incoming) in entries {
-                    if *incoming != v {
-                        stack.push(*incoming);
+                for entry in entries {
+                    if entry.value != v {
+                        stack.push(entry.value);
                     }
                 }
             }
@@ -816,9 +816,9 @@ fn match_throw_mode_switch(
 
     // First matching case wins in `Op::Switch` evaluation order.
     let mut throw_target = None;
-    for &(cid, dest) in &sw.cases {
-        if const_id_resume_mode(module, cid) == Some(ResumeMode::Throw) {
-            throw_target = Some(dest);
+    for case in &sw.cases {
+        if const_id_resume_mode(module, case.value) == Some(ResumeMode::Throw) {
+            throw_target = Some(case.target);
             break;
         }
     }
@@ -826,8 +826,10 @@ fn match_throw_mode_switch(
     if sw.default_dest == target {
         return None;
     }
-    for &(cid, dest) in &sw.cases {
-        if dest == target && const_id_resume_mode(module, cid) != Some(ResumeMode::Throw) {
+    for case in &sw.cases {
+        if case.target == target
+            && const_id_resume_mode(module, case.value) != Some(ResumeMode::Throw)
+        {
             return None;
         }
     }
@@ -1470,14 +1472,14 @@ mod tests {
                 b_join,
                 Op::Phi {
                     entries: vec![
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: b_left,
                                 kind: EdgeKind::Normal,
                             },
                             h_left,
                         ),
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: b_right,
                                 kind: EdgeKind::Normal,
@@ -1625,7 +1627,10 @@ mod tests {
             b0,
             Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: mode,
-                cases: vec![(c_ret, b_ret), (c_throw, b_rethrow)],
+                cases: vec![
+                    erek_ir::SwitchCase::new(c_ret, b_ret),
+                    erek_ir::SwitchCase::new(c_throw, b_rethrow),
+                ],
                 default_dest: b_next,
             })),
         );

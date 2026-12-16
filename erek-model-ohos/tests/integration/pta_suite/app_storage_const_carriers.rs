@@ -598,7 +598,10 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         &mut m,
         pm_b,
         Op::Phi {
-            entries: vec![(edge_pm, k_select), (edge_pm, p_undef)],
+            entries: vec![
+                erek_ir::PhiInput::new(edge_pm, k_select),
+                erek_ir::PhiInput::new(edge_pm, p_undef),
+            ],
         },
     );
     let read_nullable_iid = InstId::new(m.insts.len() as u32);

@@ -7,7 +7,11 @@ use erek_ir::op::SuperKey;
 use erek_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use super::ClosedDispatchOracle;
-use super::eval::{ClosedClassInfo, is_fresh_plain_alloc_val, is_object_or_reflect_global};
+use super::eval::{
+    ClosedClassInfo, callee_prop_load, is_fresh_plain_alloc_val, is_object_or_reflect_global,
+    may_be_null_val,
+};
+use super::harvest::{SingletonOwner, unique_inst_or_ctor_class};
 use crate::callgraph::CallGraph;
 use crate::callgraph::reactive::ReactiveModelIndex;
 use crate::dataflow::callable::{
@@ -17,25 +21,26 @@ use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
+#[derive(Clone, Copy)]
+pub(super) struct OwnerSlices<'a> {
+    pub(super) ctor_owner: &'a [SingletonOwner<u32>],
+    pub(super) method_owner: &'a [SingletonOwner<(u32, bool)>],
+    pub(super) inst_or_ctor_classes_of: &'a [Vec<u32>],
+}
+
 /// Walk backward from `start_fn` along `callgraph.callers_of(...)` using an
 /// explicit BFS queue (zero recursion) and mark every reachable constructor
-/// (`ctor_owner`) or instance method (`method_owner == Some((cidx, false))`)
-/// class for deferred instance unsealing.
+/// or instance method class for deferred instance unsealing.
 ///
 /// Shares `cone_unsealed_funcs` across the whole `compute_pta_mutated_sites`
 /// pass so overlapping caller cones across many dead functions run in
 /// `O(V + E)` total work.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "borrows callgraph/link/owner slices and shared cycle-guard bitset"
-)]
 fn unseal_caller_cone_classes(
     start_fn: FuncId,
     callgraph: &CallGraph,
     links: &ModuleLinkTable,
     module: &Module,
-    ctor_owner: &[Option<u32>],
-    method_owner: &[Option<(u32, bool)>],
+    owners: OwnerSlices<'_>,
     cone_unsealed_funcs: &mut FuncBitSet,
     deferred_unseal_classes: &mut Vec<u32>,
 ) {
@@ -45,11 +50,8 @@ fn unseal_caller_cone_classes(
     let mut queue = VecDeque::from([start_fn]);
     while let Some(f) = queue.pop_front() {
         let fi = f.index();
-        if let Some(cidx) = ctor_owner.get(fi).copied().flatten() {
-            deferred_unseal_classes.push(cidx);
-        }
-        if let Some((cidx, false)) = method_owner.get(fi).copied().flatten() {
-            deferred_unseal_classes.push(cidx);
+        if let Some(cs) = owners.inst_or_ctor_classes_of.get(fi) {
+            deferred_unseal_classes.extend_from_slice(cs);
         }
         for &ciid in callgraph.callers_of(f) {
             if let Some(cf) = links.inst_func(module, ciid)
@@ -105,8 +107,7 @@ pub(super) fn compute_pta_mutated_sites(
     oracle: &dyn ClosedDispatchOracle,
     class_attach_insts: &HashSet<InstId>,
     this_param_of: &[Option<ValueId>],
-    ctor_owner: &[Option<u32>],
-    method_owner: &[Option<(u32, bool)>],
+    owners: OwnerSlices<'_>,
     func_sync_returns: &[Vec<ValueId>],
     classes: &mut [ClosedClassInfo],
 ) -> Option<HashSet<InstId>> {
@@ -172,7 +173,8 @@ pub(super) fn compute_pta_mutated_sites(
                         if !is_fresh_plain_alloc_val(module, *object)
                             && (proto_write
                                 || (fk == FieldKey::AnyDynamic
-                                    && !definitely_not_callable(module, *value)))
+                                    && (!definitely_not_callable(module, *value)
+                                        || may_be_null_val(module, *value))))
                         {
                             mutator_targets.push((fid, iid, *object));
                         }
@@ -212,32 +214,28 @@ pub(super) fn compute_pta_mutated_sites(
                         let Some(ValueDef::Inst(ciid)) = module.value(pcal).map(|v| v.def) else {
                             continue;
                         };
-                        let is_first_arg_mutator = match module.inst(ciid).map(|i| &i.op) {
-                            Some(Op::LoadProp { name, .. })
+                        let prop_load = callee_prop_load(module, pcal);
+                        let is_first_arg_mutator = match prop_load {
+                            Some((_, name))
                                 if matches!(
-                                    module.sym.resolve(*name),
+                                    module.sym.resolve(name),
                                     Some("defineProperty" | "defineProperties" | "setPrototypeOf")
                                 ) =>
                             {
                                 true
                             }
-                            Some(Op::LoadProp { object, name })
-                                if matches!(module.sym.resolve(*name), Some("assign" | "set"))
-                                    && is_object_or_reflect_global(module, *object) =>
+                            Some((object, name))
+                                if matches!(module.sym.resolve(name), Some("assign" | "set"))
+                                    && is_object_or_reflect_global(module, object) =>
                             {
                                 true
                             }
-                            Some(Op::LoadProp { object, name })
-                                if is_proxy_callee(module, *object, *name) =>
-                            {
-                                true
-                            }
-                            Some(Op::TryGetGlobal { name, .. })
-                                if module.sym.resolve(*name) == Some("Proxy") =>
-                            {
-                                true
-                            }
-                            _ => false,
+                            Some((object, name)) if is_proxy_callee(module, object, name) => true,
+                            _ => matches!(
+                                module.inst(ciid).map(|i| &i.op),
+                                Some(Op::TryGetGlobal { name, .. })
+                                    if module.sym.resolve(*name) == Some("Proxy")
+                            ),
                         };
                         if is_first_arg_mutator {
                             if args.is_empty() {
@@ -252,9 +250,9 @@ pub(super) fn compute_pta_mutated_sites(
                             }
                             continue;
                         }
-                        if let Some(Op::LoadProp { name, .. }) = module.inst(ciid).map(|i| &i.op)
+                        if let Some((_, name)) = prop_load
                             && matches!(
-                                module.sym.resolve(*name),
+                                module.sym.resolve(name),
                                 Some("__defineGetter__" | "__defineSetter__")
                             )
                         {
@@ -292,8 +290,7 @@ pub(super) fn compute_pta_mutated_sites(
                 callgraph,
                 links,
                 module,
-                ctor_owner,
-                method_owner,
+                owners,
                 &mut cone_unsealed_funcs,
                 &mut deferred_unseal_classes,
             );
@@ -344,8 +341,7 @@ pub(super) fn compute_pta_mutated_sites(
                                         callgraph,
                                         links,
                                         module,
-                                        ctor_owner,
-                                        method_owner,
+                                        owners,
                                         &mut cone_unsealed_funcs,
                                         &mut deferred_unseal_classes,
                                     );
@@ -461,8 +457,7 @@ pub(super) fn compute_pta_mutated_sites(
                             callgraph,
                             links,
                             module,
-                            ctor_owner,
-                            method_owner,
+                            owners,
                             &mut cone_unsealed_funcs,
                             &mut deferred_unseal_classes,
                         );
@@ -490,8 +485,7 @@ pub(super) fn compute_pta_mutated_sites(
                     callgraph,
                     links,
                     module,
-                    ctor_owner,
-                    method_owner,
+                    owners,
                     &mut cone_unsealed_funcs,
                     &mut deferred_unseal_classes,
                 );
@@ -501,8 +495,7 @@ pub(super) fn compute_pta_mutated_sites(
                         callgraph,
                         links,
                         module,
-                        ctor_owner,
-                        method_owner,
+                        owners,
                         &mut cone_unsealed_funcs,
                         &mut deferred_unseal_classes,
                     );
@@ -521,23 +514,23 @@ pub(super) fn compute_pta_mutated_sites(
                         callgraph,
                         links,
                         module,
-                        ctor_owner,
-                        method_owner,
+                        owners,
                         &mut cone_unsealed_funcs,
                         &mut deferred_unseal_classes,
                     );
                 }
                 Some(ValueDef::Param(pi)) => {
                     if this_param_of.get(cur_fn.index()).copied().flatten() == Some(pv) {
-                        if let Some(cidx) = ctor_owner.get(cur_fn.index()).copied().flatten() {
+                        if let Some(cidx) = unique_inst_or_ctor_class(
+                            owners.ctor_owner,
+                            owners.method_owner,
+                            cur_fn.index(),
+                        ) {
                             deferred_unseal_classes.push(cidx);
                             continue;
                         }
-                        if let Some((cidx, false)) =
-                            method_owner.get(cur_fn.index()).copied().flatten()
-                        {
-                            deferred_unseal_classes.push(cidx);
-                            continue;
+                        if let Some(cs) = owners.inst_or_ctor_classes_of.get(cur_fn.index()) {
+                            deferred_unseal_classes.extend_from_slice(cs);
                         }
                     }
                     let callers = callgraph.callers_of(cur_fn);
@@ -551,8 +544,7 @@ pub(super) fn compute_pta_mutated_sites(
                             callgraph,
                             links,
                             module,
-                            ctor_owner,
-                            method_owner,
+                            owners,
                             &mut cone_unsealed_funcs,
                             &mut deferred_unseal_classes,
                         );
@@ -564,8 +556,7 @@ pub(super) fn compute_pta_mutated_sites(
                             callgraph,
                             links,
                             module,
-                            ctor_owner,
-                            method_owner,
+                            owners,
                             &mut cone_unsealed_funcs,
                             &mut deferred_unseal_classes,
                         );
@@ -591,8 +582,7 @@ pub(super) fn compute_pta_mutated_sites(
                                     callgraph,
                                     links,
                                     module,
-                                    ctor_owner,
-                                    method_owner,
+                                    owners,
                                     &mut cone_unsealed_funcs,
                                     &mut deferred_unseal_classes,
                                 );
@@ -602,8 +592,8 @@ pub(super) fn compute_pta_mutated_sites(
                 }
                 Some(ValueDef::Inst(viid)) => match module.inst(viid).map(|i| &i.op) {
                     Some(Op::Phi { entries }) => {
-                        for &(_, inc) in entries {
-                            trace_stack.push((cur_fn, inc));
+                        for entry in entries {
+                            trace_stack.push((cur_fn, entry.value));
                         }
                     }
                     Some(Op::Call {
@@ -655,8 +645,7 @@ pub(super) fn compute_pta_mutated_sites(
                                     callgraph,
                                     links,
                                     module,
-                                    ctor_owner,
-                                    method_owner,
+                                    owners,
                                     &mut cone_unsealed_funcs,
                                     &mut deferred_unseal_classes,
                                 );
@@ -667,8 +656,7 @@ pub(super) fn compute_pta_mutated_sites(
                                 callgraph,
                                 links,
                                 module,
-                                ctor_owner,
-                                method_owner,
+                                owners,
                                 &mut cone_unsealed_funcs,
                                 &mut deferred_unseal_classes,
                             );
@@ -680,8 +668,7 @@ pub(super) fn compute_pta_mutated_sites(
                             callgraph,
                             links,
                             module,
-                            ctor_owner,
-                            method_owner,
+                            owners,
                             &mut cone_unsealed_funcs,
                             &mut deferred_unseal_classes,
                         );

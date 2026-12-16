@@ -98,14 +98,14 @@ fn loop_indexed_store_prop_dyn_routes_to_slot_index_without_polluting_length_or_
     link(&mut m, b_body, b_loop);
     m.inst_mut(i_phi_iid).unwrap().op = Op::Phi {
         entries: vec![
-            (
+            erek_ir::PhiInput::new(
                 Edge {
                     from: b_entry,
                     kind: EdgeKind::Normal,
                 },
                 zero_val,
             ),
-            (
+            erek_ir::PhiInput::new(
                 Edge {
                     from: b_body,
                     kind: EdgeKind::Normal,
@@ -168,14 +168,14 @@ fn loop_indexed_store_prop_dyn_routes_to_slot_index_without_polluting_length_or_
     link(&mut m, b_copy_body, b_copy_loop);
     m.inst_mut(j_phi_iid).unwrap().op = Op::Phi {
         entries: vec![
-            (
+            erek_ir::PhiInput::new(
                 Edge {
                     from: b_loop,
                     kind: EdgeKind::Normal,
                 },
                 zero_val,
             ),
-            (
+            erek_ir::PhiInput::new(
                 Edge {
                     from: b_copy_body,
                     kind: EdgeKind::Normal,
@@ -481,14 +481,14 @@ fn exotic_array_length_ignores_slot_dynamic_and_named_length_writes_unlike_plain
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_left,
                         kind: EdgeKind::Normal,
                     },
                     arr,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_right,
                         kind: EdgeKind::Normal,

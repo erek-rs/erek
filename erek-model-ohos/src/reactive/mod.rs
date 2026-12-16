@@ -18,15 +18,18 @@ use erek_analysis::callgraph::reactive::{
     ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, DataSourceMethodKind, ReactiveModelIndex,
 };
 use erek_analysis::dataflow::const_strings::{is_nullish_val, peel_movs_and_hole_checks};
-use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
+use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
+#[cfg(feature = "taint")]
+pub(crate) use self::accessors::resolve_class_member_key;
 use self::accessors::{CollectedAccessors, collect_prototypes_and_accessors};
 use self::observed::{FinalizedBridgesAndViews, finalize_bridges_and_escaped_views};
 use self::sdk::{build_sdk_ident_carriers, resolve_ohos_lifecycle_base_with_carriers};
 use self::view_methods::{
-    is_global_obj_val, is_view_bookkeeping_method_name, resolve_clean_sdk_ident,
+    is_arkui_view_setter_free_backing_name, is_global_obj_val, is_view_bookkeeping_method_name,
+    resolve_clean_sdk_ident,
 };
 use self::wrappers::{ScannedWrappersAndUi, scan_wrappers_and_ui_calls};
 
@@ -438,8 +441,8 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
                     Op::Phi { entries } => {
                         if let Some(r) = inst.result {
                             let mut acc = Vec::new();
-                            for (_, inc) in entries {
-                                if let Some(cs) = val_cls.get(inc) {
+                            for entry in entries {
+                                if let Some(cs) = val_cls.get(&entry.value) {
                                     for &c in cs {
                                         push_site(&mut acc, c);
                                     }
@@ -657,6 +660,16 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
         channels,
         &mut acc_state,
     );
+    {
+        let live_attach_insts: HashSet<InstId> = acc_state
+            .class_accessors
+            .iter()
+            .filter_map(|acc| acc.attach_inst)
+            .collect();
+        acc_state
+            .sealed_accessor_attach_insts
+            .retain(|iid| live_attach_insts.contains(iid));
+    }
     for (&iid, &arg_v) in &v2_scan.ui_utils_identity_calls {
         wrap_state.get_raw_object_calls.insert(iid, arg_v);
     }
@@ -687,6 +700,7 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
         class_accessors,
         sealed_accessor_attach_insts,
         own_non_bridge_inst_members,
+        opaque_inst_member_classes,
         view_related_funcs,
         view_lifecycle_methods,
         ..
@@ -832,6 +846,46 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
             }
         }
     }
+
+    let mut reactive_view_setter_free_props: HashSet<Sym> = HashSet::new();
+    for bridge in bridges_by_class_prop.values() {
+        if module
+            .sym
+            .resolve(bridge.backing_prop)
+            .is_some_and(is_arkui_view_setter_free_backing_name)
+        {
+            reactive_view_setter_free_props.insert(bridge.backing_prop);
+        }
+    }
+    if !view_related_funcs.is_empty() && !wrapper_calls.is_empty() {
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            if !view_related_funcs.contains(&fid) || fd.blocks.is_empty() {
+                continue;
+            }
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    if let Some(
+                        Op::StoreProp { name, value, .. }
+                        | Op::StoreOwnPropName { name, value, .. },
+                    ) = module.inst(iid).map(|i| &i.op)
+                        && module
+                            .sym
+                            .resolve(*name)
+                            .is_some_and(is_arkui_view_setter_free_backing_name)
+                    {
+                        let pval = peel_movs(module, *value);
+                        if let Some(ValueDef::Inst(def_iid)) = module.value(pval).map(|v| v.def)
+                            && wrapper_calls.contains_key(&def_iid)
+                        {
+                            reactive_view_setter_free_props.insert(*name);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if bridge_host
         && (module.sym.get("UITurboModule").is_some()
             || module.sym.get("AnyThreadTurboModule").is_some()
@@ -885,6 +939,7 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
         bridges_by_class_prop,
         bridges_by_class,
         own_non_bridge_inst_members,
+        opaque_inst_member_classes,
         class_accessors,
         accessors_by_class,
         accessor_lookup,
@@ -938,6 +993,7 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
         listener_method_syms,
         host_injected_inst_props,
         host_lifecycle_base_props,
+        reactive_view_setter_free_props,
         lifecycle_entry_funcs,
         channel_registry,
         const_strings: sdk_and_storage.const_strings,

@@ -96,7 +96,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "usedef",
             "verify",
         ],
-        exact_root_exports: 95,
+        exact_root_exports: 99,
     },
     CrateSurfaceSpec {
         name: "erek-abc-ir",
@@ -304,7 +304,6 @@ const LEGACY_TUPLE_RETURN_LEDGER: &[(&str, &str)] = &[
         "erek-hbc-ir/src/lift/translate/mod.rs",
         "FnLiftCtx::resolve_obj_shape",
     ),
-    ("erek-ir/src/op.rs", "Op::coroutine_transfer"),
     ("erek-model-ohos/src/taint/preset.rs", "ohos_summaries"),
     ("erek-model-rn/src/taint/preset.rs", "rn_summaries"),
     ("erek-taint/src/summary.rs", "builtin_summaries"),

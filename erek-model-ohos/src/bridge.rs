@@ -23,7 +23,7 @@ use erek_ir::dom::Dominators;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{ClassRole, Dialect, FunctionKind, Modifiers, Module};
-use erek_ir::op::{CallKind, CmpOp, MemberAttrs, Op};
+use erek_ir::op::{CallKind, ClassMemberValue, CmpOp, Op};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 
 use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, plan_ohos_entry_model};
@@ -262,8 +262,7 @@ pub fn extract_ohos_bridge_surface_in_range(
                     entry.extends_turbo_base |= extends_tb;
                     collect_member_buffer(
                         module,
-                        cls.members,
-                        &cls.member_attrs,
+                        &inst.op,
                         &mut entry.methods,
                         &mut entry.explicit_names,
                     );
@@ -828,71 +827,46 @@ fn resolve_array_literal(module: &Module, mut cid: ConstId) -> Option<&[ConstId]
 
 fn collect_member_buffer(
     module: &Module,
-    members: ConstId,
-    member_attrs: &[MemberAttrs],
+    op: &Op,
     methods: &mut BTreeMap<String, Vec<FuncId>>,
     explicit_names: &mut BTreeSet<String>,
 ) {
-    let Some(items) = resolve_array_literal(module, members) else {
-        return;
-    };
-    let trailing_non_static = items.last().and_then(|&cid| match module.consts.get(cid) {
-        Some(ConstView::Int32(n)) if (n as i32) >= 0 => Some(n as usize),
-        Some(ConstView::Int8(n)) if (n as i8) >= 0 => Some(usize::from(n)),
-        _ => None,
-    });
-    let mut pending_name: Option<String> = None;
-    let mut pair_idx = 0usize;
-    for (idx, &item_cid) in items.iter().enumerate() {
-        if trailing_non_static.is_some() && idx + 1 == items.len() {
-            break;
-        }
-        match module.consts.get(item_cid) {
-            Some(ConstView::String(s)) => {
-                let text = sym_str(module, s);
-                if pending_name.as_deref() == Some("NAME") {
+    op.for_each_class_member(module, |m| {
+        let Some(ksym) = m.key_sym else {
+            return;
+        };
+        let mname = sym_str(module, ksym);
+        match m.value {
+            ClassMemberValue::Value(val_cid) => {
+                if mname == "NAME"
+                    && let Some(ConstView::String(vsym)) = module.consts.get(val_cid)
+                {
+                    let text = sym_str(module, vsym);
                     if !text.is_empty() {
                         explicit_names.insert(text.to_owned());
                     }
-                    pending_name = None;
-                    pair_idx += 1;
-                } else {
-                    pending_name = Some(text.to_owned());
                 }
             }
-            Some(ConstView::MethodRef { func, .. }) => {
-                if let Some(mname) = pending_name.take() {
-                    let is_static = member_attrs
-                        .get(pair_idx)
-                        .map(|a| a.is_static)
-                        .or_else(|| trailing_non_static.map(|ns| pair_idx >= ns))
-                        .unwrap_or(false)
-                        || module.func(func).is_some_and(|fd| {
-                            fd.dialect == Dialect::StaticArkTS
-                                && fd.modifiers.contains(Modifiers::STATIC)
-                        });
-                    if is_static {
-                        if mname == "getName" {
-                            for ret_s in extract_const_return_strings(module, func) {
-                                if !ret_s.is_empty() {
-                                    explicit_names.insert(ret_s);
-                                }
+            ClassMemberValue::Method { func, .. } => {
+                let is_static = m.is_static
+                    || module.func(func).is_some_and(|fd| {
+                        fd.dialect == Dialect::StaticArkTS
+                            && fd.modifiers.contains(Modifiers::STATIC)
+                    });
+                if is_static {
+                    if mname == "getName" {
+                        for ret_s in extract_const_return_strings(module, func) {
+                            if !ret_s.is_empty() {
+                                explicit_names.insert(ret_s);
                             }
                         }
-                    } else if is_user_method_name(&mname) {
-                        push_method(methods, &mname, func);
                     }
-                    pair_idx += 1;
+                } else if is_user_method_name(mname) {
+                    push_method(methods, mname, func);
                 }
             }
-            Some(ConstView::MethodAffiliate(_)) => {}
-            Some(_) if pending_name.is_some() => {
-                pending_name = None;
-                pair_idx += 1;
-            }
-            _ => {}
         }
-    }
+    });
 }
 
 fn extract_const_return_strings(module: &Module, fid: FuncId) -> Vec<String> {
@@ -1024,9 +998,9 @@ fn collect_factory_cmp_strings(
                     }
                 }
                 Op::Switch(sw) => {
-                    for &(cid, target_b) in &sw.cases {
-                        if let Some(ConstView::String(sym)) = module.consts.get(cid)
-                            && let Some(&tbi) = block_idx_map.get(&target_b)
+                    for case in &sw.cases {
+                        if let Some(ConstView::String(sym)) = module.consts.get(case.value)
+                            && let Some(&tbi) = block_idx_map.get(&case.target)
                         {
                             let s = sym_str(module, sym);
                             if !s.is_empty() {
@@ -1163,7 +1137,7 @@ mod tests {
     use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Value};
     use erek_ir::id::InstId;
     use erek_ir::module::{ClassData, FuncRole};
-    use erek_ir::op::{DefineClassData, EnvBase, OwnStoreKind, SwitchData};
+    use erek_ir::op::{DefineClassData, EnvBase, OwnStoreKind, SwitchCase, SwitchData};
     use erek_ir::ty::Ty;
     use erek_ir::verify_module;
 
@@ -1296,7 +1270,7 @@ mod tests {
             b_ctm,
             Op::Switch(Box::new(SwitchData {
                 discriminant: p_ctm[3],
-                cases: vec![(c_switch_name, b_case)],
+                cases: vec![SwitchCase::new(c_switch_name, b_case)],
                 default_dest: b_def,
             })),
         );

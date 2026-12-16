@@ -20,8 +20,8 @@ use erek_ir::module::{
     Modifiers, Module, Signature, SourceLang,
 };
 use erek_ir::op::{
-    EtsAsyncKind, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy,
-    StaticUnOp,
+    EtsAsyncKind, Op, PhiInput, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
+    StaticScalarTy, StaticUnOp,
 };
 use erek_ir::ty::{StaticTy, Ty};
 
@@ -2668,22 +2668,7 @@ fn static_arkts_256k_stack_deep_expressions_control_flow_and_phis() {
                 b_join,
                 Ty::Static(StaticTy::I32),
                 Op::Phi {
-                    entries: vec![
-                        (
-                            Edge {
-                                from: b_t,
-                                kind: EdgeKind::Normal,
-                            },
-                            vt,
-                        ),
-                        (
-                            Edge {
-                                from: b_f,
-                                kind: EdgeKind::Normal,
-                            },
-                            vf,
-                        ),
-                    ],
+                    entries: vec![PhiInput::normal(b_t, vt), PhiInput::normal(b_f, vf)],
                 },
             );
             cur_b = b_join;
@@ -4149,20 +4134,8 @@ fn static_arkts_closure_capture_eval_timing_and_post_capture_mutation() {
         let phi_iid = m.blocks[b_head.index()].insts[0];
         m.insts[phi_iid.index()].op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    z0,
-                ),
-                (
-                    Edge {
-                        from: b_body,
-                        kind: EdgeKind::Normal,
-                    },
-                    next_i,
-                ),
+                PhiInput::normal(b_entry, z0),
+                PhiInput::normal(b_body, next_i),
             ],
         };
 
@@ -6486,20 +6459,8 @@ fn static_arkts_loop_and_diamond_phi_hoisting_and_definite_initialization() {
             Ty::Any,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_then,
-                            kind: EdgeKind::Normal,
-                        },
-                        null_node,
-                    ),
-                    (
-                        Edge {
-                            from: b_else,
-                            kind: EdgeKind::Normal,
-                        },
-                        next_node,
-                    ),
+                    PhiInput::normal(b_then, null_node),
+                    PhiInput::normal(b_else, next_node),
                 ],
             },
         );
@@ -6530,56 +6491,20 @@ fn static_arkts_loop_and_diamond_phi_hoisting_and_definite_initialization() {
 
         m.inst_mut(phi_depth_iid).unwrap().op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    params[0],
-                ),
-                (
-                    Edge {
-                        from: b_latch,
-                        kind: EdgeKind::Normal,
-                    },
-                    next_depth,
-                ),
+                PhiInput::normal(b_entry, params[0]),
+                PhiInput::normal(b_latch, next_depth),
             ],
         };
         m.inst_mut(phi_acc_iid).unwrap().op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    c0,
-                ),
-                (
-                    Edge {
-                        from: b_latch,
-                        kind: EdgeKind::Normal,
-                    },
-                    next_acc,
-                ),
+                PhiInput::normal(b_entry, c0),
+                PhiInput::normal(b_latch, next_acc),
             ],
         };
         m.inst_mut(phi_cur_iid).unwrap().op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    params[1],
-                ),
-                (
-                    Edge {
-                        from: b_latch,
-                        kind: EdgeKind::Normal,
-                    },
-                    phi_next_cur,
-                ),
+                PhiInput::normal(b_entry, params[1]),
+                PhiInput::normal(b_latch, phi_next_cur),
             ],
         };
 
@@ -7655,20 +7580,8 @@ fn static_arkts_nested_try_rethrow_labeled_loop_exit_phi_and_wave2_surfaces() {
 
         m.inst_mut(i_phi_iid).unwrap().op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    zero,
-                ),
-                (
-                    Edge {
-                        from: b_step,
-                        kind: EdgeKind::Normal,
-                    },
-                    next_i,
-                ),
+                PhiInput::normal(b_entry, zero),
+                PhiInput::normal(b_step, next_i),
             ],
         };
 
@@ -7678,20 +7591,8 @@ fn static_arkts_nested_try_rethrow_labeled_loop_exit_phi_and_wave2_surfaces() {
             Ty::Static(StaticTy::I32),
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_hdr,
-                            kind: EdgeKind::Normal,
-                        },
-                        i_phi,
-                    ),
-                    (
-                        Edge {
-                            from: b_body,
-                            kind: EdgeKind::Normal,
-                        },
-                        ten,
-                    ),
+                    PhiInput::normal(b_hdr, i_phi),
+                    PhiInput::normal(b_body, ten),
                 ],
             },
         );
@@ -7762,20 +7663,8 @@ fn static_arkts_nested_try_rethrow_labeled_loop_exit_phi_and_wave2_surfaces() {
             Ty::Static(StaticTy::I32),
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_ok,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_one,
-                    ),
-                    (
-                        Edge {
-                            from: b_inner_h,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_two,
-                    ),
+                    PhiInput::normal(b_ok, v_one),
+                    PhiInput::normal(b_inner_h, v_two),
                 ],
             },
         );
@@ -7809,20 +7698,8 @@ fn static_arkts_nested_try_rethrow_labeled_loop_exit_phi_and_wave2_surfaces() {
             Ty::Static(StaticTy::I32),
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_mid,
-                            kind: EdgeKind::Normal,
-                        },
-                        mid_add,
-                    ),
-                    (
-                        Edge {
-                            from: b_outer_h,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_neg,
-                    ),
+                    PhiInput::normal(b_mid, mid_add),
+                    PhiInput::normal(b_outer_h, v_neg),
                 ],
             },
         );

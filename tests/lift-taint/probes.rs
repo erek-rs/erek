@@ -21,7 +21,7 @@
 //! resolution lost the crate-local `..`.
 
 use crate::common::taint_scaffold::*;
-use erek_ir::{BlockId, CallKind, Edge, EdgeKind, Module, Op};
+use erek_ir::{BlockId, CallKind, Module, Op, PhiInput};
 use erek_taint::{SinkSpec, SourceSpec, TaintConfig};
 
 /// Probe counts: true/false positives and false negatives.
@@ -264,22 +264,7 @@ fn probe_dynamic_dispatch() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    c1,
-                ),
-                (
-                    Edge {
-                        from: e,
-                        kind: EdgeKind::Normal,
-                    },
-                    c2,
-                ),
-            ],
+            entries: vec![PhiInput::normal(t, c1), PhiInput::normal(e, c2)],
         },
     );
     let r = emit(

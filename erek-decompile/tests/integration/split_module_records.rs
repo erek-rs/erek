@@ -576,7 +576,7 @@ fn cjs_numeric_and_string_require_rewrites_captures_and_mixed_esm_single_file() 
             Op::DefineFunc {
                 body: f_consumer,
                 env: EnvBase::Current,
-                captures: vec![(s_cap, v_cap)],
+                captures: vec![erek_ir::Capture::new(s_cap, v_cap)],
                 length: 3,
             },
         );

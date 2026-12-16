@@ -10,8 +10,8 @@ use erek_ir::ssa_build::{
 };
 use erek_ir::{
     Block, BlockId, Catch, ClassId, ColumnEntry, Const, DebugData, Edge, EdgeKind, FunctionData,
-    FunctionKind, LineEntry, LocalName, LocalScope, Module, Op, Sym, TryRegion, Ty, Value,
-    ValueDef, ValueId,
+    FunctionKind, LineEntry, LocalName, LocalScope, Module, Op, PhiInput, Sym, TryRegion, Ty,
+    Value, ValueDef, ValueId,
 };
 
 /// Neutral synthetic VM instruction covering both accumulator+register and
@@ -612,13 +612,7 @@ fn local_arenas_emit_inst_phi_prefix_and_shrink_function_data() {
         &mut arenas,
         b0,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: b0,
-                    kind: EdgeKind::Normal,
-                },
-                v_lc,
-            )],
+            entries: vec![PhiInput::normal(b0, v_lc)],
         },
         None,
     );
@@ -626,13 +620,7 @@ fn local_arenas_emit_inst_phi_prefix_and_shrink_function_data() {
         &mut arenas,
         b0,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: b0,
-                    kind: EdgeKind::Normal,
-                },
-                phi0_val.unwrap(),
-            )],
+            entries: vec![PhiInput::normal(b0, phi0_val.unwrap())],
         },
         None,
     );

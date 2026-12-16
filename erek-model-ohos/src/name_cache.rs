@@ -1090,7 +1090,7 @@ fn build_module_structure(
                         Op::Phi { entries }
                             if need_inst_uses
                                 && !entries.is_empty()
-                                && entries.iter().all(|(_, v)| st.sdk_values.contains(v)) =>
+                                && entries.iter().all(|e| st.sdk_values.contains(&e.value)) =>
                         {
                             st.sdk_values.insert(res);
                         }

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use common::*;
 use erek_analysis::dataflow::heap::Rung0AliasOracle;
-use erek_ir::{CallKind, Const, Edge, EdgeKind, Op, ValueDef, ValueId};
+use erek_ir::{CallKind, Const, Op, ValueDef, ValueId};
 use erek_taint::oracle::Oracle;
 use erek_taint::prototype::{FamilyAnswer, ProtoFamily, PrototypeResolver};
 use erek_taint::{SinkSpec, SourceSpec, TaintConfig};
@@ -164,20 +164,8 @@ fn walk_phi_cycle_terminates() {
         entry,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: latch,
-                        kind: EdgeKind::Normal,
-                    },
-                    phi_val,
-                ),
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    a,
-                ),
+                erek_ir::PhiInput::normal(latch, phi_val),
+                erek_ir::PhiInput::normal(entry, a),
             ],
         },
     );
@@ -263,20 +251,8 @@ fn constructor_family_recursion_arms() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    ga,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    go,
-                ),
+                erek_ir::PhiInput::normal(t, ga),
+                erek_ir::PhiInput::normal(els, go),
             ],
         },
     );
@@ -320,20 +296,8 @@ fn constructor_family_recursion_arms() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    gdup,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    gdup,
-                ),
+                erek_ir::PhiInput::normal(t, gdup),
+                erek_ir::PhiInput::normal(els, gdup),
             ],
         },
     );

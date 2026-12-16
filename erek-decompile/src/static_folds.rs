@@ -1953,13 +1953,13 @@ fn populate_static_nullability_hints(reg: &mut StaticLambdaRegistry, module: &Mo
             {
                 match &pinst.op {
                     Op::Phi { entries } => {
-                        for (_, iv) in entries {
-                            match classify_null_sentinel(module, *iv) {
+                        for entry in entries {
+                            match classify_null_sentinel(module, entry.value) {
                                 Some(NullSentinelKind::NullOrUndefinedConst) => u = true,
                                 Some(NullSentinelKind::EtsNullValue) => n = true,
                                 None => {}
                             }
-                            if let Some(p) = chase_param_through_casts(module, *iv) {
+                            if let Some(p) = chase_param_through_casts(module, entry.value) {
                                 u |= reg.optional_undef_params.contains(&(fid, p as usize));
                                 n |= reg.nullable_params.contains(&(fid, p as usize));
                             }

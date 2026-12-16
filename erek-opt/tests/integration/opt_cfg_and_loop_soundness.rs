@@ -18,8 +18,8 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, BlockId, CallKind, ClassData, ClassId, CmpOp, Const, ConstView, DynPrim, Edge, EdgeKind,
-    EnvBase, FuncId, FunctionData, FunctionKind, InstId, Modifiers, Module, ModuleVarKind, Op,
+    BinOp, BlockId, CallKind, ClassData, ClassId, CmpOp, Const, ConstView, DynPrim, EnvBase,
+    FuncId, FunctionData, FunctionKind, InstId, Modifiers, Module, ModuleVarKind, Op, PhiInput,
     StaticTy, Ty, UnOp, ValueDef, verify_module,
 };
 use erek_opt::dce::CfgSimplify;
@@ -84,20 +84,8 @@ fn sccp_phi_pos_neg_zero_meets_to_bottom_and_preserves_reciprocal() {
         b.set_insert_block(join);
         let (p_inst, p_val) = b.emit(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_pos,
-                        kind: EdgeKind::Normal,
-                    },
-                    pos_zero,
-                ),
-                (
-                    Edge {
-                        from: b_neg,
-                        kind: EdgeKind::Normal,
-                    },
-                    neg_zero,
-                ),
+                PhiInput::normal(b_pos, pos_zero),
+                PhiInput::normal(b_neg, neg_zero),
             ],
         });
         phi_iid = p_inst;
@@ -527,13 +515,7 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
         // pre-fix, `replace_uses_in_func` rewrote `call_res` to `42.0` FIRST
         // and Step H copied `42.0` onto `call_block` and `g`'s entry clone!
         let (phi_id, phi_val) = b.emit(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: call_block,
-                    kind: EdgeKind::Exceptional,
-                },
-                call_res,
-            )],
+            entries: vec![PhiInput::exceptional(call_block, call_res)],
         });
         hphi_iid = phi_id;
         b.emit_void(Op::Return { value: phi_val });
@@ -552,7 +534,7 @@ fn inline_step_h_snapshots_handler_phi_before_replace_uses_and_verifies() {
         "call_block + 2 cloned blocks + cont = 4 deduplicated Exceptional entries"
     );
     // Neither `call_block` nor the cloned entry block may carry the callee's 42.0 return!
-    for &(edge, val) in entries {
+    for &PhiInput { edge, value: val } in entries {
         if edge.from == call_block {
             assert!(
                 matches!(module.value(val).map(|v| v.def), Some(ValueDef::Const(_))),

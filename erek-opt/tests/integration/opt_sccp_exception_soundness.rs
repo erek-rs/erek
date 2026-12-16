@@ -31,21 +31,13 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, BlockId, CmpOp, Const, ConstView, Edge, EdgeKind, FuncId, FunctionKind, InstId, Module,
-    Op,
+    BinOp, BlockId, CmpOp, Const, ConstView, FuncId, FunctionKind, InstId, Module, Op, PhiInput,
 };
 use erek_opt::FuncPass;
 use erek_opt::peephole::Peephole;
 use erek_opt::sccp::Sccp;
 
 use common::V2Builder;
-
-fn n(from: BlockId) -> Edge {
-    Edge {
-        from,
-        kind: EdgeKind::Normal,
-    }
-}
 
 /// N38(i) fixture: a try/catch where a value differs on the exceptional
 /// path.
@@ -92,7 +84,7 @@ fn build_try_merge_module() -> (Module, FuncId, InstId) {
 
         b.set_insert_block(join);
         let (inst, _result) = b.emit(Op::Phi {
-            entries: vec![(n(a), va), (n(h), vh)],
+            entries: vec![PhiInput::normal(a, va), PhiInput::normal(h, vh)],
         });
         phi_inst = inst;
         b.emit_void(Op::Return {
@@ -171,12 +163,8 @@ fn build_handler_phi_module() -> (Module, FuncId, BlockId, InstId) {
         b.emit_void(Op::Return { value: None });
 
         b.set_insert_block(handler);
-        let exc = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Exceptional,
-        };
         let (inst, result) = b.emit(Op::Phi {
-            entries: vec![(exc(a), va), (exc(b_), va)],
+            entries: vec![PhiInput::exceptional(a, va), PhiInput::exceptional(b_, va)],
         });
         phi_inst = inst;
         b.emit_void(Op::Return { value: result });

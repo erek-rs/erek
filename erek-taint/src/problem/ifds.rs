@@ -1024,7 +1024,7 @@ impl IfdsProblem for TaintProblem<'_> {
             Op::DefineFunc { captures, .. } => {
                 let is_capture = fact
                     .local_base()
-                    .is_some_and(|v| captures.iter().any(|&(_, cv)| cv == v));
+                    .is_some_and(|v| captures.iter().any(|c| c.value == v));
                 if is_capture && let Some(result) = curr_inst.result {
                     out.emit(Fact::of(TaintFact::local(result)));
                 }

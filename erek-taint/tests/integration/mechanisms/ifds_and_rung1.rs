@@ -313,8 +313,6 @@ fn exception_param_taints_catch_binding() {
 /// kills the matching heap fact (strong update).
 #[test]
 fn heap_weak_vs_strong_update() {
-    use erek_ir::{Edge, EdgeKind};
-
     // ── Strong arm: straight-line alloc; obj.f = tainted; obj.f =
     // clean; x = obj.f → x clean.
     let strong_clean = {
@@ -391,20 +389,8 @@ fn heap_weak_vs_strong_update() {
             join,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: t,
-                            kind: EdgeKind::Normal,
-                        },
-                        a,
-                    ),
-                    (
-                        Edge {
-                            from: e,
-                            kind: EdgeKind::Normal,
-                        },
-                        b,
-                    ),
+                    erek_ir::PhiInput::normal(t, a),
+                    erek_ir::PhiInput::normal(e, b),
                 ],
             },
         );

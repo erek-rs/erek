@@ -382,14 +382,14 @@ fn dyn_read_rearmed_by_late_bucket() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     o,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: e,
                         kind: EdgeKind::Normal,
@@ -719,14 +719,14 @@ fn phi_of_two_closures_same_body_resolves_once() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     c1,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: e,
                         kind: EdgeKind::Normal,

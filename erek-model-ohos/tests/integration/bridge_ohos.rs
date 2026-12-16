@@ -5,12 +5,14 @@ use erek_analysis::AnalysisPlatform;
 use erek_analysis::bridge::BridgeEventPayload;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::ValueDef;
-use erek_ir::consts::Const;
+use erek_ir::consts::{Const, LitMethodKind, ObjectEntry};
+use erek_ir::frame::FrameAbi;
 use erek_ir::function::{Block, FunctionData, Inst, Value};
 use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers, Module};
-use erek_ir::op::{CallKind, Op};
+use erek_ir::op::{CallKind, DefineClassData, MemberAttrs, Op};
 use erek_ir::ty::Ty;
+use erek_ir::verify_module;
 use erek_model_ohos::{
     OHOS_BRIDGE_HOST_CONTEXT, OHOS_CONTEXT_GLOBAL, OHOS_SPECIFIER_POLICY, OhosAnalysisModel,
     build_ohos_reactive_index, extract_ohos_bridge_surface, extract_ohos_bridge_surface_in_range,
@@ -503,4 +505,241 @@ fn reused_args_array_across_sequential_and_branching_call_rn_function_emits_pick
             direct_elem: Some(p2),
         }
     );
+}
+
+#[test]
+fn sendable_literal_buffer_ref_name_pair_and_static_arkts_override_extract_bridge_exports() {
+    let mut m = Module::new();
+    let g_sym = m.sym.intern("_GLOBAL");
+    m.classes.push(ClassData::new(g_sym, g_sym));
+    let cid = ClassId::new(0);
+
+    // 1) Sendable `UITurboModule` subclass whose buffer is wrapped in 20 `LiteralBufferRef` hops
+    //    and carries:
+    //    - instance method `"invokeSync"` (`pair_index = 0 < nonStaticNum = 2`)
+    //    - `StaticArkTS` `Modifiers::STATIC` `"getName"` (`pair_index = 1 < nonStaticNum = 2`,
+    //      proving the `StaticArkTS` static modifier overrides buffer placement)
+    //    - static `"NAME"` string data pair (`pair_index = 2 >= nonStaticNum = 2`)
+    //    - trailing `Int32(2)` `nonStaticNum` + sendable field-layout `LiteralBufferRef`
+    let (ctor_send, b_csend, _) = push_fn(
+        &mut m,
+        cid,
+        "SendablePayModule",
+        FunctionKind::Constructor,
+        Dialect::DynamicEcma,
+        Modifiers::PUBLIC,
+        3,
+    );
+    emit_void(&mut m, b_csend, Op::Return { value: None });
+
+    let (m_invoke, b_inv, _) = push_fn(
+        &mut m,
+        cid,
+        "invokeSync",
+        FunctionKind::Function,
+        Dialect::DynamicEcma,
+        Modifiers::PUBLIC,
+        4,
+    );
+    emit_void(&mut m, b_inv, Op::Return { value: None });
+
+    let (m_static_gn, b_sgn, _) = push_fn(
+        &mut m,
+        cid,
+        "getName",
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        0,
+    );
+    m.func_mut(m_static_gn).unwrap().frame_abi = FrameAbi::for_static_arkts(true);
+    let c_override_name = m
+        .consts
+        .push(Const::String(m.sym.intern("StaticOverrideBridge")));
+    let v_override_name = emit_val(&mut m, b_sgn, Op::LoadConst(c_override_name));
+    emit_void(
+        &mut m,
+        b_sgn,
+        Op::Return {
+            value: Some(v_override_name),
+        },
+    );
+
+    let c_k_invoke = m.consts.push(Const::String(m.sym.intern("invokeSync")));
+    let c_m_invoke = m.consts.push(Const::MethodRef {
+        func: m_invoke,
+        kind: LitMethodKind::Method,
+    });
+    let c_aff1 = m.consts.push(Const::MethodAffiliate(1));
+
+    let c_k_get_name = m.consts.push(Const::String(m.sym.intern("getName")));
+    let c_m_get_name = m.consts.push(Const::MethodRef {
+        func: m_static_gn,
+        kind: LitMethodKind::Method,
+    });
+    let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
+
+    let c_k_name = m.consts.push(Const::String(m.sym.intern("NAME")));
+    let c_v_send_name = m
+        .consts
+        .push(Const::String(m.sym.intern("SendableDataBridge")));
+    let c_non_static = m.consts.push(Const::Int32(2));
+
+    let c_layout_field = m.consts.push(Const::String(m.sym.intern("token")));
+    let c_layout_ty = m.consts.push(Const::Int32(0));
+    let c_layout_arr = m.consts.push_array(vec![c_layout_field, c_layout_ty]);
+    let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout_arr));
+
+    let mut members_send = m.consts.push_array(vec![
+        c_k_invoke,
+        c_m_invoke,
+        c_aff1,
+        c_k_get_name,
+        c_m_get_name,
+        c_aff0,
+        c_k_name,
+        c_v_send_name,
+        c_non_static,
+        c_layout_ref,
+    ]);
+    for _ in 0..20 {
+        members_send = m.consts.push(Const::LiteralBufferRef(members_send));
+    }
+
+    // 2) `ObjectLiteral`-backed `UITurboModule` subclass with `"NAME"` data pair,
+    //    instance `"ping"` method, and static `"helper"` method.
+    let (ctor_obj, b_cobj, _) = push_fn(
+        &mut m,
+        cid,
+        "ObjectLitModule",
+        FunctionKind::Constructor,
+        Dialect::DynamicEcma,
+        Modifiers::PUBLIC,
+        3,
+    );
+    emit_void(&mut m, b_cobj, Op::Return { value: None });
+
+    let (m_ping, b_ping, _) = push_fn(
+        &mut m,
+        cid,
+        "ping",
+        FunctionKind::Function,
+        Dialect::DynamicEcma,
+        Modifiers::PUBLIC,
+        3,
+    );
+    emit_void(&mut m, b_ping, Op::Return { value: None });
+
+    let (m_helper, b_help, _) = push_fn(
+        &mut m,
+        cid,
+        "helper",
+        FunctionKind::Function,
+        Dialect::DynamicEcma,
+        Modifiers::PUBLIC,
+        3,
+    );
+    emit_void(&mut m, b_help, Op::Return { value: None });
+
+    let c_v_obj_name = m
+        .consts
+        .push(Const::String(m.sym.intern("ObjectLiteralBridge")));
+    let c_k_ping = m.consts.push(Const::String(m.sym.intern("ping")));
+    let c_m_ping = m.consts.push(Const::MethodRef {
+        func: m_ping,
+        kind: LitMethodKind::Method,
+    });
+    let c_k_helper = m.consts.push(Const::String(m.sym.intern("helper")));
+    let c_m_helper = m.consts.push(Const::MethodRef {
+        func: m_helper,
+        kind: LitMethodKind::Method,
+    });
+    let members_obj = m.consts.push_object([
+        ObjectEntry::new(c_k_name, c_v_obj_name),
+        ObjectEntry::new(c_k_ping, c_m_ping),
+        ObjectEntry::new(c_k_helper, c_m_helper),
+    ]);
+
+    let (_, b_main, _) = push_fn(
+        &mut m,
+        cid,
+        "func_main_0",
+        FunctionKind::Function,
+        Dialect::DynamicEcma,
+        Modifiers::PUBLIC,
+        3,
+    );
+    let s_tb = m.sym.intern("UITurboModule");
+    let tb_base = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_tb,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineSendableClass(Box::new(DefineClassData {
+            ctor: ctor_send,
+            heritage: Some(tb_base),
+            members: members_send,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: ctor_obj,
+            heritage: Some(tb_base),
+            members: members_obj,
+            member_attrs: vec![
+                MemberAttrs {
+                    is_static: true,
+                    kind: FunctionKind::Function,
+                },
+                MemberAttrs {
+                    is_static: false,
+                    kind: FunctionKind::Function,
+                },
+                MemberAttrs {
+                    is_static: true,
+                    kind: FunctionKind::Function,
+                },
+            ],
+            count: 0,
+        })),
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    assert!(verify_module(&m).is_ok());
+
+    let surface = extract_ohos_bridge_surface(&m);
+    let find_export = |reg_name: &str| {
+        surface
+            .module_exports
+            .iter()
+            .find(|e| e.registered_names.iter().any(|n| n == reg_name))
+            .unwrap_or_else(|| panic!("missing bridge export `{reg_name}` in {surface:?}"))
+    };
+
+    for send_name in ["SendableDataBridge", "StaticOverrideBridge"] {
+        let exp = find_export(send_name);
+        assert_eq!(exp.class_name, "SendablePayModule");
+        assert_eq!(exp.ctor, Some(ctor_send));
+        assert_eq!(exp.methods.get("invokeSync"), Some(&vec![m_invoke]));
+        assert!(
+            !exp.methods.contains_key("getName"),
+            "StaticArkTS static `getName` must not be exposed as an instance bridge method"
+        );
+    }
+
+    let obj_exp = find_export("ObjectLiteralBridge");
+    assert_eq!(obj_exp.class_name, "ObjectLitModule");
+    assert_eq!(obj_exp.ctor, Some(ctor_obj));
+    assert_eq!(obj_exp.methods.get("ping"), Some(&vec![m_ping]));
+    assert!(!obj_exp.methods.contains_key("helper"));
 }

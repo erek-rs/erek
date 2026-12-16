@@ -5936,20 +5936,8 @@ fn fresh_container_wildcard_guard_scoped_to_interop_containers() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_t,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_writer_ref,
-                ),
-                (
-                    Edge {
-                        from: b_f,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_noop_ref,
-                ),
+                erek_ir::PhiInput::normal(b_t, v_writer_ref),
+                erek_ir::PhiInput::normal(b_f, v_noop_ref),
             ],
         },
         Ty::Any,

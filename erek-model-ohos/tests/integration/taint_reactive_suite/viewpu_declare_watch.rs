@@ -332,7 +332,7 @@ fn viewpu_declare_watch_propagates_this_and_prop_without_escaping_or_misbinding_
         Op::DefineFunc {
             body: f_watch_cls,
             env: EnvBase::Current,
-            captures: vec![(s_secret_f, v_sec)],
+            captures: vec![erek_ir::Capture::new(s_secret_f, v_sec)],
             length: 2,
         },
         true,

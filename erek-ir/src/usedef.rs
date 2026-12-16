@@ -45,8 +45,12 @@ impl UseDefChains {
                     continue;
                 };
                 if let Op::Phi { entries } = &inst.op {
-                    for (edge, v) in entries {
-                        chains.phi_uses.entry(*v).or_default().push((iid, *edge));
+                    for entry in entries {
+                        chains
+                            .phi_uses
+                            .entry(entry.value)
+                            .or_default()
+                            .push((iid, entry.edge));
                     }
                     // Phi entries also appear in `for_each_operand`; skip the
                     // plain use list for phis so each use is reported once
@@ -136,7 +140,7 @@ mod tests {
     use crate::function::{Block, EdgeKind, FunctionData, Inst, Value};
     use crate::id::{BlockId, ClassId};
     use crate::module::{ClassData, FunctionKind};
-    use crate::op::BinOp;
+    use crate::op::{BinOp, PhiInput};
     use crate::ty::Ty;
 
     fn mk_module() -> (Module, FuncId, BlockId) {
@@ -239,22 +243,7 @@ mod tests {
             &mut m,
             join,
             Op::Phi {
-                entries: vec![
-                    (
-                        Edge {
-                            from: entry,
-                            kind: EdgeKind::Normal,
-                        },
-                        a,
-                    ),
-                    (
-                        Edge {
-                            from: t,
-                            kind: EdgeKind::Normal,
-                        },
-                        x,
-                    ),
-                ],
+                entries: vec![PhiInput::normal(entry, a), PhiInput::normal(t, x)],
             },
         );
         let ret_iid = emit_void(&mut m, join, Op::Return { value: Some(phi) });

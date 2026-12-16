@@ -14,9 +14,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use erek_ir::op::ClassMemberValue;
+use erek_ir::query::{ConstPropKey, resolve_const_prop_key};
 use erek_ir::{
-    CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind, Module,
-    Op, Sym, ValueDef, ValueId,
+    CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym,
+    ValueDef, ValueId,
 };
 
 use crate::dataflow::callable::{ParamBinding, classify_dyn_prop_key, param_binding};
@@ -501,6 +503,9 @@ pub struct ReactiveModelIndex {
     pub bridges_by_class: BTreeMap<InstId, Vec<ReactiveAccessorBridge>>,
     /// `(class_site, prop)` pairs defining an own non-bridge instance method or accessor.
     pub own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
+    /// `DefineClass` / `DefineSendableClass` sites with an opaque or dynamic non-static
+    /// member/prototype property write that may shadow any interned [`Sym`].
+    pub opaque_inst_member_classes: HashSet<InstId>,
     /// All inline and prototype/static `DefineGetterSetterByValue` class accessors.
     pub class_accessors: Vec<AttachedClassAccessor>,
     /// `class_site` → slice of [`AttachedClassAccessor`] entries.
@@ -591,6 +596,11 @@ pub struct ReactiveModelIndex {
     pub host_injected_inst_props: HashSet<Sym>,
     /// Prototype/instance property symbols potentially defined by `sdk_lifecycle_classes` bases.
     pub host_lifecycle_base_props: HashSet<Sym>,
+    /// Backing wrapper property symbols independently proven by the platform model
+    /// to have zero inherited setters or non-writable descriptors on `ReactiveView`
+    /// SDK base prototypes (so `Op::StoreProp` `[[Set]]` definitely creates an own
+    /// data property on `ReactiveView` instances).
+    pub reactive_view_setter_free_props: HashSet<Sym>,
     /// Additional unharnessed component entry functions marked externally invocable when no harness is present.
     pub lifecycle_entry_funcs: Vec<FuncId>,
     /// Dynamic named channel registry mapping logical channel names onto [`ChannelDomain`] slots.
@@ -708,8 +718,8 @@ impl ReactiveModelIndex {
                         Op::Phi { entries } => {
                             if let Some(r) = inst.result {
                                 let mut acc = Vec::new();
-                                for (_, inc) in entries {
-                                    if let Some(cs) = val_cls.get(inc) {
+                                for entry in entries {
+                                    if let Some(cs) = val_cls.get(&entry.value) {
                                         for &c in cs {
                                             push_site(&mut acc, c);
                                         }
@@ -838,73 +848,60 @@ impl ReactiveModelIndex {
         let mut class_accessors: Vec<AttachedClassAccessor> = Vec::new();
         let mut sealed_accessor_attach_insts: HashSet<InstId> = HashSet::new();
         let mut own_non_bridge_inst_members: HashSet<(InstId, Sym)> = HashSet::new();
+        let mut opaque_inst_member_classes: HashSet<InstId> = HashSet::new();
 
         for &(cls_site, _enc_fid, _ctor, _heritage) in &class_sites_ordered {
-            let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
-                module.inst(cls_site).map(|i| &i.op)
-            else {
+            let Some(inst) = module.inst(cls_site) else {
                 continue;
             };
+            if !matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_)) {
+                continue;
+            }
             let mut inline_getters: BTreeMap<(bool, Sym), FuncId> = BTreeMap::new();
             let mut inline_setters: BTreeMap<(bool, Sym), FuncId> = BTreeMap::new();
-            if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) {
-                let tail_count = items.last().and_then(|&tc| match module.consts.get(tc) {
-                    Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
-                    Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
-                    Some(ConstView::Number(bits)) => {
-                        let v = f64::from_bits(bits);
-                        (v.is_finite() && v >= 0.0).then_some(v as usize)
+            inst.op.for_each_class_member(module, |m| {
+                let resolved_key = m
+                    .key_sym
+                    .map_or_else(|| resolve_const_prop_key(module, m.key), ConstPropKey::Sym);
+                let name_sym = match resolved_key {
+                    ConstPropKey::UninternedScalar => return,
+                    ConstPropKey::Opaque => {
+                        inline_getters.retain(|&(is_st, _), _| is_st != m.is_static);
+                        inline_setters.retain(|&(is_st, _), _| is_st != m.is_static);
+                        if !m.is_static {
+                            opaque_inst_member_classes.insert(cls_site);
+                        }
+                        return;
                     }
-                    Some(ConstView::Int64(v)) if v >= 0 => Some(v as usize),
-                    Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
-                    _ => None,
-                });
-                let mut idx = 0usize;
-                let mut pair_idx = 0usize;
-                while idx + 1 < items.len() {
-                    if let (
-                        Some(ConstView::String(name_sym)),
-                        Some(ConstView::MethodRef {
-                            func: mfid,
-                            kind: lit_kind,
-                        }),
-                    ) = (
-                        module.consts.get(items[idx]),
-                        module.consts.get(items[idx + 1]),
-                    ) {
-                        let (is_static, mkind) = if let Some(attr) = cls.member_attrs.get(pair_idx)
-                        {
-                            (attr.is_static, Some(attr.kind))
-                        } else {
-                            let st = cls.member_attrs.is_empty()
-                                && tail_count.is_some_and(|n| pair_idx >= n);
-                            let fk = match lit_kind {
-                                LitMethodKind::Getter => Some(FunctionKind::Getter),
-                                LitMethodKind::Setter => Some(FunctionKind::Setter),
-                                _ => module.func(mfid).map(|f| f.kind),
-                            };
-                            (st, fk)
-                        };
-                        match mkind {
-                            Some(FunctionKind::Getter) => {
-                                inline_getters.insert((is_static, name_sym), mfid);
-                            }
-                            Some(FunctionKind::Setter) => {
-                                inline_setters.insert((is_static, name_sym), mfid);
-                            }
-                            _ => {
-                                if !is_static {
-                                    own_non_bridge_inst_members.insert((cls_site, name_sym));
-                                }
+                    ConstPropKey::Sym(name_sym) => name_sym,
+                };
+                match m.value {
+                    ClassMemberValue::Method { func, kind, .. } => match kind {
+                        FunctionKind::Getter => {
+                            inline_getters.insert((m.is_static, name_sym), func);
+                        }
+                        FunctionKind::Setter => {
+                            inline_setters.insert((m.is_static, name_sym), func);
+                        }
+                        _ => {
+                            inline_getters.remove(&(m.is_static, name_sym));
+                            inline_setters.remove(&(m.is_static, name_sym));
+                            if !m.is_static {
+                                own_non_bridge_inst_members.insert((cls_site, name_sym));
                             }
                         }
-                        pair_idx += 1;
-                        idx += 2;
-                    } else {
-                        idx += 1;
+                    },
+                    ClassMemberValue::Value(val_cid) => {
+                        if !matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+                            inline_getters.remove(&(m.is_static, name_sym));
+                            inline_setters.remove(&(m.is_static, name_sym));
+                        }
+                        if !m.is_static {
+                            own_non_bridge_inst_members.insert((cls_site, name_sym));
+                        }
                     }
                 }
-            }
+            });
             let mut all_keys: BTreeSet<(bool, Sym)> = BTreeSet::new();
             all_keys.extend(inline_getters.keys().copied());
             all_keys.extend(inline_setters.keys().copied());
@@ -941,6 +938,37 @@ impl ReactiveModelIndex {
                                 own_non_bridge_inst_members.insert((cls_site, *name));
                             }
                         }
+                        Op::StorePropDyn { object, .. }
+                        | Op::StoreOwnPropDyn { object, .. }
+                        | Op::StorePropIdx { object, .. }
+                        | Op::StoreOwnPropIdx { object, .. }
+                        | Op::CopyDataProps { dst: object, .. }
+                        | Op::StoreElem { arr: object, .. } => {
+                            let pobj = peel_movs(module, *object);
+                            if let Some(&cls_site) =
+                                proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                            {
+                                class_accessors.retain(|a| {
+                                    let remove = a.class_site == cls_site && !a.is_static;
+                                    if remove && let Some(att_iid) = a.attach_inst {
+                                        sealed_accessor_attach_insts.remove(&att_iid);
+                                    }
+                                    !remove
+                                });
+                                opaque_inst_member_classes.insert(cls_site);
+                            } else if let Some(cs) =
+                                val_cls.get(object).or_else(|| val_cls.get(&pobj))
+                                && let [cls_site] = cs.as_slice()
+                            {
+                                class_accessors.retain(|a| {
+                                    let remove = a.class_site == *cls_site && a.is_static;
+                                    if remove && let Some(att_iid) = a.attach_inst {
+                                        sealed_accessor_attach_insts.remove(&att_iid);
+                                    }
+                                    !remove
+                                });
+                            }
+                        }
                         Op::DefineGetterSetterByValue {
                             obj,
                             key,
@@ -948,13 +976,6 @@ impl ReactiveModelIndex {
                             setter,
                             ..
                         } => {
-                            let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key) else {
-                                continue;
-                            };
-                            if matches!(module.sym.resolve(prop), Some("__proto__" | "constructor"))
-                            {
-                                continue;
-                            }
                             let pobj = peel_movs(module, *obj);
                             let target = if let Some(&cls_site) =
                                 proto_to_cls.get(obj).or_else(|| proto_to_cls.get(&pobj))
@@ -962,34 +983,53 @@ impl ReactiveModelIndex {
                                 Some((cls_site, false))
                             } else if let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj))
                                 && let [cls_site] = cs.as_slice()
-                                && module.sym.resolve(prop) != Some("prototype")
                             {
                                 Some((*cls_site, true))
                             } else {
                                 None
                             };
-                            if let Some((cls_site, is_static)) = target {
-                                let g_opt = if is_nullish_val(module, *getter) {
-                                    Some(None)
-                                } else {
-                                    peel_callable_func(module, *getter).map(Some)
-                                };
-                                let s_opt = if is_nullish_val(module, *setter) {
-                                    Some(None)
-                                } else {
-                                    peel_callable_func(module, *setter).map(Some)
-                                };
-                                if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
-                                    sealed_accessor_attach_insts.insert(iid);
-                                    class_accessors.push(AttachedClassAccessor {
-                                        attach_inst: Some(iid),
-                                        class_site: cls_site,
-                                        is_static,
-                                        prop,
-                                        getter: gf,
-                                        setter: sf,
-                                    });
+                            let Some((cls_site, is_static)) = target else {
+                                continue;
+                            };
+                            let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key) else {
+                                class_accessors.retain(|a| {
+                                    let remove =
+                                        a.class_site == cls_site && a.is_static == is_static;
+                                    if remove && let Some(att_iid) = a.attach_inst {
+                                        sealed_accessor_attach_insts.remove(&att_iid);
+                                    }
+                                    !remove
+                                });
+                                if !is_static {
+                                    opaque_inst_member_classes.insert(cls_site);
                                 }
+                                continue;
+                            };
+                            if matches!(module.sym.resolve(prop), Some("__proto__" | "constructor"))
+                                || (is_static && module.sym.resolve(prop) == Some("prototype"))
+                            {
+                                continue;
+                            }
+                            let g_opt = if is_nullish_val(module, *getter) {
+                                Some(None)
+                            } else {
+                                peel_callable_func(module, *getter).map(Some)
+                            };
+                            let s_opt = if is_nullish_val(module, *setter) {
+                                Some(None)
+                            } else {
+                                peel_callable_func(module, *setter).map(Some)
+                            };
+                            if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
+                                sealed_accessor_attach_insts.insert(iid);
+                                class_accessors.push(AttachedClassAccessor {
+                                    attach_inst: Some(iid),
+                                    class_site: cls_site,
+                                    is_static,
+                                    prop,
+                                    getter: gf,
+                                    setter: sf,
+                                });
                             }
                         }
                         _ => {}
@@ -1002,6 +1042,7 @@ impl ReactiveModelIndex {
             ctor_to_class_site,
             class_super_site,
             own_non_bridge_inst_members,
+            opaque_inst_member_classes,
             class_accessors,
             sealed_accessor_attach_insts,
             channel_registry: ChannelRegistry::new(),
@@ -1327,6 +1368,7 @@ impl ReactiveModelIndex {
             bridges_by_class_prop,
             bridges_by_class,
             own_non_bridge_inst_members,
+            opaque_inst_member_classes,
             class_accessors,
             accessors_by_class: _,
             accessor_lookup,
@@ -1372,6 +1414,7 @@ impl ReactiveModelIndex {
             listener_method_syms,
             host_injected_inst_props,
             host_lifecycle_base_props,
+            reactive_view_setter_free_props,
             lifecycle_entry_funcs,
             channel_registry,
             const_strings,
@@ -1419,6 +1462,8 @@ impl ReactiveModelIndex {
 
         self.own_non_bridge_inst_members
             .extend(own_non_bridge_inst_members);
+        self.opaque_inst_member_classes
+            .extend(opaque_inst_member_classes);
         self.sealed_accessor_attach_insts
             .extend(sealed_accessor_attach_insts);
         if !class_accessors.is_empty() {
@@ -1639,6 +1684,8 @@ impl ReactiveModelIndex {
             .extend(host_injected_inst_props);
         self.host_lifecycle_base_props
             .extend(host_lifecycle_base_props);
+        self.reactive_view_setter_free_props
+            .extend(reactive_view_setter_free_props);
         let mut seen_entries: HashSet<FuncId> =
             self.lifecycle_entry_funcs.iter().copied().collect();
         for fid in lifecycle_entry_funcs {
@@ -1732,7 +1779,9 @@ impl ReactiveModelIndex {
             if let Some(&b) = self.bridges_by_class_prop.get(&(cur, prop)) {
                 return Some(b);
             }
-            if self.own_non_bridge_inst_members.contains(&(cur, prop)) {
+            if self.own_non_bridge_inst_members.contains(&(cur, prop))
+                || self.opaque_inst_member_classes.contains(&cur)
+            {
                 return None;
             }
             match self.class_super_site.get(&cur) {
@@ -2165,6 +2214,7 @@ impl ReactiveModelIndex {
         let mut visited = HashSet::new();
         while visited.len() < 64 && visited.insert(cur) {
             if self.own_non_bridge_inst_members.contains(&(cur, prop))
+                || self.opaque_inst_member_classes.contains(&cur)
                 || self.bridges_by_class_prop.contains_key(&(cur, prop))
                 || self.accessor_lookup.contains_key(&(cur, false, prop))
             {
@@ -2249,6 +2299,21 @@ impl ReactiveModelIndex {
     #[inline]
     pub fn is_host_lifecycle_base_prop(&self, prop: Sym) -> bool {
         self.host_lifecycle_base_props.contains(&prop)
+    }
+
+    /// Whether `class_site` defines an opaque or dynamic non-static member/prototype property.
+    #[must_use]
+    #[inline]
+    pub fn has_opaque_inst_member(&self, class_site: InstId) -> bool {
+        self.opaque_inst_member_classes.contains(&class_site)
+    }
+
+    /// Whether `prop` is proven free of inherited setters or non-writable descriptors
+    /// on `ReactiveView` SDK base prototypes.
+    #[must_use]
+    #[inline]
+    pub fn is_reactive_view_setter_free_prop(&self, prop: Sym) -> bool {
+        self.reactive_view_setter_free_props.contains(&prop)
     }
 }
 

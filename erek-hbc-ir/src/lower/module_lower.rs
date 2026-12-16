@@ -19,7 +19,7 @@ use erek_ir::{
 
 use crate::lower::coroutine_lower::{MARKER_CREATE_GEN, MARKER_SPAWN_ASYNC, lower_coroutines};
 use crate::lower::error::{LowerError, LowerOptions, LowerStats};
-use crate::lower::isel::{self, ModuleLowerInfo, extract_class_member_fids, trace_closure_def};
+use crate::lower::isel::{self, ModuleLowerInfo, trace_closure_def};
 use crate::lower::pool::PoolInterner;
 use crate::lower::regalloc::{
     allocate_registers, allocate_registers_ext, needs_mutable_cur_env_reg,
@@ -531,14 +531,15 @@ pub fn lower_to_hbc_builder_v99(
                         {
                             *slot = true;
                         }
-                        for m_fid in extract_class_member_fids(m, data) {
-                            if let Some(slot) = is_non_constructible_member.get_mut(m_fid.index()) {
+                        inst.op.for_each_class_method(m, |cm| {
+                            if let Some(slot) = is_non_constructible_member.get_mut(cm.func.index())
+                            {
                                 *slot = true;
                             }
-                            if let Some(s) = home_bound_sites.get_mut(m_fid.index()) {
+                            if let Some(s) = home_bound_sites.get_mut(cm.func.index()) {
                                 *s += 1;
                             }
-                        }
+                        });
                     }
                     Op::DefineMethod { func, .. } => {
                         if let Some((_, _, mfid, _)) = trace_closure_def(m, *func)

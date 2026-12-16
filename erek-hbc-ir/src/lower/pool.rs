@@ -98,16 +98,12 @@ impl PoolInterner {
                                 }
                             }
                         }
-                        Op::DefineClass(data) | Op::DefineSendableClass(data) => {
-                            if let Some(ConstView::ArrayLiteral(items)) =
-                                module.consts.get(data.members)
-                            {
-                                for &cid in items {
-                                    if let Some(ConstView::String(s)) = module.consts.get(cid) {
-                                        mark(&mut is_ident_sym, s);
-                                    }
+                        Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                            inst.op.for_each_class_member(module, |cm| {
+                                if let Some(s) = cm.key_sym {
+                                    mark(&mut is_ident_sym, s);
                                 }
-                            }
+                            });
                         }
                         _ => {}
                     }

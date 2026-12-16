@@ -13,8 +13,8 @@ use erek_abc::isa::{EntityId, Imm, Label, Reg, StaticBytecode, StaticEntityKind}
 use erek_ir::regalloc::RegAllocHooks;
 use erek_ir::{
     BlockId, CallKind, ClassId, CmpOp, ConstId, ConstView, Edge, EdgeKind, EtsAsyncKind, FieldId,
-    FuncId, InstId, Module, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
-    StaticScalarTy, StaticTy, StaticUnOp, SwitchData, Sym, Ty, ValueDef, ValueId,
+    FuncId, InstId, Module, Op, PhiInput, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
+    StaticScalarTy, StaticTy, StaticUnOp, SwitchCase, SwitchData, Sym, Ty, ValueDef, ValueId,
 };
 
 use super::fusion::{StaticFusion, resolve_any_call_this_target};
@@ -204,7 +204,7 @@ pub(crate) fn select_static(
                 continue;
             };
             if let Op::Phi { entries } = &inst.op {
-                for &(edge, v) in entries {
+                for &PhiInput { edge, value: v } in entries {
                     if !fusion.suppressed_values.contains(&v)
                         && !is_own_exc_on_exc_edge(bb, edge, v)
                     {
@@ -293,7 +293,7 @@ pub(crate) fn select_static(
                 }
                 if entries
                     .iter()
-                    .any(|&(edge, src)| is_own_exc_on_exc_edge(bb, edge, src))
+                    .any(|&PhiInput { edge, value: src }| is_own_exc_on_exc_edge(bb, edge, src))
                 {
                     let dst = ctx.reg_of(res)?;
                     if !homed_slots.contains(&dst) {
@@ -2320,7 +2320,11 @@ impl<'a> StaticIselCtx<'a> {
     ) -> Result<(), LowerError> {
         let disc_kind = self.alloc.reg_kinds.of(data.discriminant);
 
-        for &(cid, target_bb) in &data.cases {
+        for &SwitchCase {
+            value: cid,
+            target: target_bb,
+        } in &data.cases
+        {
             let lbl = Label(target_bb.0);
             let Some(c) = self.module.consts.get(cid) else {
                 return Err(LowerError::UnsupportedInstruction {

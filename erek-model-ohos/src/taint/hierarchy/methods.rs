@@ -6,11 +6,13 @@ use super::{HierarchyBuildInputs, LocalViewHierarchy, is_modeled_sdk_view_method
 use erek_analysis::dataflow::{
     ParamBinding, const_string_sym, definitely_not_callable, param_binding, peel_movs,
 };
-use erek_ir::query::{CarrierPolicy, peel_closure_func, peel_closure_func_with_policy};
-use erek_ir::{
-    CallKind, ConstId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, LitMethodKind, Op, Sym,
-    ValueId,
+use erek_ir::op::ClassMemberValue;
+use erek_ir::query::{
+    CarrierPolicy, ConstPropKey, peel_closure_func, peel_closure_func_with_policy,
 };
+use erek_ir::{CallKind, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Op, Sym, ValueId};
+
+use crate::reactive::resolve_class_member_key;
 
 impl LocalViewHierarchy {
     pub(super) fn populate_methods_and_this(
@@ -80,135 +82,62 @@ impl LocalViewHierarchy {
                 ctor_of_sdk_func.insert(ctor, ctor);
                 direct_sdk_member_funcs.insert(ctor);
             }
-            let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
-                module.inst(cls_site).map(|i| &i.op)
-            else {
+            let Some(cls_inst) = module.inst(cls_site) else {
                 continue;
             };
-            let mut c_stack = vec![cls.members];
-            let mut c_seen: Vec<ConstId> = Vec::new();
-            while let Some(cur_cid) = c_stack.pop() {
-                if c_seen.contains(&cur_cid) || c_seen.len() >= 16 {
-                    continue;
+            cls_inst.op.for_each_class_member(module, |m| {
+                if let ClassMemberValue::Method { func, .. } = m.value {
+                    if is_view_cls {
+                        view_func_class_site.insert(func, cls_site);
+                    }
+                    if is_sdk_cls {
+                        bind_sdk_func(
+                            &mut sdk_func_class_site,
+                            &mut ambiguous_sdk_funcs,
+                            func,
+                            cls_site,
+                        );
+                        direct_sdk_member_funcs.insert(func);
+                    }
                 }
-                c_seen.push(cur_cid);
-                match module.consts.get(cur_cid) {
-                    Some(ConstView::LiteralBufferRef(inner)) => c_stack.push(inner),
-                    Some(ConstView::ArrayLiteral(items)) => {
-                        let tail_count = items.last().and_then(|&tc| match module.consts.get(tc) {
-                            Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
-                            Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
-                            Some(ConstView::Number(bits)) => {
-                                let v = f64::from_bits(bits);
-                                (v.is_finite() && v >= 0.0).then_some(v as usize)
-                            }
-                            Some(ConstView::Int64(v)) if v >= 0 => Some(v as usize),
-                            Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
-                            _ => None,
-                        });
-                        let mut idx = 0usize;
-                        let mut pair_idx = 0usize;
-                        while idx + 1 < items.len() {
-                            if let (
-                                Some(ConstView::String(name_sym)),
-                                Some(ConstView::MethodRef {
-                                    func: mfid,
-                                    kind: lit_kind,
-                                }),
-                            ) = (
-                                module.consts.get(items[idx]),
-                                module.consts.get(items[idx + 1]),
-                            ) {
-                                if is_view_cls {
-                                    view_func_class_site.insert(mfid, cls_site);
-                                }
-                                if is_sdk_cls {
-                                    bind_sdk_func(
-                                        &mut sdk_func_class_site,
-                                        &mut ambiguous_sdk_funcs,
-                                        mfid,
-                                        cls_site,
-                                    );
-                                    direct_sdk_member_funcs.insert(mfid);
-                                }
-                                let (is_static, mkind) =
-                                    if let Some(attr) = cls.member_attrs.get(pair_idx) {
-                                        (attr.is_static, Some(attr.kind))
-                                    } else {
-                                        let st = cls.member_attrs.is_empty()
-                                            && tail_count.is_some_and(|n| pair_idx >= n);
-                                        let fk = match lit_kind {
-                                            LitMethodKind::Getter => Some(FunctionKind::Getter),
-                                            LitMethodKind::Setter => Some(FunctionKind::Setter),
-                                            _ => module.func(mfid).map(|f| f.kind),
-                                        };
-                                        (st, fk)
-                                    };
-                                if !is_static {
-                                    if !matches!(
-                                        mkind,
-                                        Some(FunctionKind::Getter | FunctionKind::Setter)
-                                    ) {
-                                        own_inst_overrides.insert((cls_site, name_sym));
-                                        push_method(
-                                            &mut inst_methods_by_class,
-                                            cls_site,
-                                            name_sym,
-                                            mfid,
-                                        );
-                                    } else if !bridged_prop_set.contains(&(cls_site, name_sym)) {
-                                        own_inst_overrides.insert((cls_site, name_sym));
-                                    }
-                                }
-                                pair_idx += 1;
-                                idx += 2;
+                let name_sym = match resolve_class_member_key(module, m.key, m.key_sym) {
+                    ConstPropKey::UninternedScalar => return,
+                    ConstPropKey::Opaque => {
+                        if !m.is_static {
+                            dyn_overridden_classes.insert(cls_site);
+                            proto_mutated_classes.insert(cls_site);
+                        }
+                        return;
+                    }
+                    ConstPropKey::Sym(name_sym) => name_sym,
+                };
+                match m.value {
+                    ClassMemberValue::Method { func, kind, .. } => {
+                        if !m.is_static {
+                            if !matches!(kind, FunctionKind::Getter | FunctionKind::Setter) {
+                                own_inst_overrides.insert((cls_site, name_sym));
+                                inst_methods_by_class.remove(&(cls_site, name_sym));
+                                push_method(&mut inst_methods_by_class, cls_site, name_sym, func);
                             } else {
-                                idx += 1;
-                            }
-                        }
-                    }
-                    Some(ConstView::ObjectLiteral(entries)) => {
-                        for entry in entries {
-                            if let (
-                                Some(ConstView::String(name_sym)),
-                                Some(ConstView::MethodRef {
-                                    func: mfid,
-                                    kind: lit_kind,
-                                }),
-                            ) = (module.consts.get(entry.key), module.consts.get(entry.value))
-                            {
-                                if is_view_cls {
-                                    view_func_class_site.insert(mfid, cls_site);
-                                }
-                                if is_sdk_cls {
-                                    bind_sdk_func(
-                                        &mut sdk_func_class_site,
-                                        &mut ambiguous_sdk_funcs,
-                                        mfid,
-                                        cls_site,
-                                    );
-                                    direct_sdk_member_funcs.insert(mfid);
-                                }
-                                if !matches!(
-                                    lit_kind,
-                                    LitMethodKind::Getter | LitMethodKind::Setter
-                                ) {
-                                    own_inst_overrides.insert((cls_site, name_sym));
-                                    push_method(
-                                        &mut inst_methods_by_class,
-                                        cls_site,
-                                        name_sym,
-                                        mfid,
-                                    );
-                                } else if !bridged_prop_set.contains(&(cls_site, name_sym)) {
+                                inst_methods_by_class.remove(&(cls_site, name_sym));
+                                if !bridged_prop_set.contains(&(cls_site, name_sym)) {
                                     own_inst_overrides.insert((cls_site, name_sym));
                                 }
                             }
                         }
                     }
-                    _ => {}
+                    ClassMemberValue::Value(val_cid) => {
+                        if !m.is_static {
+                            if !matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+                                inst_methods_by_class.remove(&(cls_site, name_sym));
+                            }
+                            if !bridged_prop_set.contains(&(cls_site, name_sym)) {
+                                own_inst_overrides.insert((cls_site, name_sym));
+                            }
+                        }
+                    }
                 }
-            }
+            });
         }
 
         for (fi, fd) in module.functions.iter().enumerate() {
@@ -508,13 +437,13 @@ impl LocalViewHierarchy {
                             Op::Phi { entries } => {
                                 if let Some(r) = inst.result
                                     && !entries.is_empty()
-                                    && entries.iter().all(|(_, inc)| {
-                                        *inc == r
+                                    && entries.iter().all(|e| {
+                                        e.value == r
                                             || valid_sdk_this
                                                 .get(&sf)
-                                                .is_some_and(|s| s.contains(inc))
+                                                .is_some_and(|s| s.contains(&e.value))
                                     })
-                                    && entries.iter().any(|(_, inc)| *inc != r)
+                                    && entries.iter().any(|e| e.value != r)
                                 {
                                     valid_sdk_this.entry(sf).or_default().insert(r);
                                 }

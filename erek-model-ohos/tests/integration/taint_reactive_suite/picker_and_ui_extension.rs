@@ -216,14 +216,14 @@ fn picker_ui_extension_local_storage_nullish_init_enum_iife_and_app_storage_isol
         b_cm_merge,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_cm_entry,
                         kind: EdgeKind::Normal,
                     },
                     v_cur,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_cm_alloc,
                         kind: EdgeKind::Normal,

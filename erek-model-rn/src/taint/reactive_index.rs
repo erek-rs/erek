@@ -355,12 +355,12 @@ fn wire_cjs_require_callable_edges(
                         }
                         Op::Phi { entries } => {
                             if let Some(res) = inst.result {
-                                for (_, inc) in entries {
-                                    if let Some(ts) = req_vals.get(inc).cloned() {
+                                for entry in entries {
+                                    if let Some(ts) = req_vals.get(&entry.value).cloned() {
                                         changed |=
                                             extend_unique(req_vals.entry(res).or_default(), &ts);
                                     }
-                                    if let Some(cs) = call_vals.get(inc).cloned() {
+                                    if let Some(cs) = call_vals.get(&entry.value).cloned() {
                                         changed |=
                                             extend_unique(call_vals.entry(res).or_default(), &cs);
                                     }

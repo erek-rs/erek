@@ -180,7 +180,7 @@ impl IfdsProblem for SparseDiffProblem {
                 match &inst.op {
                     Op::Mov { src } => *src == v,
                     Op::BinaryOp { lhs, rhs, .. } => *lhs == v || *rhs == v,
-                    Op::Phi { entries } => entries.iter().any(|&(_, inc)| inc == v),
+                    Op::Phi { entries } => entries.iter().any(|entry| entry.value == v),
                     Op::Branch { .. } | Op::CondBranch { .. } | Op::Switch(_) => {
                         // Edge-sensitive `Phi` on any normal successor's first instruction.
                         erek_ir::cfg::normal_succs(&inst.op).iter().any(|&d| {
@@ -189,7 +189,13 @@ impl IfdsProblem for SparseDiffProblem {
                                 .and_then(|bb| bb.insts.first().copied())
                                 .and_then(|first| module.inst(first))
                                 .is_some_and(|fi| {
-                                    matches!(&fi.op, Op::Phi { entries } if entries.iter().any(|&(e, inc)| e.from == inst.block && inc == v))
+                                    matches!(
+                                        &fi.op,
+                                        Op::Phi { entries }
+                                            if entries.iter().any(|entry| {
+                                                entry.edge.from == inst.block && entry.value == v
+                                            })
+                                    )
                                 })
                         })
                     }
@@ -288,7 +294,7 @@ impl IfdsProblem for SparseDiffProblem {
                     && let Op::Phi { entries } = &succ_inst.op
                     && entries
                         .iter()
-                        .any(|&(e, inc)| e.from == inst.block && inc == v)
+                        .any(|entry| entry.edge.from == inst.block && entry.value == v)
                     && let Some(r) = succ_inst.result
                 {
                     out.emit(DslFact::Local(r));
@@ -556,14 +562,14 @@ fn sparse_matches_dense_across_diamonds_strong_kills_phis_loops_and_try_catch_ca
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_kill_arm,
                         kind: EdgeKind::Normal,
                     },
                     arm1_tainted,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_keep_arm,
                         kind: EdgeKind::Normal,

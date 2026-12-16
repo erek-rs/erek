@@ -104,21 +104,30 @@ fn r4_c1_multi_phi_header_and_phi_headed_catch() {
         &mut m,
         header,
         Op::Phi {
-            entries: vec![(e_left, l0), (e_right, r0)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_left, l0),
+                erek_ir::PhiInput::new(e_right, r0),
+            ],
         },
     );
     let phi1 = emit(
         &mut m,
         header,
         Op::Phi {
-            entries: vec![(e_left, l1), (e_right, r1)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_left, l1),
+                erek_ir::PhiInput::new(e_right, r1),
+            ],
         },
     );
     let phi2 = emit(
         &mut m,
         header,
         Op::Phi {
-            entries: vec![(e_left, l2), (e_right, r2)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_left, l2),
+                erek_ir::PhiInput::new(e_right, r2),
+            ],
         },
     );
     let call_p0 = sink_call(&mut m, header, phi0);
@@ -174,14 +183,20 @@ fn r4_c1_multi_phi_header_and_phi_headed_catch() {
         &mut m,
         catch_hdr,
         Op::Phi {
-            entries: vec![(ex_a, ca0), (ex_b, cb0)],
+            entries: vec![
+                erek_ir::PhiInput::new(ex_a, ca0),
+                erek_ir::PhiInput::new(ex_b, cb0),
+            ],
         },
     );
     let catch_phi1 = emit(
         &mut m,
         catch_hdr,
         Op::Phi {
-            entries: vec![(ex_a, cb0), (ex_b, secret)],
+            entries: vec![
+                erek_ir::PhiInput::new(ex_a, cb0),
+                erek_ir::PhiInput::new(ex_b, secret),
+            ],
         },
     );
     let call_cp0 = sink_call(&mut m, catch_hdr, catch_phi0);
@@ -487,20 +502,8 @@ fn r4_c2_and_p2a_zero_512_cliffs_budget_fallback_and_has_unknown_floor() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_true,
-                        kind: EdgeKind::Normal,
-                    },
-                    clean_obj,
-                ),
-                (
-                    Edge {
-                        from: b_false,
-                        kind: EdgeKind::Normal,
-                    },
-                    ext_alias,
-                ),
+                erek_ir::PhiInput::normal(b_true, clean_obj),
+                erek_ir::PhiInput::normal(b_false, ext_alias),
             ],
         },
     );
@@ -689,20 +692,8 @@ fn r4_h3_exclusive_scalar_body_field_writeback_incomplete_edge_and_user_number()
         b_merge,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_left,
-                        kind: EdgeKind::Normal,
-                    },
-                    known_callee,
-                ),
-                (
-                    Edge {
-                        from: b_right,
-                        kind: EdgeKind::Normal,
-                    },
-                    unknown_callee,
-                ),
+                erek_ir::PhiInput::normal(b_left, known_callee),
+                erek_ir::PhiInput::normal(b_right, unknown_callee),
             ],
         },
     );
@@ -1401,13 +1392,7 @@ fn round4_256kib_stack_scaling() {
                     &mut m,
                     next_b,
                     Op::Phi {
-                        entries: vec![(
-                            Edge {
-                                from: prev_b,
-                                kind: EdgeKind::Normal,
-                            },
-                            cur,
-                        )],
+                        entries: vec![erek_ir::PhiInput::normal(prev_b, cur)],
                     },
                 );
                 prev_b = next_b;

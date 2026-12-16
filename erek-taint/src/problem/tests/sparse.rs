@@ -950,10 +950,16 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
         kind: EdgeKind::Normal,
     };
     m.insts[phi_i_iid.index()].op = Op::Phi {
-        entries: vec![(e_entry, v_i0), (e_back, v_next_i)],
+        entries: vec![
+            erek_ir::PhiInput::new(e_entry, v_i0),
+            erek_ir::PhiInput::new(e_back, v_next_i),
+        ],
     };
     m.insts[phi_acc_iid.index()].op = Op::Phi {
-        entries: vec![(e_entry, v_loop_src), (e_back, v_next_acc)],
+        entries: vec![
+            erek_ir::PhiInput::new(e_entry, v_loop_src),
+            erek_ir::PhiInput::new(e_back, v_next_acc),
+        ],
     };
 
     // Protected intraprocedural `Op::Throw` inside `b_prot_try` (`catch_all` handler `b_prot_catch`).
@@ -4594,20 +4600,8 @@ fn escaped_general_fresh_vs_interop_fresh_container_matches_dense_across_rungs()
         b_j,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_t,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_w,
-                ),
-                (
-                    Edge {
-                        from: b_f,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_n,
-                ),
+                erek_ir::PhiInput::normal(b_t, v_w),
+                erek_ir::PhiInput::normal(b_f, v_n),
             ],
         },
         Some(Ty::Any),

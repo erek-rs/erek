@@ -79,6 +79,7 @@ fn populate_reactive_bridges(
         reactive
             .bridges_by_class_prop
             .insert((cls_site, prop_sym), bridge);
+        reactive.reactive_view_setter_free_props.insert(gbp);
         reactive
             .bridges_by_class
             .entry(cls_site)
@@ -2723,6 +2724,9 @@ fn reactive_non_view_method_gating_subclass_custom_getter_and_consume_write_sync
     reactive
         .reactive_view_classes
         .extend([parent_cls_site, sub_cls_site]);
+    reactive
+        .reactive_view_setter_free_props
+        .insert(intern(&mut m, "__cons_sh"));
     let _ = (pv_sup_iid, sv_sup_iid);
     reactive.wrapper_calls.insert(
         w_act_iid,
@@ -3190,7 +3194,7 @@ fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
         &mut m,
         hdr_bb,
         Op::Phi {
-            entries: vec![(entry_edge, init_undef)],
+            entries: vec![erek_ir::PhiInput::new(entry_edge, init_undef)],
         },
     );
     let phi_iid = def_inst(&m, phi_v);
@@ -3220,7 +3224,10 @@ fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
     emit_void(&mut m, latch_bb, Op::Branch { dest: hdr_bb });
     link(&mut m, latch_bb, hdr_bb);
     m.inst_mut(phi_iid).unwrap().op = Op::Phi {
-        entries: vec![(entry_edge, init_undef), (latch_edge, esc_mov)],
+        entries: vec![
+            erek_ir::PhiInput::new(entry_edge, init_undef),
+            erek_ir::PhiInput::new(latch_edge, esc_mov),
+        ],
     };
     emit_void(&mut m, exit_bb, Op::Return { value: None });
 
@@ -3246,43 +3253,61 @@ fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
 
     // Direct white-box verification of `caller_escapes_call_result` + lazy `CallerUsesMap` reuse.
     let reactive = ReactiveModelIndex::from_es_accessors(&m);
+    let static_lex_env = StaticLexEnvIndex::build(&m, &links);
     let empty_syms = std::collections::HashSet::new();
+    let empty_sites = std::collections::HashSet::new();
+    let empty_unmod = crate::dataflow::FuncBitSet::new(m.functions.len());
+    let empty_nonprim = vec![false; m.functions.len()];
+    let empty_param_flow = super::param_flow::FuncParamFlowSummaries::empty(m.functions.len());
+    let esc_env = super::reactive_sealing::CallerEscapeEnv {
+        module: &m,
+        links: &links,
+        static_lex_env: &static_lex_env,
+        unsealed_lex_env_sites: &empty_sites,
+        pta_active: false,
+        reactive: &reactive,
+        callgraph: &base_cg,
+        global_written_syms: &empty_syms,
+        shadowed_clean_builtin_props: &empty_syms,
+        has_dyn_global_store: false,
+        may_have_open_inherited_setter: false,
+        has_pta_unmodeled_proto_or_global_mut: false,
+        has_pta_unmodeled_hazard: false,
+        inst_mutator_funcs: &empty_unmod,
+        func_writes_shared_nonprim: &empty_nonprim,
+        func_has_pta_unmodeled_mut: &empty_unmod,
+        param_flow: &empty_param_flow,
+    };
     let mut cache_slot: Option<super::reactive_sealing::CallerUsesMap> = None;
-    assert!(!super::reactive_sealing::caller_escapes_call_result(
-        &m,
-        &reactive,
-        &base_cg,
-        &empty_syms,
-        &empty_syms,
-        false,
-        driver_fn,
-        ms_call_iid,
-        &mut cache_slot,
-    ));
+    assert!(
+        !super::reactive_sealing::caller_escapes_call_result(
+            &esc_env,
+            driver_fn,
+            ms_call_iid,
+            &mut cache_slot,
+        )
+        .escapes
+    );
     let cached_entries = cache_slot.as_ref().expect("lazy cache populated").len();
     assert!(cached_entries > 64);
-    assert!(super::reactive_sealing::caller_escapes_call_result(
-        &m,
-        &reactive,
-        &base_cg,
-        &empty_syms,
-        &empty_syms,
-        false,
-        driver_fn,
-        me_call_iid,
-        &mut cache_slot,
-    ));
-    assert!(super::reactive_sealing::caller_escapes_call_result(
-        &m,
-        &reactive,
-        &base_cg,
-        &empty_syms,
-        &empty_syms,
-        false,
-        driver_fn,
-        ml_call_iid,
-        &mut cache_slot,
-    ));
+    assert!(
+        super::reactive_sealing::caller_escapes_call_result(
+            &esc_env,
+            driver_fn,
+            me_call_iid,
+            &mut cache_slot,
+        )
+        .escapes
+    );
+    assert!(
+        super::reactive_sealing::caller_escapes_call_result(
+            &esc_env,
+            driver_fn,
+            ml_call_iid,
+            &mut cache_slot,
+        )
+        .escapes
+    );
     assert_eq!(cache_slot.as_ref().unwrap().len(), cached_entries);
 
     let closed = ClosedDispatchIndex::build_default(&m, &links, &base_cg, &NoAliasOracle, None);
@@ -3302,4 +3327,339 @@ fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
     assert!(ref_cg.edge_at(sealed_run_call).unwrap().resolution_complete);
     assert!(ref_cg.edge_at(local_run_call).unwrap().resolution_complete);
     assert!(!ref_cg.edge_at(esc_run_call).unwrap().resolution_complete);
+}
+
+#[test]
+fn singleton_owner_sticky_conflict_and_unique_home_owner_combinatorics() {
+    use super::harvest::{SingletonOwner, unique_home_owner, unique_inst_or_ctor_class};
+
+    // 1. `A -> A` stays `Unique(A)`.
+    let mut same = SingletonOwner::Unset;
+    assert!(!same.is_any());
+    assert!(!same.is_conflict());
+    assert_eq!(same.unique(), None);
+    same.record(7u32);
+    assert_eq!(same, SingletonOwner::Unique(7));
+    assert!(same.is_any());
+    assert!(!same.is_conflict());
+    assert_eq!(same.unique(), Some(7));
+    same.record(7u32);
+    assert_eq!(same, SingletonOwner::Unique(7));
+    assert_eq!(same.unique(), Some(7));
+
+    // 2. `A -> B -> B` and `A -> B -> A` remain sticky `Conflict`.
+    let mut abb = SingletonOwner::Unset;
+    abb.record((1u32, false));
+    abb.record((2u32, false));
+    assert_eq!(abb, SingletonOwner::Conflict);
+    assert!(abb.is_conflict());
+    assert!(abb.is_any());
+    assert_eq!(abb.unique(), None);
+    abb.record((2u32, false));
+    assert_eq!(abb, SingletonOwner::Conflict);
+    assert_eq!(abb.unique(), None);
+    abb.record((1u32, false));
+    assert_eq!(abb, SingletonOwner::Conflict);
+    assert_eq!(abb.unique(), None);
+
+    // 3. `unique_home_owner` / `unique_inst_or_ctor_class` combinatorics across
+    //    `Unset`, `Unique`, `Conflict`, same-class static vs ctor, and cross-class conflicts.
+    let ctors = [
+        SingletonOwner::Unset,     // 0: neither
+        SingletonOwner::Unique(3), // 1: ctor only
+        SingletonOwner::Unset,     // 2: inst method only
+        SingletonOwner::Unset,     // 3: static method only
+        SingletonOwner::Unique(3), // 4: matching ctor + inst method on same class
+        SingletonOwner::Unique(3), // 5: conflicting ctor + static method on same class
+        SingletonOwner::Unique(3), // 6: conflicting ctor + inst method on different class
+        SingletonOwner::Conflict,  // 7: conflicted ctor + valid inst method
+        SingletonOwner::Unique(3), // 8: valid ctor + conflicted method
+    ];
+    let methods = [
+        SingletonOwner::Unset,
+        SingletonOwner::Unset,
+        SingletonOwner::Unique((3, false)),
+        SingletonOwner::Unique((3, true)),
+        SingletonOwner::Unique((3, false)),
+        SingletonOwner::Unique((3, true)),
+        SingletonOwner::Unique((4, false)),
+        SingletonOwner::Unique((3, false)),
+        SingletonOwner::Conflict,
+    ];
+
+    assert_eq!(unique_home_owner(&ctors, &methods, 0), None);
+    assert_eq!(unique_inst_or_ctor_class(&ctors, &methods, 0), None);
+
+    assert_eq!(unique_home_owner(&ctors, &methods, 1), Some((3, false)));
+    assert_eq!(unique_inst_or_ctor_class(&ctors, &methods, 1), Some(3));
+
+    assert_eq!(unique_home_owner(&ctors, &methods, 2), Some((3, false)));
+    assert_eq!(unique_inst_or_ctor_class(&ctors, &methods, 2), Some(3));
+
+    assert_eq!(unique_home_owner(&ctors, &methods, 3), Some((3, true)));
+    assert_eq!(unique_inst_or_ctor_class(&ctors, &methods, 3), None);
+
+    assert_eq!(unique_home_owner(&ctors, &methods, 4), Some((3, false)));
+    assert_eq!(unique_inst_or_ctor_class(&ctors, &methods, 4), Some(3));
+
+    for conflicted_fi in [5, 6, 7, 8, 99] {
+        assert_eq!(
+            unique_home_owner(&ctors, &methods, conflicted_fi),
+            None,
+            "fi={conflicted_fi} must not resolve to a unique home owner"
+        );
+        assert_eq!(
+            unique_inst_or_ctor_class(&ctors, &methods, conflicted_fi),
+            None,
+            "fi={conflicted_fi} must not resolve to a unique inst/ctor class"
+        );
+    }
+}
+
+#[test]
+fn may_reach_unclean_fresh_alloc_val_and_must_be_user_cls_walk_nested_mov_and_phi() {
+    use super::reactive_sealing::{
+        build_func_uses_map, may_reach_unclean_fresh_alloc_val, must_be_obj_lit_val,
+        must_be_user_cls_val,
+    };
+
+    let mut m = Module::new();
+    let d_sym = m.sym.intern("Ltest;");
+    let n_sym = m.sym.intern("test");
+    m.classes.push(erek_ir::ClassData::new(d_sym, n_sym));
+    let s_x = intern(&mut m, "x");
+    let (setter_fn, setter_bb, _) = add_fn(&mut m, "set_x", FunctionKind::Setter, 1);
+    emit_void(&mut m, setter_bb, Op::Return { value: None });
+    let (ctor_a, ctor_a_bb, ctor_a_p) = add_fn(&mut m, "ClsA", FunctionKind::Function, 0);
+    emit_void(
+        &mut m,
+        ctor_a_bb,
+        Op::Return {
+            value: Some(ctor_a_p[2]),
+        },
+    );
+    let (ctor_b, ctor_b_bb, ctor_b_p) = add_fn(&mut m, "ClsB", FunctionKind::Function, 0);
+    emit_void(
+        &mut m,
+        ctor_b_bb,
+        Op::Return {
+            value: Some(ctor_b_p[2]),
+        },
+    );
+
+    let (drv_fn, b_entry, drv_p) = add_fn(&mut m, "driver", FunctionKind::Function, 3);
+    let cond1 = drv_p[3];
+    let cond2 = drv_p[4];
+    let open_param = drv_p[5];
+
+    let b_left = add_block(&mut m, drv_fn);
+    let b_right = add_block(&mut m, drv_fn);
+    let b_r_clean = add_block(&mut m, drv_fn);
+    let b_r_unclean = add_block(&mut m, drv_fn);
+    let b_r_join = add_block(&mut m, drv_fn);
+    let b_top_join = add_block(&mut m, drv_fn);
+    let b_loop = add_block(&mut m, drv_fn);
+    let b_cycle = add_block(&mut m, drv_fn);
+    let b_exit = add_block(&mut m, drv_fn);
+
+    let cls_a = define_class(&mut m, b_entry, ctor_a, None, &[]);
+    let cls_b = define_class(&mut m, b_entry, ctor_b, None, &[]);
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: cond1,
+            true_dest: b_left,
+            false_dest: b_right,
+        },
+    );
+    link(&mut m, b_entry, b_left);
+    link(&mut m, b_entry, b_right);
+
+    let clean_a = alloc_object(&mut m, b_left);
+    let mov_clean_a = emit(&mut m, b_left, Op::Mov { src: clean_a });
+    let mov_cls_a = emit(&mut m, b_left, Op::Mov { src: cls_a });
+    emit_void(&mut m, b_left, Op::Branch { dest: b_top_join });
+    link(&mut m, b_left, b_top_join);
+
+    emit_void(
+        &mut m,
+        b_right,
+        Op::CondBranch {
+            cond: cond2,
+            true_dest: b_r_clean,
+            false_dest: b_r_unclean,
+        },
+    );
+    link(&mut m, b_right, b_r_clean);
+    link(&mut m, b_right, b_r_unclean);
+
+    let clean_b = alloc_object(&mut m, b_r_clean);
+    emit_void(&mut m, b_r_clean, Op::Branch { dest: b_r_join });
+    link(&mut m, b_r_clean, b_r_join);
+
+    let unclean_setter_obj = alloc_object(&mut m, b_r_unclean);
+    let setter_clos = make_closure(&mut m, b_r_unclean, setter_fn, 1);
+    let _ = emit(
+        &mut m,
+        b_r_unclean,
+        Op::DefineMethod {
+            object: unclean_setter_obj,
+            name: s_x,
+            func: setter_clos,
+            length: 1,
+        },
+    );
+    emit_void(&mut m, b_r_unclean, Op::Branch { dest: b_r_join });
+    link(&mut m, b_r_unclean, b_r_join);
+
+    let inner_phi_unclean = emit(
+        &mut m,
+        b_r_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_r_clean, clean_b),
+                erek_ir::PhiInput::normal(b_r_unclean, unclean_setter_obj),
+            ],
+        },
+    );
+    let clean_c = alloc_object(&mut m, b_r_join);
+    emit_void(&mut m, b_r_join, Op::Branch { dest: b_top_join });
+    link(&mut m, b_r_join, b_top_join);
+
+    let outer_phi_unclean = emit(
+        &mut m,
+        b_top_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_left, mov_clean_a),
+                erek_ir::PhiInput::normal(b_r_join, inner_phi_unclean),
+            ],
+        },
+    );
+    let outer_phi_clean = emit(
+        &mut m,
+        b_top_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_left, mov_clean_a),
+                erek_ir::PhiInput::normal(b_r_join, clean_c),
+            ],
+        },
+    );
+    let cls_phi_both = emit(
+        &mut m,
+        b_top_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_left, mov_cls_a),
+                erek_ir::PhiInput::normal(b_r_join, cls_b),
+            ],
+        },
+    );
+    let cls_phi_mixed = emit(
+        &mut m,
+        b_top_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_left, mov_cls_a),
+                erek_ir::PhiInput::normal(b_r_join, open_param),
+            ],
+        },
+    );
+    let val_v = load_undef(&mut m, b_top_join);
+    emit_void(
+        &mut m,
+        b_top_join,
+        Op::StoreProp {
+            object: outer_phi_unclean,
+            name: s_x,
+            value: val_v,
+        },
+    );
+    let store_iid = *m.block(b_top_join).unwrap().insts.last().unwrap();
+    emit_void(&mut m, b_top_join, Op::Branch { dest: b_loop });
+    link(&mut m, b_top_join, b_loop);
+
+    let phi_loop_cls = emit(&mut m, b_loop, Op::Phi { entries: vec![] });
+    let phi_loop_cls_iid = def_inst(&m, phi_loop_cls);
+    let phi_loop_open = emit(&mut m, b_loop, Op::Phi { entries: vec![] });
+    let phi_loop_open_iid = def_inst(&m, phi_loop_open);
+    let phi_loop_lit = emit(&mut m, b_loop, Op::Phi { entries: vec![] });
+    let phi_loop_lit_iid = def_inst(&m, phi_loop_lit);
+    emit_void(
+        &mut m,
+        b_loop,
+        Op::CondBranch {
+            cond: cond1,
+            true_dest: b_loop,
+            false_dest: b_exit,
+        },
+    );
+    link(&mut m, b_loop, b_loop);
+    link(&mut m, b_loop, b_exit);
+    m.inst_mut(phi_loop_cls_iid).unwrap().op = Op::Phi {
+        entries: vec![
+            erek_ir::PhiInput::normal(b_top_join, cls_a),
+            erek_ir::PhiInput::normal(b_loop, phi_loop_cls),
+        ],
+    };
+    m.inst_mut(phi_loop_open_iid).unwrap().op = Op::Phi {
+        entries: vec![
+            erek_ir::PhiInput::normal(b_top_join, open_param),
+            erek_ir::PhiInput::normal(b_loop, phi_loop_open),
+        ],
+    };
+    m.inst_mut(phi_loop_lit_iid).unwrap().op = Op::Phi {
+        entries: vec![
+            erek_ir::PhiInput::normal(b_top_join, outer_phi_clean),
+            erek_ir::PhiInput::normal(b_loop, phi_loop_lit),
+        ],
+    };
+
+    let self_phi = emit(&mut m, b_cycle, Op::Phi { entries: vec![] });
+    let self_phi_iid = def_inst(&m, self_phi);
+    emit_void(&mut m, b_cycle, Op::Branch { dest: b_cycle });
+    link(&mut m, b_cycle, b_cycle);
+    m.inst_mut(self_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![erek_ir::PhiInput::normal(b_cycle, self_phi)],
+    };
+
+    emit_void(&mut m, b_exit, Op::Return { value: None });
+
+    let rep = erek_ir::verify::verify_module(&m);
+    assert!(rep.is_ok(), "unit test IR must pass verifier: {rep:?}");
+
+    let fd = m.func(drv_fn).unwrap();
+    let uses_of = build_func_uses_map(&m, fd);
+
+    assert!(
+        may_reach_unclean_fresh_alloc_val(&m, &uses_of, outer_phi_unclean, store_iid),
+        "Phi(Mov(cleanA), Phi(cleanB, uncleanSetterObj)) must reach uncleanSetterObj"
+    );
+    assert!(
+        !may_reach_unclean_fresh_alloc_val(&m, &uses_of, outer_phi_clean, store_iid),
+        "Phi(Mov(cleanA), cleanC) must not report an unclean fresh allocation"
+    );
+
+    assert!(must_be_user_cls_val(&m, cls_a));
+    assert!(must_be_user_cls_val(&m, cls_phi_both));
+    assert!(
+        must_be_user_cls_val(&m, phi_loop_cls),
+        "reachable grounded Phi(cls_a, phi_loop_cls) loop must be accepted as MUST-class"
+    );
+    assert!(
+        !must_be_user_cls_val(&m, phi_loop_open),
+        "reachable open Phi(open_param, phi_loop_open) loop must not be accepted as MUST-class"
+    );
+    assert!(
+        !must_be_user_cls_val(&m, cls_phi_mixed),
+        "Phi(DefineClass, openParam) is only MAY-class, never MUST-class"
+    );
+    assert!(
+        !must_be_user_cls_val(&m, self_phi),
+        "ungrounded self-referential Phi cycle must not be accepted as MUST-class"
+    );
+    assert!(must_be_obj_lit_val(&m, phi_loop_lit));
+    assert!(!must_be_obj_lit_val(&m, self_phi));
 }

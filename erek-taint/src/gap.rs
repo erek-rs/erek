@@ -213,8 +213,8 @@ fn trace_value(
                     stack.push(*src);
                 }
                 Some(Op::Phi { entries }) => {
-                    for (_, incoming) in entries.iter().rev() {
-                        stack.push(*incoming);
+                    for entry in entries.iter().rev() {
+                        stack.push(entry.value);
                     }
                 }
                 Some(Op::DefineFunc { body, .. }) => {

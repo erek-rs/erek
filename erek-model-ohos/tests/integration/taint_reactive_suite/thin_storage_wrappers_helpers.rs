@@ -323,14 +323,14 @@ pub(crate) fn build_storage_util_methods(
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_ret_got,
                         kind: EdgeKind::Normal,
                     },
                     v_got,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_ret_def,
                         kind: EdgeKind::Normal,

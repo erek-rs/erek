@@ -611,7 +611,10 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
         true,
     );
     m.insts[phi_iid.index()].op = Op::Phi {
-        entries: vec![(e_entry_to_loop, v_sealed_start), (e_loop_to_loop, v_inc)],
+        entries: vec![
+            erek_ir::PhiInput::new(e_entry_to_loop, v_sealed_start),
+            erek_ir::PhiInput::new(e_loop_to_loop, v_inc),
+        ],
     };
     let _ = push_inst(
         &mut m,
@@ -1293,7 +1296,7 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
     );
     let c_gd_n = m.consts.push(Const::String(s_get_data));
     let c_gd_r = m.consts.push(Const::method_ref(ds_get));
-    let c_aff = m.consts.push(Const::Int32(2));
+    let c_aff = m.consts.push(Const::MethodAffiliate(2));
     let c_cnt1 = m.consts.push(Const::Int32(1));
     let ds_members = m.consts.push_array(vec![c_gd_n, c_gd_r, c_aff, c_cnt1]);
     let (_, v_ds_cls) = push_inst(
@@ -1981,7 +1984,10 @@ fn dyn_key_per_site_prop_writes_super_init_and_4hop_params() {
             true,
         );
         m.insts[phi_iid.index()].op = Op::Phi {
-            entries: vec![(e1, p_h4_start), (e2, v_inc)],
+            entries: vec![
+                erek_ir::PhiInput::new(e1, p_h4_start),
+                erek_ir::PhiInput::new(e2, v_inc),
+            ],
         };
         let _ = push_inst(
             &mut m,

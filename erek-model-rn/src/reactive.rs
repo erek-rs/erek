@@ -518,7 +518,9 @@ pub(crate) fn collect_mmkv_handle_values(
                 }
                 Op::Phi { entries } => {
                     if let Some(res) = inst.result
-                        && entries.iter().any(|(_, inc)| handle_vals.contains(inc))
+                        && entries
+                            .iter()
+                            .any(|entry| handle_vals.contains(&entry.value))
                     {
                         changed |= handle_vals.insert(res);
                     }

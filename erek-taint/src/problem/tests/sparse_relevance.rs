@@ -1538,20 +1538,8 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         b_m_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_m_left,
-                        kind: EdgeKind::Normal,
-                    },
-                    vf_excl2,
-                ),
-                (
-                    Edge {
-                        from: b_m_right,
-                        kind: EdgeKind::Normal,
-                    },
-                    vf_sib,
-                ),
+                erek_ir::PhiInput::normal(b_m_left, vf_excl2),
+                erek_ir::PhiInput::normal(b_m_right, vf_sib),
             ],
         },
         true,

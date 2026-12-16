@@ -16,7 +16,10 @@ use erek_decompile::emit::{EmitOptions, decompile_module, decompile_module_to_wr
 use erek_ir::consts::Const;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::{CallKind, CmpOp, EnvBase, LexEnvKind, Op, OwnStoreKind, UnOp};
-use erek_ir::{BlockId, FrameAbi, FuncId, Module, SwitchData, ValueId, verify_module};
+use erek_ir::{
+    BlockId, FrameAbi, FuncId, Module, PhiInput, SwitchCase as IrSwitchCase, SwitchData, ValueId,
+    verify_module,
+};
 
 fn load_str(m: &mut Module, b: BlockId, s: &str) -> ValueId {
     let sym = m.sym.intern(s);
@@ -103,7 +106,7 @@ fn emit_switch(
     for (num, target) in cases {
         let cid = m.consts.intern(Const::Number(num.to_bits()));
         link(m, b, target);
-        ir_cases.push((cid, target));
+        ir_cases.push(IrSwitchCase::new(cid, target));
     }
     link(m, b, default_dest);
     emit_void(
@@ -822,7 +825,10 @@ fn v1_cross_switch_arm_shared_yield_tail_and_non_contiguous_return_island() {
         &mut m,
         b_shared_tail,
         Op::Phi {
-            entries: vec![(preds[0], v_c0), (preds[1], v_def)],
+            entries: vec![
+                PhiInput::new(preds[0], v_c0),
+                PhiInput::new(preds[1], v_def),
+            ],
         },
     );
     let iter_obj = emit_iter_result(&mut m, b_shared_tail, phi, false);

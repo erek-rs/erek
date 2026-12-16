@@ -12,7 +12,7 @@ use erek_ir::ssa_build::{
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, ColumnEntry, Const, DebugData,
     Edge, EdgeKind, FuncId, FunctionData, FunctionKind, LineEntry, LocalName, LocalScope, Module,
-    Op, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
+    Op, PhiInput, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
 };
 
 fn fresh_module_and_ssa() -> (Module, SsaBuilder) {
@@ -288,20 +288,8 @@ fn mixed_normal_and_exceptional_handler_merges_acc_with_exception_param() {
         module.insts[phi_iid.index()].op,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: normal_arm,
-                        kind: EdgeKind::Normal,
-                    },
-                    c7,
-                ),
-                (
-                    Edge {
-                        from: prot_arm,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    exc_val,
-                ),
+                PhiInput::normal(normal_arm, c7),
+                PhiInput::exceptional(prot_arm, exc_val),
             ],
         }
     );

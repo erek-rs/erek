@@ -59,14 +59,14 @@ mod tests {
             join,
             Op::Phi {
                 entries: vec![
-                    (
+                    erek_ir::PhiInput::new(
                         erek_ir::Edge {
                             from: t,
                             kind: EdgeKind::Normal,
                         },
                         x,
                     ),
-                    (
+                    erek_ir::PhiInput::new(
                         erek_ir::Edge {
                             from: e,
                             kind: EdgeKind::Normal,

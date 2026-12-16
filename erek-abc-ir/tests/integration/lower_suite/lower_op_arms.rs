@@ -993,11 +993,7 @@ fn fused_index_imm_recovers_integral_const() {
 
 #[test]
 fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roundtrips() {
-    use erek_ir::{BinOp, Edge, EdgeKind, SwitchData, verify_module};
-    let normal_edge = |from: erek_ir::BlockId| Edge {
-        from,
-        kind: EdgeKind::Normal,
-    };
+    use erek_ir::{BinOp, PhiInput, SwitchCase, SwitchData, verify_module};
 
     // 1. Multi-case Switch where TWO cases (`1` and `3`) share the critical edge
     //    `(entry -> b_merge)` carrying a slot-swapping parallel Phi copy (`(y, x)`),
@@ -1026,7 +1022,11 @@ fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roun
         let c3 = b.konst(Const::Int32(3));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: disc,
-            cases: vec![(c1, b_merge), (c2, b_case2), (c3, b_merge)],
+            cases: vec![
+                SwitchCase::new(c1, b_merge),
+                SwitchCase::new(c2, b_case2),
+                SwitchCase::new(c3, b_merge),
+            ],
             default_dest: b_default,
         })));
 
@@ -1069,16 +1069,16 @@ fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roun
 
         module.insts[phi_l_iid.index()].op = Op::Phi {
             entries: vec![
-                (normal_edge(entry), y),
-                (normal_edge(b_case2), x_plus),
-                (normal_edge(b_default), x),
+                PhiInput::normal(entry, y),
+                PhiInput::normal(b_case2, x_plus),
+                PhiInput::normal(b_default, x),
             ],
         };
         module.insts[phi_r_iid.index()].op = Op::Phi {
             entries: vec![
-                (normal_edge(entry), x),
-                (normal_edge(b_case2), y),
-                (normal_edge(b_default), y_plus),
+                PhiInput::normal(entry, x),
+                PhiInput::normal(b_case2, y),
+                PhiInput::normal(b_default, y_plus),
             ],
         };
     }
@@ -1143,7 +1143,7 @@ fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roun
         let c2 = b.konst(Const::Int32(2));
         b.emit_void(Op::Switch(Box::new(SwitchData {
             discriminant: disc,
-            cases: vec![(c1, b_merge), (c2, b_other)],
+            cases: vec![SwitchCase::new(c1, b_merge), SwitchCase::new(c2, b_other)],
             default_dest: b_merge,
         })));
 
@@ -1152,7 +1152,7 @@ fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roun
 
         b.set_insert_block(b_merge);
         let phi = b.emit_val(Op::Phi {
-            entries: vec![(normal_edge(entry), x), (normal_edge(b_other), y)],
+            entries: vec![PhiInput::normal(entry, x), PhiInput::normal(b_other, y)],
         });
         let diff = b.emit_val(Op::BinaryOp {
             op: BinOp::Sub,

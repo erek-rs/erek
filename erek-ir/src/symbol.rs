@@ -179,9 +179,10 @@ impl SymbolTable {
     /// `Arc`-backed string arena (`#72`).
     ///
     /// All `&self` lookup methods ([`Self::resolve`], [`Self::as_str`],
-    /// [`Self::raw_mutf8`], [`Self::get`], [`Self::get_raw_mutf8`],
-    /// [`Self::lossy_syms`]) remain total after `drop_index()`. Calling any
-    /// `intern*` / `try_intern*` method rebuilds the index automatically.
+    /// [`Self::raw_mutf8`], [`Self::lookup`], [`Self::get`],
+    /// [`Self::get_raw_mutf8`], [`Self::lossy_syms`]) remain total after
+    /// `drop_index()` without rebuilding the index. Calling any `intern*` /
+    /// `try_intern*` method rebuilds the index automatically.
     pub fn drop_index(&mut self) {
         self.index = None;
     }
@@ -446,6 +447,18 @@ impl SymbolTable {
             }
         }
         None
+    }
+
+    /// Read-only lookup of an already-interned lossless UTF-8 string without
+    /// mutating the table or rebuilding a dropped deduplication index.
+    ///
+    /// Uses `O(1)` hash probing when [`Self::has_index`] is `true`, or a total
+    /// `O(len)` flat-arena scan skipping lone-surrogate `cold` entries after
+    /// [`Self::drop_index`], leaving `self.index` untouched. Alias for [`Self::get`].
+    #[must_use]
+    #[inline]
+    pub fn lookup(&self, s: &str) -> Option<Sym> {
+        self.get(s)
     }
 
     /// Look up an already-interned lone-surrogate entry by exact wire bytes.
@@ -794,6 +807,35 @@ mod tests {
         let s_gamma = t.intern("gamma");
         assert_eq!(t.len(), 7);
         assert_eq!(t.get("gamma"), Some(s_gamma));
+    }
+
+    #[test]
+    fn lookup_is_read_only_before_and_after_drop_index() {
+        let mut sym = SymbolTable::new();
+        let s_empty = sym.intern("");
+        let s_init = sym.intern("onCreate");
+        let s_lossy = sym.intern_raw_mutf8(&[0xED, 0xA0, 0x80]);
+        let s_run = sym.intern("runTask");
+
+        // Indexed `O(1)` lookup before `drop_index()`.
+        assert!(sym.has_index());
+        assert_eq!(sym.lookup(""), Some(s_empty));
+        assert_eq!(sym.lookup("onCreate"), Some(s_init));
+        assert_eq!(sym.lookup("runTask"), Some(s_run));
+        assert_eq!(sym.lookup("absentMethod"), None);
+        // Lossy cold entries have no lossless UTF-8 `&str` identity:
+        assert_eq!(sym.resolve(s_lossy), Some("\u{FFFD}\u{FFFD}\u{FFFD}"));
+        assert_eq!(sym.lookup("\u{FFFD}\u{FFFD}\u{FFFD}"), None);
+
+        // Linear fallback after `drop_index()` must keep `has_index() == false`.
+        sym.drop_index();
+        assert!(!sym.has_index());
+        assert_eq!(sym.lookup(""), Some(s_empty));
+        assert_eq!(sym.lookup("onCreate"), Some(s_init));
+        assert_eq!(sym.lookup("runTask"), Some(s_run));
+        assert_eq!(sym.lookup("absentMethod"), None);
+        assert_eq!(sym.lookup("\u{FFFD}\u{FFFD}\u{FFFD}"), None);
+        assert!(!sym.has_index(), "lookup must never rebuild dropped index");
     }
 
     #[test]

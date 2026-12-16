@@ -138,7 +138,7 @@ mod tests {
         BinOp, Block, BlockId, CallKind, ClassData, ClassId, ClassRole, CmpOp, ColumnEntry, Const,
         ConstView, DebugData, Edge, EdgeKind, EnvBase, FuncId, FunctionData, FunctionKind, Inst,
         InstId, LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module, ObjectEntry, Op,
-        Ty, UnOp, Value, ValueDef, ValueId, verify_module,
+        PhiInput, Ty, UnOp, Value, ValueDef, ValueId, verify_module,
     };
 
     use super::*;
@@ -373,13 +373,7 @@ mod tests {
                 &mut module,
                 b_true,
                 Op::Phi {
-                    entries: vec![(
-                        Edge {
-                            from: entry,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_two,
-                    )],
+                    entries: vec![PhiInput::normal(entry, v_two)],
                 },
             );
             emit_void(&mut module, b_true, Op::Return { value: Some(p_val) });
@@ -529,13 +523,7 @@ mod tests {
             &mut module,
             target,
             Op::Phi {
-                entries: vec![(
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v10,
-                )],
+                entries: vec![PhiInput::normal(entry, v10)],
             },
         );
         emit_void(&mut module, target, Op::Return { value: Some(pv) });
@@ -583,22 +571,7 @@ mod tests {
             &mut dup_mod,
             d_target,
             Op::Phi {
-                entries: vec![
-                    (
-                        Edge {
-                            from: d_entry,
-                            kind: EdgeKind::Normal,
-                        },
-                        dc,
-                    ),
-                    (
-                        Edge {
-                            from: d_entry,
-                            kind: EdgeKind::Normal,
-                        },
-                        dc,
-                    ),
-                ],
+                entries: vec![PhiInput::normal(d_entry, dc), PhiInput::normal(d_entry, dc)],
             },
         );
         emit_void(&mut dup_mod, d_target, Op::Return { value: Some(dpv) });
@@ -664,20 +637,8 @@ mod tests {
             join_bb,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: live_bb,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_live,
-                    ),
-                    (
-                        Edge {
-                            from: dead_bb,
-                            kind: EdgeKind::Normal,
-                        },
-                        v_dead,
-                    ),
+                    PhiInput::normal(live_bb, v_live),
+                    PhiInput::normal(dead_bb, v_dead),
                 ],
             },
         );

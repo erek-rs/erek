@@ -49,6 +49,34 @@ pub(super) fn classify_view_lifecycle_method_name(name: &str) -> Option<bool> {
     crate::generated::arkui_tables::classify_arkui_view_lifecycle_method(name)
 }
 
+/// Whether `s` is an ArkUI compiler-synthesized double-underscore backing state
+/// slot (`this.__foo`) on `ViewPU` / `View` / `ViewV2` / `BaseCustomDialog`
+/// proven free of inherited setters or non-writable descriptors on SDK base prototypes.
+#[must_use]
+pub(super) fn is_arkui_view_setter_free_backing_name(s: &str) -> bool {
+    if !s.starts_with("__") || s.len() <= 2 {
+        return false;
+    }
+    if s.ends_with("__Internal")
+        || matches!(
+            s,
+            "__proto__"
+                | "__localStorage_"
+                | "__parent_"
+                | "__reusableUpdateMethod__"
+                | "__rootViewOfBuild__"
+                | "__computedProps__"
+                | "__monitorProps__"
+                | "__syncMonitorProps__"
+        )
+    {
+        return false;
+    }
+    !is_view_bookkeeping_method_name(s)
+        && !crate::generated::arkui_tables::is_synthetic_view_method(s)
+        && classify_view_lifecycle_method_name(s).is_none()
+}
+
 /// Whether `name` is one of the 21 OpenHarmony Stage/FA SDK lifecycle base
 /// classes (`UIAbility`, `Ability`, `*ExtensionAbility`, `AbilityStage`).
 pub(super) fn is_ohos_lifecycle_sdk_base_name(name: &str) -> bool {
@@ -102,6 +130,7 @@ pub(super) fn view_hierarchy_defines_member_in(
     prop: Sym,
     class_super_site: &HashMap<InstId, InstId>,
     own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
+    opaque_inst_member_classes: &HashSet<InstId>,
     bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
     accessor_lookup: &AccessorLookup,
 ) -> bool {
@@ -109,6 +138,7 @@ pub(super) fn view_hierarchy_defines_member_in(
     let mut visited = HashSet::new();
     while visited.len() < 64 && visited.insert(cur) {
         if own_non_bridge_inst_members.contains(&(cur, prop))
+            || opaque_inst_member_classes.contains(&cur)
             || bridges_by_class_prop.contains_key(&(cur, prop))
             || accessor_lookup.contains_key(&(cur, false, prop))
         {
@@ -122,12 +152,17 @@ pub(super) fn view_hierarchy_defines_member_in(
     false
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal member-presence query across finalized class/bridge/accessor tables"
+)]
 pub(super) fn view_family_defines_member_in(
     start_site: InstId,
     prop: Sym,
     class_super_site: &HashMap<InstId, InstId>,
     class_sub_sites: &HashMap<InstId, Vec<InstId>>,
     own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
+    opaque_inst_member_classes: &HashSet<InstId>,
     bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
     accessor_lookup: &AccessorLookup,
 ) -> bool {
@@ -136,6 +171,7 @@ pub(super) fn view_family_defines_member_in(
         prop,
         class_super_site,
         own_non_bridge_inst_members,
+        opaque_inst_member_classes,
         bridges_by_class_prop,
         accessor_lookup,
     ) {
@@ -148,6 +184,7 @@ pub(super) fn view_family_defines_member_in(
             for &sub in subs {
                 if visited.len() < 128 && visited.insert(sub) {
                     if own_non_bridge_inst_members.contains(&(sub, prop))
+                        || opaque_inst_member_classes.contains(&sub)
                         || bridges_by_class_prop.contains_key(&(sub, prop))
                         || accessor_lookup.contains_key(&(sub, false, prop))
                     {
@@ -174,6 +211,7 @@ pub(super) fn index_view_sdk_member_calls(
     val_cls: &HashMap<ValueId, Vec<InstId>>,
     class_super_site: &HashMap<InstId, InstId>,
     own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
+    opaque_inst_member_classes: &HashSet<InstId>,
     bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
     accessor_lookup: &AccessorLookup,
 ) -> IndexedViewSdkCalls {
@@ -305,6 +343,7 @@ pub(super) fn index_view_sdk_member_calls(
                                 class_super_site,
                                 &class_sub_sites,
                                 own_non_bridge_inst_members,
+                                opaque_inst_member_classes,
                                 bridges_by_class_prop,
                                 accessor_lookup,
                             )
@@ -330,6 +369,7 @@ pub(super) fn index_view_sdk_member_calls(
                             class_super_site,
                             &class_sub_sites,
                             own_non_bridge_inst_members,
+                            opaque_inst_member_classes,
                             bridges_by_class_prop,
                             accessor_lookup,
                         )
@@ -489,8 +529,8 @@ pub(super) fn compute_view_this_vals(
                         Op::Phi { entries } => {
                             if let Some(r) = inst.result {
                                 let mut acc = Vec::new();
-                                for (_, inc) in entries {
-                                    if let Some(cs) = view_this_vals.get(inc) {
+                                for entry in entries {
+                                    if let Some(cs) = view_this_vals.get(&entry.value) {
                                         for &c in cs {
                                             push_cls(&mut acc, c);
                                         }
@@ -594,8 +634,9 @@ pub(super) fn compute_view_this_vals(
                         }
                         Op::Phi { entries } => {
                             !entries.is_empty()
-                                && entries.iter().all(|(_, inc)| {
-                                    is_nullish_val(module, *inc) || view_this_vals.contains_key(inc)
+                                && entries.iter().all(|e| {
+                                    is_nullish_val(module, e.value)
+                                        || view_this_vals.contains_key(&e.value)
                                 })
                         }
                         Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {

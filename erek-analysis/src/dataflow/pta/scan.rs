@@ -139,9 +139,9 @@ fn is_definitely_primitive_key(module: &Module, key: ValueId) -> bool {
                         if entries.is_empty() {
                             return false;
                         }
-                        for (_, inc) in entries {
-                            if *inc != cur {
-                                stack.push(*inc);
+                        for entry in entries {
+                            if entry.value != cur {
+                                stack.push(entry.value);
                             }
                         }
                     }
@@ -245,9 +245,9 @@ pub(super) fn is_global_object_ctor(module: &Module, val: ValueId) -> bool {
                 if entries.is_empty() {
                     return false;
                 }
-                for (_, inc) in entries {
-                    if *inc != cur {
-                        stack.push(*inc);
+                for entry in entries {
+                    if entry.value != cur {
+                        stack.push(entry.value);
                     }
                 }
             }
@@ -273,8 +273,8 @@ pub(super) fn may_be_global_object_ctor(module: &Module, val: ValueId) -> bool {
         match module.inst(iid).map(|i| &i.op) {
             Some(Op::Mov { src }) => stack.push(*src),
             Some(Op::Phi { entries }) => {
-                for (_, inc) in entries {
-                    stack.push(*inc);
+                for entry in entries {
+                    stack.push(entry.value);
                 }
             }
             _ if is_direct_global_object_ctor_inst(module, iid) => return true,
@@ -406,90 +406,33 @@ pub(super) fn is_numeric_prop_sym(module: &Module, sym: Sym) -> bool {
 
 pub(super) use super::escape::ConstMethodRefMemo;
 
-/// Extract `(member_sym, mfid, is_static, is_accessor)` entries from a
-/// `DefineClass` / `DefineSendableClass` member buffer.
-pub(super) fn class_named_methods(
-    module: &Module,
-    cls: &erek_ir::DefineClassData,
-) -> Vec<(Sym, FuncId, bool, bool)> {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NamedClassMethod {
+    pub(super) sym: Sym,
+    pub(super) func: FuncId,
+    pub(super) is_static: bool,
+    pub(super) is_accessor: bool,
+    pub(super) is_getter: bool,
+}
+
+/// Extract named callable methods and accessors from a
+/// `DefineClass` / `DefineSendableClass` instruction via canonical `erek-ir` projection.
+pub(super) fn class_named_methods(module: &Module, op: &Op) -> Vec<NamedClassMethod> {
     let mut out = Vec::new();
-    let classify = |attr_opt: Option<&erek_ir::MemberAttrs>,
-                    lit_kind: erek_ir::LitMethodKind,
-                    mfid: FuncId,
-                    fallback_static: bool|
-     -> (bool, bool) {
-        if let Some(attr) = attr_opt {
-            let is_acc = matches!(
-                attr.kind,
-                erek_ir::FunctionKind::Getter | erek_ir::FunctionKind::Setter
-            );
-            (attr.is_static, is_acc)
-        } else {
-            let is_acc = matches!(
-                lit_kind,
-                erek_ir::LitMethodKind::Getter | erek_ir::LitMethodKind::Setter
-            ) || module.func(mfid).is_some_and(|f| {
-                matches!(
-                    f.kind,
-                    erek_ir::FunctionKind::Getter | erek_ir::FunctionKind::Setter
-                )
+    op.for_each_class_method(module, |m| {
+        if let Some(sym) = m
+            .key_sym
+            .or_else(|| erek_ir::query::resolve_const_prop_key(module, m.key).as_sym())
+        {
+            out.push(NamedClassMethod {
+                sym,
+                func: m.func,
+                is_static: m.is_static,
+                is_accessor: m.is_accessor(),
+                is_getter: m.is_getter(),
             });
-            (fallback_static, is_acc)
         }
-    };
-    match module.consts.get(cls.members) {
-        Some(ConstView::ArrayLiteral(items)) => {
-            let tail_count = items.last().and_then(|&cid| match module.consts.get(cid) {
-                Some(ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
-                Some(ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
-                Some(ConstView::Number(bits)) => {
-                    let v = f64::from_bits(bits);
-                    (v.is_finite() && v >= 0.0).then_some(v as usize)
-                }
-                Some(ConstView::Int64(v)) if v >= 0 => Some(v as usize),
-                Some(ConstView::UInt64(v)) => usize::try_from(v).ok(),
-                _ => None,
-            });
-            let mut pending_name: Option<Sym> = None;
-            let mut pair_idx = 0usize;
-            for &item_cid in items {
-                match module.consts.get(item_cid) {
-                    Some(ConstView::String(s)) => pending_name = Some(s),
-                    Some(ConstView::MethodRef {
-                        func: mfid,
-                        kind: lit_kind,
-                    }) => {
-                        let fallback_st = cls.member_attrs.is_empty()
-                            && tail_count.is_some_and(|n| pair_idx >= n);
-                        let (is_static, is_acc) =
-                            classify(cls.member_attrs.get(pair_idx), lit_kind, mfid, fallback_st);
-                        if let Some(sym) = pending_name.take() {
-                            out.push((sym, mfid, is_static, is_acc));
-                        }
-                        pair_idx += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some(ConstView::ObjectLiteral(entries)) => {
-            for (idx, entry) in entries.iter().enumerate() {
-                if let (
-                    Some(ConstView::String(sym)),
-                    Some(ConstView::MethodRef {
-                        func: mfid,
-                        kind: lit_kind,
-                    }),
-                ) = (module.consts.get(entry.key), module.consts.get(entry.value))
-                {
-                    let (is_static, is_acc) =
-                        classify(cls.member_attrs.get(idx), lit_kind, mfid, false);
-                    out.push((sym, mfid, is_static, is_acc));
-                }
-            }
-        }
-        _ => {}
-    }
+    });
     out
 }
 
@@ -1377,9 +1320,11 @@ impl<'m> Pta<'m> {
                         // Seed `super.prop` receiver pointers for `ctor`, static methods,
                         // and instance methods of `cls`.
                         self.add_fact(Ptr::SuperPropBase(cls.ctor), Obj::Proto(super_proto_loc));
-                        for (msym, mfid, is_static, is_accessor) in
-                            class_named_methods(self.module, cls)
-                        {
+                        for m in class_named_methods(self.module, &inst.op) {
+                            let msym = m.sym;
+                            let mfid = m.func;
+                            let is_static = m.is_static;
+                            let is_accessor = m.is_accessor;
                             let mslot = Slot::Named(msym);
                             let also_index = is_numeric_prop_sym(self.module, msym);
                             let method_obj = Obj::Site {
@@ -1717,8 +1662,8 @@ impl<'m> Pta<'m> {
                             if entries.is_empty() {
                                 self.add_fact(local(r), Obj::Unknown);
                             } else {
-                                for (_, incoming) in entries {
-                                    self.add_edge(local(*incoming), local(r));
+                                for entry in entries {
+                                    self.add_edge(local(entry.value), local(r));
                                 }
                             }
                         }

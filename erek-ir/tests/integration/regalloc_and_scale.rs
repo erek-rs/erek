@@ -8,8 +8,8 @@ use erek_ir::regalloc::{
     partition_handler_phi_stores, verify_coloring, verify_coloring_with_hooks,
 };
 use erek_ir::{
-    BinOp, BlockId, CallKind, Catch, Dialect, Edge, EdgeKind, FrameAbi, FuncBuilder, FunctionKind,
-    InstId, Module, Op, TryRegion, Ty, UnOp, ValueDef, ValueId, verify_module,
+    BinOp, BlockId, CallKind, Catch, Dialect, FrameAbi, FuncBuilder, FunctionKind, InstId, Module,
+    Op, PhiInput, TryRegion, Ty, UnOp, ValueDef, ValueId, verify_module,
 };
 
 #[test]
@@ -53,7 +53,7 @@ fn deep_2000_block_chain_diamond_and_try_catch_phi_colors_on_256_kib_stack() {
             // and throwing protected blocks feeding a multi-arm catch-handler Phi (`N21`).
             // 670 stages * 3 blocks (left, right, join) + entry + catch = 2,012 blocks!
             let mut protected_blocks: Vec<BlockId> = Vec::with_capacity(140);
-            let mut handler_phi_arms: Vec<(Edge, ValueId)> = Vec::with_capacity(140);
+            let mut handler_phi_arms: Vec<PhiInput> = Vec::with_capacity(140);
             let mut cur_bb = entry;
 
             for step in 0..670u32 {
@@ -91,13 +91,7 @@ fn deep_2000_block_chain_diamond_and_try_catch_phi_colors_on_256_kib_stack() {
                         Ty::Any,
                     );
                     protected_blocks.push(left_bb);
-                    handler_phi_arms.push((
-                        Edge {
-                            from: left_bb,
-                            kind: EdgeKind::Exceptional,
-                        },
-                        snap_v,
-                    ));
+                    handler_phi_arms.push(PhiInput::exceptional(left_bb, snap_v));
                 }
                 b.branch(join_bb);
 

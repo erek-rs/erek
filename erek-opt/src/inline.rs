@@ -37,8 +37,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use erek_ir::consts::ConstMethodIndex;
 use erek_ir::{
     BlockId, CallKind, Const, ConstId, ConstView, Dialect, Edge, EdgeKind, FrameSlots, FuncId,
-    FunctionKind, Inst, InstId, Modifiers, Module, ModuleRecordId, Op, PropKey, Ty, UnOp, ValueDef,
-    ValueId, normal_succs,
+    FunctionKind, Inst, InstId, Modifiers, Module, ModuleRecordId, Op, PhiInput, PropKey, Ty, UnOp,
+    ValueDef, ValueId, normal_succs,
 };
 
 use crate::const_eval::{
@@ -1394,9 +1394,9 @@ fn inline_site(
             if let Some(phi) = module.inst_mut(phi_id)
                 && let Op::Phi { entries } = &mut phi.op
             {
-                for (edge, _) in entries.iter_mut() {
-                    if edge.from == call_block && edge.kind == EdgeKind::Normal {
-                        edge.from = cont;
+                for entry in entries.iter_mut() {
+                    if entry.edge.from == call_block && entry.edge.kind == EdgeKind::Normal {
+                        entry.edge.from = cont;
                     }
                 }
             }
@@ -1479,11 +1479,8 @@ fn inline_site(
                 if let Some(inst) = module.inst_mut(riid) {
                     inst.op = Op::Branch { dest: cont };
                 }
-                entries.push((
-                    Edge {
-                        from: rb,
-                        kind: EdgeKind::Normal,
-                    },
+                entries.push(PhiInput::normal(
+                    rb,
                     value.unwrap_or_else(|| const_mat.materialize_undef(module, call_block)),
                 ));
             }
@@ -1491,7 +1488,7 @@ fn inline_site(
                 orig_call_ty
             } else {
                 let mut common: Option<Ty> = None;
-                for &(_, val) in &entries {
+                for &PhiInput { value: val, .. } in &entries {
                     let v_ty = module.value(val).map(|v| v.ty.clone()).unwrap_or(Ty::Any);
                     if v_ty == Ty::Any {
                         common = None;
@@ -1575,8 +1572,8 @@ fn inline_site(
             if let Some(Op::Phi { entries }) = module.inst(phi_id).map(|i| &i.op)
                 && let Some(raw_v) = entries
                     .iter()
-                    .find(|(edge, _)| *edge == call_edge)
-                    .map(|(_, v)| *v)
+                    .find(|entry| entry.edge == call_edge)
+                    .map(|entry| entry.value)
             {
                 let snap_v = resolve_subst(call_result_subst, raw_v);
                 handler_phi_snapshots.push((phi_id, snap_v));
@@ -1672,21 +1669,21 @@ fn inline_site(
             && let Op::Phi { entries } = &mut phi.op
         {
             if call_block_throws {
-                for (edge, val) in entries.iter_mut() {
-                    if *edge == call_edge {
-                        *val = pre_val;
+                for entry in entries.iter_mut() {
+                    if entry.edge == call_edge {
+                        entry.value = pre_val;
                     }
                 }
             } else {
-                entries.retain(|(e, _)| *e != call_edge);
+                entries.retain(|entry| entry.edge != call_edge);
             }
             for &cb in &cloned_throwing {
                 let edge = Edge {
                     from: cb,
                     kind: EdgeKind::Exceptional,
                 };
-                if !entries.iter().any(|(e, _)| *e == edge) {
-                    entries.push((edge, pre_val));
+                if !entries.iter().any(|entry| entry.edge == edge) {
+                    entries.push(PhiInput::new(edge, pre_val));
                 }
             }
             if cont_throws {
@@ -1694,12 +1691,12 @@ fn inline_site(
                     from: cont,
                     kind: EdgeKind::Exceptional,
                 };
-                if !entries.iter().any(|(e, _)| *e == cont_edge) {
-                    entries.push((cont_edge, cont_val));
+                if !entries.iter().any(|entry| entry.edge == cont_edge) {
+                    entries.push(PhiInput::new(cont_edge, cont_val));
                 }
             }
             let mut seen_edges = HashSet::with_capacity(entries.len());
-            entries.retain(|(e, _)| seen_edges.insert(*e));
+            entries.retain(|entry| seen_edges.insert(entry.edge));
         }
     }
     if let Some(func) = module.func_mut(caller) {

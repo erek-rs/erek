@@ -17,8 +17,8 @@ use erek_ir::function::{Inst, Value};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_value};
 use erek_ir::ty::Ty;
 use erek_ir::{
-    BlockId, CallKind, ClassId, Const, ConstView, FuncId, FunctionKind, InstId, LexEnvKind,
-    LitMethodKind, Module, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, Const, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Module,
+    Op, Sym, ValueDef, ValueId,
 };
 
 use crate::generated::arkui_tables::{
@@ -875,8 +875,8 @@ pub(crate) fn scan_arkui_v2(
                     Op::Phi { entries } => {
                         if let Some(r) = inst.result {
                             let mut acc = Vec::new();
-                            for (_, inc) in entries {
-                                if let Some(cs) = val_cls.get(inc) {
+                            for entry in entries {
+                                if let Some(cs) = val_cls.get(&entry.value) {
                                     for &c in cs {
                                         push_site(&mut acc, c);
                                     }
@@ -1069,8 +1069,8 @@ pub(crate) fn scan_arkui_v2(
                             if let Some(r) = inst.result {
                                 let mut agreed: Option<InstId> = None;
                                 let mut ok = true;
-                                for (_, inc) in entries {
-                                    match proto_to_cls.get(inc).copied() {
+                                for entry in entries {
+                                    match proto_to_cls.get(&entry.value).copied() {
                                         Some(c) if agreed.is_none_or(|a| a == c) => {
                                             agreed = Some(c);
                                         }
@@ -2044,50 +2044,23 @@ fn collect_class_instance_methods(
     proto_to_cls: &HashMap<ValueId, InstId>,
 ) -> BTreeMap<Sym, Vec<FuncId>> {
     let mut out: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
-    let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
-        module.inst(cls_site).map(|i| &i.op)
-    else {
+    let Some(cls_inst) = module.inst(cls_site) else {
         return out;
     };
-    if let Some(ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) {
-        let mut idx = 0usize;
-        let mut pair_idx = 0usize;
-        while idx + 1 < items.len() {
-            if let (
-                Some(ConstView::String(nsym)),
-                Some(ConstView::MethodRef {
-                    func: mfid,
-                    kind: lit_kind,
-                }),
-            ) = (
-                module.consts.get(items[idx]),
-                module.consts.get(items[idx + 1]),
-            ) {
-                let is_static = cls.member_attrs.get(pair_idx).is_some_and(|a| a.is_static);
-                let is_gs = cls
-                    .member_attrs
-                    .get(pair_idx)
-                    .map(|a| matches!(a.kind, FunctionKind::Getter | FunctionKind::Setter))
-                    .unwrap_or_else(|| {
-                        matches!(lit_kind, LitMethodKind::Getter | LitMethodKind::Setter)
-                            || matches!(
-                                module.func(mfid).map(|f| f.kind),
-                                Some(FunctionKind::Getter | FunctionKind::Setter)
-                            )
-                    });
-                if !is_static && !is_gs {
-                    let list = out.entry(nsym).or_default();
-                    if !list.contains(&mfid) {
-                        list.push(mfid);
-                    }
-                }
-                pair_idx += 1;
-                idx += 2;
-            } else {
-                idx += 1;
+    if !matches!(cls_inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_)) {
+        return out;
+    }
+    cls_inst.op.for_each_class_method(module, |m| {
+        if let Some(nsym) = m.key_sym
+            && !m.is_static
+            && !m.is_accessor()
+        {
+            let list = out.entry(nsym).or_default();
+            if !list.contains(&m.func) {
+                list.push(m.func);
             }
         }
-    }
+    });
     for fd in &module.functions {
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -3377,17 +3350,12 @@ impl ArkUiV2Scan {
                                     super_map.insert(iid, sups.clone());
                                 }
                             }
-                            if let Some(ConstView::ArrayLiteral(items)) =
-                                module.consts.get(cls.members)
-                            {
-                                for &cid in items {
-                                    if let Some(ConstView::MethodRef { func: mfid, .. }) =
-                                        module.consts.get(cid)
-                                    {
-                                        push_owner(&mut func_owners, mfid, iid);
-                                    }
-                                }
-                            }
+                            inst.op.for_each_class_method(module, |m| {
+                                push_owner(&mut func_owners, m.func, iid);
+                            });
+                            module.consts.visit_method_refs(cls.members, |mfid, _kind| {
+                                push_owner(&mut func_owners, mfid, iid);
+                            });
                         }
                         Op::DefineMethod { object, func, .. }
                         | Op::StoreProp {
@@ -4458,5 +4426,320 @@ mod tests {
             v2.v2_store_connects[&iid_valid_3arg].default_creator_val,
             Some(valid_cl)
         );
+    }
+
+    #[test]
+    fn deep_literal_buffer_ref_and_object_literal_classes_discover_reactive_and_v2_methods() {
+        use erek_ir::consts::{LitMethodKind, ObjectEntry};
+        use erek_ir::op::{MemberAttrs, SuperKey};
+
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        // Class A: `DefineSendableClass` extending `ViewV2` wrapped in 20 `LiteralBufferRef` hops
+        // (> 16 hops) with trailing `nonStaticNum = 3` and sendable layout ref.
+        let (ctor_a, b_ca) = add_fn(
+            &mut m,
+            cid,
+            "DeepSendableView",
+            FunctionKind::Constructor,
+            3,
+        );
+        emit_void(&mut m, b_ca, Op::Return { value: None });
+
+        let (f_appear, b_app) = add_fn(&mut m, cid, "aboutToAppear", FunctionKind::Function, 3);
+        let p_app_this = m.functions[f_appear.index()].params[2];
+        let s_appear = m.sym.intern("aboutToAppear");
+        let (iid_super_inst, v_super_inst) = emit_val(
+            &mut m,
+            b_app,
+            Op::LoadSuper {
+                key: SuperKey::Name(s_appear),
+                this_value: p_app_this,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_app,
+            Op::Call {
+                callee: v_super_inst,
+                this: Some(p_app_this),
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_app, Op::Return { value: None });
+
+        let (f_mon, b_mon) = add_fn(&mut m, cid, "onCountChange", FunctionKind::Function, 4);
+        emit_void(&mut m, b_mon, Op::Return { value: None });
+
+        let (f_get, b_get) = add_fn(&mut m, cid, "computedTitle", FunctionKind::Getter, 3);
+        emit_void(&mut m, b_get, Op::Return { value: None });
+
+        let (f_static, b_st) = add_fn(&mut m, cid, "staticHelper", FunctionKind::Function, 3);
+        let p_st_this = m.functions[f_static.index()].params[2];
+        let (iid_super_static, _) = emit_val(
+            &mut m,
+            b_st,
+            Op::LoadSuper {
+                key: SuperKey::Name(s_appear),
+                this_value: p_st_this,
+            },
+        );
+        emit_void(&mut m, b_st, Op::Return { value: None });
+
+        let s_mon = m.sym.intern("onCountChange");
+        let s_comp_title = m.sym.intern("computedTitle");
+        let s_static_helper = m.sym.intern("staticHelper");
+
+        let c_k_appear = m.consts.push(Const::String(s_appear));
+        let c_m_appear = m.consts.push(Const::MethodRef {
+            func: f_appear,
+            kind: LitMethodKind::Method,
+        });
+        let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
+        let c_aff1 = m.consts.push(Const::MethodAffiliate(1));
+        let c_k_mon = m.consts.push(Const::String(s_mon));
+        let c_m_mon = m.consts.push(Const::MethodRef {
+            func: f_mon,
+            kind: LitMethodKind::Method,
+        });
+        let c_k_get = m.consts.push(Const::String(s_comp_title));
+        let c_m_get = m.consts.push(Const::MethodRef {
+            func: f_get,
+            kind: LitMethodKind::Getter,
+        });
+        let c_k_static = m.consts.push(Const::String(s_static_helper));
+        let c_m_static = m.consts.push(Const::MethodRef {
+            func: f_static,
+            kind: LitMethodKind::Method,
+        });
+        let c_non_static = m.consts.push(Const::Int32(3));
+        let (f_nested_meta, b_nmeta) =
+            add_fn(&mut m, cid, "nestedMetaCb", FunctionKind::Function, 3);
+        emit_void(&mut m, b_nmeta, Op::Return { value: None });
+        let c_m_nested_meta = m.consts.push(Const::MethodRef {
+            func: f_nested_meta,
+            kind: LitMethodKind::Method,
+        });
+        let c_layout_arr = m
+            .consts
+            .push_array(vec![c_k_mon, c_m_nested_meta, c_non_static]);
+        let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout_arr));
+
+        let mut members_a = m.consts.push_array(vec![
+            c_k_appear,
+            c_m_appear,
+            c_aff0,
+            c_k_mon,
+            c_m_mon,
+            c_aff1,
+            c_k_get,
+            c_m_get,
+            c_aff0,
+            c_k_static,
+            c_m_static,
+            c_aff0,
+            c_non_static,
+            c_layout_ref,
+        ]);
+        for _ in 0..20 {
+            members_a = m.consts.push(Const::LiteralBufferRef(members_a));
+        }
+
+        // Class B: `DefineClass` extending `ViewV2` backed by a `LiteralBufferRef` -> `ObjectLiteral`.
+        let (ctor_b, b_cb) = add_fn(&mut m, cid, "ObjLiteralView", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_cb, Op::Return { value: None });
+
+        let (f_disappear, b_dis) =
+            add_fn(&mut m, cid, "aboutToDisappear", FunctionKind::Function, 3);
+        emit_void(&mut m, b_dis, Op::Return { value: None });
+        let (f_set_label, b_set) = add_fn(&mut m, cid, "setLabel", FunctionKind::Setter, 4);
+        emit_void(&mut m, b_set, Op::Return { value: None });
+        let (f_obj_static, b_ost) = add_fn(&mut m, cid, "makeDefault", FunctionKind::Function, 3);
+        emit_void(&mut m, b_ost, Op::Return { value: None });
+
+        let s_disappear = m.sym.intern("aboutToDisappear");
+        let s_label = m.sym.intern("label");
+        let s_make_default = m.sym.intern("makeDefault");
+
+        let c_k_dis = m.consts.push(Const::String(s_disappear));
+        let c_m_dis = m.consts.push(Const::MethodRef {
+            func: f_disappear,
+            kind: LitMethodKind::Method,
+        });
+        let c_k_lbl = m.consts.push(Const::String(s_label));
+        let c_m_lbl = m.consts.push(Const::MethodRef {
+            func: f_set_label,
+            kind: LitMethodKind::Setter,
+        });
+        let c_k_mkd = m.consts.push(Const::String(s_make_default));
+        let c_m_mkd = m.consts.push(Const::MethodRef {
+            func: f_obj_static,
+            kind: LitMethodKind::Method,
+        });
+        let raw_obj = m.consts.push_object([
+            ObjectEntry::new(c_k_dis, c_m_dis),
+            ObjectEntry::new(c_k_lbl, c_m_lbl),
+            ObjectEntry::new(c_k_mkd, c_m_mkd),
+        ]);
+        let members_b = m.consts.push(Const::LiteralBufferRef(raw_obj));
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let s_view = m.sym.intern("ViewV2");
+        let view_base = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_view,
+                default: None,
+            },
+        )
+        .1;
+
+        let (cls_a_site, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineSendableClass(Box::new(DefineClassData {
+                ctor: ctor_a,
+                heritage: Some(view_base),
+                members: members_a,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let (cls_b_site, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_b,
+                heritage: Some(view_base),
+                members: members_b,
+                member_attrs: vec![
+                    MemberAttrs {
+                        is_static: false,
+                        kind: FunctionKind::Function,
+                    },
+                    MemberAttrs {
+                        is_static: false,
+                        kind: FunctionKind::Setter,
+                    },
+                    MemberAttrs {
+                        is_static: true,
+                        kind: FunctionKind::Function,
+                    },
+                ],
+                count: 0,
+            })),
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        // ArkUI V2 `collect_class_instance_methods` across >16 `LiteralBufferRef` hops & `ObjectLiteral`.
+        let inst_a = collect_class_instance_methods(&m, cls_a_site, &HashMap::new());
+        assert_eq!(inst_a.get(&s_appear), Some(&vec![f_appear]));
+        assert_eq!(inst_a.get(&s_mon), Some(&vec![f_mon]));
+        assert!(!inst_a.contains_key(&s_comp_title));
+        assert!(!inst_a.contains_key(&s_static_helper));
+
+        let inst_b = collect_class_instance_methods(&m, cls_b_site, &HashMap::new());
+        assert_eq!(inst_b.get(&s_disappear), Some(&vec![f_disappear]));
+        assert!(!inst_b.contains_key(&s_label));
+        assert!(!inst_b.contains_key(&s_make_default));
+
+        // Reactive index (`reactive/accessors.rs`, `reactive/sdk.rs`, `lifecycle/mod.rs`).
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex = StaticLexEnvIndex::build(&m, &links);
+        let v2 = scan_arkui_v2(&m, &links, &lex);
+        let (_super_map, func_owners) = v2.collect_class_ownership_maps(&m);
+        for f in [ctor_a, f_appear, f_mon, f_get, f_static, f_nested_meta] {
+            assert_eq!(
+                func_owners.get(&f),
+                Some(&vec![cls_a_site]),
+                "20-hop LiteralBufferRef class methods & nested MethodRefs must populate func_owners"
+            );
+        }
+        for f in [ctor_b, f_disappear, f_set_label, f_obj_static] {
+            assert_eq!(
+                func_owners.get(&f),
+                Some(&vec![cls_b_site]),
+                "ObjectLiteral class methods & accessors must populate func_owners"
+            );
+        }
+
+        let reactive = build_ohos_reactive_index(&m, &links);
+
+        for f in [
+            f_appear,
+            f_mon,
+            f_get,
+            f_static,
+            f_disappear,
+            f_set_label,
+            f_obj_static,
+        ] {
+            assert!(reactive.view_related_funcs.contains(&f));
+        }
+        assert!(
+            reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_a_site, s_appear))
+        );
+        assert!(
+            reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_a_site, s_mon))
+        );
+        assert!(
+            reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_a_site, s_comp_title))
+        );
+        assert!(
+            !reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_a_site, s_static_helper))
+        );
+        assert!(
+            reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_b_site, s_disappear))
+        );
+        assert!(
+            reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_b_site, s_label))
+        );
+        assert!(
+            !reactive
+                .own_non_bridge_inst_members
+                .contains(&(cls_b_site, s_make_default))
+        );
+
+        assert!(reactive.class_accessors.iter().any(|acc| {
+            acc.class_site == cls_a_site
+                && !acc.is_static
+                && acc.prop == s_comp_title
+                && acc.getter == Some(f_get)
+                && acc.setter.is_none()
+        }));
+        assert!(reactive.class_accessors.iter().any(|acc| {
+            acc.class_site == cls_b_site
+                && !acc.is_static
+                && acc.prop == s_label
+                && acc.getter.is_none()
+                && acc.setter == Some(f_set_label)
+        }));
+
+        assert!(reactive.sdk_super_method_loads.contains(&iid_super_inst));
+        assert!(!reactive.sdk_super_method_loads.contains(&iid_super_static));
+
+        let comps = crate::lifecycle::discover_components(&m, &links, None);
+        assert_eq!(comps.len(), 2);
+        assert!(comps[0].methods.contains_key("aboutToAppear"));
+        assert!(comps[1].methods.contains_key("aboutToDisappear"));
     }
 }

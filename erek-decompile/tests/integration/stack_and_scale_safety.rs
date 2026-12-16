@@ -17,7 +17,7 @@ use erek_decompile::split::decompile_module_split;
 use erek_decompile::structure::structure_func;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::{CallKind, CmpOp, LexEnvKind, Op, UnOp};
-use erek_ir::{Edge, EdgeKind, Module, ValueId};
+use erek_ir::{Module, PhiInput, ValueId};
 
 fn run_on_256k_stack<F>(name: &str, f: F)
 where
@@ -35,7 +35,7 @@ where
     });
 }
 
-fn wire_phi(m: &mut Module, phi_val: ValueId, entries: Vec<(Edge, ValueId)>) {
+fn wire_phi(m: &mut Module, phi_val: ValueId, entries: Vec<PhiInput>) {
     let erek_ir::ValueDef::Inst(iid) = m.value(phi_val).unwrap().def else {
         panic!("expected instruction-defined phi value");
     };
@@ -312,20 +312,8 @@ fn part1_d1_async_gen_entry_with_exceptional_phi_elides_cleanly() {
         &mut m,
         gen_phi,
         vec![
-            (
-                Edge {
-                    from: b_entry,
-                    kind: EdgeKind::Exceptional,
-                },
-                genobj,
-            ),
-            (
-                Edge {
-                    from: b_body,
-                    kind: EdgeKind::Exceptional,
-                },
-                genobj,
-            ),
+            PhiInput::exceptional(b_entry, genobj),
+            PhiInput::exceptional(b_body, genobj),
         ],
     );
     let rej = emit(
@@ -641,13 +629,7 @@ fn derived_ctor_exceptional_phi_this_param_avoids_premature_tdz() {
     wire_phi(
         &mut m,
         phi_this_catch,
-        vec![(
-            Edge {
-                from: b_try,
-                kind: EdgeKind::Exceptional,
-            },
-            p_this,
-        )],
+        vec![PhiInput::exceptional(b_try, p_this)],
     );
     let caught_sym = m.sym.intern("caught");
     emit_void(
@@ -665,20 +647,8 @@ fn derived_ctor_exceptional_phi_this_param_avoids_premature_tdz() {
         &mut m,
         phi_ret,
         vec![
-            (
-                Edge {
-                    from: b_try,
-                    kind: EdgeKind::Normal,
-                },
-                super_res,
-            ),
-            (
-                Edge {
-                    from: b_catch,
-                    kind: EdgeKind::Normal,
-                },
-                phi_this_catch,
-            ),
+            PhiInput::normal(b_try, super_res),
+            PhiInput::normal(b_catch, phi_this_catch),
         ],
     );
     emit_void(
@@ -891,20 +861,8 @@ fn stage2_while_true_internal_diamond_single_return_exit_emits_post_loop() {
         cont_blk,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: step_done,
-                        kind: EdgeKind::Normal,
-                    },
-                    undef_v,
-                ),
-                (
-                    Edge {
-                        from: step_val,
-                        kind: EdgeKind::Normal,
-                    },
-                    one_v,
-                ),
+                PhiInput::normal(step_done, undef_v),
+                PhiInput::normal(step_val, one_v),
             ],
         },
     );

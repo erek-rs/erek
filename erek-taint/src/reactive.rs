@@ -15,7 +15,7 @@ use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
 use erek_analysis::dataflow::{FuncBitSet, StaticLexEnvIndex};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::query::peel_movs;
-use erek_ir::{CallKind, ClassId, ConstView, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
 /// Scoped class property key `(record_class_id, enclosing_define_class_site, prop_sym)`.
 pub type ScopedPropKey = (ClassId, Option<InstId>, Sym);
@@ -675,38 +675,12 @@ impl ReactiveTaintIndex {
                     func_class_sites[cls.ctor.index()] = Some(def_iid);
                     closure_work.push_back(cls.ctor);
                 }
-                let mut member_cids = vec![cls.members];
-                let mut seen_cids: Vec<erek_ir::ConstId> = Vec::new();
-                while let Some(mcid) = member_cids.pop() {
-                    if seen_cids.contains(&mcid) || seen_cids.len() >= 16 {
-                        continue;
+                inst.op.for_each_class_method(module, |m| {
+                    if m.key_sym.is_some() && m.func.index() < func_class_sites.len() {
+                        func_class_sites[m.func.index()] = Some(def_iid);
+                        closure_work.push_back(m.func);
                     }
-                    seen_cids.push(mcid);
-                    match module.consts.get(mcid) {
-                        Some(ConstView::LiteralBufferRef(inner)) => member_cids.push(inner),
-                        Some(ConstView::ArrayLiteral(items)) => {
-                            let mut idx = 0usize;
-                            while idx + 1 < items.len() {
-                                if let (
-                                    Some(ConstView::String(_)),
-                                    Some(ConstView::MethodRef { func: mfid, .. }),
-                                ) = (
-                                    module.consts.get(items[idx]),
-                                    module.consts.get(items[idx + 1]),
-                                ) {
-                                    if mfid.index() < func_class_sites.len() {
-                                        func_class_sites[mfid.index()] = Some(def_iid);
-                                        closure_work.push_back(mfid);
-                                    }
-                                    idx += 2;
-                                } else {
-                                    idx += 1;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                });
                 if let Some(csite) = reactive_model.class_site_of_ctor(cls.ctor) {
                     for bridge in reactive_model.bridges_of_class(csite) {
                         if bridge.getter.index() < func_class_sites.len() {
@@ -826,8 +800,8 @@ impl ReactiveTaintIndex {
                             Op::Phi { entries } => {
                                 if let Some(r) = inst.result {
                                     let mut acc = Vec::new();
-                                    for (_, inc) in entries {
-                                        if let Some(hs) = val_handles.get(inc) {
+                                    for entry in entries {
+                                        if let Some(hs) = val_handles.get(&entry.value) {
                                             for &s in hs {
                                                 let _ = push_uniq(&mut acc, s);
                                             }

@@ -45,8 +45,8 @@ pub use static_ops::{
     EtsAsyncKind, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp,
 };
 
-use crate::consts::ConstView;
-use crate::function::{Edge, ValueDef};
+use crate::consts::{ConstPool, ConstView, LitMethodKind};
+use crate::function::{Edge, EdgeKind, ValueDef};
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, Sym, ValueId};
 use crate::module::{FunctionKind, Module};
 use crate::ty::{DynPrim, StaticTy, Ty};
@@ -76,8 +76,12 @@ use crate::ty::{DynPrim, StaticTy, Ty};
 ///   `LiteralDataExtractor::DefineFunctionTemplate`).
 ///
 /// Derived at lift from the same literal array [`DefineClassData::members`]
-/// pools — a semantic PROJECTION, never new content: lowering ignores it
-/// and re-emits the raw buffer, so byte fidelity is unaffected.
+/// pools — a semantic PROJECTION, never extra container bytes: ABC raw-buffer
+/// lowering (`erek-abc-ir`) ignores `MemberAttrs` and re-emits the pooled
+/// literal buffer verbatim so byte fidelity is unaffected, whereas semantic
+/// class projections ([`DefineClassData::try_for_each_member`]) and
+/// cross-format lowerers (`erek-hbc-ir`) treat `MemberAttrs` as authoritative
+/// when present.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MemberAttrs {
     /// `true` when the member installs on the class object (static
@@ -102,6 +106,444 @@ pub struct DefineClassData {
     pub member_attrs: Vec<MemberAttrs>,
     /// The class constructor's `.length` operand.
     pub count: u16,
+}
+
+/// Decoded value of a logical `(key, value)` entry in a [`DefineClassData`] member buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClassMemberValue {
+    /// Callable method, getter, setter, generator, or async-generator member.
+    Method {
+        /// Target function in [`Module::functions`].
+        func: FuncId,
+        /// Effective callable kind (`member_attrs[pair_index].kind` when present,
+        /// else derived from `lit_kind` and `module.func(func).kind`).
+        kind: FunctionKind,
+        /// Raw literal tag carried by [`ConstView::MethodRef`].
+        lit_kind: LitMethodKind,
+        /// Optional `.length` affiliate from an immediately-following [`ConstView::MethodAffiliate`].
+        affiliate: Option<u16>,
+    },
+    /// Non-method constant property or accessor placeholder (`ConstId` of the value slot).
+    Value(ConstId),
+}
+
+/// Projected semantic member `(key, value)` of a [`DefineClassData`] buffer across
+/// both Panda `ArrayLiteral` (with `MethodAffiliate`, trailing `nonStaticNum`, and
+/// sendable trailing layout ref) and semantic `ObjectLiteral` representations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClassMember {
+    /// 0-based logical `(key, value)` pair index in the class buffer.
+    pub pair_index: usize,
+    /// Raw key [`ConstId`].
+    pub key: ConstId,
+    /// Resolved symbol when `key` is [`ConstView::String`].
+    pub key_sym: Option<Sym>,
+    /// Decoded method or constant value payload.
+    pub value: ClassMemberValue,
+    /// `true` when installed on the class constructor (`static`), `false` on `.prototype`.
+    pub is_static: bool,
+}
+
+impl ClassMember {
+    /// Project this member as a [`ClassMethodMember`] when [`Self::value`] is
+    /// [`ClassMemberValue::Method`], or `None` for [`ClassMemberValue::Value`].
+    #[must_use]
+    #[inline]
+    pub const fn as_method(&self) -> Option<ClassMethodMember> {
+        match self.value {
+            ClassMemberValue::Method {
+                func,
+                kind,
+                lit_kind,
+                affiliate,
+            } => Some(ClassMethodMember {
+                pair_index: self.pair_index,
+                key: self.key,
+                key_sym: self.key_sym,
+                func,
+                kind,
+                lit_kind,
+                affiliate,
+                is_static: self.is_static,
+            }),
+            ClassMemberValue::Value(_) => None,
+        }
+    }
+}
+
+/// Method-only projection of a [`ClassMember`] whose value is [`ClassMemberValue::Method`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClassMethodMember {
+    /// 0-based logical `(key, value)` pair index in the class buffer (including any
+    /// preceding non-method data pairs so `member_attrs` and `nonStaticNum` stay aligned).
+    pub pair_index: usize,
+    /// Raw key [`ConstId`].
+    pub key: ConstId,
+    /// Resolved symbol when `key` is [`ConstView::String`].
+    pub key_sym: Option<Sym>,
+    /// Target function in [`Module::functions`].
+    pub func: FuncId,
+    /// Effective callable kind.
+    pub kind: FunctionKind,
+    /// Raw literal tag carried by [`ConstView::MethodRef`].
+    pub lit_kind: LitMethodKind,
+    /// Optional `.length` affiliate from an immediately-following [`ConstView::MethodAffiliate`].
+    pub affiliate: Option<u16>,
+    /// `true` when installed on the class constructor (`static`), `false` on `.prototype`.
+    pub is_static: bool,
+}
+
+impl ClassMethodMember {
+    /// `true` when this method member's effective [`Self::kind`] is [`FunctionKind::Getter`].
+    #[must_use]
+    #[inline]
+    pub const fn is_getter(&self) -> bool {
+        matches!(self.kind, FunctionKind::Getter)
+    }
+
+    /// `true` when this method member's effective [`Self::kind`] is [`FunctionKind::Setter`].
+    #[must_use]
+    #[inline]
+    pub const fn is_setter(&self) -> bool {
+        matches!(self.kind, FunctionKind::Setter)
+    }
+
+    /// `true` when this method member is a getter or setter accessor
+    /// ([`FunctionKind::Getter`] or [`FunctionKind::Setter`]).
+    #[must_use]
+    #[inline]
+    pub const fn is_accessor(&self) -> bool {
+        matches!(self.kind, FunctionKind::Getter | FunctionKind::Setter)
+    }
+}
+
+struct RawArrayPair {
+    pair_index: usize,
+    key: ConstId,
+    val: ConstId,
+    method: Option<(FuncId, LitMethodKind, Option<u16>)>,
+}
+
+struct ArrayMemberCursor<'a> {
+    consts: &'a ConstPool,
+    items: &'a [ConstId],
+    idx: usize,
+    pair_index: usize,
+    saw_stray_affiliate: bool,
+    unconsumed_tail: Option<ConstId>,
+}
+
+impl<'a> ArrayMemberCursor<'a> {
+    #[inline]
+    const fn new(consts: &'a ConstPool, items: &'a [ConstId]) -> Self {
+        Self {
+            consts,
+            items,
+            idx: 0,
+            pair_index: 0,
+            saw_stray_affiliate: false,
+            unconsumed_tail: None,
+        }
+    }
+
+    fn next_pair(&mut self) -> Option<RawArrayPair> {
+        while self.idx < self.items.len() {
+            if matches!(
+                self.consts.get(self.items[self.idx]),
+                Some(ConstView::MethodAffiliate(_))
+            ) {
+                self.saw_stray_affiliate = true;
+                self.idx += 1;
+                continue;
+            }
+            if self.idx + 1 >= self.items.len() {
+                self.unconsumed_tail = Some(self.items[self.idx]);
+                self.idx = self.items.len();
+                return None;
+            }
+            let key_cid = self.items[self.idx];
+            let val_cid = self.items[self.idx + 1];
+            if matches!(
+                self.consts.get(val_cid),
+                Some(ConstView::MethodAffiliate(_))
+            ) {
+                self.saw_stray_affiliate = true;
+                self.idx += 2;
+                continue;
+            }
+            let cur_pair_index = self.pair_index;
+            self.pair_index += 1;
+            if let Some(ConstView::MethodRef {
+                func,
+                kind: lit_kind,
+            }) = self.consts.get(val_cid)
+            {
+                let affiliate = match self
+                    .items
+                    .get(self.idx + 2)
+                    .and_then(|&cid| self.consts.get(cid))
+                {
+                    Some(ConstView::MethodAffiliate(aff)) => {
+                        self.idx += 3;
+                        Some(aff)
+                    }
+                    _ => {
+                        self.idx += 2;
+                        None
+                    }
+                };
+                return Some(RawArrayPair {
+                    pair_index: cur_pair_index,
+                    key: key_cid,
+                    val: val_cid,
+                    method: Some((func, lit_kind, affiliate)),
+                });
+            }
+            self.idx += 2;
+            return Some(RawArrayPair {
+                pair_index: cur_pair_index,
+                key: key_cid,
+                val: val_cid,
+                method: None,
+            });
+        }
+        None
+    }
+}
+
+fn decode_non_static_count(view: Option<ConstView<'_>>, pair_count: usize) -> Option<usize> {
+    match view? {
+        ConstView::Int8(v) => {
+            let s = v as i8;
+            (s >= 0).then_some(s as usize).filter(|&c| c <= pair_count)
+        }
+        ConstView::Int32(v) => {
+            let s = v as i32;
+            (s >= 0).then_some(s as usize).filter(|&c| c <= pair_count)
+        }
+        ConstView::Int64(v) => (v >= 0)
+            .then(|| usize::try_from(v).ok())
+            .flatten()
+            .filter(|&c| c <= pair_count),
+        ConstView::UInt64(v) => usize::try_from(v).ok().filter(|&c| c <= pair_count),
+        ConstView::Number(bits) => {
+            let f = f64::from_bits(bits);
+            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (pair_count as f64) {
+                Some(f as usize).filter(|&c| c <= pair_count)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl DefineClassData {
+    #[inline]
+    fn build_class_member(
+        &self,
+        module: &Module,
+        pair_index: usize,
+        key: ConstId,
+        val: ConstId,
+        method: Option<(FuncId, LitMethodKind, Option<u16>)>,
+        trailing_non_static: Option<usize>,
+    ) -> ClassMember {
+        let key_sym = match module.consts.get(key) {
+            Some(ConstView::String(s)) => Some(s),
+            _ => None,
+        };
+        let attr = self.member_attrs.get(pair_index);
+        let is_static = match attr {
+            Some(a) => a.is_static,
+            None => trailing_non_static.is_some_and(|ns| pair_index >= ns),
+        };
+        let value = match method {
+            Some((func, lit_kind, affiliate)) => {
+                let kind = match attr {
+                    Some(a) => a.kind,
+                    None => match lit_kind {
+                        LitMethodKind::Getter => FunctionKind::Getter,
+                        LitMethodKind::Setter => FunctionKind::Setter,
+                        LitMethodKind::GeneratorMethod => FunctionKind::Generator,
+                        LitMethodKind::AsyncGeneratorMethod => FunctionKind::AsyncGenerator,
+                        LitMethodKind::Method => module
+                            .func(func)
+                            .map_or(FunctionKind::Function, |fd| fd.kind),
+                    },
+                };
+                ClassMemberValue::Method {
+                    func,
+                    kind,
+                    lit_kind,
+                    affiliate,
+                }
+            }
+            None => ClassMemberValue::Value(val),
+        };
+        ClassMember {
+            pair_index,
+            key,
+            key_sym,
+            value,
+            is_static,
+        }
+    }
+
+    /// Fallibly project each logical `(key, value)` [`ClassMember`] from [`Self::members`]
+    /// across both Panda `ArrayLiteral` (with `MethodAffiliate`, trailing `nonStaticNum`,
+    /// and sendable trailing field-layout strip when `is_sendable` is `true`) and semantic
+    /// `ObjectLiteral` representations, with zero heap allocation and zero recursion.
+    ///
+    /// # Edge Cases & Malformed-Buffer Fallback
+    ///
+    /// - **Root [`ConstView::LiteralBufferRef`] unwrapping**: follows nested
+    ///   `LiteralBufferRef` indirections iteratively for at most
+    ///   `module.consts.len()` hops; missing/out-of-bounds roots, cyclic
+    ///   `LiteralBufferRef` chains, scalars, and [`ConstView::TypedArrayLiteral`]
+    ///   roots terminate cleanly and emit `0` members (`Ok(())`).
+    /// - **Authoritative [`Self::member_attrs`]**: when `self.member_attrs.get(pair_index)`
+    ///   is present, its `is_static` placement and callable `kind` take precedence.
+    /// - **Malformed tails & stray [`ConstView::MethodAffiliate`] entries**:
+    ///   on `ArrayLiteral` buffers, any stray or repeated `MethodAffiliate` (in a
+    ///   key slot, in a value slot, after a non-method value, or trailing) is
+    ///   skipped without shifting subsequent pair alignment and invalidates
+    ///   trailing `nonStaticNum` count inference (as do negative, non-integral,
+    ///   `NaN`/`Inf`, non-numeric, or `> pair_count` tail constants), causing
+    ///   uncovered pairs without `member_attrs` to fall back to instance placement
+    ///   (`is_static = false`).
+    pub fn try_for_each_member<E, F>(
+        &self,
+        module: &Module,
+        is_sendable: bool,
+        mut f: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(ClassMember) -> Result<(), E>,
+    {
+        let max_hops = module.consts.len();
+        let mut cur = self.members;
+        let mut hops = 0usize;
+        let root_view = loop {
+            match module.consts.get(cur) {
+                Some(ConstView::LiteralBufferRef(inner)) => {
+                    if hops >= max_hops {
+                        return Ok(());
+                    }
+                    cur = inner;
+                    hops += 1;
+                }
+                other => break other,
+            }
+        };
+
+        match root_view {
+            Some(ConstView::ObjectLiteral(entries)) => {
+                for (pair_index, entry) in entries.iter().enumerate() {
+                    let method = match module.consts.get(entry.value) {
+                        Some(ConstView::MethodRef {
+                            func,
+                            kind: lit_kind,
+                        }) => Some((func, lit_kind, None)),
+                        _ => None,
+                    };
+                    f(self.build_class_member(
+                        module,
+                        pair_index,
+                        entry.key,
+                        entry.value,
+                        method,
+                        None,
+                    ))?;
+                }
+                Ok(())
+            }
+            Some(ConstView::ArrayLiteral(raw_items)) => {
+                let items = if is_sendable
+                    && raw_items.last().is_some_and(|&last_cid| {
+                        matches!(
+                            module.consts.get(last_cid),
+                            Some(ConstView::LiteralBufferRef(_) | ConstView::ArrayLiteral(_))
+                        )
+                    }) {
+                    &raw_items[..raw_items.len() - 1]
+                } else {
+                    raw_items
+                };
+
+                let mut pass1 = ArrayMemberCursor::new(&module.consts, items);
+                while pass1.next_pair().is_some() {}
+                let trailing_non_static = if !pass1.saw_stray_affiliate
+                    && let Some(tail_cid) = pass1.unconsumed_tail
+                {
+                    decode_non_static_count(module.consts.get(tail_cid), pass1.pair_index)
+                } else {
+                    None
+                };
+
+                let mut pass2 = ArrayMemberCursor::new(&module.consts, items);
+                while let Some(raw) = pass2.next_pair() {
+                    f(self.build_class_member(
+                        module,
+                        raw.pair_index,
+                        raw.key,
+                        raw.val,
+                        raw.method,
+                        trailing_non_static,
+                    ))?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Visit each projected semantic [`ClassMember`] in [`Self::members`] without heap allocation.
+    #[inline]
+    pub fn for_each_member<F: FnMut(ClassMember)>(
+        &self,
+        module: &Module,
+        is_sendable: bool,
+        mut f: F,
+    ) {
+        let _ = self.try_for_each_member(module, is_sendable, |member| {
+            f(member);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    /// Fallibly visit each callable [`ClassMethodMember`] in [`Self::members`] without heap allocation.
+    #[inline]
+    pub fn try_for_each_method_member<E, F>(
+        &self,
+        module: &Module,
+        is_sendable: bool,
+        mut f: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(ClassMethodMember) -> Result<(), E>,
+    {
+        self.try_for_each_member(module, is_sendable, |member| {
+            if let Some(method) = member.as_method() {
+                f(method)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Visit each callable [`ClassMethodMember`] in [`Self::members`] without heap allocation.
+    #[inline]
+    pub fn for_each_method_member<F: FnMut(ClassMethodMember)>(
+        &self,
+        module: &Module,
+        is_sendable: bool,
+        mut f: F,
+    ) {
+        let _ = self.try_for_each_method_member(module, is_sendable, |method| {
+            f(method);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
 }
 
 /// Dynamic ECMAScript binary arithmetic/bitwise operator kind for
@@ -322,13 +764,93 @@ impl EnvBase {
     }
 }
 
+/// Explicit lexical capture `(name, value)` carried by [`Op::DefineFunc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Capture {
+    /// Captured binding symbol.
+    pub name: Sym,
+    /// Captured SSA value.
+    pub value: ValueId,
+}
+
+impl Capture {
+    /// Construct an explicit lexical [`Capture`] of `(name, value)`.
+    #[must_use]
+    #[inline]
+    pub const fn new(name: Sym, value: ValueId) -> Self {
+        Self { name, value }
+    }
+}
+
+/// Incoming CFG edge and SSA value of an [`Op::Phi`] node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PhiInput {
+    /// Incoming CFG edge (`{ from: BlockId, kind: EdgeKind }`).
+    pub edge: Edge,
+    /// SSA value flowing along `edge`.
+    pub value: ValueId,
+}
+
+impl PhiInput {
+    /// Construct a [`PhiInput`] for an explicit incoming CFG [`Edge`] and SSA [`ValueId`].
+    #[must_use]
+    #[inline]
+    pub const fn new(edge: Edge, value: ValueId) -> Self {
+        Self { edge, value }
+    }
+
+    /// Construct a [`PhiInput`] along an [`EdgeKind::Normal`] edge from `from`.
+    #[must_use]
+    #[inline]
+    pub const fn normal(from: BlockId, value: ValueId) -> Self {
+        Self {
+            edge: Edge {
+                from,
+                kind: EdgeKind::Normal,
+            },
+            value,
+        }
+    }
+
+    /// Construct a [`PhiInput`] along an [`EdgeKind::Exceptional`] edge from `from`.
+    #[must_use]
+    #[inline]
+    pub const fn exceptional(from: BlockId, value: ValueId) -> Self {
+        Self {
+            edge: Edge {
+                from,
+                kind: EdgeKind::Exceptional,
+            },
+            value,
+        }
+    }
+}
+
+/// Single `case` arm of an [`Op::Switch`] (`===` match against `value` jumping to `target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SwitchCase {
+    /// Pooled scalar case constant tested via strict equality (`===`).
+    pub value: ConstId,
+    /// Destination basic block when `discriminant === value`.
+    pub target: BlockId,
+}
+
+impl SwitchCase {
+    /// Construct a [`SwitchCase`] arm matching `value` and branching to `target`.
+    #[must_use]
+    #[inline]
+    pub const fn new(value: ConstId, target: BlockId) -> Self {
+        Self { value, target }
+    }
+}
+
 /// Payload for [`Op::Switch`], boxed so `size_of::<Op>() <= 40` bytes (`#107`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SwitchData {
     /// Switched-on SSA value.
     pub discriminant: ValueId,
-    /// Ordered `(case_constant, target_block)` arms evaluated by strict equality (`===`).
-    pub cases: Vec<(ConstId, BlockId)>,
+    /// Ordered `(value, target)` [`SwitchCase`] arms evaluated by strict equality (`===`).
+    pub cases: Vec<SwitchCase>,
     /// Fallback target block taken when no case matches.
     pub default_dest: BlockId,
 }
@@ -501,6 +1023,19 @@ pub enum CoroutinePayloadKind {
     Suspend,
     /// [`Op::Await`] or [`Op::AwaitUncaught`]: awaited operand payload.
     Await,
+}
+
+/// Structured `(kind, handle, payload)` descriptor returned by [`Op::coroutine_transfer`] (`#100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoroutineTransfer {
+    /// Semantic transfer flavor (`AsyncResolve`, `AsyncReject`, `AsyncGeneratorResolve`,
+    /// `AsyncGeneratorReject`, `Suspend`, or `Await`).
+    pub kind: CoroutinePayloadKind,
+    /// Coroutine or generator state handle (`None` for handle-less [`Op::Await`],
+    /// `Some(funcobj | genobj)` otherwise).
+    pub handle: Option<ValueId>,
+    /// Transferred semantic data payload (never `funcobj`, `genobj`, or `done`).
+    pub payload: ValueId,
 }
 
 /// Structured role-separated view of an async function or async generator
@@ -986,8 +1521,8 @@ pub enum Op {
         body: FuncId,
         /// Enclosing lexical environment (`EnvBase::Current` or explicit SSA value).
         env: EnvBase,
-        /// `(name, value)` captured bindings, explicit.
-        captures: Vec<(Sym, ValueId)>,
+        /// Explicit `(name, value)` captured bindings.
+        captures: Vec<Capture>,
         /// The function's `.length` property value (declared formal parameter
         /// count installed by the runtime).
         length: u16,
@@ -1500,11 +2035,11 @@ pub enum Op {
         /// The return value.
         value: Option<ValueId>,
     },
-    /// SSA phi: one entry per incoming edge (entries reference
-    /// `(Edge, ValueId)`; the value flows from the edge's source block).
+    /// SSA phi: one [`PhiInput`] entry per incoming edge (the value flows from
+    /// the entry's incoming [`Edge`] source block).
     Phi {
-        /// `(incoming edge, value)` pairs.
-        entries: Vec<(Edge, ValueId)>,
+        /// Incoming `(edge, value)` [`PhiInput`] entries.
+        entries: Vec<PhiInput>,
     },
     /// Dead control point.
     Unreachable,
@@ -1681,8 +2216,8 @@ impl Op {
                 if let Some(v) = env.as_value() {
                     f(v)?;
                 }
-                for &(_, v) in captures {
-                    f(v)?;
+                for cap in captures {
+                    f(cap.value)?;
                 }
             }
             DefineClass(d) | DefineSendableClass(d) => {
@@ -1760,8 +2295,8 @@ impl Op {
                 }
             }
             Phi { entries } => {
-                for &(_, v) in entries {
-                    f(v)?;
+                for entry in entries {
+                    f(entry.value)?;
                 }
             }
             StaticUnary { src, .. }
@@ -2007,8 +2542,8 @@ impl Op {
             }
             DefineFunc { env, captures, .. } => {
                 env.for_each_operand_mut(&mut f);
-                for (_, v) in captures {
-                    f(v);
+                for cap in captures {
+                    f(&mut cap.value);
                 }
             }
             DefineClass(d) | DefineSendableClass(d) => {
@@ -2086,8 +2621,8 @@ impl Op {
                 }
             }
             Phi { entries } => {
-                for (_, v) in entries {
-                    f(v);
+                for entry in entries {
+                    f(&mut entry.value);
                 }
             }
             StaticUnary { src, .. }
@@ -2370,8 +2905,8 @@ impl Op {
             DefineClass(d) | DefineSendableClass(d) => f(d.members),
             CreatePrivateNames { names, .. } => f(*names),
             Switch(d) => {
-                for &(cid, _) in &d.cases {
-                    f(cid);
+                for case in &d.cases {
+                    f(case.value);
                 }
             }
             BinaryOp { .. }
@@ -2649,8 +3184,8 @@ impl Op {
                 }
             }
             DefineFunc { captures, .. } => {
-                for &(s, _) in captures {
-                    f(s);
+                for cap in captures {
+                    f(cap.name);
                 }
             }
             LoadSuper { key, .. } | StoreSuper { key, .. } => {
@@ -2787,8 +3322,8 @@ impl Op {
                 f(*false_dest);
             }
             Switch(d) => {
-                for &(_, target) in &d.cases {
-                    f(target);
+                for case in &d.cases {
+                    f(case.target);
                 }
                 f(d.default_dest);
             }
@@ -2933,8 +3468,8 @@ impl Op {
                 f(false_dest);
             }
             Switch(d) => {
-                for (_, target) in &mut d.cases {
-                    f(target);
+                for case in &mut d.cases {
+                    f(&mut case.target);
                 }
                 f(&mut d.default_dest);
             }
@@ -3067,8 +3602,8 @@ impl Op {
     /// targets and [`Op::Phi`] incoming edge sources).
     pub fn for_each_block_id<F: FnMut(BlockId)>(&self, mut f: F) {
         if let Op::Phi { entries } = self {
-            for (edge, _) in entries {
-                f(edge.from);
+            for entry in entries {
+                f(entry.edge.from);
             }
         } else {
             self.for_each_block_target(f);
@@ -3079,8 +3614,8 @@ impl Op {
     /// [`Op::for_each_block_id`] order.
     pub fn for_each_block_id_mut<'a, F: FnMut(&'a mut BlockId)>(&'a mut self, mut f: F) {
         if let Op::Phi { entries } = self {
-            for (edge, _) in entries {
-                f(&mut edge.from);
+            for entry in entries {
+                f(&mut entry.edge.from);
             }
         } else {
             self.for_each_block_target_mut(f);
@@ -3103,8 +3638,8 @@ impl Op {
             DefineClass(d) | DefineSendableClass(d) => f(&mut d.members),
             CreatePrivateNames { names, .. } => f(names),
             Switch(d) => {
-                for (cid, _) in &mut d.cases {
-                    f(cid);
+                for case in &mut d.cases {
+                    f(&mut case.value);
                 }
             }
             BinaryOp { .. }
@@ -3383,8 +3918,8 @@ impl Op {
                 }
             }
             DefineFunc { captures, .. } => {
-                for (s, _) in captures {
-                    f(s);
+                for cap in captures {
+                    f(&mut cap.name);
                 }
             }
             LoadSuper { key, .. } | StoreSuper { key, .. } => {
@@ -4126,7 +4661,7 @@ impl Op {
             Op::LoadConst(cid) => matches!(module.consts.get(*cid), Some(ConstView::Bool(_))),
             Op::Mov { src } => is_val_bool(*src),
             Op::Phi { entries } => {
-                !entries.is_empty() && entries.iter().all(|(_, v)| is_val_bool(*v))
+                !entries.is_empty() && entries.iter().all(|entry| is_val_bool(entry.value))
             }
             _ => false,
         }
@@ -4173,40 +4708,50 @@ impl Op {
         }
     }
 
-    /// Structured `(kind, handle, payload)` descriptor for coroutine/generator
+    /// Structured [`CoroutineTransfer`] descriptor for coroutine/generator
     /// value transfers (`#100`).
     ///
     /// [`Op::Await`] carries `None` for `handle`, whereas [`Op::AwaitUncaught`]
     /// carries `Some(funcobj)`.
     #[must_use]
     #[inline]
-    pub const fn coroutine_transfer(
-        &self,
-    ) -> Option<(CoroutinePayloadKind, Option<ValueId>, ValueId)> {
+    pub const fn coroutine_transfer(&self) -> Option<CoroutineTransfer> {
         match self {
-            Self::AsyncResolve { funcobj, value } => {
-                Some((CoroutinePayloadKind::AsyncResolve, Some(*funcobj), *value))
-            }
-            Self::AsyncReject { funcobj, value } => {
-                Some((CoroutinePayloadKind::AsyncReject, Some(*funcobj), *value))
-            }
-            Self::AsyncGeneratorResolve { genobj, value, .. } => Some((
-                CoroutinePayloadKind::AsyncGeneratorResolve,
-                Some(*genobj),
-                *value,
-            )),
-            Self::AsyncGeneratorReject { genobj, value } => Some((
-                CoroutinePayloadKind::AsyncGeneratorReject,
-                Some(*genobj),
-                *value,
-            )),
-            Self::SuspendGenerator { genobj, value } => {
-                Some((CoroutinePayloadKind::Suspend, Some(*genobj), *value))
-            }
-            Self::Await { value } => Some((CoroutinePayloadKind::Await, None, *value)),
-            Self::AwaitUncaught { funcobj, value } => {
-                Some((CoroutinePayloadKind::Await, Some(*funcobj), *value))
-            }
+            Self::AsyncResolve { funcobj, value } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::AsyncResolve,
+                handle: Some(*funcobj),
+                payload: *value,
+            }),
+            Self::AsyncReject { funcobj, value } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::AsyncReject,
+                handle: Some(*funcobj),
+                payload: *value,
+            }),
+            Self::AsyncGeneratorResolve { genobj, value, .. } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::AsyncGeneratorResolve,
+                handle: Some(*genobj),
+                payload: *value,
+            }),
+            Self::AsyncGeneratorReject { genobj, value } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::AsyncGeneratorReject,
+                handle: Some(*genobj),
+                payload: *value,
+            }),
+            Self::SuspendGenerator { genobj, value } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::Suspend,
+                handle: Some(*genobj),
+                payload: *value,
+            }),
+            Self::Await { value } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::Await,
+                handle: None,
+                payload: *value,
+            }),
+            Self::AwaitUncaught { funcobj, value } => Some(CoroutineTransfer {
+                kind: CoroutinePayloadKind::Await,
+                handle: Some(*funcobj),
+                payload: *value,
+            }),
             _ => None,
         }
     }
@@ -4275,6 +4820,58 @@ impl Op {
             self,
             Self::AsyncReject { .. } | Self::AsyncGeneratorReject { .. }
         )
+    }
+
+    /// Fallibly visit each projected semantic [`ClassMember`] of an [`Op::DefineClass`]
+    /// (`is_sendable = false`) or [`Op::DefineSendableClass`] (`is_sendable = true`)
+    /// without heap allocation, returning `Ok(())` on all other ops.
+    #[inline]
+    pub fn try_for_each_class_member<E, F>(&self, module: &Module, f: F) -> Result<(), E>
+    where
+        F: FnMut(ClassMember) -> Result<(), E>,
+    {
+        match self {
+            Self::DefineClass(d) => d.try_for_each_member(module, false, f),
+            Self::DefineSendableClass(d) => d.try_for_each_member(module, true, f),
+            _ => Ok(()),
+        }
+    }
+
+    /// Visit each projected semantic [`ClassMember`] of an [`Op::DefineClass`] or
+    /// [`Op::DefineSendableClass`] without heap allocation (no-op on all other ops).
+    #[inline]
+    pub fn for_each_class_member<F: FnMut(ClassMember)>(&self, module: &Module, f: F) {
+        match self {
+            Self::DefineClass(d) => d.for_each_member(module, false, f),
+            Self::DefineSendableClass(d) => d.for_each_member(module, true, f),
+            _ => {}
+        }
+    }
+
+    /// Fallibly visit each callable [`ClassMethodMember`] of an [`Op::DefineClass`]
+    /// (`is_sendable = false`) or [`Op::DefineSendableClass`] (`is_sendable = true`)
+    /// without heap allocation, returning `Ok(())` on all other ops.
+    #[inline]
+    pub fn try_for_each_class_method<E, F>(&self, module: &Module, f: F) -> Result<(), E>
+    where
+        F: FnMut(ClassMethodMember) -> Result<(), E>,
+    {
+        match self {
+            Self::DefineClass(d) => d.try_for_each_method_member(module, false, f),
+            Self::DefineSendableClass(d) => d.try_for_each_method_member(module, true, f),
+            _ => Ok(()),
+        }
+    }
+
+    /// Visit each callable [`ClassMethodMember`] of an [`Op::DefineClass`] or
+    /// [`Op::DefineSendableClass`] without heap allocation (no-op on all other ops).
+    #[inline]
+    pub fn for_each_class_method<F: FnMut(ClassMethodMember)>(&self, module: &Module, f: F) {
+        match self {
+            Self::DefineClass(d) => d.for_each_method_member(module, false, f),
+            Self::DefineSendableClass(d) => d.for_each_method_member(module, true, f),
+            _ => {}
+        }
     }
 }
 

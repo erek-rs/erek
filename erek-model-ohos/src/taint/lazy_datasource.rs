@@ -49,8 +49,8 @@ pub(super) fn has_closure_arg_at(
                         return true;
                     }
                     Some(Op::Phi { entries }) => {
-                        for (_, inc) in entries {
-                            stack.push(*inc);
+                        for entry in entries {
+                            stack.push(entry.value);
                         }
                     }
                     _ => {}

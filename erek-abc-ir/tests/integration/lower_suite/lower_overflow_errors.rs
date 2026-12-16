@@ -361,13 +361,7 @@ fn copy_temp_past_temp_reg_base_is_a_hard_error() {
         // A phi whose result IS parameter p0 (hand-rewritten below): the
         // incoming value is uncolored, so a copy is recorded on the edge.
         let (phi_iid, _) = b.emit(Op::Phi {
-            entries: vec![(
-                erek_ir::Edge {
-                    from: entry,
-                    kind: erek_ir::EdgeKind::Normal,
-                },
-                ValueId::new(2_000_001),
-            )],
+            entries: vec![erek_ir::PhiInput::normal(entry, ValueId::new(2_000_001))],
         });
         phi = phi_iid;
         b.emit_void(Op::Return {

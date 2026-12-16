@@ -3512,8 +3512,8 @@ pub(crate) fn collect_static_hoisted_decls(
                         && let Some(pinst) = module.inst(piid)
                         && let Op::Phi { entries } = &pinst.op
                     {
-                        for (_, in_vid) in entries {
-                            let cv = crate::recover::chase_mov(module, *in_vid);
+                        for entry in entries {
+                            let cv = crate::recover::chase_mov(module, entry.value);
                             if cv == vid {
                                 continue;
                             }

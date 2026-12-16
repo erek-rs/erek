@@ -348,7 +348,7 @@ fn deprecated_defineclasswithbuffer_entity_offsets_and_lexenv_read() {
         let Op::Phi { entries } = &m.insts[iid.index()].op else {
             return false;
         };
-        let vals: Vec<Const> = entries.iter().map(|(_, v)| const_of(&m, *v)).collect();
+        let vals: Vec<Const> = entries.iter().map(|e| const_of(&m, e.value)).collect();
         vals.contains(&Const::number(1.0)) && vals.contains(&Const::number(2.0))
     });
     assert!(

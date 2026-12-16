@@ -4,7 +4,7 @@
 
 use erek_ir::ssa_build::IrArenas;
 use erek_ir::{
-    CallKind, CmpOp, Const, Edge, EdgeKind, FunctionData, InstId, Loc, Op, Sym, UnOp, ValueId,
+    CallKind, CmpOp, Const, FunctionData, InstId, Loc, Op, PhiInput, Sym, UnOp, ValueId,
 };
 
 use crate::lift::backend::{HbcLiftBackend, WellKnownSyms};
@@ -146,20 +146,8 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
         join_proto_blk,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: use_given_blk,
-                        kind: EdgeKind::Normal,
-                    },
-                    proto,
-                ),
-                (
-                    Edge {
-                        from: load_fb_proto_blk,
-                        kind: EdgeKind::Normal,
-                    },
-                    fb_proto,
-                ),
+                PhiInput::normal(use_given_blk, proto),
+                PhiInput::normal(load_fb_proto_blk, fb_proto),
             ],
         },
         loc,
@@ -205,13 +193,7 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
         backend.arenas_mut(),
         marker_dst,
         cont_blk,
-        vec![(
-            Edge {
-                from: call_create_blk,
-                kind: EdgeKind::Normal,
-            },
-            created,
-        )],
+        vec![PhiInput::normal(call_create_blk, created)],
     );
     backend.arenas_mut().blocks_mut()[cont_blk.index()]
         .insts
@@ -326,20 +308,8 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
         marker_dst,
         cont_blk,
         vec![
-            (
-                Edge {
-                    from: pick_c_blk,
-                    kind: EdgeKind::Normal,
-                },
-                constructed,
-            ),
-            (
-                Edge {
-                    from: pick_t_blk,
-                    kind: EdgeKind::Normal,
-                },
-                this_obj,
-            ),
+            PhiInput::normal(pick_c_blk, constructed),
+            PhiInput::normal(pick_t_blk, this_obj),
         ],
     );
     backend.arenas_mut().blocks_mut()[cont_blk.index()]
@@ -442,20 +412,8 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
         marker_dst,
         cont_blk,
         vec![
-            (
-                Edge {
-                    from: glob_blk,
-                    kind: EdgeKind::Normal,
-                },
-                glob_val,
-            ),
-            (
-                Edge {
-                    from: call_obj_blk,
-                    kind: EdgeKind::Normal,
-                },
-                boxed_val,
-            ),
+            PhiInput::normal(glob_blk, glob_val),
+            PhiInput::normal(call_obj_blk, boxed_val),
         ],
     );
     backend.arenas_mut().blocks_mut()[cont_blk.index()]
@@ -541,20 +499,8 @@ pub(super) fn expand_get_method<B: HbcLiftBackend>(
         marker_dst,
         cont_blk,
         vec![
-            (
-                Edge {
-                    from: nullish_blk,
-                    kind: EdgeKind::Normal,
-                },
-                undef_v,
-            ),
-            (
-                Edge {
-                    from: present_blk,
-                    kind: EdgeKind::Normal,
-                },
-                m_val,
-            ),
+            PhiInput::normal(nullish_blk, undef_v),
+            PhiInput::normal(present_blk, m_val),
         ],
     );
     backend.arenas_mut().blocks_mut()[cont_blk.index()]
@@ -829,20 +775,8 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
         marker_dst,
         cont_blk,
         vec![
-            (
-                Edge {
-                    from: match_blk,
-                    kind: EdgeKind::Normal,
-                },
-                match_val,
-            ),
-            (
-                Edge {
-                    from: miss_blk,
-                    kind: EdgeKind::Normal,
-                },
-                miss_val,
-            ),
+            PhiInput::normal(match_blk, match_val),
+            PhiInput::normal(miss_blk, miss_val),
         ],
     );
     backend.arenas_mut().blocks_mut()[cont_blk.index()]

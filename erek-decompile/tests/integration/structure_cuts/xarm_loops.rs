@@ -142,14 +142,14 @@ fn clean_while_exit_phi_after_loop() {
         exit,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b0,
                         kind: EdgeKind::Normal,
                     },
                     x0,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: hdr,
                         kind: EdgeKind::Normal,
@@ -215,14 +215,14 @@ fn clean_do_while_exit_phi_after_loop() {
         exit,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b0,
                         kind: EdgeKind::Normal,
                     },
                     x0,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: latch,
                         kind: EdgeKind::Normal,
@@ -295,14 +295,14 @@ fn do_while_exit_phi_bypass_hazard() {
         exit,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: latch,
                         kind: EdgeKind::Normal,
                     },
                     x1,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: brk,
                         kind: EdgeKind::Normal,
@@ -2530,20 +2530,8 @@ fn nested_if_cross_arm_rejoins_outer_if_join_via_labeled_break() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b_access,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    loaded,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_else,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    undef_val,
-                ),
+                erek_ir::PhiInput::normal(b_access, loaded),
+                erek_ir::PhiInput::normal(b_else, undef_val),
             ],
         },
     );

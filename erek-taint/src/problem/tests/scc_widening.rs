@@ -176,7 +176,10 @@ fn phi2(
         m,
         bid,
         Op::Phi {
-            entries: vec![(e1, v1), (e2, v2)],
+            entries: vec![
+                erek_ir::PhiInput::new(e1, v1),
+                erek_ir::PhiInput::new(e2, v2),
+            ],
         },
         true,
     )

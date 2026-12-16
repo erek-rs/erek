@@ -1147,7 +1147,8 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     }
                 }
                 Op::Switch(d) => {
-                    for &(cid, _) in &d.cases {
+                    for case in &d.cases {
+                        let cid = case.value;
                         if let Some(c) = module.consts.get(cid)
                             && !c.is_loadable_scalar()
                         {
@@ -1334,19 +1335,20 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 ));
             }
             let mut seen = HashSet::with_capacity(entries.len());
-            for (edge, _) in entries {
-                if !seen_edges.contains(edge) {
+            for entry in entries {
+                let edge = entry.edge;
+                if !seen_edges.contains(&edge) {
                     report.errors.push(err(
                         Some(bb),
                         Some(inst_id),
-                        VerifyErrorKind::PhiForeignEdge { edge: *edge },
+                        VerifyErrorKind::PhiForeignEdge { edge },
                     ));
                 }
-                if !seen.insert(*edge) {
+                if !seen.insert(edge) {
                     report.errors.push(err(
                         Some(bb),
                         Some(inst_id),
-                        VerifyErrorKind::PhiDuplicateEdge { edge: *edge },
+                        VerifyErrorKind::PhiDuplicateEdge { edge },
                     ));
                 }
             }
@@ -1470,8 +1472,8 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 };
                 let distinct: HashSet<ValueId> = entries
                     .iter()
-                    .filter(|(edge, _)| edge.kind == EdgeKind::Exceptional)
-                    .map(|(_, v)| *v)
+                    .filter(|entry| entry.edge.kind == EdgeKind::Exceptional)
+                    .map(|entry| entry.value)
                     .collect();
                 if distinct.len() > 1 {
                     report.warnings.push(VerifyWarning {
@@ -1526,7 +1528,9 @@ fn verify_dominance(
             };
 
             if let Op::Phi { entries } = &inst.op {
-                for (edge, val) in entries {
+                for entry in entries {
+                    let edge = &entry.edge;
+                    let val = &entry.value;
                     let Some(v) = module.value(*val) else {
                         continue;
                     };

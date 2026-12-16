@@ -286,8 +286,8 @@ impl StaticLexEnvIndex {
                         }
                         Op::Phi { entries } => {
                             if let Some(res) = inst.result {
-                                for (_, incoming) in entries {
-                                    if let Some(outs) = copy_edges.get_mut(incoming.index()) {
+                                for entry in entries {
+                                    if let Some(outs) = copy_edges.get_mut(entry.value.index()) {
                                         outs.push(res);
                                     }
                                 }
@@ -594,8 +594,9 @@ impl StaticLexEnvIndex {
                                                 .or_default()
                                                 .join_into(&StaticEnvChain::unknown());
                                         } else {
-                                            for (_, inc) in entries {
-                                                let inc_chain = lookup_val_env(&val_env, *inc);
+                                            for entry in entries {
+                                                let inc_chain =
+                                                    lookup_val_env(&val_env, entry.value);
                                                 val_changed |= val_env
                                                     .entry(res)
                                                     .or_default()

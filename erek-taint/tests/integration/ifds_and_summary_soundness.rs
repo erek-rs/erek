@@ -14,8 +14,8 @@ use erek_analysis::dataflow::ifds::IfdsProblem;
 use erek_ir::consts::Const;
 use erek_ir::module::{ClassData, EsModule, ExportDecl, ImportDecl, Modifiers, ModuleRequest};
 use erek_ir::{
-    BlockId, CallKind, ClassId, CmpOp, DefineClassData, Edge, EdgeKind, FuncId, FunctionKind,
-    InstId, LitMethodKind, MemberAttrs, Module, ModuleVarKind, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, CmpOp, DefineClassData, FuncId, FunctionKind, InstId,
+    LitMethodKind, MemberAttrs, Module, ModuleVarKind, Op, Sym, ValueDef, ValueId,
 };
 use erek_taint::{
     Oracle, PreparedModule, SinkSpec, SourceSpec, SummaryRegistry, TaintConfig, TaintProblem,
@@ -2046,20 +2046,8 @@ fn async_caught_promise_reject_rethrow_and_incomplete_coro_pairing_preserve_tain
             b_i_join,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_i_left,
-                            kind: EdgeKind::Normal,
-                        },
-                        g1,
-                    ),
-                    (
-                        Edge {
-                            from: b_i_right,
-                            kind: EdgeKind::Normal,
-                        },
-                        g2,
-                    ),
+                    erek_ir::PhiInput::normal(b_i_left, g1),
+                    erek_ir::PhiInput::normal(b_i_right, g2),
                 ],
             },
         );
@@ -2378,20 +2366,8 @@ fn for_loop_non_numeric_string_seed_induction_phi_hits_named_prop_sink() {
         b_head,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    init_i,
-                ),
-                (
-                    Edge {
-                        from: b_body,
-                        kind: EdgeKind::Normal,
-                    },
-                    i_next_placeholder,
-                ),
+                erek_ir::PhiInput::normal(b_entry, init_i),
+                erek_ir::PhiInput::normal(b_body, i_next_placeholder),
             ],
         },
     );
@@ -2433,7 +2409,7 @@ fn for_loop_non_numeric_string_seed_induction_phi_hits_named_prop_sink() {
         _ => unreachable!(),
     };
     if let Op::Phi { entries } = &mut m.inst_mut(phi_iid).unwrap().op {
-        entries[1].1 = i_next;
+        entries[1].value = i_next;
     }
     emit_void(&mut m, b_body, Op::Branch { dest: b_head });
     emit_void(&mut m, b_exit, Op::Return { value: None });

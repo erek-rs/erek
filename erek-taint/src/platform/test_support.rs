@@ -14,8 +14,7 @@ use erek_analysis::lifecycle::{
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::query::peel_movs;
 use erek_ir::{
-    CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LitMethodKind, Module, Op, Sym,
-    ValueDef, ValueId,
+    CallKind, ClassId, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use super::{
@@ -149,40 +148,16 @@ fn resolve_test_base_kind(
 
 fn collect_define_class_methods(
     module: &Module,
-    cls: &erek_ir::DefineClassData,
+    op: &Op,
 ) -> Vec<(String, FuncId, bool, FunctionKind)> {
     let mut out = Vec::new();
-    let Some(ConstView::ArrayLiteral(items)) = module.consts.get(cls.members) else {
-        return out;
-    };
-    let mut pair_idx = 0usize;
-    let mut idx = 0usize;
-    while idx + 1 < items.len() {
-        if let (Some(ConstView::String(nsym)), Some(ConstView::MethodRef { func, kind })) = (
-            module.consts.get(items[idx]),
-            module.consts.get(items[idx + 1]),
-        ) {
-            let is_static = cls.member_attrs.get(pair_idx).is_some_and(|a| a.is_static);
-            let fkind = cls
-                .member_attrs
-                .get(pair_idx)
-                .map(|a| a.kind)
-                .unwrap_or_else(|| match kind {
-                    LitMethodKind::Getter => FunctionKind::Getter,
-                    LitMethodKind::Setter => FunctionKind::Setter,
-                    _ => module
-                        .func(func)
-                        .map_or(FunctionKind::Function, |fd| fd.kind),
-                });
-            if let Some(mname) = module.sym.resolve(nsym) {
-                out.push((mname.to_owned(), func, is_static, fkind));
-            }
-            pair_idx += 1;
-            idx += 2;
-        } else {
-            idx += 1;
+    op.for_each_class_method(module, |m| {
+        if let Some(nsym) = m.key_sym
+            && let Some(mname) = module.sym.resolve(nsym)
+        {
+            out.push((mname.to_owned(), m.func, m.is_static, m.kind));
         }
-    }
+    });
     out
 }
 
@@ -360,16 +335,17 @@ impl AnalysisPlatform for TestHostModel {
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
-                    let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
-                        module.inst(iid).map(|i| &i.op)
-                    else {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let (Op::DefineClass(cls) | Op::DefineSendableClass(cls)) = &inst.op else {
                         continue;
                     };
                     let Some(kind) = resolve_test_base_kind(module, links, owner_cid, cls.heritage)
                     else {
                         continue;
                     };
-                    let methods = collect_define_class_methods(module, cls);
+                    let methods = collect_define_class_methods(module, &inst.op);
                     match kind {
                         TestBaseKind::HostAbility => {
                             has_ability = true;
@@ -490,8 +466,11 @@ impl AnalysisPlatform for TestHostModel {
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
-                    match module.inst(iid).map(|i| &i.op) {
-                        Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) => {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             rm.ctor_to_class_site.insert(cls.ctor, iid);
                             match resolve_test_base_kind(module, links, owner_cid, cls.heritage) {
                                 Some(TestBaseKind::BaseView) => {
@@ -499,7 +478,8 @@ impl AnalysisPlatform for TestHostModel {
                                     if rm.view_related_funcs.insert(cls.ctor) {
                                         work.push_back(cls.ctor);
                                     }
-                                    for (_, mfid, _, _) in collect_define_class_methods(module, cls)
+                                    for (_, mfid, _, _) in
+                                        collect_define_class_methods(module, &inst.op)
                                     {
                                         if rm.view_related_funcs.insert(mfid) {
                                             work.push_back(mfid);
@@ -512,7 +492,7 @@ impl AnalysisPlatform for TestHostModel {
                                 None => {}
                             }
                         }
-                        Some(Op::Call { callee, args, .. }) if args.len() == 1 => {
+                        Op::Call { callee, args, .. } if args.len() == 1 => {
                             if let Some(ValueDef::Inst(liid)) =
                                 module.value(peel_movs(module, *callee)).map(|v| v.def)
                                 && let Some(Op::LoadProp { object, name }) =
