@@ -1,5 +1,5 @@
 //! Rung 0 — allocation-site-keyed heap facts, strong/weak updates, and the
-//! [`AliasOracle`] trait seam (`design/analysis.md`, `design/ir.md`).
+//! [`AliasOracle`] trait seam.
 //!
 //! ## The rung-0 model
 //!
@@ -20,7 +20,7 @@
 //! separate backward alias-injection solver at heap writes. Rung 1
 //! ([`super::alias`]) and Rung 2 ([`super::pta`]) refine those site sets
 //! *without changing the key shape* — climbing the precision ladder only
-//! makes [`AllocSiteSet`]s sharper, never re-keys facts (`design/analysis.md`).
+//! makes [`AllocSiteSet`]s sharper, never re-keys facts.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -488,9 +488,9 @@ impl AllocSiteSet {
     }
 }
 
-/// The rung-0 heap fact key: `(AllocSiteSet, FieldChain)`
-/// (`design/analysis.md` — this shape is stable across the whole
-/// precision ladder; climbing only refines the site set).
+/// The rung-0 heap fact key: `(AllocSiteSet, FieldChain)` (this shape is
+/// stable across the whole precision ladder; climbing only refines the site
+/// set).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HeapRef {
     /// The objects (by allocation site) this reference may denote.
@@ -526,7 +526,7 @@ pub struct SiteInfo {
 
 impl SiteInfo {
     /// Whether the value is provably a single site with no phi in between
-    /// — the local SSA precision condition (`design/analysis.md`).
+    /// — the local SSA precision condition.
     pub fn is_single_precise(&self) -> bool {
         self.sites.len() == 1 && !self.has_phi && !self.has_unknown
     }
@@ -609,8 +609,8 @@ impl SingletonSiteClassifier {
     /// # Note
     ///
     /// Constructs an internal [`ModuleLinkTable`] with
-    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
-    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Custom-specifier
+    /// bundle callers should build a linkage table via
     /// [`ModuleLinkTable::build_with_policy`] and call [`Self::build_with_links`].
     #[must_use]
     pub fn build(module: &Module, callgraph: &CallGraph) -> Self {
@@ -781,8 +781,8 @@ impl SingletonSiteClassifier {
     /// # Note
     ///
     /// Constructs an internal [`ModuleLinkTable`] with
-    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
-    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Custom-specifier
+    /// bundle callers should build a linkage table via
     /// [`ModuleLinkTable::build_with_policy`] and call [`CallGraph::build_with_links`]
     /// + [`Self::build_with_links`].
     #[must_use]
@@ -1536,17 +1536,16 @@ pub fn value_has_local_phi(module: &Module, val: ValueId) -> bool {
     matches!(module.inst(iid).map(|i| &i.op), Some(Op::Phi { .. }))
 }
 
-/// Policy marker seam for heap aliasing across the precision ladder
-/// (`design/analysis.md`), generalized over the client's fact type `F` so
-/// `erek-analysis` never depends on `erek-taint`.
+/// Policy marker seam for heap aliasing across the precision ladder,
+/// generalized over the client's fact type `F` so `erek-analysis` never depends
+/// on `erek-taint`.
 ///
 /// Downstream clients key facts directly by [`AllocSiteSet`] and invoke the
 /// inherent oracle queries (`resolve`, `site_info_at`, `lex_env_at`).
 pub trait AliasOracle<F> {}
 
-/// The rung-0 oracle: local SSA def-chain answers only (`design/analysis.md`).
-/// Cheap, total, and conservative; every undecidable case degrades to
-/// `Unknown`/weak.
+/// The rung-0 oracle: local SSA def-chain answers only. Cheap, total, and
+/// conservative; every undecidable case degrades to `Unknown`/weak.
 pub struct Rung0AliasOracle<'m> {
     module: &'m Module,
     memo: std::cell::RefCell<HashMap<ValueId, SiteInfo>>,

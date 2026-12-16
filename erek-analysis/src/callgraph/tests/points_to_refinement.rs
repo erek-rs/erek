@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Higher-order callback dispatch (`design/analysis.md`):
+/// Higher-order callback dispatch:
 /// `register(cb) { cb(); }` — the inner call's param callee is
 /// unknown to the base trace; the `points_to` refinement bridges it to
 /// the caller's closure body, and the refined graph's caller index
@@ -314,7 +314,11 @@ fn super_call_with_load_function_resolves_base_ctor_and_never_self_recurses() {
     }
     assert!(pta_cg.callers_of(standalone).is_empty());
 
-    let (_, tables, stats) = pta_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = pta_out.into_parts();
     let r2 = Rung2AliasOracle::new(&m, tables, stats);
     let owned_ans = r2.query(read_owned, sub_super_call);
     assert!(!owned_ans.has_unknown, "{owned_ans:?}");
@@ -328,7 +332,11 @@ fn super_call_with_load_function_resolves_base_ctor_and_never_self_recurses() {
         &PtaConfig::default(),
         Some(&[main_fn]),
     );
-    let (_, s_tables, s_stats) = sliced_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: s_tables,
+        stats: s_stats,
+    } = sliced_out.into_parts();
     let s_r2 = Rung2AliasOracle::new(&m, s_tables, s_stats);
     let tag_ans = s_r2.query(read_tag, sub_super_call);
     assert!(!tag_ans.has_unknown, "{tag_ans:?}");

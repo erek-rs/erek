@@ -235,9 +235,9 @@ fn prototype_precedence_direct_name_wins() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = builtin_config();
-    config.extra_summaries.push((
-        "a.pop".to_owned(),
-        Some(1),
+    config.extra_summaries.push(erek_taint::SummaryRule::exact(
+        "a.pop",
+        1,
         Summary::new("user override: param → return").flow(Endpoint::Param(0), Endpoint::Return),
     ));
     let report = erek_taint::run_taint(&m, &config);
@@ -820,9 +820,9 @@ fn gap_exclusive_callback_summary_still_enters() {
 
     // (1) Without `clears`: `exclusive` enters the callback and preserves both `p` and `ext`.
     let config = erek_taint::TaintConfig {
-        extra_summaries: vec![(
-            "collect".to_owned(),
-            Some(3),
+        extra_summaries: vec![erek_taint::SummaryRule::exact(
+            "collect",
+            3,
             erek_taint::Summary::new("exclusive gap test: arg0 → cb formal 0")
                 .exclusive()
                 .callback(1)
@@ -855,9 +855,9 @@ fn gap_exclusive_callback_summary_still_enters() {
 
     // (2) With explicit `.clear(Endpoint::Param(2))`: `Local(ext).[k]` is cleared.
     let cleared_config = erek_taint::TaintConfig {
-        extra_summaries: vec![(
-            "collect".to_owned(),
-            Some(3),
+        extra_summaries: vec![erek_taint::SummaryRule::exact(
+            "collect",
+            3,
             erek_taint::Summary::new("exclusive gap test with explicit clear")
                 .exclusive()
                 .clear(Endpoint::Param(2))
@@ -1102,9 +1102,8 @@ fn gap_mini_gap_tag_binds_first_formal_on_direct_call() {
     emit_void(&mut m, join, Op::Return { value: None });
 
     let config = erek_taint::TaintConfig {
-        extra_summaries: vec![(
-            "Array.prototype.tagit".to_owned(),
-            None,
+        extra_summaries: vec![erek_taint::SummaryRule::any(
+            "Array.prototype.tagit",
             erek_taint::Summary::new("mini-gap only: tags the callback value").callback(0),
         )],
         ..builtin_config()

@@ -215,7 +215,11 @@ fn no_slot_model_binds_this_to_every_param() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let ans = oracle.query(p0, InstId::new(0));
     assert!(
@@ -325,7 +329,11 @@ fn unknown_base_store_and_param_callee() {
 
     let out = run(&m);
     assert!(out.stats().call_sites_partial >= 1, "the param callee");
-    let (_, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let ans = oracle.query(r, InstId::new(0));
     assert!(ans.has_unknown, "the unknown-callee result: {ans:?}");
@@ -433,7 +441,11 @@ fn dyn_read_rearmed_by_late_bucket() {
     emit_void(&mut m, join, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let ld_sites = oracle.query(ld, InstId::new(0)).sites;
     let w_sites = oracle.query(w, InstId::new(0)).sites;
@@ -505,7 +517,11 @@ fn dangling_block_and_inst_ids_are_skipped() {
     m.block_mut(entry).unwrap().insts.push(InstId::new(9999));
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     assert_eq!(oracle.query(o, InstId::new(0)).sites.len(), 1);
 }
@@ -654,7 +670,11 @@ fn env_joins_pops_and_dead_capture_points() {
     link(&mut m, bb, ba);
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     // (a) The join's level-0 entry is one-sided → unknown.
     let ans = oracle.lex_env_at(get_join, 0);
@@ -752,7 +772,11 @@ fn phi_of_two_closures_same_body_resolves_once() {
     let out = run(&m);
     let edge = out.graph().edge_at(call).expect("edge");
     assert_eq!(edge.targets, CallTargets::Resolved(vec![body]));
-    let (_, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     // The oracle's module accessor (the rung-2 resolve seam; under
     // --release the trivial getter inlines into callers).

@@ -868,7 +868,7 @@ fn await_import_paf_ui_widget_and_hole_checked_static_calls_preserve_const_strin
     // `AppStorage.get('paf_windowStage')` and `AppStorage.get('unrelated_storage_key')`
     // stay completely isolated from each other!
     let base_cg = ohos_cg(&m);
-    let (_, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
             .into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);

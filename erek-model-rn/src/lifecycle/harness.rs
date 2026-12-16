@@ -1,5 +1,6 @@
 //! Steady-state `while (*)` React Native lifecycle [`EntryPlan`] planning and
-//! harness synthesis (`ADR-26` §3, `#110`).
+//! synthetic entry-harness construction across root components, navigation
+//! screens, bridge modules, event listeners, and `WebView` message handlers.
 
 use std::collections::BTreeSet;
 
@@ -13,10 +14,7 @@ use erek_ir::id::FuncId;
 use erek_ir::module::{FuncRole, Module, ModuleRecordKind};
 use erek_ir::op::Op;
 
-use super::{
-    RN_BRIDGE_PAYLOAD_GLOBAL, RN_COND_GLOBAL, RN_DEEP_LINK_GLOBAL, RN_HARNESS_FUNC,
-    RN_INITIAL_PROPS_GLOBAL, RnEntryKind, discover_rn_entries, module_has_device_emitter_emit,
-};
+use super::{RnEntryKind, RnSymbols, discover_rn_entries, module_has_device_emitter_emit};
 
 const REACT_CLASS_CREATE: &[&str] = &[
     "componentWillMount",
@@ -52,8 +50,8 @@ pub fn plan_rn_entry_model(
             RnEntryKind::AppComponent { is_class: true }
             | RnEntryKind::NavigationScreen { is_class: true } => {
                 let prop_global = match entry.kind {
-                    RnEntryKind::NavigationScreen { .. } => RN_DEEP_LINK_GLOBAL,
-                    _ => RN_INITIAL_PROPS_GLOBAL,
+                    RnEntryKind::NavigationScreen { .. } => RnSymbols::DEEP_LINK_GLOBAL,
+                    _ => RnSymbols::INITIAL_PROPS_GLOBAL,
                 };
                 let mut creation_calls = Vec::new();
                 if let Some(prov_fid) = entry.provider_func
@@ -120,8 +118,8 @@ pub fn plan_rn_entry_model(
             RnEntryKind::AppComponent { is_class: false }
             | RnEntryKind::NavigationScreen { is_class: false } => {
                 let prop_global = match entry.kind {
-                    RnEntryKind::NavigationScreen { .. } => RN_DEEP_LINK_GLOBAL,
-                    _ => RN_INITIAL_PROPS_GLOBAL,
+                    RnEntryKind::NavigationScreen { .. } => RnSymbols::DEEP_LINK_GLOBAL,
+                    _ => RnSymbols::INITIAL_PROPS_GLOBAL,
                 };
                 let mut creation_calls = Vec::new();
                 if let Some(prov_fid) = entry.provider_func
@@ -151,7 +149,9 @@ pub fn plan_rn_entry_model(
                     for &mfid in fids {
                         steady_calls.push(LifecycleHookCall {
                             func: mfid,
-                            args: vec![LifecycleArgSpec::GlobalLoad(RN_BRIDGE_PAYLOAD_GLOBAL)],
+                            args: vec![LifecycleArgSpec::GlobalLoad(
+                                RnSymbols::BRIDGE_PAYLOAD_GLOBAL,
+                            )],
                         });
                     }
                 }
@@ -176,7 +176,7 @@ pub fn plan_rn_entry_model(
                     creation_calls: Vec::new(),
                     steady_calls: vec![LifecycleHookCall {
                         func: entry.primary_func,
-                        args: vec![LifecycleArgSpec::GlobalLoad(RN_DEEP_LINK_GLOBAL)],
+                        args: vec![LifecycleArgSpec::GlobalLoad(RnSymbols::DEEP_LINK_GLOBAL)],
                     }],
                     teardown_calls: Vec::new(),
                 });
@@ -185,7 +185,7 @@ pub fn plan_rn_entry_model(
                 let arg = if is_device_emitter && has_js_device_emit {
                     LifecycleArgSpec::Undefined
                 } else {
-                    LifecycleArgSpec::GlobalLoad(RN_BRIDGE_PAYLOAD_GLOBAL)
+                    LifecycleArgSpec::GlobalLoad(RnSymbols::BRIDGE_PAYLOAD_GLOBAL)
                 };
                 components.push(LifecycleComponentSpec {
                     class_id: entry.class_id,
@@ -223,7 +223,9 @@ pub fn plan_rn_entry_model(
                     creation_calls: Vec::new(),
                     steady_calls: vec![LifecycleHookCall {
                         func: entry.primary_func,
-                        args: vec![LifecycleArgSpec::GlobalLoad(RN_BRIDGE_PAYLOAD_GLOBAL)],
+                        args: vec![LifecycleArgSpec::GlobalLoad(
+                            RnSymbols::BRIDGE_PAYLOAD_GLOBAL,
+                        )],
                     }],
                     teardown_calls: Vec::new(),
                 });
@@ -233,8 +235,8 @@ pub fn plan_rn_entry_model(
 
     EntryPlan {
         config: LifecycleHarnessConfig {
-            harness_func_name: RN_HARNESS_FUNC,
-            cond_global: RN_COND_GLOBAL,
+            harness_func_name: RnSymbols::HARNESS_FUNC,
+            cond_global: RnSymbols::COND_GLOBAL,
         },
         init_funcs,
         shared_preamble: Vec::new(),
@@ -244,9 +246,10 @@ pub fn plan_rn_entry_model(
     }
 }
 
-/// Plan and append the React Native lifecycle harness onto `module` in-place
-/// when `module` contains either multiple initializers or at least one discovered
-/// React Native component, bridge module, or listener (`ADR-26` §3).
+/// Plan and append the React Native steady-state `while (*)` lifecycle harness
+/// onto `module` in-place when `module` contains either multiple initializers or
+/// at least one discovered React Native component, navigation screen, bridge
+/// module, event listener, or `WebView` message handler.
 pub fn synthesize_rn_harness(
     module: &mut Module,
     links: &ModuleLinkTable,

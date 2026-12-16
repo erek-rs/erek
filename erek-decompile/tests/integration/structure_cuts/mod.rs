@@ -14,10 +14,10 @@
 
 use crate::common;
 use erek_decompile::emit::{EmitOptions, decompile_module};
-use erek_decompile::expr::{Expr, Lit};
 use erek_decompile::recover::{Stmt, recover_func};
 use erek_decompile::structure::{Leaf, SNode, Structured, is_terminal_node, negate};
 use erek_decompile::structure_func;
+use erek_decompile::sugar::{Expr, Lit};
 use erek_ir::function::{Catch, TryRegion};
 use erek_ir::op::{CmpOp, UnOp};
 use erek_ir::{BlockId, Edge, EdgeKind, FuncId, Module, Op, ValueId};

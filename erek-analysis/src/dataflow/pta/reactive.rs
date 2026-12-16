@@ -8,9 +8,12 @@ use std::collections::BTreeSet;
 use erek_ir::query::peel_closure_func;
 use erek_ir::{CallKind, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
-use crate::callgraph::reactive::{DataSourceMethodKind, ViewRenderCall, WrapperMethodOp};
+use crate::callgraph::reactive::{
+    DataSourceMethodKind, LifecycleMethod, ViewRenderCall, WrapperMethodOp,
+};
 use crate::callgraph::{DYNAMIC_CONTEXT_CHANNEL_SYM, ReactiveAccessorBridge, ReactiveWrapperKind};
 use crate::dataflow::callable::const_string_sym;
+use crate::dataflow::const_strings::AccessorPair;
 use crate::dataflow::heap::peel_movs;
 use crate::frame::frame_slots_of;
 
@@ -91,7 +94,7 @@ fn is_object_proto_builtin_sym(module: &erek_ir::Module, sym: Sym) -> bool {
         .is_some_and(crate::builtins::is_object_proto_builtin_prop)
 }
 
-type ResolvedClassInstProp = Result<ReactiveAccessorBridge, (Option<FuncId>, Option<FuncId>)>;
+type ResolvedClassInstProp = Result<ReactiveAccessorBridge, AccessorPair>;
 
 impl<'m> Pta<'m> {
     /// Seed `DefineClass` and static/prototype `DefineGetterSetterByValue`
@@ -246,7 +249,7 @@ impl<'m> Pta<'m> {
         let Some(cls_sites) = self.ctor_class_sites.get(&ctor).cloned() else {
             return;
         };
-        let mut hooks: Vec<(FuncId, bool)> = Vec::new();
+        let mut hooks: Vec<LifecycleMethod> = Vec::new();
         for cs in cls_sites {
             for item in self.reactive.view_lifecycle_methods_of(cs) {
                 if !hooks.contains(&item) {
@@ -272,7 +275,11 @@ impl<'m> Pta<'m> {
             .copied()
             .unwrap_or(false);
 
-        for (mfid, takes_params) in hooks {
+        for LifecycleMethod {
+            func: mfid,
+            takes_params_obj: takes_params,
+        } in hooks
+        {
             let Some(mfd) = self.module.func(mfid) else {
                 continue;
             };
@@ -398,7 +405,7 @@ impl<'m> Pta<'m> {
         &self,
         loc: ObjLoc,
         prop: Sym,
-    ) -> Option<(Option<FuncId>, Option<FuncId>)> {
+    ) -> Option<AccessorPair> {
         let ObjLoc::Site(cls_site, _) = loc else {
             return None;
         };
@@ -494,7 +501,9 @@ impl<'m> Pta<'m> {
                                 bridges.push(b.backing_prop);
                             }
                         }
-                        Some(Err((Some(gf), _))) => {
+                        Some(Err(AccessorPair {
+                            getter: Some(gf), ..
+                        })) => {
                             getters.insert(gf);
                         }
                         _ => {}
@@ -556,7 +565,9 @@ impl<'m> Pta<'m> {
                             backing_props.push(bridge.backing_prop);
                         }
                     }
-                    Some(Err((Some(gfid), _))) => {
+                    Some(Err(AccessorPair {
+                        getter: Some(gfid), ..
+                    })) => {
                         getters.insert(gfid);
                     }
                     _ => {}
@@ -574,7 +585,9 @@ impl<'m> Pta<'m> {
             return;
         }
         if self.accessor_props.contains(&prop)
-            && let Some((Some(gfid), _)) = self.static_accessor_for_class_loc(loc, prop)
+            && let Some(AccessorPair {
+                getter: Some(gfid), ..
+            }) = self.static_accessor_for_class_loc(loc, prop)
         {
             self.wire_implicit_getter_deferred(load_id, gfid, o, result);
         }
@@ -619,7 +632,7 @@ impl<'m> Pta<'m> {
                             backing_props.push(bridge.backing_prop);
                         }
                     }
-                    Some(Err((getter, setter))) => {
+                    Some(Err(AccessorPair { getter, setter })) => {
                         if let Some(sfid) = setter {
                             setters.insert(sfid);
                         }
@@ -644,7 +657,8 @@ impl<'m> Pta<'m> {
             return all_governed;
         }
         if self.accessor_props.contains(&prop)
-            && let Some((getter, setter)) = self.static_accessor_for_class_loc(loc, prop)
+            && let Some(AccessorPair { getter, setter }) =
+                self.static_accessor_for_class_loc(loc, prop)
         {
             if let Some(sfid) = setter {
                 self.wire_implicit_setter_deferred(store_id, sfid, o, value);

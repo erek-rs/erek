@@ -62,6 +62,7 @@
 //! Miss counters are first-class ([`RegistryStats`]): the named-miss log
 //! tracks unresolved builtin candidates for summary expansion.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -344,6 +345,88 @@ impl Summary {
     }
 }
 
+/// Argument-count matching policy for a [`SummaryRule`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArityMatch {
+    /// Variadic rule matching any call-site argument count when no [`Self::Exact`]
+    /// rule is registered at the same precedence tier.
+    #[default]
+    Any,
+    /// Exact argument-count rule matching only call sites with `argc` explicit arguments.
+    Exact(usize),
+}
+
+impl ArityMatch {
+    /// Convert an `Option<usize>` arity key (`None` → [`Self::Any`],
+    /// `Some(n)` → [`Self::Exact`]`(n)`).
+    #[must_use]
+    #[inline]
+    pub const fn from_option(arity: Option<usize>) -> Self {
+        match arity {
+            None => Self::Any,
+            Some(n) => Self::Exact(n),
+        }
+    }
+
+    /// Convert to an `Option<usize>` arity key (`None` for [`Self::Any`],
+    /// `Some(n)` for [`Self::Exact`]`(n)`).
+    #[must_use]
+    #[inline]
+    pub const fn to_option(self) -> Option<usize> {
+        match self {
+            Self::Any => None,
+            Self::Exact(n) => Some(n),
+        }
+    }
+
+    /// Return `true` when this arity selector accepts `argc` explicit arguments.
+    #[must_use]
+    #[inline]
+    pub const fn matches(self, argc: usize) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(n) => n == argc,
+        }
+    }
+}
+
+/// Declarative summary registration record pairing a canonical callable name and
+/// [`ArityMatch`] with its taint [`Summary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryRule {
+    /// Canonical callable or prototype-qualified name (e.g. `"Object.assign"`
+    /// or `"Array.prototype.map"`).
+    pub name: Cow<'static, str>,
+    /// Argument-count selector (`Any` or `Exact(argc)`).
+    pub arity: ArityMatch,
+    /// Taint propagation, clear, and callback-gap specification.
+    pub summary: Summary,
+}
+
+impl SummaryRule {
+    /// Construct a [`SummaryRule`] with an explicit [`ArityMatch`].
+    #[must_use]
+    pub fn new(name: impl Into<Cow<'static, str>>, arity: ArityMatch, summary: Summary) -> Self {
+        Self {
+            name: name.into(),
+            arity,
+            summary,
+        }
+    }
+
+    /// Construct a variadic ([`ArityMatch::Any`]) [`SummaryRule`].
+    #[must_use]
+    pub fn any(name: impl Into<Cow<'static, str>>, summary: Summary) -> Self {
+        Self::new(name, ArityMatch::Any, summary)
+    }
+
+    /// Construct an exact-arity ([`ArityMatch::Exact`]) [`SummaryRule`].
+    #[must_use]
+    pub fn exact(name: impl Into<Cow<'static, str>>, argc: usize, summary: Summary) -> Self {
+        Self::new(name, ArityMatch::Exact(argc), summary)
+    }
+}
+
 /// Registry miss/hit counters.
 #[derive(Clone, Debug, Default)]
 pub struct RegistryStats {
@@ -419,19 +502,19 @@ impl SummaryRegistry {
     pub fn with_platform(platform: Option<Arc<dyn TaintPlatformModel>>) -> Self {
         let mut r = Self::new();
         if let Some(model) = platform.as_deref() {
-            for (name, arity, summary) in model.framework_summaries() {
-                r.register_framework(name, arity, summary);
+            for rule in model.framework_summaries() {
+                r.register_framework_rule(rule);
             }
         }
         r.platform = platform;
         r
     }
 
-    /// The registry preloaded with the top-20 corpus builtins.
+    /// The registry preloaded with standard ECMAScript and static-stdlib builtins.
     pub fn with_builtins() -> Self {
         let mut r = Self::new();
-        for (name, arity, summary) in builtin_summaries() {
-            r.register_builtin(name, arity, summary);
+        for rule in builtin_summaries() {
+            r.register_builtin_rule(rule);
         }
         r
     }
@@ -444,19 +527,28 @@ impl SummaryRegistry {
     pub fn with_builtins_and_platform(platform: Option<Arc<dyn TaintPlatformModel>>) -> Self {
         let mut r = Self::with_builtins();
         if let Some(model) = platform.as_deref() {
-            for (name, arity, summary) in model.framework_summaries() {
-                r.register_framework(name, arity, summary);
+            for rule in model.framework_summaries() {
+                r.register_framework_rule(rule);
             }
         }
         r.platform = platform;
         r
     }
 
-    fn register_builtin(&mut self, name: &str, arity: Option<usize>, summary: Summary) {
-        self.register(name, arity, summary);
-        if let Some(&sym) = self.by_name.get(name) {
+    fn register_builtin_rule(&mut self, rule: SummaryRule) {
+        let arity = rule.arity.to_option();
+        self.register(&rule.name, arity, rule.summary);
+        if let Some(&sym) = self.by_name.get(rule.name.as_ref()) {
             self.builtin_keys.insert((sym, arity));
         }
+    }
+
+    /// Register a framework/SDK [`SummaryRule`] supplied by a [`crate::platform::TaintPlatformModel`].
+    ///
+    /// Framework summaries take precedence over core ECMAScript builtins while yielding
+    /// to concrete internal function bodies and user [`Self::register_rule`] / [`Self::register`] overrides.
+    pub fn register_framework_rule(&mut self, rule: SummaryRule) {
+        self.register_framework(&rule.name, rule.arity.to_option(), rule.summary);
     }
 
     /// Register a framework/SDK summary supplied by a [`crate::platform::TaintPlatformModel`].
@@ -474,6 +566,15 @@ impl SummaryRegistry {
         if let Some(&sym) = self.by_name.get(name) {
             self.framework_keys.insert((sym, arity));
         }
+    }
+
+    /// Register a user [`SummaryRule`].
+    ///
+    /// User registrations override platform framework summaries and preloaded builtins
+    /// at `(rule.name, rule.arity)` and therefore take precedence over resolved function
+    /// bodies when `exclusive`.
+    pub fn register_rule(&mut self, rule: SummaryRule) {
+        self.register(&rule.name, rule.arity.to_option(), rule.summary);
     }
 
     /// Register a summary under `(name, arity)` (`None` = variadic).
@@ -748,21 +849,33 @@ pub enum FallbackStep {
 /// global builtins (`String.prototype.replace`, `RegExp.prototype.test`,
 /// `String.prototype.split`, `Array.prototype.join`, `parseInt`,
 /// `Number.parseInt`, and `Promise` async propagation).
-pub fn builtin_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
-    let mut out = Vec::with_capacity(640);
+pub fn builtin_summaries() -> Vec<SummaryRule> {
+    let mut rules = Vec::with_capacity(640);
+    let mut out = BuiltinSummaryAcc(&mut rules);
     push_core_and_object_builtins(&mut out);
     push_collection_and_typed_array_builtins(&mut out);
     push_array_builtins(&mut out);
     push_string_and_regexp_builtins(&mut out);
     push_async_and_global_builtins(&mut out);
     push_static_stdlib_builtins(&mut out);
-    out
+    rules
 }
 
-type BuiltinSummarySpec = (&'static str, Option<usize>, Summary);
+struct BuiltinSummaryAcc<'a>(&'a mut Vec<SummaryRule>);
+
+impl BuiltinSummaryAcc<'_> {
+    #[inline]
+    fn push(&mut self, (name, arity, summary): (&'static str, Option<usize>, Summary)) {
+        self.0.push(SummaryRule::new(
+            Cow::Borrowed(name),
+            ArityMatch::from_option(arity),
+            summary,
+        ));
+    }
+}
 
 #[inline(never)]
-fn push_core_and_object_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_core_and_object_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
     // ── Corpus-evidenced (frequency in the doc string) ───────────
     // print (3795): the corpus' dominant call; a SINK in the smoke
@@ -924,7 +1037,7 @@ fn push_core_and_object_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_collection_and_typed_array_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_collection_and_typed_array_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
     // Array.isArray: pure test; fresh boolean.
     out.push((
@@ -1006,7 +1119,7 @@ fn push_collection_and_typed_array_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_array_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_array_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
     // ── Prototype-family builtins (matched through the ───────────
     // receiver-type path, prototype.rs — NEVER through direct name
@@ -1123,7 +1236,7 @@ fn push_array_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_string_and_regexp_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_string_and_regexp_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
     // ── String / RegExp builtins ─────────────────────────────────
     out.push((
@@ -1167,7 +1280,7 @@ fn push_string_and_regexp_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_async_and_global_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_async_and_global_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
     // ── Global parse* & Promise async propagation ────────────────
     out.push((
@@ -1224,7 +1337,7 @@ fn push_async_and_global_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_static_stdlib_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_static_stdlib_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
     // ── Static runtime stdlib types (`std.core.*` / `escompat.*`) ──
     for prefix in ["std.core.StringBuilder", "StringBuilder"] {
@@ -1383,7 +1496,7 @@ fn push_static_stdlib_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 
 #[inline(never)]
 fn push_prefixed_interop_group(
-    out: &mut Vec<BuiltinSummarySpec>,
+    out: &mut BuiltinSummaryAcc<'_>,
     keys: &[&'static str],
     summary: Summary,
 ) {
@@ -1396,14 +1509,14 @@ fn push_prefixed_interop_group(
 }
 
 #[inline(never)]
-fn push_static_interop_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_static_interop_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     push_static_esvalue_builtins(out);
     push_static_jsruntime_builtins(out);
     push_static_dyn_fn_and_transfer_builtins(out);
 }
 
 #[inline(never)]
-fn push_static_esvalue_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_static_esvalue_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
 
     macro_rules! push_esvalue {
@@ -1522,7 +1635,7 @@ fn push_static_esvalue_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_static_jsruntime_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_static_jsruntime_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
 
     macro_rules! push_jsruntime {
@@ -1689,7 +1802,7 @@ fn push_static_jsruntime_builtins(out: &mut Vec<BuiltinSummarySpec>) {
 }
 
 #[inline(never)]
-fn push_static_dyn_fn_and_transfer_builtins(out: &mut Vec<BuiltinSummarySpec>) {
+fn push_static_dyn_fn_and_transfer_builtins(out: &mut BuiltinSummaryAcc<'_>) {
     use Endpoint::*;
 
     macro_rules! push_dyn_fn {
@@ -1923,8 +2036,8 @@ mod tests {
         impl AnalysisPlatform for ZeroAllocPlatform {}
 
         impl TaintPlatformModel for ZeroAllocPlatform {
-            fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
-                vec![("Sdk.legacy", Some(1), self.legacy_fw.clone())]
+            fn framework_summaries(&self) -> Vec<SummaryRule> {
+                vec![SummaryRule::exact("Sdk.legacy", 1, self.legacy_fw.clone())]
             }
 
             fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {

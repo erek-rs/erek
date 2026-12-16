@@ -209,7 +209,7 @@ pub(in crate::folds) fn with_break(mut body: Vec<SNode>) -> Vec<SNode> {
     body
 }
 
-// ── d-P8: the finally fold (design/decompile.md §4.2 item 5) ───────
+// ── d-P8: the finally fold ──────────────────────────────────────────
 //
 // es2abc has no `finally` marker: it duplicates the finally body onto
 // every exit path of the protected construct and registers an

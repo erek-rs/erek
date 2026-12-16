@@ -1,5 +1,5 @@
 //! Engine-neutral [`CompositePlatform`], [`CompositeNameRules`], and
-//! [`TaintConfig`] composition helpers (`ADR-27`, `#125`).
+//! [`TaintConfig`] multi-model composition helpers (`#125`).
 //!
 //! Combines any ordered list of orthogonal [`TaintPlatformModel`]s (such as a
 //! host VM model and a guest VM model linked via `erek_analysis::bridge`) with
@@ -34,7 +34,7 @@ use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_movs_and
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::gap::resolve_callback_funcs;
 use crate::reactive::{DeclareWatchInfo, ReactiveTaintIndex, channel_sym_or_any};
-use crate::summary::Summary;
+use crate::summary::{ArityMatch, Summary, SummaryRule};
 
 use super::{
     CallbackPayloadSlot, JsBridgeRegistrationSpec, PlatformNameRules, ReactiveTaintBuildCtx,
@@ -248,7 +248,8 @@ impl PlatformNameRules for CompositeNameRules {
 }
 
 /// Framework-neutral [`TaintPlatformModel`] dynamically composing an ordered
-/// sequence of child [`TaintPlatformModel`]s (`ADR-27`, `#125`).
+/// sequence of child [`TaintPlatformModel`]s with disjoint [`ChannelRegistry`]
+/// domain allocation (`#125`).
 #[derive(Clone, Debug)]
 pub struct CompositePlatform {
     models: Box<[Arc<dyn TaintPlatformModel>]>,
@@ -613,13 +614,13 @@ impl TaintPlatformModel for CompositePlatform {
         acc
     }
 
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
+    fn framework_summaries(&self) -> Vec<SummaryRule> {
         let mut out = Vec::new();
-        let mut seen: HashSet<(&'static str, Option<usize>)> = HashSet::new();
+        let mut seen: HashSet<(Cow<'static, str>, ArityMatch)> = HashSet::new();
         for m in &self.models {
-            for (name, arity, summary) in m.framework_summaries() {
-                if seen.insert((name, arity)) {
-                    out.push((name, arity, summary));
+            for rule in m.framework_summaries() {
+                if seen.insert((rule.name.clone(), rule.arity)) {
+                    out.push(rule);
                 }
             }
         }
@@ -862,15 +863,14 @@ pub fn apply_taint_config(dst: &mut TaintConfig, src: &TaintConfig) {
         }
     }
 
-    let mut seen_summaries: HashSet<(String, Option<usize>)> = dst
+    let mut seen_summaries: HashSet<(Cow<'static, str>, ArityMatch)> = dst
         .extra_summaries
         .iter()
-        .map(|(n, a, _)| (n.clone(), *a))
+        .map(|r| (r.name.clone(), r.arity))
         .collect();
-    for (name, arity, summary) in &src.extra_summaries {
-        if seen_summaries.insert((name.clone(), *arity)) {
-            dst.extra_summaries
-                .push((name.clone(), *arity, summary.clone()));
+    for rule in &src.extra_summaries {
+        if seen_summaries.insert((rule.name.clone(), rule.arity)) {
+            dst.extra_summaries.push(rule.clone());
         }
     }
 }
@@ -1411,10 +1411,14 @@ mod tests {
         let cg = erek_analysis::callgraph::CallGraph::build_with_links(&module, &links);
         let r0 = Oracle::Rung0(Rung0AliasOracle::new(&module));
         let r1 = Oracle::rung1(Rung1AliasOracle::with_links(&module, &cg, &links, None));
-        let (_r2_cg, pta_tables, pta_stats) =
+        let pta_parts =
             analyze_with_links_and_roots(&module, &links, &cg, &PtaConfig::default(), None)
                 .into_parts();
-        let r2 = Oracle::rung2(Rung2AliasOracle::new(&module, pta_tables, pta_stats));
+        let r2 = Oracle::rung2(Rung2AliasOracle::new(
+            &module,
+            pta_parts.tables,
+            pta_parts.stats,
+        ));
         for oracle in [&r0, &r1, &r2] {
             assert_eq!(
                 resolve_callback_funcs(&module, oracle, direct_cb, listen_cb_iid),

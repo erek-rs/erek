@@ -1,5 +1,5 @@
 //! Engine-neutral steady-state `while (*)` component lifecycle harness
-//! synthesis (`ADR-26` §3, `D3`).
+//! synthesis from declarative [`EntryPlan`] descriptors.
 //!
 //! Synthesizes a single callerless [`FuncRole::SyntheticHarness`] entry function
 //! in-place on [`Module`] from a declarative [`EntryPlan`]:

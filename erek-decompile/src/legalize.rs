@@ -1,4 +1,4 @@
-//! The identifier legalizer (design/decompile.md §4.1): every emitted
+//! The identifier legalizer: every emitted
 //! identifier passes through here so that Stage-C output *parses* — the
 //! d-P4 recompile gate depends on it.
 //!
@@ -180,7 +180,7 @@ pub fn unmangle_es2abc_name(raw: &str) -> Option<&str> {
 /// Sanitize `raw` into a valid, non-reserved identifier shape (rule 1+2,
 /// WITHOUT collision handling): invalid characters become `_`, an empty
 /// result becomes `"_"`, a reserved word or non-writable global
-/// ([`is_nonwritable_global`], rule 2b) gets a trailing `_`.
+/// (`is_nonwritable_global`, rule 2b) gets a trailing `_`.
 pub fn sanitize(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 1);
     for (i, c) in raw.chars().enumerate() {

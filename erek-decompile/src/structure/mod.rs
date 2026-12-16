@@ -1,4 +1,4 @@
-//! Stage B — control-flow structuring (design/decompile.md §4.2):
+//! Stage B — control-flow structuring:
 //! d-P1's region tree ([`self::regions::structure_regions`]) + Stage A's
 //! per-block statements ([`crate::recover::RecoveredFunc`]) → a structured
 //! JavaScript statement tree ([`SNode`]).
@@ -24,12 +24,12 @@
 //!   preceding siblings lands at the arm's start, plus a `A$k: { … }`
 //!   wrapper so mid-arm exits become `break A$k` (see
 //!   `Ctx::emit_alternates_wrapped`).
-//! - `Irreducible` → the state-variable dispatch escape hatch of
-//!   design §4.2.4, with an honesty comment (expected count on the
+//! - `Irreducible` → the state-variable dispatch escape hatch,
+//!   with an honesty comment (expected count on the
 //!   es2abc corpus: zero — the d-P1 gate proved it — but the path
 //!   exists and is tested by crafted input).
 //!
-//! ## Phi placement rule (out-of-SSA, design §4.1)
+//! ## Phi placement rule (out-of-SSA)
 //!
 //! Stage A appends each phi's incoming-value assignment at the END of
 //! the predecessor block's statement list. Structuring places them by
@@ -52,7 +52,7 @@
 //!   other `break` exits that bypass them, an honesty comment is added
 //!   ([`StructStats::exit_phi_after_loop`] counts the placements).
 //!
-//! ## try/catch projection (design §4.2.5 + d-P1's [`self::regions::TryPlan`])
+//! ## try/catch projection (`d-P1`'s [`self::regions::TryPlan`])
 //!
 //! Protected sets are laminar (d-P1 asserts it). Each block maps to its
 //! innermost plan; each region node is `Uniform(plan)` or `Mixed`:
@@ -110,6 +110,15 @@ use self::regions::{
 
 /// Structure one function (region tree + Stage-A statements → [`SNode`]s).
 pub fn structure_func(module: &Module, rf: &RecoveredFunc) -> Structured {
+    Ctx::new(module, rf).build().0
+}
+
+/// Structure one function and return the exact emitted block sequence for
+/// [`crate::anchor::FuncProvenance`] linearization (`#148`).
+pub(crate) fn structure_func_with_order(
+    module: &Module,
+    rf: &RecoveredFunc,
+) -> (Structured, Vec<BlockId>) {
     Ctx::new(module, rf).build()
 }
 
@@ -147,6 +156,38 @@ pub(in crate::structure) struct SwitchArmPlan {
     pub(in crate::structure) is_default: bool,
     pub(in crate::structure) phi: Vec<Stmt>,
     pub(in crate::structure) arm_r: Option<RegionId>,
+}
+
+/// Canonical sorted block set forming one shared-join level in continuation
+/// de-absorption (`#148`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(in crate::structure) struct JoinSet {
+    pub(in crate::structure) blocks: BTreeSet<BlockId>,
+}
+
+impl JoinSet {
+    pub(in crate::structure) fn new(blocks: BTreeSet<BlockId>) -> Self {
+        Self { blocks }
+    }
+
+    pub(in crate::structure) fn contains(&self, block: &BlockId) -> bool {
+        self.blocks.contains(block)
+    }
+
+    pub(in crate::structure) fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub(in crate::structure) fn iter(&self) -> std::collections::btree_set::Iter<'_, BlockId> {
+        self.blocks.iter()
+    }
+}
+
+/// Structured region tree and ride-along `TryPlan`s resolved for a [`JoinSet`] (`#148`).
+#[derive(Clone)]
+pub(in crate::structure) struct JoinResolution {
+    pub(in crate::structure) tree: RegionTree,
+    pub(in crate::structure) plans: Vec<Plan>,
 }
 
 pub(in crate::structure) struct Ctx<'m> {
@@ -203,11 +244,11 @@ pub(in crate::structure) struct Ctx<'m> {
     pub(in crate::structure) uniq_plans: HashMap<BlockId, Vec<Plan>>,
     /// Whether de-absorption analysis populated unique handler subgraphs.
     pub(in crate::structure) has_deabsorb: bool,
-    /// Join block set -> its structured tree (None = failed; memoized).
-    pub(in crate::structure) join_memo: HashMap<BTreeSet<BlockId>, Option<(RegionTree, Vec<Plan>)>>,
+    /// Join block set -> its structured resolution (`None` = failed; memoized).
+    pub(in crate::structure) join_memo: HashMap<JoinSet, Option<JoinResolution>>,
     /// Join sets currently being emitted by enclosing de-absorbed
     /// towers (nested towers must not re-emit them).
-    pub(in crate::structure) pending_joins: Vec<BTreeSet<BlockId>>,
+    pub(in crate::structure) pending_joins: Vec<JoinSet>,
     /// Protected sets whose try wrapper PHYSICALLY encloses the current
     /// emission point with no intervening catch (a de-absorbed tower's
     /// clause/join contexts): wraps of these plans are suppressed —
@@ -242,6 +283,8 @@ pub(in crate::structure) struct Ctx<'m> {
     /// True when structuring a `Dialect::StaticArkTS` function (`#68`), where
     /// multiple typed `catch (e: ErrorType)` clauses have direct surface syntax.
     pub(in crate::structure) is_static_arkts: bool,
+    /// Exact sequence of basic blocks emitted into [`Structured::body`].
+    pub(in crate::structure) emitted_blocks: Vec<BlockId>,
 }
 
 impl<'m> Ctx<'m> {
@@ -301,6 +344,7 @@ impl<'m> Ctx<'m> {
             catch_retry_scopes: Vec::new(),
             used_catch_retry_labels: HashSet::new(),
             is_static_arkts,
+            emitted_blocks: Vec::new(),
         }
     }
 
@@ -383,7 +427,7 @@ impl<'m> Ctx<'m> {
         decls
     }
 
-    pub(in crate::structure) fn build(mut self) -> Structured {
+    pub(in crate::structure) fn build(mut self) -> (Structured, Vec<BlockId>) {
         let tree = structure_regions(self.module, self.rf.func);
         self.build_shims(&tree);
         let mut plans: Vec<Plan> = tree
@@ -421,7 +465,7 @@ impl<'m> Ctx<'m> {
         // the region tree still threads those blocks acyclically — the
         // back-flow is NOT representable as loops. Fall back to a
         // state-machine dispatch over the whole reachable function
-        // (design §4.2.4; expected count on the es2abc corpus: zero —
+        // (expected count on the es2abc corpus: zero —
         // the d-P1 gate proved it; the path exists for crafted input).
         if use_whole_fn_sm {
             self.emit_whole_function_state_machine(&mut body);
@@ -457,10 +501,13 @@ impl<'m> Ctx<'m> {
             );
         }
         self.frames.pop();
-        Structured {
-            body,
-            stats: self.stats,
-        }
+        (
+            Structured {
+                body,
+                stats: self.stats,
+            },
+            self.emitted_blocks,
+        )
     }
 }
 
@@ -1100,6 +1147,7 @@ pub(in crate::structure) enum StructTask {
         phi_exit: Vec<Stmt>,
     },
     FinishDoWhile {
+        latch: BlockId,
         label: Option<String>,
         lp_main: Vec<Stmt>,
         latch_phi: Vec<Stmt>,
@@ -1123,7 +1171,7 @@ pub(in crate::structure) enum StructTask {
     PushPrebuiltCatch(CatchClause),
     EmitJoinLevel {
         head: BlockId,
-        set: BTreeSet<BlockId>,
+        set: JoinSet,
     },
     PopFrame,
     PushNodeToSink(SNode),
@@ -1230,6 +1278,7 @@ pub(in crate::structure) enum StructTask {
         pending_mark: usize,
     },
     LoopCutFinish {
+        test: BlockId,
         kept_main: Vec<Stmt>,
         while_cond: Expr,
         phi_exit: Vec<Stmt>,
@@ -1932,6 +1981,7 @@ impl<'m> Ctx<'m> {
                     }
                 }
                 StructTask::FinishDoWhile {
+                    latch,
                     label,
                     lp_main,
                     latch_phi,
@@ -1939,6 +1989,7 @@ impl<'m> Ctx<'m> {
                     phi_exit,
                 } => {
                     let mut body = ts.sinks.pop().unwrap_or_default();
+                    self.emitted_blocks.push(latch);
                     self.push_main_phi(&mut body, &lp_main, &latch_phi);
                     if let Some(sink) = ts.sinks.last_mut() {
                         sink.push(SNode::DoWhile {
@@ -2077,7 +2128,7 @@ impl<'m> Ctx<'m> {
                     }
                 }
                 StructTask::EmitJoinLevel { head, set } => {
-                    let Some((tree, plans)) = self.join_tree(head, &set) else {
+                    let Some(JoinResolution { tree, plans }) = self.join_tree(head, &set) else {
                         if let Some(sink) = ts.sinks.last_mut() {
                             sink.push(SNode::Honest(
                                 "N77: tower-join tree vanished between analysis and emission (defensive)"

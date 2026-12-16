@@ -1,5 +1,6 @@
 //! Cold-path platform extension contracts (`PlatformNameRules` and
-//! `TaintPlatformModel`) for domain-specific SDK/framework modeling (`ADR-26` §3).
+//! `TaintPlatformModel`) for pluggable SDK/framework modeling without hot-loop
+//! dynamic dispatch.
 //!
 //! All trait methods here run strictly during pre-indexing and candidate-name
 //! resolution cold paths — **never** inside the IFDS tabulation hot loop, which
@@ -26,7 +27,7 @@ use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
 use crate::problem::TaintProblem;
 use crate::reactive::ReactiveTaintIndex;
-use crate::summary::{Summary, SummaryRegistry};
+use crate::summary::{Summary, SummaryRegistry, SummaryRule};
 
 pub use self::composite::{
     CompositeNameRules, CompositePlatform, apply_taint_config, compose_taint_configs,
@@ -393,9 +394,9 @@ impl<'a, 'm> ReactiveTaintViewCtx<'a, 'm> {
     }
 }
 
-/// Pluggable platform/framework model extending [`AnalysisPlatform`] with SDK
-/// naming rules, dynamic [`ChannelRegistry`] binding, framework summaries, and
-/// pre-indexed [`ReactiveTaintIndex`] tables (`ADR-26` §3, `ADR-27`).
+/// Pluggable platform/framework model extending [`AnalysisPlatform`] with
+/// cold-path SDK naming rules, dynamic [`ChannelRegistry`] domain binding,
+/// framework summaries, and pre-indexed monomorphic [`ReactiveTaintIndex`] tables.
 pub trait TaintPlatformModel: AnalysisPlatform + Debug + Send + Sync {
     /// Cold-path specifier/callee naming and escape classification rules.
     fn name_rules(&self) -> &dyn PlatformNameRules {
@@ -429,10 +430,10 @@ pub trait TaintPlatformModel: AnalysisPlatform + Debug + Send + Sync {
         self.build_reactive_model(module, links)
     }
 
-    /// Additional framework/SDK [`Summary`] entries registered when this platform model
+    /// Additional framework/SDK [`SummaryRule`] entries registered when this platform model
     /// is attached (higher precedence than core ECMAScript builtins, lower precedence
     /// than user `extra_summaries` and concrete internal function bodies).
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
+    fn framework_summaries(&self) -> Vec<SummaryRule> {
         Vec::new()
     }
 

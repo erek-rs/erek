@@ -10,9 +10,9 @@ use erek_ir::frame::FrameAbi;
 use erek_ir::module::{FuncRole, FunctionKind};
 use erek_ir::verify_module;
 use erek_model_rn::{
-    RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, RnChannelDomains, attach_rn_model,
-    build_rn_reactive_index, build_rn_reactive_index_with_lex_env_and_channels,
-    recover_metro_modules, rn_preset, synthesize_rn_harness,
+    RN_SPECIFIER_POLICY, RnChannelDomains, RnSymbols, attach_rn_model, build_rn_reactive_index,
+    build_rn_reactive_index_with_lex_env_and_channels, recover_metro_modules, rn_preset,
+    synthesize_rn_harness,
 };
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
 
@@ -314,7 +314,7 @@ fn react_class_component_batched_bridge_and_navigation_screen_taint() {
         m_harness
             .sym
             .resolve(m_harness.functions[hfid.index()].name),
-        Some(RN_HARNESS_FUNC)
+        Some(RnSymbols::HARNESS_FUNC)
     );
 
     let report = run_taint(&b.module, &rn_preset());

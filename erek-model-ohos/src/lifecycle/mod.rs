@@ -1,6 +1,6 @@
 //! OpenHarmony component discovery (`UIAbility`, `*ExtensionAbility`, `AbilityStage`,
 //! ArkUI `ViewPU` / `View` / `@Entry`), JSON5 `module.json` manifest parsing, and
-//! steady-state `while (*)` lifecycle harness planning (`ADR-26` §3, `D3`).
+//! non-deterministic steady-state `while (*)` lifecycle harness planning (`#94`).
 
 mod harness;
 mod manifest;
@@ -10,6 +10,7 @@ pub use self::manifest::parse_manifest_src_entries;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use erek_analysis::bridge::BridgeHostContextSpec;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::Inst;
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers};
@@ -18,23 +19,41 @@ use erek_ir::{CallKind, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, Valu
 
 use crate::ohmurl::OhmUrl;
 
-/// Synthetic global marker loaded to represent framework-supplied `Want`
-/// objects passed into Ability / ExtensionAbility lifecycle callbacks.
-pub const OHOS_WANT_GLOBAL: &str = "__ohos_want__";
+/// OpenHarmony synthetic global, lifecycle harness, and RNOH host-context
+/// symbol namespace (`#148`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OhosSymbols;
 
-/// Synthetic global marker loaded to represent `UIAbilityContext` /
-/// `ExtensionContext` attached to `this.context` on Ability instances.
-pub const OHOS_CONTEXT_GLOBAL: &str = "__ohos_ability_context__";
+impl OhosSymbols {
+    /// Synthetic global marker loaded to represent framework-supplied `Want`
+    /// objects passed into Ability / ExtensionAbility lifecycle callbacks.
+    pub const WANT_GLOBAL: &'static str = "__ohos_want__";
 
-/// Synthetic global condition marker driving non-deterministic dispatch in
-/// [`OHOS_HARNESS_FUNC`]'s steady-state lifecycle loop.
-pub const OHOS_LIFECYCLE_COND_GLOBAL: &str = "__ohos_lifecycle_cond__";
+    /// Synthetic global marker loaded to represent `UIAbilityContext` /
+    /// `ExtensionContext` attached to `this.context` on Ability instances.
+    pub const CONTEXT_GLOBAL: &'static str = "__ohos_ability_context__";
 
-/// Alias for [`OHOS_LIFECYCLE_COND_GLOBAL`].
-pub const OHOS_COND_GLOBAL: &str = OHOS_LIFECYCLE_COND_GLOBAL;
+    /// Synthetic global condition marker driving non-deterministic dispatch in
+    /// [`Self::HARNESS_FUNC`]'s steady-state lifecycle loop.
+    pub const LIFECYCLE_COND_GLOBAL: &'static str = "__ohos_lifecycle_cond__";
 
-/// Synthetic harness function name appended to augmented modules.
-pub const OHOS_HARNESS_FUNC: &str = "__erek_ohos_harness__";
+    /// Alias for [`Self::LIFECYCLE_COND_GLOBAL`].
+    pub const COND_GLOBAL: &'static str = Self::LIFECYCLE_COND_GLOBAL;
+
+    /// Synthetic harness function name appended to augmented modules.
+    pub const HARNESS_FUNC: &'static str = "__erek_ohos_harness__";
+
+    /// Host-context materialization spec for OpenHarmony / RNOH `TurboModule`
+    /// instances (`this.ctx.{uiAbilityContext, abilityContext, rnInstance}` and
+    /// `this.context` rooted at [`Self::CONTEXT_GLOBAL`]).
+    pub const BRIDGE_HOST_CONTEXT: BridgeHostContextSpec = BridgeHostContextSpec {
+        root_context_global: Self::CONTEXT_GLOBAL,
+        wrapper_context_props: &["uiAbilityContext", "abilityContext"],
+        wrapper_fresh_obj_props: &["rnInstance"],
+        instance_wrapper_prop: Some("ctx"),
+        instance_root_prop: Some("context"),
+    };
+}
 
 /// Classification of an OpenHarmony framework component class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -448,7 +448,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
     assert!(!want_stdout.contains("<sym "), "{want_stdout}");
     assert!(!want_stdout.contains("<unnamed>"), "{want_stdout}");
 
-    // 2. `--preset ohos` + `OHOS_CONTEXT_GLOBAL` source: `this` carries `.context`
+    // 2. `--preset ohos` + `OhosSymbols::CONTEXT_GLOBAL` source: `this` carries `.context`
     //    interned solely by `PreparedModule::owned`'s lifecycle harness, and the CLI
     //    renders `.context` (never `<sym N>`) in both text and `--json` modes!
     let ctx_cfg_path = dir.join("ctx.toml");
@@ -456,7 +456,7 @@ fn issue74_ability_without_context_string_renders_dot_context_never_sym_placehol
         &ctx_cfg_path,
         format!(
             "[[sources]]\nkind = \"global_load\"\nname = {:?}\n",
-            erek_model_ohos::OHOS_CONTEXT_GLOBAL,
+            erek_model_ohos::OhosSymbols::CONTEXT_GLOBAL,
         ),
     )
     .unwrap();

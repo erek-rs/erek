@@ -278,6 +278,7 @@ fn unbalanced_return_into_unseeded_caller_triggers_balanced_helper_call() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -370,6 +371,7 @@ fn balanced_only_callee_does_not_leak_to_unseeded_caller_under_follow_returns_pa
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -544,6 +546,7 @@ fn multi_hop_unbalanced_chain_propagates_even_with_earlier_zero_summary_on_mid()
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -642,6 +645,7 @@ fn step_budget_determinism_and_pruning_hooks() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -660,6 +664,7 @@ fn step_budget_determinism_and_pruning_hooks() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(0),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -674,6 +679,7 @@ fn step_budget_determinism_and_pruning_hooks() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(total_steps),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -690,6 +696,7 @@ fn step_budget_determinism_and_pruning_hooks() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(mid_budget),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -700,6 +707,7 @@ fn step_budget_determinism_and_pruning_hooks() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(mid_budget),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1732,6 +1740,7 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
 
     let un_ret = AtomicUsize::new(0);
@@ -1746,7 +1755,7 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
             return_evals: &un_ret,
         },
         &cg,
-        cfg,
+        cfg.clone(),
     )
     .solve();
 
@@ -1762,7 +1771,7 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
             return_evals: &gt_ret,
         },
         &cg,
-        cfg,
+        cfg.clone(),
     )
     .solve();
 
@@ -1779,7 +1788,7 @@ fn exit_caller_gate_return_cache_and_two_hit_normal_cache_preserve_exact_results
             return_evals: &gt_ret2,
         },
         &cg,
-        cfg,
+        cfg.clone(),
     )
     .solve();
     assert_eq!(res_gated.raw_path_edges(), res_gated2.raw_path_edges());
@@ -2003,6 +2012,7 @@ fn unbalanced_return_continues_past_caller_when_ctr_bypass_already_propagated_fa
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();

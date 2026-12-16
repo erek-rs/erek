@@ -66,7 +66,7 @@ use crate::folds::*;
 //   lifted to `Op::AsyncReject` and folded by [`async_driver_fold`]
 //   (its kind gate already covers `AsyncGenerator`).
 //
-// SOUNDNESS / HONESTY (design §8 R4 budget, mirroring d-P11/d-P13):
+// SOUNDNESS / HONESTY (R4 budget, mirroring d-P11/d-P13):
 // per-function all-or-nothing gated on the ENTRY protocol — exactly
 // one `CreateGenerator` temp must exist, every visible use of it must
 // be machinery (a `GeneratorDriver` genobj operand, an `IterResultObj`

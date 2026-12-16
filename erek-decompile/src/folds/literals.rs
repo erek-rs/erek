@@ -257,12 +257,12 @@ pub(in crate::folds) fn try_rewrite_tagged_call_in_expr(
                         if !mutated {
                             let subs = args[1..].to_vec();
                             let tag = callee.clone();
-                            *cur = Expr::TaggedTemplate {
-                                tag,
-                                quasis: quasis.to_vec(),
-                                exprs: subs,
-                            };
-                            return Some(None);
+                            if let Some(tagged) =
+                                Expr::try_tagged_template(tag, quasis.to_vec(), subs)
+                            {
+                                *cur = tagged;
+                                return Some(None);
+                            }
                         }
                     }
                 }
@@ -270,12 +270,11 @@ pub(in crate::folds) fn try_rewrite_tagged_call_in_expr(
                     if member_expr_object(callee) == Some(recv.as_ref()) {
                         let subs = args[1..].to_vec();
                         let tag = callee.clone();
-                        *cur = Expr::TaggedTemplate {
-                            tag,
-                            quasis: quasis.to_vec(),
-                            exprs: subs,
-                        };
-                        return Some(None);
+                        if let Some(tagged) = Expr::try_tagged_template(tag, quasis.to_vec(), subs)
+                        {
+                            *cur = tagged;
+                            return Some(None);
+                        }
                     }
                     if let Some(fn_vid) = temp_value(callee)
                         && use_counts.get(&fn_vid).copied() == Some(1)
@@ -312,12 +311,12 @@ pub(in crate::folds) fn try_rewrite_tagged_call_in_expr(
                         {
                             let subs = args[1..].to_vec();
                             let tag = Box::new(member_val.clone());
-                            *cur = Expr::TaggedTemplate {
-                                tag,
-                                quasis: quasis.to_vec(),
-                                exprs: subs,
-                            };
-                            return Some(Some(c));
+                            if let Some(tagged) =
+                                Expr::try_tagged_template(tag, quasis.to_vec(), subs)
+                            {
+                                *cur = tagged;
+                                return Some(Some(c));
+                            }
                         }
                     }
                 }
@@ -1299,7 +1298,9 @@ pub(in crate::folds) fn fold_inlined_tagged_templates(nodes: &mut [SNode]) {
         if receiver_ok {
             let exprs = args[1..].to_vec();
             let tag = callee.clone();
-            *e = Expr::TaggedTemplate { tag, quasis, exprs };
+            if let Some(tagged) = Expr::try_tagged_template(tag, quasis, exprs) {
+                *e = tagged;
+            }
         }
     });
 }

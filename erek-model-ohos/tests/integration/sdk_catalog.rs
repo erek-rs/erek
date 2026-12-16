@@ -25,7 +25,7 @@ use erek_model_ohos::taint::{
     sdk_property_return_type,
 };
 use erek_model_ohos::{
-    OHOS_SPECIFIER_POLICY, OHOS_WANT_GLOBAL, OhosBridgeHostNameRules, OhosNameRules,
+    OHOS_SPECIFIER_POLICY, OhosBridgeHostNameRules, OhosNameRules, OhosSymbols,
     ohos_bridge_host_platform_model, ohos_platform_model, ohos_preset,
 };
 use erek_taint::driver::run_taint;
@@ -448,7 +448,7 @@ fn stateless_codec_non_pollution_and_two_arg_encode_into() {
     let v_util = emit_ext_import(&mut m, b0, 0);
     let v_hilog = emit_ext_import(&mut m, b0, 1);
 
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,
@@ -559,7 +559,7 @@ fn arkts_collections_hashmap_arraylist_convert_to_array_and_boolean_queries() {
     let v_al_ctor = emit_ext_import(&mut m, b0, 1);
     let v_hilog = emit_ext_import(&mut m, b0, 2);
 
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,
@@ -1058,7 +1058,7 @@ fn stateful_crypto_buffer_taskpool_wifi_arkui_events_and_clean_room_hms() {
     let v_push = emit_ext_import(&mut m, b0, 5);
     let v_hilog = emit_ext_import(&mut m, b0, 6);
 
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,
@@ -1287,7 +1287,7 @@ fn linked_list_insert_lightweight_set_remove_and_encode_into_uint8array() {
     let v_util = emit_ext_import(&mut m, b0, 3);
     let v_hilog = emit_ext_import(&mut m, b0, 4);
 
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,
@@ -1463,7 +1463,7 @@ fn colliding_two_arg_promise_and_async_callback_overloads_kvstore_and_fs_open() 
     let v_fs = emit_ext_import(&mut m, b0, 1);
     let v_hilog = emit_ext_import(&mut m, b0, 2);
 
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,
@@ -1658,7 +1658,7 @@ fn builtin_summaries_false_preserves_viewpu_button_and_arraylist_catalog_summari
             kind: LexEnvKind::Plain,
         },
     );
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,
@@ -1809,7 +1809,7 @@ fn create_watcher_none_payload_slot_and_taskpool_execute_direct_worker_args() {
     let v_fs = emit_ext_import(&mut m, b0, 0);
     let v_tp = emit_ext_import(&mut m, b0, 1);
 
-    let s_want = m.sym.intern(OHOS_WANT_GLOBAL);
+    let s_want = m.sym.intern(OhosSymbols::WANT_GLOBAL);
     let v_want = emit_val(
         &mut m,
         b0,

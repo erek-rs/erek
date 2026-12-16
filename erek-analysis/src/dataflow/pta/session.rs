@@ -8,9 +8,10 @@ use erek_ir::{FuncId, Module, ValueDef, ValueId};
 
 use crate::callgraph::CallGraph;
 use crate::dataflow::heap::SingletonSiteClassifier;
+use crate::execution::{ExecutionError, check_cancel};
 use crate::module_link::ModuleLinkTable;
 
-use super::env::{EnvAnalysisOut, EnvState, env_analysis};
+use super::env::{EnvAnalysisOut, EnvState, try_env_analysis};
 use super::oracle::{INCOMPLETE_ANSWER_SLOT, NON_HEAP_ANSWER_SLOT, Rung2Tables};
 use super::scan::compute_sliced_bfs;
 use super::solver::Pta;
@@ -33,12 +34,17 @@ pub struct PtaSession<'m> {
     env_capped: bool,
     steps: usize,
     whole_module: bool,
+    poisoned: bool,
     accumulated_roots: BTreeSet<FuncId>,
 }
 
 impl<'m> PtaSession<'m> {
     /// Construct a new resumable session over `module`, `links`, and `base`,
     /// running the lexical-environment capture analysis once up front.
+    ///
+    /// Executes **uncancelled** (`config.cancel` is forced to `None`). Use
+    /// [`Self::try_new`] and [`Self::try_expand_roots`] when cooperative
+    /// [`crate::CancelToken`] cancellation is needed.
     #[must_use]
     pub fn new(
         module: &'m Module,
@@ -46,6 +52,28 @@ impl<'m> PtaSession<'m> {
         base: &'m CallGraph,
         config: &PtaConfig,
     ) -> Self {
+        let mut uncancelled = config.clone();
+        uncancelled.cancel = None;
+        match Self::try_new(module, links, base, &uncancelled) {
+            Ok(session) => session,
+            Err(_) => unreachable!("uncancelled PtaSession::new cannot return ExecutionError"),
+        }
+    }
+
+    /// Construct a new cancellable resumable session over `module`, `links`,
+    /// and `base`, polling `config.cancel` during the lexical-environment
+    /// capture pre-pass and static table initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] if `config.cancel` is triggered.
+    pub fn try_new(
+        module: &'m Module,
+        links: &'m ModuleLinkTable,
+        base: &'m CallGraph,
+        config: &PtaConfig,
+    ) -> Result<Self, ExecutionError> {
+        check_cancel(config.cancel.as_ref())?;
         let mut cfg = config.clone();
         if cfg.harness_func.is_none() {
             cfg.harness_func = module.functions.iter().enumerate().find_map(|(fi, fd)| {
@@ -59,11 +87,19 @@ impl<'m> PtaSession<'m> {
             const_method_refs,
             rounds: env_rounds,
             capped: env_capped,
-        } = env_analysis(module, cfg.max_env_depth, cfg.step_budget, &mut steps);
+        } = try_env_analysis(
+            module,
+            cfg.max_env_depth,
+            cfg.step_budget,
+            cfg.cancel.as_ref(),
+            &mut steps,
+        )?;
 
         let engine_cfg = cfg.clone();
-        let engine = (!env_capped).then(|| {
-            Pta::new_boxed(
+        let engine = if env_capped {
+            None
+        } else {
+            Some(Pta::try_new_boxed(
                 module,
                 links,
                 base,
@@ -71,10 +107,10 @@ impl<'m> PtaSession<'m> {
                 env_stack_at,
                 None,
                 const_method_refs,
-            )
-        });
+            )?)
+        };
 
-        Self {
+        Ok(Self {
             module,
             links,
             base,
@@ -85,15 +121,17 @@ impl<'m> PtaSession<'m> {
             env_capped,
             steps,
             whole_module: false,
+            poisoned: false,
             accumulated_roots: BTreeSet::new(),
-        }
+        })
     }
 
-    /// Whether `step_budget` has already terminated this session.
+    /// Whether `step_budget` or a prior cancelled [`Self::try_expand_roots`]
+    /// call has already terminated this session.
     #[must_use]
     #[inline]
     pub fn is_capped(&self) -> bool {
-        self.env_capped || self.engine.as_ref().is_some_and(|e| e.stats.capped)
+        self.poisoned || self.env_capped || self.engine.as_ref().is_some_and(|e| e.stats.capped)
     }
 
     /// Total propagation steps consumed so far (including `env_analysis`).
@@ -106,24 +144,83 @@ impl<'m> PtaSession<'m> {
     /// Expand the session to include `roots` (`None` = whole-module mode;
     /// `Some(root_funcs)` = monotone demand-driven expansion from `root_funcs`)
     /// and pump the delta worklist to fixed point (or `step_budget`).
+    ///
+    /// Executes **uncancelled** (`cancel` forced to `None` for the duration of
+    /// this call). Use [`Self::try_expand_roots`] when cooperative
+    /// [`crate::CancelToken`] cancellation is needed.
+    ///
+    /// Once [`Self::try_expand_roots`] returns
+    /// `Err(ExecutionError::Cancelled)`, [`Self::is_capped`] is `true`,
+    /// subsequent `expand_roots` calls no-op without panicking, and
+    /// [`Self::finish`] returns a conservatively incomplete capped
+    /// [`PtaOutcome`] (`stats.capped == true`, `steps_taken` preserved).
     pub fn expand_roots(&mut self, roots: Option<&[FuncId]>) {
-        if self.is_capped() || self.whole_module {
-            return;
+        let saved_session_cancel = self.config.cancel.take();
+        let saved_engine_cancel = self.engine.as_mut().and_then(|e| {
+            e.cancelled = false;
+            e.config.cancel.take()
+        });
+        let res = self.try_expand_roots(roots);
+        self.config.cancel = saved_session_cancel;
+        if let Some(engine) = &mut self.engine {
+            engine.config.cancel = saved_engine_cancel;
         }
-        let Some(engine) = &mut self.engine else {
-            return;
-        };
+        if res.is_err() {
+            unreachable!("uncancelled PtaSession::expand_roots cannot return ExecutionError");
+        }
+    }
 
+    /// Cancellable counterpart to [`Self::expand_roots`], polling
+    /// `config.cancel` across demand-slice BFS and the propagation worklist.
+    ///
+    /// Once `try_expand_roots` returns `Err(ExecutionError::Cancelled)`, the
+    /// session is poisoned and drops its partially mutated solver state:
+    /// [`Self::is_capped`] is `true`, subsequent [`Self::expand_roots`] calls
+    /// no-op without panicking, and [`Self::finish`] returns a conservatively
+    /// incomplete capped [`PtaOutcome`] (`stats.capped == true`, `steps_taken`
+    /// preserved).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] immediately if `config.cancel` is
+    /// triggered.
+    pub fn try_expand_roots(&mut self, roots: Option<&[FuncId]>) -> Result<(), ExecutionError> {
+        let res = self.try_expand_roots_inner(roots);
+        if res.is_err() {
+            self.poisoned = true;
+            self.engine = None;
+        }
+        res
+    }
+
+    fn try_expand_roots_inner(&mut self, roots: Option<&[FuncId]>) -> Result<(), ExecutionError> {
+        check_cancel(self.config.cancel.as_ref())?;
+        let was_whole_module = self.whole_module;
         match roots {
             None => {
                 self.whole_module = true;
                 self.accumulated_roots.clear();
-                engine.promote_to_whole_module(&mut self.steps);
             }
-            Some(root_funcs) => {
+            Some(root_funcs) if !was_whole_module => {
                 for &rf in root_funcs {
                     self.accumulated_roots.insert(rf);
                 }
+            }
+            Some(_) => {}
+        }
+
+        if self.is_capped() || was_whole_module {
+            return Ok(());
+        }
+        let Some(engine) = &mut self.engine else {
+            return Ok(());
+        };
+
+        match roots {
+            None => {
+                engine.try_promote_to_whole_module(&mut self.steps)?;
+            }
+            Some(root_funcs) => {
                 let all_roots: Vec<FuncId> = self.accumulated_roots.iter().copied().collect();
                 let (new_allow, new_hop) = compute_sliced_bfs(
                     self.module,
@@ -136,21 +233,45 @@ impl<'m> PtaSession<'m> {
                     MAX_SLICED_BASE_HOP,
                     self.config.harness_func,
                 );
-                engine.expand_sliced(
+                check_cancel(self.config.cancel.as_ref())?;
+                engine.try_expand_sliced(
                     &self.accumulated_roots,
                     &new_allow,
                     &new_hop,
                     root_funcs,
                     &mut self.steps,
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     /// Finalize the session, assembling the co-evolved [`CallGraph`], sparse
     /// [`Rung2Tables`], and [`PtaStats`].
+    ///
+    /// Executes **uncancelled** (`cancel` forced to `None`). Once a prior
+    /// [`Self::try_expand_roots`] call returns
+    /// `Err(ExecutionError::Cancelled)`, [`Self::is_capped`] is `true`,
+    /// subsequent [`Self::expand_roots`] calls no-op without panicking, and
+    /// `finish` returns a conservatively incomplete capped [`PtaOutcome`]
+    /// (`stats.capped == true`, `steps_taken` preserved). Use
+    /// [`super::try_analyze`] or [`super::try_analyze_with_links_and_roots`]
+    /// when end-to-end cancellation is needed.
     #[must_use]
-    pub fn finish(self) -> PtaOutcome {
+    pub fn finish(mut self) -> PtaOutcome {
+        self.config.cancel = None;
+        if let Some(engine) = &mut self.engine {
+            engine.cancelled = false;
+            engine.config.cancel = None;
+        }
+        match self.try_finish() {
+            Ok(out) => out,
+            Err(_) => unreachable!("uncancelled PtaSession::finish cannot return ExecutionError"),
+        }
+    }
+
+    pub(super) fn try_finish(self) -> Result<PtaOutcome, ExecutionError> {
+        check_cancel(self.config.cancel.as_ref())?;
         let root_sliced = !self.whole_module
             && self.module.functions.iter().enumerate().any(|(fi, fd)| {
                 !fd.is_bodyless()
@@ -180,7 +301,7 @@ impl<'m> PtaSession<'m> {
             for fi in 0..n_funcs {
                 externally_invocable_bits[fi >> 6] |= 1u64 << (fi & 63);
             }
-            return PtaOutcome {
+            return Ok(PtaOutcome {
                 graph: self.base.clone(),
                 tables: Rung2Tables {
                     answer_slot,
@@ -196,11 +317,12 @@ impl<'m> PtaSession<'m> {
                 },
                 stats: PtaStats {
                     env_rounds: self.env_rounds,
+                    steps_taken: self.steps,
                     capped: true,
                     root_sliced,
                     ..PtaStats::default()
                 },
-            };
+            });
         };
 
         let roots_vec: Option<Vec<FuncId>> =
@@ -217,8 +339,14 @@ impl<'m> PtaSession<'m> {
             scanned_complete_bits,
             closed_dispatch,
             stats,
-        ) = engine.into_solved(self.env_rounds, root_sliced, roots_vec.as_deref());
-        PtaOutcome {
+        ) = engine.try_into_solved(
+            self.env_rounds,
+            self.steps,
+            root_sliced,
+            roots_vec.as_deref(),
+            self.config.cancel.as_ref(),
+        )?;
+        Ok(PtaOutcome {
             graph,
             tables: Rung2Tables {
                 answer_slot,
@@ -233,6 +361,81 @@ impl<'m> PtaSession<'m> {
                 closed_dispatch,
             },
             stats,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_ir::Op;
+
+    use crate::CancelToken;
+    use crate::callgraph::CallGraph;
+    use crate::dataflow::pta::{PtaConfig, PtaParts, PtaSession, Rung2AliasOracle};
+    use crate::execution::ExecutionError;
+    use crate::module_link::ModuleLinkTable;
+    use crate::testutil::{add_func_named, alloc_object, emit, emit_void, mk_module};
+
+    #[test]
+    fn mid_pump_cancellation_poisons_session_and_returns_incomplete_capped_outcome() {
+        let mut m = mk_module();
+        let main = add_func_named(&mut m, "main");
+        let b = m.func(main).unwrap().blocks[0];
+        let mut cur = alloc_object(&mut m, b);
+        for _ in 0..96 {
+            cur = emit(&mut m, b, Op::Mov { src: cur });
         }
+        let ret_iid = emit_void(&mut m, b, Op::Return { value: Some(cur) });
+
+        let links = ModuleLinkTable::build(&m);
+        let base = CallGraph::build_with_links(&m, &links);
+        let token = CancelToken::new();
+        let cfg = PtaConfig {
+            cancel: Some(token),
+            ..PtaConfig::default()
+        };
+        let mut session = PtaSession::try_new(&m, &links, &base, &cfg).expect("try_new");
+        assert!(!session.is_capped());
+        assert_eq!(session.steps_taken(), 0);
+
+        // Trigger cooperative cancellation on tick 64 strictly inside `Pta::try_pump`.
+        session
+            .engine
+            .as_mut()
+            .expect("active engine")
+            .cancel_on_poll_tick = Some(64);
+
+        assert_eq!(
+            session.try_expand_roots(Some(&[main])),
+            Err(ExecutionError::Cancelled)
+        );
+        let steps_at_cancel = session.steps_taken();
+        assert!(
+            steps_at_cancel > 0,
+            "expected mid-pump cancellation after >0 propagation steps"
+        );
+        assert!(session.is_capped());
+        assert!(
+            session.engine.is_none(),
+            "poisoned session must drop partially mutated solver"
+        );
+
+        // Subsequent `expand_roots` calls no-op without panicking.
+        session.expand_roots(Some(&[main]));
+        session.expand_roots(None);
+        assert_eq!(session.steps_taken(), steps_at_cancel);
+        assert!(session.is_capped());
+
+        // `finish()` returns a conservatively incomplete capped outcome preserving `steps_taken`.
+        let PtaParts { tables, stats, .. } = session.finish().into_parts();
+        assert!(stats.capped);
+        assert_eq!(stats.steps_taken, steps_at_cancel);
+        let oracle = Rung2AliasOracle::new(&m, tables, stats);
+        let ans = oracle.query(cur, ret_iid);
+        assert!(ans.capped);
+        assert!(
+            ans.sites.is_empty(),
+            "poisoned session must not expose incomplete partial points-to answers as complete"
+        );
     }
 }

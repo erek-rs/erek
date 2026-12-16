@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::FieldKey;
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::consts::LitMethodKind;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
@@ -30,6 +30,10 @@ use crate::driver::{
 use crate::fact::{Fact, TaintBase};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{
+    ChannelValueOperand, ChannelValueWrite, ContextProviderEdge, ContextProviderLink,
+    ScopedPropKey, WrapperCandidateSite, WrapperOwnerProp,
+};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -594,7 +598,8 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         })
         .with_taint(move |ctx, idx| {
             let mut context_provide_calls = std::collections::HashMap::new();
-            context_provide_calls.insert(add_prov_iid, (cons_chan, v_prov_w));
+            context_provide_calls
+                .insert(add_prov_iid, ContextProviderLink::new(cons_chan, v_prov_w));
 
             idx.wrapper_sites.extend([
                 prov_w_iid,
@@ -625,15 +630,15 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
             idx.wrapper_owner_props.insert(
                 prov_w_iid,
                 vec![
-                    (prov_store_iid, p_pc_this, s_bprov_prop),
-                    (prov_store_iid, p_pc_this, s_prov_prop),
+                    WrapperOwnerProp::new(prov_store_iid, p_pc_this, s_bprov_prop),
+                    WrapperOwnerProp::new(prov_store_iid, p_pc_this, s_prov_prop),
                 ],
             );
             idx.wrapper_owner_props.insert(
                 child_w_iid,
                 vec![
-                    (child_store_iid, p_cc_this, s_bchild_prop),
-                    (child_store_iid, p_cc_this, s_child_prop),
+                    WrapperOwnerProp::new(child_store_iid, p_cc_this, s_bchild_prop),
+                    WrapperOwnerProp::new(child_store_iid, p_cc_this, s_child_prop),
                 ],
             );
             idx.wrapper_get_calls.insert(prov_get_iid, bw_prov);
@@ -665,37 +670,63 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
                 .insert(prr_bsl_get_iid, vec![create_sl_iid]);
 
             for prop in [s_sl_prop, s_bsl_prop] {
-                idx.readable_channel_props
-                    .insert((cid, Some(photo_cls_iid), prop), vec![sl_chan]);
-                idx.writable_channel_props
-                    .insert((cid, Some(photo_cls_iid), prop), vec![sl_chan]);
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(photo_cls_iid), prop),
+                    vec![sl_chan],
+                );
+                idx.writable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(photo_cls_iid), prop),
+                    vec![sl_chan],
+                );
             }
             for prop in [s_cons_prop, s_bcons_prop] {
-                idx.readable_channel_props
-                    .insert((cid, Some(photo_cls_iid), prop), vec![cons_chan]);
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(photo_cls_iid), prop),
+                    vec![cons_chan],
+                );
             }
             idx.readable_wrapper_vals.insert(bw_psl, vec![sl_chan]);
             idx.readable_wrapper_vals.insert(v_r_bsl, vec![sl_chan]);
             idx.readable_wrapper_vals.insert(bw_pcons, vec![cons_chan]);
-            idx.context_provider_links
-                .push((init_cons_iid, add_prov_iid, v_prov_w));
+            idx.context_provider_links.push(ContextProviderEdge::new(
+                init_cons_iid,
+                add_prov_iid,
+                v_prov_w,
+            ));
 
-            idx.channel_write_calls
-                .insert(add_prov_iid, vec![(cons_chan, v_cons_box)]);
+            idx.channel_write_calls.insert(
+                add_prov_iid,
+                vec![ChannelValueOperand::new(cons_chan, v_cons_box)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                cons_chan,
+                add_prov_iid,
+                v_cons_box,
+            ));
+            idx.channel_write_calls.insert(
+                soc_main_iid,
+                vec![ChannelValueOperand::new(sl_chan, v_sl_box)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                sl_chan,
+                soc_main_iid,
+                v_sl_box,
+            ));
+            idx.channel_write_calls.insert(
+                create_sl_iid,
+                vec![ChannelValueOperand::new(sl_chan, v_def0)],
+            );
             idx.channel_value_operands
-                .push((cons_chan, add_prov_iid, v_cons_box));
-            idx.channel_write_calls
-                .insert(soc_main_iid, vec![(sl_chan, v_sl_box)]);
-            idx.channel_value_operands
-                .push((sl_chan, soc_main_iid, v_sl_box));
-            idx.channel_write_calls
-                .insert(create_sl_iid, vec![(sl_chan, v_def0)]);
-            idx.channel_value_operands
-                .push((sl_chan, create_sl_iid, v_def0));
-            idx.channel_write_calls
-                .insert(sal_unused_iid, vec![(def_chan, v_src_d)]);
-            idx.channel_value_operands
-                .push((def_chan, sal_unused_iid, v_src_d));
+                .push(ChannelValueWrite::new(sl_chan, create_sl_iid, v_def0));
+            idx.channel_write_calls.insert(
+                sal_unused_iid,
+                vec![ChannelValueOperand::new(def_chan, v_src_d)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                def_chan,
+                sal_unused_iid,
+                v_src_d,
+            ));
 
             // Initial unpruned channel_read_calls before `prune_pure_wrapper_channel_reads`:
             idx.channel_read_calls.insert(create_sl_iid, sl_chan);
@@ -720,10 +751,10 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
             idx.handle_prop_stores = handle_prop_stores;
 
             let candidates = [
-                (f_photo_ctor, create_sl_iid, Some(v_sl_wrap)),
-                (f_photo_ctor, init_cons_iid, Some(v_cons_wrap)),
-                (f_ret_link, direct_link_iid, Some(v_direct_h)),
-                (f_main, sal_unused_iid, Some(v_sal_unused)),
+                WrapperCandidateSite::new(f_photo_ctor, create_sl_iid, Some(v_sl_wrap)),
+                WrapperCandidateSite::new(f_photo_ctor, init_cons_iid, Some(v_cons_wrap)),
+                WrapperCandidateSite::new(f_ret_link, direct_link_iid, Some(v_direct_h)),
+                WrapperCandidateSite::new(f_main, sal_unused_iid, Some(v_sal_unused)),
             ];
             let mut read_calls = std::mem::take(&mut idx.channel_read_calls);
             let mut init_args = std::mem::take(&mut idx.wrapper_init_args);
@@ -766,8 +797,11 @@ fn wave47_wrapper_only_storage_and_consume_prune_ctor_channel_reads_soundly() {
         reactive_model: Some(std::sync::Arc::clone(&rm)),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
@@ -951,9 +985,12 @@ fn wave47_rung2_primitive_method_store_flattens_suffix_fields_and_caps_container
     );
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed(
         &m,
@@ -1093,9 +1130,12 @@ fn wave47_put_lex_var_rung2_subsumption_avoids_env_reroot_and_preserves_sinks() 
     );
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed(
         &m,

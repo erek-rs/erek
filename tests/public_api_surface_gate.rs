@@ -97,7 +97,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "usedef",
             "verify",
         ],
-        exact_root_exports: 101,
+        exact_root_exports: 102,
     },
     CrateSurfaceSpec {
         name: "erek-abc-ir",
@@ -137,11 +137,12 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "callgraph",
             "control",
             "dataflow",
+            "execution",
             "frame",
             "lifecycle",
             "module_link",
         ],
-        exact_root_exports: 2,
+        exact_root_exports: 6,
     },
     CrateSurfaceSpec {
         name: "erek-taint",
@@ -159,29 +160,23 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "reactive",
             "summary",
         ],
-        exact_root_exports: 45,
+        exact_root_exports: 56,
     },
     CrateSurfaceSpec {
         name: "erek-decompile",
         publishable_lib: true,
         neutral_root: true,
         approved_pub_mods: &[
-            "classfold",
-            "consts",
-            "decorators",
+            "anchor",
             "dump",
             "emit",
-            "expr",
             "fitness",
-            "folds",
-            "legalize",
-            "names",
             "recover",
             "split",
             "structure",
             "sugar",
         ],
-        exact_root_exports: 22,
+        exact_root_exports: 35,
     },
     CrateSurfaceSpec {
         name: "erek-model-ohos",
@@ -197,7 +192,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "reactive",
             "taint",
         ],
-        exact_root_exports: 41,
+        exact_root_exports: 33,
     },
     CrateSurfaceSpec {
         name: "erek-model-rn",
@@ -212,7 +207,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "specifier",
             "taint",
         ],
-        exact_root_exports: 49,
+        exact_root_exports: 42,
     },
     CrateSurfaceSpec {
         name: "erek",
@@ -262,34 +257,6 @@ const LEGACY_NEUTRAL_ROOT_MODEL_REEXPORTS: &[(&str, &str)] = &[
 /// `>= 3`-element tuple or a `bool`-carrying tuple `(..., bool ...)`, keyed by
 /// `(relative_file_path, scope_qualified_fn_name)` (`#148`).
 const LEGACY_TUPLE_RETURN_LEDGER: &[(&str, &str)] = &[
-    (
-        "erek-analysis/src/callgraph/reactive.rs",
-        "ReactiveModelIndex::view_lifecycle_methods_of",
-    ),
-    (
-        "erek-analysis/src/callgraph/reactive.rs",
-        "recognize_reactive_getter_body",
-    ),
-    (
-        "erek-analysis/src/dataflow/ifds/mod.rs",
-        "IfdsResult::edge_at",
-    ),
-    (
-        "erek-analysis/src/dataflow/ifds/mod.rs",
-        "IfdsResult::raw_edge_at",
-    ),
-    (
-        "erek-analysis/src/dataflow/ifds/mod.rs",
-        "IfdsResult::raw_path_edges",
-    ),
-    (
-        "erek-analysis/src/dataflow/pta/mod.rs",
-        "PtaOutcome::into_parts",
-    ),
-    (
-        "erek-analysis/src/module_link.rs",
-        "SpecifierPolicyChain::normalized_bundle_parts",
-    ),
     ("erek-cli/src/decompile.rs", "write_all"),
     ("erek-cli/src/decompile.rs", "write_all_owned"),
     (
@@ -301,9 +268,6 @@ const LEGACY_TUPLE_RETURN_LEDGER: &[(&str, &str)] = &[
     ("erek-cli/src/dis.rs", "write_all_owned"),
     ("erek-cli/src/rewrite.rs", "write_all"),
     ("erek-cli/src/rewrite.rs", "write_all_owned"),
-    ("erek-model-ohos/src/taint/preset.rs", "ohos_summaries"),
-    ("erek-model-rn/src/taint/preset.rs", "rn_summaries"),
-    ("erek-taint/src/summary.rs", "builtin_summaries"),
     ("erek/src/pipeline/decompile.rs", "write_all"),
     ("erek/src/pipeline/decompile.rs", "write_all_owned"),
     (

@@ -477,6 +477,7 @@ fn global_channel_skips_conduits_and_unbalanced_returns_with_origin() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -584,6 +585,7 @@ fn multi_scope_publication_deduplicates_and_drops_none_scopes() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -646,6 +648,7 @@ fn zero_reader_published_facts_appear_in_path_edges_without_polluting_facts_at()
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -757,6 +760,7 @@ fn step_budget_caps_deterministically_with_global_lane_active() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -773,6 +777,7 @@ fn step_budget_caps_deterministically_with_global_lane_active() {
             IfdsConfig {
                 follow_returns_past_seeds: true,
                 step_budget: Some(budget),
+                ..IfdsConfig::default()
             },
         )
         .solve();
@@ -784,6 +789,7 @@ fn step_budget_caps_deterministically_with_global_lane_active() {
             IfdsConfig {
                 follow_returns_past_seeds: true,
                 step_budget: Some(budget),
+                ..IfdsConfig::default()
             },
         )
         .solve();
@@ -804,6 +810,7 @@ fn step_budget_caps_deterministically_with_global_lane_active() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(full_steps),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -907,6 +914,7 @@ fn sp_reader_call_guard_throw_exit_reader_and_return_publication() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -962,6 +970,7 @@ fn sp_reader_call_guard_throw_exit_reader_and_return_publication() {
         IfdsConfig {
             follow_returns_past_seeds: false,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1008,10 +1017,11 @@ fn global_channel_projections_dedup_100_keys_to_single_wildcard() {
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
     let (p1, p2) = (build_prob(), build_prob());
-    let r1 = IfdsSolver::new(&m, &p1, &cg, cfg).solve();
-    let r2 = IfdsSolver::new(&m, &p2, &cg, cfg).solve();
+    let r1 = IfdsSolver::new(&m, &p1, &cg, cfg.clone()).solve();
+    let r2 = IfdsSolver::new(&m, &p2, &cg, cfg.clone()).solve();
 
     let wc_queries = p1
         .reader_queries
@@ -1116,6 +1126,7 @@ fn consecutive_identical_projected_facts_cached_without_reinterning() {
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();

@@ -324,7 +324,7 @@ fn mega_channel_json_stringify_and_primitive_prop_load_keep_pts_compact_and_unta
     );
     emit_void(&mut m, mb, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -422,7 +422,7 @@ fn mega_channel_two_hop_field_projection_escapes_only_matching_child_obj() {
     );
     emit_void(&mut m, mb, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -517,7 +517,7 @@ fn mega_channel_direct_mutation_and_host_escape_taint_all_stored_objects() {
         }
         emit_void(&mut m, mb, Op::Return { value: None });
 
-        let (_, tables, stats) = run(&m).into_parts();
+        let PtaParts { tables, stats, .. } = run(&m).into_parts();
         assert!(!stats.capped);
         let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -691,7 +691,7 @@ fn unconfirmed_map_get_dyn_key_does_not_activate_local_storage_dyn_read_until_co
     let arkui = build_ohos_reactive_index(&m, &links);
     assert!(!arkui.has_any_dyn_channel_read(ChannelDomain::DOMAIN_1));
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let q_rm = oracle.query(rm_res, rm_res_iid);
     assert!(!q_rm.has_unknown);
@@ -744,7 +744,11 @@ fn unconfirmed_map_get_dyn_key_does_not_activate_local_storage_dyn_read_until_co
     );
     emit_void(&mut m2, mb, Op::Return { value: None });
 
-    let (_, tables2, stats2) = run(&m2).into_parts();
+    let PtaParts {
+        tables: tables2,
+        stats: stats2,
+        ..
+    } = run(&m2).into_parts();
     let oracle2 = Rung2AliasOracle::new(&m2, tables2, stats2);
     let q_rl = oracle2.query(rl_res, rl_res_iid);
     assert!(q_rl.sites.contains(ls_obj_iid));

@@ -231,9 +231,17 @@ fn count_func_refs_in_nodes(
                 Expr::Closure { body, .. } => {
                     *closure_refs.entry(*body).or_insert(0) += 1;
                 }
-                Expr::Class { ctor, members, .. } => {
+                Expr::Class {
+                    ctor,
+                    member_buffer,
+                    members,
+                    ..
+                } => {
                     non_closure_refs.insert(*ctor);
-                    for &m in method_refs.get(*members) {
+                    for m in members {
+                        non_closure_refs.insert(m.func);
+                    }
+                    for &m in method_refs.get(*member_buffer) {
                         non_closure_refs.insert(m);
                     }
                 }

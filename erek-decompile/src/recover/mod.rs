@@ -1,4 +1,4 @@
-//! Stage A — expression recovery (design/decompile.md §4.1).
+//! Stage A — expression recovery.
 //!
 //! Per-block def-use walk over the lifted SSA:
 //!
@@ -49,7 +49,7 @@ use crate::fitness::{Fitness, elision_reason, fallback_note, fitness_of, op_name
 use crate::legalize::{Legalizer, is_legal_ident, sanitize};
 use crate::names::{
     DecompileIndex, NameScopes, local_name_in, module_slot_fallback, module_slot_names,
-    namespace_fallback, op_name_hint,
+    namespace_fallback,
 };
 
 /// One instruction's Stage-A outcome (the coverage histogram's unit).
@@ -72,7 +72,7 @@ pub enum Outcome {
 /// Per-op coverage counters.
 #[derive(Clone, Debug, Default)]
 pub struct OpStat {
-    /// The op's §5 fitness class.
+    /// The operation's [`Fitness`] classification.
     pub fitness: Option<Fitness>,
     /// Counts per [`Outcome`] (indexed by the outcome's discriminant).
     pub counts: [usize; 5],
@@ -409,7 +409,9 @@ pub fn builder_hook(module: &Module, chains: &UseDefChains, alloc: ValueId) -> V
 
 /// Run Stage A over one function.
 pub fn recover_func(module: &Module, func: FuncId) -> RecoveredFunc {
-    Recover::new(module, func, None).run()
+    Recover::new_ex(module, func, None, None, None, false)
+        .run_with_provenance()
+        .0
 }
 
 /// Run Stage A over one function using a shared module-level [`DecompileIndex`]
@@ -419,11 +421,35 @@ pub fn recover_func_with_index(
     func: FuncId,
     index: &DecompileIndex,
 ) -> RecoveredFunc {
-    Recover::new(module, func, Some(index)).run()
+    Recover::new_ex(module, func, Some(index), None, None, false)
+        .run_with_provenance()
+        .0
+}
+
+/// Internal Stage-A entrypoint supporting zero-mutation [`erek_ir::SymbolOverlay`],
+/// explicit split-mode selection, and opt-in [`crate::anchor::FuncProvenance`]
+/// capture (`#148`).
+pub(crate) fn recover_func_ex(
+    module: &Module,
+    func: FuncId,
+    index: Option<&DecompileIndex>,
+    overlay: Option<&erek_ir::SymbolOverlay>,
+    split_mode_override: Option<bool>,
+    capture_anchors: bool,
+) -> (RecoveredFunc, Option<Box<crate::anchor::FuncProvenance>>) {
+    Recover::new_ex(
+        module,
+        func,
+        index,
+        overlay,
+        split_mode_override,
+        capture_anchors,
+    )
+    .run_with_provenance()
 }
 
 /// The decompilation kind of a function: the file-metadata kind,
-/// upgraded on definitive BODY evidence (design/decompile.md §5).
+/// upgraded on definitive BODY evidence.
 ///
 /// Legacy format 9.0.0.0 files do not tag async functions in
 /// the method metadata — an async method reads `FunctionKind::Function`
@@ -431,7 +457,7 @@ pub fn recover_func_with_index(
 /// (`AsyncFunctionEnter` + the per-await suspend/resume plumbing).
 /// Trusting the metadata emitted `await` into a non-async body (a JS
 /// syntax error rejected by the `es2abc` recompile gate on legacy format 9.0.0.0
-/// packages — design/decompile.md). es2abc emits
+/// packages). es2abc emits
 /// `AsyncFunctionEnter` ONLY for async functions (es2panda
 /// `asyncFunctionBuilder.cpp` `Prepare`), so its presence is decisive:
 /// a metadata-plain function carrying the entry op IS async. The
@@ -467,13 +493,14 @@ pub fn effective_kind(module: &Module, func: FuncId) -> FunctionKind {
     if has_enter { upgraded } else { f.kind }
 }
 
-/// Whether an op acts as a Stage-A expression-inlining barrier (§4.1).
+/// Whether an op acts as a Stage-A expression-inlining barrier.
 ///
 /// Value-compute operators (`BinaryOp`, `UnaryOp`, `Compare`) and
 /// `GetPropIterator` (`for..in` header plumbing) inline into their single
 /// same-block consumer when no side-effecting call/property/store barrier
-/// intervenes; unused occurrences still stay live statements via
-/// [`erek_ir::Effects::is_removable_if_unused`] (`ADR-16` / `R2-D2`).
+/// intervenes; unused occurrences still stay live statements whenever
+/// [`erek_ir::Effects::is_removable_if_unused`] is `false` so observable
+/// coercion or runtime throw effects are never dropped silently.
 pub(crate) fn inline_barrier(op: &Op) -> bool {
     match op {
         Op::BinaryOp { .. }
@@ -1019,11 +1046,30 @@ pub(super) struct Recover<'m> {
     pub(super) paired_ctor_calls: HashMap<InstId, (InstId, ValueId, erek_ir::ClassId)>,
     /// Lazily-cached mutated local/lexical/global/module identifier names in `func` (`#68`).
     pub(super) mutated_ident_names: Option<HashSet<String>>,
+    /// Enclosing [`erek_ir::ClassId`] of `func`.
+    pub(super) class_id: erek_ir::ClassId,
+    /// Optional zero-mutation display symbolication overlay (`#148`).
+    pub(super) overlay: Option<&'m erek_ir::SymbolOverlay>,
+    /// Optional explicit override for split-mode foreign record entry stubbing (`#148`).
+    pub(super) split_mode_override: Option<bool>,
+    /// Optional flat instruction provenance ledger populated when `capture_anchors` is `true`.
+    pub(super) provenance: Option<Box<crate::anchor::FuncProvenance>>,
+    /// Active basic block receiving expression provenance during `step_inst` / phi tail lowering.
+    pub(super) active_prov_block: Option<BlockId>,
+    /// Precision attributed to the statement(s) emitted by the active instruction.
+    pub(super) active_inst_precision: crate::anchor::AnchorPrecision,
     pub(super) histogram: BTreeMap<&'static str, OpStat>,
 }
 
 impl<'m> Recover<'m> {
-    fn new(module: &'m Module, func: FuncId, index: Option<&'m DecompileIndex>) -> Self {
+    fn new_ex(
+        module: &'m Module,
+        func: FuncId,
+        index: Option<&'m DecompileIndex>,
+        overlay: Option<&'m erek_ir::SymbolOverlay>,
+        split_mode_override: Option<bool>,
+        capture_anchors: bool,
+    ) -> Self {
         let is_derived_ctor = module.func(func).is_some_and(|fd| {
             fd.blocks.iter().any(|&bid| {
                 module.block(bid).is_some_and(|bl| {
@@ -1044,9 +1090,13 @@ impl<'m> Recover<'m> {
                 })
             })
         });
+        let class_id = module
+            .func(func)
+            .map_or(erek_ir::ClassId::new(0), |fd| fd.class_id);
         let is_static_dialect = module
             .func(func)
             .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS);
+        let active_overlay = crate::names::active_symbol_overlay(overlay);
         let mut r = Recover {
             hidden_params: 0,
             module,
@@ -1077,6 +1127,12 @@ impl<'m> Recover<'m> {
             paired_new_objects: HashMap::new(),
             paired_ctor_calls: HashMap::new(),
             mutated_ident_names: None,
+            class_id,
+            overlay: active_overlay,
+            split_mode_override,
+            provenance: capture_anchors.then(|| Box::new(crate::anchor::FuncProvenance::new(func))),
+            active_prov_block: None,
+            active_inst_precision: crate::anchor::AnchorPrecision::Exact,
             histogram: BTreeMap::new(),
         };
         r.precompute_positions();
@@ -1180,23 +1236,38 @@ impl<'m> Recover<'m> {
             .add(fitness_of(op), outcome);
     }
 
-    fn run(mut self) -> RecoveredFunc {
+    fn run_with_provenance(
+        mut self,
+    ) -> (RecoveredFunc, Option<Box<crate::anchor::FuncProvenance>>) {
         let Some(f) = self.module.func(self.func) else {
-            return RecoveredFunc {
-                func: self.func,
-                name: String::new(),
-                kind: FunctionKind::Function,
-                params: Vec::new(),
-                hidden_params: 0,
-                blocks: Vec::new(),
-                histogram: BTreeMap::new(),
-            };
+            return (
+                RecoveredFunc {
+                    func: self.func,
+                    name: String::new(),
+                    kind: FunctionKind::Function,
+                    params: Vec::new(),
+                    hidden_params: 0,
+                    blocks: Vec::new(),
+                    histogram: BTreeMap::new(),
+                },
+                self.provenance,
+            );
         };
-        let name = sym_str(self.module, f.name);
+        let raw_name = sym_str(self.module, f.name);
+        let name = if matches!(raw_name.as_str(), "func_main_0" | "<ctor>" | "<cctor>")
+            || f.role.is_module_init()
+        {
+            raw_name
+        } else {
+            crate::names::overlay_func_leaf_name(self.overlay, self.func).unwrap_or(raw_name)
+        };
         // Bug A: the body evidence wins over the metadata gap (3.2-era
         // files do not tag async functions) — see [`effective_kind`].
         let kind = effective_kind(self.module, self.func);
         let block_ids = f.blocks.clone();
+        if let Some(prov) = self.provenance.as_mut() {
+            prov.block_order = block_ids.clone();
+        }
 
         self.reserve_module_slot_names();
         self.collect_referenced_bare_names();
@@ -1235,6 +1306,7 @@ impl<'m> Recover<'m> {
         let mut phi_tail: Vec<PendingPhiAssign> = Vec::new();
 
         for &b in &block_ids {
+            self.active_prov_block = Some(b);
             let insts = self
                 .module
                 .block(b)
@@ -1252,15 +1324,18 @@ impl<'m> Recover<'m> {
         }
         self.flush_phi_tail(&mut blocks, &block_index, phi_tail);
 
-        RecoveredFunc {
-            func: self.func,
-            name,
-            kind,
-            params: self.param_names.clone(),
-            hidden_params: self.hidden_params,
-            blocks,
-            histogram: self.histogram.clone(),
-        }
+        (
+            RecoveredFunc {
+                func: self.func,
+                name,
+                kind,
+                params: self.param_names.clone(),
+                hidden_params: self.hidden_params,
+                blocks,
+                histogram: self.histogram.clone(),
+            },
+            self.provenance,
+        )
     }
 
     fn mint_params(&mut self) {
@@ -1511,7 +1586,8 @@ impl<'m> Recover<'m> {
         }) {
             return None;
         }
-        let raw = sym_str(self.module, fd.name);
+        let raw = crate::names::overlay_func_leaf_name(self.overlay, self.func)
+            .unwrap_or_else(|| sym_str(self.module, fd.name));
         let unmangled = crate::legalize::unmangle_es2abc_name(&raw).unwrap_or(raw.as_str());
         if unmangled.is_empty() {
             return None;

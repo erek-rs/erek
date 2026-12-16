@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_analysis::dataflow::ifds::{CallGraphOracle, IfdsProblem, IfdsResult};
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_analysis::{CancelToken, ExecutionError};
 use erek_ir::op::EtsAsyncKind;
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
 
@@ -18,7 +19,7 @@ use crate::fact::{Fact, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::names::is_call_op;
 use crate::problem::{FuncBitSet, TaintProblem};
 
-use super::{PathStep, SinkHit};
+use super::{PathStep, SinkHit, check_cancel};
 
 /// Compact factored path-edge state `(source_fact_id, inst, target_fact_id)` (`#99`).
 type EdgeKey = (u32, InstId, u32);
@@ -104,12 +105,17 @@ impl<'m> PathIndex<'m> {
         module: &'m Module,
         links: &'m ModuleLinkTable,
         result: &IfdsResult<Fact>,
-    ) -> Self {
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self, ExecutionError> {
+        check_cancel(cancel)?;
         let block_func = links.block_func_slice();
         let mut reached_set = FuncBitSet::new(module.functions.len());
         let mut reached_funcs: Vec<FuncId> = Vec::new();
         let mut raw_facts_at_inst: HashMap<InstId, Vec<u32>> = HashMap::new();
-        for &(target_node, dst_id) in result.reached_node_facts() {
+        for (idx, &(target_node, dst_id)) in result.reached_node_facts().iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(inst) = module.inst(target_node)
                 && let Some(fid) = block_func.get(inst.block.index()).copied().flatten()
             {
@@ -122,7 +128,10 @@ impl<'m> PathIndex<'m> {
                     .push(dst_id);
             }
         }
-        for &(_, origin) in result.global_origins() {
+        for (idx, &(_, origin)) in result.global_origins().iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(inst) = module.inst(origin.publisher)
                 && let Some(fid) = block_func.get(inst.block.index()).copied().flatten()
                 && reached_set.set(fid.index())
@@ -138,6 +147,7 @@ impl<'m> PathIndex<'m> {
 
         let mut inst_pos_in_block: HashMap<InstId, u32> = HashMap::new();
         for &func in &reached_funcs {
+            check_cancel(cancel)?;
             let Some(f) = module.func(func) else {
                 continue;
             };
@@ -155,6 +165,7 @@ impl<'m> PathIndex<'m> {
         let mut block_has_catch_all: HashSet<BlockId> = HashSet::new();
         let mut handler_entry_exc: HashMap<InstId, erek_ir::ValueId> = HashMap::new();
         for &func in &reached_funcs {
+            check_cancel(cancel)?;
             let Some(f) = module.func(func) else {
                 continue;
             };
@@ -202,6 +213,7 @@ impl<'m> PathIndex<'m> {
         let mut calls_at_return_site: HashMap<InstId, Vec<InstId>> = HashMap::new();
         let mut rs_buf: Vec<InstId> = Vec::new();
         for &func in &reached_funcs {
+            check_cancel(cancel)?;
             let Some(f) = module.func(func) else {
                 continue;
             };
@@ -284,7 +296,7 @@ impl<'m> PathIndex<'m> {
                 uncaught_calls_of.insert(func, uncaught_calls);
             }
         }
-        PathIndex {
+        Ok(PathIndex {
             block_func,
             facts_at_inst,
             inst_pos_in_block,
@@ -293,7 +305,7 @@ impl<'m> PathIndex<'m> {
             exits_of,
             uncaught_calls_of,
             calls_at_return_site,
-        }
+        })
     }
 
     pub(super) fn func_of_inst(&self, module: &Module, inst: InstId) -> Option<FuncId> {
@@ -333,7 +345,9 @@ pub(super) fn reconstruct_path(
     result: &IfdsResult<Fact>,
     index: &PathIndex<'_>,
     hit: &SinkHit,
-) -> ((FuncId, Fact), Vec<PathStep>) {
+    cancel: Option<&CancelToken>,
+) -> Result<((FuncId, Fact), Vec<PathStep>), ExecutionError> {
+    check_cancel(cancel)?;
     let step_of = |inst: InstId| -> PathStep {
         let i = module.inst(inst);
         PathStep {
@@ -357,7 +371,7 @@ pub(super) fn reconstruct_path(
 
     let zero_id = result.id_of_fact(&Fact::Zero);
     let Some(hit_fact_id) = result.id_of_fact(&Fact::Taint(hit.fact.clone())) else {
-        return fallback();
+        return Ok(fallback());
     };
     let mut start_src: Option<u32> = None;
     result.for_each_anchor_at(hit.call, hit_fact_id, |src_id| {
@@ -366,7 +380,7 @@ pub(super) fn reconstruct_path(
         }
     });
     let Some(start_src_id) = start_src else {
-        return fallback();
+        return Ok(fallback());
     };
     let start_edge: EdgeKey = (start_src_id, hit.call, hit_fact_id);
 
@@ -392,6 +406,7 @@ pub(super) fn reconstruct_path(
     let mut seed_edge: Option<(EdgeKey, FuncId)> = None;
 
     'bfs: while let Some(edge) = zero_queue.pop_front().or_else(|| queue.pop_front()) {
+        check_cancel(cancel)?;
         let (src_id, n, dst_id) = edge;
         // Terminal: a seed edge (Zero, sp, non-zero fact), unless `dst_id` arrived at `sp`
         // via a non-seed `GlobalLane` publication.
@@ -566,11 +581,13 @@ pub(super) fn reconstruct_path(
                     zero_id,
                     dst_fact,
                     dst_local,
+                    cancel,
                     &mut replay_buf,
                     &mut preds,
-                );
+                )?;
             }
         }
+        check_cancel(cancel)?;
         for &pred_edge in &preds {
             if Some(pred_edge.0) == zero_id && pred_edge != edge && visited.insert(pred_edge) {
                 parent.insert(pred_edge, edge);
@@ -609,12 +626,13 @@ pub(super) fn reconstruct_path(
         }
     }
 
+    check_cancel(cancel)?;
     let Some((seed_ek, seed_func)) = seed_edge else {
-        return fallback();
+        return Ok(fallback());
     };
     let (_, _, seed_dst) = seed_ek;
     let Some(seed_fact) = result.fact_by_id(seed_dst).cloned() else {
-        return fallback();
+        return Ok(fallback());
     };
     let seed = (seed_func, seed_fact);
 
@@ -632,7 +650,7 @@ pub(super) fn reconstruct_path(
         .into_iter()
         .map(|(_, node, _)| step_of(node))
         .collect();
-    (seed, path)
+    Ok((seed, path))
 }
 
 /// Whether `pred_inst -> succ_inst` can mint/transform into `dst_fact` inside a
@@ -856,9 +874,10 @@ fn collect_sparse_intraproc_or_return_preds(
     zero_id: Option<u32>,
     dst_fact: Option<&Fact>,
     dst_local: Option<erek_ir::ValueId>,
+    cancel: Option<&CancelToken>,
     replay_buf: &mut Vec<Fact>,
     preds: &mut Vec<EdgeKey>,
-) {
+) -> Result<(), ExecutionError> {
     let check_return_site = |u: InstId, replay_buf: &mut Vec<Fact>| -> Option<Vec<EdgeKey>> {
         let calls = index.calls_at_return_site.get(&u)?;
         let handler_exc = index.handler_entry_exc.get(&u).copied();
@@ -935,7 +954,7 @@ fn collect_sparse_intraproc_or_return_preds(
 
     if let Some(exit_preds) = check_return_site(n, replay_buf) {
         preds.extend(exit_preds);
-        return;
+        return Ok(());
     }
 
     // Fast path: check immediate CFG & call-bypass predecessors of `n`.
@@ -1007,11 +1026,11 @@ fn collect_sparse_intraproc_or_return_preds(
 
     if !exact_preds.is_empty() {
         preds.extend(exact_preds);
-        return;
+        return Ok(());
     }
     if !mint_preds.is_empty() {
         preds.extend(mint_preds);
-        return;
+        return Ok(());
     }
 
     let mut visited_insts: HashSet<InstId> = HashSet::from([n]);
@@ -1036,12 +1055,13 @@ fn collect_sparse_intraproc_or_return_preds(
     let local_fields_empty = dst_local.is_some_and(|v| v != UNCAUGHT_EXCEPTION_VALUE)
         && dst_fact.is_some_and(|f| matches!(f, Fact::Taint(tf) if tf.fields.is_empty()));
     while let Some(u) = bfs_q.pop_front() {
+        check_cancel(cancel)?;
         if visited_insts.len() > 4096 {
             break;
         }
         if let Some(exit_preds) = check_return_site(u, replay_buf) {
             preds.extend(exit_preds);
-            return;
+            return Ok(());
         }
         let step_preds = inst_preds(module, index, u);
         let step_calls = index
@@ -1067,11 +1087,11 @@ fn collect_sparse_intraproc_or_return_preds(
         }
         if !exact_preds.is_empty() {
             preds.extend(exact_preds);
-            return;
+            return Ok(());
         }
         if !mint_preds.is_empty() {
             preds.extend(mint_preds);
-            return;
+            return Ok(());
         }
         let stops_local_def = |iid: InstId| -> bool {
             local_fields_empty && module.inst(iid).and_then(|i| i.result) == dst_local
@@ -1094,6 +1114,7 @@ fn collect_sparse_intraproc_or_return_preds(
     }
 
     preds.extend(zero_preds);
+    Ok(())
 }
 
 /// The `Op` variant name for reporting (Debug-prefix; no per-variant

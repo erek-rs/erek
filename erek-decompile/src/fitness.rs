@@ -1,27 +1,29 @@
-//! The §5 fitness audit as executable data: per-op class (Trivial /
-//! NeedsWork / Hard), the Stage-A mapping, and — for the elided `Throw*`
-//! guard family — the documented elision reason.
+//! Per-[`Op`] decompilation fitness taxonomy (`Trivial`, `NeedsWork`, `Hard`),
+//! Stage-A classification, and documented guard-elision and fallback reasons.
 //!
-//! The corpus gate's coverage histogram is keyed by this table, so the
-//! table is the single source of truth for "expressed vs fallback per
-//! the §5 fitness table".
+//! Workspace coverage histograms and fallback-honesty gates key directly off
+//! [`fitness_of`], [`elision_reason`], and [`fallback_note`], making this
+//! module the single executable source of truth for expressed, elided, and
+//! fallback IR operations across both `Dialect::DynamicEcma` and
+//! `Dialect::StaticArkTS`.
 
 use erek_ir::op::Op;
 
-/// Fitness class (design/decompile.md §5).
-///
-/// Count note: §5's summary line claims T=31/N=49, but the §5 per-row
-/// table itself marks **32** rows T (row 87 `Debugger` included) and
-/// therefore 48 N — the per-row markings are the source of truth here
-/// (the same doc-drift resolution as IR gap G5; reported by d-P2).
+/// Per-[`Op`] decompilation fitness class (`Trivial`, `NeedsWork`, or `Hard`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Fitness {
-    /// Trivially expressible (direct syntactic mapping). 32 ops per the
-    /// row-level table (the §5 summary's "31" is doc drift — see above).
+    /// Trivially expressible via a direct 1-to-1 syntactic mapping at Stage A
+    /// (`36` [`Op`] variants, including `StoreGlobalRecord`, `TryStoreGlobal`,
+    /// `AwaitUncaught`, and `Debugger`).
     Trivial,
-    /// Needs work (fold rule / reconstruction / naming dependency). 48 ops.
+    /// Requires multi-instruction Stage-A or Stage-B folding, control-flow or
+    /// state-machine reconstruction, lexical/module slot naming, or typed
+    /// `Dialect::StaticArkTS` recovery.
     NeedsWork,
-    /// Hard (driver-plumbing or no direct surface syntax). 7 ops.
+    /// Coroutine/iterator driver plumbing or runtime-only construct with no
+    /// standalone ECMAScript surface syntax (`9` [`Op`] variants; folded away
+    /// when part of a recognized generator/async pattern, or emitted as an
+    /// explicit loud fallback comment otherwise).
     Hard,
 }
 
@@ -157,11 +159,12 @@ pub fn op_name(op: &Op) -> &'static str {
     }
 }
 
-/// The fitness class of an op (the §5 table verbatim).
+/// Classify `op` into its [`Fitness`] tier ([`Fitness::Trivial`],
+/// [`Fitness::NeedsWork`], or [`Fitness::Hard`]).
 pub fn fitness_of(op: &Op) -> Fitness {
     use Op::*;
     match op {
-        // ── T = 32 (trivially expressible; per-row table) ──
+        // ── T = 36 (trivially expressible via direct Stage-A syntactic mapping) ──
         BinaryOp { .. }
         | Compare { .. }
         | Mov { .. }
@@ -256,9 +259,8 @@ pub const fn is_static_op(op: &Op) -> bool {
 
 /// The documented elision reason for the `Throw*` guard family (and the
 /// async/generator/concurrent machinery bookkeeping) — `Some` iff Stage A
-/// elides the op on purpose (design/decompile.md §4.2.6 "the `Throw*`
-/// guard family → elided", §5 rows 58–65/72, R6: a future `--keep-guards`
-/// flag re-enables them).
+/// elides the op on purpose ("the `Throw*` guard family → elided", rows
+/// 58–65/72, R6: a future `--keep-guards` flag re-enables them).
 pub fn elision_reason(op: &Op) -> Option<&'static str> {
     use Op::*;
     Some(match op {

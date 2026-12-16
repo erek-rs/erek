@@ -1,4 +1,4 @@
-//! Post-solve call-graph and sparse answer-table materialization (`Pta::into_solved`),
+//! Post-solve call-graph and sparse answer-table materialization (`Pta::try_into_solved`),
 //! transitive escape classification (`compute_externally_invocable`), and [`Rung2AliasOracle`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,6 +20,7 @@ use crate::dataflow::heap::{
     value_has_local_phi,
 };
 use crate::dataflow::ifds::CallGraphOracle;
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 #[cfg(doc)]
@@ -154,27 +155,33 @@ impl<'m> Pta<'m> {
     /// and sparse [`Rung2Tables`] components (`#78`, `#98`).
     #[expect(
         clippy::type_complexity,
-        reason = "internal destructuring tuple consumed solely by PtaSession::finish"
+        reason = "internal destructuring tuple consumed solely by PtaSession::try_finish"
     )]
     #[inline(never)]
-    pub(super) fn into_solved(
+    pub(super) fn try_into_solved(
         mut self: Box<Self>,
         env_rounds: usize,
+        mut steps: usize,
         root_sliced: bool,
         roots: Option<&[FuncId]>,
-    ) -> (
-        CallGraph,
-        Vec<u32>,
-        Vec<ValueAnswer>,
-        Vec<Arc<EnvState>>,
-        SingletonSiteClassifier,
-        Box<[u64]>,
-        Box<[u64]>,
-        Box<[u64]>,
-        Box<[u64]>,
-        Option<Arc<ClosedDispatchIndex>>,
-        PtaStats,
-    ) {
+        cancel: Option<&CancelToken>,
+    ) -> Result<
+        (
+            CallGraph,
+            Vec<u32>,
+            Vec<ValueAnswer>,
+            Vec<Arc<EnvState>>,
+            SingletonSiteClassifier,
+            Box<[u64]>,
+            Box<[u64]>,
+            Box<[u64]>,
+            Box<[u64]>,
+            Option<Arc<ClosedDispatchIndex>>,
+            PtaStats,
+        ),
+        ExecutionError,
+    > {
+        check_cancel(cancel)?;
         if root_sliced && !self.stats.capped {
             let scanned_funcs: DetHashSet<FuncId> = self.scanned.iter().map(|&(f, _)| f).collect();
             let mut seeded_unscanned = false;
@@ -248,10 +255,10 @@ impl<'m> Pta<'m> {
                 }
             }
             if seeded_unscanned {
-                let mut finish_steps = 0usize;
-                self.pump(&mut finish_steps);
+                self.try_pump(&mut steps)?;
             }
         }
+        check_cancel(cancel)?;
         let Pta {
             module,
             links,
@@ -369,6 +376,7 @@ impl<'m> Pta<'m> {
         drop(pta_targets);
 
         let mut graph = CallGraph::from_edges(sites);
+        check_cancel(cancel)?;
 
         // ── Externally-invocable classification & Sparse Value answers ───
         let recorded_funcs: BTreeSet<FuncId> = scanned
@@ -411,6 +419,7 @@ impl<'m> Pta<'m> {
             mega_storage_direct_objs,
             const_method_refs,
         ));
+        check_cancel(cancel)?;
 
         let n_funcs = module.functions.len();
         let mut externally_invocable_bits = vec![0u64; n_funcs.div_ceil(64)].into_boxed_slice();
@@ -625,7 +634,10 @@ impl<'m> Pta<'m> {
         let mut base_has_mega_canary = false;
         let mut rec_has_mega_canary = false;
 
-        for (vid, ctx, pid) in local_keys {
+        for (li, (vid, ctx, pid)) in local_keys.into_iter().enumerate() {
+            if (li & 63) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(prev) = cur_vid
                 && prev != vid
             {
@@ -722,7 +734,10 @@ impl<'m> Pta<'m> {
                 .collect()
         };
         let mut lex_sites_buf: Vec<InstId> = Vec::new();
-        for func in lex_funcs {
+        for (lfi, func) in lex_funcs.into_iter().enumerate() {
+            if (lfi & 63) == 0 {
+                check_cancel(cancel)?;
+            }
             let Some(f) = module.func(func) else {
                 continue;
             };
@@ -885,6 +900,7 @@ impl<'m> Pta<'m> {
             may_run_unrecorded,
             base_scanned,
         ));
+        check_cancel(cancel)?;
 
         // Whole-module closed-dispatch refinement (`#97`): upgrades sealed class
         // & reactive reactive reactive component method calls (including uncalled methods like
@@ -922,13 +938,15 @@ impl<'m> Pta<'m> {
 
         let singletons =
             SingletonSiteClassifier::build_with_links(module, links, &graph, config.harness_func);
+        check_cancel(cancel)?;
 
         let stats = PtaStats {
             env_rounds,
+            steps_taken: steps,
             root_sliced,
             ..stats_engine
         };
-        (
+        Ok((
             graph,
             answer_slot,
             answer_entries,
@@ -940,7 +958,7 @@ impl<'m> Pta<'m> {
             scanned_complete_bits,
             closed_dispatch,
             stats,
-        )
+        ))
     }
 }
 

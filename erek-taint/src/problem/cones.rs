@@ -1798,7 +1798,10 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        for &(csym, wiid, wval) in self.reactive.channel_value_operands() {
+        for w in self.reactive.channel_value_operands() {
+            let csym = w.channel_sym;
+            let wiid = w.inst;
+            let wval = w.value;
             let mut w_sites = {
                 let oracle = self.oracle.borrow();
                 let mut s = oracle.known_sites_at(wval, wiid);
@@ -1831,7 +1834,10 @@ impl<'m> TaintProblem<'m> {
 
         let mut summary_elem_edges: HashMap<InstId, Box<[InstId]>> = HashMap::new();
         if is_rung2_oracle {
-            for &(cons_iid, prov_iid, prov_val) in self.reactive.context_provider_links() {
+            for link in self.reactive.context_provider_links() {
+                let cons_iid = link.consume_call;
+                let prov_iid = link.provider_call;
+                let prov_val = link.provider_value;
                 let val_known = self.oracle.borrow().known_sites_at(prov_val, prov_iid);
                 {
                     let clist = store_edges.entry(cons_iid).or_default();

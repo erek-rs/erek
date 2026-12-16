@@ -831,6 +831,7 @@ fn partitioned_incoming_and_end_summary_preserve_bit_exact_dense_edges_and_unbal
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
 
     let setup = |p: &mut SparseDiffProblem| {
@@ -844,13 +845,13 @@ fn partitioned_incoming_and_end_summary_preserve_bit_exact_dense_edges_and_unbal
     let mut base_prob =
         SparseDiffProblem::new(vec![(driver, DslFact::Zero), (callee, DslFact::Zero)]);
     setup(&mut base_prob);
-    let res_base = IfdsSolver::new(&m, &base_prob, &cg, cfg).solve();
+    let res_base = IfdsSolver::new(&m, &base_prob, &cg, cfg.clone()).solve();
 
     let mut part_prob =
         SparseDiffProblem::new(vec![(driver, DslFact::Zero), (callee, DslFact::Zero)]);
     setup(&mut part_prob);
     part_prob.partition_ctr = true;
-    let res_part = IfdsSolver::new(&m, &part_prob, &cg, cfg).solve();
+    let res_part = IfdsSolver::new(&m, &part_prob, &cg, cfg.clone()).solve();
 
     // 100% bit-exact path edges and step count when `sparse_enabled == false`!
     assert_eq!(res_part.raw_path_edges(), res_base.raw_path_edges());
@@ -870,7 +871,7 @@ fn partitioned_incoming_and_end_summary_preserve_bit_exact_dense_edges_and_unbal
     sparse_prob.partition_ctr = true;
     sparse_prob.sparse = true;
     sparse_prob.use_fact_class = true;
-    let res_sparse = IfdsSolver::new(&m, &sparse_prob, &cg, cfg).solve();
+    let res_sparse = IfdsSolver::new(&m, &sparse_prob, &cg, cfg.clone()).solve();
 
     for check in [callee_ret, driver_ret, unbal_caller_ret] {
         assert_eq!(

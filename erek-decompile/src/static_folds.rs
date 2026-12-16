@@ -28,7 +28,7 @@ use crate::structure::{Leaf, SNode};
 // ── Static Descriptor & ArkTS 1.2 Type Formatting ───────────────────────────
 
 /// Format a fixed-width [`StaticScalarTy`] as its canonical ArkTS 1.2 built-in
-/// type keyword (`design/static-core.md` §4, `#68`).
+/// type keyword (`#68`).
 #[must_use]
 #[inline]
 pub const fn format_static_scalar_ty(ty: StaticScalarTy) -> &'static str {

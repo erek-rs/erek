@@ -3,6 +3,19 @@
 
 use super::*;
 
+pub(in crate::structure) struct CrossArmDup {
+    pub(in crate::structure) nodes: Vec<SNode>,
+    pub(in crate::structure) stop: DupStop,
+    pub(in crate::structure) block_count: usize,
+    pub(in crate::structure) blocks: Vec<BlockId>,
+}
+
+pub(in crate::structure) struct DupBudget<'a> {
+    pub(in crate::structure) visited: &'a mut BTreeSet<BlockId>,
+    pub(in crate::structure) dup_order: &'a mut Vec<BlockId>,
+    pub(in crate::structure) stmts: &'a mut usize,
+}
+
 impl<'m> Ctx<'m> {
     /// The es2abc `if (c) goto shared; else {…}` / short-circuit idiom
     /// leaves a forward edge from one conditional arm into its sibling
@@ -27,7 +40,7 @@ impl<'m> Ctx<'m> {
         &mut self,
         site: BlockId,
         target: BlockId,
-    ) -> Option<(Vec<SNode>, DupStop, usize)> {
+    ) -> Option<CrossArmDup> {
         self.cross_arm_dup_inner(site, target, false)
     }
 
@@ -36,7 +49,7 @@ impl<'m> Ctx<'m> {
         site: BlockId,
         target: BlockId,
         dry_run: bool,
-    ) -> Option<(Vec<SNode>, DupStop, usize)> {
+    ) -> Option<CrossArmDup> {
         const MAX_BLOCKS: usize = 8;
         const MAX_STMTS: usize = 128;
         let site_plan = self.f_mut().plan_of(site);
@@ -58,12 +71,14 @@ impl<'m> Ctx<'m> {
         let mut segs: Vec<(Option<usize>, Vec<SNode>)> = Vec::new();
         let mut cur = target;
         let mut visited = BTreeSet::new();
+        let mut dup_order: Vec<BlockId> = Vec::new();
         let mut stmts = 0usize;
         let mut stop = None;
         loop {
             if !visited.insert(cur) || visited.len() > MAX_BLOCKS {
                 return None;
             }
+            dup_order.push(cur);
             if boundary.as_ref().is_some_and(|b| !b.contains(&cur)) {
                 return None; // defensive: the walk stays in the arm
             }
@@ -193,8 +208,7 @@ impl<'m> Ctx<'m> {
                     let local_stop = self.tail_merge(t, f, &boundary, None);
                     let mut walk_arm = |entry: BlockId,
                                         phi: Vec<Stmt>,
-                                        visited: &mut BTreeSet<BlockId>,
-                                        stmts: &mut usize|
+                                        budget: &mut DupBudget<'_>|
                      -> Option<(Vec<SNode>, DupStop)> {
                         let mut head: Vec<SNode> = Vec::new();
                         Self::push_stmts(&mut head, Self::stmts_leaves(&phi));
@@ -202,12 +216,17 @@ impl<'m> Ctx<'m> {
                             return Some((head, DupStop::Rejoin(entry)));
                         }
                         let (mut nodes, stop) =
-                            self.dup_tree(entry, &boundary, local_stop, visited, stmts, 1)?;
+                            self.dup_tree(entry, &boundary, local_stop, budget, 1)?;
                         head.append(&mut nodes);
                         Some((head, stop))
                     };
-                    let (then, then_stop) = walk_arm(t, phi_t, &mut visited, &mut stmts)?;
-                    let (otherwise, else_stop) = walk_arm(f, phi_f, &mut visited, &mut stmts)?;
+                    let mut budget = DupBudget {
+                        visited: &mut visited,
+                        dup_order: &mut dup_order,
+                        stmts: &mut stmts,
+                    };
+                    let (then, then_stop) = walk_arm(t, phi_t, &mut budget)?;
+                    let (otherwise, else_stop) = walk_arm(f, phi_f, &mut budget)?;
                     let cont = match (then_stop, else_stop) {
                         (DupStop::Terminal, DupStop::Terminal) => None,
                         (DupStop::Rejoin(a), DupStop::Rejoin(b)) if a == b => Some(a),
@@ -224,7 +243,7 @@ impl<'m> Ctx<'m> {
                         None => DupStop::Terminal,
                         Some(m) => {
                             let (mut tail, stop) =
-                                self.dup_tree(m, &boundary, None, &mut visited, &mut stmts, 0)?;
+                                self.dup_tree(m, &boundary, None, &mut budget, 0)?;
                             tree_nodes.append(&mut tail);
                             stop
                         }
@@ -254,7 +273,12 @@ impl<'m> Ctx<'m> {
             unreachable!("the dup walk only breaks after setting `stop`")
         };
         if dry_run {
-            return Some((Vec::new(), stop, visited.len()));
+            return Some(CrossArmDup {
+                nodes: Vec::new(),
+                stop,
+                block_count: visited.len(),
+                blocks: dup_order,
+            });
         }
         // Assemble: segments whose plan differs from the site's get
         // their own try/catch wrapper (catch clauses are populated iteratively
@@ -293,7 +317,12 @@ impl<'m> Ctx<'m> {
                 out.extend(nodes);
             }
         }
-        Some((out, stop, visited.len()))
+        Some(CrossArmDup {
+            nodes: out,
+            stop,
+            block_count: visited.len(),
+            blocks: dup_order,
+        })
     }
 
     /// The block set of the tightest conditional ARM whose
@@ -386,8 +415,7 @@ impl<'m> Ctx<'m> {
         root_cur: BlockId,
         boundary: &BTreeSet<BlockId>,
         root_stop_at: Option<BlockId>,
-        visited: &mut BTreeSet<BlockId>,
-        stmts: &mut usize,
+        budget: &mut DupBudget<'_>,
         root_depth: usize,
     ) -> Option<(Vec<SNode>, DupStop)> {
         enum DupTask {
@@ -439,9 +467,10 @@ impl<'m> Ctx<'m> {
                     if depth > MAX_DEPTH {
                         return None;
                     }
-                    if !visited.insert(cur) || visited.len() > MAX_BLOCKS {
+                    if !budget.visited.insert(cur) || budget.visited.len() > MAX_BLOCKS {
                         return None;
                     }
+                    budget.dup_order.push(cur);
                     if self.f().loop_headers.contains(&cur) {
                         return None;
                     }
@@ -449,8 +478,8 @@ impl<'m> Ctx<'m> {
                         return None;
                     }
                     let parts = self.block_parts(cur);
-                    *stmts += parts.main.len() + parts.phi.len();
-                    if *stmts > MAX_STMTS {
+                    *budget.stmts += parts.main.len() + parts.phi.len();
+                    if *budget.stmts > MAX_STMTS {
                         return None;
                     }
                     match parts.term {
@@ -646,7 +675,12 @@ impl<'m> Ctx<'m> {
         target: BlockId,
         follow: Follow,
     ) -> Option<Vec<SNode>> {
-        let (mut nodes, stop, nblocks) = self.cross_arm_dup(site, target)?;
+        let CrossArmDup {
+            mut nodes,
+            stop,
+            block_count: nblocks,
+            blocks: dup_blocks,
+        } = self.cross_arm_dup(site, target)?;
         if !Self::dup_ok_for_follow(stop, follow) {
             let DupStop::Rejoin(dest) = stop else {
                 return None;
@@ -658,7 +692,7 @@ impl<'m> Ctx<'m> {
                 .is_some_and(|ab| !ab.slice.contains(&dest))
             {
                 return None;
-            }
+            };
             let (_, label) = self
                 .f()
                 .if_join_scopes
@@ -673,6 +707,7 @@ impl<'m> Ctx<'m> {
         self.stats.cross_arm_folds += 1;
         self.stats.cross_arm_dup_blocks += nblocks;
         self.folded_xarms.insert((site, target));
+        self.emitted_blocks.extend(dup_blocks);
         Some(nodes)
     }
 
@@ -731,11 +766,13 @@ impl<'m> Ctx<'m> {
         let mut out: Vec<SNode> = Vec::new();
         let mut cur = target;
         let mut visited = BTreeSet::new();
+        let mut dup_order: Vec<BlockId> = Vec::new();
         let mut stmts = 0usize;
         loop {
             if !visited.insert(cur) || visited.len() > MAX_BLOCKS {
                 bail!("cycle/budget");
             }
+            dup_order.push(cur);
             // Never duplicate into a loop (either frame's view)…
             if self.f().loop_headers.contains(&cur) || self.frames[0].loop_headers.contains(&cur) {
                 bail!("loop header");
@@ -772,6 +809,7 @@ impl<'m> Ctx<'m> {
                         self.push_main_phi(&mut out, &parts.main, &parts.phi);
                         self.stats.handler_tail_dups += 1;
                         self.stats.handler_tail_dup_blocks += visited.len();
+                        self.emitted_blocks.extend(dup_order);
                     }
                     return Some((out, visited.len()));
                 }
@@ -999,9 +1037,7 @@ impl<'m> Ctx<'m> {
                         && self.f().cross_arm.contains(&(u, m))
                         && self
                             .cross_arm_dup_inner(u, m, true)
-                            .is_some_and(|(_, stop, _)| {
-                                Self::dup_ok_for_follow(stop, Follow::Entry(m))
-                            })
+                            .is_some_and(|res| Self::dup_ok_for_follow(res.stop, Follow::Entry(m)))
                     {
                         continue;
                     }
@@ -1233,7 +1269,7 @@ impl<'m> Ctx<'m> {
                 }
                 match self.cross_arm_dup_inner(head, target_entry, true) {
                     None => true,
-                    Some((_, stop, _)) => !Self::dup_ok_for_follow(stop, follow),
+                    Some(res) => !Self::dup_ok_for_follow(res.stop, follow),
                 }
             }
             Some(ar) => {
@@ -1252,12 +1288,13 @@ impl<'m> Ctx<'m> {
                     }
                     let fails = match self.cross_arm_dup_inner(u, target_entry, true) {
                         None => true,
-                        Some((_, stop, _)) => match stop {
+                        Some(res) => match res.stop {
                             DupStop::Terminal => {
                                 matches!(follow, Follow::Unknown | Follow::Irreducible(_))
                             }
                             DupStop::Rejoin(dest) => {
-                                !ar_blocks.contains(&dest) && !Self::dup_ok_for_follow(stop, follow)
+                                !ar_blocks.contains(&dest)
+                                    && !Self::dup_ok_for_follow(res.stop, follow)
                             }
                         },
                     };

@@ -20,7 +20,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsConfig, IfdsProblem, IfdsSolver};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{DefineClassData, EnvBase, SuperCheck};
@@ -37,6 +37,7 @@ use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::gap::GapCallGraph;
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{ChannelValueOperand, ChannelValueWrite};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -489,8 +490,11 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
         harness_func: Some(h_fid),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
 
     // Part A: Direct white-box verification on `TaintProblem`.
@@ -702,6 +706,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            cancel: None,
         },
     )
     .with_block_func(links.block_func_slice())
@@ -872,9 +877,12 @@ fn heap_cone_key_shares_corridor_memos_across_distinct_tail_chains_with_exact_pa
     let links = ModuleLinkTable::build(&m);
     let prop_stores = ClassPropStores::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed(
         &m,
@@ -1585,8 +1593,11 @@ fn baseview_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly
         reactive_model: Some(std::sync::Arc::clone(&rm)),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,
@@ -1831,10 +1842,12 @@ fn pid_pub_scope_memo_and_reactive_ctr_call_bits_preserve_epoch_and_ctr_exactnes
             rm.channel_write_site_count[0] = 1;
         })
         .with_taint(move |_ctx, idx| {
-            idx.channel_write_calls
-                .insert(soc_call_iid, vec![(tok_chan, v_src)]);
+            idx.channel_write_calls.insert(
+                soc_call_iid,
+                vec![ChannelValueOperand::new(tok_chan, v_src)],
+            );
             idx.channel_value_operands
-                .push((tok_chan, soc_call_iid, v_src));
+                .push(ChannelValueWrite::new(tok_chan, soc_call_iid, v_src));
             idx.channel_read_calls.insert(get_call_iid, tok_chan);
             idx.channel_global_readers.push((tok_chan, f_read));
         })
@@ -1864,8 +1877,11 @@ fn pid_pub_scope_memo_and_reactive_ctr_call_bits_preserve_epoch_and_ctr_exactnes
         reactive_model: Some(std::sync::Arc::clone(&rm)),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed_and_reactive(
         &m,

@@ -290,7 +290,11 @@ fn r4_d4_incomplete_ops_arr_push_and_dual_external_internal_callback() {
     };
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let at = InstId::new(0);
 
@@ -725,7 +729,11 @@ fn r4_h5_spread_copy_props_excluded_keys_apply_super_forward_rest_global_and_spl
 
     let out = run(&m);
     assert!(!out.stats().capped);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let at = InstId::new(0);
 
@@ -766,9 +774,12 @@ fn r4_h5_spread_copy_props_excluded_keys_apply_super_forward_rest_global_and_spl
     assert_eq!(super_ans.sites, oracle.query(super_arg, at).sites);
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (_, rooted_tables, rooted_stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), Some(&[main]))
-            .into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: rooted_tables,
+        stats: rooted_stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), Some(&[main]))
+        .into_parts();
     let rooted_oracle = Rung2AliasOracle::new(&m, rooted_tables, rooted_stats);
     let rooted_super = rooted_oracle.query(super_loaded_f, at);
     assert!(!rooted_super.has_unknown, "{rooted_super:?}");
@@ -892,7 +903,11 @@ fn array_proto_mutator_preserves_own_named_method_shadow() {
         "own method shadow call must stay complete: {pop_edge:?}"
     );
 
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let at = InstId::new(0);
 
@@ -1440,7 +1455,11 @@ fn prototype_inheritance_super_unmapped_args_lex_compat_private_escapes_and_sing
         CallTargets::Resolved(vec![base_ctor])
     );
 
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     assert_eq!(
@@ -1656,7 +1675,11 @@ fn define_class_and_sendable_class_are_keyed_while_define_func_stays_unkeyed_in_
     assert!(resolve_alloc_sites(&m, def_fn_val).has_unknown);
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     assert!(tables.closed_dispatch().is_some());
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     assert!(oracle.closed_dispatch().is_some());
@@ -1873,7 +1896,11 @@ fn rung2_oracle_is_func_externally_invocable_classifies_closed_vs_open_targets()
 
     let out = run(&m);
     assert!(!out.stats().capped && !out.stats().root_sliced);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     assert!(!oracle.is_func_externally_invocable(closed_helper));
@@ -1891,9 +1918,12 @@ fn rung2_oracle_is_func_externally_invocable_classifies_closed_vs_open_targets()
     // conservatively answers `true` for every function.
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (_, sliced_tables, sliced_stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), Some(&[main]))
-            .into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: sliced_tables,
+        stats: sliced_stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), Some(&[main]))
+        .into_parts();
     assert!(sliced_stats.root_sliced);
     let sliced_oracle = Rung2AliasOracle::new(&m, sliced_tables, sliced_stats);
     assert!(sliced_oracle.closed_dispatch().is_none());
@@ -1905,8 +1935,11 @@ fn rung2_oracle_is_func_externally_invocable_classifies_closed_vs_open_targets()
         step_budget: 1,
         ..PtaConfig::default()
     };
-    let (_, capped_tables, capped_stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &capped_cfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: capped_tables,
+        stats: capped_stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &capped_cfg, None).into_parts();
     assert!(capped_stats.capped);
     let capped_oracle = Rung2AliasOracle::new(&m, capped_tables, capped_stats);
     assert!(capped_oracle.closed_dispatch().is_none());

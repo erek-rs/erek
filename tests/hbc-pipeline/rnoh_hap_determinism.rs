@@ -299,7 +299,7 @@ fn negative_precision_mismatched_turbomodule_and_event_names_yield_zero_hits() {
         !matches!(
             src,
             erek_taint::driver::SourceSpec::GlobalLoad { name }
-                if name == erek_model_rn::RN_BRIDGE_PAYLOAD_GLOBAL
+                if name == erek_model_rn::RnSymbols::BRIDGE_PAYLOAD_GLOBAL
         )
     });
     let (linked, taint_report, link_report) = run_rnoh_taint(abc_ir, hbc_ir, &cross_bridge_cfg);

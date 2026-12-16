@@ -584,8 +584,11 @@ fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
             harness_func: harness,
             ..PtaConfig::default()
         };
-        let (pta_cg, tables, stats) =
-            analyze_with_links_and_roots(m, links, &base_cg, &cfg, None).into_parts();
+        let PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(m, links, &base_cg, &cfg, None).into_parts();
         assert!(!stats.capped);
         for call_iid in [fix.on_page_show_call, fix.on_active_call] {
             let edge = pta_cg.edge_at(call_iid).unwrap();
@@ -628,8 +631,11 @@ fn album_set_page_view_pu_state_resolves_in_pta_and_closed_dispatch() {
         harness_func: eharness,
         ..PtaConfig::default()
     };
-    let (ep_cg, etables, estats) =
-        analyze_with_links_and_roots(em, elinks, &ebase, &ecfg, None).into_parts();
+    let PtaParts {
+        graph: ep_cg,
+        tables: etables,
+        stats: estats,
+    } = analyze_with_links_and_roots(em, elinks, &ebase, &ecfg, None).into_parts();
     assert!(
         !ep_cg
             .edge_at(esc_fix.on_page_show_call)

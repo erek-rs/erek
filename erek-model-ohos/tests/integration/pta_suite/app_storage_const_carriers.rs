@@ -624,7 +624,7 @@ fn app_storage_constant_string_carriers_resolve_class_static_literal_module_and_
         harness_func: Some(hfunc),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 

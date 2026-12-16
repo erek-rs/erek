@@ -980,13 +980,13 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         },
     );
 
-    let s_viewpu = m.sym.intern("BaseView");
+    let s_base_view = m.sym.intern("BaseView");
     let s_about = m.sym.intern("aboutToAppear");
-    let viewpu_v = emit_val(
+    let base_view_v = emit_val(
         &mut m,
         b_main,
         Op::TryGetGlobal {
-            name: s_viewpu,
+            name: s_base_view,
             default: None,
         },
     );
@@ -996,7 +996,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
             ctor: comp_a_ctor,
-            heritage: Some(viewpu_v),
+            heritage: Some(base_view_v),
             members: ca_members,
             member_attrs: Vec::new(),
             count: 1,
@@ -1008,7 +1008,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         b_main,
         Op::DefineClass(Box::new(DefineClassData {
             ctor: comp_b_ctor,
-            heritage: Some(viewpu_v),
+            heritage: Some(base_view_v),
             members: cb_members,
             member_attrs: Vec::new(),
             count: 1,
@@ -1104,7 +1104,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
         let s_about = m.sym.intern("aboutToAppear");
         let s_render = m.sym.intern("initialRender");
         let s_show = m.sym.intern("onPageShow");
-        let s_viewpu = m.sym.intern("BaseView");
+        let s_base_view = m.sym.intern("BaseView");
 
         // Escaped bare `DefineFunc` closure in `cid_a` capturing `slot 1` -> `sink_a(v)`.
         let (esc_cb_a, b_esc_a, _) = add_fn(&mut m, cid_a, "escapedCbA", FunctionKind::Arrow, 3);
@@ -1385,7 +1385,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
             &mut m,
             b_ma,
             Op::TryGetGlobal {
-                name: s_viewpu,
+                name: s_base_view,
                 default: None,
             },
         );
@@ -1421,7 +1421,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
             &mut m,
             b_mb,
             Op::TryGetGlobal {
-                name: s_viewpu,
+                name: s_base_view,
                 default: None,
             },
         );
@@ -1551,7 +1551,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
         let cid_a = add_consumer_cls(spec_a);
         let cid_b = add_consumer_cls(spec_b);
 
-        let s_viewpu = m.sym.intern("BaseView");
+        let s_base_view = m.sym.intern("BaseView");
         let s_about = m.sym.intern("aboutToAppear");
         let s_render = m.sym.intern("initialRender");
         let s_load = m.sym.intern("loadData");
@@ -2051,7 +2051,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_ma,
             Op::TryGetGlobal {
-                name: s_viewpu,
+                name: s_base_view,
                 default: None,
             },
         );
@@ -2081,7 +2081,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
             &mut m,
             b_mb,
             Op::TryGetGlobal {
-                name: s_viewpu,
+                name: s_base_view,
                 default: None,
             },
         );
@@ -2251,7 +2251,7 @@ fn prepared_module_pins_platform_model_across_bare_run_taint_prepared() {
         .with_summary(
             "PinnedSdk.Transform.encode",
             Some(1),
-            Summary::new("PinnedSdk.Transform.encode")
+            crate::summary::Summary::new("PinnedSdk.Transform.encode")
                 .flow(
                     crate::summary::Endpoint::Param(0),
                     crate::summary::Endpoint::Return,
@@ -2596,4 +2596,851 @@ fn callback_param_source_taints_only_selected_callback_formal_and_matches_dense(
             );
         }
     }
+}
+
+#[test]
+fn summary_rule_arity_match_and_composite_first_model_wins_e2e() {
+    use std::collections::HashSet;
+
+    use crate::platform::{CompositePlatform, EmptyPlatformNameRules};
+    use crate::summary::{ArityMatch, Endpoint, Summary, SummaryRule, builtin_summaries};
+
+    assert_eq!(ArityMatch::from_option(None), ArityMatch::Any);
+    assert_eq!(ArityMatch::from_option(Some(2)), ArityMatch::Exact(2));
+    assert_eq!(ArityMatch::Any.to_option(), None);
+    assert_eq!(ArityMatch::Exact(3).to_option(), Some(3));
+    assert!(ArityMatch::Any.matches(0) && ArityMatch::Any.matches(5));
+    assert!(ArityMatch::Exact(2).matches(2) && !ArityMatch::Exact(2).matches(1));
+
+    let builtins = builtin_summaries();
+    assert!(!builtins.is_empty());
+    assert!(builtins.iter().any(|r| r.arity == ArityMatch::Any));
+    assert!(
+        builtins
+            .iter()
+            .any(|r| matches!(r.arity, ArityMatch::Exact(_)))
+    );
+    let mut seen_keys = HashSet::new();
+    for rule in &builtins {
+        assert!(
+            seen_keys.insert((rule.name.as_ref(), rule.arity)),
+            "duplicate builtin SummaryRule key: ({}, {:?})",
+            rule.name,
+            rule.arity
+        );
+    }
+
+    // Build a module exercising 1-arg, 2-arg, and 3-arg calls to `pipeOp`, plus
+    // a 1-arg call to `extBridgePipe` resolved via `CompositePlatform::framework_summaries`.
+    let mut m = Module::new();
+    let d_mod = m.sym.intern("LMod;");
+    let n_mod = m.sym.intern("Mod");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_mod, n_mod));
+    let (main_fn, b, _) = add_fn(&mut m, cid, "entry", FunctionKind::Function, 3);
+    m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+
+    let s_src = m.sym.intern("HOST_SRC");
+    let s_clean = m.sym.intern("CLEAN_VAL");
+    let s_pipe = m.sym.intern("pipeOp");
+    let s_ext = m.sym.intern("extBridgePipe");
+    let s_sink1 = m.sym.intern("sink_one");
+    let s_sink2 = m.sym.intern("sink_two");
+    let s_sink3 = m.sym.intern("sink_three");
+    let s_sink_ext = m.sym.intern("sink_ext");
+
+    let tainted = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let clean = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_clean,
+            default: None,
+        },
+    );
+    let pipe_fn = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_pipe,
+            default: None,
+        },
+    );
+
+    let r1 = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: pipe_fn,
+            this: None,
+            args: vec![tainted],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let sink1_fn = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_sink1,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: sink1_fn,
+            this: None,
+            args: vec![r1],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    let r2 = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: pipe_fn,
+            this: None,
+            args: vec![tainted, clean],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let sink2_fn = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_sink2,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: sink2_fn,
+            this: None,
+            args: vec![r2],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    let r3 = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: pipe_fn,
+            this: None,
+            args: vec![clean, clean, tainted],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let sink3_fn = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_sink3,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: sink3_fn,
+            this: None,
+            args: vec![r3],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    let ext_fn = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_ext,
+            default: None,
+        },
+    );
+    let rext = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: ext_fn,
+            this: None,
+            args: vec![tainted],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let sink_ext_fn = emit_val(
+        &mut m,
+        b,
+        Op::TryGetGlobal {
+            name: s_sink_ext,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b,
+        Op::Call {
+            callee: sink_ext_fn,
+            this: None,
+            args: vec![rext],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b, Op::Return { value: None });
+
+    #[derive(Debug)]
+    struct SummaryModel {
+        rules: Vec<SummaryRule>,
+    }
+    impl AnalysisPlatform for SummaryModel {}
+    impl TaintPlatformModel for SummaryModel {
+        fn name_rules(&self) -> &dyn PlatformNameRules {
+            &EmptyPlatformNameRules
+        }
+        fn framework_summaries(&self) -> Vec<SummaryRule> {
+            self.rules.clone()
+        }
+    }
+
+    let flow_model: Arc<dyn TaintPlatformModel> = Arc::new(SummaryModel {
+        rules: vec![SummaryRule::exact(
+            "extBridgePipe",
+            1,
+            Summary::new("flow-first")
+                .flow(Endpoint::Param(0), Endpoint::Return)
+                .exclusive(),
+        )],
+    });
+    let block_model: Arc<dyn TaintPlatformModel> = Arc::new(SummaryModel {
+        rules: vec![
+            SummaryRule::exact("extBridgePipe", 1, Summary::new("block-second").exclusive()),
+            SummaryRule::any("extBridgeOther", Summary::new("other")),
+        ],
+    });
+
+    let comp_flow_first = Arc::new(CompositePlatform::new(vec![
+        Arc::clone(&flow_model),
+        Arc::clone(&block_model),
+    ]));
+    let dedup_rules = comp_flow_first.framework_summaries();
+    assert_eq!(dedup_rules.len(), 2);
+    assert_eq!(
+        dedup_rules
+            .iter()
+            .find(|r| r.name == "extBridgePipe")
+            .expect("extBridgePipe present")
+            .summary
+            .doc,
+        "flow-first"
+    );
+
+    let comp_block_first = Arc::new(CompositePlatform::new(vec![block_model, flow_model]));
+    assert_eq!(
+        comp_block_first
+            .framework_summaries()
+            .iter()
+            .find(|r| r.name == "extBridgePipe")
+            .expect("extBridgePipe present")
+            .summary
+            .doc,
+        "block-second"
+    );
+
+    let make_cfg = |platform: Arc<dyn TaintPlatformModel>| TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sink_one".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_two".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_three".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_ext".to_owned(),
+            },
+        ],
+        native_identity: false,
+        lifecycle_harness: false,
+        platform_model: Some(platform),
+        extra_summaries: vec![
+            SummaryRule::exact(
+                "pipeOp",
+                1,
+                Summary::new("exact-1: param0 -> return")
+                    .flow(Endpoint::Param(0), Endpoint::Return)
+                    .exclusive(),
+            ),
+            SummaryRule::exact("pipeOp", 2, Summary::new("exact-2: sanitize").exclusive()),
+            SummaryRule::new(
+                "pipeOp",
+                ArityMatch::from_option(None),
+                Summary::new("variadic: param2 -> return")
+                    .flow(Endpoint::Param(2), Endpoint::Return)
+                    .exclusive(),
+            ),
+        ],
+        ..TaintConfig::default()
+    };
+
+    let out_flow = try_run_taint(&m, &make_cfg(comp_flow_first)).expect("flow_first run");
+    assert_eq!(out_flow.completion, Completion::Complete);
+    let hits_flow: Vec<&str> = out_flow
+        .value
+        .hits
+        .iter()
+        .map(|h| h.sink.as_str())
+        .collect();
+    assert_eq!(hits_flow, vec!["sink_one", "sink_three", "sink_ext"]);
+
+    let out_block = try_run_taint(&m, &make_cfg(comp_block_first)).expect("block_first run");
+    assert_eq!(out_block.completion, Completion::Complete);
+    let hits_block: Vec<&str> = out_block
+        .value
+        .hits
+        .iter()
+        .map(|h| h.sink.as_str())
+        .collect();
+    assert_eq!(hits_block, vec!["sink_one", "sink_three"]);
+}
+
+#[test]
+fn try_run_taint_pta_execution_status_and_ifds_budget_completion() {
+    let mut m = Module::new();
+    let d_mod = m.sym.intern("LMod;");
+    let n_mod = m.sym.intern("Mod");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_mod, n_mod));
+
+    // Shared helper `idBox(x)` with an internal property/copy chain invoked from
+    // 12 distinct call sites (`< DEFAULT_CONTEXT_COLLAPSE_THRESHOLD = 16`) on a
+    // single shared object, so `1-CFA` evaluates 12 activations while `0-CFA`
+    // evaluates 1 collapsed activation (`steps_0cfa << steps_1cfa`).
+    let s_prop = m.sym.intern("payload");
+    let s_hop = m.sym.intern("hop");
+    let empty_shape = m.consts.push_object([]);
+    let (id_fn, b_id, id_params) = add_fn(&mut m, cid, "idBox", FunctionKind::Function, 4);
+    let mut cur = id_params[3];
+    for _ in 0..8 {
+        let box_obj = emit_val(&mut m, b_id, Op::AllocObject { shape: empty_shape });
+        emit_void(
+            &mut m,
+            b_id,
+            Op::StoreProp {
+                object: box_obj,
+                name: s_hop,
+                value: cur,
+            },
+        );
+        cur = emit_val(
+            &mut m,
+            b_id,
+            Op::LoadProp {
+                object: box_obj,
+                name: s_hop,
+            },
+        );
+    }
+    emit_void(&mut m, b_id, Op::Return { value: Some(cur) });
+
+    let (main_fn, b_main, _) = add_fn(&mut m, cid, "entry", FunctionKind::Function, 3);
+    m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    let s_src = m.sym.intern("HOST_SRC");
+    let s_sink = m.sym.intern("sink");
+    let id_ref = m.consts.push(Const::method_ref(id_fn));
+    let id_callee = emit_val(&mut m, b_main, Op::LoadConst(id_ref));
+    let src_val = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+
+    let shared_obj = emit_val(&mut m, b_main, Op::AllocObject { shape: empty_shape });
+    emit_void(
+        &mut m,
+        b_main,
+        Op::StoreProp {
+            object: shared_obj,
+            name: s_prop,
+            value: src_val,
+        },
+    );
+    let mut first_res = None;
+    for site_idx in 0..12 {
+        let boxed = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: id_callee,
+                this: None,
+                args: vec![shared_obj],
+                kind: CallKind::Direct,
+            },
+        );
+        if site_idx == 0 {
+            first_res = Some(boxed);
+        }
+    }
+    let loaded = emit_val(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: first_res.expect("site 0 result"),
+            name: s_prop,
+        },
+    );
+    let sink_callee = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: sink_callee,
+            this: None,
+            args: vec![loaded],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let base_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    // 1. Rung 0 & Rung 1 report `PtaExecutionStatus::Skipped`.
+    for rung in [0u8, 1u8] {
+        let cfg_r = TaintConfig {
+            alias_rung: rung,
+            ..base_cfg.clone()
+        };
+        let out_r = try_run_taint(&m, &cfg_r).expect("rung 0/1 ok");
+        assert_eq!(out_r.completion, Completion::Complete);
+        assert_eq!(out_r.value.alias_rung_used, rung);
+        assert_eq!(
+            out_r.value.pta_status,
+            PtaExecutionStatus::Skipped { alias_rung: rung }
+        );
+        assert_eq!(out_r.value.hits.len(), 1);
+    }
+
+    // 2. Uncapped Rung 2 reports `PtaExecutionStatus::Converged1Cfa` + `Completion::Complete`.
+    let prepared = PreparedModule::borrowed(&m, &base_cfg);
+    let out_1cfa = try_run_taint_prepared(&prepared, &base_cfg).expect("1-CFA ok");
+    assert_eq!(out_1cfa.completion, Completion::Complete);
+    assert_eq!(out_1cfa.value.alias_rung_used, 2);
+    assert_eq!(out_1cfa.value.hits.len(), 1);
+    let steps_1cfa = match out_1cfa.value.pta_status {
+        PtaExecutionStatus::Converged1Cfa(stats) => {
+            assert!(!stats.capped);
+            stats.steps_taken
+        }
+        other => panic!("expected Converged1Cfa, got {other:?}"),
+    };
+
+    // 3. `Converged0CfaRetry`: measure 0-CFA steps and pick `mid_budget` in `(steps_0cfa, steps_1cfa)`.
+    let base_graph = CallGraph::build_with_reactive(
+        prepared.module(),
+        prepared.links(),
+        prepared.reactive_model(),
+    );
+    let steps_0cfa = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
+        prepared.module(),
+        prepared.links(),
+        &base_graph,
+        &PtaConfig {
+            context_collapse_threshold: Some(0),
+            reactive_model: Some(Arc::clone(prepared.reactive_model())),
+            ..PtaConfig::default()
+        },
+        None,
+    )
+    .stats()
+    .steps_taken;
+    assert!(
+        steps_0cfa + 4 < steps_1cfa,
+        "expected 0-CFA steps ({steps_0cfa}) < 1-CFA steps ({steps_1cfa})"
+    );
+    let mid_budget = (steps_0cfa + steps_1cfa) / 2;
+    let mid_cfg = TaintConfig {
+        pta_step_budget: Some(mid_budget),
+        ..base_cfg.clone()
+    };
+    let boxed_base_graph = Box::new(base_graph);
+    let converged_retry = {
+        let retry_stage = build_graph_stage_with_retry(
+            prepared.module(),
+            prepared.links(),
+            &boxed_base_graph,
+            prepared.reactive_model(),
+            &mid_cfg,
+            None,
+            true,
+        )
+        .expect("0-CFA retry stage");
+        assert_eq!(retry_stage.rung_used(), 2);
+        match retry_stage.pta_status() {
+            PtaExecutionStatus::Converged0CfaRetry {
+                first_capped,
+                final_stats,
+            } => {
+                assert!(first_capped.capped);
+                assert_eq!(first_capped.steps_taken, mid_budget);
+                assert!(!final_stats.capped);
+                assert_eq!(final_stats.steps_taken, steps_0cfa);
+            }
+            other => panic!("expected Converged0CfaRetry, got {other:?}"),
+        }
+        match retry_stage {
+            ResolvedGraphStage::ConvergedRung2(converged) => converged,
+            ResolvedGraphStage::BorrowedBase { .. } => {
+                panic!("expected ConvergedRung2 stage to own its co-evolved graph")
+            }
+        }
+    };
+    // Prove at compile time and runtime that converged Rung-2 holds zero borrow of
+    // `base_graph`, allowing `base_graph` to drop before unpacking `Rung2AliasOracle`
+    // and running IFDS.
+    drop(boxed_base_graph);
+    let unpacked_retry = unpack_converged_rung2(prepared.module(), converged_retry);
+    assert_eq!(unpacked_retry.telemetry.rung_used, 2);
+
+    // 4. `FellBackToRung1`: tiny `pta_step_budget: Some(1)` falls back to Rung 1 while
+    //    `Outcome::completion` MUST remain `Completion::Complete`!
+    let pta_fallback_cfg = TaintConfig {
+        pta_step_budget: Some(1),
+        ..base_cfg.clone()
+    };
+    for out_fb in [
+        try_run_taint(&m, &pta_fallback_cfg).expect("try_run_taint fallback"),
+        try_run_taint_prepared(&prepared, &pta_fallback_cfg)
+            .expect("try_run_taint_prepared fallback"),
+    ] {
+        assert_eq!(
+            out_fb.completion,
+            Completion::Complete,
+            "PTA Rung-1 fallback is sound and must NOT mark Outcome as BudgetExceeded"
+        );
+        assert_eq!(out_fb.value.alias_rung_used, 1);
+        assert!(!out_fb.value.ifds_capped);
+        assert_eq!(out_fb.value.hits.len(), 1);
+        match out_fb.value.pta_status {
+            PtaExecutionStatus::FellBackToRung1 { capped_stats } => {
+                assert!(capped_stats.capped);
+                assert_eq!(capped_stats.steps_taken, 1);
+            }
+            other => panic!("expected FellBackToRung1, got {other:?}"),
+        }
+    }
+
+    // 5. `ifds_step_budget: Some(1)` marks `Outcome::completion == Completion::BudgetExceeded { steps: 1 }`.
+    let ifds_cap_cfg = TaintConfig {
+        ifds_step_budget: Some(1),
+        ..base_cfg
+    };
+    for out_cap in [
+        try_run_taint(&m, &ifds_cap_cfg).expect("try_run_taint ifds cap"),
+        try_run_taint_prepared(&prepared, &ifds_cap_cfg).expect("try_run_taint_prepared ifds cap"),
+    ] {
+        assert!(out_cap.is_budget_exceeded());
+        assert_eq!(out_cap.completion, Completion::BudgetExceeded { steps: 1 });
+        assert!(out_cap.value.ifds_capped);
+        assert_eq!(out_cap.value.ifds_steps, 1);
+    }
+}
+
+#[test]
+fn cancel_token_precancelled_mid_run_and_witness_replay_return_cancelled() {
+    use std::borrow::Cow;
+
+    use crate::platform::{EmptyPlatformNameRules, PlatformNameRules, ReactiveTaintBuildCtx};
+    use crate::reactive::ReactiveTaintIndex;
+
+    let mut m = Module::new();
+    let d_mod = m.sym.intern("LMod;");
+    let n_mod = m.sym.intern("Mod");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_mod, n_mod));
+
+    let (hop_fn, b_hop, hop_params) = add_fn(&mut m, cid, "forwardHop", FunctionKind::Function, 4);
+    emit_void(
+        &mut m,
+        b_hop,
+        Op::Return {
+            value: Some(hop_params[3]),
+        },
+    );
+
+    let (main_fn, b_main, _) = add_fn(&mut m, cid, "entry", FunctionKind::Function, 3);
+    m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    let s_src = m.sym.intern("HOST_SRC");
+    let s_sink = m.sym.intern("sink");
+    let hop_ref = m.consts.push(Const::method_ref(hop_fn));
+    let hop_callee = emit_val(&mut m, b_main, Op::LoadConst(hop_ref));
+    let raw = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let forwarded = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: hop_callee,
+            this: None,
+            args: vec![raw],
+            kind: CallKind::Direct,
+        },
+    );
+    let sink_callee = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: sink_callee,
+            this: None,
+            args: vec![forwarded],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let base_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    // 1. Pre-cancelled `CancelToken` across every prepare & run entrypoint.
+    let pre_token = CancelToken::new();
+    pre_token.cancel();
+    let pre_cfg = TaintConfig {
+        cancel: Some(pre_token.clone()),
+        ..base_cfg.clone()
+    };
+    assert!(matches!(
+        PreparedModule::try_prepare_borrowed(&m, &pre_cfg),
+        Err(ExecutionError::Cancelled)
+    ));
+    assert!(matches!(
+        PreparedModule::try_prepare_owned(m.clone(), &pre_cfg),
+        Err(ExecutionError::Cancelled)
+    ));
+    let prepared = PreparedModule::borrowed(&m, &base_cfg);
+    assert_eq!(
+        try_run_taint(&m, &pre_cfg).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+    assert_eq!(
+        try_run_taint_full(&m, &pre_cfg).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+    assert_eq!(
+        try_run_taint_prepared(&prepared, &pre_cfg).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+    assert_eq!(
+        try_run_taint_prepared_full(&prepared, &pre_cfg).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+
+    // 2. Mid-run cancellation triggered inside `TaintProblem` setup (`build_reactive_taint`).
+    #[derive(Debug)]
+    struct MidSetupCancelModel {
+        token: CancelToken,
+    }
+    impl AnalysisPlatform for MidSetupCancelModel {}
+    impl TaintPlatformModel for MidSetupCancelModel {
+        fn name_rules(&self) -> &dyn PlatformNameRules {
+            &EmptyPlatformNameRules
+        }
+        fn build_reactive_taint(&self, _ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+            self.token.cancel();
+            ReactiveTaintIndex::default()
+        }
+    }
+
+    let mid_token = CancelToken::new();
+    let mid_cfg = TaintConfig {
+        platform_model: Some(Arc::new(MidSetupCancelModel {
+            token: mid_token.clone(),
+        })),
+        cancel: Some(mid_token),
+        ..base_cfg.clone()
+    };
+    assert_eq!(
+        try_run_taint(&m, &mid_cfg).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+
+    // 3. Post-IFDS witness-replay cancellation:
+    //    (a) End-to-end via `PlatformNameRules` firing `token.cancel()` inside `collect_hits`
+    //        at the sink call site AFTER `solve_ifds_boxed` completes, causing witness replay
+    //        (`PathIndex::build` / `reconstruct_path`) to abort with `ExecutionError::Cancelled`.
+    #[derive(Debug)]
+    struct PostSolveReplayCancelRules {
+        token: CancelToken,
+        armed: std::sync::atomic::AtomicBool,
+    }
+    impl PlatformNameRules for PostSolveReplayCancelRules {
+        fn global_alias_cow(&self, name: &str) -> Option<Cow<'static, str>> {
+            if self.armed.load(std::sync::atomic::Ordering::Relaxed) && name == "sink" {
+                self.token.cancel();
+            }
+            None
+        }
+    }
+    #[derive(Debug)]
+    struct PostSolveReplayCancelModel {
+        rules: PostSolveReplayCancelRules,
+    }
+    impl AnalysisPlatform for PostSolveReplayCancelModel {}
+    impl TaintPlatformModel for PostSolveReplayCancelModel {
+        fn name_rules(&self) -> &dyn PlatformNameRules {
+            &self.rules
+        }
+        fn build_reactive_taint(&self, _ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+            // `build_reactive_taint` runs at the end of `TaintProblem` indexing;
+            // arming here ensures the next `"sink"` global lookup occurs inside
+            // post-IFDS `collect_hits` right before witness replay!
+            self.rules
+                .armed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            ReactiveTaintIndex::default()
+        }
+    }
+
+    let replay_token = CancelToken::new();
+    let replay_model: Arc<dyn TaintPlatformModel> = Arc::new(PostSolveReplayCancelModel {
+        rules: PostSolveReplayCancelRules {
+            token: replay_token.clone(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        },
+    });
+    let replay_prep = PreparedModule::borrowed(
+        &m,
+        &TaintConfig {
+            platform_model: Some(Arc::clone(&replay_model)),
+            ..base_cfg.clone()
+        },
+    );
+    let replay_cfg = TaintConfig {
+        platform_model: Some(replay_model),
+        cancel: Some(replay_token),
+        ..base_cfg.clone()
+    };
+    assert_eq!(
+        try_run_taint_prepared(&replay_prep, &replay_cfg).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+
+    //    (b) Direct `PathIndex::build` and `reconstruct_path` cancellation checks on a
+    //        solved multi-hop `(TaintReport, IfdsResult<Fact>)`.
+    let full_out = try_run_taint_prepared_full(&prepared, &base_cfg)
+        .expect("uncancelled full solve")
+        .into_value();
+    let (solved_rep, solved_res) = full_out;
+    assert_eq!(solved_rep.hits.len(), 1);
+    assert!(solved_rep.hits[0].path.len() >= 3);
+
+    assert!(matches!(
+        PathIndex::build(
+            prepared.module(),
+            prepared.links(),
+            &solved_res,
+            Some(&pre_token)
+        ),
+        Err(ExecutionError::Cancelled)
+    ));
+    let path_index =
+        PathIndex::build(prepared.module(), prepared.links(), &solved_res, None).expect("index");
+    let prop_stores = build_driver_prop_stores(
+        prepared.module(),
+        prepared.links(),
+        prepared.static_lex_env(),
+    );
+    let cg = CallGraph::build_with_reactive(
+        prepared.module(),
+        prepared.links(),
+        prepared.reactive_model(),
+    );
+    let registry = build_driver_registry(&base_cfg);
+    let oracle = Box::new(Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
+        prepared.module(),
+        prepared.links(),
+        &cg,
+        None,
+    )));
+    let problem = TaintProblem::try_new_boxed_with_indexed_reactive_and_lex_env(
+        prepared.module(),
+        Cow::Borrowed(prepared.links()),
+        prop_stores,
+        &cg,
+        oracle,
+        &registry,
+        &base_cfg,
+        None,
+        Some(Arc::clone(prepared.reactive_model())),
+        Some(Arc::clone(prepared.static_lex_env())),
+        None,
+    )
+    .expect("problem");
+    let gap_graph = GapCallGraph::new(&cg, problem.gap_edges());
+    assert!(matches!(
+        reconstruct_path(
+            prepared.module(),
+            &problem,
+            &gap_graph,
+            &solved_res,
+            &path_index,
+            &solved_rep.hits[0],
+            Some(&pre_token),
+        ),
+        Err(ExecutionError::Cancelled)
+    ));
 }

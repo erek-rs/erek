@@ -1,8 +1,9 @@
-//! The Stage-A expression tree (design/decompile.md §4.1).
+//! The Stage-A expression tree.
 //!
-//! This is an *internal* model — d-P3/d-P4 consume it for structuring and
-//! emission; it is NOT final JS text. Every node corresponds to a row of
-//! the §5 fitness table; nodes for ops whose surface-syntax reconstruction
+//! This is an *internal* model consumed by Stage-B structuring and Stage-C
+//! emission (and exposed to extension authors via [`crate::sugar`]); it is NOT
+//! final JS text. Every node corresponds to a row of the op fitness table
+//! ([`crate::fitness`]); nodes for ops whose surface-syntax reconstruction
 //! is a later-stage fold rule carry their operands verbatim plus a
 //! documented fallback/plumbing status ([`NodeStatus`]).
 //!
@@ -28,11 +29,24 @@ pub enum NodeStatus {
     /// rule. The node keeps every operand so the fold loses nothing.
     Plumbing,
     /// A documented fallback (fitness class H, or an N-class reconstruction
-    /// Stage A cannot complete). Loud, never silent (`design/decompile.md` §5,
-    /// `design/decisions.md`).
+    /// Stage A cannot complete). Loud, never silent.
     Fallback,
 }
 
+/// One decoded class method or accessor entry paired directly with its
+/// placement and accessor-kind attributes (`#148`), eliminating parallel
+/// positional `member_attrs` array indexing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassMember {
+    /// Decoded method or accessor property name (`m$<func_idx>` when unnamed).
+    pub name: String,
+    /// Method body [`FuncId`] in `module.functions`.
+    pub func: FuncId,
+    /// Optional placement and accessor-kind metadata (`None` when the buffer
+    /// omitted per-member attributes, falling back to conservative instance
+    /// placement at emission).
+    pub attrs: Option<erek_ir::op::MemberAttrs>,
+}
 /// A literal, rendered from [`erek_ir::Const`] trees.
 pub enum Lit {
     /// `undefined`.
@@ -51,7 +65,7 @@ pub enum Lit {
     /// A boolean literal.
     Bool(bool),
     /// A number literal as raw `f64` bits (NaN payloads and `-0.0` are
-    /// preserved; [`crate::consts::render_number`] prints the shortest
+    /// preserved; `consts::render_number` prints the shortest
     /// round-trip form).
     Number(u64),
     /// A signed 64-bit integer literal (`Const::Int64`).
@@ -232,8 +246,9 @@ pub enum Expr {
         /// variables; the values are expression trees).
         captures: Vec<(String, Expr)>,
     },
-    /// A class definition: a DEFERRED reference to the ctor [`FuncId`]
-    /// plus the member-buffer constant (d-P4 emits the class body).
+    /// A class definition: a DEFERRED reference to the ctor [`FuncId`], the
+    /// originating member-buffer [`ConstId`], and the decoded [`ClassMember`]
+    /// entries paired directly with their [`erek_ir::op::MemberAttrs`] (`#148`).
     Class {
         /// The constructor.
         ctor: FuncId,
@@ -241,13 +256,12 @@ pub enum Expr {
         name: String,
         /// The `extends` expression, when present.
         heritage: Option<Box<Expr>>,
-        /// The member-buffer constant.
-        members: ConstId,
-        /// Per-member attribute payloads decoded from the buffer (B2 —
-        /// [`erek_ir::op::MemberAttrs`]), parallel to the buffer's
-        /// `MethodRef` sequence; empty = attributes unknown
-        /// (conservative instance-placement fallback at emission).
-        member_attrs: Vec<erek_ir::op::MemberAttrs>,
+        /// Originating member-buffer constant pool id (retained for Stage-A
+        /// debug dumps and non-array data-shape diagnostics).
+        member_buffer: ConstId,
+        /// Decoded method and accessor entries paired directly with their
+        /// [`erek_ir::op::MemberAttrs`].
+        members: Vec<ClassMember>,
         /// `true` for `DefineSendableClass` — fitness class H (no JS
         /// surface syntax); emitted as `class` + `/* sendable */`
         /// annotation at best. Reported as a hard-7 fallback.
@@ -264,7 +278,7 @@ pub enum Expr {
     },
     /// `yield* expr` (yield delegation). Never produced by Stage A —
     /// the es2abc YieldStar driver loop folds back to this form in
-    /// Stage B ([`crate::folds::yield_star_fold`], d-P15). The result
+    /// Stage B (`yield_star_fold`, d-P15). The result
     /// is the delegate's completion value (`const ret = yield* f()`).
     YieldStar {
         /// The delegate iterable/iterator expression.
@@ -316,13 +330,19 @@ pub enum Expr {
         cooked: Option<Vec<Lit>>,
     },
     /// Stage-B folded tagged template call (e.g. `` tag`a${x}b` `` or
-    /// `` String.raw`a\nb` ``, #30).
+    /// `` String.raw`a\nb` ``, `#30`).
+    ///
+    /// # Structural Invariant
+    ///
+    /// Every well-formed tagged template obeys `quasis.len() == exprs.len() + 1`
+    /// (`quasis[0]` precedes `exprs[0]`, and `quasis[i + 1]` trails `exprs[i]`),
+    /// enforced by [`Expr::try_tagged_template`] and [`Expr::has_valid_tagged_template_shape`].
     TaggedTemplate {
         /// Tag callee expression (`tag` or `obj.method`).
         tag: Box<Expr>,
         /// Raw quasi strings (`quasis.len() == exprs.len() + 1`).
         quasis: Vec<String>,
-        /// Interpolated substitution expressions.
+        /// Interpolated substitution expressions (`exprs.len() + 1 == quasis.len()`).
         exprs: Vec<Expr>,
     },
     /// `{ value, done }` — the iterator result object. Invisible in
@@ -371,7 +391,7 @@ pub enum Expr {
     },
     /// `AsyncGeneratorResolve` — async-generator yield/return step
     /// resolution plumbing, fitness class H (R4). Folds to plain `yield`
-    /// or `return` in [`crate::folds::async_generator_machine_fold`];
+    /// or `return` in `async_generator_machine_fold`;
     /// survives as an explicit loud fallback otherwise.
     AsyncGeneratorResolve {
         /// The async generator object.
@@ -440,8 +460,8 @@ pub enum Expr {
     },
     /// A Stage-B folded object literal: an `AllocObject` shape plus the
     /// absorbed own-store/spread/proto/method sequence (the d-P3
-    /// literal-fold desugar rule, design §4.2.6). Not produced by
-    /// Stage A; [`crate::folds`] introduces it.
+    /// literal-fold desugar rule). Not produced by
+    /// Stage A; [`crate::sugar::fold`] introduces it.
     ObjectBuild {
         /// The entries, in source order.
         entries: Vec<ObjEntry>,
@@ -621,6 +641,30 @@ pub enum IterOp {
 }
 
 impl Expr {
+    /// Return `true` iff `(quasis, exprs)` satisfies the ECMAScript template
+    /// literal structural invariant `quasis.len() == exprs.len() + 1`.
+    #[inline]
+    #[must_use]
+    pub fn has_valid_tagged_template_shape(quasis: &[String], exprs: &[Expr]) -> bool {
+        exprs.len().checked_add(1) == Some(quasis.len())
+    }
+
+    /// Construct an [`Expr::TaggedTemplate`] after verifying the structural
+    /// invariant `quasis.len() == exprs.len() + 1`, returning `None` if
+    /// misaligned.
+    #[must_use]
+    pub fn try_tagged_template(
+        tag: Box<Expr>,
+        quasis: Vec<String>,
+        exprs: Vec<Expr>,
+    ) -> Option<Self> {
+        Self::has_valid_tagged_template_shape(&quasis, &exprs).then_some(Self::TaggedTemplate {
+            tag,
+            quasis,
+            exprs,
+        })
+    }
+
     /// Whether this expression prints with a leading `-` token as a numeric
     /// or BigInt literal (`-0.0`, `-1.0`, `-Infinity`, `-42n`, negative `Int64`).
     ///

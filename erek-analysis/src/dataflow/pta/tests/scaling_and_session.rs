@@ -240,7 +240,11 @@ fn correlated_dyn_copy_object_assign_and_const_store_prop_dyn_preserve_named_slo
     emit_void(&mut m, b, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let at = InstId::new(0);
 
@@ -356,7 +360,11 @@ fn adaptive_context_collapse_retroactively_replays_dynamic_callers_without_unkno
     );
     assert_eq!(out.stats().collapsed_0cfa_funcs, 1);
 
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let mut expected_union = AllocSiteSet::new();
@@ -471,7 +479,11 @@ fn pta_session_multi_wave_expansion_matches_combined_roots_and_no_128_hop_cliff(
     let combined_out = analyze_with_links_and_roots(&m, &links, &base, &cfg, Some(&big_roots));
     assert_eq!(multi_out.graph(), combined_out.graph());
 
-    let (_, tables, stats) = multi_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = multi_out.into_parts();
     assert!(stats.root_sliced);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let at = InstId::new(0);
@@ -630,7 +642,11 @@ fn external_base_view_super_call_and_lifecycle_harness_new_preserve_this_fields(
         },
         None,
     );
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 
     // Both `this_after_super` in `AlbumView` constructor AND `this.__moreAlbums`
@@ -700,7 +716,11 @@ fn mega_bundle_whole_module_adaptive_0cfa_and_explicit_override() {
     // Default config (`Some(16)`) on `>= 16_384` functions adaptively promotes to `0-CFA`.
     let out_default = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), None);
     assert_eq!(out_default.stats().collapsed_0cfa_funcs, 1);
-    let (_, tables_def, stats_def) = out_default.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: tables_def,
+        stats: stats_def,
+    } = out_default.into_parts();
     let oracle_def = Rung2AliasOracle::new(&m, tables_def, stats_def);
     assert_eq!(oracle_def.query(r1, ret).sites.len(), 2);
     assert_eq!(oracle_def.query(r2, ret).sites.len(), 2);
@@ -717,10 +737,63 @@ fn mega_bundle_whole_module_adaptive_0cfa_and_explicit_override() {
         None,
     );
     assert_eq!(out_override.stats().collapsed_0cfa_funcs, 0);
-    let (_, tables_ovr, stats_ovr) = out_override.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: tables_ovr,
+        stats: stats_ovr,
+    } = out_override.into_parts();
     let oracle_ovr = Rung2AliasOracle::new(&m, tables_ovr, stats_ovr);
     assert!(oracle_ovr.query(r1, ret).is_single_precise());
     assert!(oracle_ovr.query(r2, ret).is_single_precise());
+
+    // `try_analyze_adaptive_with_links` skips a redundant `0-CFA` retry when
+    // `context_collapse_threshold.is_some()` on `>= WHOLE_MODULE_0CFA_FUNC_THRESHOLD`
+    // modules (because the initial whole-module run already collapsed to `0-CFA`),
+    // while still retrying when `context_collapse_threshold` was `None` (`1-CFA`).
+    use super::super::solver::{reset_test_pta_try_new_count, test_pta_try_new_count};
+    use super::super::try_analyze_adaptive_with_links;
+
+    reset_test_pta_try_new_count();
+    let adaptive_finite = try_analyze_adaptive_with_links(
+        &m,
+        &links,
+        &base,
+        &PtaConfig {
+            step_budget: 1,
+            context_collapse_threshold: Some(16),
+            ..PtaConfig::default()
+        },
+        true,
+    )
+    .expect("uncancelled adaptive");
+    assert!(adaptive_finite.is_budget_exceeded());
+    assert_eq!(adaptive_finite.value.alias_rung_used(), 1);
+    assert_eq!(
+        test_pta_try_new_count(),
+        1,
+        "must skip redundant 0-CFA retry when initial >= 16_384-func run already collapsed to 0-CFA"
+    );
+
+    reset_test_pta_try_new_count();
+    let adaptive_uncollapsed = try_analyze_adaptive_with_links(
+        &m,
+        &links,
+        &base,
+        &PtaConfig {
+            step_budget: 1,
+            context_collapse_threshold: None,
+            ..PtaConfig::default()
+        },
+        true,
+    )
+    .expect("uncancelled adaptive with None threshold");
+    assert!(adaptive_uncollapsed.is_budget_exceeded());
+    assert_eq!(adaptive_uncollapsed.value.alias_rung_used(), 1);
+    assert_eq!(
+        test_pta_try_new_count(),
+        2,
+        "context_collapse_threshold: None ran 1-CFA initially, so allow_0cfa_retry must still retry 0-CFA"
+    );
 }
 
 #[test]
@@ -1169,7 +1242,11 @@ fn dynamic_add_provided_var_wildcard_channel_avoids_unknown_collapse() {
     reactive.rebuild_derived_tables();
 
     let base = CallGraph::build_with_reactive(&aug, &links, &reactive);
-    let (_, tables, stats) = analyze_with_links_and_roots(
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(
         &aug,
         &links,
         &base,
@@ -1348,9 +1425,17 @@ fn whole_module_harness_pta_wires_lifecycle_and_new_matching_session_promotion()
 
     assert_eq!(whole_out.graph(), promoted_out.graph());
 
-    let (_, w_tables, w_stats) = whole_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: w_tables,
+        stats: w_stats,
+    } = whole_out.into_parts();
     let w_oracle = Rung2AliasOracle::new(&aug, w_tables, w_stats);
-    let (_, p_tables, p_stats) = promoted_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: p_tables,
+        stats: p_stats,
+    } = promoted_out.into_parts();
     let p_oracle = Rung2AliasOracle::new(&aug, p_tables, p_stats);
 
     let w_ans = w_oracle.query(loaded_payload, bg_ret);
@@ -1728,7 +1813,11 @@ fn multi_record_esm_app_harness_seals_internal_exports_while_dynamic_import_esca
         },
         None,
     );
-    let (graph, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
     let closed = ClosedDispatchIndex::build_default_with_reactive(
         &aug,
@@ -1873,7 +1962,11 @@ fn store_own_prop_skips_setter_and_late_setter_attachment_rearms_store() {
     );
     let ret_main = emit_void(&mut m, b, Op::Return { value: None });
 
-    let (_, tables, stats) = analyze(&m, &CallGraph::build(&m), &PtaConfig::default()).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &CallGraph::build(&m), &PtaConfig::default()).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let ans_a = oracle.query(read_late, ret_main);
@@ -2068,8 +2161,11 @@ fn multi_hop_heritage_and_unknown_receiver_store_escape_stay_sound() {
     );
     let main_ret = emit_void(&mut m, b, Op::Return { value: None });
 
-    let (graph, tables, stats) =
-        analyze(&m, &CallGraph::build(&m), &PtaConfig::default()).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph,
+        tables,
+        stats,
+    } = analyze(&m, &CallGraph::build(&m), &PtaConfig::default()).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // `Sub`'s `super()` resolves to `base_ctor` (NOT treated as external heritage).
@@ -2217,7 +2313,11 @@ fn namespace_reexport_and_sliced_non_call_hop_cut_replay_in_pta_session() {
     let mut session = PtaSession::new(&m, &links, &base, &PtaConfig::default());
     session.expand_roots(Some(&[top_main]));
     session.expand_roots(None);
-    let (_, tables, stats) = session.finish().into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = session.finish().into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let ans = oracle.query(call_res, top_ret);

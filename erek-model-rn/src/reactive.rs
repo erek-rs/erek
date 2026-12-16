@@ -1,6 +1,25 @@
-//! React Native `DeviceEventEmitter` / `NativeEventEmitter` ([`RN_DEVICE_EVENT_CHANNEL`])
-//! and synchronous `MMKV` ([`RN_ASYNC_STORAGE_CHANNEL`]) [`ReactiveModelIndex`] builder
-//! (`ADR-26` §3, `ADR-27`, `#110`, `#125`).
+//! React Native `DeviceEventEmitter` / `NativeEventEmitter` ([`RnChannels::DEVICE_EVENT`])
+//! and synchronous `MMKV` ([`RnChannels::ASYNC_STORAGE`]) [`ReactiveModelIndex`] builder
+//! (`feature = "analysis"`).
+//!
+//! Allocates two logical [`ChannelRegistry`] domains via [`RnChannelDomains`]
+//! (defaulting to `(DOMAIN_0, DOMAIN_1)` standalone, or dynamically shifted via
+//! [`RnChannelDomains::allocate`] inside multi-platform compositions) governed by
+//! [`RnChannels::CANARY_POLICY`]:
+//! - [`RnChannels::DEVICE_EVENT`] (`"rn.device_event"`) — records
+//!   `DeviceEventEmitter` / `RCTDeviceEventEmitter` / `NativeEventEmitter` `.emit`
+//!   writes by constant event-name [`Sym`] (or dynamic-key wildcard) and marks
+//!   listener management calls (`removeAllListeners`, `listenerCount`,
+//!   `removeSubscription`) as [`ChannelApiCall::PrimitiveNoop`].
+//! - [`RnChannels::ASYNC_STORAGE`] (`"rn.async_storage"`) — tracks `new MMKV(...)`
+//!   and `createMMKV(...)` handle allocations across `Mov`, `Phi`,
+//!   [`StaticLexEnvIndex`] lexical slots, and [`ModuleLinkTable`] module slots,
+//!   classifying direct `set` / `getString` / `getNumber` / `getBoolean` /
+//!   `getBuffer` / `getAllKeys` calls and registering unresolved receiver calls in
+//!   [`ReactiveModelIndex::cand_channel_handle_calls`] for Rung-2 pointer-analysis
+//!   resolution.
+//! - Marks React class component instance properties (`props`, `state`, `context`,
+//!   `refs`) as host-injected lifecycle properties on [`ReactiveModelIndex`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -18,16 +37,32 @@ use erek_ir::op::{CallKind, LexEnvKind, Op};
 use crate::lifecycle::{discover_rn_entries, resolve_rn_callee_name};
 use crate::metro::sym_str;
 
-/// Logical [`ChannelRegistry`] identifier for React Native `DeviceEventEmitter` /
-/// `NativeEventEmitter` event channels.
-pub const RN_DEVICE_EVENT_CHANNEL: &str = "rn.device_event";
+/// Logical [`ChannelRegistry`] identifiers and Rung-2 pointer-analysis canary
+/// thresholds for React Native event and synchronous storage channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RnChannels;
 
-/// Logical [`ChannelRegistry`] identifier for React Native synchronous key-value
-/// storage channels (`MMKV`).
-pub const RN_ASYNC_STORAGE_CHANNEL: &str = "rn.async_storage";
+impl RnChannels {
+    /// Logical [`ChannelRegistry`] identifier for React Native `DeviceEventEmitter` /
+    /// `NativeEventEmitter` event channels.
+    pub const DEVICE_EVENT: &'static str = "rn.device_event";
 
-/// Dynamically allocated [`ChannelDomain`] slots for React Native event and
-/// synchronous storage channels (`ADR-27`, `#125`).
+    /// Logical [`ChannelRegistry`] identifier for React Native synchronous key-value
+    /// storage channels (`MMKV`).
+    pub const ASYNC_STORAGE: &'static str = "rn.async_storage";
+
+    /// React Native `DeviceEventEmitter` / `NativeEventEmitter` and `MMKV`
+    /// canary thresholds for Rung-2 pointer analysis (`64` catch-all writes,
+    /// `8` dynamic-key writes).
+    pub const CANARY_POLICY: ChannelCanaryPolicy = ChannelCanaryPolicy {
+        max_exact_catchall_writes: 64,
+        max_exact_wildcard_writes: 8,
+    };
+}
+
+/// Dynamically allocated [`ChannelDomain`] slots for React Native event-bus and
+/// synchronous storage channels, supporting standalone `(DOMAIN_0, DOMAIN_1)`
+/// defaults or disjoint slot allocation via [`RnChannelDomains::allocate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RnChannelDomains {
     /// Event-bus channel domain (`DeviceEventEmitter` / `NativeEventEmitter`).
@@ -40,8 +75,8 @@ impl RnChannelDomains {
     /// Allocate disjoint `device_event` and `async_storage` [`ChannelDomain`]
     /// slots from `registry`, returning `None` if `registry` has fewer than 2 free slots.
     pub fn allocate(registry: &mut ChannelRegistry) -> Option<Self> {
-        let device_event = registry.register(RN_DEVICE_EVENT_CHANNEL)?;
-        let async_storage = registry.register(RN_ASYNC_STORAGE_CHANNEL)?;
+        let device_event = registry.register(RnChannels::DEVICE_EVENT)?;
+        let async_storage = registry.register(RnChannels::ASYNC_STORAGE)?;
         Some(Self {
             device_event,
             async_storage,
@@ -58,14 +93,6 @@ impl Default for RnChannelDomains {
         })
     }
 }
-
-/// React Native `DeviceEventEmitter` / `NativeEventEmitter` and `MMKV`
-/// canary thresholds for Rung-2 pointer analysis (`64` catch-all writes,
-/// `8` dynamic-key writes).
-pub const RN_CHANNEL_CANARY_POLICY: ChannelCanaryPolicy = ChannelCanaryPolicy {
-    max_exact_catchall_writes: 64,
-    max_exact_wildcard_writes: 8,
-};
 
 const MMKV_HANDLE_METHODS: &[&str] = &[
     "set",
@@ -115,8 +142,8 @@ pub fn build_rn_reactive_index_with_lex_env_and_channels(
 ) -> ReactiveModelIndex {
     let mut model =
         ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env);
-    let _ = model.channel_registry.register(RN_DEVICE_EVENT_CHANNEL);
-    let _ = model.channel_registry.register(RN_ASYNC_STORAGE_CHANNEL);
+    let _ = model.channel_registry.register(RnChannels::DEVICE_EVENT);
+    let _ = model.channel_registry.register(RnChannels::ASYNC_STORAGE);
 
     // 1. Pre-intern/collect MMKV handle method symbols and host-injected `props`.
     for si in 0..module.sym.len() {

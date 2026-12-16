@@ -17,7 +17,7 @@ pub(crate) use erek_analysis::dataflow::heap::AllocSiteSet;
 pub(crate) use erek_analysis::dataflow::ifds::CallGraphOracle;
 pub(crate) use erek_analysis::dataflow::pta::{
     DEFAULT_CONTEXT_COLLAPSE_THRESHOLD, DEFAULT_MAX_ENV_DEPTH, DEFAULT_STEP_BUDGET, EnvAnswer,
-    PtaConfig, PtaOutcome, PtaSession, PtaStats, Rung2AliasOracle, Rung2Tables,
+    PtaConfig, PtaOutcome, PtaParts, PtaSession, PtaStats, Rung2AliasOracle, Rung2Tables,
 };
 pub(crate) use erek_analysis::module_link::ModuleLinkTable;
 pub(crate) use erek_ir::function::{Block, Inst, Value};
@@ -28,8 +28,8 @@ pub(crate) use erek_ir::{
     ValueId,
 };
 pub(crate) use erek_model_ohos::{
-    OHOS_CHANNEL_CANARY_POLICY, OHOS_SPECIFIER_POLICY, build_ohos_reactive_index,
-    plan_ohos_entry_model, synthesize_ohos_harness,
+    OHOS_SPECIFIER_POLICY, OhosChannels, build_ohos_reactive_index, plan_ohos_entry_model,
+    synthesize_ohos_harness,
 };
 
 pub(crate) fn ohos_links(m: &Module) -> ModuleLinkTable {
@@ -67,7 +67,7 @@ pub(crate) fn enrich_pta_cfg(m: &Module, links: &ModuleLinkTable, cfg: &PtaConfi
     if out.reactive_model.is_none() {
         out.reactive_model = Some(Arc::new(build_ohos_reactive_index(m, links)));
     }
-    out.canary_policy = OHOS_CHANNEL_CANARY_POLICY;
+    out.canary_policy = OhosChannels::CANARY_POLICY;
     out
 }
 

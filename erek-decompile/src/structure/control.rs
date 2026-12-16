@@ -78,13 +78,13 @@ impl<'m> Ctx<'m> {
         // the edge jumps into a sibling arm, otherwise empty (the plain
         // skip-ahead guard).
         let is_dup = self.f().cross_arm.contains(&(b, skip));
-        let (dup, stop, nblocks) = if is_dup {
-            let Some((nodes, stop, nb)) = self.cross_arm_dup(b, skip) else {
+        let (dup, stop, nblocks, dup_blocks) = if is_dup {
+            let Some(res) = self.cross_arm_dup(b, skip) else {
                 return 0;
             };
-            (nodes, stop, nb)
+            (res.nodes, res.stop, res.block_count, res.blocks)
         } else {
-            (Vec::new(), DupStop::Rejoin(skip), 0)
+            (Vec::new(), DupStop::Rejoin(skip), 0, Vec::new())
         };
         // Terminal skip arms need no run consumption: the leaf-level
         // fold already handles them.
@@ -163,6 +163,7 @@ impl<'m> Ctx<'m> {
             return 0;
         }
         // Commit: head statements, phi partition, arms.
+        self.emitted_blocks.push(b);
         let (phi_t, phi_f, rest) = Self::partition_phi(&parts.phi, t, f);
         self.push_main_phi(out, &parts.main, &rest);
         let (phi_struct, phi_skip) = if swapped {
@@ -182,6 +183,7 @@ impl<'m> Ctx<'m> {
         }
         let mut otherwise: Vec<SNode> = Vec::new();
         Self::push_stmts(&mut otherwise, Self::stmts_leaves(&phi_skip));
+        self.emitted_blocks.extend(dup_blocks);
         otherwise.extend(dup);
         if is_dup {
             self.stats.cross_arm_folds += 1;
@@ -640,6 +642,7 @@ impl<'m> Ctx<'m> {
         follow: Follow,
         out: &mut Vec<SNode>,
     ) {
+        self.emitted_blocks.push(b);
         let parts = self.block_parts(b);
         if matches!(parts.term, Term::None) {
             // No control out-edge (return/throw/end): main + phi run
@@ -684,16 +687,16 @@ impl<'m> Ctx<'m> {
                 } else {
                     None
                 };
-                let dup_f = if act_f.is_empty() && self.f().cross_arm.contains(&(b, f)) {
-                    self.try_cross_arm_fold(b, f, follow)
-                } else {
-                    None
-                };
                 // Handler-shim cut edges (out-of-set targets whose
                 // continuation fall-out is not guaranteed): duplicate
                 // the small terminal tail into the matching arm.
                 let tail_t = if act_t.is_empty() && dup_t.is_none() {
                     self.shim_tail_dup(t).map(|(nodes, _)| nodes)
+                } else {
+                    None
+                };
+                let dup_f = if act_f.is_empty() && self.f().cross_arm.contains(&(b, f)) {
+                    self.try_cross_arm_fold(b, f, follow)
                 } else {
                     None
                 };
@@ -845,6 +848,7 @@ impl<'m> Ctx<'m> {
         } = parts.term
         else {
             if let Some(mut sink) = ts.sinks.pop() {
+                self.emitted_blocks.push(head);
                 self.push_main_phi(&mut sink, &parts.main, &parts.phi);
                 sink.push(SNode::Honest(format!(
                     "region Switch head B{} has no switch terminator (data shape) — arms emitted sequentially",
@@ -870,6 +874,7 @@ impl<'m> Ctx<'m> {
             .collect();
         let (mut per_phi, rest_phi) = Self::partition_phi_multi(&parts.phi, &all_targets);
         let default_phi = per_phi.pop().unwrap_or_default();
+        self.emitted_blocks.push(head);
         if let Some(mut sink) = ts.sinks.pop() {
             self.push_main_phi(&mut sink, &parts.main, &rest_phi);
             ts.sinks.push(sink);
@@ -962,6 +967,7 @@ impl<'m> Ctx<'m> {
         let parts = self.block_parts(head);
         let Term::Cond(cond, t, f) = parts.term else {
             if let Some(mut sink) = ts.sinks.pop() {
+                self.emitted_blocks.push(head);
                 self.push_main_phi(&mut sink, &parts.main, &parts.phi);
                 sink.push(SNode::Honest(format!(
                     "region If head B{} has no conditional terminator (data shape) — arms emitted sequentially",
@@ -986,6 +992,7 @@ impl<'m> Ctx<'m> {
             return;
         };
         let (phi_t, phi_f, rest) = Self::partition_phi(&parts.phi, t, f);
+        self.emitted_blocks.push(head);
         if let Some(mut sink) = ts.sinks.pop() {
             self.push_main_phi(&mut sink, &parts.main, &rest);
             ts.sinks.push(sink);
@@ -1175,6 +1182,7 @@ impl<'m> Ctx<'m> {
                         && self.body_breaks_ok(header, body_r, &body_blocks, exit, follow)
                     {
                         self.stats.loops_while += 1;
+                        self.emitted_blocks.push(header);
                         let (phi_stay, phi_exit, rest) =
                             Self::partition_phi(&parts.phi, stay, exit);
                         let mut body: Vec<SNode> = Vec::new();
@@ -1253,6 +1261,7 @@ impl<'m> Ctx<'m> {
                     self.f_mut().skip_blocks.insert(latch);
                     ts.sinks.push(Vec::new());
                     ts.tasks.push(StructTask::FinishDoWhile {
+                        latch,
                         label,
                         lp_main: lp.main,
                         latch_phi,
@@ -1359,7 +1368,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Emit an `Irreducible` node as the state-variable dispatch escape
-    /// hatch of design §4.2.4 (with the honesty comment).
+    /// hatch (with the honesty comment).
     pub(in crate::structure) fn emit_irreducible(
         &mut self,
         id: RegionId,
@@ -1386,7 +1395,7 @@ impl<'m> Ctx<'m> {
             })
             .unwrap_or(blocks[0]);
         out.push(SNode::Honest(format!(
-            "IRREDUCIBLE CFG escape hatch (design §4.2.4): blocks [{}] resisted structuring — emitted as a state-variable dispatch loop; readable but NOT source-shaped",
+            "IRREDUCIBLE CFG escape hatch: blocks [{}] resisted structuring — emitted as a state-variable dispatch loop; readable but NOT source-shaped",
             blocks
                 .iter()
                 .map(|b| format!("B{}", b.index()))
@@ -1459,7 +1468,7 @@ impl<'m> Ctx<'m> {
             })
             .collect();
         out.push(SNode::Honest(format!(
-            "IRREDUCIBLE CFG escape hatch (design §4.2.4): cores [{}], cross edges [{}] — the WHOLE function is emitted as a state-variable dispatch loop (coarse but honest; expected 0 on the es2abc corpus)",
+            "IRREDUCIBLE CFG escape hatch: cores [{}], cross edges [{}] — the WHOLE function is emitted as a state-variable dispatch loop (coarse but honest; expected 0 on the es2abc corpus)",
             cores.join(", "),
             crosses.join(", ")
         )));
@@ -1560,6 +1569,7 @@ impl<'m> Ctx<'m> {
 
         let mut arms: Vec<(BlockId, Vec<SNode>)> = Vec::new();
         for b in order {
+            self.emitted_blocks.push(b);
             let parts = self.block_parts(b);
             let mut body = Vec::new();
             match parts.term {

@@ -626,7 +626,9 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 return true;
             }
             if let Some(owners) = p.reactive.wrapper_owner_props_of(pw) {
-                for &(store_iid, parent_obj, _) in owners {
+                for owner in owners {
+                    let store_iid = owner.store_inst;
+                    let parent_obj = owner.owner_object;
                     let store_fid = p
                         .links
                         .inst_func(p.module, store_iid)
@@ -777,7 +779,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 if p.reactive
                     .channel_write_calls_at(iid)
                     .iter()
-                    .any(|&(csym, _)| self.global_sym_read_by_t(csym))
+                    .any(|op| self.global_sym_read_by_t(op.channel_sym))
                 {
                     return true;
                 }

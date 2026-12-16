@@ -9,14 +9,14 @@ use crate::expr::{Expr, Lit};
 use crate::recover::Stmt;
 
 /// A leaf statement: Stage-A statements plus Stage-B synthetic forms
-/// (the desugar folds in [`crate::folds`] add [`Leaf::Destructure`];
+/// (the desugar folds in [`crate::sugar::fold`] add [`Leaf::Destructure`];
 /// the irreducible fallback uses [`Leaf::Decl`]/[`Leaf::Assign`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Leaf {
     /// A Stage-A recovered statement.
     Raw(Stmt),
     /// `const {k0: t0, …, ...rest} = obj` — rest-destructuring fold
-    /// output (design §4.2.6).
+    /// output.
     Destructure {
         /// The source object.
         obj: Expr,
@@ -118,12 +118,12 @@ pub enum SNode {
         /// An optional honesty note (cut-boundary placement, …).
         note: Option<String>,
         /// The `finally { … }` body — set only by the d-P8 finally
-        /// fold ([`crate::folds`]) after it proves the es2abc
+        /// fold ([`crate::sugar::fold`]) after it proves the es2abc
         /// duplicate-finally idiom; `None` everywhere else.
         finally: Option<Vec<SNode>>,
     },
     /// `for (const binding of iter) { body }` / `for await (…)` — the
-    /// iterator-loop desugar fold output ([`crate::folds`]).
+    /// iterator-loop desugar fold output ([`crate::sugar::fold`]).
     ForOf {
         /// `for await…of` when set.
         is_await: bool,
@@ -144,9 +144,8 @@ pub enum SNode {
         body: Vec<SNode>,
     },
     /// `switch (disc) { case … }` — the cosmetic compare/branch-chain
-    /// re-detection fold output ([`crate::folds`]; the IR lowers switch
-    /// cascades to compare/branch chains by design — `design/ir.md`,
-    /// `design/decisions.md`).
+    /// re-detection fold output ([`crate::sugar::fold`]; the IR lowers switch
+    /// cascades to compare/branch chains by design).
     Switch {
         /// The discriminant.
         disc: Expr,
@@ -1087,11 +1086,12 @@ pub(in crate::structure) fn subst_expr(e: &mut Expr, name: &str, value: &Expr) {
 /// relational `<`/`<=`/`>`/`>=` are NOT flipped because `!(NaN < 1)` is `true`
 /// while `NaN >= 1` is `false`).
 ///
-/// Intentional JS readability contract (`ADR-21` `R5-D1`, pinned by
+/// Intentional JS readability contract (pinned by
 /// `emit/tests/batch_and_stack.rs:561-652`): `UnOp::JumpNez` and `UnOp::JumpEqz`
 /// flip symmetrically here and render as idiomatic JS truthiness/falsiness,
-/// while `erek-ir`, `erek-abc-lift`, `erek-opt`, and `erek-abc-lower` preserve exact
-/// `R3-X1` raw VM `jeqz`/`jnez` semantics for optimization and binary rewriting.
+/// while `erek-ir`, `erek-abc-ir`, `erek-opt`, and bytecode lowering preserve
+/// exact raw VM `jeqz`/`jnez` integer-zero semantics for optimization and
+/// binary rewriting.
 pub fn negate(e: &Expr) -> Expr {
     match e {
         Expr::Unary {
@@ -1108,11 +1108,11 @@ pub fn negate(e: &Expr) -> Expr {
             op: UnOp::IsTrue,
             operand: operand.clone(),
         },
-        // Intentional `ADR-21` `R5-D1` JS readability contract (pinned by
+        // Intentional JS readability contract (pinned by
         // `emit/tests/batch_and_stack.rs:561-652`): render `JumpNez(p)` /
         // `JumpEqz(p)` as idiomatic JS truthiness/falsiness (`!!p` / `!p` and
-        // `if (p)` / `if (!p)`), while `erek-ir`, `erek-abc-lift`, `erek-opt`, and
-        // `erek-abc-lower` preserve exact `R3-X1` raw VM `jeqz`/`jnez` semantics.
+        // `if (p)` / `if (!p)`), while `erek-ir`, `erek-abc-ir`, and `erek-opt`
+        // preserve exact raw VM `jeqz`/`jnez` semantics.
         Expr::Unary {
             op: UnOp::JumpNez,
             operand,

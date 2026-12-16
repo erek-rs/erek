@@ -3364,3 +3364,532 @@ fn ohos_taint_catches_static_prefs_singleton_two_hop_http_and_standalone_webview
         rep.hits
     );
 }
+
+#[test]
+fn name_cache_to_symbol_overlay_and_eligible_mask_isolate_uncovered_classes() {
+    let raw_cache = r##"{
+        "FileNameCache": {
+            "net": "a",
+            "AuthService": "b",
+            "ui": "c",
+            "LoginView": "d"
+        },
+        "PropertyCache": {
+            "secretPayload": "p",
+            "ambigAlpha": "z",
+            "ambigBeta": "z"
+        },
+        "entry/src/main/ets/net/AuthService.ts": {
+            "obfName": "entry/src/main/ets/a/b.ts",
+            "IdentifierCache": {
+                "#AuthService": "a",
+                "#buildHeaders:28:35": "g"
+            },
+            "MemberMethodCache": {
+                "AuthService#fetchToken:10:20": "m",
+                "AuthService#tieOne": "t",
+                "AuthService#tieTwo": "t"
+            }
+        },
+        "entry/src/main/ets/ui/LoginView.ets": {
+            "obfName": "entry/src/main/ets/c/d.ets",
+            "IdentifierCache": {
+                "#renderLogin:4:12": "k"
+            }
+        }
+    }"##;
+    let cache = NameCache::from_json_str(raw_cache).expect("parse mixed-module NameCache");
+
+    let mut m = Module::new();
+    let c_ohos = add_record(&mut m, "L@bundle:com.demo.app/entry/ets/a/b;");
+    let (f_ctor, b_ctor, p_ctor) = add_func(
+        &mut m,
+        c_ohos,
+        "#~@0=#a",
+        FunctionKind::Constructor,
+        3,
+        Some((3, 25)),
+    );
+    let sym_p = m.sym.intern("p");
+    let sym_ambig = m.sym.intern("z");
+    let _ = push_val(
+        &mut m,
+        b_ctor,
+        Op::LoadProp {
+            object: p_ctor[2],
+            name: sym_p,
+        },
+    );
+    let _ = push_val(
+        &mut m,
+        b_ctor,
+        Op::LoadProp {
+            object: p_ctor[2],
+            name: sym_ambig,
+        },
+    );
+    push_void(
+        &mut m,
+        b_ctor,
+        Op::Return {
+            value: Some(p_ctor[2]),
+        },
+    );
+
+    let (f_method, b_method, _) = add_func(
+        &mut m,
+        c_ohos,
+        "#~@0>#m",
+        FunctionKind::Function,
+        3,
+        Some((10, 20)),
+    );
+    push_void(&mut m, b_method, Op::Return { value: None });
+
+    let (f_ambig, b_ambig, _) =
+        add_func(&mut m, c_ohos, "#~@0>#t", FunctionKind::Function, 3, None);
+    push_void(&mut m, b_ambig, Op::Return { value: None });
+
+    let (f_helper, b_helper, _) = add_func(
+        &mut m,
+        c_ohos,
+        "#*#g",
+        FunctionKind::Function,
+        4,
+        Some((28, 35)),
+    );
+    push_void(&mut m, b_helper, Op::Return { value: None });
+
+    let (f_main, b_main, _) = add_func(
+        &mut m,
+        c_ohos,
+        "func_main_0",
+        FunctionKind::Function,
+        3,
+        None,
+    );
+    let s_m = m.sym.intern("m");
+    let s_t = m.sym.intern("t");
+    let cm = m.consts.push(Const::String(s_m));
+    let mm = m.consts.push(Const::method_ref(f_method));
+    let ct = m.consts.push(Const::String(s_t));
+    let mt = m.consts.push(Const::method_ref(f_ambig));
+    let members = m.consts.push_array(vec![cm, mm, ct, mt]);
+    let _ = push_val(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_ctor,
+            heritage: None,
+            members,
+            member_attrs: Vec::new(),
+            count: 2,
+        })),
+    );
+    push_void(&mut m, b_main, Op::Return { value: None });
+
+    // Second OHOS record (to test `eligible_classes` masking on an otherwise-matched record):
+    let c_ohos_second = add_record(&mut m, "L@bundle:com.demo.app/entry/ets/c/d;");
+    let (f_second_fn, b_second, _) = add_func(
+        &mut m,
+        c_ohos_second,
+        "#*#k",
+        FunctionKind::Function,
+        3,
+        Some((4, 12)),
+    );
+    push_void(&mut m, b_second, Op::Return { value: None });
+
+    // Third class: uncovered foreign RN `.hbc` record merged alongside OHOS `.abc` records:
+    let c_foreign_rn = add_record(&mut m, "Lrnoh_guest/bundle;");
+    let (f_rn_collide, b_rn_collide, p_rn) = add_func(
+        &mut m,
+        c_foreign_rn,
+        "#*#g",
+        FunctionKind::Function,
+        4,
+        Some((28, 35)),
+    );
+    let _ = push_val(
+        &mut m,
+        b_rn_collide,
+        Op::LoadProp {
+            object: p_rn[3],
+            name: sym_p,
+        },
+    );
+    push_void(&mut m, b_rn_collide, Op::Return { value: None });
+
+    let before = m.clone();
+    let sym_len_before = m.sym.len();
+
+    // 1. Default `to_symbol_overlay`: covers matched OHOS classes, excludes `c_foreign_rn`.
+    let overlay = cache.to_symbol_overlay(&m);
+    let expected_displays = cache.symbolicate_module_functions(&m);
+
+    assert!(overlay.is_class_covered(c_ohos));
+    assert!(overlay.is_class_covered(c_ohos_second));
+    assert!(!overlay.is_class_covered(c_foreign_rn));
+
+    for fid in [f_ctor, f_method, f_ambig, f_helper, f_main, f_second_fn] {
+        assert_eq!(
+            overlay.function_display_name(fid),
+            expected_displays[fid.index()].as_deref(),
+            "covered function {fid:?} display name mismatch"
+        );
+    }
+    assert_eq!(overlay.function_leaf_name(f_ctor), Some("AuthService"));
+    assert_eq!(overlay.function_leaf_name(f_method), Some("fetchToken"));
+    assert_eq!(overlay.function_leaf_name(f_ambig), None);
+    assert_eq!(overlay.function_leaf_name(f_helper), Some("buildHeaders"));
+    assert_eq!(overlay.function_leaf_name(f_main), None);
+    assert_eq!(overlay.function_leaf_name(f_second_fn), Some("renderLogin"));
+
+    // Uncovered foreign RN class function MUST receive `None` in both display & leaf tables!
+    assert_eq!(overlay.function_display_name(f_rn_collide), None);
+    assert_eq!(overlay.function_leaf_name(f_rn_collide), None);
+
+    // Property lookup applies only to covered classes and skips ambiguous `"z"`:
+    assert_eq!(
+        overlay.property_sym_in_class(&m.sym, c_ohos, sym_p),
+        Some("secretPayload")
+    );
+    assert_eq!(
+        overlay.property_sym_in_class(&m.sym, c_ohos, sym_ambig),
+        None
+    );
+    assert_eq!(
+        overlay.property_sym_in_class(&m.sym, c_foreign_rn, sym_p),
+        None
+    );
+
+    // Exact and segment-fallback record path tables populate without `feature = "decompile"`:
+    assert_eq!(
+        overlay
+            .exact_record_paths()
+            .get("entry/src/main/ets/a/b.ts")
+            .map(Box::as_ref),
+        Some("entry/src/main/ets/net/AuthService.ts")
+    );
+    assert_eq!(
+        overlay
+            .exact_record_paths()
+            .get("entry/ets/a/b")
+            .map(Box::as_ref),
+        Some("entry/src/main/ets/net/AuthService.ts")
+    );
+    assert_eq!(
+        overlay.record_segment_fallbacks().get("b").map(Box::as_ref),
+        Some("AuthService")
+    );
+
+    // 2. `to_symbol_overlay_for_classes` masks out `c_ohos_second` and `c_foreign_rn`:
+    let masked = cache.to_symbol_overlay_for_classes(&m, Some(&[true, false, false]));
+    assert!(masked.is_class_covered(c_ohos));
+    assert!(!masked.is_class_covered(c_ohos_second));
+    assert!(!masked.is_class_covered(c_foreign_rn));
+    assert_eq!(masked.function_leaf_name(f_ctor), Some("AuthService"));
+    assert_eq!(masked.function_display_name(f_second_fn), None);
+    assert_eq!(masked.function_leaf_name(f_second_fn), None);
+    assert_eq!(
+        masked.property_sym_in_class(&m.sym, c_ohos_second, sym_p),
+        None
+    );
+
+    // 3. `PropertyCache`-only `NameCache` masked via `eligible_classes` isolates foreign classes:
+    let prop_only = NameCache::from_json_str(r##"{"PropertyCache":{"secretPayload":"p"}}"##)
+        .expect("prop cache");
+    let prop_masked = prop_only.to_symbol_overlay_for_classes(&m, Some(&[true, false, false]));
+    assert!(prop_masked.is_class_covered(c_ohos));
+    assert!(!prop_masked.is_class_covered(c_foreign_rn));
+    assert_eq!(
+        prop_masked.property_sym_in_class(&m.sym, c_ohos, sym_p),
+        Some("secretPayload")
+    );
+    assert_eq!(
+        prop_masked.property_sym_in_class(&m.sym, c_foreign_rn, sym_p),
+        None
+    );
+    assert_eq!(prop_masked.function_display_name(f_rn_collide), None);
+    assert_eq!(prop_masked.function_leaf_name(f_rn_collide), None);
+
+    // 4. All-`false` `eligible_classes` (zero covered classes) emits an empty overlay
+    //    with zero record-path entries and zero property/function overrides:
+    let all_uncovered = cache.to_symbol_overlay_for_classes(&m, Some(&[false, false, false]));
+    assert!(all_uncovered.is_empty());
+    assert!(all_uncovered.properties().is_empty());
+    assert!(all_uncovered.exact_record_paths().is_empty());
+    assert!(all_uncovered.record_segment_fallbacks().is_empty());
+    assert!(!all_uncovered.is_class_covered(c_ohos));
+    assert_eq!(all_uncovered.function_display_name(f_ctor), None);
+    assert_eq!(all_uncovered.function_leaf_name(f_ctor), None);
+
+    assert_eq!(m.sym.len(), sym_len_before);
+    erek_ir::modules_structurally_eq(&before, &m)
+        .expect("to_symbol_overlay* must not mutate Module");
+}
+
+#[cfg(feature = "decompile")]
+#[test]
+fn name_cache_symbol_overlay_decompile_and_split_preserve_module_immutability() {
+    use erek_decompile::{EmitOptions, decompile_module, decompile_module_split};
+    use erek_model_ohos::decompile::OHOS_SPLIT_POLICY;
+    use std::sync::Arc;
+
+    let raw_cache = r##"{
+        "FileNameCache": {
+            "net": "a",
+            "AuthService": "b"
+        },
+        "PropertyCache": {
+            "secretPayload": "p"
+        },
+        "entry/src/main/ets/net/AuthService.ts": {
+            "obfName": "entry/src/main/ets/a/b.ts",
+            "IdentifierCache": {
+                "#AuthService": "a",
+                "#buildHeaders:28:35": "g"
+            },
+            "MemberMethodCache": {
+                "AuthService#fetchToken:10:20": "m"
+            }
+        }
+    }"##;
+    let cache = NameCache::from_json_str(raw_cache).expect("parse NameCache");
+
+    let mut m = Module::new();
+
+    // Class 0: Covered OHOS ESM record (`@bundle:com.demo.app/entry/ets/a/b`)
+    let c_ohos = add_record(&mut m, "L@bundle:com.demo.app/entry/ets/a/b;");
+    m.classes[c_ohos.index()].role = ClassRole::ModuleRecord;
+    let sym_p = m.sym.intern("p");
+
+    let (f_ctor, b_ctor, p_ctor) = add_func(
+        &mut m,
+        c_ohos,
+        "#~@0=#a",
+        FunctionKind::Constructor,
+        3,
+        Some((3, 25)),
+    );
+    push_void(
+        &mut m,
+        b_ctor,
+        Op::Return {
+            value: Some(p_ctor[2]),
+        },
+    );
+
+    let (f_method, b_method, p_method) = add_func(
+        &mut m,
+        c_ohos,
+        "#~@0>#m",
+        FunctionKind::Function,
+        3,
+        Some((10, 20)),
+    );
+    let loaded_prop = push_val(
+        &mut m,
+        b_method,
+        Op::LoadProp {
+            object: p_method[2],
+            name: sym_p,
+        },
+    );
+    push_void(
+        &mut m,
+        b_method,
+        Op::Return {
+            value: Some(loaded_prop),
+        },
+    );
+
+    let (f_helper, b_helper, p_helper) = add_func(
+        &mut m,
+        c_ohos,
+        "#*#g",
+        FunctionKind::Function,
+        4,
+        Some((28, 35)),
+    );
+    let helper_prop = push_val(
+        &mut m,
+        b_helper,
+        Op::LoadProp {
+            object: p_helper[3],
+            name: sym_p,
+        },
+    );
+    push_void(
+        &mut m,
+        b_helper,
+        Op::Return {
+            value: Some(helper_prop),
+        },
+    );
+
+    let (f_main, b_main, _) = add_func(
+        &mut m,
+        c_ohos,
+        "func_main_0",
+        FunctionKind::Function,
+        3,
+        None,
+    );
+    {
+        let rec_sym = m.sym.intern("@bundle:com.demo.app/entry/ets/a/b");
+        m.add_module_record(ModuleRecord {
+            name: rec_sym,
+            owner_class: Some(c_ohos),
+            entry_func: Some(f_main),
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        let df_helper = push_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_helper,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let _ = push_val(&mut m, b_main, Op::AllocClosure { func: df_helper });
+        let s_m = m.sym.intern("m");
+        let cm = m.consts.push(Const::String(s_m));
+        let mm = m.consts.push(Const::method_ref(f_method));
+        let members = m.consts.push_array(vec![cm, mm]);
+        let _ = push_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: f_ctor,
+                heritage: None,
+                members,
+                member_attrs: Vec::new(),
+                count: 1,
+            })),
+        );
+        push_void(&mut m, b_main, Op::Return { value: None });
+    }
+
+    // Class 1: Uncovered foreign RN record (`rnoh/guest`) whose `.p` property and
+    // `rnGuestRead` function MUST remain untouched!
+    let c_rn = add_record(&mut m, "Lrnoh/guest;");
+    m.classes[c_rn.index()].role = ClassRole::ModuleRecord;
+    let (f_rn_read, b_rn_read, p_rn_read) =
+        add_func(&mut m, c_rn, "rnGuestRead", FunctionKind::Function, 4, None);
+    let rn_prop = push_val(
+        &mut m,
+        b_rn_read,
+        Op::LoadProp {
+            object: p_rn_read[3],
+            name: sym_p,
+        },
+    );
+    push_void(
+        &mut m,
+        b_rn_read,
+        Op::Return {
+            value: Some(rn_prop),
+        },
+    );
+    let (f_rn_main, b_rn_main, _) =
+        add_func(&mut m, c_rn, "func_main_0", FunctionKind::Function, 3, None);
+    {
+        let rn_rec_sym = m.sym.intern("rnoh/guest");
+        m.add_module_record(ModuleRecord {
+            name: rn_rec_sym,
+            owner_class: Some(c_rn),
+            entry_func: Some(f_rn_main),
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        let df_rn = push_val(
+            &mut m,
+            b_rn_main,
+            Op::DefineFunc {
+                body: f_rn_read,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let _ = push_val(&mut m, b_rn_main, Op::AllocClosure { func: df_rn });
+        push_void(&mut m, b_rn_main, Op::Return { value: None });
+    }
+
+    let before = m.clone();
+    let sym_len_before = m.sym.len();
+    let const_len_before = m.consts.len();
+
+    let overlay = Arc::new(cache.to_symbol_overlay_for_classes(&m, Some(&[true, false])));
+    let opts = EmitOptions {
+        split_policy: Some(OHOS_SPLIT_POLICY),
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    let single = decompile_module(&m, &opts);
+    assert!(
+        single.text.contains("class AuthService"),
+        "expected restored class AuthService in:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("fetchToken("),
+        "expected restored method fetchToken in:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("this.secretPayload"),
+        "expected restored property this.secretPayload in:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("function buildHeaders("),
+        "expected restored top-level function buildHeaders in:\n{}",
+        single.text
+    );
+
+    let split = decompile_module_split(&m, &opts);
+    let ohos_file = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "com.demo.app/entry/ets/net/AuthService.js")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected symbolicated split path com.demo.app/entry/ets/net/AuthService.js, got {:?}",
+                split.files.iter().map(|f| &f.rel_path).collect::<Vec<_>>()
+            )
+        });
+    assert!(ohos_file.text.contains("class AuthService"));
+    assert!(ohos_file.text.contains("fetchToken("));
+    assert!(ohos_file.text.contains(".secretPayload"));
+
+    let rn_file = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "rnoh/guest.js")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected uncovered RN split path rnoh/guest.js, got {:?}",
+                split.files.iter().map(|f| &f.rel_path).collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        rn_file.text.contains("function rnGuestRead("),
+        "uncovered RN function must stay untouched:\n{}",
+        rn_file.text
+    );
+    assert!(
+        rn_file.text.contains(".p") && !rn_file.text.contains("secretPayload"),
+        "uncovered RN property `.p` must NOT be rewritten to `.secretPayload`:\n{}",
+        rn_file.text
+    );
+
+    // Module, SymbolTable, and ConstPool must remain 100% untouched!
+    assert_eq!(m.sym.len(), sym_len_before);
+    assert_eq!(m.consts.len(), const_len_before);
+    erek_ir::modules_structurally_eq(&before, &m)
+        .expect("EmitOptions::symbol_overlay decompilation must not mutate Module");
+}

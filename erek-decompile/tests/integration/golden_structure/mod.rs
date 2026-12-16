@@ -1,4 +1,4 @@
-//! Golden structured-output tests (design/decompile.md §7 d-P3 gate):
+//! Golden structured-output tests (d-P3 gate):
 //! one crafted case per control-flow family plus one per desugar fold.
 //!
 //! The expected strings are the STABLE JS emission form

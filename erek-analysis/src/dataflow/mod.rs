@@ -1,4 +1,4 @@
-//! Dataflow and pointer-analysis infrastructure (`design/analysis.md`).
+//! Dataflow and pointer-analysis infrastructure.
 //!
 //! - [`usedef`] — per-function use-def chains in deterministic program order.
 //! - [`ifds`] — the Reps–Horwitz–Sagiv IFDS tabulation solver (start-anchored
@@ -34,16 +34,19 @@ pub use callable::{
     FuncBitSet, ParamBinding, call_base_value, classify_dyn_prop_key, const_string_sym,
     definitely_not_callable, is_any_index_compatible_prop_str, param_binding,
 };
-pub use const_strings::{ConstStringAnalysis, is_definitely_pure_primitive_val};
+pub use const_strings::{
+    AccessorKey, AccessorPair, ConstStringAnalysis, Placement, is_definitely_pure_primitive_val,
+};
 pub use heap::{
     AliasOracle, AllocSiteSet, FieldChain, FieldKey, HeapRef, Rung0AliasOracle,
     SingletonSiteClassifier, SiteInfo, Tribool, UpdateKind, is_concrete_singleton_site,
     is_keyed_alloc, key_may_alias, peel_movs, resolve_alloc_sites, update_kind, update_kind_for,
     value_has_local_phi,
 };
-pub use ifds::{FactId, FlowOut, FlowSink};
+pub use ifds::{FactId, FlowOut, FlowSink, PathEdgeRef, RawPathEdge};
 pub use lex_env::StaticLexEnvIndex;
 pub use pta::{
-    EnvAnswer, PtaConfig, PtaOutcome, PtaSession, PtaStats, Rung2AliasOracle, Rung2Tables,
+    AdaptivePtaStage, EnvAnswer, PtaConfig, PtaOutcome, PtaParts, PtaSession, PtaStats,
+    Rung2AliasOracle, Rung2Tables,
 };
 pub use usedef::UseDefChains;

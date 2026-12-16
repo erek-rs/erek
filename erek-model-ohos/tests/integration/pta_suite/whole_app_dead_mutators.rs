@@ -612,8 +612,11 @@ fn ohos_harness_dead_mutators_and_apply_assign_seal_unrelated_classes_and_unseal
         harness_func: Some(harness_fid),
         ..PtaConfig::default()
     };
-    let (pta_cg, tables, stats) =
-        analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
+    let PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
     let closed = oracle

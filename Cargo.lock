@@ -207,6 +207,7 @@ dependencies = [
  "erek-abc-ir",
  "erek-ir",
  "hashbrown",
+ "thiserror",
 ]
 
 [[package]]

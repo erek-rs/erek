@@ -125,7 +125,7 @@ fn app_storage_dynamic_primitive_write_does_not_pollute_constant_key_reads() {
     );
     emit_void(&mut m, mb, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let q_k1 = oracle.query(got_k1, read_k1_iid);
@@ -248,7 +248,7 @@ fn root_sliced_pta_unrelated_map_get_and_set_do_not_activate_map_writers() {
 
     let links = ohos_links(&m);
     let base_cg = ohos_cg_with_links(&m, &links);
-    let (_, _, stats) = analyze_with_links_and_roots(
+    let PtaParts { stats, .. } = analyze_with_links_and_roots(
         &m,
         &links,
         &base_cg,

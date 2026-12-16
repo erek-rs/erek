@@ -1,5 +1,5 @@
 //! Golden async state-machine fold tests (N68 remainder — the async
-//! counterpart of d-P11's generator fold, design/decompile.md §8 R4):
+//! counterpart of d-P11's generator fold, R4):
 //! the es2abc async-body machinery (`AsyncFunctionEnter` entry protocol
 //! + per-await `AsyncFunctionAwaitUncaught` + `SuspendGenerator` +
 //!   the `ResumeGenerator`/`GetResumeMode` completion pair + the

@@ -1,11 +1,29 @@
 //! React Native guest cross-VM [`BridgeSurface`] extraction and [`RnAnalysisModel`]
-//! (`feature = "analysis"`, zero `erek-taint` dependency; `ADR-27`, `#125`).
+//! (`feature = "analysis"`, zero `erek-taint` dependency).
 //!
-//! Discovers React Native `TurboModuleRegistry.get*` / `__turboModuleProxy` /
-//! `NativeModules.*` module imports alongside `DeviceEventEmitter` /
-//! `RCTDeviceEventEmitter` / `NativeEventEmitter` event listeners and emissions
-//! across ES modules, Metro `__d` / `_$$_REQUIRE` CommonJS modules (including
-//! numeric Metro IDs), Babel interop wrappers, and lexical closure scopes.
+//! Propagates React Native bridge carrier tags (`react-native`,
+//! `TurboModuleRegistry`, `__turboModuleProxy`, `NativeModules`,
+//! `DeviceEventEmitter`, `NativeEventEmitter`) across ES imports, Metro `__d` /
+//! `_$$_REQUIRE` CommonJS exports (including numeric Metro IDs), 1-argument Babel
+//! interop wrappers, [`StaticLexEnvIndex`] closure slots, and `this.<field>` class
+//! properties to extract:
+//! - Static [`BridgeModuleImportSite`]s and dynamic module-lookup [`InstId`]s from
+//!   `TurboModuleRegistry.get` / `getEnforcing`, `global.__turboModuleProxy`, and
+//!   `NativeModules.<Mod>` / `NativeModules["<Mod>"]`;
+//! - [`BridgeEventListenerSite`]s from `DeviceEventEmitter` /
+//!   `RCTDeviceEventEmitter` (falling back to
+//!   [`RnSymbols::BRIDGE_PAYLOAD_GLOBAL`] when unwired by host emissions) and
+//!   `new NativeEventEmitter(...)` `.addListener(event, cb)` subscriptions bound to
+//!   the configured [`ChannelDomain`];
+//! - Guest-to-host [`BridgeEventEmitSite`]s from `DeviceEventEmitter` /
+//!   `RCTDeviceEventEmitter` / `NativeEventEmitter` `.emit(event, payload)` calls.
+//!
+//! [`RnAnalysisModel`] packages [`RN_SPECIFIER_POLICY`], automatic
+//! [`recover_metro_modules`] detection (`needs_prepare_module`),
+//! [`plan_rn_entry_model`], [`RnChannels::CANARY_POLICY`], and ranged
+//! [`BridgeSurface`] extraction into [`AnalysisPlatform`] so
+//! [`erek_analysis::bridge::link_bridge_modules`] links guest bundles against any
+//! host [`AnalysisPlatform`] without cross-model crate dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -26,13 +44,13 @@ use erek_ir::module::{Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, LexEnvKind, Op};
 use erek_ir::query::peel_movs;
 
-use crate::lifecycle::{RN_BRIDGE_PAYLOAD_GLOBAL, plan_rn_entry_model, resolve_rn_callee_name};
+use crate::lifecycle::{RnSymbols, plan_rn_entry_model, resolve_rn_callee_name};
 use crate::metro::{
     classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
     peel_closure_func, recover_metro_modules, sym_str,
 };
 use crate::reactive::{
-    RN_CHANNEL_CANARY_POLICY, RnChannelDomains, build_rn_reactive_index_with_lex_env_and_channels,
+    RnChannelDomains, RnChannels, build_rn_reactive_index_with_lex_env_and_channels,
 };
 use crate::specifier::{RN_SPECIFIER_POLICY, normalize_rn_specifier, rn_canonical_import_alias};
 
@@ -119,7 +137,7 @@ impl AnalysisPlatform for RnAnalysisModel {
     }
 
     fn canary_policy(&self) -> ChannelCanaryPolicy {
-        RN_CHANNEL_CANARY_POLICY
+        RnChannels::CANARY_POLICY
     }
 
     fn extract_bridge_surface_in_range(
@@ -289,7 +307,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                                     event_name: const_string_from_val(module, ev_v),
                                     callback: cb_v,
                                     unwired_payload_global: if is_device_emitter {
-                                        Some(RN_BRIDGE_PAYLOAD_GLOBAL)
+                                        Some(RnSymbols::BRIDGE_PAYLOAD_GLOBAL)
                                     } else {
                                         None
                                     },

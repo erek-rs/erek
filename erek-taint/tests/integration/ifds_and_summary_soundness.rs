@@ -844,10 +844,19 @@ fn corridor_cross_component_singleton_writer_shapes_fire_across_seed_modes() {
             rm.channel_write_site_count[1] = 1;
         })
         .with_taint(move |_ctx, idx| {
-            idx.channel_write_calls
-                .insert(ls_write_iid, vec![(ls_chan_sym, ls_t_val)]);
+            idx.channel_write_calls.insert(
+                ls_write_iid,
+                vec![erek_taint::reactive::ChannelValueOperand::new(
+                    ls_chan_sym,
+                    ls_t_val,
+                )],
+            );
             idx.channel_value_operands
-                .push((ls_chan_sym, ls_write_iid, ls_t_val));
+                .push(erek_taint::reactive::ChannelValueWrite::new(
+                    ls_chan_sym,
+                    ls_write_iid,
+                    ls_t_val,
+                ));
             idx.channel_read_calls.insert(ls_read_iid, ls_chan_sym);
             idx.channel_global_readers.push((ls_chan_sym, rp_render));
         })
@@ -1250,14 +1259,26 @@ fn global_store_scalar_and_post_store_heap_cross_harness_and_non_view_not_hijack
             );
         })
         .with_taint(move |_ctx, idx| {
-            idx.channel_write_calls
-                .insert(gs_w1_iid, vec![(ch_scalar, gs_t_val)]);
-            idx.channel_write_calls
-                .insert(gs_w2_iid, vec![(ch_obj, gs_box_val)]);
+            idx.channel_write_calls.insert(
+                gs_w1_iid,
+                vec![erek_taint::reactive::ChannelValueOperand::new(
+                    ch_scalar, gs_t_val,
+                )],
+            );
+            idx.channel_write_calls.insert(
+                gs_w2_iid,
+                vec![erek_taint::reactive::ChannelValueOperand::new(
+                    ch_obj, gs_box_val,
+                )],
+            );
             idx.channel_value_operands
-                .push((ch_scalar, gs_w1_iid, gs_t_val));
+                .push(erek_taint::reactive::ChannelValueWrite::new(
+                    ch_scalar, gs_w1_iid, gs_t_val,
+                ));
             idx.channel_value_operands
-                .push((ch_obj, gs_w2_iid, gs_box_val));
+                .push(erek_taint::reactive::ChannelValueWrite::new(
+                    ch_obj, gs_w2_iid, gs_box_val,
+                ));
             idx.channel_read_calls.insert(gs_r1_iid, ch_scalar);
             idx.channel_read_calls.insert(gs_r2_iid, ch_obj);
             idx.channel_read_calls.insert(nv_cons_iid, ctx_nv);
@@ -1805,27 +1826,47 @@ fn bidirectional_consume_to_provide_and_link_two_way_and_adjacent_sym_isolation(
             idx.bookkeeping_noop_calls.insert(pa_add_prov_iid);
             idx.synched_two_way_inits
                 .push((ch_w_link_iid, ch_link_src_v));
-            idx.wrapper_set_calls
-                .insert(ch_set_link_iid, (ch_app_w_link_v, ch_t_val));
+            idx.wrapper_set_calls.insert(
+                ch_set_link_iid,
+                erek_taint::reactive::WrapperSetCall::new(ch_app_w_link_v, ch_t_val),
+            );
             idx.wrapper_owner_props.insert(
                 pa_w_link_iid,
                 vec![
-                    (pa_store_link_iid, pa_c_this, link_back_sym),
-                    (pa_store_link_iid, pa_c_this, link_prop_sym),
+                    erek_taint::reactive::WrapperOwnerProp::new(
+                        pa_store_link_iid,
+                        pa_c_this,
+                        link_back_sym,
+                    ),
+                    erek_taint::reactive::WrapperOwnerProp::new(
+                        pa_store_link_iid,
+                        pa_c_this,
+                        link_prop_sym,
+                    ),
                 ],
             );
             for prop in [chan_prop_sym, chan_back_sym] {
-                idx.writable_channel_props
-                    .insert((cid, Some(child_cls_iid), prop), vec![ctx_even]);
-                idx.readable_channel_props
-                    .insert((cid, Some(parent_cls_iid), prop), vec![ctx_even]);
+                idx.writable_channel_props.insert(
+                    erek_taint::reactive::ScopedPropKey::new(cid, Some(child_cls_iid), prop),
+                    vec![ctx_even],
+                );
+                idx.readable_channel_props.insert(
+                    erek_taint::reactive::ScopedPropKey::new(cid, Some(parent_cls_iid), prop),
+                    vec![ctx_even],
+                );
             }
             for prop in [odd_prop_sym, odd_back_sym] {
-                idx.readable_channel_props
-                    .insert((cid, Some(child_cls_iid), prop), vec![ctx_odd]);
+                idx.readable_channel_props.insert(
+                    erek_taint::reactive::ScopedPropKey::new(cid, Some(child_cls_iid), prop),
+                    vec![ctx_odd],
+                );
             }
             idx.channel_value_operands
-                .push((ctx_even, ch_store_chan_iid, ch_t_val));
+                .push(erek_taint::reactive::ChannelValueWrite::new(
+                    ctx_even,
+                    ch_store_chan_iid,
+                    ch_t_val,
+                ));
             idx.channel_global_readers.push((ctx_even, pa_render));
             idx.channel_global_readers.push((ctx_odd, ch_render));
         })

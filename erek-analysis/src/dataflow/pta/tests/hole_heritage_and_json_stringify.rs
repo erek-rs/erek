@@ -492,7 +492,11 @@ fn root_class_hole_heritage_enables_this_filter_and_static_const_strings() {
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (_cg, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -632,7 +636,11 @@ fn unshadowed_one_arg_json_stringify_preserves_non_escaped_alloc_and_fires_to_js
     let main_ret_iid = emit_void(&mut m, mb, Op::Return { value: None });
 
     let base = CallGraph::build(&m);
-    let (_cg, tables, stats) = analyze(&m, &base, &PtaConfig::default()).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &PtaConfig::default()).into_parts();
     assert!(!stats.capped);
 
     let oracle = Rung2AliasOracle::new(&m, tables, stats);

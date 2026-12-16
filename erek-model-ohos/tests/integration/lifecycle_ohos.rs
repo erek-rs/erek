@@ -20,8 +20,8 @@ use erek_ir::{
 };
 use erek_model_ohos::lifecycle::resolve_heritage_name;
 use erek_model_ohos::{
-    DiscoveredComponent, OHOS_CHANNEL_CANARY_POLICY, OHOS_HARNESS_FUNC, OHOS_SPECIFIER_POLICY,
-    OhosComponentKind, build_ohos_reactive_index, discover_components, parse_manifest_src_entries,
+    DiscoveredComponent, OHOS_SPECIFIER_POLICY, OhosChannels, OhosComponentKind, OhosSymbols,
+    build_ohos_reactive_index, discover_components, parse_manifest_src_entries,
     plan_ohos_entry_model, synthesize_ohos_harness,
 };
 use std::sync::Arc;

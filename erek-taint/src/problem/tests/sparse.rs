@@ -7,7 +7,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::{Catch, TryRegion};
 use erek_ir::module::{ClassData, EsModule, ExportDecl};
@@ -25,6 +25,9 @@ use crate::driver::{
 use crate::fact::{Fact, TaintBase, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{
+    ChannelValueOperand, ChannelValueWrite, ScopedPropKey, WrapperOwnerProp, WrapperSetCall,
+};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -631,9 +634,12 @@ fn sparse_vs_dense_300_inst_all_taint_bases_and_edge_reduction() {
     let links = ModuleLinkTable::build(&m);
     let ps = ClassPropStores::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed(
         &m,
@@ -1118,7 +1124,7 @@ fn sparse_vs_dense_loop_phis_protected_throw_and_multiframe_uncaught_throw() {
 #[test]
 fn sparse_vs_dense_summary_callback_gap_and_reactive_harness() {
     let (mut m, cid) = mk_esm_module("Lentry/src/app/pages/SparseReactiveIndex;");
-    let s_viewpu = m.sym.intern("BaseView");
+    let s_base_view = m.sym.intern("BaseView");
     let s_create = m.sym.intern("create");
     let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -1465,7 +1471,7 @@ fn sparse_vs_dense_summary_callback_gap_and_reactive_harness() {
         .push_array(vec![c_sh_n, c_csh_g, c_rr_n, c_crr_m, c_cnt2]);
 
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
-    let v_vp = get_global(&mut m, b_main, s_viewpu);
+    let v_vp = get_global(&mut m, b_main, s_base_view);
     let (p_cls_iid, v_p_cls) = push_op(
         &mut m,
         b_main,
@@ -1570,44 +1576,58 @@ fn sparse_vs_dense_summary_callback_gap_and_reactive_harness() {
             idx.wrapper_owner_props.insert(
                 w_st_iid,
                 vec![
-                    (p_store_st_iid, p_p_this, s_bstate),
-                    (p_store_st_iid, p_p_this, s_state),
+                    WrapperOwnerProp::new(p_store_st_iid, p_p_this, s_bstate),
+                    WrapperOwnerProp::new(p_store_st_iid, p_p_this, s_state),
                 ],
             );
             idx.wrapper_owner_props.insert(
                 w_prov_iid,
                 vec![
-                    (p_store_sh_iid, p_p_this, s_bshared),
-                    (p_store_sh_iid, p_p_this, s_shared),
+                    WrapperOwnerProp::new(p_store_sh_iid, p_p_this, s_bshared),
+                    WrapperOwnerProp::new(p_store_sh_iid, p_p_this, s_shared),
                 ],
             );
             idx.wrapper_get_calls.insert(pgs_get_iid, v_pgs_w);
             idx.wrapper_get_calls.insert(cgsh_get_iid, v_cgw);
             idx.wrapper_set_calls
-                .insert(pss_set_iid, (v_pss_w, p_pss_val));
+                .insert(pss_set_iid, WrapperSetCall::new(v_pss_w, p_pss_val));
             idx.wrapper_set_calls
-                .insert(pssh_set_iid, (v_pssh_w, p_pssh_val));
+                .insert(pssh_set_iid, WrapperSetCall::new(v_pssh_w, p_pssh_val));
             idx.bookkeeping_noop_calls.insert(add_prov_iid);
             for prop in [s_shared, s_bshared] {
-                idx.writable_channel_props
-                    .insert((cid, Some(p_cls_iid), prop), vec![ctx_sym]);
-                idx.readable_channel_props
-                    .insert((cid, Some(c_cls_iid), prop), vec![ctx_sym]);
+                idx.writable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(p_cls_iid), prop),
+                    vec![ctx_sym],
+                );
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(c_cls_iid), prop),
+                    vec![ctx_sym],
+                );
             }
             idx.writable_wrapper_vals.insert(v_pssh_w, vec![ctx_sym]);
             idx.readable_wrapper_vals.insert(v_cgw, vec![ctx_sym]);
-            idx.channel_write_calls
-                .insert(add_prov_iid, vec![(ctx_sym, v_init_e2)]);
-            idx.channel_value_operands
-                .push((ctx_sym, add_prov_iid, v_init_e2));
-            idx.channel_value_operands
-                .push((ctx_sym, pssh_set_iid, p_pssh_val));
+            idx.channel_write_calls.insert(
+                add_prov_iid,
+                vec![ChannelValueOperand::new(ctx_sym, v_init_e2)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                ctx_sym,
+                add_prov_iid,
+                v_init_e2,
+            ));
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                ctx_sym,
+                pssh_set_iid,
+                p_pssh_val,
+            ));
             idx.channel_global_readers.push((ctx_sym, f_c_get_sh));
             idx.channel_global_readers.push((ctx_sym, f_c_rr));
-            idx.channel_write_calls
-                .insert(soc_iid, vec![(store_sym, v_t_store)]);
+            idx.channel_write_calls.insert(
+                soc_iid,
+                vec![ChannelValueOperand::new(store_sym, v_t_store)],
+            );
             idx.channel_value_operands
-                .push((store_sym, soc_iid, v_t_store));
+                .push(ChannelValueWrite::new(store_sym, soc_iid, v_t_store));
             idx.channel_read_calls.insert(get_store_iid, store_sym);
             idx.channel_global_readers.push((store_sym, f_c_rr));
         })
@@ -2765,9 +2785,12 @@ fn static_d5_alias_strong_kill_unbalanced_cross_dialect_and_interop_spread_match
     // resolved to `Dialect::DynamicEcma` `forwardToJsSink(func, newTarget, this, x)`:
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
     let reg = SummaryRegistry::with_builtins();
     let cfg = TaintConfig::default();
@@ -3891,8 +3914,11 @@ fn static_reactive_calls_preserve_liveness_alias_loads_store_cycles_and_dense_pa
         reactive_model: Some(reactive_model),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_links(&m, links, &cg, oracle, &reg, &cfg_r2);
@@ -5208,9 +5234,9 @@ fn escaped_general_fresh_vs_interop_fresh_container_matches_dense_across_rungs()
             ],
             alias_rung: rung,
             native_identity: false,
-            extra_summaries: vec![(
-                "customEmptyBox".to_owned(),
-                Some(0),
+            extra_summaries: vec![crate::summary::SummaryRule::exact(
+                "customEmptyBox",
+                0,
                 crate::summary::Summary::new("custom 0-flow fresh container"),
             )],
             ..TaintConfig::default()

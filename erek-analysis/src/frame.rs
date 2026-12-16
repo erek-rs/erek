@@ -1,5 +1,5 @@
-//! The analysis-side adapter over the canonical per-function calling-convention
-//! model ([`erek_ir::frame`], `D6`, N66/N67, `ADR-26` `#107`).
+//! The analysis-side adapter over the canonical frontend-neutral per-function
+//! calling-convention model ([`erek_ir::frame`], `N66`/`N67`).
 //!
 //! Why an adapter and not a bare re-export: [`erek_ir::frame::FrameSlots::of`]
 //! returns `func.frame_abi.slots` unconditionally (including the unannotated
@@ -8,15 +8,13 @@
 //! `erek-taint/tests/mechanisms.rs::call_binding_nonstatic_unannotated_overapprox`)
 //! is that an unannotated non-static [`erek_ir::Dialect::DynamicEcma`] callee
 //! (`explicit == false` and `!STATIC`) has no reliable slot model and must
-//! over-approximate rather than bind precisely. Explicit dynamic ABIs (Panda
-//! [`FrameAbi::from_call_type_bits`], Hermes [`FrameAbi::HERMES_DEFAULT`]) and
+//! over-approximate rather than bind precisely. Explicit dynamic ABIs
+//! ([`FrameAbi::from_call_type_bits`], single-receiver `THIS_ONLY`) and
 //! [`erek_ir::Dialect::StaticArkTS`] method frames carry `explicit == true` and
 //! bind directly from `func.frame_abi.slots`.
 //!
-//! `erek-opt/src/inline.rs` keeps its own local slot helper (`erek-opt`
-//! does not depend on `erek-analysis`). See `design/decisions.md` (`D6`,
-//! N66/N67) and `design/analysis.md` for the interprocedural frame-binding
-//! contract.
+//! `erek-opt` keeps its own local slot helper so `erek-opt` does not depend on
+//! `erek-analysis`.
 
 use erek_ir::{Dialect, FuncId, Modifiers, Module};
 
@@ -28,8 +26,7 @@ pub use erek_ir::frame::{FrameAbi, FrameSlots};
 ///    (`H = 0` for `STATIC`, `H = 1` with `this` at `params[0]` for
 ///    instance/constructor).
 /// 2. Under [`Dialect::DynamicEcma`], returns `Some(fd.frame_abi.slots)` when
-///    `fd.frame_abi.explicit` is `true` (explicit Panda call-type bits or
-///    [`FrameAbi::HERMES_DEFAULT`]) or when `fd.modifiers` contains
+///    `fd.frame_abi.explicit` is `true` or when `fd.modifiers` contains
 ///    [`Modifiers::STATIC`], and `None` otherwise (`N66`).
 #[must_use]
 pub fn frame_slots_of(module: &Module, callee: FuncId) -> Option<FrameSlots> {

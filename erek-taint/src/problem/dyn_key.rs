@@ -2391,9 +2391,12 @@ mod tests {
         let links = ModuleLinkTable::build(&module);
         let prop_stores = ClassPropStores::build(&module);
         let base_cg = CallGraph::build_with_links(&module, &links);
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&module, &links, &base_cg, &PtaConfig::default(), None)
-                .into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&module, &links, &base_cg, &PtaConfig::default(), None)
+            .into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&module, tables, stats));
         let reg = SummaryRegistry::with_builtins();
         let cfg = TaintConfig::default();

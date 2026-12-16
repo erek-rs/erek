@@ -1,5 +1,5 @@
 //! Engine-neutral pre-indexed reactive component, wrapper, and cross-component
-//! channel taint tables (`ADR-26` §3).
+//! channel taint tables for zero-vtable hot-loop IFDS evaluation.
 //!
 //! [`ReactiveTaintIndex`] is a 100% monomorphic (`0` `dyn Trait`) dense lookup
 //! structure consumed by [`crate::problem::TaintProblem`] during IFDS tabulation,
@@ -17,12 +17,230 @@ use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::query::peel_movs;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
-/// Scoped class property key `(record_class_id, enclosing_define_class_site, prop_sym)`.
-pub type ScopedPropKey = (ClassId, Option<InstId>, Sym);
+/// Scoped class property key `(record_class, class_site, prop)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopedPropKey {
+    /// Enclosing IR record class identifier.
+    pub record_class: ClassId,
+    /// Enclosing `DefineClass` / `DefineSendableClass` site, when inside a class definition.
+    pub class_site: Option<InstId>,
+    /// Property symbol (or bridged reactive accessor peer symbol).
+    pub prop: Sym,
+}
 
-/// `(store_inst, owner_object_val, handle_alloc_sites)` triple recorded when a
-/// reactive channel handle is stored onto an object property.
-pub type HandlePropStore = (InstId, ValueId, Vec<InstId>);
+impl ScopedPropKey {
+    /// Construct a [`ScopedPropKey`].
+    #[must_use]
+    #[inline]
+    pub const fn new(record_class: ClassId, class_site: Option<InstId>, prop: Sym) -> Self {
+        Self {
+            record_class,
+            class_site,
+            prop,
+        }
+    }
+}
+
+/// Property-store site recording where a reactive channel handle is stored onto
+/// an owner object property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandlePropStore {
+    /// Property-store instruction (`Op::StoreProp` / `Op::StoreOwnPropName`).
+    pub store_inst: InstId,
+    /// Receiver object operand receiving the stored handle.
+    pub owner_object: ValueId,
+    /// Resolved channel-handle allocation sites flowing into the stored value.
+    pub handle_sites: Vec<InstId>,
+}
+
+impl HandlePropStore {
+    /// Construct a [`HandlePropStore`].
+    #[must_use]
+    #[inline]
+    pub fn new(store_inst: InstId, owner_object: ValueId, handle_sites: Vec<InstId>) -> Self {
+        Self {
+            store_inst,
+            owner_object,
+            handle_sites,
+        }
+    }
+}
+
+/// Reactive wrapper `.set(val)` / `.reset(val)` call operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapperSetCall {
+    /// Reactive wrapper cell receiver value.
+    pub receiver: ValueId,
+    /// Assigned value operand.
+    pub value: ValueId,
+}
+
+impl WrapperSetCall {
+    /// Construct a [`WrapperSetCall`].
+    #[must_use]
+    #[inline]
+    pub const fn new(receiver: ValueId, value: ValueId) -> Self {
+        Self { receiver, value }
+    }
+}
+
+/// Imperative channel-handle `.set(val)` / `.reset(val)` call operands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleSetCall {
+    /// Resolved channel-handle allocation sites of the receiver.
+    pub handle_sites: Vec<InstId>,
+    /// Assigned value operand.
+    pub value: ValueId,
+}
+
+impl HandleSetCall {
+    /// Construct a [`HandleSetCall`].
+    #[must_use]
+    #[inline]
+    pub fn new(handle_sites: Vec<InstId>, value: ValueId) -> Self {
+        Self {
+            handle_sites,
+            value,
+        }
+    }
+}
+
+/// Context-provider registration call operand (`context_sym` + provided `value`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextProviderLink {
+    /// Synthetic context channel symbol (`context_sym(alias)` or [`CONTEXT_ANY_SYM`]).
+    pub context_sym: Sym,
+    /// Provided value operand.
+    pub value: ValueId,
+}
+
+impl ContextProviderLink {
+    /// Construct a [`ContextProviderLink`].
+    #[must_use]
+    #[inline]
+    pub const fn new(context_sym: Sym, value: ValueId) -> Self {
+        Self { context_sym, value }
+    }
+}
+
+/// Synthetic channel write operand pairing a target channel symbol with its
+/// written value operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelValueOperand {
+    /// Synthetic context, scoped-param, or storage [`ChannelDomain`] symbol.
+    pub channel_sym: Sym,
+    /// Written value operand.
+    pub value: ValueId,
+}
+
+impl ChannelValueOperand {
+    /// Construct a [`ChannelValueOperand`].
+    #[must_use]
+    #[inline]
+    pub const fn new(channel_sym: Sym, value: ValueId) -> Self {
+        Self { channel_sym, value }
+    }
+}
+
+/// Candidate wrapper or handle-allocating call site inspected by
+/// [`prune_pure_wrapper_channel_reads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapperCandidateSite {
+    /// Enclosing function containing `call_inst`.
+    pub func: FuncId,
+    /// Candidate wrapper/handle allocation call instruction.
+    pub call_inst: InstId,
+    /// SSA result of `call_inst`, if present.
+    pub result: Option<ValueId>,
+}
+
+impl WrapperCandidateSite {
+    /// Construct a [`WrapperCandidateSite`].
+    #[must_use]
+    #[inline]
+    pub const fn new(func: FuncId, call_inst: InstId, result: Option<ValueId>) -> Self {
+        Self {
+            func,
+            call_inst,
+            result,
+        }
+    }
+}
+
+/// Bidirectional heap-store link connecting a context-consumer call site to a
+/// matching context-provider call site and its provided value operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContextProviderEdge {
+    /// Context-consumer call instruction.
+    pub consume_call: InstId,
+    /// Matching context-provider call instruction.
+    pub provider_call: InstId,
+    /// Provided value operand at `provider_call`.
+    pub provider_value: ValueId,
+}
+
+impl ContextProviderEdge {
+    /// Construct a [`ContextProviderEdge`].
+    #[must_use]
+    #[inline]
+    pub const fn new(consume_call: InstId, provider_call: InstId, provider_value: ValueId) -> Self {
+        Self {
+            consume_call,
+            provider_call,
+            provider_value,
+        }
+    }
+}
+
+/// Recorded channel write site pairing a synthetic channel symbol with the
+/// writing instruction and written value operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChannelValueWrite {
+    /// Synthetic channel symbol written by `inst`.
+    pub channel_sym: Sym,
+    /// Instruction performing the channel write.
+    pub inst: InstId,
+    /// Value operand written into `channel_sym`.
+    pub value: ValueId,
+}
+
+impl ChannelValueWrite {
+    /// Construct a [`ChannelValueWrite`].
+    #[must_use]
+    #[inline]
+    pub const fn new(channel_sym: Sym, inst: InstId, value: ValueId) -> Self {
+        Self {
+            channel_sym,
+            inst,
+            value,
+        }
+    }
+}
+
+/// Property-store site attaching a reactive wrapper allocation site onto an
+/// owner object property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WrapperOwnerProp {
+    /// Property-store instruction (`Op::StoreProp` / `Op::StoreOwnPropName`).
+    pub store_inst: InstId,
+    /// Receiver object operand receiving the stored wrapper cell.
+    pub owner_object: ValueId,
+    /// Stored property symbol (or bridged reactive accessor peer symbol).
+    pub prop: Sym,
+}
+
+impl WrapperOwnerProp {
+    /// Construct a [`WrapperOwnerProp`].
+    #[must_use]
+    #[inline]
+    pub const fn new(store_inst: InstId, owner_object: ValueId, prop: Sym) -> Self {
+        Self {
+            store_inst,
+            owner_object,
+            prop,
+        }
+    }
+}
 
 /// Synthetic symbol tag for class-scoped one-way component parameter channels (`0x8000_0000..=0x9FFF_FFFE`).
 pub const SCOPED_PARAM_SYM_TAG: u32 = 0x8000_0000;
@@ -30,8 +248,8 @@ pub const SCOPED_PARAM_SYM_TAG: u32 = 0x8000_0000;
 /// Synthetic symbol tag for context channel aliases (`0xA000_0000..=0xBFFF_FFFF`).
 pub const CONTEXT_SYM_TAG: u32 = 0xA000_0000;
 
-/// Base synthetic symbol value (`0xE000_0000`) for the 16 [`ChannelDomain`] bands
-/// inside `0xE000_0000..=0xFFFF_FFFB` (`ADR-27`).
+/// Base synthetic symbol value (`0xE000_0000`) for the 16 dynamically allocated
+/// [`ChannelDomain`] bands inside `0xE000_0000..=0xFFFF_FFFB`.
 pub const DOMAIN_SYM_BASE: u32 = 0xE000_0000;
 
 /// Bit shift (`25`, `0x0200_0000` stride) partitioning the 16 [`ChannelDomain`] bands.
@@ -347,20 +565,20 @@ pub struct WrapperReadPruneCtx<'a> {
     pub readable_channel_props: &'a HashMap<ScopedPropKey, Vec<Sym>>,
     /// Wrapper `.get()` call sites (`call_iid -> recv_val`).
     pub wrapper_get_calls: &'a HashMap<InstId, ValueId>,
-    /// Wrapper `.set(val)` call sites (`call_iid -> (recv_val, val)`).
-    pub wrapper_set_calls: &'a HashMap<InstId, (ValueId, ValueId)>,
+    /// Wrapper `.set(val)` call sites (`call_iid -> WrapperSetCall`).
+    pub wrapper_set_calls: &'a HashMap<InstId, WrapperSetCall>,
     /// Handle `.get()` call sites (`call_iid -> [handle_site]`).
     pub handle_get_calls: &'a HashMap<InstId, Vec<InstId>>,
-    /// Handle `.set(val)` call sites (`call_iid -> ([handle_site], val)`).
-    pub handle_set_calls: &'a HashMap<InstId, (Vec<InstId>, ValueId)>,
+    /// Handle `.set(val)` call sites (`call_iid -> HandleSetCall`).
+    pub handle_set_calls: &'a HashMap<InstId, HandleSetCall>,
     /// Pure void/primitive bookkeeping call sites.
     pub bookkeeping_noop_calls: &'a HashSet<InstId>,
-    /// Context-provider registration call sites (`call_iid -> (context_sym, val)`).
-    pub context_provide_calls: &'a HashMap<InstId, (Sym, ValueId)>,
+    /// Context-provider registration call sites (`call_iid -> ContextProviderLink`).
+    pub context_provide_calls: &'a HashMap<InstId, ContextProviderLink>,
     /// Imperative channel handle allocation sites.
     pub channel_handles: &'a HashMap<InstId, ChannelHandleInfo>,
-    /// Channel write call sites.
-    pub channel_write_calls: &'a HashMap<InstId, Vec<(Sym, ValueId)>>,
+    /// Channel write call sites (`call_iid -> [ChannelValueOperand]`).
+    pub channel_write_calls: &'a HashMap<InstId, Vec<ChannelValueOperand>>,
 }
 
 #[inline]
@@ -391,16 +609,16 @@ fn is_plausible_component_this_recv(module: &Module, recv: ValueId) -> bool {
 /// wrapper/handle cell rather than read directly as a raw value.
 pub fn prune_pure_wrapper_channel_reads(
     ctx: &WrapperReadPruneCtx<'_>,
-    candidates: &[(FuncId, InstId, Option<ValueId>)],
+    candidates: &[WrapperCandidateSite],
     channel_read_calls: &mut HashMap<InstId, Sym>,
     wrapper_init_args: &mut HashMap<InstId, ValueId>,
 ) {
     let module = ctx.module;
     let mut start = 0usize;
     while start < candidates.len() {
-        let fid = candidates[start].0;
+        let fid = candidates[start].func;
         let mut end = start + 1;
-        while end < candidates.len() && candidates[end].0 == fid {
+        while end < candidates.len() && candidates[end].func == fid {
             end += 1;
         }
         let Some(fd) = module.func(fid) else {
@@ -432,7 +650,9 @@ pub fn prune_pure_wrapper_channel_reads(
             }
         }
 
-        for &(_, cand_iid, res_opt) in &candidates[start..end] {
+        for cand in &candidates[start..end] {
+            let cand_iid = cand.call_inst;
+            let res_opt = cand.result;
             let mut pure = true;
             if let Some(v_wrap) = res_opt {
                 let v_root = peel_movs(module, v_wrap);
@@ -480,7 +700,7 @@ pub fn prune_pure_wrapper_channel_reads(
                                     && is_plausible_component_this_recv(module, *object)
                                     && ctx
                                         .readable_channel_props
-                                        .contains_key(&(f_cid, cls_site, *name))
+                                        .contains_key(&ScopedPropKey::new(f_cid, cls_site, *name))
                             }
                             Op::Call {
                                 callee, this, args, ..
@@ -491,15 +711,15 @@ pub fn prune_pure_wrapper_channel_reads(
                                     .wrapper_get_calls
                                     .get(&use_iid)
                                     .is_some_and(|&r| is_wrap_val(r))
-                                    || ctx.wrapper_set_calls.get(&use_iid).is_some_and(
-                                        |&(r, val_v)| is_wrap_val(r) && !is_wrap_val(val_v),
-                                    )
+                                    || ctx.wrapper_set_calls.get(&use_iid).is_some_and(|ws| {
+                                        is_wrap_val(ws.receiver) && !is_wrap_val(ws.value)
+                                    })
                                     || (ctx.handle_get_calls.contains_key(&use_iid)
                                         && this.is_some_and(is_wrap_val))
                                     || (ctx
                                         .handle_set_calls
                                         .get(&use_iid)
-                                        .is_some_and(|&(_, val_v)| !is_wrap_val(val_v))
+                                        .is_some_and(|hs| !is_wrap_val(hs.value))
                                         && this.is_some_and(is_wrap_val));
                                 (no_arg_or_cal && modeled_recv)
                                     || ctx.bookkeeping_noop_calls.contains(&use_iid)
@@ -545,8 +765,8 @@ pub struct ReactiveTaintIndex {
     pub wrapper_init_args: HashMap<InstId, ValueId>,
     /// Call sites reading a synthetic context or storage channel directly into `result`.
     pub channel_read_calls: HashMap<InstId, Sym>,
-    /// Call sites writing an operand into a synthetic channel (`iid -> [(channel_sym, val)]`).
-    pub channel_write_calls: HashMap<InstId, Vec<(Sym, ValueId)>>,
+    /// Call sites writing operands into synthetic channels (`iid -> [ChannelValueOperand]`).
+    pub channel_write_calls: HashMap<InstId, Vec<ChannelValueOperand>>,
     /// Confirmed unshadowed direct channel write calls (`iid -> domain`) eligible for thin-wrapper specialization.
     pub confirmed_channel_writes: HashMap<InstId, ChannelDomain>,
     /// Confirmed unshadowed direct channel read calls (`iid -> domain`) eligible for thin-wrapper specialization.
@@ -567,15 +787,15 @@ pub struct ReactiveTaintIndex {
     pub dynamic_context_reader_funcs: Vec<FuncId>,
     /// Per-[`ChannelDomain`] functions reading a dynamic key (`channel_any_sym`).
     pub dynamic_domain_reader_funcs: [Vec<FuncId>; ChannelDomain::MAX_DOMAINS],
-    /// `(consume_call_iid, provider_call_iid, provider_val)` triples for `HeapSiteIndex::store_edges`.
-    pub context_provider_links: Vec<(InstId, InstId, ValueId)>,
-    /// All `(channel_sym, inst_id, stored_value)` writes for seeding `raw_globals` and post-store heap reads.
-    pub channel_value_operands: Vec<(Sym, InstId, ValueId)>,
+    /// Context consumer-to-provider heap-store links for `HeapSiteIndex::store_edges`.
+    pub context_provider_links: Vec<ContextProviderEdge>,
+    /// All channel writes for seeding `raw_globals` and post-store heap reads.
+    pub channel_value_operands: Vec<ChannelValueWrite>,
     /// Per-channel `(inst_id, stored_value)` writes for post-store heap-site matching.
     pub channel_writes_by_sym: HashMap<Sym, Vec<(InstId, ValueId)>>,
-    /// `(ClassId, Option<DefineClass InstId>, prop_or_backing) -> synthetic syms` readable at `LoadProp`.
+    /// `ScopedPropKey -> synthetic syms` readable at `LoadProp`.
     pub readable_channel_props: HashMap<ScopedPropKey, Vec<Sym>>,
-    /// `(ClassId, Option<DefineClass InstId>, prop_or_backing) -> synthetic syms` writable at `StoreProp`/`.set()`.
+    /// `ScopedPropKey -> synthetic syms` writable at `StoreProp`/`.set()`.
     pub writable_channel_props: HashMap<ScopedPropKey, Vec<Sym>>,
     /// Wrapper SSA values directly bound to readable synthetic channels (`w.get()`).
     pub readable_wrapper_vals: HashMap<ValueId, Vec<Sym>>,
@@ -585,19 +805,19 @@ pub struct ReactiveTaintIndex {
     pub channel_global_readers: Vec<(Sym, FuncId)>,
     /// `w.get()` / `w.getUnmonitored()` calls on reactive wrappers (`iid -> wrapper_recv`).
     pub wrapper_get_calls: HashMap<InstId, ValueId>,
-    /// `w.set(val)` / `w.reset(val)` calls on reactive wrappers (`iid -> (wrapper_recv, val)`).
-    pub wrapper_set_calls: HashMap<InstId, (ValueId, ValueId)>,
+    /// `w.set(val)` / `w.reset(val)` calls on reactive wrappers (`iid -> WrapperSetCall`).
+    pub wrapper_set_calls: HashMap<InstId, WrapperSetCall>,
     /// Proxy-unwrapping helper calls (`iid -> arg`).
     pub get_raw_object_calls: HashMap<InstId, ValueId>,
     /// Two-way (`SynchedTwoWay`) wrapper creation sites `(child_wrapper_site, init_arg)`.
     pub synched_two_way_inits: Vec<(InstId, ValueId)>,
     /// Fast map `child_wrapper_site -> init_arg` for `.set(v)` reverse sync.
     pub synched_two_way_by_site: HashMap<InstId, ValueId>,
-    /// Two-way synced component properties `(ClassId, Option<DefineClass>, prop) -> [(child_w_site, init_arg)]`.
+    /// Two-way synced component properties `ScopedPropKey -> [(child_w_site, init_arg)]`.
     pub synched_two_way_props: HashMap<ScopedPropKey, Vec<(InstId, ValueId)>>,
-    /// Where each wrapper allocation site `w_site` is stored on an owner object:
-    /// `w_site -> [(store_iid, owner_obj, prop_or_bridged_peer)]`.
-    pub wrapper_owner_props: HashMap<InstId, Vec<(InstId, ValueId, Sym)>>,
+    /// Where each wrapper allocation site `w_site` is stored on an owner object
+    /// (`w_site -> [WrapperOwnerProp]`).
+    pub wrapper_owner_props: HashMap<InstId, Vec<WrapperOwnerProp>>,
     /// Modeled lazy-iterator `create` sites (`create_iid -> info`).
     pub lazy_creates: HashMap<InstId, LazyIterCreateInfo>,
     /// Modeled lazy-iterator `pop` sites (`pop_iid -> info`).
@@ -622,9 +842,9 @@ pub struct ReactiveTaintIndex {
     pub channel_handles: HashMap<InstId, ChannelHandleInfo>,
     /// `h.get()` calls resolved to channel handle sites (`iid -> [handle_site]`).
     pub handle_get_calls: HashMap<InstId, Vec<InstId>>,
-    /// `h.set(val)` calls resolved to `(handle_sites, val)`.
-    pub handle_set_calls: HashMap<InstId, (Vec<InstId>, ValueId)>,
-    /// `(store_iid, owner_obj, handle_sites)` for `HeapSiteIndex::store_edges`.
+    /// `h.set(val)` calls resolved to `HandleSetCall`.
+    pub handle_set_calls: HashMap<InstId, HandleSetCall>,
+    /// Handle property-store edges for `HeapSiteIndex::store_edges`.
     pub handle_prop_stores: Vec<HandlePropStore>,
     /// Per-[`ChannelDomain`] unshadowed `new ScopedChannelHandle(...)` constructor calls.
     pub domain_handle_new_calls: [HashSet<InstId>; ChannelDomain::MAX_DOMAINS],
@@ -899,15 +1119,16 @@ impl ReactiveTaintIndex {
                                     .cloned()
                                 {
                                     let _ = object;
-                                    let dst =
-                                        prop_handles.entry((f_cid, cls_site, *name)).or_default();
+                                    let dst = prop_handles
+                                        .entry(ScopedPropKey::new(f_cid, cls_site, *name))
+                                        .or_default();
                                     for &s in &hs {
                                         changed |= push_uniq(dst, s);
                                     }
                                     if let Some(peers) = self.bridged_peers.get(name) {
                                         for &peer in peers {
                                             let pdst = prop_handles
-                                                .entry((f_cid, cls_site, peer))
+                                                .entry(ScopedPropKey::new(f_cid, cls_site, peer))
                                                 .or_default();
                                             for &s in &hs {
                                                 changed |= push_uniq(pdst, s);
@@ -918,8 +1139,9 @@ impl ReactiveTaintIndex {
                             }
                             Op::LoadProp { name, .. } => {
                                 if let Some(r) = inst.result
-                                    && let Some(hs) =
-                                        prop_handles.get(&(f_cid, cls_site, *name)).cloned()
+                                    && let Some(hs) = prop_handles
+                                        .get(&ScopedPropKey::new(f_cid, cls_site, *name))
+                                        .cloned()
                                 {
                                     let dst = val_handles.entry(r).or_default();
                                     for s in hs {
@@ -949,7 +1171,7 @@ impl ReactiveTaintIndex {
                     {
                         let pv = peel_movs(module, *value);
                         if let Some(hs) = val_handles.get(value).or_else(|| val_handles.get(&pv)) {
-                            handle_prop_stores.push((iid, *object, hs.clone()));
+                            handle_prop_stores.push(HandlePropStore::new(iid, *object, hs.clone()));
                         }
                     }
                 }
@@ -965,16 +1187,15 @@ impl ReactiveTaintIndex {
     pub fn rebuild_derived_channel_tables(&mut self) {
         self.post_read_dyn_loads.sort_unstable();
         self.post_read_dyn_loads.dedup();
-        self.channel_value_operands
-            .sort_by_key(|&(s, i, v)| (s, i, v));
+        self.channel_value_operands.sort_unstable();
         self.channel_value_operands.dedup();
 
         self.channel_writes_by_sym.clear();
-        for &(sym, iid, val) in &self.channel_value_operands {
+        for w in &self.channel_value_operands {
             self.channel_writes_by_sym
-                .entry(sym)
+                .entry(w.channel_sym)
                 .or_default()
-                .push((iid, val));
+                .push((w.inst, w.value));
         }
 
         for &(w_site, init_v) in &self.synched_two_way_inits {
@@ -1003,7 +1224,8 @@ impl ReactiveTaintIndex {
         for &(dom, _) in self.handle_new_inits.values() {
             dyn_dom[dom.idx()] = true;
         }
-        for &(csym, _, _) in &self.channel_value_operands {
+        for w in &self.channel_value_operands {
+            let csym = w.channel_sym;
             if csym == CONTEXT_ANY_SYM {
                 dyn_ctx = true;
             } else if let Some(dom) = channel_domain_of_sym(csym)
@@ -1161,17 +1383,16 @@ impl ReactiveTaintIndex {
         extend_unique_vec(&mut self.context_provider_links, context_provider_links);
         if !channel_value_operands.is_empty() {
             self.channel_value_operands.extend(channel_value_operands);
-            self.channel_value_operands
-                .sort_by_key(|&(s, i, v)| (s, i, v));
+            self.channel_value_operands.sort_unstable();
             self.channel_value_operands.dedup();
         }
         for (k, vs) in channel_writes_by_sym {
             extend_unique_vec(self.channel_writes_by_sym.entry(k).or_default(), vs);
         }
-        for &(sym, iid, val) in &self.channel_value_operands {
-            let dst = self.channel_writes_by_sym.entry(sym).or_default();
-            if !dst.contains(&(iid, val)) {
-                dst.push((iid, val));
+        for w in &self.channel_value_operands {
+            let dst = self.channel_writes_by_sym.entry(w.channel_sym).or_default();
+            if !dst.contains(&(w.inst, w.value)) {
+                dst.push((w.inst, w.value));
             }
         }
         for (k, vs) in readable_channel_props {
@@ -1265,11 +1486,11 @@ impl ReactiveTaintIndex {
         for (k, vs) in handle_get_calls {
             extend_unique_vec(self.handle_get_calls.entry(k).or_default(), vs);
         }
-        for (k, (hs, val_v)) in handle_set_calls {
+        for (k, hset) in handle_set_calls {
             match self.handle_set_calls.get_mut(&k) {
-                Some((existing_hs, _)) => extend_unique_vec(existing_hs, hs),
+                Some(existing) => extend_unique_vec(&mut existing.handle_sites, hset.handle_sites),
                 None => {
-                    self.handle_set_calls.insert(k, (hs, val_v));
+                    self.handle_set_calls.insert(k, hset);
                 }
             }
         }
@@ -1376,7 +1597,7 @@ impl ReactiveTaintIndex {
                 self.wrapper_init_args.remove(&iid);
             }
             self.channel_value_operands
-                .retain(|&(_, iid, _)| !drop_set.contains(&iid));
+                .retain(|w| !drop_set.contains(&w.inst));
             self.post_read_dyn_loads
                 .retain(|&(iid, _)| !drop_set.contains(&iid));
         }
@@ -1482,11 +1703,13 @@ impl ReactiveTaintIndex {
 
     #[inline]
     pub(crate) fn wrapper_set_call(&self, call: InstId) -> Option<(ValueId, ValueId)> {
-        self.wrapper_set_calls.get(&call).copied()
+        self.wrapper_set_calls
+            .get(&call)
+            .map(|ws| (ws.receiver, ws.value))
     }
 
     #[inline]
-    pub(crate) fn context_provider_links(&self) -> &[(InstId, InstId, ValueId)] {
+    pub(crate) fn context_provider_links(&self) -> &[ContextProviderEdge] {
         &self.context_provider_links
     }
 
@@ -1496,7 +1719,7 @@ impl ReactiveTaintIndex {
     }
 
     #[inline]
-    pub(crate) fn channel_value_operands(&self) -> &[(Sym, InstId, ValueId)] {
+    pub(crate) fn channel_value_operands(&self) -> &[ChannelValueWrite] {
         &self.channel_value_operands
     }
 
@@ -1513,7 +1736,7 @@ impl ReactiveTaintIndex {
     #[inline]
     pub(crate) fn writable_channel_props_of(&self, fid: FuncId, cid: ClassId, prop: Sym) -> &[Sym] {
         self.writable_channel_props
-            .get(&(cid, self.func_class_site(fid), prop))
+            .get(&ScopedPropKey::new(cid, self.func_class_site(fid), prop))
             .map_or(&[], Vec::as_slice)
     }
 
@@ -1525,12 +1748,12 @@ impl ReactiveTaintIndex {
         prop: Sym,
     ) -> &[(InstId, ValueId)] {
         self.synched_two_way_props
-            .get(&(cid, self.func_class_site(fid), prop))
+            .get(&ScopedPropKey::new(cid, self.func_class_site(fid), prop))
             .map_or(&[], Vec::as_slice)
     }
 
     #[inline]
-    pub(crate) fn channel_write_calls_at(&self, call: InstId) -> &[(Sym, ValueId)] {
+    pub(crate) fn channel_write_calls_at(&self, call: InstId) -> &[ChannelValueOperand] {
         self.channel_write_calls
             .get(&call)
             .map_or(&[], Vec::as_slice)
@@ -1549,10 +1772,7 @@ impl ReactiveTaintIndex {
     }
 
     #[inline]
-    pub(crate) fn wrapper_owner_props_of(
-        &self,
-        w_site: InstId,
-    ) -> Option<&[(InstId, ValueId, Sym)]> {
+    pub(crate) fn wrapper_owner_props_of(&self, w_site: InstId) -> Option<&[WrapperOwnerProp]> {
         self.wrapper_owner_props.get(&w_site).map(Vec::as_slice)
     }
 
@@ -1600,7 +1820,7 @@ impl ReactiveTaintIndex {
     pub(crate) fn handle_set_call(&self, call: InstId) -> Option<(&[InstId], ValueId)> {
         self.handle_set_calls
             .get(&call)
-            .map(|(hs, v)| (hs.as_slice(), *v))
+            .map(|hs| (hs.handle_sites.as_slice(), hs.value))
     }
 
     #[inline]
@@ -1775,20 +1995,20 @@ impl ReactiveTaintIndex {
 
     pub(crate) fn replay_operand_pairs(&self) -> Vec<(InstId, ValueId)> {
         let mut out: Vec<(InstId, ValueId)> = Vec::new();
-        for &(_, iid, val) in &self.channel_value_operands {
-            out.push((iid, val));
+        for w in &self.channel_value_operands {
+            out.push((w.inst, w.value));
         }
         for (&iid, list) in &self.channel_write_calls {
-            for &(_, val) in list {
-                out.push((iid, val));
+            for op in list {
+                out.push((iid, op.value));
             }
         }
         for (&iid, &val) in &self.wrapper_init_args {
             out.push((iid, val));
         }
-        for (&iid, &(recv_w, val_v)) in &self.wrapper_set_calls {
-            out.push((iid, recv_w));
-            out.push((iid, val_v));
+        for (&iid, ws) in &self.wrapper_set_calls {
+            out.push((iid, ws.receiver));
+            out.push((iid, ws.value));
         }
         for (&iid, &recv_w) in &self.wrapper_get_calls {
             out.push((iid, recv_w));
@@ -1796,8 +2016,8 @@ impl ReactiveTaintIndex {
         for (&iid, &arg) in &self.get_raw_object_calls {
             out.push((iid, arg));
         }
-        for (&iid, &(_, val_v)) in &self.handle_set_calls {
-            out.push((iid, val_v));
+        for (&iid, hs) in &self.handle_set_calls {
+            out.push((iid, hs.value));
         }
         for (&iid, &(_, init_v)) in &self.handle_new_inits {
             out.push((iid, init_v));
@@ -1811,8 +2031,8 @@ impl ReactiveTaintIndex {
             out.push((w_site, init_v));
         }
         for owners in self.wrapper_owner_props.values() {
-            for &(store_iid, parent_obj, _) in owners {
-                out.push((store_iid, parent_obj));
+            for owner in owners {
+                out.push((owner.store_inst, owner.owner_object));
             }
         }
         for (&iid, ps) in &self.param_sync_calls {
@@ -2052,7 +2272,7 @@ mod tests {
         a.set_dynamic_writer(d4);
         a.push_dynamic_reader(d4, FuncId::new(9));
         a.insert_scoped_handle_new(d4, InstId::new(10));
-        a.channel_value_operands.push((
+        a.channel_value_operands.push(ChannelValueWrite::new(
             channel_sym(d4, Sym::new(1)),
             InstId::new(11),
             ValueId::new(2),
@@ -2071,8 +2291,11 @@ mod tests {
         b.push_dynamic_reader(d4, FuncId::new(3));
         b.push_dynamic_reader(d15, FuncId::new(7));
         b.insert_scoped_handle_new(d15, InstId::new(20));
-        b.channel_value_operands
-            .push((channel_any_sym(d15), InstId::new(21), ValueId::new(5)));
+        b.channel_value_operands.push(ChannelValueWrite::new(
+            channel_any_sym(d15),
+            InstId::new(21),
+            ValueId::new(5),
+        ));
         b.foreach_update_calls.insert(
             InstId::new(12),
             ForEachUpdateInfo {

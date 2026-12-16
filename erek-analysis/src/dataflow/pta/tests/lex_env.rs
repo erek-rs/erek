@@ -125,7 +125,11 @@ fn env_identity_separates_colliding_slots() {
     }
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let ef = oracle.lex_env_at(get_in_f, 0);
     let eg = oracle.lex_env_at(get_in_g, 0);
@@ -183,7 +187,11 @@ fn env_depth_cap_drops_outer_environments() {
             ..PtaConfig::default()
         },
     );
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let inst_of = |v: ValueId| match m.value(v).unwrap().def {
         ValueDef::Inst(i) => i,
@@ -281,7 +289,11 @@ fn nested_closure_capture_propagates_through_lex_free_middle_function() {
     }
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let env = oracle.lex_env_at(get_in_inner, 0);
     assert!(!env.has_unknown);
@@ -393,7 +405,11 @@ fn define_class_methods_capture_enclosing_lexical_env() {
     let links = ModuleLinkTable::build(&m);
     let base = CallGraph::build_with_links(&m, &links);
     let out = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[main]));
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let env_ans = oracle.lex_env_at(get_method_iid, 0);
@@ -488,7 +504,11 @@ fn patch_lex_vars_stay_isolated_and_new_spread_constructs_opaque_formals() {
     emit_void(&mut m, eb, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // Patch lexical access never aliases the enclosing `NewLexEnv` slot.
@@ -570,7 +590,11 @@ fn r4_p1_self_referencing_closure_with_pop_lex_env_terminates() {
         "monotone lattice must converge in O(1) rounds, got {}",
         out.stats().env_rounds
     );
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let env_ans = oracle.lex_env_at(rec_get_iid, 0);
     assert!(
@@ -623,7 +647,11 @@ fn r4_p1_self_referencing_closure_with_pop_lex_env_terminates() {
         },
     );
     assert!(capped_out.stats().capped);
-    let (_, capped_tables, capped_stats) = capped_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: capped_tables,
+        stats: capped_stats,
+    } = capped_out.into_parts();
     let capped_oracle = Rung2AliasOracle::new(&big, capped_tables, capped_stats);
     assert!(capped_oracle.lex_env_at(probe_get_iid, 0).has_unknown);
 }
@@ -924,7 +952,11 @@ fn r4_p3_sendable_vs_plain_top_aligned_join_and_pre_throw_catch_env() {
     };
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // Verify (a): Sendable vs Plain separation across PopLexEnv.
@@ -1131,7 +1163,11 @@ fn ssa_env_base_value_and_get_env_resolve_in_rung2_pta_and_degrade_unknown_env_p
     assert!(erek_ir::verify_module(&m).is_ok());
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let ri_iid = inst_of(&m, read_inner);
@@ -1264,7 +1300,11 @@ fn hermes_default_frame_abi_and_require_module_bind_precisely_in_rung2_pta() {
     let links = crate::module_link::ModuleLinkTable::build(&m);
     let base = CallGraph::build_with_links(&m, &links);
     let out = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[main]));
-    let (cg, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = out.into_parts();
     assert!(
         stats.activations >= 3,
         "root-sliced PTA must scan main, hermes_fn, and metro_fn via RequireModule"
@@ -1385,7 +1425,11 @@ fn unknown_target_put_lex_var_marks_lex_captured_mutated_and_prevents_unsound_st
     );
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let ra_iid = inst_of(&m, read_after);

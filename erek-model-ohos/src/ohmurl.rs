@@ -1,4 +1,5 @@
-//! Canonical OpenHarmony OHM URL (`OHMUrl`) parser and `OHOS_SPECIFIER_POLICY` (`ADR-26` §3, `ADR-27`, `D3`, `#94`, `#125`).
+//! Canonical OpenHarmony OHM URL (`OHMUrl`) parser and `OHOS_SPECIFIER_POLICY`
+//! cross-module specifier resolver (`#94`, `#125`).
 //!
 //! OpenHarmony / ArkCompiler `.abc` containers and `--merge-abc` module records
 //! encode module specifiers and record class descriptors across several OHM URL
@@ -52,7 +53,7 @@ pub enum OhmUrlKind {
     Native,
 }
 
-/// Zero-copy parsed OpenHarmony OHM URL (`D3`, `#94`).
+/// Zero-copy parsed OpenHarmony OHM URL (`#94`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OhmUrl<'a> {
     /// Recognized OHM URL scheme.
@@ -472,10 +473,16 @@ fn parse_bare_ampersand_body(rest: &str) -> Option<OhmUrl<'_>> {
 }
 
 #[cfg(feature = "analysis")]
-fn ohos_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
+fn ohos_normalized_bundle_parts(
+    raw: &str,
+) -> Option<erek_analysis::module_link::NormalizedBundleParts<'_>> {
     let parsed = OhmUrl::parse(raw)?;
     if matches!(parsed.kind, OhmUrlKind::Normalized { .. }) && !parsed.import_path.is_empty() {
-        Some((parsed.module_name, parsed.bundle_name, parsed.import_path))
+        Some(erek_analysis::module_link::NormalizedBundleParts {
+            module_name: parsed.module_name,
+            bundle_name: parsed.bundle_name,
+            import_path: parsed.import_path,
+        })
     } else {
         None
     }

@@ -1,6 +1,5 @@
-//! Rung 1 — the demand-driven balanced-parentheses alias engine
-//! (`design/analysis.md`, `design/decisions.md` N20/N66; inspired by
-//! Späth et al.'s Boomerang demand-driven points-to formulation).
+//! Rung 1 — the demand-driven balanced-parentheses alias engine (`N20`, `N66`;
+//! inspired by Späth et al.'s Boomerang demand-driven points-to formulation).
 //!
 //! ## The query
 //!
@@ -312,6 +311,16 @@ pub struct Rung1AliasOracle<'m> {
     capped: Cell<usize>,
 }
 
+impl std::fmt::Debug for Rung1AliasOracle<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rung1AliasOracle")
+            .field("harness_func", &self.harness_func)
+            .field("max_depth", &self.max_depth)
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'m> Rung1AliasOracle<'m> {
     /// An engine over `module`, hopping through `graph` (the base rung-0
     /// graph — the refinement pass consumes the engine, so the engine
@@ -321,8 +330,8 @@ impl<'m> Rung1AliasOracle<'m> {
     /// # Note
     ///
     /// Constructs an internal [`ModuleLinkTable`] with
-    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
-    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Custom-specifier
+    /// bundle callers should build a linkage table via
     /// [`ModuleLinkTable::build_with_policy`] and call [`Self::with_links`] or
     /// [`Self::with_links_and_max_depth`].
     pub fn new(module: &'m Module, graph: &'m CallGraph) -> Self {

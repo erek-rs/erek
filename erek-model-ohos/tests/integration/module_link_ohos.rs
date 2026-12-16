@@ -27,11 +27,12 @@ where
 }
 fn parse_normalized_ohmurl(s: &str) -> Option<(&str, &str, &str)> {
     (OHOS_SPECIFIER_POLICY.normalized_bundle_parts)(s)
+        .map(|p| (p.module_name, p.bundle_name, p.import_path))
 }
 use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung1AliasOracle;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
-use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, Rung2AliasOracle, analyze};
 use erek_ir::ValueDef;
 use erek_ir::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
 use erek_ir::module::{FieldData, FunctionKind, Modifiers, ModuleRequest};

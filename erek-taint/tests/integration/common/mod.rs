@@ -258,7 +258,7 @@ pub fn closure_of(m: &mut Module, b: BlockId, body: FuncId) -> ValueId {
     emit(m, b, Op::AllocClosure { func: def })
 }
 
-// ── Neutral test host platform model (`ADR-26` §3) ───────────────────
+// ── Neutral test host platform model ──────────────────────────────────
 
 pub const TEST_HOST_CTX_GLOBAL: &str = "__erek_host_ctx__";
 pub const TEST_HOST_INTENT_GLOBAL: &str = "__erek_host_intent__";
@@ -445,8 +445,10 @@ fn populate_test_reactive_bridges(
         let Some(gf) = getter else {
             continue;
         };
-        let Some((gbp, unwraps_observed)) =
-            recognize_reactive_getter_body(module, gf, &reactive.get_raw_object_calls)
+        let Some(erek_analysis::callgraph::reactive::RecognizedReactiveGetter {
+            backing_prop: gbp,
+            unwraps_observed,
+        }) = recognize_reactive_getter_body(module, gf, &reactive.get_raw_object_calls)
         else {
             continue;
         };
@@ -516,7 +518,7 @@ fn populate_test_reactive_bridges(
 #[derive(Clone, Default)]
 pub struct TestHostModel {
     name_rules: Option<std::sync::Arc<dyn erek_taint::platform::PlatformNameRules>>,
-    summaries: Vec<(&'static str, Option<usize>, erek_taint::Summary)>,
+    summaries: Vec<erek_taint::SummaryRule>,
     on_reactive_model: Option<ReactiveModelHook>,
     on_build_taint: Option<BuildTaintHook>,
     on_view_edges: Option<ViewEdgesHook>,
@@ -551,7 +553,11 @@ impl TestHostModel {
         arity: Option<usize>,
         summary: erek_taint::Summary,
     ) -> Self {
-        self.summaries.push((name, arity, summary));
+        self.summaries.push(erek_taint::SummaryRule::new(
+            name,
+            erek_taint::ArityMatch::from_option(arity),
+            summary,
+        ));
         self
     }
 
@@ -950,10 +956,10 @@ impl erek_taint::platform::TaintPlatformModel for TestHostModel {
             .unwrap_or(&erek_taint::platform::EmptyPlatformNameRules)
     }
 
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, erek_taint::Summary)> {
-        let mut out = vec![(
+    fn framework_summaries(&self) -> Vec<erek_taint::SummaryRule> {
+        let mut out = vec![erek_taint::SummaryRule::exact(
             "BaseView.create",
-            Some(1),
+            1,
             erek_taint::Summary::new("BaseView.create").exclusive(),
         )];
         out.extend(self.summaries.iter().cloned());

@@ -19,7 +19,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::FactId;
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, EsModule};
 use erek_ir::op::DefineClassData;
@@ -35,6 +35,7 @@ use crate::driver::{
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{ChannelValueOperand, ChannelValueWrite};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -175,8 +176,11 @@ fn build_rung2_problem<'m>(
         harness_func,
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     let cg_box = Box::leak(Box::new(cg));
     TaintProblem::new_with_indexed_and_reactive(
@@ -1857,10 +1861,15 @@ fn call_sparse_info_reactive_mask_classifies_watch_foreach_storagelink_and_rende
                 },
             );
             idx.channel_read_calls.insert(storage_link_iid, tok_chan);
-            idx.channel_write_calls
-                .insert(storage_link_iid, vec![(tok_chan, v_sec)]);
-            idx.channel_value_operands
-                .push((tok_chan, storage_link_iid, v_sec));
+            idx.channel_write_calls.insert(
+                storage_link_iid,
+                vec![ChannelValueOperand::new(tok_chan, v_sec)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                tok_chan,
+                storage_link_iid,
+                v_sec,
+            ));
             idx.handle_get_calls
                 .insert(h_get_iid, vec![storage_link_iid]);
             idx.wrapper_get_calls.insert(h_get_iid, v_link_handle);

@@ -530,10 +530,14 @@ fn app_storage_and_local_storage_channel_key_isolation_dynamic_soundness_and_non
     let mut sess = ohos_pta_session(&aug, &links, &base_cg, &cfg);
     sess.expand_roots(Some(&[ls_helper]));
     sess.expand_roots(None);
-    let (_, sess_tables, sess_stats) = sess.finish().into_parts();
+    let PtaParts {
+        tables: sess_tables,
+        stats: sess_stats,
+        ..
+    } = sess.finish().into_parts();
     let sess_oracle = Rung2AliasOracle::new(&aug, sess_tables, sess_stats);
 
-    let (_, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 
@@ -591,8 +595,11 @@ fn app_storage_and_local_storage_channel_key_isolation_dynamic_soundness_and_non
 
     // 7. Root-sliced mode with unscanned writer marks `has_unknown` (or resolves `init_val_iid` if scanned)!
     let _ = main_fid;
-    let (_, sl_tables, sl_stats) =
-        analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, Some(&[ls_helper])).into_parts();
+    let PtaParts {
+        tables: sl_tables,
+        stats: sl_stats,
+        ..
+    } = analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, Some(&[ls_helper])).into_parts();
     assert!(sl_stats.root_sliced);
     let sl_oracle = Rung2AliasOracle::new(&aug, sl_tables, sl_stats);
     let q_sl = sl_oracle.query(lh_res, lh_call_iid);
@@ -683,7 +690,7 @@ fn app_storage_dynamic_key_write_reaches_both_constant_and_dynamic_reads() {
     );
     emit_void(&mut m, mb, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let q_c = oracle.query(got_const, get_const_iid);

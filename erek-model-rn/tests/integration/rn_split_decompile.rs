@@ -1,5 +1,5 @@
 //! Metro & React Native `RN_SPLIT_POLICY` (`feature = "decompile"`) L1
-//! integration tests (`ADR-27`, `#125` — zero `erek-analysis` / `erek-taint` dependency).
+//! integration tests (zero `erek-analysis` / `erek-taint` dependency).
 
 use crate::common::IrTestBuilder;
 use erek_decompile::{decompile_module_split, normalize_record_path_with_policy};

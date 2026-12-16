@@ -78,18 +78,26 @@ impl<'m> Emitter<'m> {
         &mut self,
         func: FuncId,
         out: &mut String,
-    ) -> (String, String) {
+    ) -> TopLevelSugarEmit {
         if self.opts.has_sugar_extension()
             && let Some(ext) = self.opts.extension.clone()
-            && let Some((emitted_name, raw_name)) = ext.try_emit_top_level_func(self, func, out)
         {
-            self.fn_names.reserve(&emitted_name);
-            return (emitted_name, raw_name);
+            let start = out.len();
+            let mark = self.anchors.len();
+            if let Some(sugar) = ext.try_emit_top_level_func(self, func, out) {
+                if out.len() > start {
+                    self.ensure_extension_header_anchor(out, start, mark, func);
+                }
+                self.pending_ext_cursor = None;
+                self.fn_names.reserve(&sugar.emitted_name);
+                return sugar;
+            }
         }
         let is_module_init = self.module.func(func).is_some_and(|fd| {
             fd.role.is_module_init() || sym_str(self.module, fd.name) == "func_main_0"
         });
-        let (rf, mut body) = self.func_nodes(func, true);
+        let (rf, mut body, func_cursor) = self.take_func_nodes_and_cursor(func, true);
+        self.pending_ext_cursor = None;
         if is_module_init && (self.opts.ts || self.opts.has_sugar_extension()) {
             self.hoist_module_stored_enums(&mut body, out);
         }
@@ -127,7 +135,10 @@ impl<'m> Emitter<'m> {
             None => &raw,
         };
         let name = self.fn_names.mint(mint_base);
-        let (params, ret) = self.params_ret(&rf);
+        let EmittedParamsRet {
+            params,
+            ret_annotation: ret,
+        } = self.params_ret(&rf);
         let keyword = fn_decl_keyword(rf.kind);
         if rf.kind == FunctionKind::Constructor {
             out.push_str("/* constructor outside a class context (data shape) */\n");
@@ -135,11 +146,20 @@ impl<'m> Emitter<'m> {
         self.hoisted = escaped_temps(&body);
         let as_const_expr =
             self.opts.call_entry && is_module_init && !self.opts.has_sugar_extension();
+        let hdr_start = out.len();
         if as_const_expr {
             out.push_str(&format!("const {name} = {keyword}({params}){ret} {{\n"));
         } else {
             out.push_str(&format!("{keyword} {name}({params}){ret} {{\n"));
         }
+        self.record_anchor_in_buf(
+            out,
+            hdr_start,
+            out.len(),
+            crate::anchor::AnchorTarget::Function(func),
+            crate::anchor::AnchorPrecision::FunctionHeader,
+            true,
+        );
         if self.should_emit_use_concurrent(func) {
             out.push_str("  \"use concurrent\";\n");
         } else if self.should_emit_use_strict(func, &rf) {
@@ -168,9 +188,18 @@ impl<'m> Emitter<'m> {
         }
         let prev_decorators = std::mem::replace(&mut self.active_ts_decorators, dec_plan.classes);
         let prev_tails = std::mem::replace(&mut self.active_class_tails, class_tails);
+        let pushed_cursor = if let Some(cur) = func_cursor {
+            self.anchor_cursors.push(cur);
+            true
+        } else {
+            false
+        };
         self.emitting_funcs.insert(func);
         self.emit_nodes(&body, 1, out);
         self.emitting_funcs.remove(&func);
+        if pushed_cursor {
+            self.anchor_cursors.pop();
+        }
         self.active_class_tails = prev_tails;
         self.active_ts_decorators = prev_decorators;
         if as_const_expr {
@@ -181,7 +210,10 @@ impl<'m> Emitter<'m> {
         if self.current_fn_has_fallback {
             self.stats.functions_with_fallbacks += 1;
         }
-        (name, raw)
+        TopLevelSugarEmit {
+            emitted_name: name,
+            raw_name: raw,
+        }
     }
 
     fn hoist_module_stored_enums(&self, body: &mut Vec<SNode>, out: &mut String) {
@@ -222,6 +254,10 @@ impl<'m> Emitter<'m> {
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
+        let hdr_start = style
+            .header_start
+            .or_else(|| self.pending_inline_header_starts.pop())
+            .unwrap_or(out.len());
         let body_pad = "  ".repeat(indent);
         if !self.emitting_funcs.insert(func) {
             *self
@@ -231,7 +267,10 @@ impl<'m> Emitter<'m> {
                 .or_insert(0) += 1;
             self.current_fn_has_fallback = true;
             let rf = crate::recover::recover_func(self.module, func);
-            let (params, mut ret) = self.params_ret(&rf);
+            let EmittedParamsRet {
+                params,
+                ret_annotation: mut ret,
+            } = self.params_ret(&rf);
             if style.drop_ret_ty {
                 ret.clear();
             }
@@ -242,6 +281,14 @@ impl<'m> Emitter<'m> {
             out.push(')');
             out.push_str(&ret);
             out.push_str(if style.arrow { " => {\n" } else { " {\n" });
+            self.record_anchor_in_buf(
+                out,
+                hdr_start,
+                out.len(),
+                crate::anchor::AnchorTarget::Function(func),
+                crate::anchor::AnchorPrecision::FunctionHeader,
+                true,
+            );
             out.push_str(&format!(
                 "{body_pad}/* fallback DefineFunc(cycle): cyclic inline function reference fn#{} */\n",
                 func.index()
@@ -261,7 +308,10 @@ impl<'m> Emitter<'m> {
 
         let active_body: &'b [SNode] = subst_body.unwrap_or(&p.body);
         let active_params: &[String] = subst_params.unwrap_or(&p.rf.params);
-        let (params, mut ret) = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+        let EmittedParamsRet {
+            params,
+            ret_annotation: mut ret,
+        } = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
             let mut rf_clone;
             let rf_ref = if let Some(sp) = subst_params {
                 rf_clone = p.rf.clone();
@@ -292,6 +342,14 @@ impl<'m> Emitter<'m> {
         out.push(')');
         out.push_str(&ret);
         out.push_str(if style.arrow { " => {\n" } else { " {\n" });
+        self.record_anchor_in_buf(
+            out,
+            hdr_start,
+            out.len(),
+            crate::anchor::AnchorTarget::Function(func),
+            crate::anchor::AnchorPrecision::FunctionHeader,
+            true,
+        );
         if self.sendable_directive_ctors.contains(&func) {
             out.push_str(&format!("{body_pad}\"use sendable\";\n"));
         } else if self.should_emit_use_concurrent(func) {
@@ -372,12 +430,19 @@ impl<'m> Emitter<'m> {
                 ));
             }
         }
+        let pop_cursor = if let Some(prov) = p.provenance.as_ref() {
+            self.anchor_cursors.push(prov.cursor());
+            true
+        } else {
+            false
+        };
         tasks.push(PrintTask::ExitInlineFunc {
             func,
             prev_kind,
             prev_hoisted,
             prev_dec_scope,
             closing: style.closing,
+            pop_cursor,
         });
         tasks.push(PrintTask::Nodes {
             slice: active_body,
@@ -457,7 +522,7 @@ impl<'m> Emitter<'m> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "class emission threads indent, name, ctor, heritage, members, attrs, and task stack"
+        reason = "class emission threads indent, name, ctor, heritage, members, and task stack"
     )]
     pub(in crate::emit) fn step_start_class<'b>(
         &mut self,
@@ -467,8 +532,8 @@ impl<'m> Emitter<'m> {
         in_expr: bool,
         ctor: FuncId,
         heritage: Option<&'b Expr>,
-        members: erek_ir::ConstId,
-        member_attrs: &'b [erek_ir::op::MemberAttrs],
+        member_buffer: erek_ir::ConstId,
+        members: &'b [crate::expr::ClassMember],
         sendable: bool,
         cls_decs: Option<&'b crate::decorators::ClassDecorators>,
         tasks: &mut Vec<PrintTask<'b>>,
@@ -476,25 +541,57 @@ impl<'m> Emitter<'m> {
     ) {
         if self.opts.has_sugar_extension()
             && !sendable
-            && let Some((rendered, delta_stats, had_fb)) = self
+            && let Some(cached) = self
                 .sugar_components
                 .get(&(ctor, name.to_string()))
                 .cloned()
         {
-            super::accumulate_decompile_stats(&mut self.stats, &delta_stats);
-            if had_fb {
+            super::accumulate_decompile_stats(&mut self.stats, &cached.stats);
+            if cached.had_fallback {
                 self.current_fn_has_fallback = true;
             }
-            for line in rendered.lines() {
+            let splice_start = out.len();
+            let mut line_map: Vec<(usize, usize, usize)> = Vec::new();
+            let mut orig_offset = 0usize;
+            for seg in cached.rendered.split_inclusive('\n') {
+                let line = seg.strip_suffix('\n').unwrap_or(seg);
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                let orig_start = orig_offset;
+                let orig_end = orig_offset + line.len();
+                orig_offset += seg.len();
                 if line.is_empty() {
+                    let new_pos = out.len();
+                    line_map.push((orig_start, orig_end, new_pos));
                     out.push('\n');
                 } else {
                     if !in_expr {
                         out.push_str(pad);
                     }
+                    let new_line_start = out.len();
                     out.push_str(line);
                     out.push('\n');
+                    line_map.push((orig_start, orig_end, new_line_start));
                 }
+            }
+            if self.capturing_anchors() {
+                let mark = self.anchors.len();
+                let map_comp_offset = |off: usize| -> usize {
+                    let idx = line_map
+                        .partition_point(|&(os, _, _)| os <= off)
+                        .saturating_sub(1);
+                    if let Some(&(os, oe, ns)) = line_map.get(idx) {
+                        let clamped = off.min(oe);
+                        ns + (clamped - os)
+                    } else {
+                        splice_start
+                    }
+                };
+                for a in &cached.anchors {
+                    let ls = map_comp_offset(a.text_span.start as usize);
+                    let le = map_comp_offset(a.text_span.end as usize);
+                    self.record_anchor_in_buf(out, ls, le, a.target, a.precision, false);
+                }
+                self.ensure_extension_header_anchor(out, splice_start, mark, ctor);
             }
             return;
         }
@@ -514,8 +611,8 @@ impl<'m> Emitter<'m> {
             pad: pad.to_string(),
             indent,
             ctor,
+            member_buffer,
             members,
-            member_attrs,
             sendable,
             has_heritage,
             decorators: cls_decs,
@@ -559,8 +656,8 @@ impl<'m> Emitter<'m> {
         pad: String,
         indent: usize,
         ctor: FuncId,
-        members: erek_ir::ConstId,
-        member_attrs: &'b [erek_ir::op::MemberAttrs],
+        member_buffer: erek_ir::ConstId,
+        members: &'b [crate::expr::ClassMember],
         sendable: bool,
         has_heritage: bool,
         decorators: Option<&'b crate::decorators::ClassDecorators>,
@@ -571,14 +668,19 @@ impl<'m> Emitter<'m> {
     ) {
         self.class_depth += 1;
 
-        if sendable && can_emit_sendable_ctor_directive(self.module, ctor, members, tail_items) {
+        if sendable
+            && can_emit_sendable_ctor_directive(self.module, ctor, member_buffer, tail_items)
+        {
             self.sendable_directive_ctors.insert(ctor);
         }
 
         let mut priv_names: BTreeSet<String> = BTreeSet::new();
         let mut static_defined_privs: BTreeSet<String> = BTreeSet::new();
         collect_private_names_with_index(self.module, self.index, ctor, &mut priv_names);
-        let member_items = lit_of(self.module, members).and_then(Lit::into_array);
+        for m in members {
+            collect_private_names_with_index(self.module, self.index, m.func, &mut priv_names);
+        }
+        let member_items = lit_of(self.module, member_buffer).and_then(Lit::into_array);
         if let Some(items) = &member_items {
             for item in items {
                 if let Lit::MethodRef(f) = item {
@@ -623,7 +725,12 @@ impl<'m> Emitter<'m> {
                 }
             }
         }
-        let fold = crate::classfold::plan_with_index(self.module, ctor, self.index);
+        let fold = crate::classfold::plan_with_index_and_overlay(
+            self.module,
+            ctor,
+            self.index,
+            self.opts.active_overlay(),
+        );
         let folded_names: BTreeSet<&str> = fold
             .iter()
             .flat_map(|f| f.fields.iter().map(|(n, _)| n.as_str()))
@@ -680,26 +787,40 @@ impl<'m> Emitter<'m> {
         }
 
         let mut method_keys: BTreeSet<crate::decorators::DecoratedMemberKey> = BTreeSet::new();
-        if let Some(items) = member_items {
+        if !members.is_empty() || member_items.is_some() {
+            let skipped = member_items.as_ref().map_or(0, |items| {
+                items
+                    .iter()
+                    .filter(|it| !matches!(it, Lit::String(_) | Lit::MethodRef(_)))
+                    .count()
+            });
             let mut raw_methods: Vec<(String, FuncId, Option<&'b erek_ir::op::MemberAttrs>)> =
-                Vec::new();
-            let mut pending: Option<String> = None;
-            let mut skipped = 0usize;
-            let mut member_idx = 0usize;
-            for mut item in items {
-                match &mut item {
-                    Lit::String(s) => pending = Some(std::mem::take(s)),
-                    Lit::MethodRef(f) => {
-                        let mname = pending.take().unwrap_or_else(|| format!("m${}", f.index()));
-                        let attrs = member_attrs.get(member_idx);
-                        member_idx += 1;
-                        method_keys.insert(crate::decorators::DecoratedMemberKey {
-                            is_static: attrs.is_some_and(|a| a.is_static),
-                            name: mname.clone(),
-                        });
-                        raw_methods.push((mname, *f, attrs));
+                Vec::with_capacity(members.len());
+            if !members.is_empty() {
+                for m in members {
+                    let attrs = m.attrs.as_ref();
+                    method_keys.insert(crate::decorators::DecoratedMemberKey {
+                        is_static: attrs.is_some_and(|a| a.is_static),
+                        name: m.name.clone(),
+                    });
+                    raw_methods.push((m.name.clone(), m.func, attrs));
+                }
+            } else if let Some(items) = member_items {
+                let mut pending: Option<String> = None;
+                for mut item in items {
+                    match &mut item {
+                        Lit::String(s) => pending = Some(std::mem::take(s)),
+                        Lit::MethodRef(f) => {
+                            let mname =
+                                pending.take().unwrap_or_else(|| format!("m${}", f.index()));
+                            method_keys.insert(crate::decorators::DecoratedMemberKey {
+                                is_static: false,
+                                name: mname.clone(),
+                            });
+                            raw_methods.push((mname, *f, None));
+                        }
+                        _ => {}
                     }
-                    _ => skipped += 1,
                 }
             }
             let mut claimed: HashSet<crate::decorators::DecoratedMemberKey> = HashSet::new();
@@ -761,9 +882,11 @@ impl<'m> Emitter<'m> {
                     drop_ret_ty: true,
                     arrow: false,
                     closing: format!("{pad}  }}\n"),
+                    header_start: None,
                 },
             });
             tasks.push(PrintTask::RawOwned(format!("{pad}  constructor(")));
+            tasks.push(PrintTask::MarkInlineHeader);
         }
 
         if let Some(decs) = decorators {
@@ -868,11 +991,13 @@ impl<'m> Emitter<'m> {
                 drop_ret_ty: false,
                 arrow: false,
                 closing: format!("{pad}  }}\n"),
+                header_start: None,
             },
         });
         tasks.push(PrintTask::RawOwned(format!(
             "{pad}  {placement}{prefix}{key}("
         )));
+        tasks.push(PrintTask::MarkInlineHeader);
         let method_pad = format!("{pad}  ");
         for mdec in decorators.iter().rev() {
             push_decorator_line(&method_pad, mdec, tasks);
@@ -1167,7 +1292,7 @@ pub(in crate::emit) fn ty_ts(module: &Module, ty: &Ty) -> String {
 impl<'m> Emitter<'m> {
     /// Format the visible parameter list and optional TypeScript `: RetTy`
     /// suffix for `rf` under [`Emitter::opts`].
-    pub fn params_ret(&self, rf: &RecoveredFunc) -> (String, String) {
+    pub fn params_ret(&self, rf: &RecoveredFunc) -> EmittedParamsRet {
         if self.current_dialect == erek_ir::Dialect::StaticArkTS
             || self
                 .module
@@ -1186,39 +1311,39 @@ impl<'m> Emitter<'m> {
             }
         };
         if !self.opts.ts {
-            return (
-                visible
+            return EmittedParamsRet {
+                params: visible
                     .iter()
                     .enumerate()
                     .map(|(i, p)| fmt_plain(i, p))
                     .collect::<Vec<_>>()
                     .join(", "),
-                String::new(),
-            );
+                ret_annotation: String::new(),
+            };
         }
         let sig: Option<&Signature> = self.module.func(rf.func).and_then(|f| f.sig.as_ref());
         let Some(sig) = sig else {
-            return (
-                visible
+            return EmittedParamsRet {
+                params: visible
                     .iter()
                     .enumerate()
                     .map(|(i, p)| fmt_plain(i, p))
                     .collect::<Vec<_>>()
                     .join(", "),
-                String::new(),
-            );
+                ret_annotation: String::new(),
+            };
         };
         if sig.param_tys.len() != rf.params.len() {
             // Misaligned declaration — annotate nothing (honest skip).
-            return (
-                visible
+            return EmittedParamsRet {
+                params: visible
                     .iter()
                     .enumerate()
                     .map(|(i, p)| fmt_plain(i, p))
                     .collect::<Vec<_>>()
                     .join(", "),
-                String::new(),
-            );
+                ret_annotation: String::new(),
+            };
         }
         let params = visible
             .iter()
@@ -1233,7 +1358,7 @@ impl<'m> Emitter<'m> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let ret = match (&sig.return_ty, rf.kind) {
+        let ret_annotation = match (&sig.return_ty, rf.kind) {
             // TS forbids a return annotation on constructors.
             (Some(t), FunctionKind::Constructor) => {
                 let _ = t;
@@ -1242,7 +1367,10 @@ impl<'m> Emitter<'m> {
             (Some(t), _) => format!(": {}", ty_ts(self.module, t)),
             (None, _) => String::new(),
         };
-        (params, ret)
+        EmittedParamsRet {
+            params,
+            ret_annotation,
+        }
     }
 
     /// Predeclare unnamed lexical slots (`v{seed_len}_{slot}`) allocated by
@@ -1598,6 +1726,7 @@ impl<'m> Emitter<'m> {
                         drop_ret_ty: false,
                         arrow: false,
                         closing: format!("{pad}  }}\n"),
+                        header_start: None,
                     },
                 });
                 match key {
@@ -1610,6 +1739,7 @@ impl<'m> Emitter<'m> {
                         tasks.push(PrintTask::RawOwned(format!(
                             "{pad}  {placement}{prefix}{fmt_key}("
                         )));
+                        tasks.push(PrintTask::MarkInlineHeader);
                     }
                     TailMethodKey::Computed(kexpr) => {
                         tasks.push(PrintTask::Raw("]("));
@@ -1618,6 +1748,7 @@ impl<'m> Emitter<'m> {
                             prec: 0,
                         });
                         tasks.push(PrintTask::RawOwned(format!("{pad}  {placement}{prefix}[")));
+                        tasks.push(PrintTask::MarkInlineHeader);
                     }
                 }
             }
@@ -1635,7 +1766,9 @@ impl<'m> Emitter<'m> {
                 };
                 if *wrap_iife {
                     self.emitting_funcs.remove(init_fid);
-                    out.push_str(&format!("{pad}  static {{\n{pad}    (function("));
+                    out.push_str(&format!("{pad}  static {{\n{pad}    "));
+                    let hdr_start = out.len();
+                    out.push_str("(function(");
                     tasks.push(PrintTask::EnterInlineFunc {
                         func: *init_fid,
                         indent: indent + 3,
@@ -1645,6 +1778,7 @@ impl<'m> Emitter<'m> {
                             drop_ret_ty: true,
                             arrow: false,
                             closing: format!("{pad}    }}).call(this);\n{pad}  }}\n"),
+                            header_start: Some(hdr_start),
                         },
                     });
                     return;
@@ -1657,7 +1791,16 @@ impl<'m> Emitter<'m> {
 
                 let active_body: &'b [SNode] = boxed_body;
                 let body_pad = "  ".repeat(indent + 2);
+                let hdr_start = out.len();
                 out.push_str(&format!("{pad}  static {{\n"));
+                self.record_anchor_in_buf(
+                    out,
+                    hdr_start,
+                    out.len(),
+                    crate::anchor::AnchorTarget::Function(*init_fid),
+                    crate::anchor::AnchorPrecision::FunctionHeader,
+                    true,
+                );
 
                 let inline_dec_plan = inline_decorators.get(init_fid);
                 let mut suppressed_fn_lets = inline_dec_plan
@@ -1705,12 +1848,19 @@ impl<'m> Emitter<'m> {
                         "{body_pad}var {h}; /* hoisted temp: used outside its def's block */\n"
                     ));
                 }
+                let pop_cursor = if let Some(prov) = p.provenance.as_ref() {
+                    self.anchor_cursors.push(prov.cursor());
+                    true
+                } else {
+                    false
+                };
                 tasks.push(PrintTask::ExitInlineFunc {
                     func: *init_fid,
                     prev_kind,
                     prev_hoisted,
                     prev_dec_scope,
                     closing: format!("{pad}  }}\n"),
+                    pop_cursor,
                 });
                 tasks.push(PrintTask::Nodes {
                     slice: active_body,

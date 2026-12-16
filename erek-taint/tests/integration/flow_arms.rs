@@ -316,24 +316,21 @@ fn summary_endpoint_match_arms() {
     };
     let mut config = std_config();
     config.extra_summaries = vec![
-        (
-            "clean".to_owned(),
-            None,
+        erek_taint::SummaryRule::any(
+            "clean",
             Summary::new("base never matches at a bare call")
                 .flow(Endpoint::Base, Endpoint::Return)
                 .flow(Endpoint::Param(0), Endpoint::Return),
         ),
-        (
-            "m".to_owned(),
-            None,
+        erek_taint::SummaryRule::any(
+            "m",
             Summary::new("mismatch + too-long guards, then the match")
                 .flow(Endpoint::Field(fc(&[fx])), Endpoint::Return)
                 .flow(Endpoint::Field(fc(&[fx, fy])), Endpoint::Param(0))
                 .flow(Endpoint::Field(fc(&[fz])), Endpoint::Return),
         ),
-        (
-            "m2".to_owned(),
-            None,
+        erek_taint::SummaryRule::any(
+            "m2",
             Summary::new("empty path passes the chain through")
                 .flow(Endpoint::Field(fc(&[])), Endpoint::Return),
         ),
@@ -476,18 +473,16 @@ fn summary_heap_endpoint_and_substitute_arms() {
     };
     let mut config = std_config();
     config.extra_summaries = vec![
-        (
-            "set".to_owned(),
-            None,
+        erek_taint::SummaryRule::any(
+            "set",
             Summary::new("heap endpoint arms")
                 .flow(Endpoint::Field(fc(&[fx])), Endpoint::Param(0))
                 .flow(Endpoint::Field(fc(&[fz])), Endpoint::Param(0))
                 .flow(Endpoint::Field(fc(&[fz])), Endpoint::ReturnField(fc(&[fq])))
                 .flow(Endpoint::Field(fc(&[fz, fw, fq])), Endpoint::Param(0)),
         ),
-        (
-            "touch".to_owned(),
-            None,
+        erek_taint::SummaryRule::any(
+            "touch",
             Summary::new("base target").flow(Endpoint::Base, Endpoint::Base),
         ),
     ];
@@ -982,9 +977,11 @@ fn fresh_result_site_arms() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = std_config();
-    config
-        .extra_summaries
-        .push(("mk".to_owned(), Some(0), Summary::new("fresh container")));
+    config.extra_summaries.push(erek_taint::SummaryRule::exact(
+        "mk",
+        0,
+        Summary::new("fresh container"),
+    ));
     let report = run_taint(&m, &config);
     // helper's two loads both wildcard-matched the array's heap fact.
     let helper_hits = report.hits.iter().filter(|h| h.sink == "print").count();
@@ -1033,9 +1030,8 @@ fn gap_absent_callback_arg_is_unresolved() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = std_config();
-    config.extra_summaries.push((
-        "each".to_owned(),
-        None,
+    config.extra_summaries.push(erek_taint::SummaryRule::any(
+        "each",
         Summary::new("gap at param 1")
             .callback(1)
             .gap_enter(Endpoint::Param(0), 0),
@@ -1110,9 +1106,8 @@ fn gap_site_with_real_callee_runs_both_edges() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = std_config();
-    config.extra_summaries.push((
-        "each".to_owned(),
-        None,
+    config.extra_summaries.push(erek_taint::SummaryRule::any(
+        "each",
         Summary::new("gap at param 1")
             .callback(1)
             .gap_enter(Endpoint::Param(0), 0),
@@ -1312,9 +1307,8 @@ fn mini_gap_tag_overapprox_direct_call() {
         builtin_summaries: true,
         ..std_config()
     };
-    config.extra_summaries.push((
-        "Array.prototype.tagit".to_owned(),
-        None,
+    config.extra_summaries.push(erek_taint::SummaryRule::any(
+        "Array.prototype.tagit",
         Summary::new("mini-gap only").callback(0),
     ));
     let report = run_taint(&m, &config);

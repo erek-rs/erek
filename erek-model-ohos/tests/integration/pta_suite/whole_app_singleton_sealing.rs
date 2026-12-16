@@ -560,8 +560,11 @@ fn ohos_harness_demand_base_ctx_and_pta_closed_dispatch_singleton_sealing() {
             harness_func: Some(harness_fid),
             ..PtaConfig::default()
         };
-        let (pta_cg, tables, stats) =
-            analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
+        let PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
         assert!(!stats.capped);
         let oracle = Rung2AliasOracle::new(&aug, tables, stats);
         let closed = oracle

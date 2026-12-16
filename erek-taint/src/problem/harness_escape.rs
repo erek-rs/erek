@@ -527,7 +527,10 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
-        for &(csym, ciid, cval) in self.reactive.channel_value_operands() {
+        for w in self.reactive.channel_value_operands() {
+            let csym = w.channel_sym;
+            let ciid = w.inst;
+            let cval = w.value;
             let mut c_sites = {
                 let oracle = self.oracle.borrow();
                 let mut s = oracle.known_sites_at(cval, ciid);

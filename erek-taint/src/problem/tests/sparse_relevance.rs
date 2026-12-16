@@ -9,7 +9,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::{Catch, TryRegion};
 use erek_ir::module::{ClassData, EsModule};
@@ -26,7 +26,8 @@ use crate::driver::{
 use crate::fact::{Fact, TaintBase, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
-use crate::summary::{Endpoint, Summary, SummaryRegistry};
+use crate::reactive::{ChannelValueOperand, ChannelValueWrite};
+use crate::summary::{Endpoint, Summary, SummaryRegistry, SummaryRule};
 
 use super::super::TaintProblem;
 
@@ -432,9 +433,12 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
         let links = ModuleLinkTable::build(&m);
         let prop_stores = ClassPropStores::build(&m);
         let base_cg = CallGraph::build_with_links(&m, &links);
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-                .into_parts();
+        let PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+            .into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
         let registry = SummaryRegistry::with_builtins();
         let prob = build_rung2_problem(&m, &links, prop_stores, &cg, oracle, &registry, &cfg);
@@ -497,7 +501,7 @@ fn method_this_irrelevant_bodystep_calls_pruned_and_match_dense_report() {
 
 /// Wave 21 Test 2 (`#99`):
 /// Verifies all 6 non-body `CallSparseInfo` flag categories (`CALL_SINK`, `CALL_SUMMARY`,
-/// `CALL_GAP`, `CALL_VARIADIC`, `CALL_SPREAD`, `CALL_ARKUI`) mark matching `Heap` facts
+/// `CALL_GAP`, `CALL_VARIADIC`, `CALL_SPREAD`, `CALL_REACTIVE`) mark matching `Heap` facts
 /// `is_sparse_relevant == true` and preserve 100% of flows and `TaintReport` parity.
 #[test]
 fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
@@ -768,10 +772,15 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
             rm.channel_write_site_count[0] = 1;
         })
         .with_taint(move |_ctx, idx| {
-            idx.channel_write_calls
-                .insert(ark_write_iid, vec![(store_sym, v_box)]);
-            idx.channel_value_operands
-                .push((store_sym, ark_write_iid, v_box));
+            idx.channel_write_calls.insert(
+                ark_write_iid,
+                vec![ChannelValueOperand::new(store_sym, v_box)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                store_sym,
+                ark_write_iid,
+                v_box,
+            ));
             idx.channel_read_calls.insert(ark_read_iid, store_sym);
             idx.channel_global_readers.push((store_sym, f_main));
         })
@@ -822,8 +831,11 @@ fn all_six_call_sparse_flags_preserve_heap_relevance_and_flows() {
                 reactive_model: Some(rm),
                 ..PtaConfig::default()
             };
-            let (cg, tables, stats) =
-                analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+            let PtaParts {
+                graph: cg,
+                tables,
+                stats,
+            } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
             let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
             let registry = SummaryRegistry::with_builtins();
             let prob = build_rung2_problem(&m, &links, prop_stores, &cg, oracle, &registry, &cfg);
@@ -1282,9 +1294,12 @@ fn async_protected_call_exit_aware_ctr_subsumption_and_thrown_heap_soundness() {
         let links = ModuleLinkTable::build(&m);
         let prop_stores = ClassPropStores::build(&m);
         let base_cg = CallGraph::build_with_links(&m, &links);
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-                .into_parts();
+        let PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+            .into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
         let registry = SummaryRegistry::with_builtins();
         let prob = build_rung2_problem(&m, &links, prop_stores, &cg, oracle, &registry, &cfg);
@@ -1586,8 +1601,8 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
             },
         ],
         extra_summaries: vec![
-            ("exclModel".to_owned(), Some(1), excl_sum.clone()),
-            ("addModel".to_owned(), Some(1), add_sum.clone()),
+            SummaryRule::exact("exclModel", 1, excl_sum.clone()),
+            SummaryRule::exact("addModel", 1, add_sum.clone()),
         ],
         alias_rung: 2,
         lifecycle_harness: false,
@@ -1599,9 +1614,12 @@ fn exclusive_summary_o1_bitset_memo_preserves_stats_and_polymorphic_bodies() {
         let links = ModuleLinkTable::build(&m);
         let prop_stores = ClassPropStores::build(&m);
         let base_cg = CallGraph::build_with_links(&m, &links);
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-                .into_parts();
+        let PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+            .into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
         let mut registry = SummaryRegistry::with_builtins();
         registry.register("exclModel", Some(1), excl_sum);

@@ -1,7 +1,7 @@
 //! Engine-neutral whole-module static constant-string carrier and pure-primitive
 //! value analysis (`Constants.KEY`, TypeScript `export enum` IIFEs,
 //! `#static_initializer`, cross-record `LoadModuleVar`, `GetModuleNamespace`,
-//! `DynamicImport`, and `GetLexVar`; `ADR-26` §3).
+//! `DynamicImport`, and `GetLexVar`) with zero platform or framework coupling.
 
 mod init_cfg;
 mod ns_imports;
@@ -27,11 +27,54 @@ use self::ns_imports::NsImportIndex;
 
 pub(super) const MAX_MAY_CARRIER_SITES: usize = 4;
 
-/// Static class accessor lookup key `(class_site, is_static, prop)`.
-pub type AccessorKey = (InstId, bool, Sym);
+/// Class-member placement (`Instance` prototype vs. `Static` constructor) for [`AccessorKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Placement {
+    /// Prototype / instance member (`is_static == false`).
+    Instance,
+    /// Constructor / static member (`is_static == true`).
+    Static,
+}
+
+impl Placement {
+    /// Return `true` when `self` is [`Self::Static`].
+    #[must_use]
+    #[inline]
+    pub const fn is_static(self) -> bool {
+        matches!(self, Self::Static)
+    }
+
+    /// Construct [`Placement`] from a boolean `is_static` flag.
+    #[must_use]
+    #[inline]
+    pub const fn from_is_static(is_static: bool) -> Self {
+        if is_static {
+            Self::Static
+        } else {
+            Self::Instance
+        }
+    }
+}
+
+/// Static class accessor lookup key `(class_site, placement, prop)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccessorKey {
+    /// Defining `Op::DefineClass` / `Op::DefineSendableClass` site.
+    pub class_site: InstId,
+    /// Instance vs. static placement.
+    pub placement: Placement,
+    /// Property name symbol.
+    pub prop: Sym,
+}
 
 /// Static class accessor pair `(getter, setter)`.
-pub type AccessorPair = (Option<FuncId>, Option<FuncId>);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AccessorPair {
+    /// Optional getter function body.
+    pub getter: Option<FuncId>,
+    /// Optional setter function body.
+    pub setter: Option<FuncId>,
+}
 
 type PropInitSitesMap = HashMap<(InstId, Sym), Vec<(FuncId, BlockId, u32)>>;
 
@@ -398,8 +441,13 @@ fn build_const_string_carriers(
     let mut poisoned_carrier_props: HashSet<(InstId, Sym)> = HashSet::new();
     let mut non_exclusive_static_funcs: HashSet<FuncId> = HashSet::new();
 
-    for &(cls_site, is_static, prop) in accessor_lookup.keys() {
-        if is_static {
+    for &AccessorKey {
+        class_site: cls_site,
+        placement,
+        prop,
+    } in accessor_lookup.keys()
+    {
+        if placement.is_static() {
             poisoned_carrier_props.insert((cls_site, prop));
         }
     }
@@ -1430,7 +1478,11 @@ fn build_const_string_carriers(
             else {
                 return false;
             };
-            if accessor_lookup.contains_key(&(cur, true, prop)) {
+            if accessor_lookup.contains_key(&AccessorKey {
+                class_site: cur,
+                placement: Placement::Static,
+                prop,
+            }) {
                 return false;
             }
             if cls.heritage.is_none_or(|hv| is_nullish_val(module, hv)) {

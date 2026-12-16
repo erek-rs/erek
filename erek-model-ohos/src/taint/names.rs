@@ -3,7 +3,7 @@
 //! canonicalization, multi-step SDK factory & property return handles,
 //! `UIAbilityContext` / `__ohos_want__` aliases, `ViewPU` / `ViewV2`
 //! intrinsics, `WebviewController.registerJavaScriptProxy`, and telemetry/UI
-//! non-escaping call predicates; `ADR-26` §3, `#109`, `#130`).
+//! non-escaping call predicates; `#109`, `#130`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -15,7 +15,7 @@ use crate::generated::sdk_tables::{
     ARKUI_POP_VOID_CALLEES, KIT_ALIASES, SDK_FACTORY_RETURNS, SDK_KNOWN_MODULES,
     SDK_PROMISE_CALLEES, SDK_PROPERTY_RETURNS, STATIC_ONLY_KIT_ALIASES,
 };
-use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, OHOS_WANT_GLOBAL};
+use crate::lifecycle::OhosSymbols;
 use crate::ohmurl::{OhmUrl, OhmUrlKind};
 
 const DEVICE_INFO_TAINTED_PROPS: &[&str] = &["ODID", "udid", "serial", "AAID"];
@@ -493,7 +493,7 @@ impl PlatformNameRules for OhosNameRules {
     }
 
     fn global_alias(&self, global_name: &str) -> Option<&'static str> {
-        (global_name == OHOS_CONTEXT_GLOBAL).then_some("UIAbilityContext")
+        (global_name == OhosSymbols::CONTEXT_GLOBAL).then_some("UIAbilityContext")
     }
 
     fn this_prop_receiver_alias(&self, prop_leaf: &str) -> Option<&'static str> {
@@ -585,7 +585,7 @@ impl PlatformNameRules for OhosNameRules {
     }
 
     fn global_source_wildcard_depth(&self, global_name: &str) -> u8 {
-        if global_name == OHOS_WANT_GLOBAL {
+        if global_name == OhosSymbols::WANT_GLOBAL {
             2
         } else {
             0
@@ -617,7 +617,8 @@ impl PlatformNameRules for OhosNameRules {
 
 /// Cold-path OpenHarmony + RNOH `TurboModule` host [`PlatformNameRules`]
 /// extending [`OhosNameRules`] with `this.ctx` (`RNOHTurboModuleContext`) and
-/// `uiAbilityContext` / `abilityContext` receiver aliases (`ADR-27`, `#125`).
+/// `uiAbilityContext` / `abilityContext` receiver aliases for cross-VM host/guest
+/// bridge taint composition (`#125`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OhosBridgeHostNameRules;
 

@@ -33,7 +33,7 @@ use crate::folds::*;
 // use was consumed, and a USED resumption value binds as
 // `const t = yield v`.
 //
-// SOUNDNESS / HONESTY (design §8 R4 budget): the fold is per-function
+// SOUNDNESS / HONESTY (R4 budget): the fold is per-function
 // all-or-nothing gated on the ENTRY site — a generator whose entry
 // dispatch does not match the vendor shape keeps ALL of its machinery
 // as documented fallbacks (today's behavior). With the entry folded,

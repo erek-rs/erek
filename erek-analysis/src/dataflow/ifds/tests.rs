@@ -680,8 +680,8 @@ fn phi_merge_propagates_taint() {
     assert!(result.is_reached(sink_call, &Fact::V(phi)));
 }
 
-/// Two identical solver runs produce identical path-edge sequences
-/// (`design/decisions.md` N20 determinism).
+/// Two identical solver runs produce identical path-edge sequences (`N20`
+/// determinism).
 #[test]
 fn solver_is_deterministic() {
     let build = || {
@@ -745,10 +745,16 @@ fn lazy_path_edges_and_raw_accessors_agree() {
     let materialized = result.path_edges();
     assert!(result.path_edges.get().is_some());
     assert_eq!(materialized.len(), raw.len());
-    for (&(src, target_node, dst), edge) in raw.iter().zip(materialized.iter()) {
-        assert_eq!(result.fact_by_id(src), Some(&edge.source_fact));
-        assert_eq!(target_node, edge.target_node);
-        assert_eq!(result.fact_by_id(dst), Some(&edge.target_fact));
+    for (raw_edge, edge) in raw.iter().zip(materialized.iter()) {
+        assert_eq!(
+            result.fact_by_id(raw_edge.source_fact_id),
+            Some(&edge.source_fact)
+        );
+        assert_eq!(raw_edge.target_node, edge.target_node);
+        assert_eq!(
+            result.fact_by_id(raw_edge.target_fact_id),
+            Some(&edge.target_fact)
+        );
     }
 
     let init_clone = result.clone();
@@ -1558,7 +1564,7 @@ fn flow_sink_pass_through_is_zero_clone() {
     assert_eq!(
         res.raw_path_edges()
             .iter()
-            .filter(|&&(_, n, _)| n == ret_iid)
+            .filter(|e| e.target_node == ret_iid)
             .count(),
         2
     );
@@ -1651,7 +1657,11 @@ fn lazy_supergraph_shared_block_func_and_compact_csr_queries() {
     let eidxs = res_shared_bf.edge_indices_at(ret_iid);
     assert_eq!(eidxs.len(), 3); // Zero, V(secret), V(copied)
     for &ei in eidxs {
-        let (src_f, tgt_node, dst_f) = res_shared_bf.edge_at(ei).expect("valid edge_idx");
+        let super::PathEdgeRef {
+            source_fact: src_f,
+            target_node: tgt_node,
+            target_fact: dst_f,
+        } = res_shared_bf.edge_at(ei).expect("valid edge_idx");
         assert_eq!(tgt_node, ret_iid);
         assert_eq!(*src_f, Fact::Zero);
         assert!(matches!(dst_f, Fact::Zero | Fact::V(_)));
@@ -2266,6 +2276,7 @@ fn can_unbalanced_exit_return_filters_dead_exits_before_caller_fanout() {
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
     let unfilt_checks = AtomicUsize::new(0);
     let res_unfiltered = IfdsSolver::new(
@@ -2276,7 +2287,7 @@ fn can_unbalanced_exit_return_filters_dead_exits_before_caller_fanout() {
             allow_checks: &unfilt_checks,
         },
         &cg,
-        cfg,
+        cfg.clone(),
     )
     .solve();
 
@@ -2289,7 +2300,7 @@ fn can_unbalanced_exit_return_filters_dead_exits_before_caller_fanout() {
             allow_checks: &filt_checks,
         },
         &cg,
-        cfg,
+        cfg.clone(),
     )
     .solve();
 
@@ -2394,4 +2405,40 @@ fn switch_multiway_and_require_module_interprocedural_ifds_propagation() {
     assert!(res.is_reached(sink_call, &Fact::V(req_val)));
     assert!(res.is_reached(sink_call, &Fact::V(merged)));
     assert!(!res.is_reached(case2_br, &Fact::V(clean_val)));
+}
+
+#[test]
+fn try_raw_path_edges_checks_try_reserve_and_keeps_oncelock_lazy() {
+    let mut m = mk_module();
+    let f = add_func(&mut m);
+    let b = entry_of(&m, f);
+    let s = load_string(&mut m, b, "secret");
+    let ret = emit_void(&mut m, b, Op::Return { value: Some(s) });
+
+    let cg = MapCallGraph::default();
+    let mut res = solve_micro(&m, &cg, vec![(f, Fact::Zero)]);
+    assert!(res.ordered_edges.get().is_none(), "must remain lazy");
+
+    let real_total = res.total_path_edges;
+    res.total_path_edges = isize::MAX as usize;
+    let err = res
+        .try_raw_path_edges()
+        .expect_err("oversized total_path_edges must fail try_reserve");
+    assert!(
+        matches!(
+            err,
+            crate::ExecutionError::ResourceLimit { stage: "ifds", .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        res.ordered_edges.get().is_none(),
+        "OnceLock must remain uninitialized after failed try_reserve"
+    );
+
+    res.total_path_edges = real_total;
+    let edges = res.try_raw_path_edges().expect("normal materialization");
+    assert_eq!(edges.len(), real_total);
+    assert!(edges.iter().any(|e| e.target_node == ret));
+    assert!(res.ordered_edges.get().is_some());
 }

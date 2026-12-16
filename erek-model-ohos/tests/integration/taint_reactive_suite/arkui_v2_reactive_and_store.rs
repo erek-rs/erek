@@ -3662,11 +3662,14 @@ fn sibling_component_v2_same_name_params_isolate_per_class_one_way_without_view_
         let pta_cfg = PtaConfig {
             harness_func: Some(hfid),
             reactive_model: Some(reactive),
-            canary_policy: OHOS_CHANNEL_CANARY_POLICY,
+            canary_policy: OhosChannels::CANARY_POLICY,
             ..PtaConfig::default()
         };
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&aug, &links, &base_cg, &pta_cfg, None).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&aug, &links, &base_cg, &pta_cfg, None).into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&aug, tables, stats));
         let reg = SummaryRegistry::with_builtins_and_platform(Some(ohos_platform_model()));
         let prob = TaintProblem::new_with_harness(&aug, links, &cg, oracle, &reg, &cfg, Some(hfid));
@@ -3741,9 +3744,7 @@ fn app_storage_v1_and_v2_domains_are_disjoint_including_dynamic_writes_and_compo
 {
     use erek_analysis::bridge::AnalysisPlatform;
     use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
-    use erek_model_ohos::{
-        OHOS_APP_STORAGE_CHANNEL, OHOS_APP_STORAGE_V2_CHANNEL, OHOS_LOCAL_STORAGE_CHANNEL,
-    };
+    use erek_model_ohos::OhosChannels;
     use erek_taint::platform::CompositePlatform;
 
     #[derive(Clone, Copy, Debug)]
@@ -3969,13 +3970,13 @@ fn app_storage_v1_and_v2_domains_are_disjoint_including_dynamic_writes_and_compo
     assert_eq!(
         comp_host_first
             .channel_registry()
-            .lookup(OHOS_APP_STORAGE_CHANNEL),
+            .lookup(OhosChannels::APP_STORAGE),
         Some(ChannelDomain::DOMAIN_0)
     );
     assert_eq!(
         comp_host_first
             .channel_registry()
-            .lookup(OHOS_LOCAL_STORAGE_CHANNEL),
+            .lookup(OhosChannels::LOCAL_STORAGE),
         Some(ChannelDomain::DOMAIN_1)
     );
     assert_eq!(
@@ -3989,7 +3990,7 @@ fn app_storage_v1_and_v2_domains_are_disjoint_including_dynamic_writes_and_compo
     assert_eq!(
         comp_host_first
             .channel_registry()
-            .lookup(OHOS_APP_STORAGE_V2_CHANNEL),
+            .lookup(OhosChannels::APP_STORAGE_V2),
         None
     );
     let rep_host_first = run_taint(&m, &make_cfg(Some(std::sync::Arc::new(comp_host_first))));
@@ -4007,15 +4008,15 @@ fn app_storage_v1_and_v2_domains_are_disjoint_including_dynamic_writes_and_compo
     ]);
     assert_eq!(comp.channel_registry().len(), 4);
     assert_eq!(
-        comp.channel_registry().lookup(OHOS_APP_STORAGE_CHANNEL),
+        comp.channel_registry().lookup(OhosChannels::APP_STORAGE),
         Some(ChannelDomain::DOMAIN_2)
     );
     assert_eq!(
-        comp.channel_registry().lookup(OHOS_LOCAL_STORAGE_CHANNEL),
+        comp.channel_registry().lookup(OhosChannels::LOCAL_STORAGE),
         Some(ChannelDomain::DOMAIN_3)
     );
     assert_eq!(
-        comp.channel_registry().lookup(OHOS_APP_STORAGE_V2_CHANNEL),
+        comp.channel_registry().lookup(OhosChannels::APP_STORAGE_V2),
         None
     );
     let rep_comp = run_taint(&m, &make_cfg(Some(std::sync::Arc::new(comp))));

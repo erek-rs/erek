@@ -535,7 +535,7 @@ fn branching_func_main_0_constants_and_static_helper_dyn_read_do_not_taint_escap
     );
 
     let base = ohos_cg_with_links(&m, &links);
-    let (_cg, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), None).into_parts();
     assert!(!stats.capped);
 
@@ -701,7 +701,7 @@ fn root_sliced_pta_activates_only_matching_key_and_dyn_storage_writers() {
 
     let links = ohos_links(&m);
     let base = ohos_cg_with_links(&m, &links);
-    let (_cg, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[reader_a]))
             .into_parts();
     assert!(!stats.capped);

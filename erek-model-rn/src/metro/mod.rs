@@ -1,17 +1,32 @@
-//! Metro bundler `__d` / `_$$_REQUIRE` / `__r` module graph recovery (`ADR-26` §3, `#110`).
+//! Metro bundler `__d` / `_$$_REQUIRE` / `__r` module graph recovery.
 //!
-//! Production React Native `.hbc` bundles compiled by Metro wrap CommonJS modules
-//! inside top-level `__d(factory, moduleId, dependencyMap?, verboseName?)` calls
-//! in the global entry function and link modules via `_$$_REQUIRE(_dependencyMap[k])`,
-//! `_$$_IMPORT_DEFAULT(_dependencyMap[k])`, `_$$_IMPORT_ALL(_dependencyMap[k])`,
-//! or global `__r(moduleId)` calls.
+//! Production React Native `.hbc` and JS bundles compiled by Metro wrap CommonJS
+//! modules inside top-level `__d(factory, moduleId, dependencyMap?, verboseName?)`
+//! calls in the global initializer (`global` / `func_main_0` /
+//! [`FuncRole::ModuleInit`]). Each factory closure receives up to seven formal
+//! arguments after [`erek_ir::frame::FrameSlots::formal_offset`]:
+//! `(global, _$$_REQUIRE, _$$_IMPORT_DEFAULT, _$$_IMPORT_ALL, module, exports, _dependencyMap)`,
+//! and resolves intra-bundle dependencies via `_$$_REQUIRE(_dependencyMap[slot])`,
+//! `_$$_IMPORT_DEFAULT(_dependencyMap[slot])`, `_$$_IMPORT_ALL(_dependencyMap[slot])`,
+//! 1-argument Babel interop helpers (`_interopRequireDefault`,
+//! `_interopRequireWildcard`, `importDefault`, `importAll`), or global
+//! `__r(moduleId)` calls.
 //!
-//! [`recover_metro_modules`] recovers per-module [`ModuleRecordKind::Metro`]
-//! records backed by dedicated [`ClassRole::ModuleRecord`] carrier classes (preserving
-//! all [`erek_ir::verify_module`] class/method ownership invariants) and rewrites
-//! resolved Metro require/import calls into canonical [`Op::RequireModule`]
-//! instructions so `erek_analysis::module_link::ModuleLinkTable` and `erek-taint`
-//! link cross-module flows out of the box.
+//! [`recover_metro_modules`] performs three idempotent, non-recursive passes:
+//! 1. **Registration & `dependencyMap` Extraction**: Scans candidate module
+//!    initializers for `__d` calls, resolving both pooled constant-array literals
+//!    and imperative `AllocArray` + `StorePropIdx` / `StorePropDyn` element writes.
+//! 2. **Closure-Subtree Re-homing**: Walks `DefineFunc`, `DefineClass`,
+//!    `AllocObject` / `AllocArray` literal `MethodRef`s, `AllocClosure`, and
+//!    `DefineMethod` edges via an explicit workstack to move each factory and its
+//!    nested functions onto a dedicated [`ClassRole::ModuleRecord`] carrier class
+//!    with a [`ModuleRecordKind::Metro`] entry in [`Module::module_records`],
+//!    preserving [`erek_ir::verify_module`] class/method ownership invariants.
+//! 3. **Lexical/Capture-Aware `RequireModule` Rewriting**: Tracks Metro factory
+//!    parameter roles across `Mov`, `Phi` environment-chain meets, `NewLexEnv` /
+//!    `GetEnv` / `PutLexVar` / `GetLexVar`, and `DefineFunc` named `Capture`s to
+//!    rewrite resolved Metro require/import calls into canonical
+//!    [`Op::RequireModule`] instructions and fold redundant interop wrappers.
 
 mod rewrite;
 

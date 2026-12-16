@@ -1,4 +1,5 @@
-//! Generic cross-VM module/event bridge protocol and [`AnalysisPlatform`] seam (`ADR-27`).
+//! Engine-neutral cross-VM module/event bridge protocol and coarse-phase
+//! [`AnalysisPlatform`] adapter seam.
 //!
 //! Provides a 100% framework-neutral IR protocol connecting any host VM module
 //! set (exporting native/host bridge modules and emitting/listening on cross-VM
@@ -209,7 +210,7 @@ pub struct BridgeLinkReport {
 
 /// Composable platform analysis adapter supplying module-specifier policies,
 /// lifecycle entry planning, reactive models, PTA canary thresholds, and
-/// cross-VM [`BridgeSurface`] extraction (`ADR-27`).
+/// cross-VM [`BridgeSurface`] extraction across single-VM and hybrid bundles.
 ///
 /// Called at coarse phase boundaries only — never inside hot IFDS or PTA inner loops.
 pub trait AnalysisPlatform: std::fmt::Debug + Send + Sync {
@@ -1778,7 +1779,11 @@ mod tests {
         // resolution through the trampoline AND event payload flow into `onReadyCb`!
         let links = ModuleLinkTable::build(&merged);
         let base_cg = CallGraph::build_with_links(&merged, &links);
-        let (cg, tables, stats) = analyze(
+        let crate::dataflow::pta::PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze(
             &merged,
             &base_cg,
             &PtaConfig {

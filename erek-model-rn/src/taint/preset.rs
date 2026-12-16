@@ -1,14 +1,21 @@
-//! Curated React Native, Metro, TurboModule/NativeModules, WebView, and Expo
-//! taint rule pack and `RN001`–`RN008` rule catalog (`ADR-26` §3, `#110`).
+//! Curated React Native, Metro, `TurboModuleRegistry` / `NativeModules`,
+//! `WebView`, and Expo taint rule pack ([`rn_preset`]) and `RN001`–`RN008` rule
+//! catalog ([`RN_RULES`]).
+//!
+//! Combines [`RnSymbols`] synthetic lifecycle globals (`GlobalLoad`), React Native
+//! & Expo `Promise`/sync return sources (`CallReturn`), positional callback
+//! parameter sources (`SourceSpec::CallbackParam` for `Geolocation` and `Linking`
+//! listeners), network/XSS/intent/storage/bridge sinks ([`rn_sinks`]), and
+//! declarative [`SummaryRule`]s ([`rn_summaries`]).
 
 use std::sync::{Arc, OnceLock};
 
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig};
 use erek_taint::platform::TaintPlatformModel;
-use erek_taint::summary::{Endpoint, Summary};
+use erek_taint::summary::{Endpoint, Summary, SummaryRule};
 
 use super::RnPlatformModel;
-use crate::lifecycle::{RN_BRIDGE_PAYLOAD_GLOBAL, RN_DEEP_LINK_GLOBAL, RN_INITIAL_PROPS_GLOBAL};
+use crate::lifecycle::RnSymbols;
 
 /// Semantic version of the built-in React Native taint rule pack.
 pub const RN_PRESET_VERSION: &str = "1.0.0";
@@ -105,15 +112,13 @@ pub fn apply_rn_preset(config: &mut TaintConfig) {
             config.sinks.push(snk);
         }
     }
-    for (name, arity, summary) in rn_summaries() {
+    for rule in rn_summaries() {
         if !config
             .extra_summaries
             .iter()
-            .any(|(n, a, _)| n == name && *a == arity)
+            .any(|existing| existing.name == rule.name && existing.arity == rule.arity)
         {
-            config
-                .extra_summaries
-                .push((name.to_owned(), arity, summary));
+            config.extra_summaries.push(rule);
         }
     }
 }
@@ -122,9 +127,9 @@ pub fn apply_rn_preset(config: &mut TaintConfig) {
 #[must_use]
 pub fn rn_sources() -> Vec<SourceSpec> {
     let global_sources = [
-        RN_INITIAL_PROPS_GLOBAL,
-        RN_DEEP_LINK_GLOBAL,
-        RN_BRIDGE_PAYLOAD_GLOBAL,
+        RnSymbols::INITIAL_PROPS_GLOBAL,
+        RnSymbols::DEEP_LINK_GLOBAL,
+        RnSymbols::BRIDGE_PAYLOAD_GLOBAL,
     ];
     let call_sources = [
         // Deep links & inbound URLs
@@ -219,187 +224,165 @@ pub fn rn_sinks() -> Vec<SinkSpec> {
         .collect()
 }
 
-/// React Native framework callback-spawning and URI/JSON propagation summaries.
+/// React Native framework callback-spawning and URI/JSON propagation [`SummaryRule`]s
+/// keyed by canonical callable name and [`erek_taint::summary::ArityMatch`].
 #[must_use]
-pub fn rn_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
+pub fn rn_summaries() -> Vec<SummaryRule> {
     use Endpoint::{Param, Return};
     vec![
-        (
+        SummaryRule::any(
             "AppRegistry.registerComponent",
-            None,
             Summary::new("React Native AppRegistry root component provider").spawn_callback(1),
         ),
-        (
+        SummaryRule::any(
             "AppRegistry.registerRunnable",
-            None,
             Summary::new("React Native AppRegistry runnable registration").spawn_callback(1),
         ),
-        (
+        SummaryRule::any(
             "DeviceEventEmitter.addListener",
-            None,
             Summary::new("React Native DeviceEventEmitter subscription")
                 .spawn_callback(1)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "NativeEventEmitter.addListener",
-            None,
             Summary::new("React Native NativeEventEmitter subscription")
                 .spawn_callback(1)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "Linking.addEventListener",
-            None,
             Summary::new("React Native Linking URL event listener")
                 .spawn_callback(1)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "expo-linking.addEventListener",
-            None,
             Summary::new("Expo Linking URL event listener")
                 .spawn_callback(1)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "Geolocation.getCurrentPosition",
-            None,
             Summary::new("React Native Geolocation.getCurrentPosition callback")
                 .spawn_callback(0)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "Geolocation.watchPosition",
-            None,
             Summary::new("React Native Geolocation.watchPosition callback")
                 .spawn_callback(0)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "@react-native-community/geolocation.getCurrentPosition",
-            None,
             Summary::new("RN Community Geolocation.getCurrentPosition callback")
                 .spawn_callback(0)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "@react-native-community/geolocation.watchPosition",
-            None,
             Summary::new("RN Community Geolocation.watchPosition callback")
                 .spawn_callback(0)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "navigator.geolocation.getCurrentPosition",
-            None,
             Summary::new("W3C/RN navigator.geolocation.getCurrentPosition callback")
                 .spawn_callback(0)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "navigator.geolocation.watchPosition",
-            None,
             Summary::new("W3C/RN navigator.geolocation.watchPosition callback")
                 .spawn_callback(0)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "AppState.addEventListener",
-            None,
             Summary::new("React Native AppState event listener")
                 .spawn_callback(1)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "WebView",
-            None,
             Summary::new("React Native WebView props callback")
                 .spawn_callback(u16::MAX)
                 .gap_prop_callback(0, "onMessage"),
         ),
-        (
+        SummaryRule::any(
             "React.createElement",
-            None,
             Summary::new("React.createElement component & WebView prop callback")
                 .spawn_callback(0)
                 .gap_prop_callback(1, "onMessage"),
         ),
-        (
+        SummaryRule::any(
             "jsx",
-            None,
             Summary::new("React JSX runtime element & WebView prop callback")
                 .spawn_callback(0)
                 .gap_prop_callback(1, "onMessage"),
         ),
-        (
+        SummaryRule::any(
             "jsxs",
-            None,
             Summary::new("React JSX runtime static children element & WebView prop callback")
                 .spawn_callback(0)
                 .gap_prop_callback(1, "onMessage"),
         ),
-        (
+        SummaryRule::any(
             "jsxDEV",
-            None,
             Summary::new("React JSX dev runtime element & WebView prop callback")
                 .spawn_callback(0)
                 .gap_prop_callback(1, "onMessage"),
         ),
-        (
+        SummaryRule::exact(
             "encodeURIComponent",
-            Some(1),
+            1,
             Summary::new("URI component encoding preserves taint").flow(Param(0), Return),
         ),
-        (
+        SummaryRule::exact(
             "decodeURIComponent",
-            Some(1),
+            1,
             Summary::new("URI component decoding preserves taint").flow(Param(0), Return),
         ),
-        (
+        SummaryRule::exact(
             "encodeURI",
-            Some(1),
+            1,
             Summary::new("URI encoding preserves taint").flow(Param(0), Return),
         ),
-        (
+        SummaryRule::exact(
             "decodeURI",
-            Some(1),
+            1,
             Summary::new("URI decoding preserves taint").flow(Param(0), Return),
         ),
-        (
+        SummaryRule::exact(
             "JSON.parse",
-            Some(1),
+            1,
             Summary::new("JSON.parse string taint -> parsed object graph")
                 .flow(Param(0), Return)
                 .exclusive(),
         ),
-        (
+        SummaryRule::any(
             "JSON.stringify",
-            None,
             Summary::new("JSON.stringify value taint -> JSON string")
                 .flow(Param(0), Return)
                 .exclusive()
                 .with_returns_primitive()
                 .with_json_stringify_like(),
         ),
-        (
+        SummaryRule::any(
             "Systrace.beginEvent",
-            None,
             Summary::new("React Native Systrace telemetry; void").exclusive(),
         ),
-        (
+        SummaryRule::any(
             "Systrace.endEvent",
-            None,
             Summary::new("React Native Systrace telemetry; void").exclusive(),
         ),
-        (
+        SummaryRule::any(
             "LogBox.ignoreLogs",
-            None,
             Summary::new("React Native LogBox configuration; void").exclusive(),
         ),
-        (
+        SummaryRule::any(
             "LogBox.ignoreAllLogs",
-            None,
             Summary::new("React Native LogBox configuration; void").exclusive(),
         ),
     ]

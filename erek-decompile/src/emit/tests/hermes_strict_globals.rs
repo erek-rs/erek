@@ -3,6 +3,7 @@
 //! `FrameAbi::HERMES_DEFAULT` strict `Op::StoreGlobal` hoisting suppression.
 
 use super::*;
+use crate::recover::recover_func;
 use erek_ir::function::Edge;
 use erek_ir::{EdgeKind, FrameAbi, Modifiers};
 

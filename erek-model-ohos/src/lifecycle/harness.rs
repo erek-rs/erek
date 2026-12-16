@@ -13,10 +13,7 @@ use erek_ir::{FuncId, Module};
 
 use crate::ohmurl::OhmUrl;
 
-use super::{
-    OHOS_COND_GLOBAL, OHOS_CONTEXT_GLOBAL, OHOS_HARNESS_FUNC, OHOS_WANT_GLOBAL, OhosComponentKind,
-    discover_components, func_calls_observe,
-};
+use super::{OhosComponentKind, OhosSymbols, discover_components, func_calls_observe};
 
 /// Creation-phase callbacks on `UIAbility` / `Ability` / `AbilityStage`
 /// instances, paired with `(first_is_want, arity)`.
@@ -28,7 +25,7 @@ const ABILITY_CREATE: &[(&str, bool, usize)] = &[
 ];
 
 /// Steady-state re-entrant callbacks dispatched inside `while (*)` on
-/// `UIAbility` / `Ability` / `AbilityStage` instances (`D3`, `#94`).
+/// `UIAbility` / `Ability` / `AbilityStage` instances (`#94`).
 const ABILITY_STEADY: &[(&str, bool, usize)] = &[
     ("onForeground", false, 0),
     ("onNewWant", true, 2),
@@ -46,7 +43,7 @@ const ABILITY_TEARDOWN: &[(&str, bool, usize)] =
 const EXTENSION_CREATE: &[(&str, bool, usize)] = &[("onCreate", true, 1)];
 
 /// Steady-state re-entrant callbacks dispatched inside `while (*)` on
-/// `*ExtensionAbility` instances (`D3`, `#94`).
+/// `*ExtensionAbility` instances (`#94`).
 const EXTENSION_STEADY: &[(&str, bool, usize)] = &[
     ("onRequest", true, 2),
     ("onConnect", true, 1),
@@ -75,7 +72,7 @@ const EXTENSION_TEARDOWN: &[(&str, bool, usize)] = &[("onDestroy", false, 0)];
 const ARKUI_CREATE: &[&str] = &["__initializeStruct", "aboutToAppear"];
 
 /// Steady-state render/page hooks dispatched inside `while (*)` on ArkUI
-/// `ViewPU` / `View` / `ViewV2` instances (`D3`, `#94`).
+/// `ViewPU` / `View` / `ViewV2` instances (`#94`).
 const ARKUI_STEADY: &[&str] = &[
     "onPageShow",
     "initialRender",
@@ -248,7 +245,7 @@ fn has_static_monitor_annotation(module: &Module, mfid: FuncId) -> bool {
 
 /// Plan OpenHarmony component discovery and module-initializer ordering over
 /// `module` and a prebuilt [`ModuleLinkTable`] without cloning `module` or
-/// rebuilding `links` (`ADR-26` §3, `#71`).
+/// rebuilding `links` (`#71`).
 #[must_use]
 pub fn plan_ohos_entry_model(
     module: &Module,
@@ -267,7 +264,7 @@ pub fn plan_ohos_entry_model(
     let (shared_preamble, mut pre_intern_syms) = if has_ability {
         (
             vec![
-                SharedPreambleInit::GlobalLoad(OHOS_WANT_GLOBAL),
+                SharedPreambleInit::GlobalLoad(OhosSymbols::WANT_GLOBAL),
                 SharedPreambleInit::EmptyObject,
             ],
             vec!["context"],
@@ -391,7 +388,7 @@ pub fn plan_ohos_entry_model(
                     ctor_args: build_ctor_args_for_component(module, comp.ctor, Vec::new()),
                     context_prop: Some(ContextPropSpec {
                         prop_name: "context",
-                        global_marker: OHOS_CONTEXT_GLOBAL,
+                        global_marker: OhosSymbols::CONTEXT_GLOBAL,
                     }),
                     creation_calls,
                     steady_calls,
@@ -456,7 +453,7 @@ pub fn plan_ohos_entry_model(
                     ctor_args: build_ctor_args_for_component(module, comp.ctor, Vec::new()),
                     context_prop: Some(ContextPropSpec {
                         prop_name: "context",
-                        global_marker: OHOS_CONTEXT_GLOBAL,
+                        global_marker: OhosSymbols::CONTEXT_GLOBAL,
                     }),
                     creation_calls,
                     steady_calls,
@@ -542,8 +539,8 @@ pub fn plan_ohos_entry_model(
 
     EntryPlan {
         config: LifecycleHarnessConfig {
-            harness_func_name: OHOS_HARNESS_FUNC,
-            cond_global: OHOS_COND_GLOBAL,
+            harness_func_name: OhosSymbols::HARNESS_FUNC,
+            cond_global: OhosSymbols::COND_GLOBAL,
         },
         init_funcs,
         shared_preamble,
@@ -555,7 +552,7 @@ pub fn plan_ohos_entry_model(
 
 /// Plan and append the OpenHarmony lifecycle harness onto `module` in-place
 /// when `module` contains either multiple `func_main_0` initializers or at
-/// least one discovered OpenHarmony / ArkUI component (`ADR-26` §3).
+/// least one discovered OpenHarmony / ArkUI component.
 pub fn synthesize_ohos_harness(
     module: &mut Module,
     links: &ModuleLinkTable,

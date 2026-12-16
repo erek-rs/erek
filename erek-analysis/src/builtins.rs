@@ -1,5 +1,5 @@
-//! Canonical ECMA-262 built-in constructor, prototype family, callback-gap,
-//! primitive-return, and telemetry classification tables (`ADR-26` §3).
+//! Canonical engine-neutral ECMA-262 built-in constructor, prototype family,
+//! callback-gap, primitive-return, and telemetry classification tables.
 //!
 //! Centralizes standard ECMAScript runtime facts in `erek-analysis` so Rung-2
 //! PTA, closed-dispatch sealing, and downstream taint/model crates share a

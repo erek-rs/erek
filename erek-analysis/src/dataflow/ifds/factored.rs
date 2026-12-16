@@ -8,9 +8,10 @@ use erek_ir::{FuncId, InstId};
 use hashbrown::HashTable;
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
+use crate::execution::ExecutionError;
 
-use super::ZERO_ANCHOR_ID;
 use super::solver::{DetHashMap, DetHashSet};
+use super::{RawPathEdge, ZERO_ANCHOR_ID};
 
 const NO_DELTA_SLOT: u32 = u32::MAX;
 const REACHED_UNC_BIT: u32 = 0x8000_0000;
@@ -178,24 +179,38 @@ impl FuncAnchorTable {
     }
 
     #[inline]
-    pub(super) fn intern(&mut self, func: Option<FuncId>, fact_id: u32) -> u32 {
+    pub(super) fn try_intern(
+        &mut self,
+        func: Option<FuncId>,
+        fact_id: u32,
+    ) -> Result<u32, ExecutionError> {
         if fact_id == self.zero_id {
-            return ZERO_ANCHOR_ID;
+            return Ok(ZERO_ANCHOR_ID);
         }
         let slot = self.slot_of(func);
         if let Some(&aid) = self.fact_to_local[slot].get(&fact_id) {
-            return aid;
+            return Ok(aid);
         }
         let vec = &mut self.local_to_fact[slot];
         if vec.is_empty() {
             vec.push(self.zero_id);
         }
-        let Ok(local_aid) = u32::try_from(vec.len()) else {
-            panic!("FuncAnchorTable local AnchorId overflow");
-        };
+        let local_aid = u32::try_from(vec.len())
+            .ok()
+            .filter(|&aid| aid < u32::MAX)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("FuncAnchorTable local AnchorId overflow ({})", vec.len()),
+            })?;
         vec.push(fact_id);
         self.fact_to_local[slot].insert(fact_id, local_aid);
-        local_aid
+        Ok(local_aid)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn intern(&mut self, func: Option<FuncId>, fact_id: u32) -> u32 {
+        self.try_intern(func, fact_id).unwrap()
     }
 
     #[inline]
@@ -223,6 +238,12 @@ impl FuncAnchorTable {
         let len = self.local_to_fact[slot].len();
         if len == 0 { 1 } else { len }
     }
+}
+
+pub(super) struct SettledFactoredGraph {
+    pub(super) node_facts: Vec<(InstId, u32)>,
+    pub(super) node_anchors: Vec<HybridBitSet>,
+    pub(super) total_path_edges: usize,
 }
 
 /// Factored intraprocedural `(InstId, u32)` graph with `64`-bit word `HybridBitSet`
@@ -331,19 +352,29 @@ impl FactoredGraph {
             .map(VId)
     }
 
-    pub(super) fn intern_vid(&mut self, inst: InstId, fact: u32) -> VId {
+    pub(super) fn try_intern_vid(
+        &mut self,
+        inst: InstId,
+        fact: u32,
+    ) -> Result<VId, ExecutionError> {
         let hash = hash_inst_fact(inst, fact);
         let nodes = &self.v_nodes;
         if let Some(&idx) = self
             .v_table
             .find(hash, |&idx| nodes[idx as usize] == (inst, fact))
         {
-            return VId(idx);
+            return Ok(VId(idx));
         }
-        assert!(self.v_nodes.len() < 0x8000_0000, "VId arena overflow");
-        let Ok(id) = u32::try_from(self.v_nodes.len()) else {
-            unreachable!();
-        };
+        if self.v_nodes.len() >= 0x8000_0000 {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("FactoredGraph VId arena overflow ({})", self.v_nodes.len()),
+            });
+        }
+        let id = u32::try_from(self.v_nodes.len()).map_err(|_| ExecutionError::ResourceLimit {
+            stage: "ifds",
+            detail: format!("FactoredGraph VId arena overflow ({})", self.v_nodes.len()),
+        })?;
         self.v_nodes.push((inst, fact));
         self.v_anchors.push(HybridBitSet::new());
         self.v_delta_slot.push(NO_DELTA_SLOT);
@@ -353,7 +384,12 @@ impl FactoredGraph {
             let (ei, ef) = nodes[existing as usize];
             hash_inst_fact(ei, ef)
         });
-        VId(id)
+        Ok(VId(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn intern_vid(&mut self, inst: InstId, fact: u32) -> VId {
+        self.try_intern_vid(inst, fact).unwrap()
     }
 
     #[inline]
@@ -369,19 +405,36 @@ impl FactoredGraph {
             .map(UncVId)
     }
 
-    pub(super) fn intern_unc_vid(&mut self, call_site: InstId, unc_fact: u32) -> UncVId {
+    pub(super) fn try_intern_unc_vid(
+        &mut self,
+        call_site: InstId,
+        unc_fact: u32,
+    ) -> Result<UncVId, ExecutionError> {
         let hash = hash_inst_fact(call_site, unc_fact);
         let nodes = &self.unc_nodes;
         if let Some(&idx) = self
             .unc_table
             .find(hash, |&idx| nodes[idx as usize] == (call_site, unc_fact))
         {
-            return UncVId(idx);
+            return Ok(UncVId(idx));
         }
-        assert!(self.unc_nodes.len() < 0x8000_0000, "UncVId arena overflow");
-        let Ok(id) = u32::try_from(self.unc_nodes.len()) else {
-            unreachable!();
-        };
+        if self.unc_nodes.len() >= 0x8000_0000 {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "FactoredGraph UncVId arena overflow ({})",
+                    self.unc_nodes.len()
+                ),
+            });
+        }
+        let id =
+            u32::try_from(self.unc_nodes.len()).map_err(|_| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "FactoredGraph UncVId arena overflow ({})",
+                    self.unc_nodes.len()
+                ),
+            })?;
         self.unc_nodes.push((call_site, unc_fact));
         self.unc_anchors.push(HybridBitSet::new());
         let nodes = &self.unc_nodes;
@@ -389,32 +442,47 @@ impl FactoredGraph {
             let (ei, ef) = nodes[existing as usize];
             hash_inst_fact(ei, ef)
         });
-        UncVId(id)
+        Ok(UncVId(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn intern_unc_vid(&mut self, call_site: InstId, unc_fact: u32) -> UncVId {
+        self.try_intern_unc_vid(call_site, unc_fact).unwrap()
     }
 
     #[inline]
-    fn delta_mut(&mut self, vid_idx: usize) -> &mut HybridBitSet {
+    fn try_delta_mut(&mut self, vid_idx: usize) -> Result<&mut HybridBitSet, ExecutionError> {
         let cur = self.v_delta_slot[vid_idx];
         if cur != NO_DELTA_SLOT {
-            return &mut self.delta_slab[cur as usize];
+            return Ok(&mut self.delta_slab[cur as usize]);
         }
         let slot = match self.free_delta_slots.pop() {
             Some(s) => s,
             None => {
-                let Ok(s) = u32::try_from(self.delta_slab.len()) else {
-                    panic!("FactoredGraph delta_slab overflow");
-                };
-                assert_ne!(s, NO_DELTA_SLOT, "FactoredGraph delta_slab overflow");
+                let s = u32::try_from(self.delta_slab.len())
+                    .ok()
+                    .filter(|&s| s != NO_DELTA_SLOT)
+                    .ok_or_else(|| ExecutionError::ResourceLimit {
+                        stage: "ifds",
+                        detail: format!(
+                            "FactoredGraph delta_slab overflow ({})",
+                            self.delta_slab.len()
+                        ),
+                    })?;
                 self.delta_slab.push(HybridBitSet::new());
                 s
             }
         };
         self.v_delta_slot[vid_idx] = slot;
-        &mut self.delta_slab[slot as usize]
+        Ok(&mut self.delta_slab[slot as usize])
     }
 
     #[inline]
-    fn store_new_delta(&mut self, vid_idx: usize, delta: HybridBitSet) {
+    fn try_store_new_delta(
+        &mut self,
+        vid_idx: usize,
+        delta: HybridBitSet,
+    ) -> Result<(), ExecutionError> {
         debug_assert_eq!(self.v_delta_slot[vid_idx], NO_DELTA_SLOT);
         debug_assert!(!delta.is_empty());
         let slot = match self.free_delta_slots.pop() {
@@ -423,15 +491,22 @@ impl FactoredGraph {
                 s
             }
             None => {
-                let Ok(s) = u32::try_from(self.delta_slab.len()) else {
-                    panic!("FactoredGraph delta_slab overflow");
-                };
-                assert_ne!(s, NO_DELTA_SLOT, "FactoredGraph delta_slab overflow");
+                let s = u32::try_from(self.delta_slab.len())
+                    .ok()
+                    .filter(|&s| s != NO_DELTA_SLOT)
+                    .ok_or_else(|| ExecutionError::ResourceLimit {
+                        stage: "ifds",
+                        detail: format!(
+                            "FactoredGraph delta_slab overflow ({})",
+                            self.delta_slab.len()
+                        ),
+                    })?;
                 self.delta_slab.push(delta);
                 s
             }
         };
         self.v_delta_slot[vid_idx] = slot;
+        Ok(())
     }
 
     #[inline]
@@ -457,25 +532,39 @@ impl FactoredGraph {
     }
 
     /// Seed a single normal-arrival anchor `anchor` onto `(inst, fact)`.
-    pub(super) fn seed_normal(&mut self, anchor: u32, inst: InstId, fact: u32) -> bool {
-        let vid = self.intern_vid(inst, fact);
-        self.seed_vid_anchor(vid, anchor)
+    pub(super) fn try_seed_normal(
+        &mut self,
+        anchor: u32,
+        inst: InstId,
+        fact: u32,
+    ) -> Result<bool, ExecutionError> {
+        let vid = self.try_intern_vid(inst, fact)?;
+        self.try_seed_vid_anchor(vid, anchor)
     }
 
     /// Seed a single normal-arrival anchor `anchor` onto `vid`.
-    pub(super) fn seed_vid_anchor(&mut self, vid: VId, anchor: u32) -> bool {
+    pub(super) fn try_seed_vid_anchor(
+        &mut self,
+        vid: VId,
+        anchor: u32,
+    ) -> Result<bool, ExecutionError> {
         let idx = vid.index();
         let was_empty = self.v_anchors[idx].is_empty();
         if !self.v_anchors[idx].insert(anchor) {
-            return false;
+            return Ok(false);
         }
         if was_empty {
             let (inst, fact) = self.v_nodes[idx];
             self.note_normal_first_reach(vid, inst, fact);
         }
-        self.delta_mut(idx).insert(anchor);
+        self.try_delta_mut(idx)?.insert(anchor);
         self.enqueue_vid(vid);
-        true
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_vid_anchor(&mut self, vid: VId, anchor: u32) -> bool {
+        self.try_seed_vid_anchor(vid, anchor).unwrap()
     }
 
     #[inline]
@@ -489,28 +578,58 @@ impl FactoredGraph {
     }
 
     #[inline]
-    pub(super) fn finish_out_edges(&mut self, vid: VId) {
+    pub(super) fn try_finish_out_edges(&mut self, vid: VId) -> Result<(), ExecutionError> {
         debug_assert_eq!(self.v_out_spans[vid.index()], (0, 0));
         if !self.scratch_out.is_empty() {
-            let Ok(len) = u32::try_from(self.scratch_out.len()) else {
-                panic!("FactoredGraph out-edge span length overflow");
-            };
-            assert!(
-                (self.out_edge_arena.len() as u64) + u64::from(len) <= u64::from(u32::MAX),
-                "FactoredGraph out_edge_arena overflow"
-            );
-            let start = self.out_edge_arena.len() as u32;
+            let len = u32::try_from(self.scratch_out.len()).map_err(|_| {
+                ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "FactoredGraph out-edge span length overflow ({})",
+                        self.scratch_out.len()
+                    ),
+                }
+            })?;
+            let start = u32::try_from(self.out_edge_arena.len()).map_err(|_| {
+                ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "FactoredGraph out_edge_arena overflow ({})",
+                        self.out_edge_arena.len()
+                    ),
+                }
+            })?;
+            if u64::from(start) + u64::from(len) > u64::from(u32::MAX) {
+                return Err(ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "FactoredGraph out_edge_arena overflow ({} + {})",
+                        start, len
+                    ),
+                });
+            }
             self.out_edge_arena
                 .extend_from_slice(self.scratch_out.items());
             self.v_out_spans[vid.index()] = (start, len);
             self.scratch_out.clear();
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn finish_out_edges(&mut self, vid: VId) {
+        self.try_finish_out_edges(vid).unwrap();
     }
 
     /// Bulk-propagate `src` anchors onto `dst_vid` without allocating a diff set (`#99`).
-    pub(super) fn propagate_vid_anchors(&mut self, dst_vid: VId, src: &HybridBitSet) {
+    pub(super) fn try_propagate_vid_anchors(
+        &mut self,
+        dst_vid: VId,
+        src: &HybridBitSet,
+    ) -> Result<(), ExecutionError> {
         if src.is_empty() {
-            return;
+            return Ok(());
         }
         let dst_idx = dst_vid.index();
         let was_empty = self.v_anchors[dst_idx].is_empty();
@@ -526,7 +645,7 @@ impl FactoredGraph {
             let added =
                 HybridBitSet::propagate_into(src, &mut self.v_anchors[dst_idx], &mut tmp_delta);
             if added > 0 {
-                self.store_new_delta(dst_idx, tmp_delta);
+                self.try_store_new_delta(dst_idx, tmp_delta)?;
             }
             added
         };
@@ -537,14 +656,19 @@ impl FactoredGraph {
             }
             self.enqueue_vid(dst_vid);
         }
+        Ok(())
     }
 
     /// Zero-copy single-contributor propagation from `src_vid` directly onto `dst_vid` (`#99`).
-    pub(super) fn propagate_vid_from_vid(&mut self, dst_vid: VId, src_vid: VId) {
+    pub(super) fn try_propagate_vid_from_vid(
+        &mut self,
+        dst_vid: VId,
+        src_vid: VId,
+    ) -> Result<(), ExecutionError> {
         let dst_idx = dst_vid.index();
         let src_idx = src_vid.index();
         if dst_idx == src_idx || self.v_anchors[src_idx].is_empty() {
-            return;
+            return Ok(());
         }
         let was_empty = self.v_anchors[dst_idx].is_empty();
         let slot = self.v_delta_slot[dst_idx];
@@ -567,7 +691,7 @@ impl FactoredGraph {
                 HybridBitSet::propagate_into(&left[src_idx], &mut right[0], &mut tmp_delta)
             };
             if added > 0 {
-                self.store_new_delta(dst_idx, tmp_delta);
+                self.try_store_new_delta(dst_idx, tmp_delta)?;
             }
             added
         };
@@ -578,6 +702,7 @@ impl FactoredGraph {
             }
             self.enqueue_vid(dst_vid);
         }
+        Ok(())
     }
 
     /// Union `src` into `unc_anchors[unc_vid]` in place, returning newly added count.
@@ -625,18 +750,22 @@ impl FactoredGraph {
 
     /// Drain `v_delta[vid]` into `out_delta` and propagate it across `v_out_spans[vid]`
     /// using representation-preserving `DeltaScratch` and single-pass `propagate_into` (`#99`).
-    pub(super) fn drain_vertex_delta(&mut self, vid: VId, out_delta: &mut DeltaScratch) {
+    pub(super) fn try_drain_vertex_delta(
+        &mut self,
+        vid: VId,
+        out_delta: &mut DeltaScratch,
+    ) -> Result<(), ExecutionError> {
         let v_idx = vid.index();
         let slot = self.v_delta_slot[v_idx];
         if slot == NO_DELTA_SLOT {
             out_delta.drain_from(&mut HybridBitSet::new());
-            return;
+            return Ok(());
         }
         self.v_delta_slot[v_idx] = NO_DELTA_SLOT;
         out_delta.drain_from(&mut self.delta_slab[slot as usize]);
         self.free_delta_slots.push(slot);
         if out_delta.set.is_empty() {
-            return;
+            return Ok(());
         }
         let (start, out_len) = self.v_out_spans[v_idx];
         for oi in 0..(out_len as usize) {
@@ -658,7 +787,7 @@ impl FactoredGraph {
                     &mut tmp_delta,
                 );
                 if added > 0 {
-                    self.store_new_delta(s_idx, tmp_delta);
+                    self.try_store_new_delta(s_idx, tmp_delta)?;
                 }
                 added
             };
@@ -670,11 +799,17 @@ impl FactoredGraph {
                 self.enqueue_vid(succ_vid);
             }
         }
+        Ok(())
     }
 
-    /// Consume transient solver structures and build merged `(node_facts, node_anchors, total_path_edges)`
+    #[cfg(test)]
+    pub(super) fn drain_vertex_delta(&mut self, vid: VId, out_delta: &mut DeltaScratch) {
+        self.try_drain_vertex_delta(vid, out_delta).unwrap();
+    }
+
+    /// Consume transient solver structures and build merged [`SettledFactoredGraph`]
     /// in exact first-arrival `(InstId, u32)` order (`N20`).
-    pub(super) fn into_settled(self) -> (Vec<(InstId, u32)>, Vec<HybridBitSet>, usize) {
+    pub(super) fn try_into_settled(self) -> Result<SettledFactoredGraph, ExecutionError> {
         let Self {
             v_nodes,
             v_table,
@@ -704,6 +839,16 @@ impl FactoredGraph {
         drop(v_expanded);
         drop(v_in_queue);
         drop(worklist);
+
+        if u32::try_from(reached_order.len()).is_err() {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "reached (node, fact) table exceeded u32 CSR limit ({})",
+                    reached_order.len()
+                ),
+            });
+        }
 
         let mut dual_uv_to_vid: DetHashMap<u32, u32> = DetHashMap::default();
         for (uv_idx, &(call_site, unc_fact)) in unc_nodes.iter().enumerate() {
@@ -738,11 +883,32 @@ impl FactoredGraph {
                 };
                 (unc_nodes[idx], anchors)
             };
-            total_path_edges += merged.len();
+            if nf.0.index().checked_add(2).is_none() {
+                return Err(ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!("target InstId CSR offset overflow ({})", nf.0.raw()),
+                });
+            }
+            total_path_edges = total_path_edges.checked_add(merged.len()).ok_or_else(|| {
+                ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: "IFDS total path edge count overflowed usize".to_owned(),
+                }
+            })?;
             node_facts.push(nf);
             node_anchors.push(merged);
         }
-        (node_facts, node_anchors, total_path_edges)
+        Ok(SettledFactoredGraph {
+            node_facts,
+            node_anchors,
+            total_path_edges,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_settled(self) -> (Vec<(InstId, u32)>, Vec<HybridBitSet>, usize) {
+        let s = self.try_into_settled().unwrap();
+        (s.node_facts, s.node_anchors, s.total_path_edges)
     }
 }
 
@@ -841,13 +1007,36 @@ pub(super) struct EdgeCsr {
 }
 
 impl EdgeCsr {
-    pub(super) fn build(ordered_edges: &[(u32, InstId, u32)]) -> Self {
-        let Some(max_target_idx) = ordered_edges.iter().map(|e| e.1.index()).max() else {
-            return Self::default();
+    pub(super) fn try_build(ordered_edges: &[RawPathEdge]) -> Result<Self, ExecutionError> {
+        if u32::try_from(ordered_edges.len()).is_err() {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "EdgeCsr edge count exceeded u32 limit ({})",
+                    ordered_edges.len()
+                ),
+            });
+        }
+        let Some(max_target_idx) = ordered_edges.iter().map(|e| e.target_node.index()).max() else {
+            return Ok(Self::default());
         };
-        let mut offsets = vec![0u32; max_target_idx + 2];
-        for &(_, target, _) in ordered_edges {
-            offsets[target.index()] += 1;
+        let offsets_len =
+            max_target_idx
+                .checked_add(2)
+                .ok_or_else(|| ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!("EdgeCsr target index overflow ({max_target_idx})"),
+                })?;
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(offsets_len)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("failed to reserve EdgeCsr offsets ({offsets_len}): {err}"),
+            })?;
+        offsets.resize(offsets_len, 0u32);
+        for edge in ordered_edges {
+            offsets[edge.target_node.index()] += 1;
         }
         let mut acc = 0u32;
         for slot in &mut offsets {
@@ -855,18 +1044,32 @@ impl EdgeCsr {
             *slot = acc;
             acc += cnt;
         }
-        let mut edge_indices = vec![0u32; ordered_edges.len()];
-        for (ei, &(_, target, _)) in ordered_edges.iter().enumerate() {
-            let write_pos = &mut offsets[target.index()];
+        let mut edge_indices = Vec::new();
+        edge_indices
+            .try_reserve_exact(ordered_edges.len())
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "failed to reserve EdgeCsr indices ({}): {err}",
+                    ordered_edges.len()
+                ),
+            })?;
+        edge_indices.resize(ordered_edges.len(), 0u32);
+        for (ei, edge) in ordered_edges.iter().enumerate() {
+            let write_pos = &mut offsets[edge.target_node.index()];
             edge_indices[*write_pos as usize] = ei as u32;
             *write_pos += 1;
         }
         offsets.copy_within(0..=max_target_idx, 1);
         offsets[0] = 0;
-        Self {
+        Ok(Self {
             offsets,
             edge_indices,
-        }
+        })
+    }
+
+    pub(super) fn build(ordered_edges: &[RawPathEdge]) -> Self {
+        Self::try_build(ordered_edges).unwrap_or_default()
     }
 
     #[inline]

@@ -81,28 +81,7 @@ pub(super) fn add_param(m: &mut Module, f: FuncId) -> ValueId {
 // ── Emitter scaffolding ──────────────────────────────────────────
 
 pub(super) fn emitter<'m>(module: &'m Module, opts: &'m EmitOptions) -> Emitter<'m> {
-    Emitter {
-        module,
-        index: None,
-        opts,
-        stats: DecompileStats::default(),
-        fn_names: Legalizer::new(),
-        current_fn_has_fallback: false,
-        current_kind: FunctionKind::Function,
-        current_dialect: module.dialect,
-        current_stmt_indent: 0,
-        class_depth: 0,
-        hoisted: BTreeSet::new(),
-        module_predecls: BTreeSet::new(),
-        prepared: BTreeMap::new(),
-        emitting_funcs: HashSet::new(),
-        sugar_components: std::collections::HashMap::new(),
-        ts_enums: BTreeMap::new(),
-        active_ts_decorators: BTreeMap::new(),
-        active_class_tails: BTreeMap::new(),
-        sendable_directive_ctors: HashSet::new(),
-        split_rewrite: None,
-    }
+    Emitter::new_internal(module, None, opts, module.dialect)
 }
 
 /// Print one expression at precedence 0 with default options.
@@ -615,8 +594,12 @@ fn class_method_quoted_key() {
             ctor,
             name: "C".to_string(),
             heritage: None,
-            members,
-            member_attrs: Vec::new(),
+            member_buffer: members,
+            members: vec![crate::expr::ClassMember {
+                name: "1bad".to_string(),
+                func: m_fn,
+                attrs: None,
+            }],
             sendable: false,
         },
         value_id: ValueId::new(0),
@@ -764,7 +747,10 @@ fn params_ret_signature_edges() {
     let em = emitter(&m, &opts);
     assert_eq!(
         em.params_ret(&rf(FunctionKind::Function, &["x"])),
-        ("x".to_string(), String::new())
+        EmittedParamsRet {
+            params: "x".to_string(),
+            ret_annotation: String::new(),
+        }
     );
     // TS forbids a return annotation on constructors.
     m.func_mut(f).unwrap().sig = Some(Signature {
@@ -774,7 +760,10 @@ fn params_ret_signature_edges() {
     let em = emitter(&m, &opts);
     assert_eq!(
         em.params_ret(&rf(FunctionKind::Constructor, &[])),
-        (String::new(), String::new())
+        EmittedParamsRet {
+            params: String::new(),
+            ret_annotation: String::new(),
+        }
     );
     // No declared return type: bare.
     m.func_mut(f).unwrap().sig = Some(Signature {
@@ -784,7 +773,10 @@ fn params_ret_signature_edges() {
     let em = emitter(&m, &opts);
     assert_eq!(
         em.params_ret(&rf(FunctionKind::Function, &["x"])),
-        ("x: any".to_string(), String::new())
+        EmittedParamsRet {
+            params: "x: any".to_string(),
+            ret_annotation: String::new(),
+        }
     );
     // Aligned + annotated.
     m.func_mut(f).unwrap().sig = Some(Signature {
@@ -794,7 +786,10 @@ fn params_ret_signature_edges() {
     let em = emitter(&m, &opts);
     assert_eq!(
         em.params_ret(&rf(FunctionKind::Function, &["x"])),
-        ("x: number".to_string(), ": boolean".to_string())
+        EmittedParamsRet {
+            params: "x: number".to_string(),
+            ret_annotation: ": boolean".to_string(),
+        }
     );
 }
 
@@ -1304,7 +1299,7 @@ fn p3_dec1_esm_preindexed_multi_import_multi_export_deterministic_parity() {
     assert!(sf.text.contains("export { expVal64 };\n"));
 }
 
-// ── ADR-26 (#107) Unit Tests: LTR Binary/Compare, FrameAbi/Roles, RequireModule, GetEnv, Switch ──
+// ── Format-Neutral IR Contract (#107) Unit Tests: LTR Binary/Compare, FrameAbi/Roles, RequireModule, GetEnv, Switch ──
 
 #[test]
 fn adr26_binary_sub_and_compare_less_emit_left_to_right() {

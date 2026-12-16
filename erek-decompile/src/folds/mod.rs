@@ -1,4 +1,4 @@
-//! Stage-B desugar fold rules (design/decompile.md §4.2 item 6): tree
+//! Stage-B desugar fold rules: tree
 //! rewrites over the structured [`SNode`] tree, run AFTER structuring —
 //! pattern-matching here is safe by design (it post-processes a
 //! correctly structured tree; it does not drive structuring).
@@ -20,8 +20,7 @@
 //!    dropped when the handler is cleanup-shaped.
 //! 4. **`GetPropIterator`+`NextPropName` → `for…in`** (same probe).
 //! 5. **Compare/branch chains → `switch`** (cosmetic re-detection; the
-//!    IR lowers switch cascades to compare/branch chains by design —
-//!    `design/ir.md`, `design/decisions.md`).
+//!    IR lowers switch cascades to compare/branch chains by design).
 //! 6. **Generator driver machinery → plain `yield` bodies** (d-P11,
 //!    R4): [`generator_machine_fold`] eliminates the es2abc generator
 //!    state-machine plumbing (`CreateGenerator` + entry
@@ -143,7 +142,7 @@ pub use machines::{
     yield_star_fold,
 };
 pub(crate) use scope::disambiguate_block_decls;
-pub use scope::{late_decl_fold, late_decl_fold_with_var_global, rest_param_fold, scope_fold};
+pub use scope::{late_decl_fold_with_var_global, rest_param_fold, scope_fold};
 
 /// Fold firing counters (the corpus gate prints them verbatim).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

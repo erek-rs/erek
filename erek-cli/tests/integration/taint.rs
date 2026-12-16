@@ -694,9 +694,13 @@ fn alias_flows_register_as_aliasing_flows() {
         "#,
     )
     .unwrap();
-    let (name, arity, summary) = &cfg.extra_summaries[0];
+    let erek_taint::SummaryRule {
+        name,
+        arity,
+        summary,
+    } = &cfg.extra_summaries[0];
     assert_eq!(name, "set");
-    assert_eq!(*arity, None);
+    assert_eq!(*arity, erek_taint::ArityMatch::Any);
     assert_eq!(summary.flows.len(), 1);
     assert!(summary.flows[0].is_alias, "alias_flows set is_alias");
     assert_eq!(summary.flows[0].from, erek_taint::Endpoint::Param(0));

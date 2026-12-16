@@ -559,7 +559,7 @@ fn root_sliced_pta_filters_ohos_harness_unrelated_inits_and_views() {
         out.stats().activations
     );
 
-    let (_, tables, stats) = out.into_parts();
+    let PtaParts { tables, stats, .. } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 
     let ab_ans = oracle.query(ab_loaded_helper, InstId::new(0));
@@ -681,7 +681,7 @@ fn external_viewpu_super_call_and_ohos_harness_new_preserve_this_fields() {
         },
         None,
     );
-    let (_, tables, stats) = out.into_parts();
+    let PtaParts { tables, stats, .. } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 
     // Both `this_after_super` in `AlbumView` constructor AND `this.__moreAlbums`

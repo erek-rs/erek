@@ -21,6 +21,22 @@ impl<'m> Emitter<'m> {
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
+        if self.capturing_anchors()
+            && let Some((func, orig)) = self
+                .anchor_cursors
+                .last_mut()
+                .and_then(|c| c.resolve_expr(e).map(|o| (c.func, o)))
+        {
+            tasks.push(PrintTask::FinishAnchor {
+                local_start: out.len(),
+                target: crate::anchor::AnchorTarget::Instruction {
+                    func,
+                    inst: orig.inst,
+                },
+                precision: orig.precision,
+                trim_whitespace: false,
+            });
+        }
         match e {
             Expr::Lit(lit) => out.push_str(&self.render_lit_js(lit)),
             Expr::Ident(name) => out.push_str(name),
@@ -206,6 +222,7 @@ impl<'m> Emitter<'m> {
                 captures,
             } => {
                 self.stats.closures += 1;
+                let hdr_start = out.len();
                 let body = *body;
                 let kind = *kind;
                 let display = sanitize(name);
@@ -247,6 +264,7 @@ impl<'m> Emitter<'m> {
                         drop_ret_ty: false,
                         arrow,
                         closing,
+                        header_start: Some(hdr_start),
                     },
                 });
             }
@@ -254,8 +272,8 @@ impl<'m> Emitter<'m> {
                 ctor,
                 name,
                 heritage,
+                member_buffer,
                 members,
-                member_attrs,
                 sendable,
             } => {
                 let start = out.len();
@@ -273,8 +291,8 @@ impl<'m> Emitter<'m> {
                     true,
                     *ctor,
                     heritage.as_deref(),
-                    *members,
-                    member_attrs,
+                    *member_buffer,
+                    members,
                     *sendable,
                     None,
                     tasks,
@@ -769,6 +787,7 @@ impl<'m> Emitter<'m> {
                         .index
                         .is_some_and(|idx| idx.concise_method_funcs.contains(body))
                 {
+                    let hdr_start = out.len();
                     out.push_str(method_prefix(*kind));
                     out.push_str(&render_lit_key_pub(self.module, k));
                     tasks.push(PrintTask::EnterInlineFunc {
@@ -780,6 +799,7 @@ impl<'m> Emitter<'m> {
                             drop_ret_ty: false,
                             arrow: false,
                             closing: "}".to_string(),
+                            header_start: Some(hdr_start),
                         },
                     });
                 } else {
@@ -804,6 +824,7 @@ impl<'m> Emitter<'m> {
                         .index
                         .is_some_and(|idx| idx.concise_method_funcs.contains(body))
                 {
+                    let hdr_start = out.len();
                     out.push_str(method_prefix(*kind));
                     out.push('[');
                     tasks.push(PrintTask::EnterInlineFunc {
@@ -815,6 +836,7 @@ impl<'m> Emitter<'m> {
                             drop_ret_ty: false,
                             arrow: false,
                             closing: "}".to_string(),
+                            header_start: Some(hdr_start),
                         },
                     });
                     tasks.push(PrintTask::Raw("]"));
@@ -849,6 +871,7 @@ impl<'m> Emitter<'m> {
                     let Expr::Closure { body, kind, .. } = f else {
                         unreachable!()
                     };
+                    let hdr_start = out.len();
                     out.push_str(method_prefix(*kind));
                     if is_legal_ident(n) {
                         out.push_str(n);
@@ -864,6 +887,7 @@ impl<'m> Emitter<'m> {
                             drop_ret_ty: false,
                             arrow: false,
                             closing: "}".to_string(),
+                            header_start: Some(hdr_start),
                         },
                     });
                 } else {
@@ -901,6 +925,7 @@ impl<'m> Emitter<'m> {
         tasks: &mut Vec<PrintTask<'b>>,
         out: &mut String,
     ) {
+        let hdr_start = out.len();
         out.push_str(prefix);
         let inline_task = PrintTask::EnterInlineFunc {
             func: body,
@@ -911,6 +936,7 @@ impl<'m> Emitter<'m> {
                 drop_ret_ty: false,
                 arrow: false,
                 closing: "}".to_string(),
+                header_start: Some(hdr_start),
             },
         };
         match key {
@@ -1133,12 +1159,12 @@ impl<'m> Emitter<'m> {
         out: &mut String,
     ) {
         match op {
-            // Intentional `ADR-21` `R5-D1` JS readability contract (pinned by
+            // Intentional JS readability contract (pinned by
             // `emit/tests/batch_and_stack.rs:561-652`): `JumpNez(p)` / `JumpEqz(p)`
             // render as idiomatic JS truthiness/falsiness (`!!p` / `!p`, peeled to
-            // `p` / `!p` in branch headers), while `erek-ir`, `erek-abc-lift`,
-            // `erek-opt`, and `erek-abc-lower` preserve exact `R3-X1` raw VM
-            // `jeqz`/`jnez` semantics for optimization and binary rewriting.
+            // `p` / `!p` in branch headers), while `erek-ir`, `erek-abc-ir`, and
+            // `erek-opt` preserve exact raw VM `jeqz`/`jnez` semantics for
+            // optimization and binary rewriting.
             UnOp::IsTrue | UnOp::JumpNez => {
                 out.push_str("!!");
                 tasks.push(PrintTask::Expr {

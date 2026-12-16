@@ -206,7 +206,11 @@ fn root_sliced_pta_unscanned_base_ctx_soundness() {
     let links = ModuleLinkTable::build(&m);
     let base = CallGraph::build_with_links(&m, &links);
     let out = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[root]));
-    let (graph, tables, stats) = out.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph,
+        tables,
+        stats,
+    } = out.into_parts();
     assert!(stats.root_sliced, "unrecorded_caller is outside roots");
 
     let oracle = Rung2AliasOracle::new(&m, tables, stats);

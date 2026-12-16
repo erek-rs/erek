@@ -267,7 +267,7 @@ fn ui_extension_ability_this_storage_local_storage_carrier_avoids_host_escape() 
         harness_func: Some(hfunc),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
     let _closed = ohos_closed_dispatch_default(&aug, &links, &base_cg, &oracle, Some(hfunc));
@@ -581,7 +581,7 @@ fn per_obj_loc_this_filter_isolates_siblings_despite_plain_obj_store_and_rearms_
         context_collapse_threshold: Some(0),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let PtaParts { tables, stats, .. } = analyze(&m, &base, &cfg).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -835,7 +835,7 @@ fn untracked_helper_prototype_mutation_stays_sound_while_keeping_clean_siblings_
         context_collapse_threshold: Some(0),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let PtaParts { tables, stats, .. } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // Soundness: because `SubB` was passed to `patchProto`, `SubB` is marked open,

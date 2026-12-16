@@ -43,8 +43,12 @@ use std::sync::Arc;
 use erek_analysis::callgraph::{CallGraph, ChannelCanaryPolicy, ReactiveModelIndex};
 use erek_analysis::dataflow::heap::{DEFAULT_MAX_FIELD_CHAIN, Rung0AliasOracle};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, IfdsConfig, IfdsResult, IfdsSolver};
-use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle};
+use erek_analysis::dataflow::pta::{
+    AdaptivePtaStage, PtaConfig, PtaOutcome, PtaParts, PtaStats, Rung2AliasOracle,
+    try_analyze_adaptive_with_links,
+};
 use erek_analysis::dataflow::{Rung1AliasOracle, StaticLexEnvIndex};
+pub use erek_analysis::execution::{CancelToken, Completion, ExecutionError, Outcome};
 use erek_analysis::lifecycle::{LifecycleHarness, plan_module_init_entries};
 use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicyChain};
 use erek_ir::{FuncId, InstId, Loc, Module, Op};
@@ -58,9 +62,14 @@ use crate::names::{
 use crate::oracle::Oracle;
 use crate::platform::{AnalysisPlatform, PlatformNameRules, TaintPlatformModel};
 use crate::problem::TaintProblem;
-use crate::summary::{RegistryStats, Summary, SummaryRegistry};
+use crate::summary::{RegistryStats, SummaryRegistry, SummaryRule};
 
 use self::path_replay::{PathIndex, op_tag, reconstruct_path};
+
+#[inline]
+pub(crate) fn check_cancel(cancel: Option<&CancelToken>) -> Result<(), ExecutionError> {
+    cancel.map_or(Ok(()), CancelToken::check)
+}
 
 /// A taint source specification (name-keyed).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -132,8 +141,8 @@ pub struct TaintConfig {
     /// from an attached [`Self::platform_model`] remain active via
     /// [`SummaryRegistry::with_platform`].
     pub builtin_summaries: bool,
-    /// Additional user summaries `(name, arity, summary)`.
-    pub extra_summaries: Vec<(String, Option<usize>, Summary)>,
+    /// Additional user summary rules.
+    pub extra_summaries: Vec<SummaryRule>,
     /// Seed every function with the zero fact (dummy-main coverage:
     /// functions unreachable from the sources through the call graph are
     /// still analyzed for global-source tagging). Default `true`.
@@ -172,6 +181,10 @@ pub struct TaintConfig {
     /// When reached with pending work remaining, [`TaintReport::ifds_capped`] is
     /// set to `true` and partial hits discovered so far are returned deterministically.
     pub ifds_step_budget: Option<usize>,
+    /// Optional cooperative [`CancelToken`] polled by [`PreparedModule::try_prepare_borrowed`],
+    /// [`PreparedModule::try_prepare_owned`], [`try_run_taint`], [`try_run_taint_full`],
+    /// [`try_run_taint_prepared`], and [`try_run_taint_prepared_full`].
+    pub cancel: Option<CancelToken>,
 }
 
 impl Default for TaintConfig {
@@ -191,6 +204,7 @@ impl Default for TaintConfig {
             platform_model: None,
             manifest_json: None,
             ifds_step_budget: None,
+            cancel: None,
         }
     }
 }
@@ -235,6 +249,30 @@ pub struct SinkHit {
     pub path: Vec<PathStep>,
 }
 
+/// Execution and adaptive fallback outcome of the Rung-2 pointer-analysis stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtaExecutionStatus {
+    /// Rung-2 PTA was skipped because [`TaintConfig::alias_rung`] was `0` or `1`.
+    Skipped {
+        /// Requested alias rung (`0` or `1`).
+        alias_rung: u8,
+    },
+    /// Initial `1-CFA` Rung-2 PTA converged within budget.
+    Converged1Cfa(PtaStats),
+    /// Initial `1-CFA` hit the step budget and `0-CFA` retry converged within budget.
+    Converged0CfaRetry {
+        /// Budget-capped statistics from the initial `1-CFA` attempt.
+        first_capped: PtaStats,
+        /// Converged statistics from the `0-CFA` retry.
+        final_stats: PtaStats,
+    },
+    /// Rung-2 PTA exhausted its step budget and fell back to Rung-1 points-to refinement.
+    FellBackToRung1 {
+        /// Budget-capped statistics from the final Rung-2 PTA attempt.
+        capped_stats: PtaStats,
+    },
+}
+
 /// The analysis result.
 #[derive(Clone, Debug)]
 pub struct TaintReport {
@@ -261,6 +299,8 @@ pub struct TaintReport {
     /// The alias rung the analysis actually ran at (rung 2 degrades to
     /// rung 1 when the PTA's step budget cuts — loud, never silent).
     pub alias_rung_used: u8,
+    /// Execution and fallback telemetry of the Rung-2 pointer-analysis stage.
+    pub pta_status: PtaExecutionStatus,
     /// Whether the rung-2 PTA ran in demand-driven root-sliced mode (`false`
     /// under adaptive whole-module PTA; `#98`).
     pub pta_root_sliced: bool,
@@ -300,23 +340,56 @@ pub struct PreparedModule<'m> {
 }
 
 impl PreparedModule<'static> {
-    /// Prepare an owned [`Module`] in-place with zero `Module::clone()` (`#71`).
+    /// Prepare an owned [`Module`] in-place with zero `Module::clone()`, executing
+    /// **uncancelled** (`config.cancel` is forced to `None`).
+    ///
+    /// Use [`Self::try_prepare_owned`] when cooperative [`CancelToken`] cancellation
+    /// is needed.
     #[must_use]
-    pub fn owned(mut module: Module, config: &TaintConfig) -> Self {
+    pub fn owned(module: Module, config: &TaintConfig) -> Self {
+        match Self::try_prepare_owned_inner(module, config, None) {
+            Ok(prepared) => prepared,
+            Err(_) => unreachable!("uncancelled PreparedModule::owned cannot fail"),
+        }
+    }
+
+    /// Fallible, cancellable counterpart to [`Self::owned`] polling `config.cancel`
+    /// across module preparation, linkage, lifecycle harness synthesis, lexical
+    /// indexing, and reactive-model construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] immediately if `config.cancel` is triggered.
+    pub fn try_prepare_owned(
+        module: Module,
+        config: &TaintConfig,
+    ) -> Result<PreparedModule<'static>, ExecutionError> {
+        Self::try_prepare_owned_inner(module, config, config.cancel.as_ref())
+    }
+
+    fn try_prepare_owned_inner(
+        mut module: Module,
+        config: &TaintConfig,
+        cancel: Option<&CancelToken>,
+    ) -> Result<PreparedModule<'static>, ExecutionError> {
+        check_cancel(cancel)?;
         let platform_model = config.platform_model.clone();
         if let Some(model) = platform_model.as_deref() {
             model.prepare_module(&mut module);
+            check_cancel(cancel)?;
         }
         let policy_chain = platform_model.as_deref().map_or(
             SpecifierPolicyChain::STANDARD,
             AnalysisPlatform::specifier_policy_chain,
         );
         let mut links = ModuleLinkTable::build_with_policy_chain(&module, None, policy_chain);
+        check_cancel(cancel)?;
         let harness = if config.lifecycle_harness {
             let plan = match platform_model.as_deref() {
                 Some(model) => model.plan_entry(&module, &links, config.manifest_json.as_deref()),
                 None => plan_module_init_entries(&module, &links),
             };
+            check_cancel(cancel)?;
             if plan.needs_harness() {
                 let h = plan.append(&mut module);
                 links.extend_appended(&module);
@@ -327,43 +400,77 @@ impl PreparedModule<'static> {
         } else {
             None
         };
+        check_cancel(cancel)?;
         let static_lex_env = Arc::new(StaticLexEnvIndex::build(&module, &links));
+        check_cancel(cancel)?;
         let reactive_model = Arc::new(match platform_model.as_deref() {
             Some(model) => model.build_reactive_model(&module, &links),
             None => build_default_reactive_model(&module, &links, &static_lex_env),
         });
+        check_cancel(cancel)?;
         module.sym.drop_index();
         module.consts.drop_index();
-        Self {
+        Ok(Self {
             module: Cow::Owned(module),
             links,
             harness,
             static_lex_env,
             reactive_model,
             platform_model,
-        }
+        })
     }
 }
 
 impl<'m> PreparedModule<'m> {
     /// Prepare a borrowed [`Module`], cloning ONLY when `needs_prepare_module`
-    /// returns `true` or `config.lifecycle_harness` requires synthesizing an entry harness (`#71`).
+    /// returns `true` or `config.lifecycle_harness` requires synthesizing an entry
+    /// harness, executing **uncancelled** (`config.cancel` is forced to `None`).
+    ///
+    /// Use [`Self::try_prepare_borrowed`] when cooperative [`CancelToken`]
+    /// cancellation is needed.
     #[must_use]
     pub fn borrowed(module: &'m Module, config: &TaintConfig) -> Self {
+        match Self::try_prepare_borrowed_inner(module, config, None) {
+            Ok(prepared) => prepared,
+            Err(_) => unreachable!("uncancelled PreparedModule::borrowed cannot fail"),
+        }
+    }
+
+    /// Fallible, cancellable counterpart to [`Self::borrowed`] polling `config.cancel`
+    /// across module linkage, lifecycle harness synthesis, lexical indexing, and
+    /// reactive-model construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] immediately if `config.cancel` is triggered.
+    pub fn try_prepare_borrowed(
+        module: &'m Module,
+        config: &TaintConfig,
+    ) -> Result<PreparedModule<'m>, ExecutionError> {
+        Self::try_prepare_borrowed_inner(module, config, config.cancel.as_ref())
+    }
+
+    fn try_prepare_borrowed_inner(
+        module: &'m Module,
+        config: &TaintConfig,
+        cancel: Option<&CancelToken>,
+    ) -> Result<PreparedModule<'m>, ExecutionError> {
+        check_cancel(cancel)?;
         if config
             .platform_model
             .as_deref()
             .is_some_and(|m| m.needs_prepare_module(module))
         {
-            let owned_prep = PreparedModule::owned(module.clone(), config);
-            return Self {
+            let owned_prep =
+                PreparedModule::try_prepare_owned_inner(module.clone(), config, cancel)?;
+            return Ok(Self {
                 module: Cow::Owned(owned_prep.module.into_owned()),
                 links: owned_prep.links,
                 harness: owned_prep.harness,
                 static_lex_env: owned_prep.static_lex_env,
                 reactive_model: owned_prep.reactive_model,
                 platform_model: owned_prep.platform_model,
-            };
+            });
         }
         let platform_model = config.platform_model.clone();
         let policy_chain = platform_model.as_deref().map_or(
@@ -371,60 +478,69 @@ impl<'m> PreparedModule<'m> {
             AnalysisPlatform::specifier_policy_chain,
         );
         let mut links = ModuleLinkTable::build_with_policy_chain(module, None, policy_chain);
+        check_cancel(cancel)?;
         if config.lifecycle_harness {
             let plan = match platform_model.as_deref() {
                 Some(model) => model.plan_entry(module, &links, config.manifest_json.as_deref()),
                 None => plan_module_init_entries(module, &links),
             };
+            check_cancel(cancel)?;
             if plan.needs_harness() {
                 let mut owned = module.clone();
                 let h = plan.append(&mut owned);
                 links.extend_appended(&owned);
+                check_cancel(cancel)?;
                 let static_lex_env = Arc::new(StaticLexEnvIndex::build(&owned, &links));
+                check_cancel(cancel)?;
                 let reactive_model = Arc::new(match platform_model.as_deref() {
                     Some(model) => model.build_reactive_model(&owned, &links),
                     None => build_default_reactive_model(&owned, &links, &static_lex_env),
                 });
+                check_cancel(cancel)?;
                 owned.sym.drop_index();
                 owned.consts.drop_index();
-                Self {
+                Ok(Self {
                     module: Cow::Owned(owned),
                     links,
                     harness: Some(h),
                     static_lex_env,
                     reactive_model,
                     platform_model,
-                }
+                })
             } else {
                 let h = plan.into_noop_harness(module);
                 let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
+                check_cancel(cancel)?;
                 let reactive_model = Arc::new(match platform_model.as_deref() {
                     Some(model) => model.build_reactive_model(module, &links),
                     None => build_default_reactive_model(module, &links, &static_lex_env),
                 });
-                Self {
+                check_cancel(cancel)?;
+                Ok(Self {
                     module: Cow::Borrowed(module),
                     links,
                     harness: Some(h),
                     static_lex_env,
                     reactive_model,
                     platform_model,
-                }
+                })
             }
         } else {
             let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
+            check_cancel(cancel)?;
             let reactive_model = Arc::new(match platform_model.as_deref() {
                 Some(model) => model.build_reactive_model(module, &links),
                 None => build_default_reactive_model(module, &links, &static_lex_env),
             });
-            Self {
+            check_cancel(cancel)?;
+            Ok(Self {
                 module: Cow::Borrowed(module),
                 links,
                 harness: None,
                 static_lex_env,
                 reactive_model,
                 platform_model,
-            }
+            })
         }
     }
 
@@ -483,31 +599,166 @@ impl<'m> PreparedModule<'m> {
     }
 }
 
-/// Run the taint analysis over `module`.
+#[inline]
+fn wrap_taint_outcome<T>(ifds_capped: bool, ifds_steps: usize, value: T) -> Outcome<T> {
+    if ifds_capped {
+        Outcome::budget_exceeded(value, ifds_steps)
+    } else {
+        Outcome::complete(value)
+    }
+}
+
+/// Convenience wrapper running taint analysis over `module` **uncancelled**
+/// (`config.cancel` is forced to `None`).
+///
+/// Use [`try_run_taint`] when cooperative [`CancelToken`] cancellation,
+/// [`Outcome`] budget-completion classification, or checked
+/// [`ExecutionError::ResourceLimit`] handling is needed.
+///
+/// # Panics
+///
+/// Panics only on [`ExecutionError::ResourceLimit`] (`u32` IFDS arena or
+/// path-edge capacity exhaustion). Fallible callers should use [`try_run_taint`].
 pub fn run_taint(module: &Module, config: &TaintConfig) -> TaintReport {
     let prepared = PreparedModule::borrowed(module, config);
     run_taint_prepared(&prepared, config)
 }
 
-/// Run the taint analysis over a pre-linked [`PreparedModule`].
+/// Convenience wrapper running taint analysis over a pre-linked [`PreparedModule`]
+/// **uncancelled** (`config.cancel` is forced to `None`).
+///
+/// Use [`try_run_taint_prepared`] when cooperative [`CancelToken`] cancellation,
+/// [`Outcome`] budget-completion classification, or checked
+/// [`ExecutionError::ResourceLimit`] handling is needed.
+///
+/// # Panics
+///
+/// Panics only on [`ExecutionError::ResourceLimit`] (`u32` IFDS arena or
+/// path-edge capacity exhaustion). Fallible callers should use
+/// [`try_run_taint_prepared`].
 pub fn run_taint_prepared(prepared: &PreparedModule<'_>, config: &TaintConfig) -> TaintReport {
     run_taint_prepared_full(prepared, config).0
 }
 
-/// Run the analysis, also returning the raw solver result (for tests
-/// that assert on facts at arbitrary program points).
+/// Convenience wrapper running taint analysis over `module` **uncancelled**
+/// (`config.cancel` is forced to `None`) and also returning the raw
+/// [`IfdsResult`].
+///
+/// Use [`try_run_taint_full`] when cooperative [`CancelToken`] cancellation,
+/// [`Outcome`] budget-completion classification, or checked
+/// [`ExecutionError::ResourceLimit`] handling is needed.
+///
+/// # Panics
+///
+/// Panics only on [`ExecutionError::ResourceLimit`] (`u32` IFDS arena or
+/// path-edge capacity exhaustion). Fallible callers should use
+/// [`try_run_taint_full`].
 pub fn run_taint_full(module: &Module, config: &TaintConfig) -> (TaintReport, IfdsResult<Fact>) {
     let prepared = PreparedModule::borrowed(module, config);
     run_taint_prepared_full(&prepared, config)
 }
 
-/// Run the analysis over a pre-linked [`PreparedModule`], also returning the
-/// raw [`IfdsResult`] (`#71`, `#78`).
+/// Convenience wrapper running taint analysis over a pre-linked [`PreparedModule`]
+/// **uncancelled** (`config.cancel` is forced to `None`) and also returning the
+/// raw [`IfdsResult`].
+///
+/// Use [`try_run_taint_prepared_full`] when cooperative [`CancelToken`]
+/// cancellation, [`Outcome`] budget-completion classification, or checked
+/// [`ExecutionError::ResourceLimit`] handling is needed.
+///
+/// # Panics
+///
+/// Panics only on [`ExecutionError::ResourceLimit`] (`u32` IFDS arena or
+/// path-edge capacity exhaustion). Fallible callers should use
+/// [`try_run_taint_prepared_full`].
 pub fn run_taint_prepared_full(
     prepared: &PreparedModule<'_>,
     config: &TaintConfig,
 ) -> (TaintReport, IfdsResult<Fact>) {
-    run_taint_prepared_full_inner(prepared, config, false)
+    let mut uncancelled;
+    let cfg = if config.cancel.is_some() {
+        uncancelled = config.clone();
+        uncancelled.cancel = None;
+        &uncancelled
+    } else {
+        config
+    };
+    match try_run_taint_prepared_full_inner(prepared, cfg, false) {
+        Ok(outcome) => outcome.into_value(),
+        Err(err) => panic!(
+            "run_taint_prepared_full exceeded internal resource limit (use try_run_taint_prepared_full to handle): {err}"
+        ),
+    }
+}
+
+/// Fallible, cancellable taint-analysis entrypoint over `module`.
+///
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**
+/// ([`Completion::BudgetExceeded`] iff [`TaintReport::ifds_capped`] is `true`,
+/// [`Completion::Complete`] otherwise — including when Rung-2 PTA fell back to
+/// Rung 1, which is recorded in [`TaintReport::pta_status`]).
+///
+/// # Errors
+///
+/// - [`ExecutionError::Cancelled`] immediately with zero retry, fallback, or
+///   partial output if `config.cancel` is triggered at any phase.
+/// - [`ExecutionError::ResourceLimit`] if an internal solver arena limit is exceeded.
+pub fn try_run_taint(
+    module: &Module,
+    config: &TaintConfig,
+) -> Result<Outcome<TaintReport>, ExecutionError> {
+    check_cancel(config.cancel.as_ref())?;
+    let prepared = PreparedModule::try_prepare_borrowed(module, config)?;
+    try_run_taint_prepared(&prepared, config)
+}
+
+/// Fallible, cancellable taint-analysis entrypoint over `module`, returning both
+/// [`TaintReport`] and [`IfdsResult`].
+///
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Cancelled`] if `config.cancel` is triggered or
+/// [`ExecutionError::ResourceLimit`] if an internal solver arena limit is exceeded.
+pub fn try_run_taint_full(
+    module: &Module,
+    config: &TaintConfig,
+) -> Result<Outcome<(TaintReport, IfdsResult<Fact>)>, ExecutionError> {
+    check_cancel(config.cancel.as_ref())?;
+    let prepared = PreparedModule::try_prepare_borrowed(module, config)?;
+    try_run_taint_prepared_full(&prepared, config)
+}
+
+/// Fallible, cancellable taint-analysis entrypoint over a pre-linked [`PreparedModule`].
+///
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Cancelled`] if `config.cancel` is triggered or
+/// [`ExecutionError::ResourceLimit`] if an internal solver arena limit is exceeded.
+pub fn try_run_taint_prepared(
+    prepared: &PreparedModule<'_>,
+    config: &TaintConfig,
+) -> Result<Outcome<TaintReport>, ExecutionError> {
+    try_run_taint_prepared_full(prepared, config).map(|out| out.map(|(rep, _)| rep))
+}
+
+/// Fallible, cancellable taint-analysis entrypoint over a pre-linked [`PreparedModule`],
+/// returning both [`TaintReport`] and [`IfdsResult`].
+///
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Cancelled`] if `config.cancel` is triggered or
+/// [`ExecutionError::ResourceLimit`] if an internal solver arena limit is exceeded.
+pub fn try_run_taint_prepared_full(
+    prepared: &PreparedModule<'_>,
+    config: &TaintConfig,
+) -> Result<Outcome<(TaintReport, IfdsResult<Fact>)>, ExecutionError> {
+    try_run_taint_prepared_full_inner(prepared, config, false)
 }
 
 #[cfg(test)]
@@ -516,17 +767,89 @@ pub(crate) fn run_taint_with_sparse_for_test(
     config: &TaintConfig,
     enable_sparse: bool,
 ) -> (TaintReport, IfdsResult<Fact>) {
-    let prepared = PreparedModule::borrowed(module, config);
-    run_taint_prepared_full_inner(&prepared, config, !enable_sparse)
+    let mut uncancelled;
+    let cfg = if config.cancel.is_some() {
+        uncancelled = config.clone();
+        uncancelled.cancel = None;
+        &uncancelled
+    } else {
+        config
+    };
+    let prepared = PreparedModule::borrowed(module, cfg);
+    match try_run_taint_prepared_full_inner(&prepared, cfg, !enable_sparse) {
+        Ok(outcome) => outcome.into_value(),
+        Err(err) => panic!("run_taint_with_sparse_for_test exceeded resource limit: {err}"),
+    }
 }
 
-enum PrebuiltGraphStage<'m> {
-    Rung2 {
-        graph: Box<CallGraph>,
-        oracle: Box<Oracle<'m>>,
-        root_sliced: bool,
+struct ConvergedRung2Stage {
+    outcome: Box<PtaOutcome>,
+    pta_status: PtaExecutionStatus,
+}
+
+enum ResolvedGraphStage<'b> {
+    ConvergedRung2(ConvergedRung2Stage),
+    BorrowedBase {
+        refined_graph: Option<Box<CallGraph>>,
+        oracle: Box<Oracle<'b>>,
+        rung_used: u8,
+        pta_status: PtaExecutionStatus,
     },
-    Base(Box<CallGraph>),
+}
+
+#[cfg(test)]
+impl ResolvedGraphStage<'_> {
+    const fn rung_used(&self) -> u8 {
+        match self {
+            Self::ConvergedRung2(_) => 2,
+            Self::BorrowedBase { rung_used, .. } => *rung_used,
+        }
+    }
+
+    const fn pta_status(&self) -> PtaExecutionStatus {
+        match self {
+            Self::ConvergedRung2(stage) => stage.pta_status,
+            Self::BorrowedBase { pta_status, .. } => *pta_status,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StageTelemetry {
+    rung_used: u8,
+    pta_status: PtaExecutionStatus,
+    pta_root_sliced: bool,
+}
+
+struct UnpackedRung2Stage<'m> {
+    graph: Box<CallGraph>,
+    oracle: Box<Oracle<'m>>,
+    telemetry: StageTelemetry,
+}
+
+#[inline(never)]
+fn unpack_converged_rung2(
+    work_mod: &Module,
+    converged: ConvergedRung2Stage,
+) -> UnpackedRung2Stage<'_> {
+    let PtaParts {
+        graph,
+        tables,
+        stats,
+    } = converged.outcome.into_parts();
+    let pta_root_sliced = stats.root_sliced;
+    let oracle = Box::new(Oracle::rung2(Rung2AliasOracle::new(
+        work_mod, tables, stats,
+    )));
+    UnpackedRung2Stage {
+        graph: Box::new(graph),
+        oracle,
+        telemetry: StageTelemetry {
+            rung_used: 2,
+            pta_status: converged.pta_status,
+            pta_root_sliced,
+        },
+    }
 }
 
 #[inline(never)]
@@ -560,18 +883,36 @@ fn build_driver_prop_stores(
 }
 
 #[inline(never)]
-fn build_graph_stage<'m>(
+fn build_graph_stage<'m: 'b, 'b>(
     work_mod: &'m Module,
     links: &'m ModuleLinkTable,
+    base_graph: &'b CallGraph,
     reactive_model: &Arc<ReactiveModelIndex>,
     config: &TaintConfig,
     harness_fid: Option<FuncId>,
-) -> PrebuiltGraphStage<'m> {
-    let base_graph = Box::new(CallGraph::build_with_reactive(
+) -> Result<ResolvedGraphStage<'b>, ExecutionError> {
+    build_graph_stage_with_retry(
         work_mod,
         links,
+        base_graph,
         reactive_model,
-    ));
+        config,
+        harness_fid,
+        config.pta_step_budget.is_none(),
+    )
+}
+
+#[inline(never)]
+fn build_graph_stage_with_retry<'m: 'b, 'b>(
+    work_mod: &'m Module,
+    links: &'m ModuleLinkTable,
+    base_graph: &'b CallGraph,
+    reactive_model: &Arc<ReactiveModelIndex>,
+    config: &TaintConfig,
+    harness_fid: Option<FuncId>,
+    allow_0cfa_retry: bool,
+) -> Result<ResolvedGraphStage<'b>, ExecutionError> {
+    check_cancel(config.cancel.as_ref())?;
     if config.alias_rung == 2 {
         let canary_policy = config.platform_model.as_deref().map_or_else(
             ChannelCanaryPolicy::default,
@@ -584,70 +925,75 @@ fn build_graph_stage<'m>(
             reactive_model: Some(Arc::clone(reactive_model)),
             canary_policy,
             harness_func: harness_fid,
+            cancel: config.cancel.clone(),
             ..PtaConfig::default()
         };
-        let mut outcome = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
+        let adaptive = try_analyze_adaptive_with_links(
             work_mod,
             links,
-            &base_graph,
+            base_graph,
             &pta_config,
-            None,
-        );
-        if outcome.stats().capped && config.pta_step_budget.is_none() {
-            drop(outcome);
-            let fallback_0cfa = PtaConfig {
-                context_collapse_threshold: Some(0),
-                ..pta_config
-            };
-            outcome = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
-                work_mod,
-                links,
-                &base_graph,
-                &fallback_0cfa,
-                None,
-            );
-        }
-        if !outcome.stats().capped {
-            drop(base_graph);
-            let (graph, tables, stats) = outcome.into_parts();
-            let root_sliced = stats.root_sliced;
-            let oracle = Box::new(Oracle::rung2(Rung2AliasOracle::new(
-                work_mod, tables, stats,
-            )));
-            return PrebuiltGraphStage::Rung2 {
-                graph: Box::new(graph),
+            allow_0cfa_retry,
+        )?;
+        return Ok(match adaptive.into_value() {
+            AdaptivePtaStage::Rung2 {
+                outcome,
+                retried_0cfa_from,
+            } => {
+                let stats = *outcome.stats();
+                let pta_status = match retried_0cfa_from {
+                    Some(first_capped) => PtaExecutionStatus::Converged0CfaRetry {
+                        first_capped,
+                        final_stats: stats,
+                    },
+                    None => PtaExecutionStatus::Converged1Cfa(stats),
+                };
+                ResolvedGraphStage::ConvergedRung2(ConvergedRung2Stage {
+                    outcome,
+                    pta_status,
+                })
+            }
+            AdaptivePtaStage::Rung1Fallback {
+                graph,
                 oracle,
-                root_sliced,
-            };
-        }
+                capped_stats,
+            } => ResolvedGraphStage::BorrowedBase {
+                refined_graph: Some(graph),
+                oracle: Box::new(Oracle::rung1(*oracle)),
+                rung_used: 1u8,
+                pta_status: PtaExecutionStatus::FellBackToRung1 { capped_stats },
+            },
+        });
     }
-    PrebuiltGraphStage::Base(base_graph)
-}
-
-#[inline(never)]
-fn build_non_rung2_oracle<'m>(
-    work_mod: &'m Module,
-    links: &'m ModuleLinkTable,
-    bg: &'m CallGraph,
-    alias_rung: u8,
-    harness_fid: Option<FuncId>,
-) -> (Option<Box<CallGraph>>, Box<Oracle<'m>>, u8) {
-    if alias_rung == 0 {
-        (
-            None,
-            Box::new(Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
+    if config.alias_rung == 0 {
+        check_cancel(config.cancel.as_ref())?;
+        return Ok(ResolvedGraphStage::BorrowedBase {
+            refined_graph: None,
+            oracle: Box::new(Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
                 work_mod,
                 links,
-                bg,
+                base_graph,
                 harness_fid,
             ))),
-            0u8,
-        )
-    } else {
-        let engine = Rung1AliasOracle::with_links(work_mod, bg, links, harness_fid);
-        let g = Box::new(CallGraph::refine_with_points_to(work_mod, bg, &engine));
-        (Some(g), Box::new(Oracle::rung1(engine)), 1u8)
+            rung_used: 0u8,
+            pta_status: PtaExecutionStatus::Skipped { alias_rung: 0 },
+        });
     }
+    let engine = Rung1AliasOracle::with_links(work_mod, base_graph, links, harness_fid);
+    let refined = Box::new(CallGraph::try_refine_with_points_to(
+        work_mod,
+        base_graph,
+        &engine,
+        config.cancel.as_ref(),
+    )?);
+    Ok(ResolvedGraphStage::BorrowedBase {
+        refined_graph: Some(refined),
+        oracle: Box::new(Oracle::rung1(engine)),
+        rung_used: 1u8,
+        pta_status: PtaExecutionStatus::Skipped {
+            alias_rung: config.alias_rung,
+        },
+    })
 }
 
 #[inline(never)]
@@ -657,8 +1003,8 @@ fn build_driver_registry(config: &TaintConfig) -> Box<SummaryRegistry> {
     } else {
         SummaryRegistry::with_platform(config.platform_model.clone())
     });
-    for (name, arity, summary) in &config.extra_summaries {
-        registry.register(name, *arity, summary.clone());
+    for rule in &config.extra_summaries {
+        registry.register_rule(rule.clone());
     }
     registry
 }
@@ -666,11 +1012,12 @@ fn build_driver_registry(config: &TaintConfig) -> Box<SummaryRegistry> {
 #[inline(never)]
 fn solve_ifds_boxed<'m>(
     work_mod: &'m Module,
-    links: &ModuleLinkTable,
+    links: &'m ModuleLinkTable,
     callgraph: &'m CallGraph,
     problem: &TaintProblem<'m>,
     config: &TaintConfig,
-) -> (Box<GapCallGraph<'m>>, Box<IfdsResult<Fact>>) {
+) -> Result<(Box<GapCallGraph<'m>>, Box<IfdsResult<Fact>>), ExecutionError> {
+    check_cancel(config.cancel.as_ref())?;
     let gap_graph = Box::new(
         GapCallGraph::new(callgraph, problem.gap_edges())
             .with_extra_edges(problem.require_module_edges()),
@@ -682,11 +1029,12 @@ fn solve_ifds_boxed<'m>(
         IfdsConfig {
             follow_returns_past_seeds: config.follow_returns_past_seeds,
             step_budget: config.ifds_step_budget,
+            cancel: config.cancel.clone(),
         },
     )
     .with_block_func(links.block_func_slice());
-    let result = Box::new(solver.solve());
-    (gap_graph, result)
+    let outcome = solver.try_solve()?;
+    Ok((gap_graph, Box::new(outcome.into_value())))
 }
 
 #[inline(never)]
@@ -704,13 +1052,25 @@ fn assemble_taint_report(
     gap_graph: Box<GapCallGraph<'_>>,
     result: &IfdsResult<Fact>,
     rung_used: u8,
+    pta_status: PtaExecutionStatus,
     pta_root_sliced: bool,
     has_augmented: bool,
     orig_func_len: usize,
     orig_inst_len: usize,
-) -> TaintReport {
+) -> Result<TaintReport, ExecutionError> {
+    let cancel = config.cancel.as_ref();
+    check_cancel(cancel)?;
     problem.reconcile_sparse_skipped_calls(work_mod, result);
-    let hits = collect_hits(work_mod, &problem, config, callgraph, result, orig_inst_len);
+    check_cancel(cancel)?;
+    let hits = collect_hits(
+        work_mod,
+        &problem,
+        config,
+        callgraph,
+        result,
+        orig_inst_len,
+        cancel,
+    )?;
     let applied = problem
         .applied_summaries()
         .into_iter()
@@ -733,20 +1093,30 @@ fn assemble_taint_report(
         gap_sites_resolved,
         gap_sites_unresolved,
         alias_rung_used: rung_used,
+        pta_status,
         pta_root_sliced,
         ifds_steps: result.steps_taken(),
         ifds_capped: result.is_capped(),
     };
     report.hits.retain(|h| h.call.index() < orig_inst_len);
     if report.hits.is_empty() {
+        check_cancel(cancel)?;
         drop(gap_graph);
         drop(problem);
     } else {
         problem.shrink_for_path_replay(result);
-        let path_index = PathIndex::build(work_mod, links, result);
+        let path_index = PathIndex::build(work_mod, links, result, cancel)?;
         for hit in &mut report.hits {
-            let (mut seed, mut path) =
-                reconstruct_path(work_mod, &problem, &*gap_graph, result, &path_index, hit);
+            check_cancel(cancel)?;
+            let (mut seed, mut path) = reconstruct_path(
+                work_mod,
+                &problem,
+                &*gap_graph,
+                result,
+                &path_index,
+                hit,
+                cancel,
+            )?;
             if has_augmented {
                 path.retain(|step| step.inst.index() < orig_inst_len);
                 if path.is_empty()
@@ -777,16 +1147,93 @@ fn assemble_taint_report(
             (a.call, &a.position, &a.fact, &a.sink).cmp(&(b.call, &b.position, &b.fact, &b.sink))
         });
     }
-    report
+    Ok(report)
 }
 
-fn run_taint_prepared_full_inner(
+struct DriverRunCtx<'a, 'm> {
+    work_mod: &'m Module,
+    links: &'m ModuleLinkTable,
+    config: &'a TaintConfig,
+    reactive_model: &'a Arc<ReactiveModelIndex>,
+    static_lex_env: &'a Arc<StaticLexEnvIndex>,
+    harness_fid: Option<FuncId>,
+    has_augmented: bool,
+    orig_func_len: usize,
+    orig_inst_len: usize,
+    disable_sparse_for_test: bool,
+}
+
+#[inline(never)]
+fn finish_taint_with_stage<'m>(
+    ctx: &DriverRunCtx<'_, 'm>,
+    prop_stores: Box<ClassPropStores>,
+    callgraph: &'m CallGraph,
+    oracle: Box<Oracle<'m>>,
+    telemetry: StageTelemetry,
+) -> Result<Outcome<(TaintReport, IfdsResult<Fact>)>, ExecutionError> {
+    let cancel = ctx.config.cancel.as_ref();
+    let registry = build_driver_registry(ctx.config);
+    check_cancel(cancel)?;
+
+    let problem = TaintProblem::try_new_boxed_with_indexed_reactive_and_lex_env(
+        ctx.work_mod,
+        Cow::Borrowed(ctx.links),
+        prop_stores,
+        callgraph,
+        oracle,
+        &registry,
+        ctx.config,
+        ctx.harness_fid,
+        Some(Arc::clone(ctx.reactive_model)),
+        Some(Arc::clone(ctx.static_lex_env)),
+        cancel,
+    )?;
+    check_cancel(cancel)?;
+    #[cfg(test)]
+    let mut problem = problem;
+    #[cfg(test)]
+    if ctx.disable_sparse_for_test {
+        problem.set_disable_sparse_for_test(true);
+    }
+    #[cfg(not(test))]
+    let _ = ctx.disable_sparse_for_test;
+
+    let (gap_graph, result) =
+        solve_ifds_boxed(ctx.work_mod, ctx.links, callgraph, &problem, ctx.config)?;
+    let report = assemble_taint_report(
+        ctx.work_mod,
+        ctx.links,
+        ctx.config,
+        callgraph,
+        &registry,
+        problem,
+        gap_graph,
+        &result,
+        telemetry.rung_used,
+        telemetry.pta_status,
+        telemetry.pta_root_sliced,
+        ctx.has_augmented,
+        ctx.orig_func_len,
+        ctx.orig_inst_len,
+    )?;
+    let ifds_capped = report.ifds_capped;
+    let ifds_steps = report.ifds_steps;
+    Ok(wrap_taint_outcome(
+        ifds_capped,
+        ifds_steps,
+        (report, *result),
+    ))
+}
+
+fn try_run_taint_prepared_full_inner(
     prepared: &PreparedModule<'_>,
     config: &TaintConfig,
     disable_sparse_for_test: bool,
-) -> (TaintReport, IfdsResult<Fact>) {
+) -> Result<Outcome<(TaintReport, IfdsResult<Fact>)>, ExecutionError> {
+    check_cancel(config.cancel.as_ref())?;
     let mut effective_cfg_slot: Option<Box<TaintConfig>> = None;
     let config = resolve_effective_driver_config(prepared, config, &mut effective_cfg_slot);
+    let cancel = config.cancel.as_ref();
     let work_mod = prepared.module();
     let links = prepared.links();
     let harness = prepared.harness();
@@ -802,73 +1249,72 @@ fn run_taint_prepared_full_inner(
     let has_augmented = harness_fid.is_some();
     let orig_func_len = harness.map_or(work_mod.functions.len(), |h| h.base_funcs);
     let orig_inst_len = harness.map_or(work_mod.insts.len(), |h| h.base_insts);
-
-    let prop_stores = build_driver_prop_stores(work_mod, links, static_lex_env);
-    let mut base_holder: Option<Box<CallGraph>> = None;
-    let mut refined_holder: Option<Box<CallGraph>> = None;
-    let (callgraph, oracle, rung_used, pta_root_sliced): (&CallGraph, Box<Oracle<'_>>, u8, bool) =
-        match build_graph_stage(work_mod, links, reactive_model, config, harness_fid) {
-            PrebuiltGraphStage::Rung2 {
-                graph,
-                oracle,
-                root_sliced,
-            } => {
-                let cg: &CallGraph = refined_holder.insert(graph);
-                (cg, oracle, 2u8, root_sliced)
-            }
-            PrebuiltGraphStage::Base(bg) => {
-                let bg_ref: &CallGraph = base_holder.insert(bg);
-                let (refined, oracle, rung) =
-                    build_non_rung2_oracle(work_mod, links, bg_ref, config.alias_rung, harness_fid);
-                let cg: &CallGraph = match refined {
-                    Some(rg) => refined_holder.insert(rg),
-                    None => bg_ref,
-                };
-                (cg, oracle, rung, false)
-            }
-        };
-    let registry = build_driver_registry(config);
-
-    let problem = TaintProblem::new_boxed_with_indexed_reactive_and_lex_env(
-        work_mod,
-        Cow::Borrowed(links),
-        prop_stores,
-        callgraph,
-        oracle,
-        &registry,
-        config,
-        harness_fid,
-        Some(Arc::clone(reactive_model)),
-        Some(Arc::clone(static_lex_env)),
-    );
-    #[cfg(test)]
-    let mut problem = problem;
-    #[cfg(test)]
-    if disable_sparse_for_test {
-        problem.set_disable_sparse_for_test(true);
-    }
-    #[cfg(not(test))]
-    let _ = disable_sparse_for_test;
-
-    let (gap_graph, result) = solve_ifds_boxed(work_mod, links, callgraph, &problem, config);
-    let report = assemble_taint_report(
+    let ctx = DriverRunCtx {
         work_mod,
         links,
         config,
-        callgraph,
-        &registry,
-        problem,
-        gap_graph,
-        &result,
-        rung_used,
-        pta_root_sliced,
+        reactive_model,
+        static_lex_env,
+        harness_fid,
         has_augmented,
         orig_func_len,
         orig_inst_len,
-    );
-    drop(refined_holder);
-    drop(base_holder);
-    (report, *result)
+        disable_sparse_for_test,
+    };
+
+    let prop_stores = build_driver_prop_stores(work_mod, links, static_lex_env);
+    check_cancel(cancel)?;
+    let base_graph = Box::new(CallGraph::build_with_reactive(
+        work_mod,
+        links,
+        reactive_model,
+    ));
+    check_cancel(cancel)?;
+    let converged = {
+        let stage = build_graph_stage(
+            work_mod,
+            links,
+            &base_graph,
+            reactive_model,
+            config,
+            harness_fid,
+        )?;
+        check_cancel(cancel)?;
+        match stage {
+            ResolvedGraphStage::ConvergedRung2(converged) => converged,
+            ResolvedGraphStage::BorrowedBase {
+                refined_graph,
+                oracle,
+                rung_used,
+                pta_status,
+            } => {
+                let callgraph: &CallGraph = refined_graph.as_deref().unwrap_or(&base_graph);
+                let out = finish_taint_with_stage(
+                    &ctx,
+                    prop_stores,
+                    callgraph,
+                    oracle,
+                    StageTelemetry {
+                        rung_used,
+                        pta_status,
+                        pta_root_sliced: false,
+                    },
+                )?;
+                drop(refined_graph);
+                drop(base_graph);
+                return Ok(out);
+            }
+        }
+    };
+    drop(base_graph);
+    let UnpackedRung2Stage {
+        graph,
+        oracle,
+        telemetry,
+    } = unpack_converged_rung2(work_mod, converged);
+    let out = finish_taint_with_stage(&ctx, prop_stores, &graph, oracle, telemetry)?;
+    drop(graph);
+    Ok(out)
 }
 
 /// Scan call sites for sink matches with tainted operands.
@@ -879,14 +1325,18 @@ fn collect_hits(
     callgraph: &CallGraph,
     result: &IfdsResult<Fact>,
     orig_inst_len: usize,
-) -> Vec<SinkHit> {
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<SinkHit>, ExecutionError> {
     if config.sinks.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let name_rules = config.name_rules();
     let zero = Fact::Zero;
     let mut hits = Vec::new();
-    for (iid, edge) in callgraph.sites() {
+    for (idx, (iid, edge)) in callgraph.sites().enumerate() {
+        if (idx & 255) == 0 {
+            check_cancel(cancel)?;
+        }
         if iid.index() >= orig_inst_len
             || !problem.is_sink_call_site(iid)
             || !result.has_non_zero_fact_at(iid, &zero)
@@ -988,6 +1438,9 @@ fn collect_hits(
         .any(|SinkSpec::Call { name }| name == "require")
     {
         for raw in 0..orig_inst_len {
+            if (raw & 255) == 0 {
+                check_cancel(cancel)?;
+            }
             let iid = InstId::new(raw as u32);
             if !problem.is_sink_call_site(iid) || !result.has_non_zero_fact_at(iid, &zero) {
                 continue;
@@ -1015,7 +1468,7 @@ fn collect_hits(
             }
         }
     }
-    hits
+    Ok(hits)
 }
 
 #[cfg(test)]

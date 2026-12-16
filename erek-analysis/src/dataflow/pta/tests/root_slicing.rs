@@ -293,7 +293,11 @@ fn root_sliced_pta_skips_dead_functions_and_resolves_oop_imports_and_callbacks()
     assert!(full.stats().activations >= 30);
     assert_eq!(sliced.stats().activations, 5);
 
-    let (_, tables, stats) = sliced.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = sliced.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // OOP `this.field` inside `Service::readField` resolves single-precisely to `secret_obj`.
@@ -584,7 +588,11 @@ fn root_sliced_pta_filters_lifecycle_harness_unrelated_inits_and_views() {
         out.stats().activations
     );
 
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 
     let ab_ans = oracle.query(ab_loaded_helper, InstId::new(0));
@@ -700,7 +708,11 @@ fn root_sliced_pta_activates_namespace_exports_define_method_and_fits_256k_stack
                 Some(&[entry_fn]),
             );
             assert_eq!(out.stats().activations, 3);
-            let (_, tables, stats) = out.into_parts();
+            let crate::dataflow::pta::PtaParts {
+                graph: _,
+                tables,
+                stats,
+            } = out.into_parts();
             let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
             let ans_ns = oracle.query(loaded_ns_val, InstId::new(0));

@@ -16,7 +16,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{DefineClassData, EnvBase};
@@ -31,6 +31,7 @@ use crate::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint_with_sparse_for
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{ChannelValueOperand, ChannelValueWrite};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -233,8 +234,11 @@ fn with_prob(m: &Module, cfg: &TaintConfig, f: impl FnOnce(&TaintProblem<'_>)) {
     let links = ModuleLinkTable::build(m);
     let ps = ClassPropStores::build(m);
     let base_cg = CallGraph::build_with_links(m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, &base_cg, &PtaConfig::default(), None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, &links, &base_cg, &PtaConfig::default(), None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     let reg = SummaryRegistry::with_builtins();
     let prob =
@@ -1182,8 +1186,9 @@ fn reactive_custom_calls_global_store_heap_and_any_index_channel() {
             })
             .with_taint(move |_ctx, idx| {
                 idx.channel_write_calls
-                    .insert(soc_iid, vec![(card_sym, v_card)]);
-                idx.channel_value_operands.push((card_sym, soc_iid, v_card));
+                    .insert(soc_iid, vec![ChannelValueOperand::new(card_sym, v_card)]);
+                idx.channel_value_operands
+                    .push(ChannelValueWrite::new(card_sym, soc_iid, v_card));
                 idx.channel_read_calls.insert(get_card_iid, card_sym);
                 idx.channel_global_readers.push((card_sym, f_main_m));
             })
@@ -1699,8 +1704,11 @@ fn fact_channel_delivery_deduplicates_readers_and_lowers_min_seeded_pos() {
         harness_func: hfid,
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(pm, links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(pm, links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(pm, tables, stats));
     let reg = SummaryRegistry::with_builtins();
     let prob =
@@ -2113,8 +2121,11 @@ fn coalesced_case3_and_proj_root_batch_tags_dedup_wildcard_projections() {
         harness_func: hfid,
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(pm, links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(pm, links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(pm, tables, stats));
     let reg = SummaryRegistry::with_builtins();
     let prob =

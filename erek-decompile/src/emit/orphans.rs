@@ -42,6 +42,7 @@ pub(crate) fn parse_fallback_lexenv(name: &str) -> Option<(usize, usize)> {
 }
 
 /// Precomputed per-function root `Op::NewLexEnv` ownership table across `module`.
+#[derive(Clone)]
 pub(crate) struct OrphanScopeTable {
     owned_entry_frames: Vec<Option<(usize, u16)>>,
     consumed: BTreeSet<FuncId>,

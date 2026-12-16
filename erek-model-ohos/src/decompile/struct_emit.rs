@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use erek_decompile::sugar::{
-    ClassDecoratorPlan, ClassDecorators, ConstMethodRefCache, DecoratedMemberKey, Emitter, Expr,
-    Leaf, Lit, LogicalOp, MemberAttrs, ObjEntry, SNode, Stmt, effective_kind,
-    extract_ts_decorators, is_legal_ident, lex_decls, lit_of, render_string, sanitize,
+    ClassDecoratorPlan, ClassDecorators, ClassMember, ConstMethodRefCache, DecoratedMemberKey,
+    Emitter, Expr, Leaf, Lit, LogicalOp, MemberAttrs, ObjEntry, SNode, Stmt, TopLevelSugarEmit,
+    effective_kind, extract_ts_decorators, is_legal_ident, lex_decls, render_string, sanitize,
 };
+use erek_ir::consts::ConstView;
 use erek_ir::id::{ConstId, FuncId};
-use erek_ir::module::{FunctionKind, Module};
+use erek_ir::module::FunctionKind;
 use erek_ir::op::CallKind;
 
 use crate::generated::arkui_tables::{
@@ -755,10 +756,9 @@ pub(super) fn is_view_heritage(heritage: Option<&Expr>, env: &BTreeMap<String, E
 
 pub(super) fn classify_arkui_class(
     heritage: Option<&Expr>,
-    members: ConstId,
+    members: &[ClassMember],
     cls_decs: Option<&ClassDecorators>,
     env: &BTreeMap<String, Expr>,
-    module: Option<&Module>,
     ctor_body: Option<&[SNode]>,
 ) -> Option<ArkUiClassKind> {
     let mut has_comp_v1 = false;
@@ -847,26 +847,20 @@ pub(super) fn classify_arkui_class(
         });
     }
 
-    if let Some(m) = module
-        && let Some(items) = lit_of(m, members).and_then(Lit::into_array)
-    {
-        let mut saw_set_controller = false;
-        let mut saw_initial_render = false;
-        for it in &items {
-            if let Lit::String(s) = it {
-                if s == "setController" {
-                    saw_set_controller = true;
-                } else if s == "initialRender" {
-                    saw_initial_render = true;
-                }
-            }
+    let mut saw_set_controller = false;
+    let mut saw_initial_render = false;
+    for cm in members {
+        if cm.name == "setController" {
+            saw_set_controller = true;
+        } else if cm.name == "initialRender" {
+            saw_initial_render = true;
         }
-        if saw_set_controller && saw_initial_render {
-            return Some(ArkUiClassKind::ViewStruct {
-                version: ArkUiViewVersion::V1,
-                base_is_custom_dialog: true,
-            });
-        }
+    }
+    if saw_set_controller && saw_initial_render {
+        return Some(ArkUiClassKind::ViewStruct {
+            version: ArkUiViewVersion::V1,
+            base_is_custom_dialog: true,
+        });
     }
 
     if has_obs_v2 {
@@ -909,8 +903,8 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
         expr_name: String,
         ctor: FuncId,
         heritage: Option<Expr>,
-        members: ConstId,
-        member_attrs: Vec<MemberAttrs>,
+        member_buffer: ConstId,
+        members: Vec<ClassMember>,
         kind: ArkUiClassKind,
         cls_decs: Option<ClassDecorators>,
         extra_members: Vec<ExtraClassMember>,
@@ -972,8 +966,8 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
                                     ctor,
                                     name: cname,
                                     heritage,
+                                    member_buffer,
                                     members,
-                                    member_attrs,
                                     sendable: false,
                                 },
                             )) = extract_leaf_class_def(l)
@@ -987,10 +981,9 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
                                     .then(|| em.peek_prepared(*ctor, false).body().to_vec());
                                 if let Some(kind) = classify_arkui_class(
                                     heritage.as_deref(),
-                                    *members,
+                                    members,
                                     merged_decs.as_ref(),
                                     &env,
-                                    Some(em.module()),
                                     ctor_body_opt.as_deref(),
                                 ) {
                                     let mut extra =
@@ -1009,8 +1002,8 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
                                         expr_name: sanitize(cname),
                                         ctor: *ctor,
                                         heritage: heritage.as_deref().cloned(),
-                                        members: *members,
-                                        member_attrs: member_attrs.clone(),
+                                        member_buffer: *member_buffer,
+                                        members: members.clone(),
                                         kind,
                                         cls_decs: merged_decs,
                                         extra_members: extra,
@@ -1098,8 +1091,8 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
             &cand.binding_name,
             cand.ctor,
             cand.heritage.as_ref(),
-            cand.members,
-            &cand.member_attrs,
+            cand.member_buffer,
+            &cand.members,
             &cand.extra_members,
             cand.kind,
             cand.cls_decs.as_ref(),
@@ -1273,9 +1266,17 @@ fn collect_inline_funcs_from_expr(
     while let Some(cur) = estack.pop() {
         match cur {
             Expr::Closure { body, .. } => out.push((*body, false)),
-            Expr::Class { ctor, members, .. } => {
+            Expr::Class {
+                ctor,
+                member_buffer,
+                members,
+                ..
+            } => {
                 out.push((*ctor, false));
-                for &m in method_refs.get(*members) {
+                for cm in members {
+                    out.push((cm.func, false));
+                }
+                for &m in method_refs.get(*member_buffer) {
                     out.push((m, false));
                 }
             }
@@ -1660,8 +1661,8 @@ pub(super) fn emit_arkui_class_or_struct(
     raw_name: &str,
     ctor: FuncId,
     heritage: Option<&Expr>,
-    members: ConstId,
-    member_attrs: &[MemberAttrs],
+    member_buffer: ConstId,
+    members: &[ClassMember],
     extra_members: &[ExtraClassMember],
     class_kind: ArkUiClassKind,
     cls_decs: Option<&ClassDecorators>,
@@ -1679,8 +1680,8 @@ pub(super) fn emit_arkui_class_or_struct(
             indent,
             raw_name,
             ctor,
+            member_buffer,
             members,
-            member_attrs,
             extra_members,
             version,
             base_is_custom_dialog,
@@ -1696,8 +1697,8 @@ pub(super) fn emit_arkui_class_or_struct(
             raw_name,
             ctor,
             heritage,
+            member_buffer,
             members,
-            member_attrs,
             extra_members,
             version,
             cls_decs,
@@ -1717,8 +1718,8 @@ fn emit_arkui_struct(
     indent: usize,
     raw_name: &str,
     ctor: FuncId,
-    members: ConstId,
-    member_attrs: &[MemberAttrs],
+    member_buffer: ConstId,
+    members: &[ClassMember],
     extra_members: &[ExtraClassMember],
     mut view_version: ArkUiViewVersion,
     base_is_custom_dialog: bool,
@@ -1727,9 +1728,12 @@ fn emit_arkui_struct(
     mut is_entry: bool,
     out: &mut String,
 ) -> bool {
-    let Some(items) = lit_of(em.module(), members).and_then(Lit::into_array) else {
+    if !matches!(
+        em.module().consts.get(member_buffer),
+        Some(ConstView::ArrayLiteral(_))
+    ) {
         return false;
-    };
+    }
 
     let mut is_custom_dialog = base_is_custom_dialog;
     let mut is_reusable_v1 = false;
@@ -1755,36 +1759,26 @@ fn emit_arkui_struct(
     let mut method_entries: Vec<(String, FuncId, Option<&MemberAttrs>, Option<FunctionKind>)> =
         Vec::new();
     let mut seen_fids = BTreeSet::new();
-    let mut pending_name: Option<String> = None;
-    let mut midx = 0usize;
-    for item in &items {
-        match item {
-            Lit::String(s) => pending_name = Some(s.clone()),
-            Lit::MethodRef(f) => {
-                let mname = pending_name
-                    .take()
-                    .unwrap_or_else(|| format!("m${}", f.index()));
-                let attrs = member_attrs.get(midx);
-                midx += 1;
-                if mname == "getEntryName" {
-                    is_entry = true;
-                }
-                if mname == "setController" {
-                    is_custom_dialog = true;
-                }
-                if view_version == ArkUiViewVersion::V2
-                    && matches!(
-                        mname.as_str(),
-                        "resetStateVarsOnReuse" | "__resetStateVarsOnReuse__Internal"
-                    )
-                {
-                    is_reusable_v2 = true;
-                }
-                seen_fids.insert(*f);
-                method_entries.push((mname, *f, attrs, None));
-            }
-            _ => {}
+    for cm in members {
+        let mname = cm.name.clone();
+        let f = cm.func;
+        let attrs = cm.attrs.as_ref();
+        if mname == "getEntryName" {
+            is_entry = true;
         }
+        if mname == "setController" {
+            is_custom_dialog = true;
+        }
+        if view_version == ArkUiViewVersion::V2
+            && matches!(
+                mname.as_str(),
+                "resetStateVarsOnReuse" | "__resetStateVarsOnReuse__Internal"
+            )
+        {
+            is_reusable_v2 = true;
+        }
+        seen_fids.insert(f);
+        method_entries.push((mname, f, attrs, None));
     }
     for emem in extra_members {
         if emem.name == "getEntryName" {
@@ -1996,37 +1990,27 @@ fn emit_arkui_observed_class(
     raw_name: &str,
     ctor: FuncId,
     heritage: Option<&Expr>,
-    members: ConstId,
-    member_attrs: &[MemberAttrs],
+    member_buffer: ConstId,
+    members: &[ClassMember],
     extra_members: &[ExtraClassMember],
     version: ArkUiViewVersion,
     cls_decs: Option<&ClassDecorators>,
     dec_env: &BTreeMap<String, Expr>,
     out: &mut String,
 ) -> bool {
-    let Some(items) = lit_of(em.module(), members).and_then(Lit::into_array) else {
+    if !matches!(
+        em.module().consts.get(member_buffer),
+        Some(ConstView::ArrayLiteral(_))
+    ) {
         return false;
-    };
+    }
 
     let mut method_entries: Vec<(String, FuncId, Option<&MemberAttrs>, Option<FunctionKind>)> =
         Vec::new();
     let mut seen_fids = BTreeSet::new();
-    let mut pending_name: Option<String> = None;
-    let mut midx = 0usize;
-    for item in &items {
-        match item {
-            Lit::String(s) => pending_name = Some(s.clone()),
-            Lit::MethodRef(f) => {
-                let mname = pending_name
-                    .take()
-                    .unwrap_or_else(|| format!("m${}", f.index()));
-                let attrs = member_attrs.get(midx);
-                midx += 1;
-                seen_fids.insert(*f);
-                method_entries.push((mname, *f, attrs, None));
-            }
-            _ => {}
-        }
+    for cm in members {
+        seen_fids.insert(cm.func);
+        method_entries.push((cm.name.clone(), cm.func, cm.attrs.as_ref(), None));
     }
     for emem in extra_members {
         if seen_fids.insert(emem.func) {
@@ -2864,7 +2848,7 @@ pub(super) fn try_emit_arkui_top_level_func(
     name_hint: Option<&str>,
     count_as_top_func: bool,
     out: &mut String,
-) -> Option<(String, String)> {
+) -> Option<TopLevelSugarEmit> {
     let fd = em.module().func(func)?;
     if fd.role.is_module_init() {
         return None;
@@ -2930,7 +2914,10 @@ pub(super) fn try_emit_arkui_top_level_func(
         if count_as_top_func && em.current_fn_has_fallback() {
             em.stats_mut().functions_with_fallbacks += 1;
         }
-        return Some((emitted_name, rf.name));
+        return Some(TopLevelSugarEmit {
+            emitted_name,
+            raw_name: rf.name,
+        });
     }
 
     let (rf, mut mbody) = em.func_nodes(func, false);
@@ -2958,7 +2945,10 @@ pub(super) fn try_emit_arkui_top_level_func(
         if count_as_top_func && em.current_fn_has_fallback() {
             em.stats_mut().functions_with_fallbacks += 1;
         }
-        return Some((emitted_name, rf.name));
+        return Some(TopLevelSugarEmit {
+            emitted_name,
+            raw_name: rf.name,
+        });
     }
 
     // 3. Standalone `@Builder`
@@ -2997,7 +2987,10 @@ pub(super) fn try_emit_arkui_top_level_func(
     if count_as_top_func && em.current_fn_has_fallback() {
         em.stats_mut().functions_with_fallbacks += 1;
     }
-    Some((emitted_name, rf.name))
+    Some(TopLevelSugarEmit {
+        emitted_name,
+        raw_name: rf.name,
+    })
 }
 
 fn emit_extend_or_styles_body(

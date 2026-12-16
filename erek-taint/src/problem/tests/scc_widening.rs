@@ -18,7 +18,7 @@ use erek_analysis::callgraph::{CallGraph, ClosedDispatchOracle};
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::IfdsResult;
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{DefineClassData, EnvBase, OwnStoreKind};
@@ -34,6 +34,7 @@ use crate::driver::{
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{ChannelValueOperand, ChannelValueWrite};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -404,8 +405,11 @@ fn build_rung2_oracle<'m>(
         reactive_model: rm.clone(),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, links, &base_cg, &pta_cfg, None).into_parts();
     assert!(!stats.capped && !stats.root_sliced);
     (
         cg,
@@ -772,8 +776,10 @@ fn wave24_mega_storage_canary_scc_ladder_widen_and_one_way_dag_view_isolation() 
             let d0 = crate::reactive::ChannelDomain::DOMAIN_0;
             for &(wiid, k_sym, st_obj) in &mega_writes_taint {
                 let csym = crate::reactive::channel_sym(d0, k_sym);
-                idx.channel_write_calls.insert(wiid, vec![(csym, st_obj)]);
-                idx.channel_value_operands.push((csym, wiid, st_obj));
+                idx.channel_write_calls
+                    .insert(wiid, vec![ChannelValueOperand::new(csym, st_obj)]);
+                idx.channel_value_operands
+                    .push(ChannelValueWrite::new(csym, wiid, st_obj));
             }
             idx.channel_read_calls
                 .insert(dyn_get_iid, crate::reactive::DOMAIN_0_ANY_SYM);

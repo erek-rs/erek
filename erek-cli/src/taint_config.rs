@@ -29,7 +29,7 @@ mod tests {
 
     use erek::analysis as erek_analysis;
     use erek::taint::platform::TaintPlatformModel;
-    use erek::taint::{Endpoint, SinkSpec, SourceSpec};
+    use erek::taint::{ArityMatch, Endpoint, SinkSpec, SourceSpec, SummaryRule};
 
     use super::*;
 
@@ -185,9 +185,13 @@ mod tests {
         assert_eq!(cfg.pta_step_budget, Some(12345));
         assert_eq!(cfg.ifds_step_budget, Some(67890));
         assert_eq!(cfg.max_field_chain, 3);
-        let (name, arity, summary) = &cfg.extra_summaries[0];
+        let SummaryRule {
+            name,
+            arity,
+            summary,
+        } = &cfg.extra_summaries[0];
         assert_eq!(name, "sanitize");
-        assert_eq!(*arity, Some(1));
+        assert_eq!(*arity, ArityMatch::Exact(1));
         assert_eq!(summary.doc, "identity");
         assert!(summary.exclusive);
         assert_eq!(summary.flows.len(), 1);
@@ -287,7 +291,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let (_, _, summary) = &cfg.extra_summaries[0];
+        let summary = &cfg.extra_summaries[0].summary;
         assert_eq!(summary.flows.len(), 2);
         assert_eq!(summary.flows[0].from, Endpoint::AnyParamFrom(0));
         assert_eq!(summary.flows[0].to, Endpoint::Return);

@@ -1,5 +1,6 @@
-//! OpenHarmony SDK lifecycle (`UIAbility`, `*ExtensionAbility`, `AbilityStage`)
-//! & ArkUI (`ViewPU`, `AppStorage`, `LocalStorage`) identifier classification (`ADR-26` §3).
+//! Unshadowed OpenHarmony SDK lifecycle (`UIAbility`, `*ExtensionAbility`,
+//! `AbilityStage`) and ArkUI (`ViewPU`, `ViewV2`, `AppStorage`, `LocalStorage`)
+//! identifier classification.
 
 use std::collections::HashMap;
 

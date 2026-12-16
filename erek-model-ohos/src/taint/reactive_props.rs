@@ -9,7 +9,8 @@ use erek_analysis::dataflow::heap::peel_movs;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Modifiers, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
-    CONTEXT_ANY_SYM, ReactiveTaintIndex, ScopedPropKey, WrapperReadPruneCtx, channel_any_sym,
+    CONTEXT_ANY_SYM, ChannelValueWrite, ContextProviderLink, HandleSetCall, ReactiveTaintIndex,
+    ScopedPropKey, WrapperOwnerProp, WrapperReadPruneCtx, WrapperSetCall, channel_any_sym,
     context_sym, is_domain_sym, prune_pure_wrapper_channel_reads,
 };
 
@@ -63,21 +64,25 @@ pub(super) fn associate_reactive_props_and_readers(
     let mut writable_map: BTreeMap<ScopedPropKey, BTreeSet<Sym>> = BTreeMap::new();
     let mut synched_two_way_props_map: BTreeMap<ScopedPropKey, Vec<(InstId, ValueId)>> =
         BTreeMap::new();
-    let mut wrapper_owner_props: HashMap<InstId, Vec<(InstId, ValueId, Sym)>> = HashMap::new();
+    let mut wrapper_owner_props: HashMap<InstId, Vec<WrapperOwnerProp>> = HashMap::new();
     let mut wrapper_get_calls: HashMap<InstId, ValueId> = HashMap::new();
-    let mut wrapper_set_calls: HashMap<InstId, (ValueId, ValueId)> = HashMap::new();
+    let mut wrapper_set_calls: HashMap<InstId, WrapperSetCall> = HashMap::new();
     let mut handle_get_calls: HashMap<InstId, Vec<InstId>> = HashMap::new();
-    let mut handle_set_calls: HashMap<InstId, (Vec<InstId>, ValueId)> = HashMap::new();
+    let mut handle_set_calls: HashMap<InstId, HandleSetCall> = HashMap::new();
 
     let insert_with_peers = |map: &mut BTreeMap<ScopedPropKey, BTreeSet<Sym>>,
                              cid: ClassId,
                              csite: Option<InstId>,
                              prop: Sym,
                              sym: Sym| {
-        map.entry((cid, csite, prop)).or_default().insert(sym);
+        map.entry(ScopedPropKey::new(cid, csite, prop))
+            .or_default()
+            .insert(sym);
         if let Some(peers) = idx.bridged_peers.get(&prop) {
             for &peer in peers {
-                map.entry((cid, csite, peer)).or_default().insert(sym);
+                map.entry(ScopedPropKey::new(cid, csite, peer))
+                    .or_default()
+                    .insert(sym);
             }
         }
     };
@@ -88,20 +93,20 @@ pub(super) fn associate_reactive_props_and_readers(
         let csite = Some(spec.cls_site);
         insert_with_peers(&mut readable_map, spec.class_id, csite, spec.prop_sym, csym);
         insert_with_peers(&mut writable_map, spec.class_id, csite, spec.prop_sym, csym);
-        v2_direct_read_props.insert((spec.class_id, csite, spec.prop_sym));
+        v2_direct_read_props.insert(ScopedPropKey::new(spec.class_id, csite, spec.prop_sym));
         if let Some(peers) = idx.bridged_peers.get(&spec.prop_sym) {
             for &peer in peers {
-                v2_direct_read_props.insert((spec.class_id, csite, peer));
+                v2_direct_read_props.insert(ScopedPropKey::new(spec.class_id, csite, peer));
             }
         }
     }
     for &(child_cid, cs, prop_sym, psym) in &v2_param_props {
         let csite = Some(cs);
         insert_with_peers(&mut readable_map, child_cid, csite, prop_sym, psym);
-        v2_direct_read_props.insert((child_cid, csite, prop_sym));
+        v2_direct_read_props.insert(ScopedPropKey::new(child_cid, csite, prop_sym));
         if let Some(peers) = idx.bridged_peers.get(&prop_sym) {
             for &peer in peers {
-                v2_direct_read_props.insert((child_cid, csite, peer));
+                v2_direct_read_props.insert(ScopedPropKey::new(child_cid, csite, peer));
             }
         }
         if let Some(raw_name) = module.sym.resolve(prop_sym)
@@ -109,7 +114,7 @@ pub(super) fn associate_reactive_props_and_readers(
             && let Some(ob_sym) = module.sym.get(&format!("__ob_{raw_name}"))
         {
             insert_with_peers(&mut readable_map, child_cid, csite, ob_sym, psym);
-            v2_direct_read_props.insert((child_cid, csite, ob_sym));
+            v2_direct_read_props.insert(ScopedPropKey::new(child_cid, csite, ob_sym));
         }
     }
 
@@ -147,10 +152,10 @@ pub(super) fn associate_reactive_props_and_readers(
                         if let Some(ValueDef::Inst(wiid)) = module.value(pv).map(|v| v.def) {
                             local_prop_wrapper.insert(*name, wiid);
                             let entry = wrapper_owner_props.entry(wiid).or_default();
-                            entry.push((iid, *object, *name));
+                            entry.push(WrapperOwnerProp::new(iid, *object, *name));
                             if let Some(peers) = idx.bridged_peers.get(name) {
                                 for &peer in peers {
-                                    entry.push((iid, *object, peer));
+                                    entry.push(WrapperOwnerProp::new(iid, *object, peer));
                                 }
                             }
                         }
@@ -176,10 +181,16 @@ pub(super) fn associate_reactive_props_and_readers(
                                 list.push(pair);
                             }
                         };
-                        push_pair((f_cid, cls_site, *name), &mut synched_two_way_props_map);
+                        push_pair(
+                            ScopedPropKey::new(f_cid, cls_site, *name),
+                            &mut synched_two_way_props_map,
+                        );
                         if let Some(peers) = idx.bridged_peers.get(name) {
                             for &peer in peers {
-                                push_pair((f_cid, cls_site, peer), &mut synched_two_way_props_map);
+                                push_pair(
+                                    ScopedPropKey::new(f_cid, cls_site, peer),
+                                    &mut synched_two_way_props_map,
+                                );
                             }
                         }
                     }
@@ -193,7 +204,11 @@ pub(super) fn associate_reactive_props_and_readers(
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                if let Some(&(psym, val_arg)) = provide_calls.get(&iid) {
+                if let Some(&ContextProviderLink {
+                    context_sym: psym,
+                    value: val_arg,
+                }) = provide_calls.get(&iid)
+                {
                     let pv = peel_movs(module, val_arg);
                     let bound_prop = local_wrapper_prop.get(&pv).copied().or_else(|| {
                         let ValueDef::Inst(liid) = module.value(pv)?.def else {
@@ -211,7 +226,7 @@ pub(super) fn associate_reactive_props_and_readers(
                         if let Some(&wiid) = local_prop_wrapper.get(&bp)
                             && let Some(&init_v) = wrapper_init_args.get(&wiid)
                         {
-                            channel_value_operands.push((psym, wiid, init_v));
+                            channel_value_operands.push(ChannelValueWrite::new(psym, wiid, init_v));
                         }
                     }
                 }
@@ -255,8 +270,9 @@ pub(super) fn associate_reactive_props_and_readers(
                                 handle_get_calls.insert(iid, hs_list.clone());
                             }
                             (Some("set" | "reset"), [val_v, ..]) => {
-                                wrapper_set_calls.insert(iid, (recv, *val_v));
-                                handle_set_calls.insert(iid, (hs_list.clone(), *val_v));
+                                wrapper_set_calls.insert(iid, WrapperSetCall::new(recv, *val_v));
+                                handle_set_calls
+                                    .insert(iid, HandleSetCall::new(hs_list.clone(), *val_v));
                             }
                             (
                                 Some(
@@ -292,7 +308,7 @@ pub(super) fn associate_reactive_props_and_readers(
                             wrapper_get_calls.insert(iid, recv);
                         }
                         (Some("set" | "reset"), [val_v, ..]) => {
-                            wrapper_set_calls.insert(iid, (recv, *val_v));
+                            wrapper_set_calls.insert(iid, WrapperSetCall::new(recv, *val_v));
                         }
                         _ => {}
                     }
@@ -332,8 +348,10 @@ pub(super) fn associate_reactive_props_and_readers(
                                     handle_get_calls.insert(iid, hs_list.clone());
                                 }
                                 ("set" | "reset", [val_v, ..]) => {
-                                    wrapper_set_calls.insert(iid, (recv, *val_v));
-                                    handle_set_calls.insert(iid, (hs_list.clone(), *val_v));
+                                    wrapper_set_calls
+                                        .insert(iid, WrapperSetCall::new(recv, *val_v));
+                                    handle_set_calls
+                                        .insert(iid, HandleSetCall::new(hs_list.clone(), *val_v));
                                 }
                                 (
                                     "aboutToBeDeleted"
@@ -414,7 +432,10 @@ pub(super) fn associate_reactive_props_and_readers(
         }
     };
 
-    for &(csym, _, _) in &channel_value_operands {
+    for &ChannelValueWrite {
+        channel_sym: csym, ..
+    } in &channel_value_operands
+    {
         mark_dyn_writer(
             csym,
             &mut has_dynamic_provider,
@@ -447,7 +468,11 @@ pub(super) fn associate_reactive_props_and_readers(
                         }
                     }
                 }
-                if let Some((hs_list, val_v)) = handle_set_calls.get(&iid) {
+                if let Some(HandleSetCall {
+                    handle_sites: hs_list,
+                    value: val_v,
+                }) = handle_set_calls.get(&iid)
+                {
                     for &hs in hs_list {
                         if let Some(info) = idx.channel_handles.get(&hs)
                             && info.is_two_way
@@ -459,13 +484,17 @@ pub(super) fn associate_reactive_props_and_readers(
                                 &mut has_dynamic_local_storage_writer,
                                 &mut has_dynamic_v2_storage_writer,
                             );
-                            channel_value_operands.push((info.channel_sym, iid, *val_v));
+                            channel_value_operands.push(ChannelValueWrite::new(
+                                info.channel_sym,
+                                iid,
+                                *val_v,
+                            ));
                         }
                     }
                 }
                 match &inst.op {
                     Op::LoadProp { name, .. } => {
-                        let key = (f_cid, cls_site, *name);
+                        let key = ScopedPropKey::new(f_cid, cls_site, *name);
                         if let Some(syms) = readable_channel_props.get(&key) {
                             for &sym in syms {
                                 reader_set.insert((sym, fid));
@@ -489,8 +518,8 @@ pub(super) fn associate_reactive_props_and_readers(
                         ..
                     } => {
                         if !wrapper_val_sites.contains(&peel_movs(module, *value))
-                            && let Some(syms) =
-                                writable_channel_props.get(&(f_cid, cls_site, *name))
+                            && let Some(syms) = writable_channel_props
+                                .get(&ScopedPropKey::new(f_cid, cls_site, *name))
                         {
                             for &sym in syms {
                                 mark_dyn_writer(
@@ -500,7 +529,8 @@ pub(super) fn associate_reactive_props_and_readers(
                                     &mut has_dynamic_local_storage_writer,
                                     &mut has_dynamic_v2_storage_writer,
                                 );
-                                channel_value_operands.push((sym, iid, *value));
+                                channel_value_operands
+                                    .push(ChannelValueWrite::new(sym, iid, *value));
                             }
                         }
                         if let Some(ValueDef::Inst(load_iid)) =
@@ -599,14 +629,19 @@ pub(super) fn associate_reactive_props_and_readers(
                     }
                     if let Some(ValueDef::Inst(liid)) = module.value(recv).map(|v| v.def)
                         && let Some(Op::LoadProp { name, .. }) = module.inst(liid).map(|i| &i.op)
-                        && let Some(syms) = readable_channel_props.get(&(f_cid, cls_site, *name))
+                        && let Some(syms) =
+                            readable_channel_props.get(&ScopedPropKey::new(f_cid, cls_site, *name))
                     {
                         for &sym in syms {
                             reader_set.insert((sym, fid));
                         }
                     }
                 }
-                if let Some(&(recv, val_v)) = wrapper_set_calls.get(&iid) {
+                if let Some(&WrapperSetCall {
+                    receiver: recv,
+                    value: val_v,
+                }) = wrapper_set_calls.get(&iid)
+                {
                     if let Some(syms) = writable_wrapper_vals.get(&recv) {
                         for &sym in syms {
                             mark_dyn_writer(
@@ -616,12 +651,13 @@ pub(super) fn associate_reactive_props_and_readers(
                                 &mut has_dynamic_local_storage_writer,
                                 &mut has_dynamic_v2_storage_writer,
                             );
-                            channel_value_operands.push((sym, iid, val_v));
+                            channel_value_operands.push(ChannelValueWrite::new(sym, iid, val_v));
                         }
                     }
                     if let Some(ValueDef::Inst(liid)) = module.value(recv).map(|v| v.def)
                         && let Some(Op::LoadProp { name, .. }) = module.inst(liid).map(|i| &i.op)
-                        && let Some(syms) = writable_channel_props.get(&(f_cid, cls_site, *name))
+                        && let Some(syms) =
+                            writable_channel_props.get(&ScopedPropKey::new(f_cid, cls_site, *name))
                     {
                         for &sym in syms {
                             mark_dyn_writer(
@@ -631,7 +667,7 @@ pub(super) fn associate_reactive_props_and_readers(
                                 &mut has_dynamic_local_storage_writer,
                                 &mut has_dynamic_v2_storage_writer,
                             );
-                            channel_value_operands.push((sym, iid, val_v));
+                            channel_value_operands.push(ChannelValueWrite::new(sym, iid, val_v));
                         }
                     }
                 }

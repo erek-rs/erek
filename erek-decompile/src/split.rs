@@ -12,10 +12,11 @@ use std::convert::Infallible;
 
 use erek_ir::consts::ConstView;
 use erek_ir::id::{ClassId, FuncId};
-use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, Module};
+use erek_ir::module::{ClassData, EsModule, ExportDecl, Module};
 use erek_ir::op::{ModuleVarKind, Op};
 use rayon::prelude::*;
 
+use crate::anchor::{AnchorOverflowError, SourceAnchor};
 use crate::consts::{render_pool_string, render_sym_string, sym_str};
 use crate::emit::{
     BatchLimits, DecompileExtension, DecompileStats, EmitOptions, Emitter, ExportLocalIndex,
@@ -23,9 +24,9 @@ use crate::emit::{
     collect_orphans_for_funcs, collect_root_init_decls, consumed_functions_cached,
     emit_esm_imports, func_may_have_orphan_lexenv, index_has_fallback_module_slot,
     module_facing_name, next_bounded_top_batch_split_cached, precompute_func_inst_weights,
-    prepare_func_only, try_extend_batch_funcs_split_cached,
+    prepare_func_ex, try_extend_batch_funcs_split_cached,
 };
-use crate::legalize::{Legalizer, sanitize};
+use crate::legalize::sanitize;
 use crate::names::{DecompileIndex, module_slot_fallback};
 use crate::recover::recover_func_with_index;
 use crate::split_records::{
@@ -33,7 +34,11 @@ use crate::split_records::{
 };
 
 /// Pluggable path-peeling, external-SDK filtering, and intra-bundle specifier
-/// resolution policy for `--split-modules` (`ADR-26` §3).
+/// resolution policy for `--split-modules`.
+///
+/// Platform model crates supply container-specific URI peeling, external-SDK
+/// stub filtering, and internal bundle lookup hooks through this table while
+/// keeping `erek-decompile` container- and bundler-neutral.
 #[derive(Clone, Copy, Debug)]
 pub struct SplitPathPolicy {
     /// Strip surrounding class-descriptor delimiters (default: peels outer
@@ -111,6 +116,27 @@ impl RecordPathMap {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a [`RecordPathMap`] from an [`erek_ir::SymbolOverlay`]'s
+    /// [`erek_ir::SymbolOverlay::exact_record_paths`] and
+    /// [`erek_ir::SymbolOverlay::record_segment_fallbacks`] tables (`#148`).
+    #[must_use]
+    pub fn from_symbol_overlay(overlay: &erek_ir::SymbolOverlay) -> Self {
+        let exact_paths = overlay
+            .exact_record_paths()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let segment_fallbacks = overlay
+            .record_segment_fallbacks()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Self {
+            exact_paths,
+            segment_fallbacks,
+        }
     }
 
     /// Return `true` when both `exact_paths` and `segment_fallbacks` are empty.
@@ -191,6 +217,20 @@ pub enum SplitFileKind {
     Json,
 }
 
+/// Lightweight metadata for one planned output file in
+/// [`crate::PreparedDecompile::split_plan`] (`#148`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedSplitFile {
+    /// Safe POSIX-separated relative output path (e.g. `"pages/Index.js"` or
+    /// `"cfg.json"`), guaranteed free of `..`, leading `/`, drive prefixes,
+    /// and Windows reserved device names.
+    pub rel_path: String,
+    /// Kind of this split record (`Module`, `Script`, or `Json`).
+    pub kind: SplitFileKind,
+    /// Owning [`ClassId`] in `Module::classes`.
+    pub class_id: ClassId,
+}
+
 /// One file produced by [`decompile_module_split`] or [`decompile_module_split_each`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitFile {
@@ -208,6 +248,10 @@ pub struct SplitFile {
     pub text: String,
     /// Per-file decompile statistics (zeroed for `Json` records).
     pub stats: DecompileStats,
+    /// Three-way source anchors relative to [`Self::text`], sorted by
+    /// `(text_span.start, text_span.end)` when [`EmitOptions::capture_anchors`]
+    /// is `true` (empty otherwise).
+    pub anchors: Vec<SourceAnchor>,
 }
 
 /// Multi-file decompile output for a `--merge-abc` (or single-record) [`Module`].
@@ -403,6 +447,12 @@ fn json_content_of(module: &Module, cls: &ClassData) -> Option<String> {
 ///   [`EmitOptions::split_policy`] into relative POSIX imports.
 /// - On standalone single-module containers (`L_GLOBAL;`), emits a single
 ///   file named after `L_GLOBAL;`'s `source_file` (or `index.<ext>`).
+///
+/// When [`EmitOptions::capture_anchors`] is `true` and an emitted
+/// [`SplitFile::text`] exceeds `u32::MAX` UTF-8 bytes, that file's
+/// [`SplitFile::anchors`] degrades cleanly to empty while preserving `text` and
+/// `stats`; use [`try_decompile_module_split`] to receive a typed
+/// [`AnchorOverflowError`] instead.
 pub fn decompile_module_split(module: &Module, opts: &EmitOptions) -> SplitDecompiledModule {
     let mut files = Vec::new();
     let stats = match decompile_module_split_each(module, opts, |sf| -> Result<(), Infallible> {
@@ -413,6 +463,50 @@ pub fn decompile_module_split(module: &Module, opts: &EmitOptions) -> SplitDecom
         Err(never) => match never {},
     };
     SplitDecompiledModule { files, stats }
+}
+
+/// Fallibly partition and decompile `module` into a multi-file directory tree,
+/// returning [`AnchorOverflowError`] if [`EmitOptions::capture_anchors`] is
+/// `true` and any emitted [`SplitFile::text`] exceeds `u32::MAX` UTF-8 bytes
+/// (`#148`).
+pub fn try_decompile_module_split(
+    module: &Module,
+    options: &EmitOptions,
+) -> Result<SplitDecompiledModule, AnchorOverflowError> {
+    try_decompile_module_split_with_prebuilt(module, options, None, None, None, None)
+}
+
+pub(crate) fn try_decompile_module_split_with_prebuilt(
+    module: &Module,
+    options: &EmitOptions,
+    prebuilt_index: Option<&DecompileIndex>,
+    prebuilt_weights: Option<&[u32]>,
+    prebuilt_dynamic_plan: Option<&DynamicSplitPlan>,
+    prebuilt_static_plan: Option<&crate::emit::static_arkts::StaticSplitPlan>,
+) -> Result<SplitDecompiledModule, AnchorOverflowError> {
+    let mut files = Vec::new();
+    let mut overflow: Option<AnchorOverflowError> = None;
+    let stats = match decompile_module_split_each_capturing(
+        module,
+        options,
+        prebuilt_index,
+        prebuilt_weights,
+        prebuilt_dynamic_plan,
+        prebuilt_static_plan,
+        BatchLimits::default(),
+        |sf| -> Result<(), Infallible> {
+            files.push(sf);
+            Ok(())
+        },
+        Some(&mut overflow),
+    ) {
+        Ok(stats) => stats,
+        Err(never) => match never {},
+    };
+    if let Some(err) = overflow {
+        return Err(err);
+    }
+    Ok(SplitDecompiledModule { files, stats })
 }
 
 /// Test-only helper exposing [`decompile_module_split`] with custom [`BatchLimits`].
@@ -459,20 +553,31 @@ where
     decompile_module_split_each_with_limits(module, opts, BatchLimits::default(), on_file)
 }
 
-pub(crate) fn decompile_module_split_each_with_limits<F, E>(
+/// Lightweight `Send + Sync` dynamic split plan cached inside
+/// [`crate::PreparedDecompile`] (`0` resident ASTs).
+#[derive(Clone)]
+pub(crate) struct DynamicSplitPlan {
+    pub(crate) planned_public: Vec<PlannedSplitFile>,
+    pub(crate) planned: Vec<PlannedRecord>,
+    pub(crate) spec_to_idx: HashMap<String, usize>,
+    pub(crate) id_to_planned_idx: BTreeMap<u32, usize>,
+    pub(crate) path_map: Option<RecordPathMap>,
+    pub(crate) record_entries: BTreeSet<FuncId>,
+    pub(crate) consumed: BTreeSet<FuncId>,
+    pub(crate) class_all_funcs: HashMap<ClassId, Vec<FuncId>>,
+    pub(crate) class_funcs: HashMap<ClassId, Vec<FuncId>>,
+    pub(crate) unwrapped_inits: BTreeSet<FuncId>,
+    pub(crate) orphan_scope_table: OrphanScopeTable,
+    pub(crate) is_standalone: bool,
+    pub(crate) active_ext: String,
+    pub(crate) has_fallback_slot: bool,
+}
+
+pub(crate) fn build_dynamic_split_plan(
     module: &Module,
+    index: &DecompileIndex,
     opts: &EmitOptions,
-    limits: BatchLimits,
-    mut on_file: F,
-) -> Result<DecompileStats, E>
-where
-    F: FnMut(SplitFile) -> Result<(), E>,
-{
-    if module.dialect == erek_ir::Dialect::StaticArkTS {
-        return crate::emit::static_arkts::decompile_static_module_split_each_with_limits(
-            module, opts, limits, on_file,
-        );
-    }
+) -> DynamicSplitPlan {
     let policy = opts
         .split_policy
         .as_ref()
@@ -483,7 +588,6 @@ where
         .and_then(DecompileExtension::default_split_ext)
         .unwrap_or(if opts.ts { "ts" } else { "js" });
 
-    let index = DecompileIndex::build_split(module);
     let record_entries = index
         .split_record_entries
         .clone()
@@ -492,8 +596,7 @@ where
     for fid in &record_entries {
         consumed.remove(fid);
     }
-    let inst_weights = precompute_func_inst_weights(module);
-    let has_fallback_slot = index_has_fallback_module_slot(&index);
+    let has_fallback_slot = index_has_fallback_module_slot(index);
 
     // Group all functions and top-level unconsumed functions by `ClassId`.
     let mut class_all_funcs: HashMap<ClassId, Vec<FuncId>> = HashMap::new();
@@ -512,13 +615,30 @@ where
             }
         }
     }
-    let orphan_scope_table = OrphanScopeTable::build(module, &index, &consumed, &unwrapped_inits);
+    let orphan_scope_table = OrphanScopeTable::build(module, index, &consumed, &unwrapped_inits);
 
-    // Plan output paths for all non-synthetic records first so cross-record
-    // internal imports can resolve to exact relative paths.
     let is_standalone = is_standalone_single_module(module, &class_all_funcs);
-    let path_map = opts.record_path_map.as_deref().filter(|m| !m.is_empty());
+    let active_overlay = opts.active_overlay();
+    let derived_overlay_map = if opts.record_path_map.is_none() {
+        active_overlay
+            .filter(|ov| {
+                !ov.exact_record_paths().is_empty() || !ov.record_segment_fallbacks().is_empty()
+            })
+            .map(RecordPathMap::from_symbol_overlay)
+    } else {
+        None
+    };
+    let path_map = opts
+        .record_path_map
+        .as_deref()
+        .cloned()
+        .or(derived_overlay_map)
+        .filter(|m| !m.is_empty());
+    let overlay_gates_classes = opts.record_path_map.is_none()
+        && active_overlay.is_some_and(|ov| !ov.covered_classes().is_empty());
+
     let mut planned: Vec<PlannedRecord> = Vec::new();
+    let mut planned_public: Vec<PlannedSplitFile> = Vec::new();
     let mut used_paths: BTreeSet<String> = BTreeSet::new();
 
     for (ci, cls) in module.classes.iter().enumerate() {
@@ -540,6 +660,10 @@ where
             continue;
         }
 
+        let apply_path_map =
+            !overlay_gates_classes || active_overlay.is_none_or(|ov| ov.is_class_covered(cid));
+        let class_path_map = apply_path_map.then_some(path_map.as_ref()).flatten();
+
         let record_name = (policy.strip_descriptor)(&desc).to_string();
         let (orig_rel_path, base_path) = if is_standalone && is_global_cls {
             let sf_str = cls.source_file.map(|sf| sym_str(module, sf));
@@ -547,7 +671,7 @@ where
                 .as_deref()
                 .and_then(|sf| normalize_record_path_with_policy(sf, false, ext, policy))
                 .unwrap_or_else(|| format!("index.{ext}"));
-            let base = if let (Some(map), Some(sf_s)) = (path_map, sf_str.as_deref()) {
+            let base = if let (Some(map), Some(sf_s)) = (class_path_map, sf_str.as_deref()) {
                 let peeled = (policy.peel_logical_path)((policy.strip_descriptor)(sf_s));
                 if let Some(restored) = map.restore_logical_path(sf_s, peeled) {
                     sanitize_logical_path_to_rel(&restored, false, ext)
@@ -562,7 +686,7 @@ where
             let Some(orig) = normalize_record_path_with_policy(&desc, is_json, ext, policy) else {
                 continue;
             };
-            let base = if let Some(map) = path_map {
+            let base = if let Some(map) = class_path_map {
                 let peeled = (policy.peel_logical_path)(&record_name);
                 if let Some(restored) = map.restore_logical_path(&record_name, peeled) {
                     sanitize_logical_path_to_rel(&restored, is_json, ext)
@@ -583,18 +707,21 @@ where
         } else {
             SplitFileKind::Script
         };
+        planned_public.push(PlannedSplitFile {
+            rel_path: rel_path.clone(),
+            kind,
+            class_id: cid,
+        });
         planned.push(PlannedRecord {
             cid,
             rel_path,
             orig_rel_path,
             record_name,
             kind,
+            apply_path_map,
         });
     }
 
-    // Build specifier → planned-index lookup table for internal bundle & JSON resolution.
-    // Register original bytecode keys across all records first so a restored `rel_path`
-    // never shadows another record's original path in `spec_to_idx`.
     let mut spec_to_idx: HashMap<String, usize> = HashMap::new();
     for (idx, p) in planned.iter().enumerate() {
         for key in candidate_record_keys(
@@ -614,6 +741,434 @@ where
         }
     }
     let id_to_planned_idx = build_module_id_map(module, &planned);
+
+    DynamicSplitPlan {
+        planned_public,
+        planned,
+        spec_to_idx,
+        id_to_planned_idx,
+        path_map,
+        record_entries,
+        consumed,
+        class_all_funcs,
+        class_funcs,
+        unwrapped_inits,
+        orphan_scope_table,
+        is_standalone,
+        active_ext: ext.to_string(),
+        has_fallback_slot,
+    }
+}
+
+/// Render a single planned entry `entry_index` from `split_plan` on demand
+/// (`#148` `PreparedDecompile::decompile_split_entry`), keeping zero other
+/// records' ASTs resident.
+pub(crate) fn render_dynamic_split_entry(
+    module: &Module,
+    index: &DecompileIndex,
+    inst_weights: &[u32],
+    split_plan: &DynamicSplitPlan,
+    entry_index: usize,
+    opts: &EmitOptions,
+    limits: BatchLimits,
+) -> Result<Option<SplitFile>, AnchorOverflowError> {
+    let Some(plan) = split_plan.planned.get(entry_index) else {
+        return Ok(None);
+    };
+    if plan.kind == SplitFileKind::Json {
+        let json_text =
+            json_content_of(module, &module.classes[plan.cid.index()]).unwrap_or_default();
+        return Ok(Some(SplitFile {
+            rel_path: plan.rel_path.clone(),
+            record_name: plan.record_name.clone(),
+            kind: SplitFileKind::Json,
+            text: json_text,
+            stats: DecompileStats::default(),
+            anchors: Vec::new(),
+        }));
+    }
+
+    let policy = opts
+        .split_policy
+        .as_ref()
+        .unwrap_or(&SplitPathPolicy::STANDARD);
+    let ext = split_plan.active_ext.as_str();
+    let tfs = split_plan
+        .class_funcs
+        .get(&plan.cid)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut visited_fids: BTreeSet<FuncId> = BTreeSet::new();
+    let mut batch_inst_weight = 0usize;
+    let mut single_oversized = false;
+    if tfs.len() <= 1 {
+        let _ = try_extend_batch_funcs_split_cached(
+            module,
+            &index.const_method_refs,
+            inst_weights,
+            tfs,
+            &mut visited_fids,
+            &mut batch_inst_weight,
+            None,
+            &split_plan.record_entries,
+        );
+    } else if !try_extend_batch_funcs_split_cached(
+        module,
+        &index.const_method_refs,
+        inst_weights,
+        tfs,
+        &mut visited_fids,
+        &mut batch_inst_weight,
+        Some(limits),
+        &split_plan.record_entries,
+    ) {
+        single_oversized = true;
+    }
+
+    let mut batch_prepared: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+    let mut batch_ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl> = BTreeMap::new();
+    let mut orphans: BTreeSet<String> = BTreeSet::new();
+
+    if single_oversized {
+        if let Some(all_fids) = split_plan.class_all_funcs.get(&plan.cid) {
+            let rec_inits: Vec<FuncId> = all_fids
+                .iter()
+                .copied()
+                .filter(|f| {
+                    split_plan.unwrapped_inits.contains(f)
+                        || ((opts.ts || opts.has_sugar_extension())
+                            && !split_plan.consumed.contains(f)
+                            && module.func(*f).is_some_and(|fd| {
+                                fd.role.is_module_init()
+                                    || sym_str(module, fd.name) == "func_main_0"
+                            }))
+                })
+                .collect();
+            let mut covered = BTreeSet::new();
+            if !rec_inits.is_empty() {
+                let mut w = 0usize;
+                let _ = try_extend_batch_funcs_split_cached(
+                    module,
+                    &index.const_method_refs,
+                    inst_weights,
+                    &rec_inits,
+                    &mut covered,
+                    &mut w,
+                    None,
+                    &split_plan.record_entries,
+                );
+                let mut init_prep: BTreeMap<FuncId, PreparedFunc> = covered
+                    .par_iter()
+                    .map(|&fid| {
+                        (
+                            fid,
+                            prepare_func_ex(
+                                module,
+                                Some(index),
+                                fid,
+                                !split_plan.consumed.contains(&fid),
+                                opts,
+                                Some(true),
+                            ),
+                        )
+                    })
+                    .collect();
+                crate::folds::desugar_hbc_v1_coroutines(module, &mut init_prep);
+                crate::folds::desugar_lexical_this_and_new_target(
+                    module,
+                    &index.const_method_refs,
+                    &mut init_prep,
+                );
+                if opts.ts || opts.has_sugar_extension() {
+                    batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
+                        module,
+                        &index.const_method_refs,
+                        &mut init_prep,
+                    ));
+                }
+                let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
+                for &ifid in &rec_inits {
+                    if split_plan.unwrapped_inits.contains(&ifid)
+                        && let Some(p) = init_prep.get(&ifid)
+                    {
+                        init_decls.insert(ifid, collect_root_init_decls(p));
+                    }
+                }
+                let empty = HashSet::new();
+                for (&fid, p) in &init_prep {
+                    if module.func(fid).map(|fd| fd.class_id) == Some(plan.cid) {
+                        let root = split_plan
+                            .orphan_scope_table
+                            .top_emitted_ancestor(module, index, fid);
+                        let rd = init_decls.get(&root).unwrap_or(&empty);
+                        orphans.extend(
+                            split_plan
+                                .orphan_scope_table
+                                .orphans_in_prepared_func(module, index, p, rd),
+                        );
+                    }
+                }
+                batch_prepared = init_prep;
+            }
+            let rem_fids: Vec<FuncId> = all_fids
+                .iter()
+                .copied()
+                .filter(|f| !covered.contains(f))
+                .collect();
+            orphans.extend(collect_orphans_for_funcs(
+                module,
+                index,
+                &split_plan.orphan_scope_table,
+                &rem_fids,
+                split_plan.has_fallback_slot,
+            ));
+        }
+    } else {
+        let emit_fids: Vec<FuncId> = visited_fids.iter().copied().collect();
+        let mut extra_orphan_fids: Vec<FuncId> = Vec::new();
+        if let Some(all_fids) = split_plan.class_all_funcs.get(&plan.cid) {
+            for &fid in all_fids {
+                if !visited_fids.contains(&fid)
+                    && func_may_have_orphan_lexenv(module, fid, index, split_plan.has_fallback_slot)
+                {
+                    extra_orphan_fids.push(fid);
+                }
+            }
+        }
+        let prepared_items: Vec<(FuncId, PreparedFunc)> = emit_fids
+            .into_par_iter()
+            .map(|fid| {
+                let top_level = !split_plan.consumed.contains(&fid);
+                (
+                    fid,
+                    prepare_func_ex(module, Some(index), fid, top_level, opts, Some(true)),
+                )
+            })
+            .collect();
+        batch_prepared.extend(prepared_items);
+        crate::folds::desugar_hbc_v1_coroutines(module, &mut batch_prepared);
+        crate::folds::desugar_lexical_this_and_new_target(
+            module,
+            &index.const_method_refs,
+            &mut batch_prepared,
+        );
+        if opts.ts || opts.has_sugar_extension() {
+            batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
+                module,
+                &index.const_method_refs,
+                &mut batch_prepared,
+            ));
+        }
+
+        let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
+        for &ifid in &split_plan.unwrapped_inits {
+            if let Some(p) = batch_prepared.get(&ifid) {
+                init_decls.insert(ifid, collect_root_init_decls(p));
+            }
+        }
+        let empty_decls = HashSet::new();
+        for (&fid, pre) in &batch_prepared {
+            if module.func(fid).map(|fd| fd.class_id) != Some(plan.cid) {
+                continue;
+            }
+            let root = split_plan
+                .orphan_scope_table
+                .top_emitted_ancestor(module, index, fid);
+            let rd = init_decls.get(&root).unwrap_or(&empty_decls);
+            orphans.extend(
+                split_plan
+                    .orphan_scope_table
+                    .orphans_in_prepared_func(module, index, pre, rd),
+            );
+        }
+        for chunk in extra_orphan_fids.chunks(ORPHAN_SCAN_BATCH) {
+            let extra: Vec<BTreeSet<String>> = chunk
+                .par_iter()
+                .filter_map(|&fid| {
+                    if module.func(fid)?.class_id != plan.cid {
+                        return None;
+                    }
+                    let rf = recover_func_with_index(module, fid, index);
+                    let os = split_plan
+                        .orphan_scope_table
+                        .orphans_in_recovered_func(module, index, &rf);
+                    (!os.is_empty()).then_some(os)
+                })
+                .collect();
+            for os in extra {
+                orphans.extend(os);
+            }
+        }
+    }
+
+    let cls = &module.classes[plan.cid.index()];
+    let fallback_esm;
+    let esm: Option<&EsModule> = if let Some(e) = module.class_es_module(plan.cid) {
+        Some(e)
+    } else if split_plan.is_standalone
+        && (!module.imports.is_empty()
+            || !module.exports.is_empty()
+            || !module.module_requests.is_empty())
+    {
+        fallback_esm = EsModule {
+            imports: module.imports.clone(),
+            exports: module.exports.clone(),
+            module_requests: module.module_requests.clone(),
+        };
+        Some(&fallback_esm)
+    } else {
+        None
+    };
+
+    let record_funcs: &[FuncId] = if !cls.methods.is_empty() {
+        &cls.methods
+    } else {
+        split_plan
+            .class_all_funcs
+            .get(&plan.cid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+
+    let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
+    em.prepared = batch_prepared;
+    em.split_mode_override = Some(true);
+    em.ts_enums = batch_ts_enums;
+    em.split_rewrite = Some(SplitRequireContext {
+        module,
+        my_idx: entry_index,
+        my_rel_path: &plan.rel_path,
+        planned: &split_plan.planned,
+        id_to_planned_idx: &split_plan.id_to_planned_idx,
+        spec_to_idx: &split_plan.spec_to_idx,
+        active_ext: ext,
+        policy,
+        path_map: split_plan.path_map.as_ref(),
+    });
+
+    let text = emit_single_record(
+        &mut em,
+        plan.cid,
+        &plan.rel_path,
+        esm,
+        record_funcs,
+        tfs,
+        orphans,
+        &split_plan.consumed,
+        &split_plan.record_entries,
+        inst_weights,
+        limits,
+        single_oversized,
+        &split_plan.planned,
+        &split_plan.spec_to_idx,
+        entry_index,
+        ext,
+        policy,
+        split_plan.path_map.as_ref(),
+    );
+    let anchors = crate::anchor::finalize_anchors(
+        text.len(),
+        opts.capture_anchors,
+        em.anchor_overflow,
+        em.anchors,
+    )?;
+    Ok(Some(SplitFile {
+        rel_path: plan.rel_path.clone(),
+        record_name: plan.record_name.clone(),
+        kind: plan.kind,
+        text,
+        stats: em.stats,
+        anchors,
+    }))
+}
+
+pub(crate) fn decompile_module_split_each_with_limits<F, E>(
+    module: &Module,
+    opts: &EmitOptions,
+    limits: BatchLimits,
+    on_file: F,
+) -> Result<DecompileStats, E>
+where
+    F: FnMut(SplitFile) -> Result<(), E>,
+{
+    decompile_module_split_each_capturing(
+        module, opts, None, None, None, None, limits, on_file, None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal split runner supports both fresh streaming runs and prebuilt PreparedDecompile snapshots"
+)]
+pub(crate) fn decompile_module_split_each_capturing<F, E>(
+    module: &Module,
+    opts: &EmitOptions,
+    prebuilt_index: Option<&DecompileIndex>,
+    prebuilt_weights: Option<&[u32]>,
+    prebuilt_dynamic_plan: Option<&DynamicSplitPlan>,
+    prebuilt_static_plan: Option<&crate::emit::static_arkts::StaticSplitPlan>,
+    limits: BatchLimits,
+    mut on_file: F,
+    mut on_overflow: Option<&mut Option<AnchorOverflowError>>,
+) -> Result<DecompileStats, E>
+where
+    F: FnMut(SplitFile) -> Result<(), E>,
+{
+    if module.dialect == erek_ir::Dialect::StaticArkTS {
+        return crate::emit::static_arkts::decompile_static_module_split_each_with_limits(
+            module,
+            opts,
+            prebuilt_index,
+            prebuilt_static_plan,
+            limits,
+            on_file,
+            on_overflow,
+        );
+    }
+    let policy = opts
+        .split_policy
+        .as_ref()
+        .unwrap_or(&SplitPathPolicy::STANDARD);
+
+    let owned_index;
+    let index = match prebuilt_index {
+        Some(idx) => idx,
+        None => {
+            owned_index = DecompileIndex::build_split(module);
+            &owned_index
+        }
+    };
+    let owned_weights;
+    let inst_weights = match prebuilt_weights {
+        Some(w) => w,
+        None => {
+            owned_weights = precompute_func_inst_weights(module);
+            &owned_weights
+        }
+    };
+    let owned_plan;
+    let split_plan = match prebuilt_dynamic_plan {
+        Some(p) => p,
+        None => {
+            owned_plan = build_dynamic_split_plan(module, index, opts);
+            &owned_plan
+        }
+    };
+
+    let ext = split_plan.active_ext.as_str();
+    let planned = &split_plan.planned;
+    let spec_to_idx = &split_plan.spec_to_idx;
+    let id_to_planned_idx = &split_plan.id_to_planned_idx;
+    let plan_path_map = split_plan.path_map.as_ref();
+    let record_entries = &split_plan.record_entries;
+    let consumed = &split_plan.consumed;
+    let class_all_funcs = &split_plan.class_all_funcs;
+    let class_funcs = &split_plan.class_funcs;
+    let unwrapped_inits = &split_plan.unwrapped_inits;
+    let orphan_scope_table = &split_plan.orphan_scope_table;
+    let is_standalone = split_plan.is_standalone;
+    let has_fallback_slot = split_plan.has_fallback_slot;
 
     let max_records_per_batch = limits.max_funcs.max(1);
     let mut total_stats = DecompileStats::default();
@@ -637,22 +1192,22 @@ where
                     let _ = try_extend_batch_funcs_split_cached(
                         module,
                         &index.const_method_refs,
-                        &inst_weights,
+                        inst_weights,
                         tfs,
                         &mut visited_fids,
                         &mut batch_inst_weight,
                         None,
-                        &record_entries,
+                        record_entries,
                     );
                 } else if !try_extend_batch_funcs_split_cached(
                     module,
                     &index.const_method_refs,
-                    &inst_weights,
+                    inst_weights,
                     tfs,
                     &mut visited_fids,
                     &mut batch_inst_weight,
                     Some(limits),
-                    &record_entries,
+                    record_entries,
                 ) {
                     single_oversized = true;
                     batch_end = batch_start + 1;
@@ -666,12 +1221,12 @@ where
                 if !try_extend_batch_funcs_split_cached(
                     module,
                     &index.const_method_refs,
-                    &inst_weights,
+                    inst_weights,
                     tfs,
                     &mut visited_fids,
                     &mut batch_inst_weight,
                     Some(limits),
-                    &record_entries,
+                    record_entries,
                 ) {
                     break;
                 }
@@ -710,23 +1265,25 @@ where
                     let _ = try_extend_batch_funcs_split_cached(
                         module,
                         &index.const_method_refs,
-                        &inst_weights,
+                        inst_weights,
                         &rec_inits,
                         &mut covered,
                         &mut w,
                         None,
-                        &record_entries,
+                        record_entries,
                     );
                     let mut init_prep: BTreeMap<FuncId, PreparedFunc> = covered
                         .par_iter()
                         .map(|&fid| {
                             (
                                 fid,
-                                prepare_func_only(
+                                prepare_func_ex(
                                     module,
-                                    Some(&index),
+                                    Some(index),
                                     fid,
                                     !consumed.contains(&fid),
+                                    opts,
+                                    Some(true),
                                 ),
                             )
                         })
@@ -755,10 +1312,10 @@ where
                     let empty = HashSet::new();
                     for (&fid, p) in &init_prep {
                         if module.func(fid).map(|fd| fd.class_id) == Some(cid) {
-                            let root = orphan_scope_table.top_emitted_ancestor(module, &index, fid);
+                            let root = orphan_scope_table.top_emitted_ancestor(module, index, fid);
                             let rd = init_decls.get(&root).unwrap_or(&empty);
                             orphans.extend(
-                                orphan_scope_table.orphans_in_prepared_func(module, &index, p, rd),
+                                orphan_scope_table.orphans_in_prepared_func(module, index, p, rd),
                             );
                         }
                     }
@@ -771,8 +1328,8 @@ where
                     .collect();
                 orphans.extend(collect_orphans_for_funcs(
                     module,
-                    &index,
-                    &orphan_scope_table,
+                    index,
+                    orphan_scope_table,
                     &rem_fids,
                     has_fallback_slot,
                 ));
@@ -796,7 +1353,7 @@ where
                 if let Some(all_fids) = class_all_funcs.get(&plan.cid) {
                     for &fid in all_fids {
                         if !visited_fids.contains(&fid)
-                            && func_may_have_orphan_lexenv(module, fid, &index, has_fallback_slot)
+                            && func_may_have_orphan_lexenv(module, fid, index, has_fallback_slot)
                         {
                             extra_orphan_fids.push(fid);
                         }
@@ -808,7 +1365,10 @@ where
                 .into_par_iter()
                 .map(|fid| {
                     let top_level = !consumed.contains(&fid);
-                    (fid, prepare_func_only(module, Some(&index), fid, top_level))
+                    (
+                        fid,
+                        prepare_func_ex(module, Some(index), fid, top_level, opts, Some(true)),
+                    )
                 })
                 .collect();
 
@@ -828,7 +1388,7 @@ where
             }
 
             let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
-            for &ifid in &unwrapped_inits {
+            for &ifid in unwrapped_inits {
                 if let Some(p) = batch_prepared.get(&ifid) {
                     init_decls.insert(ifid, collect_root_init_decls(p));
                 }
@@ -841,9 +1401,9 @@ where
                 if !batch_cids.contains(&cid) {
                     continue;
                 }
-                let root = orphan_scope_table.top_emitted_ancestor(module, &index, fid);
+                let root = orphan_scope_table.top_emitted_ancestor(module, index, fid);
                 let rd = init_decls.get(&root).unwrap_or(&empty_decls);
-                let orphans = orphan_scope_table.orphans_in_prepared_func(module, &index, pre, rd);
+                let orphans = orphan_scope_table.orphans_in_prepared_func(module, index, pre, rd);
                 if !orphans.is_empty() {
                     batch_orphans.entry(cid).or_default().extend(orphans);
                 }
@@ -854,9 +1414,9 @@ where
                     .par_iter()
                     .filter_map(|&fid| {
                         let cid = module.func(fid)?.class_id;
-                        let rf = recover_func_with_index(module, fid, &index);
+                        let rf = recover_func_with_index(module, fid, index);
                         let orphans =
-                            orphan_scope_table.orphans_in_recovered_func(module, &index, &rf);
+                            orphan_scope_table.orphans_in_recovered_func(module, index, &rf);
                         (!orphans.is_empty()).then_some((cid, orphans))
                     })
                     .collect();
@@ -877,6 +1437,7 @@ where
                     kind: SplitFileKind::Json,
                     text: json_text,
                     stats: DecompileStats::default(),
+                    anchors: Vec::new(),
                 })?;
                 continue;
             }
@@ -911,37 +1472,21 @@ where
             let top_funcs = class_funcs.get(&plan.cid).map(Vec::as_slice).unwrap_or(&[]);
             let orphans = batch_orphans.remove(&plan.cid).unwrap_or_default();
 
-            let mut em = Emitter {
+            let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
+            em.prepared = std::mem::take(&mut batch_prepared);
+            em.split_mode_override = Some(true);
+            em.ts_enums = std::mem::take(&mut batch_ts_enums);
+            em.split_rewrite = Some(SplitRequireContext {
                 module,
-                index: Some(&index),
-                opts,
-                stats: DecompileStats::default(),
-                fn_names: Legalizer::new(),
-                current_fn_has_fallback: false,
-                current_kind: FunctionKind::Function,
-                current_dialect: module.dialect,
-                current_stmt_indent: 0,
-                class_depth: 0,
-                hoisted: BTreeSet::new(),
-                module_predecls: BTreeSet::new(),
-                prepared: std::mem::take(&mut batch_prepared),
-                emitting_funcs: HashSet::new(),
-                sugar_components: HashMap::new(),
-                ts_enums: std::mem::take(&mut batch_ts_enums),
-                active_ts_decorators: BTreeMap::new(),
-                active_class_tails: BTreeMap::new(),
-                sendable_directive_ctors: HashSet::new(),
-                split_rewrite: Some(SplitRequireContext {
-                    module,
-                    my_idx,
-                    my_rel_path: &plan.rel_path,
-                    planned: &planned,
-                    id_to_planned_idx: &id_to_planned_idx,
-                    spec_to_idx: &spec_to_idx,
-                    active_ext: ext,
-                    policy,
-                }),
-            };
+                my_idx,
+                my_rel_path: &plan.rel_path,
+                planned,
+                id_to_planned_idx,
+                spec_to_idx,
+                active_ext: ext,
+                policy,
+                path_map: plan_path_map,
+            });
 
             let text = emit_single_record(
                 &mut em,
@@ -951,20 +1496,38 @@ where
                 record_funcs,
                 top_funcs,
                 orphans,
-                &consumed,
-                &record_entries,
-                &inst_weights,
+                consumed,
+                record_entries,
+                inst_weights,
                 limits,
                 single_oversized,
-                &planned,
-                &spec_to_idx,
+                planned,
+                spec_to_idx,
                 my_idx,
                 ext,
                 policy,
+                plan_path_map,
             );
             batch_prepared = std::mem::take(&mut em.prepared);
             batch_ts_enums = std::mem::take(&mut em.ts_enums);
             let file_stats = em.stats;
+            let anchors = match crate::anchor::finalize_anchors(
+                text.len(),
+                opts.capture_anchors,
+                em.anchor_overflow,
+                em.anchors,
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    if let Some(slot) = on_overflow.as_deref_mut() {
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                        return Ok(total_stats);
+                    }
+                    Vec::new()
+                }
+            };
             accumulate_decompile_stats(&mut total_stats, &file_stats);
             on_file(SplitFile {
                 rel_path: plan.rel_path.clone(),
@@ -972,6 +1535,7 @@ where
                 kind: plan.kind,
                 text,
                 stats: file_stats,
+                anchors,
             })?;
         }
 
@@ -1080,12 +1644,14 @@ fn strip_ext_with_active<'a>(path: &'a str, active_ext: &str) -> &'a str {
     strip_known_ext(path)
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct PlannedRecord {
     pub(crate) cid: ClassId,
     pub(crate) rel_path: String,
     pub(crate) orig_rel_path: String,
     pub(crate) record_name: String,
     pub(crate) kind: SplitFileKind,
+    pub(crate) apply_path_map: bool,
 }
 
 #[allow(
@@ -1110,6 +1676,7 @@ fn emit_single_record(
     my_idx: usize,
     active_ext: &str,
     policy: &SplitPathPolicy,
+    path_map: Option<&RecordPathMap>,
 ) -> String {
     let module = em.module;
     let opts = em.opts;
@@ -1136,6 +1703,7 @@ fn emit_single_record(
             my_idx,
             active_ext,
             policy,
+            path_map,
         ) {
             render_pool_string(module, &rewritten)
         } else {
@@ -1272,9 +1840,10 @@ fn emit_single_record(
     if let (Some(esm), Some(exp_idx)) = (esm, &export_index) {
         let top_fn_names: HashSet<String> = top_funcs
             .iter()
-            .filter_map(|&f| module.func(f))
-            .map(|fd| {
-                let raw = sym_str(module, fd.name);
+            .filter_map(|&f| module.func(f).map(|fd| (f, fd)))
+            .map(|(f, fd)| {
+                let raw = crate::names::overlay_func_leaf_name(opts.active_overlay(), f)
+                    .unwrap_or_else(|| sym_str(module, fd.name));
                 let unmangled = crate::legalize::unmangle_es2abc_name(&raw)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&raw);
@@ -1352,7 +1921,10 @@ fn emit_single_record(
                     .into_par_iter()
                     .map(|fid| {
                         let top_level = !consumed.contains(&fid);
-                        (fid, prepare_func_only(module, em.index, fid, top_level))
+                        (
+                            fid,
+                            prepare_func_ex(module, em.index, fid, top_level, opts, Some(true)),
+                        )
                     })
                     .collect();
                 reused_batch.extend(prepared_batch);
@@ -1374,28 +1946,21 @@ fn emit_single_record(
             }
 
             for &f in chunk {
-                if opts.has_sugar_extension()
-                    && let Some(ext) = opts.extension.as_deref()
-                {
-                    ext.precompute_components(em, f);
-                }
+                em.run_extension_precompute(f);
                 let is_module_init = module.func(f).is_some_and(|fd| {
                     fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
                 });
                 if !opts.call_entry
                     && is_module_init
                     && opts.has_sugar_extension()
-                    && opts
-                        .extension
-                        .as_deref()
-                        .is_some_and(|ext| ext.try_emit_module_init(em, f, &mut out))
+                    && em.try_emit_extension_module_init(f, &mut out)
                 {
                     em.sugar_components.clear();
                     continue;
                 }
                 let emitted = em.emit_top_level_function(f, &mut out);
-                if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
-                    entry_call = Some(emitted.0);
+                if opts.call_entry && (is_module_init || emitted.raw_name == "func_main_0") {
+                    entry_call = Some(emitted.emitted_name);
                 }
                 if opts.has_sugar_extension() {
                     em.sugar_components.clear();
@@ -1406,28 +1971,21 @@ fn emit_single_record(
         }
     } else {
         for &f in top_funcs {
-            if opts.has_sugar_extension()
-                && let Some(ext) = opts.extension.as_deref()
-            {
-                ext.precompute_components(em, f);
-            }
+            em.run_extension_precompute(f);
             let is_module_init = module.func(f).is_some_and(|fd| {
                 fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
             });
             if !opts.call_entry
                 && is_module_init
                 && opts.has_sugar_extension()
-                && opts
-                    .extension
-                    .as_deref()
-                    .is_some_and(|ext| ext.try_emit_module_init(em, f, &mut out))
+                && em.try_emit_extension_module_init(f, &mut out)
             {
                 em.sugar_components.clear();
                 continue;
             }
             let emitted = em.emit_top_level_function(f, &mut out);
-            if opts.call_entry && (is_module_init || emitted.1 == "func_main_0") {
-                entry_call = Some(emitted.0);
+            if opts.call_entry && (is_module_init || emitted.raw_name == "func_main_0") {
+                entry_call = Some(emitted.emitted_name);
             }
             if opts.has_sugar_extension() {
                 em.sugar_components.clear();
@@ -1477,8 +2035,13 @@ fn emit_single_record(
 
 /// Rewrite internal bundle specifiers (via `policy.internal_bundle_lookup_keys`),
 /// relative imports across restored [`RecordPathMap`] directories (including
-/// un-bundled targets when the importer moves), or extensionless JSON relative
-/// imports (`./cfg` → `./cfg.json`) when the target record exists in `planned`.
+/// un-bundled targets when the importer is covered/moved), or extensionless JSON
+/// relative imports (`./cfg` → `./cfg.json`) when the target record exists in
+/// `planned`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "specifier rewriter threads raw specifier, caller path, planned record table, lookup index, extension, policy, and class-scoped path map"
+)]
 pub(crate) fn rewrite_specifier(
     raw: &str,
     from_rel_path: &str,
@@ -1487,11 +2050,13 @@ pub(crate) fn rewrite_specifier(
     my_idx: usize,
     active_ext: &str,
     policy: &SplitPathPolicy,
+    path_map: Option<&RecordPathMap>,
 ) -> Option<String> {
     if raw.starts_with("./") || raw.starts_with("../") {
         let my_orig_rel_path = planned
             .get(my_idx)
             .map_or(from_rel_path, |p| p.orig_rel_path.as_str());
+        let allow_path_map = planned.get(my_idx).is_none_or(|p| p.apply_path_map);
         let resolved = resolve_posix_relative(my_orig_rel_path, raw)?;
         let stripped = strip_ext_with_active(&resolved, active_ext);
         let target_idx = spec_to_idx
@@ -1512,8 +2077,24 @@ pub(crate) fn rewrite_specifier(
             } else if target.kind == SplitFileKind::Json && !raw.ends_with(".json") {
                 return Some(format!("{raw}.json"));
             }
-        } else if target_idx.is_none() && from_rel_path != my_orig_rel_path {
-            return Some(relative_posix_path(from_rel_path, &resolved));
+        } else if target_idx.is_none() && allow_path_map {
+            if let Some(restored) =
+                path_map.and_then(|m| m.restore_logical_path(&resolved, &resolved))
+            {
+                let is_json = raw.ends_with(".json") || restored.ends_with(".json");
+                let sanitized = sanitize_logical_path_to_rel(&restored, is_json, active_ext);
+                let target_rel = if !is_json && strip_known_ext(raw) == raw {
+                    strip_ext_with_active(&sanitized, active_ext).to_string()
+                } else {
+                    sanitized
+                };
+                let rewritten = relative_posix_path(from_rel_path, &target_rel);
+                if rewritten != raw {
+                    return Some(rewritten);
+                }
+            } else if from_rel_path != my_orig_rel_path {
+                return Some(relative_posix_path(from_rel_path, &resolved));
+            }
         }
         return None;
     }
@@ -1599,6 +2180,7 @@ mod tests {
     use erek_ir::consts::Const;
     use erek_ir::function::{Block, FunctionData, Inst, Value};
     use erek_ir::id::{BlockId, ValueId};
+    use erek_ir::module::FunctionKind;
     use erek_ir::module::{Dialect, FieldData, ImportDecl, Modifiers, ModuleRequest, SourceLang};
     use erek_ir::op::{BinOp, LexEnvKind};
     use erek_ir::ty::Ty;

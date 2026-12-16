@@ -7,6 +7,7 @@ use erek_ir::query::{CarrierPolicy, peel_closure_func, peel_value};
 use erek_ir::{EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId};
 
 use crate::dataflow::heap::AllocSiteSet;
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
 
 use super::scan::{ConstMethodRefMemo, closure_body};
 
@@ -217,12 +218,26 @@ pub(super) struct EnvAnalysisOut {
 /// The lexical-environment analysis: per-instruction dual environment stacks
 /// (`Plain` + `Sendable`) plus the monotone capture fixed point, charged
 /// against `step_budget`.
+#[cfg(test)]
 pub(super) fn env_analysis(
     module: &Module,
     max_depth: usize,
     step_budget: usize,
     steps: &mut usize,
 ) -> EnvAnalysisOut {
+    try_env_analysis(module, max_depth, step_budget, None, steps)
+        .unwrap_or_else(|e| unreachable!("uncancelled env_analysis returned {e}"))
+}
+
+/// Fallible lexical-environment analysis polling an optional [`CancelToken`].
+pub(super) fn try_env_analysis(
+    module: &Module,
+    max_depth: usize,
+    step_budget: usize,
+    cancel: Option<&CancelToken>,
+    steps: &mut usize,
+) -> Result<EnvAnalysisOut, ExecutionError> {
+    check_cancel(cancel)?;
     let mut env_sites = vec![false; module.insts.len()];
     let mut has_lex_ops = vec![false; module.functions.len()];
     let mut has_ssa_env = vec![false; module.functions.len()];
@@ -233,6 +248,9 @@ pub(super) fn env_analysis(
     let mut func_cfgs: Vec<EnvFuncCfg> = Vec::with_capacity(module.functions.len());
 
     for (fi, f) in module.functions.iter().enumerate() {
+        if (fi & 63) == 0 {
+            check_cancel(cancel)?;
+        }
         let func = FuncId::new(fi as u32);
         if f.is_external || f.blocks.is_empty() {
             func_cfgs.push(EnvFuncCfg {
@@ -443,15 +461,17 @@ pub(super) fn env_analysis(
         };
 
     // Recompute one function's instruction stacks in `func_stacks` given its
-    // entry capture state, returning `Err(())` if `step_budget` is exceeded.
+    // entry capture state, returning `Ok(true)` if `step_budget` is exceeded
+    // or `Err(ExecutionError::Cancelled)` if cancelled.
     let compute_func_stacks = |fi: usize,
                                entry_state: &EnvState,
                                func_stacks: &mut [Arc<EnvState>],
                                steps: &mut usize|
-     -> Result<(), ()> {
+     -> Result<bool, ExecutionError> {
+        check_cancel(cancel)?;
         let cfg = &func_cfgs[fi];
         if cfg.rpo.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if !has_lex_ops[fi] {
             let entry_arc = if *entry_state == EnvState::default() {
@@ -469,7 +489,7 @@ pub(super) fn env_analysis(
                     }
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Phase 1: RPO worklist seeding `entry_state` into `in_state[entry]`
@@ -502,10 +522,11 @@ pub(super) fn env_analysis(
         };
 
         while let Some(rpo_idx) = worklist.pop_first() {
-            *steps += 1;
-            if *steps > step_budget {
-                return Err(());
+            check_cancel(cancel)?;
+            if *steps >= step_budget {
+                return Ok(true);
             }
+            *steps = steps.saturating_add(1);
             let b = cfg.rpo[rpo_idx];
             let Some(bb) = module.block(b) else { continue };
             let Some(mut state) = in_state[rpo_idx].clone() else {
@@ -674,7 +695,7 @@ pub(super) fn env_analysis(
                 }
             }
         }
-        Ok(())
+        Ok(false)
     };
 
     // Monotone capture fixed point: functions with capture sites start at `⊥`
@@ -687,22 +708,24 @@ pub(super) fn env_analysis(
     let mut dirty_funcs = vec![false; module.functions.len()];
     let mut rounds = 0usize;
     loop {
+        check_cancel(cancel)?;
         rounds += 1;
         if rounds == 1 {
             for (fi, &has_lex) in has_lex_ops.iter().enumerate() {
+                if (fi & 63) == 0 {
+                    check_cancel(cancel)?;
+                }
                 let fid = FuncId::new(fi as u32);
                 if !capture_points.contains_key(&fid) {
                     func_computed[fi] = true;
-                    if has_lex
-                        && compute_func_stacks(fi, &default_env, &mut func_stacks, steps).is_err()
-                    {
-                        return EnvAnalysisOut {
+                    if has_lex && compute_func_stacks(fi, &default_env, &mut func_stacks, steps)? {
+                        return Ok(EnvAnalysisOut {
                             env_stack_at: func_stacks,
                             env_sites,
                             const_method_refs,
                             rounds,
                             capped: true,
-                        };
+                        });
                     }
                 }
             }
@@ -713,14 +736,14 @@ pub(super) fn env_analysis(
                     func_computed[fi] = true;
                     let func = FuncId::new(fi as u32);
                     let entry = entry_stacks.get(&func).unwrap_or(&default_env);
-                    if compute_func_stacks(fi, entry, &mut func_stacks, steps).is_err() {
-                        return EnvAnalysisOut {
+                    if compute_func_stacks(fi, entry, &mut func_stacks, steps)? {
+                        return Ok(EnvAnalysisOut {
                             env_stack_at: func_stacks,
                             env_sites,
                             const_method_refs,
                             rounds,
                             capped: true,
-                        };
+                        });
                     }
                 }
             }
@@ -738,16 +761,17 @@ pub(super) fn env_analysis(
                         .is_some_and(|owner_fi| func_computed[owner_fi])
                     && let Some(stack) = func_stacks.get(p.index())
                 {
-                    *steps += 1;
-                    if *steps > step_budget {
-                        return EnvAnalysisOut {
+                    check_cancel(cancel)?;
+                    if *steps >= step_budget {
+                        return Ok(EnvAnalysisOut {
                             env_stack_at: func_stacks,
                             env_sites,
                             const_method_refs,
                             rounds,
                             capped: true,
-                        };
+                        });
                     }
+                    *steps = steps.saturating_add(1);
                     match &mut round_chain {
                         None => round_chain = Some((**stack).clone()),
                         Some(cur) => {
@@ -786,13 +810,14 @@ pub(super) fn env_analysis(
                 }
             }
             if !seeded_uncomputed {
-                return EnvAnalysisOut {
+                check_cancel(cancel)?;
+                return Ok(EnvAnalysisOut {
                     env_stack_at: func_stacks,
                     env_sites,
                     const_method_refs,
                     rounds,
                     capped: false,
-                };
+                });
             }
         }
     }
@@ -1086,7 +1111,11 @@ mod tests {
 
         let base = CallGraph::build(&m);
         let out = analyze(&m, &base, &PtaConfig::default());
-        let (_, tables, stats) = out.into_parts();
+        let crate::dataflow::pta::PtaParts {
+            graph: _,
+            tables,
+            stats,
+        } = out.into_parts();
         let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
         for (label, lex_iid, val, use_iid) in [

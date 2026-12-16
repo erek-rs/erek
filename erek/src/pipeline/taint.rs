@@ -260,8 +260,11 @@ fn run_single_with_cfg(
         observer,
     )?;
     let t_taint = observer.wants_timings().then(Instant::now);
-    let prepared = erek_taint::PreparedModule::owned(ir, &run_cfg);
-    let report = erek_taint::run_taint_prepared(&prepared, &run_cfg);
+    let prepared = erek_taint::PreparedModule::try_prepare_owned(ir, &run_cfg)
+        .map_err(|e| ErekError::processing(e.to_string()))?;
+    let report = erek_taint::try_run_taint_prepared(&prepared, &run_cfg)
+        .map_err(|e| ErekError::processing(e.to_string()))?
+        .into_value();
     let out = build_report_with_name_cache(
         &name,
         &provenance,
@@ -403,8 +406,11 @@ pub fn report_linked_owned_with_name_cache(
             run_cfg.manifest_json = Some(manifests.join("\n"));
         }
         let t_taint = observer.wants_timings().then(Instant::now);
-        let prepared = erek_taint::PreparedModule::owned(merged_ir, &run_cfg);
-        let rep = erek_taint::run_taint_prepared(&prepared, &run_cfg);
+        let prepared = erek_taint::PreparedModule::try_prepare_owned(merged_ir, &run_cfg)
+            .map_err(|e| ErekError::processing(e.to_string()))?;
+        let rep = erek_taint::try_run_taint_prepared(&prepared, &run_cfg)
+            .map_err(|e| ErekError::processing(e.to_string()))?
+            .into_value();
         let out = build_report_scoped(
             &linked_name,
             &linked_prov,
@@ -426,7 +432,7 @@ pub fn report_linked_owned_with_name_cache(
 
     let all_hbc = !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc());
     let mixed_abc_hbc = has_abc && has_hbc;
-    let mut is_abc_class = Vec::new();
+    let mut module_kinds = Vec::with_capacity(modules.len());
     let mut manifests = Vec::new();
     let mut names = Vec::with_capacity(modules.len());
     let mut provs = Vec::with_capacity(modules.len());
@@ -459,12 +465,7 @@ pub fn report_linked_owned_with_name_cache(
             observer,
         ) {
             Ok(ir) => {
-                if mixed_abc_hbc {
-                    is_abc_class.extend(std::iter::repeat_n(
-                        kind == erek_pkg::BytecodeKind::Abc,
-                        ir.classes.len(),
-                    ));
-                }
+                module_kinds.push(kind);
                 names.push(name.clone());
                 provs.push(provenance);
                 Some((name, ir))
@@ -485,11 +486,27 @@ pub fn report_linked_owned_with_name_cache(
     } else {
         erek_model_ohos::OHOS_SPECIFIER_POLICY
     };
-    let merged_ir =
-        erek_analysis::module_link::merge_ir_modules_owned_with_policy(stream, spec_policy);
+    let merged_res = erek_analysis::module_link::try_merge_ir_modules_with_origins(
+        stream,
+        &erek_analysis::module_link::SpecifierPolicyChain::single(spec_policy),
+    );
     if let Some(err) = first_err {
         return Err(err);
     }
+    let erek_analysis::module_link::MergedIrModules {
+        module: merged_ir,
+        origins,
+    } = merged_res.map_err(|e| ErekError::processing(e.to_string()))?;
+    let is_abc_class: Option<Vec<bool>> = (mixed_abc_hbc && retain_for_nc).then(|| {
+        (0..merged_ir.classes.len())
+            .map(|ci| {
+                origins
+                    .class_origin(erek_ir::ClassId::new(ci as u32))
+                    .and_then(|o| module_kinds.get(o.module_index as usize))
+                    .is_some_and(|&k| k == erek_pkg::BytecodeKind::Abc)
+            })
+            .collect()
+    });
     let linked_name = names.join("+");
     let linked_prov = provs.join(" + ");
     let mut run_cfg = config.clone();
@@ -504,8 +521,11 @@ pub fn report_linked_owned_with_name_cache(
         run_cfg.manifest_json = Some(manifests.join("\n"));
     }
     let t_taint = observer.wants_timings().then(Instant::now);
-    let prepared = erek_taint::PreparedModule::owned(merged_ir, &run_cfg);
-    let rep = erek_taint::run_taint_prepared(&prepared, &run_cfg);
+    let prepared = erek_taint::PreparedModule::try_prepare_owned(merged_ir, &run_cfg)
+        .map_err(|e| ErekError::processing(e.to_string()))?;
+    let rep = erek_taint::try_run_taint_prepared(&prepared, &run_cfg)
+        .map_err(|e| ErekError::processing(e.to_string()))?
+        .into_value();
     let out = build_report_scoped(
         &linked_name,
         &linked_prov,
@@ -513,7 +533,7 @@ pub fn report_linked_owned_with_name_cache(
         prepared.module(),
         &rep,
         name_cache,
-        mixed_abc_hbc.then_some(is_abc_class.as_slice()),
+        is_abc_class.as_deref(),
     );
     if let Some(start) = t_taint {
         observer.on_phase_timing(PhaseTiming {

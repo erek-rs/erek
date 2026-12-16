@@ -23,12 +23,20 @@ pub(in crate::emit) struct InlineHeaderStyle {
     pub(in crate::emit) drop_ret_ty: bool,
     pub(in crate::emit) arrow: bool,
     pub(in crate::emit) closing: String,
+    pub(in crate::emit) header_start: Option<usize>,
 }
 
 pub(in crate::emit) enum PrintTask<'b> {
     Raw(&'static str),
     RawOwned(String),
     TrimEndSince(usize),
+    MarkInlineHeader,
+    FinishAnchor {
+        local_start: usize,
+        target: crate::anchor::AnchorTarget,
+        precision: crate::anchor::AnchorPrecision,
+        trim_whitespace: bool,
+    },
     Nodes {
         slice: &'b [SNode],
         indent: usize,
@@ -108,13 +116,14 @@ pub(in crate::emit) enum PrintTask<'b> {
         prev_hoisted: BTreeSet<String>,
         prev_dec_scope: TsDecoratorScope<'b>,
         closing: String,
+        pop_cursor: bool,
     },
     StartClassBody {
         pad: String,
         indent: usize,
         ctor: FuncId,
-        members: erek_ir::ConstId,
-        member_attrs: &'b [erek_ir::op::MemberAttrs],
+        member_buffer: erek_ir::ConstId,
+        members: &'b [crate::expr::ClassMember],
         sendable: bool,
         has_heritage: bool,
         decorators: Option<&'b crate::decorators::ClassDecorators>,
@@ -545,9 +554,17 @@ fn scan_expr_inline_funcs(
     while let Some(cur) = stack.pop() {
         match cur {
             Expr::Closure { body, .. } => out.push(*body),
-            Expr::Class { ctor, members, .. } => {
+            Expr::Class {
+                ctor,
+                member_buffer,
+                members,
+                ..
+            } => {
                 out.push(*ctor);
-                out.extend_from_slice(method_refs.get(*members));
+                for m in members {
+                    out.push(m.func);
+                }
+                out.extend_from_slice(method_refs.get(*member_buffer));
             }
             _ => {}
         }
@@ -831,9 +848,23 @@ impl<'m> Emitter<'m> {
             Some(pre) if !pre.top_level => pre,
             Some(other) => {
                 self.prepared.insert(func, other);
-                prepare_func_only(self.module, self.index, func, false)
+                prepare_func_ex(
+                    self.module,
+                    self.index,
+                    func,
+                    false,
+                    self.opts,
+                    self.split_mode_override,
+                )
             }
-            None => prepare_func_only(self.module, self.index, func, false),
+            None => prepare_func_ex(
+                self.module,
+                self.index,
+                func,
+                false,
+                self.opts,
+                self.split_mode_override,
+            ),
         };
         if let Some(ctx) = &self.split_rewrite {
             crate::split_records::rewrite_split_prepared_func(ctx, &mut pre);
@@ -1060,6 +1091,20 @@ impl<'m> Emitter<'m> {
             }
         }
 
+        let borrowed_ext_cursor = if self.capturing_anchors()
+            && self.anchor_cursors.is_empty()
+            && !matches!(root, PrintRoot::ClassMethod { .. })
+        {
+            if let Some(ext_cur) = self.pending_ext_cursor.take() {
+                self.anchor_cursors.push(ext_cur);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let mut tasks: Vec<PrintTask<'_>> = Vec::new();
         match root {
             PrintRoot::Nodes(slice, indent) => tasks.push(PrintTask::Nodes { slice, indent }),
@@ -1092,6 +1137,24 @@ impl<'m> Emitter<'m> {
                         let trimmed = out[start..].trim_end().len();
                         out.truncate(start + trimmed);
                     }
+                }
+                PrintTask::MarkInlineHeader => {
+                    self.pending_inline_header_starts.push(out.len());
+                }
+                PrintTask::FinishAnchor {
+                    local_start,
+                    target,
+                    precision,
+                    trim_whitespace,
+                } => {
+                    self.record_anchor_in_buf(
+                        out,
+                        local_start,
+                        out.len(),
+                        target,
+                        precision,
+                        trim_whitespace,
+                    );
                 }
                 PrintTask::Nodes { slice, indent } => {
                     if let Some((first, rest)) = slice.split_first() {
@@ -1271,6 +1334,7 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 PrintTask::TaggedParts { quasis, exprs, idx } => {
+                    debug_assert!(Expr::has_valid_tagged_template_shape(quasis, exprs));
                     if let Some(q) = quasis.get(idx) {
                         out.push_str(q);
                         if idx + 1 < quasis.len() {
@@ -1387,20 +1451,24 @@ impl<'m> Emitter<'m> {
                     prev_hoisted,
                     prev_dec_scope,
                     closing,
+                    pop_cursor,
                 } => {
                     self.emitting_funcs.remove(&func);
                     self.sendable_directive_ctors.remove(&func);
                     self.current_kind = prev_kind;
                     self.hoisted = prev_hoisted;
                     dec_scope = prev_dec_scope;
+                    if pop_cursor {
+                        self.anchor_cursors.pop();
+                    }
                     out.push_str(&closing);
                 }
                 PrintTask::StartClassBody {
                     pad,
                     indent,
                     ctor,
+                    member_buffer,
                     members,
-                    member_attrs,
                     sendable,
                     has_heritage,
                     decorators,
@@ -1409,8 +1477,8 @@ impl<'m> Emitter<'m> {
                         pad,
                         indent,
                         ctor,
+                        member_buffer,
                         members,
-                        member_attrs,
                         sendable,
                         has_heritage,
                         decorators,
@@ -1495,6 +1563,9 @@ impl<'m> Emitter<'m> {
                 }
             }
         }
+        if borrowed_ext_cursor {
+            self.pending_ext_cursor = self.anchor_cursors.pop();
+        }
         self.active_ts_decorators = top_decorators;
     }
 
@@ -1523,7 +1594,9 @@ impl<'m> Emitter<'m> {
     /// Format `expr` at precedence-0 expression context into an owned [`String`].
     pub fn estr(&mut self, expr: &Expr) -> String {
         let mut s = String::new();
+        self.anchor_capture_paused += 1;
         self.expr(expr, 0, &mut s);
+        self.anchor_capture_paused -= 1;
         s
     }
 
@@ -1556,7 +1629,24 @@ impl<'m> Emitter<'m> {
                 then,
                 otherwise,
             } => {
-                let (cond_ref, then_arm, else_arm) = if then.is_empty() && !otherwise.is_empty() {
+                let negated = then.is_empty() && !otherwise.is_empty();
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_cond_branch(negated).map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
+                let (cond_ref, then_arm, else_arm) = if negated {
                     let neg = negated_ifs.get(&std::ptr::from_ref(n)).unwrap_or(cond);
                     (expr::peel_truthiness(neg), otherwise, then)
                 } else {
@@ -1593,6 +1683,23 @@ impl<'m> Emitter<'m> {
                 }
             }
             SNode::While { label, cond, body } => {
+                if cond.is_some()
+                    && self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_cond_branch(true).map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let lbl = label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
                 out.push_str(&format!("{pad}{lbl}while ("));
                 tasks.push(PrintTask::RawOwned(format!("{pad}}}\n")));
@@ -1610,6 +1717,22 @@ impl<'m> Emitter<'m> {
                 }
             }
             SNode::DoWhile { label, body, cond } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_cond_branch(true).map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let lbl = label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
                 out.push_str(&format!("{pad}{lbl}do {{\n"));
                 tasks.push(PrintTask::Raw(");\n"));
@@ -1732,6 +1855,22 @@ impl<'m> Emitter<'m> {
                 iter,
                 body,
             } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_for_of().map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let kw = if *is_await { "for await" } else { "for" };
                 out.push_str(&format!("{pad}{kw} (const {binding} of "));
                 tasks.push(PrintTask::RawOwned(format!("{pad}}}\n")));
@@ -1746,6 +1885,22 @@ impl<'m> Emitter<'m> {
                 });
             }
             SNode::ForIn { binding, obj, body } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_for_in().map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 out.push_str(&format!("{pad}for (const {binding} in "));
                 tasks.push(PrintTask::RawOwned(format!("{pad}}}\n")));
                 tasks.push(PrintTask::Nodes {
@@ -1756,6 +1911,22 @@ impl<'m> Emitter<'m> {
                 tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
             }
             SNode::Switch { disc, cases } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_switch().map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 out.push_str(&format!("{pad}switch ("));
                 tasks.push(PrintTask::RawOwned(format!("{pad}}}\n")));
                 if !cases.is_empty() {
@@ -1896,6 +2067,22 @@ impl<'m> Emitter<'m> {
         match l {
             Leaf::Raw(s) => tasks.push(PrintTask::Stmt { stmt: s, indent }),
             Leaf::Destructure { obj, keys, rest } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_rest_destructure().map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let pad = "  ".repeat(indent);
                 let mut parts: Vec<String> = keys
                     .iter()
@@ -1915,6 +2102,22 @@ impl<'m> Emitter<'m> {
                 tasks.push(PrintTask::Expr { expr: obj, prec: 0 });
             }
             Leaf::ObjDestructure { mutable, keys, obj } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_obj_destructure(obj).map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let pad = "  ".repeat(indent);
                 let kw = if *mutable { "let" } else { "const" };
                 let parts: Vec<String> = keys
@@ -1938,14 +2141,30 @@ impl<'m> Emitter<'m> {
                 mutable,
                 value,
             } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_folded_decl(name).map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let pad = "  ".repeat(indent);
                 if self.opts.ts
                     && !self.opts.has_sugar_extension()
                     && let Some(Expr::Class {
                         ctor,
                         heritage,
+                        member_buffer,
                         members,
-                        member_attrs,
                         sendable,
                         ..
                     }) = value
@@ -1958,8 +2177,8 @@ impl<'m> Emitter<'m> {
                             name,
                             *ctor,
                             heritage.as_deref(),
-                            *members,
-                            member_attrs,
+                            *member_buffer,
+                            members,
                             *sendable,
                             cls_decs,
                             dec_scope,
@@ -1974,8 +2193,8 @@ impl<'m> Emitter<'m> {
                             false,
                             *ctor,
                             heritage.as_deref(),
-                            *members,
-                            member_attrs,
+                            *member_buffer,
+                            members,
                             *sendable,
                             Some(cls_decs),
                             tasks,
@@ -1999,14 +2218,30 @@ impl<'m> Emitter<'m> {
                 }
             }
             Leaf::Assign { target, value } => {
+                if self.capturing_anchors()
+                    && let Some((func, orig)) = self
+                        .anchor_cursors
+                        .last_mut()
+                        .and_then(|c| c.pop_folded_assign(target).map(|o| (c.func, o)))
+                {
+                    tasks.push(PrintTask::FinishAnchor {
+                        local_start: out.len(),
+                        target: crate::anchor::AnchorTarget::Instruction {
+                            func,
+                            inst: orig.inst,
+                        },
+                        precision: orig.precision,
+                        trim_whitespace: true,
+                    });
+                }
                 let pad = "  ".repeat(indent);
                 if self.opts.ts
                     && !self.opts.has_sugar_extension()
                     && let Expr::Class {
                         ctor,
                         heritage,
+                        member_buffer,
                         members,
-                        member_attrs,
                         sendable,
                         ..
                     } = value
@@ -2018,8 +2253,8 @@ impl<'m> Emitter<'m> {
                         target,
                         *ctor,
                         heritage.as_deref(),
-                        *members,
-                        member_attrs,
+                        *member_buffer,
+                        members,
                         *sendable,
                         cls_decs,
                         dec_scope,
@@ -2053,8 +2288,8 @@ impl<'m> Emitter<'m> {
         assign_target: &str,
         ctor: FuncId,
         heritage: Option<&'b Expr>,
-        members: erek_ir::ConstId,
-        member_attrs: &'b [erek_ir::op::MemberAttrs],
+        member_buffer: erek_ir::ConstId,
+        members: &'b [crate::expr::ClassMember],
         sendable: bool,
         cls_decs: &'b crate::decorators::ClassDecorators,
         dec_scope: &mut TsDecoratorScope<'b>,
@@ -2073,8 +2308,8 @@ impl<'m> Emitter<'m> {
             false,
             ctor,
             heritage,
+            member_buffer,
             members,
-            member_attrs,
             sendable,
             Some(cls_decs),
             tasks,
@@ -2096,26 +2331,43 @@ impl<'m> Emitter<'m> {
     ) {
         self.current_stmt_indent = indent;
         let pad = "  ".repeat(indent);
+        if let Stmt::Declare { value_id, .. } = s
+            && self.opts.line_anchors
+            && let Some(anchor) = self.line_anchor(*value_id)
+        {
+            out.push_str(&format!("{pad}{anchor}\n"));
+        }
+        if self.capturing_anchors()
+            && let Some((func, orig)) = self
+                .anchor_cursors
+                .last_mut()
+                .and_then(|c| c.resolve_stmt(s).map(|o| (c.func, o)))
+        {
+            tasks.push(PrintTask::FinishAnchor {
+                local_start: out.len(),
+                target: crate::anchor::AnchorTarget::Instruction {
+                    func,
+                    inst: orig.inst,
+                },
+                precision: orig.precision,
+                trim_whitespace: true,
+            });
+        }
         match s {
             Stmt::Declare {
                 name,
                 mutable,
                 value,
-                value_id,
+                ..
             } => {
-                if self.opts.line_anchors
-                    && let Some(anchor) = self.line_anchor(*value_id)
-                {
-                    out.push_str(&format!("{pad}{anchor}\n"));
-                }
                 let kw = if *mutable { "let" } else { "const" };
                 let hoisted = self.hoisted.contains(name);
                 if let Expr::Class {
                     ctor,
                     name: cls_name,
                     heritage,
+                    member_buffer,
                     members,
-                    member_attrs,
                     sendable,
                 } = value
                 {
@@ -2136,8 +2388,8 @@ impl<'m> Emitter<'m> {
                                 name,
                                 *ctor,
                                 heritage.as_deref(),
-                                *members,
-                                member_attrs,
+                                *member_buffer,
+                                members,
                                 *sendable,
                                 decs,
                                 dec_scope,
@@ -2152,8 +2404,8 @@ impl<'m> Emitter<'m> {
                                 false,
                                 *ctor,
                                 heritage.as_deref(),
-                                *members,
-                                member_attrs,
+                                *member_buffer,
+                                members,
                                 *sendable,
                                 cls_decs,
                                 tasks,
@@ -2469,8 +2721,8 @@ impl<'m> Emitter<'m> {
                     && let Expr::Class {
                         ctor,
                         heritage,
+                        member_buffer,
                         members,
-                        member_attrs,
                         sendable,
                         ..
                     } = value
@@ -2482,8 +2734,8 @@ impl<'m> Emitter<'m> {
                         &clean,
                         *ctor,
                         heritage.as_deref(),
-                        *members,
-                        member_attrs,
+                        *member_buffer,
+                        members,
                         *sendable,
                         cls_decs,
                         dec_scope,
@@ -2510,8 +2762,8 @@ impl<'m> Emitter<'m> {
                     && let Expr::Class {
                         ctor,
                         heritage,
+                        member_buffer,
                         members,
-                        member_attrs,
                         sendable,
                         ..
                     } = value
@@ -2523,8 +2775,8 @@ impl<'m> Emitter<'m> {
                         name,
                         *ctor,
                         heritage.as_deref(),
-                        *members,
-                        member_attrs,
+                        *member_buffer,
+                        members,
                         *sendable,
                         cls_decs,
                         dec_scope,
@@ -2556,8 +2808,8 @@ impl<'m> Emitter<'m> {
                     && let Expr::Class {
                         ctor,
                         heritage,
+                        member_buffer,
                         members,
-                        member_attrs,
                         sendable,
                         ..
                     } = value
@@ -2569,8 +2821,8 @@ impl<'m> Emitter<'m> {
                         name,
                         *ctor,
                         heritage.as_deref(),
-                        *members,
-                        member_attrs,
+                        *member_buffer,
+                        members,
                         *sendable,
                         cls_decs,
                         dec_scope,

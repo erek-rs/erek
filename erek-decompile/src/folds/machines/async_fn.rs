@@ -148,7 +148,7 @@ pub(in crate::folds) fn fold_async_run(
 // at the await site when it has real uses); the dispatch's
 // continuation (the real control flow) is spliced in place.
 //
-// SOUNDNESS / HONESTY (design §8 R4 budget, mirroring d-P11): the fold
+// SOUNDNESS / HONESTY (R4 budget, mirroring d-P11): the fold
 // is per-function all-or-nothing gated on the ENTRY protocol — the
 // unique `AsyncFunctionEnter` fallback temp (the funcObj) must exist
 // and every visible use of it must be machinery (the `GeneratorDriver`

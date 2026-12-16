@@ -436,8 +436,11 @@ fn abs_data_source_0cfa_polymorphic_this_load_data_isolates_concrete_subclasses(
         harness_func: Some(hfunc),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
     assert!(
         stats.collapsed_0cfa_funcs >= 1,
         "AbsDataSource#onActive (> 18 callers) must collapse to 0-CFA"
@@ -748,7 +751,11 @@ fn polymorphic_this_filter_stays_sound_on_unknown_monkey_patch_dyn_store_and_cus
     emit_void(&mut m, eb, Op::Return { value: None });
 
     let out = run(&m);
-    let (cg, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = out.into_parts();
     let _ = cg;
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -1069,7 +1076,11 @@ fn many_instance_field_writes_do_not_rearm_filter_this_and_late_named_or_dyn_ove
         context_collapse_threshold: Some(0),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -1709,7 +1720,11 @@ fn per_obj_loc_this_filter_isolates_siblings_despite_plain_obj_store_and_rearms_
         context_collapse_threshold: Some(0),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -1947,7 +1962,11 @@ fn untracked_helper_prototype_mutation_stays_sound_while_keeping_clean_siblings_
         context_collapse_threshold: Some(0),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let q = oracle.query(suba_tag, suba_tag_iid);

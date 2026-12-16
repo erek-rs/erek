@@ -14,8 +14,8 @@ use erek_ir::op::{CallKind, DefineClassData, MemberAttrs, Op};
 use erek_ir::ty::Ty;
 use erek_ir::verify_module;
 use erek_model_ohos::{
-    OHOS_BRIDGE_HOST_CONTEXT, OHOS_CONTEXT_GLOBAL, OHOS_SPECIFIER_POLICY, OhosAnalysisModel,
-    build_ohos_reactive_index, extract_ohos_bridge_surface, extract_ohos_bridge_surface_in_range,
+    OHOS_SPECIFIER_POLICY, OhosAnalysisModel, OhosSymbols, build_ohos_reactive_index,
+    extract_ohos_bridge_surface, extract_ohos_bridge_surface_in_range,
 };
 
 fn push_fn(
@@ -199,8 +199,8 @@ fn static_arkts_class_data_and_method_convention_extract_bridge_exports() {
     emit_void(&mut m, b_go, Op::Return { value: None });
 
     assert_eq!(
-        OHOS_BRIDGE_HOST_CONTEXT.root_context_global,
-        OHOS_CONTEXT_GLOBAL
+        OhosSymbols::BRIDGE_HOST_CONTEXT.root_context_global,
+        OhosSymbols::CONTEXT_GLOBAL
     );
     let full = extract_ohos_bridge_surface(&m);
     assert_eq!(full.module_exports.len(), 2);

@@ -1,7 +1,7 @@
-//! The IFDS tabulation solver (`design/analysis.md`, `design/decisions.md`
-//! N20): Reps–Horwitz–Sagiv interprocedural finite distributive subset
-//! tabulation (POPL'95) with Naeem–Lhoták–Rodriguez practical extensions
-//! (CC'10), specialized to the binary reachability lattice.
+//! The IFDS tabulation solver (`N20`): Reps–Horwitz–Sagiv interprocedural
+//! finite distributive subset tabulation (POPL'95) with Naeem–Lhoták–Rodriguez
+//! practical extensions (CC'10), specialized to the binary reachability
+//! lattice.
 //!
 //! ## Core tabulation design
 //!
@@ -36,7 +36,7 @@
 //!   flow too — an `Op::Throw` in a protected block is both a function exit
 //!   and an intraprocedural exceptional-dispatch source.
 //!
-//! ## SSA IR supergraph representation (`design/ir.md`)
+//! ## SSA IR supergraph representation
 //!
 //! - Nodes are [`InstId`]s; function identity is recovered via a
 //!   block→function index. Facts are client-defined and should be
@@ -69,6 +69,7 @@ use std::sync::OnceLock;
 use erek_ir::{FuncId, InstId, Module};
 
 use crate::dataflow::pta::HybridBitSet;
+use crate::execution::{CancelToken, ExecutionError, Outcome, check_cancel};
 
 use factored::{EdgeCsr, FuncAnchorTable, NodeCsr};
 use solver::{DetHashMap, Supergraph, TabulationState};
@@ -76,10 +77,9 @@ use solver::{DetHashMap, Supergraph, TabulationState};
 /// Local `AnchorId` always assigned to [`IfdsProblem::zero`] (`fact_id == 0`; `#99`).
 pub(super) const ZERO_ANCHOR_ID: u32 = 0;
 
-/// The call-graph seam the solver consumes (`design/analysis.md`:
-/// consuming call edges strictly through query methods keeps batch vs
-/// on-the-fly call graphs swappable). Implemented by
-/// [`crate::callgraph::CallGraph`].
+/// The call-graph seam the solver consumes (consuming call edges strictly
+/// through query methods keeps batch vs on-the-fly call graphs swappable).
+/// Implemented by [`crate::callgraph::CallGraph`].
 pub trait CallGraphOracle {
     /// The resolved callees of a call instruction; empty when the site is
     /// unresolved ([`crate::callgraph::CallTargets::UnknownCallees`]).
@@ -711,7 +711,7 @@ pub trait IfdsProblem {
 }
 
 /// Solver configuration.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct IfdsConfig {
     /// Follow returns past seeds: when a callee was seeded (or reached via an
     /// earlier unbalanced return), its `Zero`-anchored exit facts return in
@@ -723,6 +723,35 @@ pub struct IfdsConfig {
     /// while unprocessed work remains, tabulation terminates deterministically
     /// with [`IfdsResult::is_capped`] returning `true`.
     pub step_budget: Option<usize>,
+    /// Optional cooperative [`CancelToken`] polled by [`IfdsSolver::try_solve`]
+    /// and [`IfdsSolver::try_solve_with_block_func`].
+    pub cancel: Option<CancelToken>,
+}
+
+/// Compact interned path-edge triple `(source_fact_id, target_node, target_fact_id)`.
+///
+/// The source instruction is omitted because it is always the start point of
+/// the anchor function owning `target_node`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RawPathEdge {
+    /// Interned `u32` fact ID holding at the procedure-entry anchor.
+    pub source_fact_id: u32,
+    /// Reached instruction node.
+    pub target_node: InstId,
+    /// Interned `u32` fact ID holding at `target_node`.
+    pub target_fact_id: u32,
+}
+
+/// Zero-copy borrowed view of a propagated path edge returned by
+/// [`IfdsResult::edge_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathEdgeRef<'a, D> {
+    /// Borrowed client fact at the procedure-entry anchor.
+    pub source_fact: &'a D,
+    /// Reached instruction node.
+    pub target_node: InstId,
+    /// Borrowed client fact at `target_node`.
+    pub target_fact: &'a D,
 }
 
 /// A path edge: `(source fact, target node, target fact)`. The source
@@ -763,8 +792,8 @@ pub struct IfdsResult<D> {
     global_origin_lookup: DetHashMap<u32, GlobalOrigin>,
     /// Shared lazy target-node CSR index over `node_facts` (`#99`).
     node_csr: OnceLock<NodeCsr>,
-    /// Lazily materialized `(source_id, target_node, target_id)` path edges (`#99`).
-    ordered_edges: OnceLock<Vec<(u32, InstId, u32)>>,
+    /// Lazily materialized [`RawPathEdge`] slice (`#99`).
+    ordered_edges: OnceLock<Vec<RawPathEdge>>,
     /// Shared lazy target-node CSR index over `ordered_edges` (`#78`).
     csr: OnceLock<EdgeCsr>,
     /// Lazily materialized `PathEdge<D>` slice, in deterministic order.
@@ -826,47 +855,107 @@ impl<D> IfdsResult<D> {
         (raw != u32::MAX).then_some(FuncId::new(raw))
     }
 
+    fn try_populate_ordered_edges(
+        &self,
+        edges: &mut Vec<RawPathEdge>,
+    ) -> Result<(), ExecutionError> {
+        #[inline]
+        fn push_raw_edge(
+            edges: &mut Vec<RawPathEdge>,
+            edge: RawPathEdge,
+        ) -> Result<(), ExecutionError> {
+            if edges.len() == edges.capacity() {
+                edges
+                    .try_reserve(1)
+                    .map_err(|err| ExecutionError::ResourceLimit {
+                        stage: "ifds",
+                        detail: format!("failed to reserve raw path edge slot: {err}"),
+                    })?;
+            }
+            edges.push(edge);
+            Ok(())
+        }
+
+        if self.global_origins.is_empty() {
+            for (idx, (&(inst, dst_id), anchors)) in self
+                .node_facts
+                .iter()
+                .zip(self.node_anchors.iter())
+                .enumerate()
+            {
+                let func = Self::raw_func_opt(self.node_funcs[idx]);
+                for aid in anchors.iter() {
+                    push_raw_edge(
+                        edges,
+                        RawPathEdge {
+                            source_fact_id: self.anchors.fact_of(func, aid),
+                            target_node: inst,
+                            target_fact_id: dst_id,
+                        },
+                    )?;
+                }
+            }
+        } else {
+            let mut seen_in_node_facts = Vec::new();
+            seen_in_node_facts
+                .try_reserve_exact(self.facts.len())
+                .map_err(|err| ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "failed to reserve seen_in_node_facts ({}): {err}",
+                        self.facts.len()
+                    ),
+                })?;
+            seen_in_node_facts.resize(self.facts.len(), false);
+            for (idx, (&(inst, dst_id), anchors)) in self
+                .node_facts
+                .iter()
+                .zip(self.node_anchors.iter())
+                .enumerate()
+            {
+                if let Some(slot) = seen_in_node_facts.get_mut(dst_id as usize) {
+                    *slot = true;
+                }
+                let func = Self::raw_func_opt(self.node_funcs[idx]);
+                for aid in anchors.iter() {
+                    push_raw_edge(
+                        edges,
+                        RawPathEdge {
+                            source_fact_id: self.anchors.fact_of(func, aid),
+                            target_node: inst,
+                            target_fact_id: dst_id,
+                        },
+                    )?;
+                }
+            }
+            for &(fact_id, origin) in self.global_origins.iter() {
+                if !seen_in_node_facts
+                    .get(fact_id as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    push_raw_edge(
+                        edges,
+                        RawPathEdge {
+                            source_fact_id: origin.pred_fact_id,
+                            target_node: origin.publisher,
+                            target_fact_id: fact_id,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
-    fn ensure_ordered_edges(&self) -> &[(u32, InstId, u32)] {
+    fn ensure_ordered_edges(&self) -> &[RawPathEdge] {
         self.ordered_edges.get_or_init(|| {
             let mut edges = Vec::with_capacity(self.total_path_edges);
-            if self.global_origins.is_empty() {
-                for (idx, (&(inst, dst_id), anchors)) in self
-                    .node_facts
-                    .iter()
-                    .zip(self.node_anchors.iter())
-                    .enumerate()
-                {
-                    let func = Self::raw_func_opt(self.node_funcs[idx]);
-                    for aid in anchors.iter() {
-                        edges.push((self.anchors.fact_of(func, aid), inst, dst_id));
-                    }
-                }
-            } else {
-                let mut seen_in_node_facts = vec![false; self.facts.len()];
-                for (idx, (&(inst, dst_id), anchors)) in self
-                    .node_facts
-                    .iter()
-                    .zip(self.node_anchors.iter())
-                    .enumerate()
-                {
-                    if let Some(slot) = seen_in_node_facts.get_mut(dst_id as usize) {
-                        *slot = true;
-                    }
-                    let func = Self::raw_func_opt(self.node_funcs[idx]);
-                    for aid in anchors.iter() {
-                        edges.push((self.anchors.fact_of(func, aid), inst, dst_id));
-                    }
-                }
-                for &(fact_id, origin) in self.global_origins.iter() {
-                    if !seen_in_node_facts
-                        .get(fact_id as usize)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        edges.push((origin.pred_fact_id, origin.publisher, fact_id));
-                    }
-                }
+            if let Err(err) = self.try_populate_ordered_edges(&mut edges) {
+                panic!(
+                    "IfdsResult::raw_path_edges exceeded internal resource limit (use try_raw_path_edges to handle): {err}"
+                );
             }
             edges
         })
@@ -1049,30 +1138,92 @@ impl<D> IfdsResult<D> {
         }
     }
 
-    /// Compact propagated path-edge triples `(source_fact_id, target_node, target_fact_id)`.
+    /// Fallibly materialize and borrow the flat [`RawPathEdge`] slice,
+    /// enforcing the `u32::MAX` CSR edge-index ceiling and checking
+    /// [`Vec::try_reserve`] against `self.path_edge_count()` (and any global
+    /// publication origin tables) before initializing the lazy `OnceLock` cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::ResourceLimit`] with `stage: "ifds"` if the
+    /// materialized edge count exceeds `u32::MAX` or if reserving memory for
+    /// [`RawPathEdge`] elements or `seen_in_node_facts` fails, leaving the lazy
+    /// cache uninitialized.
+    pub fn try_raw_path_edges(&self) -> Result<&[RawPathEdge], ExecutionError> {
+        if let Some(edges) = self.ordered_edges.get() {
+            if edges.len() > u32::MAX as usize {
+                return Err(ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "raw path edge count ({}) exceeds u32::MAX ({})",
+                        edges.len(),
+                        u32::MAX
+                    ),
+                });
+            }
+            return Ok(edges);
+        }
+        if self.total_path_edges > u32::MAX as usize {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "raw path edge count ({}) exceeds u32::MAX ({})",
+                    self.total_path_edges,
+                    u32::MAX
+                ),
+            });
+        }
+        let mut edges = Vec::new();
+        edges
+            .try_reserve(self.total_path_edges)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "failed to reserve {} raw path edges: {err}",
+                    self.total_path_edges
+                ),
+            })?;
+        self.try_populate_ordered_edges(&mut edges)?;
+        if edges.len() > u32::MAX as usize {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "materialized raw path edge count ({}) exceeds u32::MAX ({})",
+                    edges.len(),
+                    u32::MAX
+                ),
+            });
+        }
+        let _ = self.ordered_edges.set(edges);
+        match self.ordered_edges.get() {
+            Some(slice) => Ok(slice),
+            None => unreachable!("OnceLock was just initialized"),
+        }
+    }
+
+    /// Compact propagated [`RawPathEdge`] triples.
     #[must_use]
-    pub fn raw_path_edges(&self) -> &[(u32, InstId, u32)] {
+    pub fn raw_path_edges(&self) -> &[RawPathEdge] {
         self.ensure_ordered_edges()
     }
 
-    /// Look up the raw `(source_fact_id, target_node, target_fact_id)` triple at `edge_idx`.
+    /// Look up the [`RawPathEdge`] at `edge_idx`.
     #[must_use]
     #[inline]
-    pub fn raw_edge_at(&self, edge_idx: u32) -> Option<(u32, InstId, u32)> {
+    pub fn raw_edge_at(&self, edge_idx: u32) -> Option<RawPathEdge> {
         self.ensure_ordered_edges().get(edge_idx as usize).copied()
     }
 
-    /// Borrow `(source_fact, target_node, target_fact)` for `edge_idx` directly
-    /// without cloning `D` (`#78`).
+    /// Borrow a [`PathEdgeRef`] for `edge_idx` directly without cloning `D` (`#78`).
     #[must_use]
     #[inline]
-    pub fn edge_at(&self, edge_idx: u32) -> Option<(&D, InstId, &D)> {
-        let &(src_id, target_inst, dst_id) = self.ensure_ordered_edges().get(edge_idx as usize)?;
-        Some((
-            self.facts.get(src_id as usize)?,
-            target_inst,
-            self.facts.get(dst_id as usize)?,
-        ))
+    pub fn edge_at(&self, edge_idx: u32) -> Option<PathEdgeRef<'_, D>> {
+        let raw = self.ensure_ordered_edges().get(edge_idx as usize)?;
+        Some(PathEdgeRef {
+            source_fact: self.facts.get(raw.source_fact_id as usize)?,
+            target_node: raw.target_node,
+            target_fact: self.facts.get(raw.target_fact_id as usize)?,
+        })
     }
 
     /// Indices into [`Self::raw_path_edges`] / [`Self::edge_at`] targeting `node` (`N20`, `#78`).
@@ -1157,10 +1308,10 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
         self.path_edges.get_or_init(|| {
             self.ensure_ordered_edges()
                 .iter()
-                .map(|&(src, target_node, dst)| PathEdge {
-                    source_fact: self.facts[src as usize].clone(),
-                    target_node,
-                    target_fact: self.facts[dst as usize].clone(),
+                .map(|raw| PathEdge {
+                    source_fact: self.facts[raw.source_fact_id as usize].clone(),
+                    target_node: raw.target_node,
+                    target_fact: self.facts[raw.target_fact_id as usize].clone(),
                 })
                 .collect()
         })
@@ -1213,29 +1364,99 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
         self
     }
 
-    /// Run tabulation to the fixed point and return the reachability result.
+    /// Run tabulation to the fixed point and return the reachability result,
+    /// executing **uncancelled** (`config.cancel` is forced to `None`).
+    ///
+    /// Use [`Self::try_solve`] when cooperative [`CancelToken`] cancellation
+    /// or checked [`ExecutionError::ResourceLimit`] handling is needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal `u32` solver arenas overflow
+    /// ([`ExecutionError::ResourceLimit`]). Fallible callers should use
+    /// [`Self::try_solve`].
+    #[must_use]
     pub fn solve(self) -> IfdsResult<P::Fact> {
         let shared = self.shared_block_func;
         self.solve_with_block_func(shared)
     }
 
-    /// Run tabulation sharing an optional prebuilt `block_func` slice (`#78`).
+    /// Run tabulation sharing an optional prebuilt `block_func` slice (`#78`),
+    /// executing **uncancelled** (`config.cancel` is forced to `None`).
+    ///
+    /// Use [`Self::try_solve`] (after [`Self::with_block_func`]) or
+    /// [`Self::try_solve_with_block_func`] when cooperative [`CancelToken`]
+    /// cancellation or checked [`ExecutionError::ResourceLimit`] handling is
+    /// needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal `u32` solver arenas overflow
+    /// ([`ExecutionError::ResourceLimit`]). Fallible callers should use
+    /// [`Self::try_solve`] or [`Self::try_solve_with_block_func`].
+    #[must_use]
     pub fn solve_with_block_func(
-        self,
+        mut self,
         block_func: Option<&[Option<FuncId>]>,
     ) -> IfdsResult<P::Fact> {
+        self.config.cancel = None;
+        match self.try_solve_with_block_func(block_func) {
+            Ok(outcome) => outcome.into_value(),
+            Err(err) => panic!(
+                "IfdsSolver::solve exceeded internal resource limit (use try_solve to handle): {err}"
+            ),
+        }
+    }
+
+    /// Fallible, cancellable IFDS entrypoint returning [`Outcome::budget_exceeded`]
+    /// when [`IfdsResult::is_capped`] is `true` and [`Outcome::complete`]
+    /// otherwise.
+    ///
+    /// Polls `config.cancel` at solver entry, across Phase-1 balanced worklists,
+    /// global-lane replay, summary/return joins, and Phase-2 unbalanced return
+    /// worklists (including when [`Self::with_block_func`] is attached).
+    ///
+    /// # Errors
+    ///
+    /// - [`ExecutionError::Cancelled`] if `config.cancel` is triggered.
+    /// - [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) if any internal
+    ///   `u32` vertex, anchor, fact, or CSR arena overflows.
+    pub fn try_solve(self) -> Result<Outcome<IfdsResult<P::Fact>>, ExecutionError> {
+        let shared = self.shared_block_func;
+        self.try_solve_with_block_func(shared)
+    }
+
+    /// Fallible, cancellable counterpart to [`Self::solve_with_block_func`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] if `config.cancel` is triggered,
+    /// or [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) on internal
+    /// `u32` arena overflow.
+    pub fn try_solve_with_block_func(
+        self,
+        block_func: Option<&[Option<FuncId>]>,
+    ) -> Result<Outcome<IfdsResult<P::Fact>>, ExecutionError> {
+        check_cancel(self.config.cancel.as_ref())?;
         let chosen_bf = block_func.or(self.shared_block_func);
+        let graph = Supergraph::try_new(self.module, chosen_bf, self.config.cancel.as_ref())?;
         let state = TabulationState::new(
             self.module,
             self.problem,
             self.callgraph,
             self.config,
-            Supergraph::new(self.module, chosen_bf),
+            graph,
             self.facts,
             self.fact_ids,
             self.zero_id,
         );
-        state.run()
+        let res = state.try_run()?;
+        if res.is_capped() {
+            let steps = res.steps_taken();
+            Ok(Outcome::budget_exceeded(res, steps))
+        } else {
+            Ok(Outcome::complete(res))
+        }
     }
 }
 

@@ -25,8 +25,8 @@ use erek_ir::op::{
 };
 use erek_ir::ty::{StaticTy, Ty};
 use erek_taint::{
-    AnalysisPlatform, CompositeNameRules, PlatformNameRules, SinkSpec, SourceSpec, TaintConfig,
-    TaintPlatformModel, run_taint,
+    AnalysisPlatform, CompositeNameRules, PlatformNameRules, SinkSpec, SourceSpec, SummaryRule,
+    TaintConfig, TaintPlatformModel, run_taint,
 };
 
 fn new_static_module() -> Module {
@@ -5519,9 +5519,8 @@ fn cross_dialect_esvalue_and_jsruntime_field_sensitive_property_projection() {
         alias_rung: 2,
         native_identity: false,
         platform_model: Some(platform),
-        extra_summaries: vec![(
-            "std.interop.ESValue.getProperty".to_owned(),
-            None,
+        extra_summaries: vec![SummaryRule::any(
+            "std.interop.ESValue.getProperty",
             Summary::new("user-override-block-getProperty").exclusive(),
         )],
         ..TaintConfig::default()
@@ -6764,9 +6763,9 @@ fn fresh_container_wildcard_guard_scoped_to_interop_containers() {
                 alias_rung: rung,
                 native_identity: false,
                 platform_model: with_platform.then(|| Arc::clone(&platform)),
-                extra_summaries: vec![(
-                    "customEmptyBox".to_owned(),
-                    Some(0),
+                extra_summaries: vec![SummaryRule::exact(
+                    "customEmptyBox",
+                    0,
                     Summary::new("custom 0-flow fresh container"),
                 )],
                 ..TaintConfig::default()

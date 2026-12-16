@@ -289,9 +289,10 @@ fn wave42_per_function_local_anchor_ids_multi_callee_shared_diamond_and_n20_dete
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
-    let res1 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
-    let res2 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+    let res1 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
+    let res2 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
     // 1. Exact `N20` determinism across runs.
     assert_eq!(res1.reached_node_facts(), res2.reached_node_facts());
@@ -810,6 +811,7 @@ fn wave42_reopened_unbalanced_funcs_redelivers_settled_zero_exits_to_newly_admit
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1286,10 +1288,13 @@ fn wave43_log_k_node_csr_and_single_pass_anchor_queries() {
     //    `has_any_fact_with_anchor_at`, and `for_each_fact_with_anchor_at`!
     let mut gt_by_dst: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut gt_pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for &(src_fid, inst, dst_fid) in res.raw_path_edges() {
-        if inst == hot_ret {
-            gt_by_dst.entry(dst_fid).or_default().push(src_fid);
-            gt_pairs.insert((src_fid, dst_fid));
+    for raw_edge in res.raw_path_edges() {
+        if raw_edge.target_node == hot_ret {
+            gt_by_dst
+                .entry(raw_edge.target_fact_id)
+                .or_default()
+                .push(raw_edge.source_fact_id);
+            gt_pairs.insert((raw_edge.source_fact_id, raw_edge.target_fact_id));
         }
     }
     let hot_arrival_all_fids: Vec<u32> = res
@@ -1345,4 +1350,118 @@ fn wave43_log_k_node_csr_and_single_pass_anchor_queries() {
     }
     let zero_fid = res.id_of_fact(&HotCsrFact::Zero).unwrap();
     assert!(!res.has_any_fact_with_anchor_at(dead_ret, zero_fid));
+}
+
+#[test]
+fn try_raw_path_edges_enforces_u32_ceiling_and_reserves_unreached_global_origins() {
+    use super::GlobalOrigin;
+    use crate::execution::ExecutionError;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum GFact {
+        Zero,
+        ReaderlessGlobal,
+    }
+
+    struct ReaderlessGlobalProblem {
+        root: FuncId,
+    }
+
+    impl IfdsProblem for ReaderlessGlobalProblem {
+        type Fact = GFact;
+
+        fn zero(&self) -> GFact {
+            GFact::Zero
+        }
+
+        fn initial_seeds(&self) -> Vec<(FuncId, GFact)> {
+            vec![(self.root, GFact::Zero)]
+        }
+
+        fn sparse_enabled(&self) -> bool {
+            true
+        }
+
+        fn is_global_channel_fact(&self, _fact_id: FactId, fact: &GFact) -> bool {
+            *fact == GFact::ReaderlessGlobal
+        }
+
+        fn normal_flow_out(
+            &self,
+            _module: &Module,
+            _curr: InstId,
+            _succ: InstId,
+            _source_id: FactId,
+            source: &GFact,
+            out: &mut FlowSink<GFact>,
+        ) {
+            out.pass_through();
+            if *source == GFact::Zero {
+                out.emit(GFact::ReaderlessGlobal);
+            }
+        }
+    }
+
+    let mut m = mk_module();
+    let (root, _) = add_static_fn(&mut m, "g_root", 0);
+    let rb = entry_of(&m, root);
+    let n = load_num(&mut m, rb, 1.0);
+    let pub_inst = inst_of(&m, n);
+    emit_void(&mut m, rb, Op::Return { value: Some(n) });
+
+    let cg = MapCg::default();
+    let prob = ReaderlessGlobalProblem { root };
+    let res = IfdsSolver::new(
+        &m,
+        &prob,
+        &cg,
+        IfdsConfig {
+            follow_returns_past_seeds: true,
+            ..IfdsConfig::default()
+        },
+    )
+    .try_solve()
+    .expect("solve")
+    .into_value();
+
+    assert_eq!(res.global_origins().len(), 1);
+    let (g_fid, GlobalOrigin { publisher, .. }) = res.global_origins()[0];
+    assert_eq!(publisher, pub_inst);
+    // `ReaderlessGlobal` has zero readers so it is absent from `node_facts`;
+    // `try_raw_path_edges` must fallibly reserve `seen_in_node_facts` and emit
+    // the publication origin edge (`edges.len() == path_edge_count()`).
+    let base_count = res.path_edge_count();
+    let edges = res.try_raw_path_edges().expect("try_raw_path_edges");
+    assert_eq!(edges.len(), base_count);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.target_fact_id == g_fid && e.target_node == pub_inst)
+    );
+
+    // Also exercise the `edges.len() == edges.capacity()` `try_reserve(1)` path.
+    let mut under_reserved = res.clone();
+    under_reserved.ordered_edges = std::sync::OnceLock::new();
+    under_reserved.total_path_edges = 0;
+    assert_eq!(
+        under_reserved
+            .try_raw_path_edges()
+            .expect("grow via try_reserve(1)"),
+        edges
+    );
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut over = res.clone();
+        over.ordered_edges = std::sync::OnceLock::new();
+        over.total_path_edges = (u32::MAX as usize) + 1;
+        let err = over
+            .try_raw_path_edges()
+            .expect_err("must reject > u32::MAX raw path edges");
+        assert!(matches!(
+            err,
+            ExecutionError::ResourceLimit { stage: "ifds", .. }
+        ));
+        assert!(over.ordered_edges.get().is_none());
+    }
 }

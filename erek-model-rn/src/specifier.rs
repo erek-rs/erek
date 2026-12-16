@@ -1,16 +1,32 @@
-//! React Native, Metro, TurboModule/NativeModules, and Expo module-specifier
-//! framing, package-subpath policy, and SDK alias canonicalization
-//! (`ADR-26` §3, `ADR-27`, `#110`, `#125`).
+//! React Native, Metro, `TurboModuleRegistry` / `NativeModules`, and Expo
+//! module-specifier framing, package-subpath policy, and SDK alias canonicalization.
 //!
-//! Pure string/specifier helpers in this module depend strictly on `std` /
-//! `erek-ir` and are always compiled, while `RN_SPECIFIER_POLICY` for
-//! `erek_analysis::module_link::ModuleLinkTable` is compiled under
-//! `feature = "analysis"` across Metro CommonJS/ESM bundles, Node/`node_modules`,
-//! pnpm virtual stores (`node_modules/.pnpm/<pkg>@<ver>/node_modules/<subpath>`),
-//! and Yarn PnP (`.yarn/`) paths.
+//! Pure string and specifier helpers in this module depend strictly on `std` and
+//! [`erek_ir`] and are always compiled:
+//! - [`strip_rn_descriptor`] and [`peel_rn_logical_path`] strip `L...;` class
+//!   descriptors and `metro://` / `./` / `/` bundle framing.
+//! - [`is_rn_external_sdk`] marks only synthetic native URI schemes (`native://*`,
+//!   `turbomodule://*`, `rn-native://*`) as external so bundled
+//!   `node_modules/react-native/...` records remain indexed inside
+//!   `ModuleLinkTable` and `--split-modules`.
+//! - [`is_rn_package_path`], [`extract_rn_package_subpath`], and
+//!   [`collapse_rn_package_subpath`] normalize standard `node_modules/`, nested
+//!   pnpm virtual-store (`node_modules/.pnpm/<pkg>@<ver>/node_modules/<subpath>`),
+//!   and Yarn PnP (`.yarn/`) paths and collapse intra-package build roots
+//!   (`lib/module/`, `lib/commonjs/`, `dist/`, `build/`, `src/`).
+//! - [`normalize_rn_specifier`], [`rn_canonical_import_alias`], and
+//!   [`rn_factory_return_type`] canonicalize `"react-native"` internal modules,
+//!   two-step `TurboModuleRegistry.get[Enforcing]` / `__turboModuleProxy` /
+//!   `NativeModules.*` lookups, and community/Expo packages (`MMKV`, `WebView`,
+//!   `AsyncStorage`, `Clipboard`, `Geolocation`, `expo-linking`,
+//!   `expo-secure-store`, `expo-file-system`, `react-native-fs`,
+//!   `react-native-device-info`).
+//!
+//! Under `feature = "analysis"`, `RN_SPECIFIER_POLICY` packages these hooks into
+//! an `erek_analysis::module_link::SpecifierPolicy` descriptor.
 
 #[cfg(feature = "analysis")]
-use erek_analysis::module_link::SpecifierPolicy;
+use erek_analysis::module_link::{NormalizedBundleParts, SpecifierPolicy};
 
 /// Strip surrounding `L...;` class-descriptor framing when present.
 #[must_use]
@@ -54,7 +70,7 @@ pub fn peel_rn_logical_path(raw: &str) -> &str {
 }
 
 #[cfg(feature = "analysis")]
-fn rn_normalized_bundle_parts(_raw: &str) -> Option<(&str, &str, &str)> {
+fn rn_normalized_bundle_parts(_raw: &str) -> Option<NormalizedBundleParts<'_>> {
     None
 }
 

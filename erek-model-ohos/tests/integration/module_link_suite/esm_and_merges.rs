@@ -511,7 +511,7 @@ fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
 
     // Rung 2 PTA resolves `box_inst.payload` across `new ExportedBox(inner_obj)`.
     let outcome = analyze(&m, &cg, &PtaConfig::default());
-    let (_, tables, stats) = outcome.into_parts();
+    let PtaParts { tables, stats, .. } = outcome.into_parts();
     let r2 = Rung2AliasOracle::new(&m, tables, stats);
     let payload_info = r2.site_info_at(loaded_payload, load_payload_iid);
     assert!(!payload_info.has_unknown);

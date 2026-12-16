@@ -1082,7 +1082,9 @@ impl FuncAliasLoads {
                             record_obj_use(b_local, pos, iid, fe.arr);
                         }
                         if let Some(writes) = reactive.channel_write_calls.get(&iid) {
-                            for &(csym, val_v) in writes {
+                            for op in writes {
+                                let csym = op.channel_sym;
+                                let val_v = op.value;
                                 if is_context_sym(csym) || is_scoped_param_sym(csym) {
                                     let pv = peel_movs_fast(module, val_v);
                                     if let Some(ValueDef::Inst(liid)) =

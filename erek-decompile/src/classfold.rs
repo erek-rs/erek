@@ -12,8 +12,8 @@
 //! the store in the out-of-class initializer (`this["p0_0"] = 4.0`, a
 //! public property).
 //!
-//! This module reverses the lowering (a structuring-side fold,
-//! `design/decompile.md` §6): when the pattern is EXACT, the initializer's
+//! This module reverses the lowering (a structuring-side fold):
+//! when the pattern is EXACT, the initializer's
 //! constant private definitions become `#name = <const>;` class-field
 //! declarations and the ctor's initializer call is elided. The pattern
 //! (every condition must hold — otherwise `None`, the status quo):
@@ -67,6 +67,7 @@ pub struct ClassFieldFold {
 
 /// Compute the fold for the class whose constructor is `ctor` (see the
 /// module docs for the exact pattern); `None` when any condition fails.
+#[cfg(test)]
 pub fn plan(module: &Module, ctor: FuncId) -> Option<ClassFieldFold> {
     plan_with_index(module, ctor, None)
 }
@@ -78,6 +79,15 @@ pub fn plan_with_index(
     module: &Module,
     ctor: FuncId,
     index: Option<&DecompileIndex>,
+) -> Option<ClassFieldFold> {
+    plan_with_index_and_overlay(module, ctor, index, None)
+}
+
+pub(crate) fn plan_with_index_and_overlay(
+    module: &Module,
+    ctor: FuncId,
+    index: Option<&DecompileIndex>,
+    overlay: Option<&erek_ir::SymbolOverlay>,
 ) -> Option<ClassFieldFold> {
     // 0. `ctor` is the constructor of a DefineClass/DefineSendableClass
     // in the module — the fold pairs recover's elision with emission's
@@ -255,7 +265,8 @@ pub fn plan_with_index(
                     return None;
                 }
                 let cid = const_of(module, *value)?;
-                let name = crate::consts::sym_str(module, *prop_sym);
+                let name =
+                    crate::names::resolve_prop_sym(module, overlay, ctor_fd.class_id, *prop_sym);
                 all_fields.push(FoldedClassField {
                     is_private: false,
                     name,

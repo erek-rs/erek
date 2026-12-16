@@ -1,5 +1,5 @@
 //! Engine-neutral call-site constant-key specialization for pure thin storage
-//! channel forwarding wrappers (`ADR-26` §3).
+//! channel forwarding wrappers over pre-indexed reactive channel tables.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -14,7 +14,7 @@ use erek_ir::{
 };
 
 use crate::names::callee_name_candidates_indexed_with_rules;
-use crate::reactive::{ChannelDomain, channel_sym};
+use crate::reactive::{ChannelDomain, ChannelValueOperand, ChannelValueWrite, channel_sym};
 
 use super::indexes::const_string_sym;
 use super::{SiteClass, TaintProblem};
@@ -904,12 +904,13 @@ impl<'m> TaintProblem<'m> {
                 .channel_write_calls
                 .entry(call_iid)
                 .or_default();
-            if !list.contains(&(ssym, val_v)) {
-                list.push((ssym, val_v));
+            let op = ChannelValueOperand::new(ssym, val_v);
+            if !list.contains(&op) {
+                list.push(op);
             }
             self.reactive
                 .channel_value_operands
-                .push((ssym, call_iid, val_v));
+                .push(ChannelValueWrite::new(ssym, call_iid, val_v));
         }
         for &(call_iid, caller_fid, ssym, def_opt) in &new_reads {
             self.reactive.channel_read_calls.insert(call_iid, ssym);
@@ -957,7 +958,7 @@ impl<'m> TaintProblem<'m> {
         if !pruned_inner_calls.is_empty() {
             self.reactive
                 .channel_value_operands
-                .retain(|&(_, iid, _)| !pruned_inner_calls.contains(&iid));
+                .retain(|w| !pruned_inner_calls.contains(&w.inst));
             self.reactive
                 .post_read_dyn_loads
                 .retain(|&(iid, _)| !pruned_inner_calls.contains(&iid));

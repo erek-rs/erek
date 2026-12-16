@@ -1,11 +1,14 @@
-//! Cross-module ES `import` / `export` resolution and multi-`.abc` IR linking (#27 Phase 1).
+//! Cross-module ES/CJS/Metro `import` / `export` resolution and streaming multi-module IR linking.
 //!
 //! Connects per-record [`erek_ir::module::EsModule`] tables (`imports`,
-//! `exports`, `module_requests`) and JSON asset records (`jsonFileContent`)
-//! across [`erek_ir::ClassData`] records inside `--merge-abc` bundles (as well
-//! as across multi-`.abc` containers merged via [`merge_ir_modules`]).
+//! `exports`, `module_requests`), synchronous [`Op::RequireModule`] targets
+//! ([`erek_ir::module::ModuleRecord`]), dynamic [`Op::DynamicImport`] sites,
+//! and bundled JSON asset records (`jsonFileContent`) across
+//! [`erek_ir::ClassData`] records inside multi-record bundles as well as across
+//! multi-module containers combined via [`try_merge_ir_modules_with_origins`]
+//! (or [`merge_ir_modules_owned`] / [`merge_ir_modules`]).
 //!
-//! ## Upstream ArkCompiler module-slot invariants
+//! ## Module-slot invariants
 //!
 //! Within each record class `C`:
 //! 1. [`Op::LoadModuleVar`] with `External` / `SendableExternal` / `Lazy` /
@@ -15,6 +18,44 @@
 //!    [`ExportDecl::Local::local_name`] entries in declaration order.
 //! 3. [`Op::GetModuleNamespace`] indexes 0-based into `C`'s
 //!    [`EsModule::module_requests`].
+//!
+//! ## Cycle-guarded `ExportDecl` resolution & ECMA-262 `export *` semantics
+//!
+//! [`ModuleLinkTable`] precomputes [`ExternalSlotTarget`] and namespace export
+//! maps across arbitrary re-export graphs without call-stack recursion:
+//! - **[`ExportDecl::Local`]**: binds `export_name` directly to the declaring
+//!   record's 0-based [`ModuleSlotRef`]; bundled JSON records resolve
+//!   `"default"` to [`ExternalSlotTarget::json_consts`].
+//! - **[`ExportDecl::Indirect`]**: forwards `(export_name -> import_name)` to
+//!   the target record, while namespace re-exports (`export * as ns from ...`,
+//!   `import_name == "*"`) preserve the target record's [`ClassId`] in
+//!   [`ExternalSlotTarget::namespace_classes`] instead of flattening slots.
+//! - **[`ExportDecl::Star`] & ECMA-262 `default` non-forwarding**: wildcard
+//!   `export * from ...` edges are consulted only when the record declares no
+//!   direct (`Local` or `Indirect`) binding for `export_name`, and **never
+//!   forward `"default"`** per ECMA-262 §16.2.1.6.2 (`ResolveExport`).
+//! - **Iterative Tarjan SCC cycle safety**: both wildcard exported-name
+//!   collection and `(ClassId, export_name)` resolution condense cyclic
+//!   `Indirect` / `Star` strongly connected components on explicit heap stacks
+//!   in `O(M · E)` time, memoizing component results and propagating
+//!   [`ExternalSlotTarget::unresolved_external`] monotonically (`|=`) whenever
+//!   any reachable re-export edge leaves the bundle or lacks a binding.
+//!
+//! ## Streaming multi-module merging & `ModuleOriginMap`
+//!
+//! [`try_merge_ir_modules_with_origins`] consumes any
+//! `IntoIterator<Item = (S, Module)>` lazily by value: module `0` is normalized
+//! in place as the accumulator, and modules `1..N` are normalized, remapped
+//! with checked `< u32::MAX` sentinel bounds, appended, and dropped one at a
+//! time so callers never need to materialize all lifted [`Module`]s in memory
+//! simultaneously. The resulting [`MergedIrModules`] pairs the combined
+//! [`Module`] with a compact `Send + Sync` `O(M)` [`ModuleOriginMap`]
+//! supporting `O(log M)` reverse lookups ([`ModuleOriginMap::class_origin`],
+//! [`ModuleOriginMap::func_origin`], [`ModuleOriginMap::inst_origin`]) and
+//! `O(1)` forward lookups ([`ModuleOriginMap::merged_class_id`],
+//! [`ModuleOriginMap::merged_func_id`], [`ModuleOriginMap::merged_inst_id`]);
+//! functions or instructions synthesized after merging fall outside all
+//! recorded spans and resolve to `None`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -32,6 +73,19 @@ use erek_ir::remap::{IdRemapper, remap_module_body};
 use erek_ir::symbol::SymbolTable;
 use erek_ir::ty::Ty;
 
+use crate::execution::ExecutionError;
+
+/// Decomposed components of a normalized multi-bundle module specifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NormalizedBundleParts<'a> {
+    /// Originating sub-module or package name within the bundle (empty if unspecified).
+    pub module_name: &'a str,
+    /// Enclosing bundle or application identifier (empty if unspecified).
+    pub bundle_name: &'a str,
+    /// Logical intra-bundle import path.
+    pub import_path: &'a str,
+}
+
 fn default_strip_descriptor(raw: &str) -> &str {
     raw.strip_prefix('L')
         .and_then(|s| s.strip_suffix(';'))
@@ -42,7 +96,7 @@ fn default_is_external_sdk(_raw: &str) -> bool {
     false
 }
 
-fn default_normalized_bundle_parts(_raw: &str) -> Option<(&str, &str, &str)> {
+fn default_normalized_bundle_parts(_raw: &str) -> Option<NormalizedBundleParts<'_>> {
     None
 }
 
@@ -58,7 +112,8 @@ fn default_collapse_package_subpath(_subpath: &str) -> Option<String> {
     None
 }
 
-/// Pluggable module-specifier framing and bundle-URL policy for [`ModuleLinkTable`] (`ADR-26` §3).
+/// Pluggable plain-function-pointer (`0` `dyn Trait`) module-specifier framing
+/// and bundle-URL normalization policy for [`ModuleLinkTable`].
 #[derive(Clone, Copy, Debug)]
 pub struct SpecifierPolicy {
     /// Strip surrounding class-descriptor framing (defaults to peeling `L...;`).
@@ -67,8 +122,8 @@ pub struct SpecifierPolicy {
     pub is_external_sdk: fn(&str) -> bool,
     /// Peel container URL prefixes to a logical intra-bundle path (defaults to [`Self::strip_descriptor`]).
     pub peel_logical_path: fn(&str) -> &str,
-    /// Decompose normalized multi-bundle specifiers into `(module_name, bundle_name, import_path)` (defaults to `None`).
-    pub normalized_bundle_parts: fn(&str) -> Option<(&str, &str, &str)>,
+    /// Decompose normalized multi-bundle specifiers into [`NormalizedBundleParts`] (defaults to `None`).
+    pub normalized_bundle_parts: fn(&str) -> Option<NormalizedBundleParts<'_>>,
     /// Return `true` when a normalized intra-bundle path resides inside a third-party package directory (defaults to `node_modules/`).
     pub is_package_path: fn(&str) -> bool,
     /// Extract a package-manager subpath from a normalized logical path (defaults to `None`).
@@ -103,7 +158,8 @@ enum SpecifierPolicyChainRepr {
     Shared(Arc<[SpecifierPolicy]>),
 }
 
-/// Composable ordered chain of [`SpecifierPolicy`] descriptors (`ADR-27`).
+/// Composable ordered chain of [`SpecifierPolicy`] descriptors evaluated in
+/// priority order across single-platform or hybrid multi-VM bundles.
 ///
 /// Stores `0` or `1` policy inline without heap allocation and shares `>= 2`
 /// policies via `Arc<[SpecifierPolicy]>`.
@@ -232,7 +288,7 @@ impl SpecifierPolicyChain {
 
     /// Decompose normalized multi-bundle specifiers using the first matching policy.
     #[must_use]
-    pub fn normalized_bundle_parts<'a>(&self, raw: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    pub fn normalized_bundle_parts<'a>(&self, raw: &'a str) -> Option<NormalizedBundleParts<'a>> {
         self.effective_slice()
             .iter()
             .find_map(|p| (p.normalized_bundle_parts)(raw))
@@ -2701,9 +2757,13 @@ fn collect_candidates(
     push_unique(&mut out, raw.to_owned());
     push_unique(&mut out, strip_known_ext(raw).to_owned());
 
-    if let Some((mod_name, bundle_name, import_path)) = chain
+    if let Some(NormalizedBundleParts {
+        module_name: mod_name,
+        bundle_name,
+        import_path,
+    }) = chain
         .normalized_bundle_parts(raw)
-        .filter(|(_, _, imp)| !imp.is_empty())
+        .filter(|parts| !parts.import_path.is_empty())
     {
         let imp = strip_known_ext(import_path);
         let dots = imp.replace('/', ".");
@@ -2901,6 +2961,13 @@ where
 }
 
 /// Streaming by-value multi-module [`Module`] combiner with a [`SpecifierPolicyChain`].
+///
+/// # Panics
+///
+/// Panics only if [`try_merge_ir_modules_with_origins`] returns
+/// [`ExecutionError::ResourceLimit`] (`u32::MAX` arena/sentinel capacity or
+/// memory reservation exhaustion). Fallible callers should invoke
+/// [`try_merge_ir_modules_with_origins`] directly.
 #[must_use]
 pub fn merge_ir_modules_owned_with_policy_chain<I, S>(
     modules: I,
@@ -2910,49 +2977,377 @@ where
     I: IntoIterator<Item = (S, Module)>,
     S: AsRef<str>,
 {
-    let mut iter = modules.into_iter();
-    let Some((first_name, mut out)) = iter.next() else {
-        return Module::new();
-    };
-    let Some((second_name, second_mod)) = iter.next() else {
-        if out.dialect == Dialect::StaticArkTS || !out.module_records.is_empty() {
-            return out;
-        }
-        normalize_module_in_place(&mut out, first_name.as_ref(), &chain);
-        return out;
-    };
-
-    normalize_module_in_place(&mut out, first_name.as_ref(), &chain);
-    drop(first_name);
-
-    append_module_owned(&mut out, second_name.as_ref(), second_mod, &chain);
-    drop(second_name);
-
-    for (mod_name, src) in iter {
-        append_module_owned(&mut out, mod_name.as_ref(), src, &chain);
+    match try_merge_ir_modules_with_origins(modules, &chain) {
+        Ok(merged) => merged.module,
+        Err(err) => panic!(
+            "merge_ir_modules_owned_with_policy_chain exceeded resource limit (use try_merge_ir_modules_with_origins to handle): {err}"
+        ),
     }
-    out
 }
 
-fn normalize_module_in_place(m: &mut Module, mod_name: &str, chain: &SpecifierPolicyChain) {
+#[inline]
+fn is_default_global_record_name(s: &str) -> bool {
+    s.is_empty() || s == "L_GLOBAL;" || s == "_GLOBAL"
+}
+
+// ── Checked multi-module origin tracking (`ModuleOriginMap` / `MergedIrModules`) ──
+
+/// Pre-merge source location of a [`ClassId`] in a [`MergedIrModules`] snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClassOrigin {
+    /// Zero-based index into the input `modules` sequence passed to
+    /// [`try_merge_ir_modules_with_origins`].
+    pub module_index: u32,
+    /// Original [`ClassId`] inside input module `module_index`.
+    pub class_id: ClassId,
+}
+
+/// Pre-merge source location of a [`FuncId`] in a [`MergedIrModules`] snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FuncOrigin {
+    /// Zero-based index into the input `modules` sequence passed to
+    /// [`try_merge_ir_modules_with_origins`].
+    pub module_index: u32,
+    /// Original [`FuncId`] inside input module `module_index`.
+    pub func_id: FuncId,
+}
+
+/// Pre-merge source location of an [`InstId`] in a [`MergedIrModules`] snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InstOrigin {
+    /// Zero-based index into the input `modules` sequence passed to
+    /// [`try_merge_ir_modules_with_origins`].
+    pub module_index: u32,
+    /// Original [`InstId`] inside input module `module_index`.
+    pub inst_id: InstId,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ArenaSpan {
+    start: u32,
+    end: u32,
+}
+
+impl ArenaSpan {
+    #[inline]
+    const fn len(self) -> u32 {
+        self.end - self.start
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModuleOriginSpan {
+    classes: ArenaSpan,
+    funcs: ArenaSpan,
+    insts: ArenaSpan,
+}
+
+/// Compact `Send + Sync` bidirectional origin map between a merged [`Module`]
+/// and its constituent pre-merge modules (`#148`).
+///
+/// Stores one contiguous `(classes, funcs, insts)` span descriptor per input
+/// module (`O(M)` memory) and resolves reverse lookups via `O(log M)` binary
+/// search (`partition_point`) and forward lookups in `O(1)` time. IDs appended
+/// after merging (such as a synthesized lifecycle harness function or its
+/// instructions) fall outside all recorded spans and cleanly resolve to `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleOriginMap {
+    spans: Box<[ModuleOriginSpan]>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ModuleOriginMap>();
+};
+
+impl ModuleOriginMap {
+    /// Number of input modules recorded in this origin map.
+    #[must_use]
+    #[inline]
+    pub fn module_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Map a merged [`ClassId`] back to its originating `(module_index, class_id)`.
+    #[must_use]
+    pub fn class_origin(&self, merged: ClassId) -> Option<ClassOrigin> {
+        let raw = merged.raw();
+        let idx = self.spans.partition_point(|s| s.classes.end <= raw);
+        let span = self.spans.get(idx)?.classes;
+        (raw >= span.start && raw < span.end).then(|| ClassOrigin {
+            module_index: idx as u32,
+            class_id: ClassId::new(raw - span.start),
+        })
+    }
+
+    /// Map a merged [`FuncId`] back to its originating `(module_index, func_id)`.
+    #[must_use]
+    pub fn func_origin(&self, merged: FuncId) -> Option<FuncOrigin> {
+        let raw = merged.raw();
+        let idx = self.spans.partition_point(|s| s.funcs.end <= raw);
+        let span = self.spans.get(idx)?.funcs;
+        (raw >= span.start && raw < span.end).then(|| FuncOrigin {
+            module_index: idx as u32,
+            func_id: FuncId::new(raw - span.start),
+        })
+    }
+
+    /// Map a merged [`InstId`] back to its originating `(module_index, inst_id)`.
+    #[must_use]
+    pub fn inst_origin(&self, merged: InstId) -> Option<InstOrigin> {
+        let raw = merged.raw();
+        let idx = self.spans.partition_point(|s| s.insts.end <= raw);
+        let span = self.spans.get(idx)?.insts;
+        (raw >= span.start && raw < span.end).then(|| InstOrigin {
+            module_index: idx as u32,
+            inst_id: InstId::new(raw - span.start),
+        })
+    }
+
+    /// Map an original [`ClassId`] in `module_index` forward to its merged [`ClassId`].
+    #[must_use]
+    pub fn merged_class_id(&self, module_index: u32, orig: ClassId) -> Option<ClassId> {
+        let idx = usize::try_from(module_index).ok()?;
+        let span = self.spans.get(idx)?.classes;
+        (orig.raw() < span.len()).then(|| ClassId::new(span.start + orig.raw()))
+    }
+
+    /// Map an original [`FuncId`] in `module_index` forward to its merged [`FuncId`].
+    #[must_use]
+    pub fn merged_func_id(&self, module_index: u32, orig: FuncId) -> Option<FuncId> {
+        let idx = usize::try_from(module_index).ok()?;
+        let span = self.spans.get(idx)?.funcs;
+        (orig.raw() < span.len()).then(|| FuncId::new(span.start + orig.raw()))
+    }
+
+    /// Map an original [`InstId`] in `module_index` forward to its merged [`InstId`].
+    #[must_use]
+    pub fn merged_inst_id(&self, module_index: u32, orig: InstId) -> Option<InstId> {
+        let idx = usize::try_from(module_index).ok()?;
+        let span = self.spans.get(idx)?.insts;
+        (orig.raw() < span.len()).then(|| InstId::new(span.start + orig.raw()))
+    }
+
+    /// Construct a 1-module identity [`ModuleOriginMap`] (`module_index == 0`)
+    /// for a single unmerged [`Module`] snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::ResourceLimit`] (`stage: "module_merge"`) if
+    /// any arena in `module` reaches the `u32::MAX` sentinel boundary.
+    pub fn single_module(module: &Module) -> Result<Self, ExecutionError> {
+        let span = validate_single_module_arenas(module)?;
+        Ok(Self {
+            spans: Box::new([span]),
+        })
+    }
+}
+
+/// Output of [`try_merge_ir_modules_with_origins`]: the combined [`Module`]
+/// together with its bidirectional [`ModuleOriginMap`].
+#[derive(Clone, Debug)]
+pub struct MergedIrModules {
+    /// Unified IR [`Module`] containing all normalized and remapped input arenas.
+    pub module: Module,
+    /// Bidirectional `O(M)` origin map back to the pre-merge input modules.
+    pub origins: ModuleOriginMap,
+}
+
+#[inline]
+fn checked_arena_len_u32(len: usize, arena_name: &'static str) -> Result<u32, ExecutionError> {
+    u32::try_from(len)
+        .ok()
+        .filter(|&n| n < u32::MAX)
+        .ok_or_else(|| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("{arena_name} count reached u32::MAX sentinel limit ({len})"),
+        })
+}
+
+#[inline]
+fn checked_offset_add(offset: u32, raw: u32, kind: &'static str) -> Result<u32, ExecutionError> {
+    match offset.checked_add(raw) {
+        Some(sum) if sum < u32::MAX => Ok(sum),
+        _ => Err(ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("{kind} ID overflow ({offset} + {raw} >= u32::MAX)"),
+        }),
+    }
+}
+
+fn validate_single_module_arenas(module: &Module) -> Result<ModuleOriginSpan, ExecutionError> {
+    let classes_end = checked_arena_len_u32(module.classes.len(), "classes")?;
+    let funcs_end = checked_arena_len_u32(module.functions.len(), "functions")?;
+    let _ = checked_arena_len_u32(module.blocks.len(), "blocks")?;
+    let insts_end = checked_arena_len_u32(module.insts.len(), "insts")?;
+    let _ = checked_arena_len_u32(module.values.len(), "values")?;
+    let _ = checked_arena_len_u32(module.module_records.len(), "module_records")?;
+    Ok(ModuleOriginSpan {
+        classes: ArenaSpan {
+            start: 0,
+            end: classes_end,
+        },
+        funcs: ArenaSpan {
+            start: 0,
+            end: funcs_end,
+        },
+        insts: ArenaSpan {
+            start: 0,
+            end: insts_end,
+        },
+    })
+}
+
+#[inline]
+fn push_origin_span(
+    spans: &mut Vec<ModuleOriginSpan>,
+    span: ModuleOriginSpan,
+) -> Result<(), ExecutionError> {
+    let next_len = spans
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: "modules count overflowed usize".to_owned(),
+        })?;
+    let _ = checked_arena_len_u32(next_len, "modules")?;
+    if spans.len() == spans.capacity() {
+        spans
+            .try_reserve(1)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "module_merge",
+                detail: format!("failed to reserve ModuleOriginMap spans: {err}"),
+            })?;
+    }
+    spans.push(span);
+    Ok(())
+}
+
+/// Fallibly stream and combine multiple owned `(module_name, Module)` inputs
+/// lazily by value into a single [`MergedIrModules`] snapshot with checked
+/// sentinel-safe `< u32::MAX` ID arithmetic, checked [`SymbolTable`] /
+/// [`ConstPool`] insertions, and an `O(M)` [`ModuleOriginMap`] (`#148`).
+///
+/// Consumes `modules` one element at a time: module `0` is normalized in place
+/// as the accumulator, and modules `1..N` are normalized, remapped, appended,
+/// and dropped before advancing the iterator, so callers never need to hold all
+/// lifted [`Module`]s in memory simultaneously.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::ResourceLimit`] with `stage: "module_merge"` if
+/// the streamed module count, any arena length, any remapped `u32` ID,
+/// [`SymbolTable`], [`ConstPool`], or memory reservation reaches or exceeds its
+/// sentinel capacity limit.
+pub fn try_merge_ir_modules_with_origins<I, S>(
+    modules: I,
+    policies: &SpecifierPolicyChain,
+) -> Result<MergedIrModules, ExecutionError>
+where
+    I: IntoIterator<Item = (S, Module)>,
+    S: AsRef<str>,
+{
+    let mut iter = modules.into_iter();
+    let Some((first_name, mut out)) = iter.next() else {
+        return Ok(MergedIrModules {
+            module: Module::new(),
+            origins: ModuleOriginMap::default(),
+        });
+    };
+
+    let mut spans = Vec::new();
+    let Some((second_name, second_mod)) = iter.next() else {
+        if out.dialect != Dialect::StaticArkTS && out.module_records.is_empty() {
+            try_normalize_module_in_place(&mut out, first_name.as_ref(), policies)?;
+        }
+        let first_span = validate_single_module_arenas(&out)?;
+        spans
+            .try_reserve_exact(1)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "module_merge",
+                detail: format!("failed to reserve ModuleOriginMap span: {err}"),
+            })?;
+        spans.push(first_span);
+        return Ok(MergedIrModules {
+            module: out,
+            origins: ModuleOriginMap {
+                spans: spans.into_boxed_slice(),
+            },
+        });
+    };
+
+    let (rem_lower, _) = iter.size_hint();
+    if let Some(hint_total) = 2usize.checked_add(rem_lower)
+        && hint_total < u32::MAX as usize
+    {
+        spans
+            .try_reserve(hint_total)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "module_merge",
+                detail: format!("failed to reserve ModuleOriginMap spans ({hint_total}): {err}"),
+            })?;
+    }
+
+    try_normalize_module_in_place(&mut out, first_name.as_ref(), policies)?;
+    drop(first_name);
+    let first_span = validate_single_module_arenas(&out)?;
+    push_origin_span(&mut spans, first_span)?;
+
+    let second_span =
+        try_append_module_owned(&mut out, second_name.as_ref(), second_mod, policies)?;
+    drop(second_name);
+    push_origin_span(&mut spans, second_span)?;
+
+    for (mod_name, src) in iter {
+        let span = try_append_module_owned(&mut out, mod_name.as_ref(), src, policies)?;
+        drop(mod_name);
+        push_origin_span(&mut spans, span)?;
+    }
+
+    Ok(MergedIrModules {
+        module: out,
+        origins: ModuleOriginMap {
+            spans: spans.into_boxed_slice(),
+        },
+    })
+}
+
+fn try_intern_sym_checked(sym_tab: &mut SymbolTable, s: &str) -> Result<Sym, ExecutionError> {
+    sym_tab
+        .try_intern(s)
+        .map_err(|err| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: err.to_string(),
+        })
+}
+
+fn try_normalize_module_in_place(
+    m: &mut Module,
+    mod_name: &str,
+    chain: &SpecifierPolicyChain,
+) -> Result<(), ExecutionError> {
+    let _ = checked_arena_len_u32(m.classes.len(), "classes")?;
+    let _ = checked_arena_len_u32(m.module_records.len(), "module_records")?;
     if m.dialect == Dialect::StaticArkTS {
-        return;
+        return Ok(());
     }
     let standalone = is_standalone_single_module(m, None);
     let top_imports = std::mem::take(&mut m.imports);
     let top_exports = std::mem::take(&mut m.exports);
     let top_reqs = std::mem::take(&mut m.module_requests);
     if !standalone {
-        return;
+        return Ok(());
     }
 
     let mod_clean = chain.strip_descriptor(mod_name);
     let has_top_esm = !top_imports.is_empty() || !top_exports.is_empty() || !top_reqs.is_empty();
-    let renamed_syms = (!mod_clean.is_empty()).then(|| {
-        let d = m.sym.intern(&format!("L{mod_clean};"));
-        let n = m.sym.intern(mod_clean);
-        (d, n)
-    });
+    let renamed_syms = if mod_clean.is_empty() {
+        None
+    } else {
+        let d = try_intern_sym_checked(&mut m.sym, &format!("L{mod_clean};"))?;
+        let n = try_intern_sym_checked(&mut m.sym, mod_clean)?;
+        Some((d, n))
+    };
     let global_indices: Vec<usize> = (0..m.classes.len())
         .filter(|&ci| {
             is_global_class(m, &m.classes[ci])
@@ -2975,13 +3370,20 @@ fn normalize_module_in_place(m: &mut Module, mod_name: &str, chain: &SpecifierPo
                 let should_rename = m
                     .module_record(mrid)
                     .and_then(|rec| m.sym.resolve(rec.name))
-                    .is_some_and(|s| s.is_empty() || s == "L_GLOBAL;" || s == "_GLOBAL");
+                    .is_some_and(is_default_global_record_name);
                 if should_rename && let Some(rec) = m.module_record_mut(mrid) {
                     rec.name = new_name;
                 }
             }
         }
         if m.classes[ci].module_record.is_none() && has_top_esm {
+            let next_records = m.module_records.len().checked_add(1).ok_or_else(|| {
+                ExecutionError::ResourceLimit {
+                    stage: "module_merge",
+                    detail: "module_records length overflow".to_owned(),
+                }
+            })?;
+            let _ = checked_arena_len_u32(next_records, "module_records")?;
             let entry_func = m.classes[ci].methods.iter().copied().find(|&fid| {
                 m.func(fid).is_some_and(|fd| {
                     !fd.is_external && !fd.blocks.is_empty() && is_module_init_func(m, fd)
@@ -3001,9 +3403,10 @@ fn normalize_module_in_place(m: &mut Module, mod_name: &str, chain: &SpecifierPo
             m.classes[ci].role = ClassRole::ModuleRecord;
         }
     }
+    Ok(())
 }
 
-struct AppendRemapper<'a> {
+struct CheckedAppendRemapper<'a> {
     sym_map: &'a [Sym],
     dst_sym: &'a mut SymbolTable,
     oob_empty_sym: Option<Sym>,
@@ -3014,94 +3417,179 @@ struct AppendRemapper<'a> {
     inst_offset: u32,
     value_offset: u32,
     module_record_offset: u32,
+    overflow: Option<ExecutionError>,
 }
 
-impl IdRemapper for AppendRemapper<'_> {
+impl CheckedAppendRemapper<'_> {
+    #[inline]
+    fn record_err(&mut self, err: ExecutionError) {
+        if self.overflow.is_none() {
+            self.overflow = Some(err);
+        }
+    }
+
+    #[inline]
+    fn remap_raw(&mut self, offset: u32, raw: u32, kind: &'static str) -> u32 {
+        match checked_offset_add(offset, raw, kind) {
+            Ok(sum) => sum,
+            Err(err) => {
+                self.record_err(err);
+                0
+            }
+        }
+    }
+}
+
+impl IdRemapper for CheckedAppendRemapper<'_> {
     #[inline]
     fn remap_sym(&mut self, id: Sym) -> Sym {
-        self.sym_map.get(id.index()).copied().unwrap_or_else(|| {
-            *self
-                .oob_empty_sym
-                .get_or_insert_with(|| self.dst_sym.intern(""))
-        })
+        if let Some(&mapped) = self.sym_map.get(id.index()) {
+            return mapped;
+        }
+        if let Some(empty) = self.oob_empty_sym {
+            return empty;
+        }
+        match try_intern_sym_checked(self.dst_sym, "") {
+            Ok(sym) => {
+                self.oob_empty_sym = Some(sym);
+                sym
+            }
+            Err(err) => {
+                self.record_err(err);
+                Sym::new(0)
+            }
+        }
     }
 
     #[inline]
     fn remap_const(&mut self, id: ConstId) -> ConstId {
-        self.const_map.get(id.index()).copied().unwrap_or(id)
+        if let Some(&mapped) = self.const_map.get(id.index()) {
+            return mapped;
+        }
+        if id.raw() == u32::MAX {
+            self.record_err(ExecutionError::ResourceLimit {
+                stage: "module_merge",
+                detail: format!("out-of-bounds ConstId reached u32::MAX ({})", id.raw()),
+            });
+            return ConstId::new(0);
+        }
+        id
     }
 
     #[inline]
     fn remap_class(&mut self, id: ClassId) -> ClassId {
-        ClassId::new(self.class_offset.wrapping_add(id.raw()))
+        ClassId::new(self.remap_raw(self.class_offset, id.raw(), "ClassId"))
     }
 
     #[inline]
     fn remap_func(&mut self, id: FuncId) -> FuncId {
-        FuncId::new(self.func_offset.wrapping_add(id.raw()))
+        FuncId::new(self.remap_raw(self.func_offset, id.raw(), "FuncId"))
     }
 
     #[inline]
     fn remap_block(&mut self, id: BlockId) -> BlockId {
-        BlockId::new(self.block_offset.wrapping_add(id.raw()))
+        BlockId::new(self.remap_raw(self.block_offset, id.raw(), "BlockId"))
     }
 
     #[inline]
     fn remap_inst(&mut self, id: InstId) -> InstId {
-        InstId::new(self.inst_offset.wrapping_add(id.raw()))
+        InstId::new(self.remap_raw(self.inst_offset, id.raw(), "InstId"))
     }
 
     #[inline]
     fn remap_value(&mut self, id: ValueId) -> ValueId {
-        ValueId::new(self.value_offset.wrapping_add(id.raw()))
+        ValueId::new(self.remap_raw(self.value_offset, id.raw(), "ValueId"))
     }
 
     #[inline]
     fn remap_module_record(&mut self, id: ModuleRecordId) -> ModuleRecordId {
-        ModuleRecordId::new(self.module_record_offset.wrapping_add(id.raw()))
+        ModuleRecordId::new(self.remap_raw(self.module_record_offset, id.raw(), "ModuleRecordId"))
     }
 }
 
-fn append_module_owned(
+fn check_combined_arena<T>(
+    dst: &mut Vec<T>,
+    src_len: usize,
+    arena_name: &'static str,
+) -> Result<(u32, u32), ExecutionError> {
+    let start = checked_arena_len_u32(dst.len(), arena_name)?;
+    let _ = checked_arena_len_u32(src_len, arena_name)?;
+    let combined = dst
+        .len()
+        .checked_add(src_len)
+        .ok_or_else(|| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("{arena_name} combined length overflowed usize"),
+        })?;
+    let end = checked_arena_len_u32(combined, arena_name)?;
+    dst.try_reserve(src_len)
+        .map_err(|err| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("failed to reserve {src_len} {arena_name} entries: {err}"),
+        })?;
+    Ok((start, end))
+}
+
+fn try_append_module_owned(
     dst: &mut Module,
     mod_name: &str,
     mut src: Module,
     chain: &SpecifierPolicyChain,
-) {
-    normalize_module_in_place(&mut src, mod_name, chain);
+) -> Result<ModuleOriginSpan, ExecutionError> {
+    try_normalize_module_in_place(&mut src, mod_name, chain)?;
 
-    let class_offset = dst.classes.len() as u32;
-    let func_offset = dst.functions.len() as u32;
-    let block_offset = dst.blocks.len() as u32;
-    let inst_offset = dst.insts.len() as u32;
-    let value_offset = dst.values.len() as u32;
-    let module_record_offset = dst.module_records.len() as u32;
+    let (class_offset, classes_end) =
+        check_combined_arena(&mut dst.classes, src.classes.len(), "classes")?;
+    let (func_offset, funcs_end) =
+        check_combined_arena(&mut dst.functions, src.functions.len(), "functions")?;
+    let (block_offset, _) = check_combined_arena(&mut dst.blocks, src.blocks.len(), "blocks")?;
+    let (inst_offset, insts_end) = check_combined_arena(&mut dst.insts, src.insts.len(), "insts")?;
+    let (value_offset, _) = check_combined_arena(&mut dst.values, src.values.len(), "values")?;
+    let (module_record_offset, _) = check_combined_arena(
+        &mut dst.module_records,
+        src.module_records.len(),
+        "module_records",
+    )?;
 
-    let mut sym_map = Vec::with_capacity(src.sym.len());
-    for i in 0..src.sym.len() {
+    let src_sym_len = src.sym.len();
+    let _ = checked_arena_len_u32(src_sym_len, "symbols")?;
+    let mut sym_map = Vec::new();
+    sym_map
+        .try_reserve_exact(src_sym_len)
+        .map_err(|err| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("failed to reserve symbol remap table ({src_sym_len}): {err}"),
+        })?;
+    for i in 0..src_sym_len {
         let s = Sym::new(i as u32);
-        let mapped = match src.sym.raw_mutf8(s) {
-            Some(raw) => dst.sym.intern_raw_mutf8(raw),
-            None => dst.sym.intern(src.sym.resolve(s).unwrap_or("")),
-        };
+        let mapped =
+            match src.sym.raw_mutf8(s) {
+                Some(raw) => dst.sym.try_intern_raw_mutf8(raw).map_err(|err| {
+                    ExecutionError::ResourceLimit {
+                        stage: "module_merge",
+                        detail: err.to_string(),
+                    }
+                })?,
+                None => try_intern_sym_checked(&mut dst.sym, src.sym.resolve(s).unwrap_or(""))?,
+            };
         sym_map.push(mapped);
     }
     src.sym = SymbolTable::new();
     src.sym.drop_index();
 
     let mut oob_empty_sym = None;
-    let const_map = remap_consts_into(
+    let const_map = try_remap_consts_into(
         &src.consts,
         &mut dst.consts,
         &sym_map,
         &mut dst.sym,
         &mut oob_empty_sym,
         func_offset,
-    );
+    )?;
     src.consts = ConstPool::new();
     src.consts.drop_index();
 
-    let mut remapper = AppendRemapper {
+    let mut remapper = CheckedAppendRemapper {
         sym_map: &sym_map,
         dst_sym: &mut dst.sym,
         oob_empty_sym,
@@ -3112,8 +3600,12 @@ fn append_module_owned(
         inst_offset,
         value_offset,
         module_record_offset,
+        overflow: None,
     };
     remap_module_body(&mut src, &mut remapper);
+    if let Some(err) = remapper.overflow {
+        return Err(err);
+    }
 
     dst.classes.append(&mut src.classes);
     dst.module_records.append(&mut src.module_records);
@@ -3121,16 +3613,31 @@ fn append_module_owned(
     dst.blocks.append(&mut src.blocks);
     dst.insts.append(&mut src.insts);
     dst.values.append(&mut src.values);
+
+    Ok(ModuleOriginSpan {
+        classes: ArenaSpan {
+            start: class_offset,
+            end: classes_end,
+        },
+        funcs: ArenaSpan {
+            start: func_offset,
+            end: funcs_end,
+        },
+        insts: ArenaSpan {
+            start: inst_offset,
+            end: insts_end,
+        },
+    })
 }
 
-fn remap_consts_into(
+fn try_remap_consts_into(
     src_consts: &ConstPool,
     dst_consts: &mut ConstPool,
     sym_map: &[Sym],
     dst_sym: &mut SymbolTable,
     oob_empty_sym: &mut Option<Sym>,
     func_offset: u32,
-) -> Vec<ConstId> {
+) -> Result<Vec<ConstId>, ExecutionError> {
     enum ConstVisit<'a> {
         Enter(ConstId),
         FinishArray(ConstId, &'a [ConstId]),
@@ -3138,15 +3645,48 @@ fn remap_consts_into(
         FinishObject(ConstId, &'a [ObjectEntry]),
     }
 
-    let mut map_sym = |s: Sym| -> Sym {
-        sym_map
-            .get(s.index())
-            .copied()
-            .unwrap_or_else(|| *oob_empty_sym.get_or_insert_with(|| dst_sym.intern("")))
+    let try_map_sym = |s: Sym,
+                       dst_sym: &mut SymbolTable,
+                       oob_empty_sym: &mut Option<Sym>|
+     -> Result<Sym, ExecutionError> {
+        if let Some(&mapped) = sym_map.get(s.index()) {
+            return Ok(mapped);
+        }
+        if let Some(empty) = *oob_empty_sym {
+            return Ok(empty);
+        }
+        let empty = try_intern_sym_checked(dst_sym, "")?;
+        *oob_empty_sym = Some(empty);
+        Ok(empty)
+    };
+
+    let try_undef = |dst_consts: &mut ConstPool,
+                     undef_fallback: &mut Option<ConstId>|
+     -> Result<ConstId, ExecutionError> {
+        if let Some(id) = *undef_fallback {
+            return Ok(id);
+        }
+        let id =
+            dst_consts
+                .try_push(Const::Undefined)
+                .map_err(|err| ExecutionError::ResourceLimit {
+                    stage: "module_merge",
+                    detail: err.to_string(),
+                })?;
+        *undef_fallback = Some(id);
+        Ok(id)
     };
 
     let len = src_consts.len();
-    let mut mapped: Vec<Option<ConstId>> = vec![None; len];
+    let _ = checked_arena_len_u32(len, "consts")?;
+    let mut mapped: Vec<Option<ConstId>> = Vec::new();
+    mapped
+        .try_reserve_exact(len)
+        .map_err(|err| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("failed to reserve const remap table ({len}): {err}"),
+        })?;
+    mapped.resize(len, None);
     let mut in_progress: HashSet<ConstId> = HashSet::new();
     let mut undef_fallback: Option<ConstId> = None;
     let mut stack: Vec<ConstVisit<'_>> = Vec::new();
@@ -3182,12 +3722,23 @@ fn remap_consts_into(
                             Some(ConstView::AccessorPlaceholder)
                         }
                         Some(ConstView::MethodAffiliate(v)) => Some(ConstView::MethodAffiliate(v)),
-                        Some(ConstView::String(s)) => Some(ConstView::String(map_sym(s))),
-                        Some(ConstView::BigInt(s)) => Some(ConstView::BigInt(map_sym(s))),
-                        Some(ConstView::MethodRef { func, kind }) => Some(ConstView::MethodRef {
-                            func: FuncId::new(func_offset.wrapping_add(func.raw())),
-                            kind,
-                        }),
+                        Some(ConstView::String(s)) => {
+                            Some(ConstView::String(try_map_sym(s, dst_sym, oob_empty_sym)?))
+                        }
+                        Some(ConstView::BigInt(s)) => {
+                            Some(ConstView::BigInt(try_map_sym(s, dst_sym, oob_empty_sym)?))
+                        }
+                        Some(ConstView::MethodRef { func, kind }) => {
+                            let remapped_func = FuncId::new(checked_offset_add(
+                                func_offset,
+                                func.raw(),
+                                "ConstPool::MethodRef FuncId",
+                            )?);
+                            Some(ConstView::MethodRef {
+                                func: remapped_func,
+                                kind,
+                            })
+                        }
                         Some(ConstView::ArrayLiteral(items)) => {
                             stack.push(ConstVisit::FinishArray(cid, items));
                             for &ch in items.iter().rev() {
@@ -3223,46 +3774,77 @@ fn remap_consts_into(
                     };
                     if let Some(c) = leaf {
                         in_progress.remove(&cid);
-                        mapped[cid.index()] = Some(dst_consts.push_view(c));
+                        let pushed = dst_consts.try_push_view(c).map_err(|err| {
+                            ExecutionError::ResourceLimit {
+                                stage: "module_merge",
+                                detail: err.to_string(),
+                            }
+                        })?;
+                        mapped[cid.index()] = Some(pushed);
                     }
                 }
                 ConstVisit::FinishArray(cid, items) => {
                     in_progress.remove(&cid);
                     out_items.clear();
-                    out_items.reserve(items.len());
+                    out_items.try_reserve(items.len()).map_err(|err| {
+                        ExecutionError::ResourceLimit {
+                            stage: "module_merge",
+                            detail: format!("failed to reserve ConstPool array items: {err}"),
+                        }
+                    })?;
                     for &ch in items {
                         let m = match mapped.get(ch.index()).copied().flatten() {
                             Some(id) => id,
-                            None => *undef_fallback
-                                .get_or_insert_with(|| dst_consts.push(Const::Undefined)),
+                            None => try_undef(dst_consts, &mut undef_fallback)?,
                         };
                         out_items.push(m);
                     }
-                    mapped[cid.index()] = Some(dst_consts.push_array(&out_items));
+                    let pushed = dst_consts.try_push_array(&out_items).map_err(|err| {
+                        ExecutionError::ResourceLimit {
+                            stage: "module_merge",
+                            detail: err.to_string(),
+                        }
+                    })?;
+                    mapped[cid.index()] = Some(pushed);
                 }
                 ConstVisit::FinishTypedArray(cid, tag, items) => {
                     in_progress.remove(&cid);
                     out_items.clear();
-                    out_items.reserve(items.len());
+                    out_items.try_reserve(items.len()).map_err(|err| {
+                        ExecutionError::ResourceLimit {
+                            stage: "module_merge",
+                            detail: format!("failed to reserve ConstPool typed-array items: {err}"),
+                        }
+                    })?;
                     for &ch in items {
                         let m = match mapped.get(ch.index()).copied().flatten() {
                             Some(id) => id,
-                            None => *undef_fallback
-                                .get_or_insert_with(|| dst_consts.push(Const::Undefined)),
+                            None => try_undef(dst_consts, &mut undef_fallback)?,
                         };
                         out_items.push(m);
                     }
-                    mapped[cid.index()] = Some(dst_consts.push_typed_array(tag, &out_items));
+                    let pushed =
+                        dst_consts
+                            .try_push_typed_array(tag, &out_items)
+                            .map_err(|err| ExecutionError::ResourceLimit {
+                                stage: "module_merge",
+                                detail: err.to_string(),
+                            })?;
+                    mapped[cid.index()] = Some(pushed);
                 }
                 ConstVisit::FinishObject(cid, entries) => {
                     in_progress.remove(&cid);
                     out_entries.clear();
-                    out_entries.reserve(entries.len());
+                    out_entries.try_reserve(entries.len()).map_err(|err| {
+                        ExecutionError::ResourceLimit {
+                            stage: "module_merge",
+                            detail: format!("failed to reserve ConstPool object entries: {err}"),
+                        }
+                    })?;
                     for entry in entries {
                         let key = match mapped.get(entry.key.index()).copied().flatten() {
                             Some(id) => id,
-                            None => *undef_fallback
-                                .get_or_insert_with(|| dst_consts.push(Const::Undefined)),
+                            None => try_undef(dst_consts, &mut undef_fallback)?,
                         };
                         out_entries.push(ObjectEntry::new(key, entry.value));
                     }
@@ -3270,20 +3852,35 @@ fn remap_consts_into(
                         let orig_val = slot.value;
                         slot.value = match mapped.get(orig_val.index()).copied().flatten() {
                             Some(id) => id,
-                            None => *undef_fallback
-                                .get_or_insert_with(|| dst_consts.push(Const::Undefined)),
+                            None => try_undef(dst_consts, &mut undef_fallback)?,
                         };
                     }
-                    mapped[cid.index()] = Some(dst_consts.push_object(&out_entries));
+                    let pushed = dst_consts.try_push_object(&out_entries).map_err(|err| {
+                        ExecutionError::ResourceLimit {
+                            stage: "module_merge",
+                            detail: err.to_string(),
+                        }
+                    })?;
+                    mapped[cid.index()] = Some(pushed);
                 }
             }
         }
     }
 
-    mapped
-        .into_iter()
-        .map(|opt| opt.unwrap_or_else(|| dst_consts.push(Const::Undefined)))
-        .collect()
+    let mut out = Vec::new();
+    out.try_reserve_exact(mapped.len())
+        .map_err(|err| ExecutionError::ResourceLimit {
+            stage: "module_merge",
+            detail: format!("failed to reserve final const map: {err}"),
+        })?;
+    for opt in mapped {
+        let cid = match opt {
+            Some(id) => id,
+            None => try_undef(dst_consts, &mut undef_fallback)?,
+        };
+        out.push(cid);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

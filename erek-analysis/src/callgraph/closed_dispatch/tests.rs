@@ -1,6 +1,6 @@
 //! L1 synthetic unit tests for [`ReactiveModelIndex`], [`ClosedDispatchIndex`],
 //! [`CallGraph::refine_with_closed_dispatch`], and Rung-2 PTA reactive state
-//! resolution (`#97`, `ADR-26` §3).
+//! resolution over engine-neutral monomorphic policy tables (`#97`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,7 +11,10 @@ use erek_ir::{
     Modifiers, Module, Op, ValueDef, ValueId,
 };
 
-use crate::callgraph::reactive::{recognize_reactive_getter_body, recognize_reactive_setter_body};
+use crate::callgraph::reactive::{
+    RecognizedReactiveGetter, ViewLifecycleEntry, recognize_reactive_getter_body,
+    recognize_reactive_setter_body,
+};
 use crate::callgraph::{
     CallGraph, CallTargets, ChannelDomain, ClosedDispatchIndex, ContextProvideSite, NoAliasOracle,
     ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind, WrapperCallSite,
@@ -58,8 +61,10 @@ fn populate_reactive_bridges(
         let Some(gf) = getter else {
             continue;
         };
-        let Some((gbp, unwraps_observed)) =
-            recognize_reactive_getter_body(m, gf, get_raw_object_calls)
+        let Some(RecognizedReactiveGetter {
+            backing_prop: gbp,
+            unwraps_observed,
+        }) = recognize_reactive_getter_body(m, gf, get_raw_object_calls)
         else {
             continue;
         };
@@ -789,8 +794,11 @@ fn album_set_page_reactive_state_resolves_in_pta_and_closed_dispatch() {
             reactive_model: Some(Arc::clone(&reactive)),
             ..PtaConfig::default()
         };
-        let (pta_cg, tables, stats) =
-            analyze_with_links_and_roots(m, links, &base_cg, &cfg, None).into_parts();
+        let crate::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(m, links, &base_cg, &cfg, None).into_parts();
         assert!(!stats.capped);
         for call_iid in [fix.on_page_show_call, fix.on_active_call] {
             let edge = pta_cg.edge_at(call_iid).unwrap();
@@ -838,8 +846,11 @@ fn album_set_page_reactive_state_resolves_in_pta_and_closed_dispatch() {
         reactive_model: Some(ereactive),
         ..PtaConfig::default()
     };
-    let (ep_cg, etables, estats) =
-        analyze_with_links_and_roots(em, elinks, &ebase, &ecfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: ep_cg,
+        tables: etables,
+        stats: estats,
+    } = analyze_with_links_and_roots(em, elinks, &ebase, &ecfg, None).into_parts();
     assert!(
         !ep_cg
             .edge_at(esc_fix.on_page_show_call)
@@ -1227,8 +1238,11 @@ fn reactive_provide_consume_and_channel_link_soundness() {
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (pta_cg, tables, stats) =
-        analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
     assert!(pta_cg.edge_at(call_cons).unwrap().resolution_complete);
     assert!(!pta_cg.edge_at(call_miss).unwrap().resolution_complete);
     assert!(pta_cg.edge_at(call_stor).unwrap().resolution_complete);
@@ -1655,17 +1669,35 @@ fn reactive_nested_object_link_get_raw_object_and_two_way_link() {
     reactive
         .reactive_view_classes
         .extend([oc_cls_site, lc_cls_site, p_cls_site]);
-    reactive
-        .view_lifecycle_methods
-        .insert(oc_cls_site, vec![(build_sym, obj_child_build, false)]);
-    reactive
-        .view_lifecycle_methods
-        .insert(lc_cls_site, vec![(build_sym, link_child_build, false)]);
+    reactive.view_lifecycle_methods.insert(
+        oc_cls_site,
+        vec![ViewLifecycleEntry {
+            prop: build_sym,
+            func: obj_child_build,
+            takes_params_obj: false,
+        }],
+    );
+    reactive.view_lifecycle_methods.insert(
+        lc_cls_site,
+        vec![ViewLifecycleEntry {
+            prop: build_sym,
+            func: link_child_build,
+            takes_params_obj: false,
+        }],
+    );
     reactive.view_lifecycle_methods.insert(
         p_cls_site,
         vec![
-            (init_render_sym, parent_init_render, false),
-            (show_sym, parent_show, false),
+            ViewLifecycleEntry {
+                prop: init_render_sym,
+                func: parent_init_render,
+                takes_params_obj: false,
+            },
+            ViewLifecycleEntry {
+                prop: show_sym,
+                func: parent_show,
+                takes_params_obj: false,
+            },
         ],
     );
     let _ = (oc_sup_iid, lc_sup_iid, p_sup_iid);
@@ -1735,7 +1767,11 @@ fn reactive_nested_object_link_get_raw_object_and_two_way_link() {
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (pta_cg, _, _) = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables: _,
+        stats: _,
+    } = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
     for call_iid in [parent_render_call, oc_render_call] {
         let edge = pta_cg.edge_at(call_iid).unwrap();
         assert_eq!(edge.targets, CallTargets::Resolved(expected.clone()));
@@ -1990,8 +2026,11 @@ fn setter_multi_target_prototype_mutation_and_apply_soundness() {
                 reactive_model: Some(Arc::new(reactive)),
                 ..PtaConfig::default()
             };
-            let (pta_cg, _, _) =
-                analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
+            let crate::dataflow::pta::PtaParts {
+                graph: pta_cg,
+                tables: _,
+                stats: _,
+            } = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
             let p_edge = pta_cg.edge_at(show_call).unwrap();
             assert_eq!(p_edge.targets, CallTargets::Resolved(expected));
             assert!(p_edge.resolution_complete);
@@ -2786,7 +2825,11 @@ fn reactive_non_view_method_gating_subclass_custom_getter_and_consume_write_sync
 
     let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
     let reactive_arc = Arc::new(reactive);
-    let (pta_cg, _, _) = analyze_with_links_and_roots(
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables: _,
+        stats: _,
+    } = analyze_with_links_and_roots(
         &m,
         &links,
         &base_cg,

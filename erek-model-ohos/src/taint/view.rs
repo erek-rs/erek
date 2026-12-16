@@ -1,6 +1,6 @@
 //! ArkUI `ViewPU` / `View` / `ViewV2` / `BaseCustomDialog` `@Watch`, declarative
 //! render closures, `LazyForEach`, `Context.animateTo`, `ViewV2` `@Param` sync,
-//! and pure SDK bookkeeping call population (`ADR-26` §3).
+//! and pure SDK bookkeeping call population for [`ReactiveTaintIndex`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

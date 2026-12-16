@@ -426,6 +426,7 @@ fn exit_invariant_return_coalesces_multi_return_summaries_across_balanced_and_un
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
     let uncoalesced = InvariantRetProblem {
         bal_caller,
@@ -434,7 +435,7 @@ fn exit_invariant_return_coalesces_multi_return_summaries_across_balanced_and_un
         coalesce: false,
         return_evals: Cell::new(0),
     };
-    let res_uncoal = IfdsSolver::new(&m, &uncoalesced, &cg, cfg).solve();
+    let res_uncoal = IfdsSolver::new(&m, &uncoalesced, &cg, cfg.clone()).solve();
     assert_eq!(uncoalesced.return_evals.get(), 6);
 
     let prob = InvariantRetProblem {
@@ -444,7 +445,7 @@ fn exit_invariant_return_coalesces_multi_return_summaries_across_balanced_and_un
         coalesce: true,
         return_evals: Cell::new(0),
     };
-    let res = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+    let res = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
     for r in [ret1, ret2, ret3] {
         assert_eq!(
