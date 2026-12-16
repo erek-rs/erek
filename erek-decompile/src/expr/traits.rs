@@ -40,6 +40,7 @@ impl Clone for Lit {
             match lit {
                 Lit::Undefined => Some(Lit::Undefined),
                 Lit::Hole => Some(Lit::Hole),
+                Lit::AccessorPlaceholder => Some(Lit::AccessorPlaceholder),
                 Lit::Null => Some(Lit::Null),
                 Lit::Bool(b) => Some(Lit::Bool(*b)),
                 Lit::Number(n) => Some(Lit::Number(*n)),
@@ -120,6 +121,7 @@ impl PartialEq for Lit {
             match (a, b) {
                 (Lit::Undefined, Lit::Undefined)
                 | (Lit::Hole, Lit::Hole)
+                | (Lit::AccessorPlaceholder, Lit::AccessorPlaceholder)
                 | (Lit::Null, Lit::Null) => true,
                 (Lit::Bool(x), Lit::Bool(y)) => x == y,
                 (Lit::Number(x), Lit::Number(y)) => x == y,
@@ -1913,6 +1915,7 @@ fn fmt_lit_debug_iter(root: &Lit, f: &mut std::fmt::Formatter<'_>) -> std::fmt::
             LitDebugTask::Lit(lit) => match lit {
                 Lit::Undefined => f.write_str("Undefined")?,
                 Lit::Hole => f.write_str("Hole")?,
+                Lit::AccessorPlaceholder => f.write_str("AccessorPlaceholder")?,
                 Lit::Null => f.write_str("Null")?,
                 Lit::Bool(b) => write!(f, "Bool({b:?})")?,
                 Lit::Number(n) => write!(f, "Number({n:?})")?,

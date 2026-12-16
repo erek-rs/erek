@@ -68,13 +68,7 @@ fn member_call_recv_and_name(
 fn is_nullish_or_bool_const(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
-        Some(
-            ConstView::Hole
-                | ConstView::Null
-                | ConstView::LitNull(_)
-                | ConstView::Undefined
-                | ConstView::Bool(_)
-        )
+        Some(ConstView::Hole | ConstView::Null | ConstView::Undefined | ConstView::Bool(_))
     )
 }
 
@@ -85,10 +79,8 @@ fn is_pure_literal_const(module: &Module, cid: ConstId) -> bool {
         Some(
             ConstView::Hole
                 | ConstView::Null
-                | ConstView::LitNull(_)
                 | ConstView::Undefined
                 | ConstView::Bool(_)
-                | ConstView::Int8(_)
                 | ConstView::Int32(_)
                 | ConstView::Int64(_)
                 | ConstView::UInt64(_)

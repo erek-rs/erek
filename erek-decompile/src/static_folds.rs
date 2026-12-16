@@ -2071,9 +2071,7 @@ fn is_scalar_const(c: ConstView<'_>) -> bool {
         c,
         ConstView::Undefined
             | ConstView::Null
-            | ConstView::LitNull(_)
             | ConstView::Bool(_)
-            | ConstView::Int8(_)
             | ConstView::Int32(_)
             | ConstView::Int64(_)
             | ConstView::UInt64(_)

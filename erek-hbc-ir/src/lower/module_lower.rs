@@ -1024,7 +1024,7 @@ mod tests {
     use erek_ir::{Const, ObjectEntry, Ty, TypedArrayTag, Value, ValueDef};
 
     #[test]
-    fn op_reads_enclosing_env_detects_method_ref_through_literal_buffer_ref_and_typed_array() {
+    fn op_reads_enclosing_env_detects_method_ref_through_nested_literals_and_typed_array() {
         let mut m = Module::new();
         let key_sym = m.sym.intern("handler");
         let c_key = m.consts.intern(Const::String(key_sym));
@@ -1032,20 +1032,20 @@ mod tests {
         let c_i32_b = m.consts.intern(Const::Int32(42));
         let c_mref = m.consts.intern(Const::method_ref(FuncId::new(1)));
 
-        // Pure scalar composites wrapping TypedArrayLiteral + LiteralBufferRef.
+        // Pure scalar composites wrapping TypedArrayLiteral + nested ArrayLiteral.
         let scalar_typed = m.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::I32,
             items: vec![c_i32_a, c_i32_b],
         });
-        let scalar_buf_ref = m.consts.push(Const::LiteralBufferRef(scalar_typed));
+        let scalar_nested_arr = m.consts.push_array(vec![scalar_typed]);
         let scalar_obj = m
             .consts
-            .push_object([ObjectEntry::new(c_key, scalar_buf_ref)]);
-        let scalar_arr = m.consts.push_array(vec![scalar_buf_ref, scalar_typed]);
+            .push_object([ObjectEntry::new(c_key, scalar_nested_arr)]);
+        let scalar_arr = m.consts.push_array(vec![scalar_nested_arr, scalar_typed]);
 
         let v_scalar_buf = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
-            def: ValueDef::Const(scalar_buf_ref),
+            def: ValueDef::Const(scalar_nested_arr),
             ty: Ty::Any,
         });
 
@@ -1063,15 +1063,15 @@ mod tests {
         assert!(!op_reads_enclosing_env(&m, &Op::LoadConst(scalar_obj)));
         assert!(!op_reads_enclosing_env(&m, &Op::Mov { src: v_scalar_buf }));
 
-        // AllocObject -> ObjectLiteral -> LiteralBufferRef -> TypedArrayLiteral -> MethodRef.
+        // AllocObject -> ObjectLiteral -> ArrayLiteral -> TypedArrayLiteral -> MethodRef.
         let typed_with_mref = m.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::U32,
             items: vec![c_i32_a, c_mref],
         });
-        let buf_to_typed_mref = m.consts.push(Const::LiteralBufferRef(typed_with_mref));
+        let arr_to_typed_mref = m.consts.push_array(vec![typed_with_mref]);
         let obj_with_mref = m
             .consts
-            .push_object([ObjectEntry::new(c_key, buf_to_typed_mref)]);
+            .push_object([ObjectEntry::new(c_key, arr_to_typed_mref)]);
         assert!(op_reads_enclosing_env(
             &m,
             &Op::AllocObject {
@@ -1079,14 +1079,13 @@ mod tests {
             }
         ));
 
-        // AllocArray -> ArrayLiteral -> TypedArrayLiteral -> LiteralBufferRef -> ArrayLiteral -> MethodRef.
+        // AllocArray -> ArrayLiteral -> TypedArrayLiteral -> ArrayLiteral -> MethodRef.
         let inner_mref_arr = m.consts.push_array(vec![c_i32_b, c_mref]);
-        let buf_to_arr_mref = m.consts.push(Const::LiteralBufferRef(inner_mref_arr));
-        let typed_wrapping_buf_mref = m.consts.push(Const::TypedArrayLiteral {
+        let typed_wrapping_arr_mref = m.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::U32,
-            items: vec![buf_to_arr_mref],
+            items: vec![inner_mref_arr],
         });
-        let arr_with_mref = m.consts.push_array(vec![typed_wrapping_buf_mref]);
+        let arr_with_mref = m.consts.push_array(vec![typed_wrapping_arr_mref]);
         assert!(op_reads_enclosing_env(
             &m,
             &Op::AllocArray {
@@ -1095,13 +1094,13 @@ mod tests {
         ));
         assert!(op_reads_enclosing_env(
             &m,
-            &Op::LoadConst(buf_to_typed_mref)
+            &Op::LoadConst(arr_to_typed_mref)
         ));
 
-        // ValueDef::Const operand transitively referencing MethodRef through LiteralBufferRef + TypedArrayLiteral.
+        // ValueDef::Const operand transitively referencing MethodRef through ArrayLiteral + TypedArrayLiteral.
         let v_mref_buf = ValueId::new(m.values.len() as u32);
         m.values.push(Value {
-            def: ValueDef::Const(buf_to_typed_mref),
+            def: ValueDef::Const(arr_to_typed_mref),
             ty: Ty::Any,
         });
         assert!(op_reads_enclosing_env(&m, &Op::Mov { src: v_mref_buf }));

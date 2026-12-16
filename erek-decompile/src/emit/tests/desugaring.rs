@@ -4123,8 +4123,7 @@ fn folds_tagged_template_mutation_rest_escaped_temp_and_loop_const_head_collisio
             let s_a = m.sym.intern("a");
             let ca = m.consts.intern(Const::String(s_a));
             let raw = m.consts.push_array(vec![ca]);
-            let raw_ref = m.consts.push(Const::LiteralBufferRef(raw));
-            let pair = m.consts.push_array(vec![raw_ref, raw_ref]);
+            let pair = m.consts.push_array(vec![raw, raw]);
             let lit = emit_val(&mut m, b, Op::LoadConst(pair));
             let tpl = emit_val(&mut m, b, Op::GetTemplateObject { literal: lit });
             // Intervening mutation `obj.tag = other;` BEFORE `tag_fn.call(obj, tpl)`:
@@ -4170,8 +4169,7 @@ fn folds_tagged_template_mutation_rest_escaped_temp_and_loop_const_head_collisio
             let ca = m.consts.intern(Const::String(s_a));
             let cb = m.consts.intern(Const::String(s_b));
             let raw = m.consts.push_array(vec![ca, cb]);
-            let raw_ref = m.consts.push(Const::LiteralBufferRef(raw));
-            let pair = m.consts.push_array(vec![raw_ref, raw_ref]);
+            let pair = m.consts.push_array(vec![raw, raw]);
             let lit = emit_val(&mut m, b, Op::LoadConst(pair));
             let tpl = emit_val(&mut m, b, Op::GetTemplateObject { literal: lit });
             let sub = emit_val(

@@ -776,7 +776,7 @@ fn r3_d2_a6_h9_typed_catch_synthesizes_external_class_and_deduplicates_source_co
         "functions in the same file must share one Arc<str> source_code allocation"
     );
 
-    // 3. Lossless literal tags & non-colliding wrapper caches (`R3-H9`).
+    // 3. Semantic `Const` normalization + lossless wire round-trip via `LiftedAbc` (`#148`).
     let shape = ir
         .insts
         .iter()
@@ -785,20 +785,19 @@ fn r3_d2_a6_h9_typed_catch_synthesizes_external_class_and_deduplicates_source_co
             _ => None,
         })
         .expect("AllocArray emitted");
-    let c42 = ir.consts.intern(Const::Int8(42));
+    let c42 = ir.consts.intern(Const::Int32(42));
     let plain_inner = ir.consts.intern(Const::ArrayLiteral(vec![c42]));
-    let buf_inner = ir.consts.intern(Const::LiteralBufferRef(plain_inner));
     let u8_inner = ir.consts.intern(Const::TypedArrayLiteral {
         tag: TypedArrayTag::U8,
         items: vec![c42],
     });
     let iface_sym = ir.sym.intern("LMyIface;");
     let expected = vec![
-        ir.consts.intern(Const::Accessor(1)),
+        ir.consts.intern(Const::AccessorPlaceholder),
         ir.consts.intern(Const::MethodAffiliate(2)),
-        ir.consts.intern(Const::BuiltinTypeIndex(3)),
-        ir.consts.intern(Const::EtsImplements(iface_sym)),
-        ir.consts.intern(Const::LitNull(0)),
+        ir.consts.intern(Const::Int32(3)),
+        ir.consts.intern(Const::String(iface_sym)),
+        ir.consts.intern(Const::Null),
         ir.consts.intern(Const::method_ref_with_kind(
             erek_ir::FuncId::new(0),
             LitMethodKind::GeneratorMethod,
@@ -808,13 +807,44 @@ fn r3_d2_a6_h9_typed_catch_synthesizes_external_class_and_deduplicates_source_co
             LitMethodKind::Setter,
         )),
         plain_inner,
-        buf_inner,
+        plain_inner,
         u8_inner,
     ];
     assert_eq!(
         ir.consts.get(shape),
         Some(erek_ir::ConstView::ArrayLiteral(&expected))
     );
+
+    let lifted_abc =
+        erek_abc_ir::lift_lossless(&file, &erek_abc_ir::LiftOptions::default()).expect("lossless");
+    let lowered_abc = erek_abc_ir::lower_lossless(
+        &lifted_abc,
+        file.version,
+        erek_abc_ir::LowerOptions::default(),
+    )
+    .expect("lower_lossless");
+    let root_out = lowered_abc
+        .literal_arrays
+        .iter()
+        .find(|la| la.values.len() == 10)
+        .expect("10-element wire root literal array preserved");
+    assert!(matches!(root_out.values[0], LiteralValue::Accessor(1)));
+    assert!(matches!(
+        root_out.values[1],
+        LiteralValue::MethodAffiliate(2)
+    ));
+    assert!(matches!(
+        root_out.values[2],
+        LiteralValue::BuiltinTypeIndex(3)
+    ));
+    assert!(matches!(root_out.values[3], LiteralValue::EtsImplements(_)));
+    assert!(matches!(root_out.values[4], LiteralValue::NullValue(0)));
+    assert!(matches!(root_out.values[7], LiteralValue::LiteralArray(_)));
+    assert!(matches!(
+        root_out.values[8],
+        LiteralValue::LiteralBufferIndex(_)
+    ));
+    assert!(matches!(root_out.values[9], LiteralValue::ArrayU8(_)));
 }
 
 // ─── R3-X1 (#61): JumpEqz / JumpNez vs Proven-Boolean CondBranch ───────────

@@ -946,14 +946,17 @@ fn unfolded_store_own_prop_uses_define_property_and_array_safe_length_and_access
         },
     );
 
-    // 3. Object literal with `Const::Accessor` placeholder replaced by `DefineGetterSetterByValue`
-    //    must fold without leaking an extra `#*#...` data key.
+    // 3. Object literal with `Const::AccessorPlaceholder` replaced by `DefineGetterSetterByValue`
+    //    must fold without leaking an extra `#*#...` data key, while an unfolded
+    //    `Const::AccessorPlaceholder` must emit `undefined` (never fake numeric `0` / `0.0`),
+    //    and an `AllocObject` array buffer with a method without `MethodAffiliate` followed by
+    //    numeric property key `2: "val"` must preserve `2.0: "val"`.
     let k_a = intern(&mut m, "a");
     let k_acc = intern(&mut m, "b");
     let c_ka = m.consts.push(Const::String(k_a));
     let c_kacc = m.consts.push(Const::String(k_acc));
     let c_v1 = m.consts.push(Const::number(1.0));
-    let c_acc = m.consts.push(Const::Accessor(0));
+    let c_acc = m.consts.push(Const::AccessorPlaceholder);
     let shape = m.consts.push(Const::ObjectLiteral(vec![
         erek_ir::ObjectEntry::new(c_ka, c_v1),
         erek_ir::ObjectEntry::new(c_kacc, c_acc),
@@ -983,6 +986,64 @@ fn unfolded_store_own_prop_uses_define_property_and_array_safe_length_and_access
             set_name: set_name_false,
         },
     );
+
+    // Unfolded `Const::AccessorPlaceholder` (escaped before any folding store)
+    let k_unfolded = intern(&mut m, "unfoldedAcc");
+    let c_kunf = m.consts.push(Const::String(k_unfolded));
+    let unfolded_shape = m
+        .consts
+        .push(Const::ObjectLiteral(vec![erek_ir::ObjectEntry::new(
+            c_kunf, c_acc,
+        )]));
+    let unfolded_obj = emit(
+        &mut m,
+        b,
+        Op::AllocObject {
+            shape: unfolded_shape,
+        },
+    );
+    let g_unf = intern(&mut m, "sinkUnfolded");
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreGlobal {
+            name: g_unf,
+            value: unfolded_obj,
+        },
+    );
+
+    // `AllocObject` array buffer with method without `MethodAffiliate` followed by numeric key `2: "val"`
+    let obj_meth = add_func_named(&mut m, "m");
+    {
+        let _t = add_param(&mut m, obj_meth);
+        let bm = entry_of(&m, obj_meth);
+        let seven = load_number(&mut m, bm, 7.0);
+        emit_void(&mut m, bm, Op::Return { value: Some(seven) });
+    }
+    let k_m = intern(&mut m, "m");
+    let v_val = intern(&mut m, "val");
+    let c_km = m.consts.intern(Const::String(k_m));
+    let c_mref = m.consts.intern(Const::method_ref(obj_meth));
+    let c_k2 = m.consts.intern(Const::Int32(2));
+    let c_vval = m.consts.intern(Const::String(v_val));
+    let num_key_shape = m.consts.push_array(vec![c_km, c_mref, c_k2, c_vval]);
+    let num_key_obj = emit(
+        &mut m,
+        b,
+        Op::AllocObject {
+            shape: num_key_shape,
+        },
+    );
+    let g_num = intern(&mut m, "sinkNumKey");
+    emit_void(
+        &mut m,
+        b,
+        Op::StoreGlobal {
+            name: g_num,
+            value: num_key_obj,
+        },
+    );
+
     emit_void(
         &mut m,
         b,
@@ -1006,7 +1067,15 @@ fn unfolded_store_own_prop_uses_define_property_and_array_safe_length_and_access
     );
     assert!(
         text.contains("get b()") && !text.contains("b: undefined"),
-        "Const::Accessor placeholder must fold cleanly into `get b()` without residual `b: undefined`:\n{text}"
+        "Const::AccessorPlaceholder must fold cleanly into `get b()` without residual `b: undefined`:\n{text}"
+    );
+    assert!(
+        text.contains("unfoldedAcc: undefined") && !text.contains("unfoldedAcc: 0"),
+        "unfolded Const::AccessorPlaceholder must emit `undefined`, never fake numeric `0`:\n{text}"
+    );
+    assert!(
+        text.contains("2.0: \"val\""),
+        "method without MethodAffiliate followed by numeric property key must preserve `2.0: \"val\"`:\n{text}"
     );
 }
 

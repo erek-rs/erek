@@ -813,16 +813,11 @@ fn inspect_rn_emit_args_array(
     (event_name, event_sym, direct_elem)
 }
 
-fn resolve_array_literal(module: &Module, mut cid: ConstId) -> Option<&[ConstId]> {
-    let mut visited = BTreeSet::new();
-    while visited.insert(cid) && visited.len() <= 8 {
-        match module.consts.get(cid)? {
-            ConstView::LiteralBufferRef(inner) => cid = inner,
-            ConstView::ArrayLiteral(items) => return Some(items),
-            _ => return None,
-        }
+fn resolve_array_literal(module: &Module, cid: ConstId) -> Option<&[ConstId]> {
+    match module.consts.get(cid) {
+        Some(ConstView::ArrayLiteral(items)) => Some(items),
+        _ => None,
     }
-    None
 }
 
 fn collect_member_buffer(

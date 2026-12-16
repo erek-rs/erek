@@ -159,7 +159,7 @@ pub(crate) fn analyze(module: &Module, blocks: &[BlockId]) -> StaticFusion {
                     (ty, module.consts.get(cid)),
                     (
                         StaticCmpTy::I32,
-                        Some(ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Int8(0)),
+                        Some(ConstView::Int32(0) | ConstView::Bool(false)),
                     ) | (StaticCmpTy::Ref, Some(ConstView::Null))
                 );
                 if can_fold_zero {
@@ -276,7 +276,6 @@ pub(crate) fn static_bin_imm_const(
 ) -> Option<i32> {
     let raw_i32 = match module.consts.get(cid)? {
         ConstView::Int32(n) => n as i32,
-        ConstView::Int8(n) => i32::from(n as i8),
         ConstView::Bool(b) => i32::from(b),
         _ => return None,
     };

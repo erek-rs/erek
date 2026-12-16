@@ -20,9 +20,7 @@ const fn infer_const_ty(c: &Const) -> Ty {
         Const::Undefined => Ty::DynPrim(DynPrim::Undefined),
         Const::Null => Ty::DynPrim(DynPrim::Null),
         Const::Bool(_) => Ty::DynPrim(DynPrim::Bool),
-        Const::Int8(_) | Const::Int32(_) | Const::Float32(_) | Const::Number(_) => {
-            Ty::DynPrim(DynPrim::Number)
-        }
+        Const::Int32(_) | Const::Float32(_) | Const::Number(_) => Ty::DynPrim(DynPrim::Number),
         Const::String(_) => Ty::DynPrim(DynPrim::String),
         Const::BigInt(_) => Ty::DynPrim(DynPrim::BigInt),
         Const::Int64(_) => Ty::Static(StaticTy::I64),

@@ -892,7 +892,10 @@ impl ReactiveModelIndex {
                         }
                     },
                     ClassMemberValue::Value(val_cid) => {
-                        if !matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+                        if !matches!(
+                            module.consts.get(val_cid),
+                            Some(ConstView::AccessorPlaceholder)
+                        ) {
                             inline_getters.remove(&(m.is_static, name_sym));
                             inline_setters.remove(&(m.is_static, name_sym));
                         }

@@ -413,7 +413,6 @@ pub(super) fn lower_cond_branch(
 
 fn const_as_switch_u32(c: ConstView<'_>) -> Option<u32> {
     match c {
-        ConstView::Int8(b) => Some(u32::from(b)),
         ConstView::Int32(raw) => ((raw as i32) >= 0).then_some(raw),
         ConstView::Int64(v) => u32::try_from(v).ok(),
         ConstView::UInt64(v) => u32::try_from(v).ok(),

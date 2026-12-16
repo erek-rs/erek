@@ -69,12 +69,36 @@ pub enum EntityTrace {
     Untraced,
 }
 
-/// Records every emitted entity operand for the audit trail.
-struct EntityTracer {
-    traces: HashMap<(EntityKind, u32), EntityTrace>,
+/// Symbolic literal-array operand emitted during occurrence-aware lossless
+/// instruction selection (`#148` `B1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SymbolicLiteral {
+    /// Validated original `.abc` `LiteralArrayIdx` occurrence.
+    Original(erek_abc::LiteralArrayIdx),
+    /// Canonical `ConstPool` shape (`ConstId`).
+    Canonical(ConstId),
 }
 
-impl EntityTracer {
+/// Records every emitted entity operand for the audit trail.
+struct EntityTracer<'o> {
+    func_id: FuncId,
+    traces: HashMap<(EntityKind, u32), EntityTrace>,
+    valid_occs: Option<&'o crate::fidelity::ValidOccurrences>,
+    symbolic_literals: Vec<SymbolicLiteral>,
+    symbolic_dedup: HashMap<SymbolicLiteral, u32>,
+}
+
+impl<'o> EntityTracer<'o> {
+    fn new(func_id: FuncId, valid_occs: Option<&'o crate::fidelity::ValidOccurrences>) -> Self {
+        Self {
+            func_id,
+            traces: HashMap::new(),
+            valid_occs,
+            symbolic_literals: Vec::new(),
+            symbolic_dedup: HashMap::new(),
+        }
+    }
+
     /// Emit a string operand: the raw [`Sym`] arena index. Reverse
     /// resolution (content → source offset) happens in
     /// `method_body::to_method_body`.
@@ -93,13 +117,34 @@ impl EntityTracer {
         EntityId(func.0)
     }
 
-    /// Emit a literal-shape operand: the raw [`ConstId`]. Reverse
-    /// resolution (content → literal-array offset) happens in
-    /// `method_body::to_method_body`.
-    fn literal_eid(&mut self, shape: ConstId) -> EntityId {
+    /// Emit a literal-shape operand: raw [`ConstId`] in canonical mode, or a
+    /// distinct symbolic slot in occurrence-preserving lossless mode (`#148` `B1`).
+    fn literal_eid(
+        &mut self,
+        inst_id: InstId,
+        op_kind: crate::fidelity::LitOpKind,
+        shape: ConstId,
+    ) -> EntityId {
+        let Some(occs) = self.valid_occs else {
+            self.traces
+                .insert((EntityKind::LiteralarrayId, shape.0), EntityTrace::Traced);
+            return EntityId(shape.0);
+        };
+        let sym = match occs.lookup(self.func_id, inst_id, op_kind, shape) {
+            Some(orig_idx) => SymbolicLiteral::Original(orig_idx),
+            None => SymbolicLiteral::Canonical(shape),
+        };
+        let slot = if let Some(&existing) = self.symbolic_dedup.get(&sym) {
+            existing
+        } else {
+            let s = self.symbolic_literals.len() as u32;
+            self.symbolic_literals.push(sym);
+            self.symbolic_dedup.insert(sym, s);
+            s
+        };
         self.traces
-            .insert((EntityKind::LiteralarrayId, shape.0), EntityTrace::Traced);
-        EntityId(shape.0)
+            .insert((EntityKind::LiteralarrayId, slot), EntityTrace::Traced);
+        EntityId(slot)
     }
 }
 
@@ -449,13 +494,24 @@ pub fn select_with_options(
     alloc: &RegAlloc,
     rpo: &[BlockId],
     suppression: &Suppression,
-    _options: crate::lower::LowerOptions,
+    options: crate::lower::LowerOptions,
 ) -> Result<IselResult, LowerError> {
+    select_with_occurrences(module, func_id, alloc, rpo, suppression, options, None)
+        .map(|(res, _)| res)
+}
+
+pub(crate) fn select_with_occurrences(
+    module: &Module,
+    func_id: FuncId,
+    alloc: &RegAlloc,
+    rpo: &[BlockId],
+    suppression: &Suppression,
+    _options: crate::lower::LowerOptions,
+    valid_occs: Option<&crate::fidelity::ValidOccurrences>,
+) -> Result<(IselResult, Vec<SymbolicLiteral>), LowerError> {
     let mut block_codes: Vec<(BlockId, Vec<Bytecode>)> = Vec::new();
     let mut ic = IcAllocator::new();
-    let mut tracer = EntityTracer {
-        traces: HashMap::new(),
-    };
+    let mut tracer = EntityTracer::new(func_id, valid_occs);
 
     let Some(func) = module.func(func_id) else {
         return Err(LowerError::EmptyFunction(func_id));
@@ -692,7 +748,7 @@ pub fn select_with_options(
                 continue;
             };
 
-            ctx.select_inst(bb, node, &mut codes, &mut tracker)?;
+            ctx.select_inst(bb, inst, node, &mut codes, &mut tracker)?;
 
             let after_inst_stores = store_plan.after_inst(inst);
             if !after_inst_stores.is_empty() {
@@ -710,16 +766,19 @@ pub fn select_with_options(
     let dense_ic = ctx.ic.counter;
     let ic_size = rearrange_ic_slots(func_id, &mut block_codes, dense_ic)?;
 
-    Ok(IselResult {
-        block_codes,
-        entity_traces: tracer.traces,
-        ic_size,
-        unsupported: None,
-        block_inst_pcs,
-        internal_labels,
-        handler_prologue_len,
-        bool_cond_blocks,
-    })
+    Ok((
+        IselResult {
+            block_codes,
+            entity_traces: tracer.traces,
+            ic_size,
+            unsupported: None,
+            block_inst_pcs,
+            internal_labels,
+            handler_prologue_len,
+            bool_cond_blocks,
+        },
+        tracer.symbolic_literals,
+    ))
 }
 
 /// Emit the copy-in prologue at the very start of the entry block: for each
@@ -960,7 +1019,7 @@ fn const_load_bytecode(
     module: &Module,
     cid: ConstId,
     func_id: FuncId,
-    tracer: &mut EntityTracer,
+    tracer: &mut EntityTracer<'_>,
 ) -> Result<Bytecode, LowerError> {
     let Some(c) = module.consts.get(cid) else {
         return Err(LowerError::UnsupportedInstruction {
@@ -971,10 +1030,9 @@ fn const_load_bytecode(
     Ok(match c {
         ConstView::Undefined => Bytecode::Ldundefined,
         ConstView::Hole => Bytecode::Ldhole,
-        ConstView::Null | ConstView::LitNull(_) => Bytecode::Ldnull,
+        ConstView::Null => Bytecode::Ldnull,
         ConstView::Bool(true) => Bytecode::Ldtrue,
         ConstView::Bool(false) => Bytecode::Ldfalse,
-        ConstView::Int8(n) => Bytecode::Ldai(Imm(i64::from(n))),
         ConstView::Int32(n) => Bytecode::Ldai(Imm(i64::from(n as i32))),
         ConstView::Float32(bits) => {
             let f = f32::from_bits(bits);
@@ -1006,7 +1064,7 @@ fn const_load_bytecode(
                 }
             }
         }
-        ConstView::String(s) | ConstView::EtsImplements(s) => Bytecode::LdaStr(tracer.eid(s)),
+        ConstView::String(s) => Bytecode::LdaStr(tracer.eid(s)),
         ConstView::BigInt(s) => Bytecode::Ldbigint(tracer.eid(s)),
         ConstView::Int64(_) | ConstView::UInt64(_) => {
             return Err(LowerError::UnsupportedInstruction {
@@ -1017,13 +1075,11 @@ fn const_load_bytecode(
                 ),
             });
         }
-        ConstView::Accessor(_)
+        ConstView::AccessorPlaceholder
         | ConstView::MethodAffiliate(_)
-        | ConstView::BuiltinTypeIndex(_)
         | ConstView::ArrayLiteral(_)
         | ConstView::TypedArrayLiteral { .. }
         | ConstView::ObjectLiteral(_)
-        | ConstView::LiteralBufferRef(_)
         | ConstView::MethodRef { .. } => {
             return Err(LowerError::UnsupportedInstruction {
                 func: func_id,
@@ -1237,20 +1293,20 @@ fn has_explicit_env_definefunc(module: &Module, v: ValueId) -> bool {
     }
 }
 
-struct IselCtx<'a> {
+struct IselCtx<'a, 'o> {
     func_id: FuncId,
     module: &'a Module,
     alloc: &'a RegAlloc,
     used: &'a HashSet<ValueId>,
     suppression: &'a Suppression,
-    tracer: &'a mut EntityTracer,
+    tracer: &'a mut EntityTracer<'o>,
     ic: &'a mut IcAllocator,
     next_internal_label: u32,
     internal_labels: Vec<(u32, BlockId, usize)>,
     bool_cond_blocks: HashSet<BlockId>,
 }
 
-impl<'a> IselCtx<'a> {
+impl IselCtx<'_, '_> {
     fn alloc_label(&mut self) -> u32 {
         let id = self.next_internal_label;
         self.next_internal_label += 1;
@@ -1260,6 +1316,7 @@ impl<'a> IselCtx<'a> {
     fn select_inst(
         &mut self,
         bb: BlockId,
+        inst_id: InstId,
         node: &erek_ir::Inst,
         codes: &mut Vec<Bytecode>,
         tracker: &mut AccContent,
@@ -1390,7 +1447,11 @@ impl<'a> IselCtx<'a> {
                     Some(ConstView::ObjectLiteral(_)) | Some(ConstView::ArrayLiteral(_)) => {
                         codes.push(Bytecode::Createobjectwithbuffer(
                             self.ic.one(),
-                            self.tracer.literal_eid(*shape),
+                            self.tracer.literal_eid(
+                                inst_id,
+                                crate::fidelity::LitOpKind::AllocObject,
+                                *shape,
+                            ),
                         ));
                     }
                     _ => {
@@ -1412,7 +1473,11 @@ impl<'a> IselCtx<'a> {
                     Some(shape) => {
                         codes.push(Bytecode::Createarraywithbuffer(
                             self.ic.one(),
-                            self.tracer.literal_eid(*shape),
+                            self.tracer.literal_eid(
+                                inst_id,
+                                crate::fidelity::LitOpKind::AllocArray,
+                                *shape,
+                            ),
                         ));
                     }
                 }
@@ -1850,7 +1915,11 @@ impl<'a> IselCtx<'a> {
             Op::CreatePrivateNames { count, names } => {
                 codes.push(Bytecode::CallruntimeCreateprivateproperty(
                     Imm(*count as i64),
-                    self.tracer.literal_eid(*names),
+                    self.tracer.literal_eid(
+                        inst_id,
+                        crate::fidelity::LitOpKind::CreatePrivateNames,
+                        *names,
+                    ),
                 ));
             }
             Op::LoadSuper { key, this_value } => {
@@ -2103,7 +2172,11 @@ impl<'a> IselCtx<'a> {
                 if matches!(parent, EnvBase::Value(_)) {
                     return Err(LowerError::ExplicitLexEnvValue { func: func_id });
                 }
-                let eid = self.tracer.literal_eid(*scope_names);
+                let eid = self.tracer.literal_eid(
+                    inst_id,
+                    crate::fidelity::LitOpKind::NewLexEnvWithName,
+                    *scope_names,
+                );
                 if *num_vars <= 255 {
                     codes.push(Bytecode::Newlexenvwithname(Imm(i64::from(*num_vars)), eid));
                 } else {
@@ -2294,7 +2367,11 @@ impl<'a> IselCtx<'a> {
                 codes.push(Bytecode::Defineclasswithbuffer(
                     self.ic.one(),
                     self.tracer.method_eid(*ctor),
-                    self.tracer.literal_eid(*members),
+                    self.tracer.literal_eid(
+                        inst_id,
+                        crate::fidelity::LitOpKind::DefineClass,
+                        *members,
+                    ),
                     Imm(i64::from(*count)),
                     base_r,
                 ));
@@ -2320,7 +2397,11 @@ impl<'a> IselCtx<'a> {
                 codes.push(Bytecode::CallruntimeDefinesendableclass(
                     self.ic.one(),
                     self.tracer.method_eid(*ctor),
-                    self.tracer.literal_eid(*members),
+                    self.tracer.literal_eid(
+                        inst_id,
+                        crate::fidelity::LitOpKind::DefineSendableClass,
+                        *members,
+                    ),
                     Imm(i64::from(*count)),
                     base_r,
                 ));

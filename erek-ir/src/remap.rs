@@ -28,25 +28,21 @@ impl Const {
     /// Visit every [`Sym`] referenced directly by this constant.
     pub fn for_each_sym<F: FnMut(Sym)>(&self, mut f: F) {
         match self {
-            Const::EtsImplements(s) | Const::String(s) | Const::BigInt(s) => f(*s),
+            Const::String(s) | Const::BigInt(s) => f(*s),
             Const::Undefined
             | Const::Hole
             | Const::Null
             | Const::Bool(_)
-            | Const::Int8(_)
             | Const::Int32(_)
             | Const::Float32(_)
             | Const::Number(_)
             | Const::Int64(_)
             | Const::UInt64(_)
-            | Const::Accessor(_)
+            | Const::AccessorPlaceholder
             | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::LitNull(_)
             | Const::ArrayLiteral(_)
             | Const::TypedArrayLiteral { tag: _, items: _ }
             | Const::ObjectLiteral(_)
-            | Const::LiteralBufferRef(_)
             | Const::MethodRef { func: _, kind: _ } => {}
         }
     }
@@ -55,25 +51,21 @@ impl Const {
     /// [`Const::for_each_sym`] order.
     pub fn for_each_sym_mut<'a, F: FnMut(&'a mut Sym)>(&'a mut self, mut f: F) {
         match self {
-            Const::EtsImplements(s) | Const::String(s) | Const::BigInt(s) => f(s),
+            Const::String(s) | Const::BigInt(s) => f(s),
             Const::Undefined
             | Const::Hole
             | Const::Null
             | Const::Bool(_)
-            | Const::Int8(_)
             | Const::Int32(_)
             | Const::Float32(_)
             | Const::Number(_)
             | Const::Int64(_)
             | Const::UInt64(_)
-            | Const::Accessor(_)
+            | Const::AccessorPlaceholder
             | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::LitNull(_)
             | Const::ArrayLiteral(_)
             | Const::TypedArrayLiteral { tag: _, items: _ }
             | Const::ObjectLiteral(_)
-            | Const::LiteralBufferRef(_)
             | Const::MethodRef { func: _, kind: _ } => {}
         }
     }
@@ -94,22 +86,17 @@ impl Const {
                     f(*value);
                 }
             }
-            Const::LiteralBufferRef(cid) => f(*cid),
             Const::Undefined
             | Const::Hole
             | Const::Null
             | Const::Bool(_)
-            | Const::Int8(_)
             | Const::Int32(_)
             | Const::Float32(_)
             | Const::Number(_)
             | Const::Int64(_)
             | Const::UInt64(_)
-            | Const::Accessor(_)
+            | Const::AccessorPlaceholder
             | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::EtsImplements(_)
-            | Const::LitNull(_)
             | Const::String(_)
             | Const::BigInt(_)
             | Const::MethodRef { func: _, kind: _ } => {}
@@ -134,22 +121,17 @@ impl Const {
                     f(value);
                 }
             }
-            Const::LiteralBufferRef(cid) => f(cid),
             Const::Undefined
             | Const::Hole
             | Const::Null
             | Const::Bool(_)
-            | Const::Int8(_)
             | Const::Int32(_)
             | Const::Float32(_)
             | Const::Number(_)
             | Const::Int64(_)
             | Const::UInt64(_)
-            | Const::Accessor(_)
+            | Const::AccessorPlaceholder
             | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::EtsImplements(_)
-            | Const::LitNull(_)
             | Const::String(_)
             | Const::BigInt(_)
             | Const::MethodRef { func: _, kind: _ } => {}
@@ -164,23 +146,18 @@ impl Const {
             | Const::Hole
             | Const::Null
             | Const::Bool(_)
-            | Const::Int8(_)
             | Const::Int32(_)
             | Const::Float32(_)
             | Const::Number(_)
             | Const::Int64(_)
             | Const::UInt64(_)
-            | Const::Accessor(_)
+            | Const::AccessorPlaceholder
             | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::EtsImplements(_)
-            | Const::LitNull(_)
             | Const::String(_)
             | Const::BigInt(_)
             | Const::ArrayLiteral(_)
             | Const::TypedArrayLiteral { tag: _, items: _ }
-            | Const::ObjectLiteral(_)
-            | Const::LiteralBufferRef(_) => {}
+            | Const::ObjectLiteral(_) => {}
         }
     }
 
@@ -193,23 +170,18 @@ impl Const {
             | Const::Hole
             | Const::Null
             | Const::Bool(_)
-            | Const::Int8(_)
             | Const::Int32(_)
             | Const::Float32(_)
             | Const::Number(_)
             | Const::Int64(_)
             | Const::UInt64(_)
-            | Const::Accessor(_)
+            | Const::AccessorPlaceholder
             | Const::MethodAffiliate(_)
-            | Const::BuiltinTypeIndex(_)
-            | Const::EtsImplements(_)
-            | Const::LitNull(_)
             | Const::String(_)
             | Const::BigInt(_)
             | Const::ArrayLiteral(_)
             | Const::TypedArrayLiteral { tag: _, items: _ }
-            | Const::ObjectLiteral(_)
-            | Const::LiteralBufferRef(_) => {}
+            | Const::ObjectLiteral(_) => {}
         }
     }
 }

@@ -20,6 +20,7 @@ mod lower_isel_construct;
 mod lower_isel_wide_calls;
 mod lower_layout_defensive;
 mod lower_literal_negative_zero;
+mod lower_lossless_fidelity;
 mod lower_method_body;
 mod lower_op_arms;
 mod lower_overflow_errors;

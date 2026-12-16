@@ -1174,15 +1174,15 @@ fn typed_catch_arkts_metadata_and_lossless_literal_tags_roundtrip() {
 
     let ets_sym = m.sym.intern("LIFoo;");
     let s_sym = m.sym.intern("hello");
-    let c_i8 = m.consts.push(Const::Int8(7));
+    let c_i8 = m.consts.push(Const::Int32(7));
     let c_i32 = m.consts.push(Const::Int32(1024));
     let c_f32 = m.consts.push(Const::float32(1.25));
     let c_f64 = m.consts.push(Const::number(3.5));
-    let c_acc = m.consts.push(Const::Accessor(2));
+    let c_acc = m.consts.push(Const::AccessorPlaceholder);
     let c_aff = m.consts.push(Const::MethodAffiliate(9));
-    let c_bti = m.consts.push(Const::BuiltinTypeIndex(4));
-    let c_ets = m.consts.push(Const::EtsImplements(ets_sym));
-    let c_null = m.consts.push(Const::LitNull(3));
+    let c_bti = m.consts.push(Const::Int32(4));
+    let c_ets = m.consts.push(Const::String(ets_sym));
+    let c_null = m.consts.push(Const::Null);
     let c_str = m.consts.push(Const::String(s_sym));
     let c_get = m
         .consts
@@ -1191,14 +1191,13 @@ fn typed_catch_arkts_metadata_and_lossless_literal_tags_roundtrip() {
     let root_wire_shape = m.consts.push_array(vec![
         c_i8, c_i32, c_f32, c_f64, c_acc, c_aff, c_bti, c_ets, c_null, c_str, c_get, inner_arr,
     ]);
-    let c_buf = m.consts.push(Const::LiteralBufferRef(inner_arr));
     let c_ta = m.consts.push(Const::TypedArrayLiteral {
         tag: TypedArrayTag::U8,
         items: vec![c_i8],
     });
-    let full_14_shape = m.consts.push_array(vec![
+    let full_13_shape = m.consts.push_array(vec![
         c_i8, c_i32, c_f32, c_f64, c_acc, c_aff, c_bti, c_ets, c_null, c_str, c_get, inner_arr,
-        c_buf, c_ta,
+        c_ta,
     ]);
 
     {
@@ -1276,39 +1275,40 @@ fn typed_catch_arkts_metadata_and_lossless_literal_tags_roundtrip() {
         .iter()
         .find(|la| la.values.len() == 12)
         .expect("12-element wire literal array");
-    assert!(matches!(root_la.values[0], LiteralValue::Integer8(7)));
+    assert!(matches!(root_la.values[0], LiteralValue::Integer(7)));
     assert!(matches!(root_la.values[1], LiteralValue::Integer(1024)));
     assert!(matches!(root_la.values[2], LiteralValue::Float(v) if (v - 1.25).abs() < 1e-6));
     assert!(matches!(root_la.values[3], LiteralValue::Double(v) if (v - 3.5).abs() < 1e-12));
-    assert!(matches!(root_la.values[4], LiteralValue::Accessor(2)));
+    assert!(matches!(root_la.values[4], LiteralValue::Accessor(0)));
     assert!(matches!(
         root_la.values[5],
         LiteralValue::MethodAffiliate(9)
     ));
-    assert!(matches!(
-        root_la.values[6],
-        LiteralValue::BuiltinTypeIndex(4)
-    ));
-    assert!(matches!(root_la.values[7], LiteralValue::EtsImplements(_)));
-    assert!(matches!(root_la.values[8], LiteralValue::NullValue(3)));
+    assert!(matches!(root_la.values[6], LiteralValue::Integer(4)));
+    assert!(matches!(root_la.values[7], LiteralValue::String(_)));
+    assert!(matches!(root_la.values[8], LiteralValue::NullValue(0)));
     assert!(matches!(root_la.values[9], LiteralValue::String(_)));
     assert!(matches!(root_la.values[10], LiteralValue::Getter(_)));
     assert!(matches!(root_la.values[11], LiteralValue::LiteralArray(_)));
 
-    // Also verify in-memory `File` materialization + `lift_file` for `LiteralBufferIndex` & `ArrayU8`.
-    m.classes[0].scope_names = Some(full_14_shape);
-    let mem_file = lower_module(&m, Version::new(12, 0, 6, 0)).expect("lower_module 14-tag");
+    // Also verify wire-encodable standalone `LiteralArray([ArrayU8])` child materialization (`B5`).
+    m.classes[0].scope_names = Some(full_13_shape);
+    let mem_file = lower_module(&m, Version::new(12, 0, 6, 0)).expect("lower_module 13-tag");
     let full_la = mem_file
         .literal_arrays
         .iter()
-        .find(|la| la.values.len() == 14)
-        .expect("14-element materialized literal array");
-    assert!(matches!(
-        full_la.values[12],
-        LiteralValue::LiteralBufferIndex(_)
-    ));
-    assert!(matches!(full_la.values[13], LiteralValue::ArrayU8(_)));
-    let mem_relifted = lift_file(&mem_file).expect("lift_file 14-tag in-memory File");
+        .find(|la| la.values.len() == 13)
+        .expect("13-element materialized literal array");
+    let LiteralValue::LiteralArray(ta_child_idx) = full_la.values[12] else {
+        panic!("expected standalone LiteralArray child for nested TypedArrayLiteral");
+    };
+    assert_eq!(
+        mem_file.literal_arrays[ta_child_idx.index()].values,
+        vec![LiteralValue::ArrayU8(vec![7])]
+    );
+    let mem_encoded = erek_abc::encode(&mem_file).expect("encode 13-tag File with nested ArrayU8");
+    let mem_decoded = erek_abc::decode(&mem_encoded).expect("decode 13-tag File");
+    let mem_relifted = lift_file(&mem_decoded).expect("lift_file 13-tag decoded File");
     assert!(verify_module(&mem_relifted).is_ok());
 }
 

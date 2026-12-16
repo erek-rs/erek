@@ -1391,8 +1391,8 @@ mod tests {
                 (fid, bid)
             };
 
-        // 1) `DeepView` (`DefineSendableClass` extending `ViewV2`) with 20 `LiteralBufferRef` hops
-        //    (> 16-hop legacy cap) + trailing `nonStaticNum = 2` + sendable layout ref.
+        // 1) `DeepView` (`DefineSendableClass` extending `ViewV2`) with trailing
+        //    `nonStaticNum = 2` + sendable layout array.
         let (ctor_deep, b_cd) = add_js_fn(&mut m, cid, "DeepView", FunctionKind::Constructor, 3);
         emit_void(&mut m, b_cd, Op::Return { value: None });
 
@@ -1509,24 +1509,10 @@ mod tests {
         });
         let c_ns = m.consts.push(Const::Int32(2));
         let c_layout = m.consts.push_array(vec![c_k_rd, c_ns]);
-        let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout));
 
-        let mut members_deep = m.consts.push_array(vec![
-            c_k_ir,
-            c_m_ra,
-            c_aff0,
-            c_k_rd,
-            c_m_la,
-            c_aff1,
-            c_k_rd,
-            c_m_sa,
-            c_aff1,
-            c_ns,
-            c_layout_ref,
+        let members_deep = m.consts.push_array(vec![
+            c_k_ir, c_m_ra, c_aff0, c_k_rd, c_m_la, c_aff1, c_k_rd, c_m_sa, c_aff1, c_ns, c_layout,
         ]);
-        for _ in 0..20 {
-            members_deep = m.consts.push(Const::LiteralBufferRef(members_deep));
-        }
 
         // 2) `ObjView` (`DefineClass` extending `ViewV2`) backed by `Const::ObjectLiteral`.
         let (ctor_obj, b_co) = add_js_fn(&mut m, cid, "ObjView", FunctionKind::Constructor, 3);
@@ -1734,7 +1720,7 @@ mod tests {
 
         assert!(
             report.hits.iter().any(|h| h.sink.contains("sink_deep")),
-            "20-hop LiteralBufferRef sendable ViewV2 methods must resolve in taint hierarchy: {:?}",
+            "sendable ViewV2 methods must resolve in taint hierarchy: {:?}",
             report.hits
         );
         assert!(

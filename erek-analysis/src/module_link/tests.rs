@@ -746,20 +746,18 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
             }
 
             // Deeply nested `Ty::Union` and `Const::ArrayLiteral` / `Const::ObjectLiteral`
-            // plus `Int64` / `UInt64`, Round 3 literal tags, `TypedArrayLiteral`,
-            // `LiteralBufferRef`, `Catch::type_class`, and a cyclic `ConstPool` entry.
+            // plus `Int64` / `UInt64`, `AccessorPlaceholder`, `MethodAffiliate`,
+            // `TypedArrayLiteral`, `Catch::type_class`, and a cyclic `ConstPool` entry.
             let mut deep_ty = Ty::Static(StaticTy::Reference(ClassId::new(0)));
             let c_key = m1.consts.intern(Const::String(s_val));
-            let _ = m1.consts.push(Const::Int8(7));
+            let _ = m1.consts.push(Const::Int32(7));
             let c_i32 = m1.consts.push(Const::Int32(42));
             let _ = m1.consts.push(Const::float32(1.5));
             let _ = m1.consts.push(Const::Int64(-99));
             let _ = m1.consts.push(Const::UInt64(99));
-            let _ = m1.consts.push(Const::Accessor(0));
+            let _ = m1.consts.push(Const::AccessorPlaceholder);
             let _ = m1.consts.push(Const::MethodAffiliate(2));
-            let _ = m1.consts.push(Const::BuiltinTypeIndex(3));
-            let _ = m1.consts.push(Const::EtsImplements(s_val));
-            let _ = m1.consts.push(Const::LitNull(0));
+            let _ = m1.consts.push(Const::Null);
             let _ = m1.consts.push(Const::method_ref_with_kind(
                 FuncId::new(0),
                 erek_ir::LitMethodKind::Getter,
@@ -768,7 +766,7 @@ fn deep_reexport_init_and_nested_remap_run_on_small_stack() {
                 tag: erek_ir::TypedArrayTag::I32,
                 items: vec![c_i32],
             });
-            let _ = m1.consts.push(Const::LiteralBufferRef(tarr));
+            let _ = m1.consts.push_array(vec![tarr]);
             let mut deep_cid = c_key;
             for _ in 0..DEPTH {
                 deep_ty = Ty::union(vec![deep_ty]);

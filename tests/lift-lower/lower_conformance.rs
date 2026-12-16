@@ -28,8 +28,7 @@ use erek_abc::{
     LiteralArrayIdx, LiteralValue, Method, MethodBody, MethodIdx, SourceLang, StringPool, TryBlock,
     Type, Version, decode, encode,
 };
-use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::{LowerOptions, rewrite_file};
+use erek_abc_ir::{LiftOptions, LowerOptions, lift_file, lift_lossless, rewrite_lossless};
 use erek_ir::verify_module;
 use erek_opt::optimize_module;
 
@@ -131,18 +130,18 @@ fn build_test_file(
     }
 }
 
-/// Run `encode -> decode -> lift -> verify -> [opt -> verify] -> rewrite_file -> encode -> decode`
+/// Run `encode -> decode -> lift_lossless -> verify -> [opt -> verify] -> rewrite_lossless -> encode -> decode`
 /// and return the re-decoded `func_main_0` method + owning `File`.
 fn roundtrip_main(file: &File, optimize: bool) -> (File, MethodBody) {
     let raw = encode(file).expect("initial encode");
     let decoded = decode(&raw).expect("initial decode");
-    let mut module = lift_file(&decoded).expect("lift_file");
-    let rep = verify_module(&module);
+    let mut lifted = lift_lossless(&decoded, &LiftOptions::default()).expect("lift_lossless");
+    let rep = verify_module(&lifted.module);
     assert!(rep.is_ok(), "pre-opt verify failed: {:?}", rep.errors);
 
     if optimize {
-        optimize_module(&mut module);
-        let rep_opt = verify_module(&module);
+        optimize_module(&mut lifted.module);
+        let rep_opt = verify_module(&lifted.module);
         assert!(
             rep_opt.is_ok(),
             "post-opt verify failed: {:?}",
@@ -150,7 +149,8 @@ fn roundtrip_main(file: &File, optimize: bool) -> (File, MethodBody) {
         );
     }
 
-    let rewritten = rewrite_file(&module, &decoded, LowerOptions::default()).expect("rewrite_file");
+    let rewritten =
+        rewrite_lossless(&lifted, &decoded, LowerOptions::default()).expect("rewrite_lossless");
     let out_bytes = encode(&rewritten).expect("re-encode");
     let redecoded = decode(&out_bytes).expect("re-decode");
     let (_, m0) = redecoded
@@ -987,7 +987,7 @@ fn r3_supercallthisrange_suppresses_ldfunction_in_v2lift_and_v2opt() {
 #[test]
 fn record_typed_literal_array_field_defaults_roundtrip_lift_opt_and_lower() {
     use erek_abc::pandasm::{emit_file, parse_file_with_version};
-    use erek_abc_ir::lower::{lower_module, rewrite_file_owned};
+    use erek_abc_ir::{lower_lossless, lower_module, rewrite_lossless_owned};
 
     let pa = br#"# source binary: rec_arr.abc
 
@@ -1034,16 +1034,18 @@ fn record_typed_literal_array_field_defaults_roundtrip_lift_opt_and_lower() {
     );
 
     for opt in [false, true] {
-        let mut ir = lift_file(&orig_decoded).expect("lift .abc");
-        assert!(verify_module(&ir).is_ok());
+        let mut lifted =
+            lift_lossless(&orig_decoded, &LiftOptions::default()).expect("lift_lossless .abc");
+        assert!(verify_module(&lifted.module).is_ok());
         if opt {
-            let _ = optimize_module(&mut ir);
-            assert!(verify_module(&ir).is_ok());
+            let _ = optimize_module(&mut lifted.module);
+            assert!(verify_module(&lifted.module).is_ok());
         }
 
-        // 1. `rewrite_file_owned` (`erek rewrite` path):
-        let rw_file = rewrite_file_owned(&ir, orig_decoded.clone(), LowerOptions::default())
-            .expect("rewrite");
+        // 1. `rewrite_lossless_owned` (`erek rewrite` lossless path):
+        let rw_file =
+            rewrite_lossless_owned(&lifted, orig_decoded.clone(), LowerOptions::default())
+                .expect("rewrite_lossless_owned");
         let rw_bytes = encode(&rw_file).expect("encode rewritten .abc");
         let rw_decoded = decode(&rw_bytes).expect("decode rewritten .abc");
         let rw_pa = String::from_utf8(emit_file(&rw_decoded, "rec_arr.abc")).unwrap();
@@ -1051,11 +1053,24 @@ fn record_typed_literal_array_field_defaults_roundtrip_lift_opt_and_lower() {
             rw_pa.contains("u1[] flags = [1, 0, 1]")
                 && rw_pa.contains("f64[][] mat = [[1.5, -2.25], [3]]")
                 && rw_pa.contains("panda.String[] tags = [\"alpha\", \"beta\"]"),
-            "opt={opt} rewrite_file_owned lost .record array field defaults:\n{rw_pa}"
+            "opt={opt} rewrite_lossless_owned lost .record array field defaults:\n{rw_pa}"
         );
 
-        // 2. `lower_module` (standalone zero-base-file path):
-        let standalone_file = lower_module(&ir, V12).expect("lower_module standalone");
+        // 2. `lower_lossless` (standalone zero-base-file lossless path):
+        let ll_file =
+            lower_lossless(&lifted, V12, LowerOptions::default()).expect("lower_lossless");
+        let ll_bytes = encode(&ll_file).expect("encode lossless standalone .abc");
+        let ll_decoded = decode(&ll_bytes).expect("decode lossless standalone .abc");
+        let ll_pa = String::from_utf8(emit_file(&ll_decoded, "rec_arr.abc")).unwrap();
+        assert!(
+            ll_pa.contains("u1[] flags = [1, 0, 1]")
+                && ll_pa.contains("f64[][] mat = [[1.5, -2.25], [3]]")
+                && ll_pa.contains("panda.String[] tags = [\"alpha\", \"beta\"]"),
+            "opt={opt} lower_lossless lost .record array field defaults:\n{ll_pa}"
+        );
+
+        // 3. `lower_module` (standalone semantic zero-base-file path):
+        let standalone_file = lower_module(&lifted.module, V12).expect("lower_module standalone");
         let st_bytes = encode(&standalone_file).expect("encode standalone .abc");
         let st_decoded = decode(&st_bytes).expect("decode standalone .abc");
         let st_pa = String::from_utf8(emit_file(&st_decoded, "rec_arr.abc")).unwrap();

@@ -751,7 +751,6 @@ fn traces_to_async_enter(module: &Module, handle: ValueId) -> bool {
 
 fn const_id_resume_mode(module: &Module, cid: erek_ir::ConstId) -> Option<ResumeMode> {
     let code: i64 = match module.consts.get(cid)? {
-        ConstView::Int8(v) => i64::from(v),
         ConstView::Int32(v) => i64::from(v as i32),
         ConstView::Int64(v) => v,
         ConstView::UInt64(v) => i64::try_from(v).ok()?,

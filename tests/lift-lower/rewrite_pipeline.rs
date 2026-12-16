@@ -6,9 +6,8 @@
 use std::fmt;
 
 use erek_abc::File;
-use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::{LowerError, rewrite_file};
-use erek_ir::{Module, verify_module};
+use erek_abc_ir::{LiftOptions, LiftedAbc, LowerError, lift_lossless, rewrite_lossless};
+use erek_ir::verify_module;
 
 /// Fixed SKIP category vocabulary (mirrors the v0.1 driver's; the
 /// histogram keys are gate evidence — keep them stable).
@@ -58,45 +57,37 @@ fn lower_category(error: &LowerError) -> SkipCategory {
     }
 }
 
-/// Front-end stage: read → decode → v0.2 lift → ir2 verify.
-pub(crate) fn front_end(path: &std::path::Path) -> Result<(File, Module), Skip> {
+/// Front-end stage: read → decode → lossless lift → ir2 verify.
+pub(crate) fn front_end(path: &std::path::Path) -> Result<(File, LiftedAbc), Skip> {
     let data = std::fs::read(path).map_err(|e| (SkipCategory::Lift, format!("read: {e}")))?;
     let file = erek_abc::decode(&data).map_err(|e| (SkipCategory::Lift, format!("decode: {e}")))?;
-    let module = lift_file(&file).map_err(|e| (SkipCategory::Lift, format!("lift: {e}")))?;
-    let report = verify_module(&module);
+    let lifted = lift_lossless(&file, &LiftOptions::default())
+        .map_err(|e| (SkipCategory::Lift, format!("lift: {e}")))?;
+    let report = verify_module(&lifted.module);
     if !report.is_ok() {
         return Err((SkipCategory::Verify, format!("verify: {:?}", report.errors)));
     }
-    Ok((file, module))
+    Ok((file, lifted))
 }
 
-/// Lower every function of `module`, splice the bodies into a clone of
-/// `file`, and encode. Returns the encoded bytes and the function count.
-/// All-or-nothing: the first lower/relocate/encode error aborts the
-/// fixture; nothing is written by the caller in that case.
-///
-/// `options` selects the v0.1 parity target: default (lift) for
-/// `v2lift`; `prune_unused_frame_init_consts` for `v2opt` — the
-/// optimizer deletes the last use of a frame-initial constant, and the
-/// v0.1 pipeline's ADCE swept the seed INSTRUCTION in that case (the
-/// v0.2 seed is instruction-less, so the lower must skip the
-/// materialization — see `LowerOptions`).
-/// Lower every function of `module` via `erek_abc_ir::lower::rewrite_file` (syncing
-/// `MethodBody::entities`, `_ESSlotNumberAnnotation` IC counts, synthesized
-/// pool entries, and reconstructed `MethodDebugInfo` — `#50`, `#57` `R3-H8`)
-/// and encode. Returns the encoded bytes and lowered function count.
+/// Lower every function of `lifted` via `erek_abc_ir::rewrite_lossless` (syncing
+/// `MethodBody::entities`, `_ESSlotNumberAnnotation` IC counts, lossless wire
+/// literal/annotation/field fidelity, synthesized pool entries, and reconstructed
+/// `MethodDebugInfo` — `#50`, `#57` `R3-H8`, `#148`) and encode. Returns the
+/// encoded bytes and lowered function count.
 pub(crate) fn rewrite_fixture(
-    module: &Module,
+    lifted: &LiftedAbc,
     file: &File,
     options: erek_abc_ir::lower::LowerOptions,
 ) -> Result<(Vec<u8>, usize), Skip> {
-    let functions = module
+    let functions = lifted
+        .module
         .functions
         .iter()
         .filter(|f| !f.blocks.is_empty())
         .count();
-    let rebuilt =
-        rewrite_file(module, file, options).map_err(|e| (lower_category(&e), format!("{e}")))?;
+    let rebuilt = rewrite_lossless(lifted, file, options)
+        .map_err(|e| (lower_category(&e), format!("{e}")))?;
     let encoded =
         erek_abc::encode(&rebuilt).map_err(|e| (SkipCategory::Encode, format!("encode: {e}")))?;
     Ok((encoded, functions))

@@ -3,7 +3,7 @@
 //! 1. Unified ECMA-262 constant-evaluation parity between `Peephole` and `Sccp`
 //!    (`**` `ecma_pow`, `-0.0`, canonical `0x7ff8_0000_0000_0000` `NaN`,
 //!    `ToBoolean` over `""` vs `"nonempty"` strings, `"0"` vs `"42"` BigInts,
-//!    `Int8`/`Int32`/`Int64`/`UInt64`/`Float32`, allocation shapes, `Null` /
+//!    `Int32`/`Int64`/`UInt64`/`Float32`, `AccessorPlaceholder`, allocation shapes, `Null` /
 //!    `Undefined` arithmetic & `===`/`!==`, and loose `==`/`!=` non-coercion).
 //! 2. `CondBranch(c, T, T) -> Branch(T)` (preserving throwing/effectful `c` and
 //!    deduplicating duplicate `Normal` pred/phi entries) + `CondBranch(Bool)`
@@ -73,10 +73,12 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
             let c_b0 = b.konst(Const::BigInt(s_zero_big));
             let c_bh0 = b.konst(Const::BigInt(s_hex_zero_big));
             let c_bnz = b.konst(Const::BigInt(s_nz_big));
-            let c_i8_0 = b.konst(Const::Int8(0));
-            let c_i8_7 = b.konst(Const::Int8(7));
             let c_i32_0 = b.konst(Const::Int32(0));
+            let c_i32_1 = b.konst(Const::Int32(1));
+            let c_i32_7 = b.konst(Const::Int32(7));
             let c_i32_9 = b.konst(Const::Int32(9));
+            let c_i32_255 = b.konst(Const::Int32(255));
+            let c_i32_m1 = b.konst(Const::Int32((-1i32) as u32));
             let c_i64_0 = b.konst(Const::Int64(0));
             let c_i64_5 = b.konst(Const::Int64(-5));
             let c_u64_0 = b.konst(Const::UInt64(0));
@@ -86,17 +88,21 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
             let c_f32_2 = b.konst(Const::Float32(2.5_f32.to_bits()));
             let c_null = b.konst(Const::Null);
             let c_undef = b.konst(Const::Undefined);
+            let c_acc = b.konst(Const::AccessorPlaceholder);
             let empty_obj_shape = b.konst(Const::ObjectLiteral(Vec::new()));
+            let acc_obj_shape = b.konst(Const::ObjectLiteral(vec![ObjectEntry::new(c_abc, c_acc)]));
 
             let v_empty = b.emit_val(Op::LoadConst(c_empty));
             let v_abc = b.emit_val(Op::LoadConst(c_abc));
             let v_b0 = b.emit_val(Op::LoadConst(c_b0));
             let v_bh0 = b.emit_val(Op::LoadConst(c_bh0));
             let v_bnz = b.emit_val(Op::LoadConst(c_bnz));
-            let v_i8_0 = b.emit_val(Op::LoadConst(c_i8_0));
-            let v_i8_7 = b.emit_val(Op::LoadConst(c_i8_7));
             let v_i32_0 = b.emit_val(Op::LoadConst(c_i32_0));
+            let v_i32_1 = b.emit_val(Op::LoadConst(c_i32_1));
+            let v_i32_7 = b.emit_val(Op::LoadConst(c_i32_7));
             let v_i32_9 = b.emit_val(Op::LoadConst(c_i32_9));
+            let v_i32_255 = b.emit_val(Op::LoadConst(c_i32_255));
+            let v_i32_m1 = b.emit_val(Op::LoadConst(c_i32_m1));
             let v_i64_0 = b.emit_val(Op::LoadConst(c_i64_0));
             let v_i64_5 = b.emit_val(Op::LoadConst(c_i64_5));
             let v_u64_0 = b.emit_val(Op::LoadConst(c_u64_0));
@@ -106,11 +112,16 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
             let v_f32_2 = b.emit_val(Op::LoadConst(c_f32_2));
             let v_null = b.emit_val(Op::LoadConst(c_null));
             let v_undef = b.emit_val(Op::LoadConst(c_undef));
+            let v_acc = b.create_const_value(Const::AccessorPlaceholder);
             let v_nzero = b.emit_number(-0.0);
+            let v_neg_one = b.emit_number(-1.0);
             let v_three = b.emit_number(3.0);
 
             let v_obj = b.emit_val(Op::AllocObject {
                 shape: empty_obj_shape,
+            });
+            let v_acc_obj = b.emit_val(Op::AllocObject {
+                shape: acc_obj_shape,
             });
             let v_arr = b.emit_val(Op::AllocArray { shape: None });
             let v_re = b.emit_val(Op::AllocRegExp {
@@ -120,9 +131,9 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
 
             // ToBoolean via IsTrue / LogicalNot across all scalar & alloc kinds.
             for v in [
-                v_empty, v_abc, v_b0, v_bh0, v_bnz, v_i8_0, v_i8_7, v_i32_0, v_i32_9, v_i64_0,
-                v_i64_5, v_u64_0, v_u64_5, v_f32_n0, v_f32_nan, v_f32_2, v_null, v_undef, v_nzero,
-                v_obj, v_arr, v_re,
+                v_empty, v_abc, v_b0, v_bh0, v_bnz, v_i32_0, v_i32_1, v_i32_7, v_i32_9, v_i32_255,
+                v_i32_m1, v_i64_0, v_i64_5, v_u64_0, v_u64_5, v_f32_n0, v_f32_nan, v_f32_2, v_null,
+                v_undef, v_nzero, v_obj, v_acc_obj, v_arr, v_re,
             ] {
                 tracked.push(
                     b.emit(Op::UnaryOp {
@@ -189,6 +200,47 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
                 tracked.push(b.emit(Op::Compare { op, lhs: l, rhs: r }).0);
             }
 
+            // Signed/unsigned Int32 arithmetic & StrictEq + AccessorPlaceholder non-folding.
+            tracked.push(
+                b.emit(Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: v_i32_255,
+                    rhs: v_three,
+                })
+                .0,
+            );
+            tracked.push(
+                b.emit(Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: v_i32_m1,
+                    rhs: v_three,
+                })
+                .0,
+            );
+            tracked.push(
+                b.emit(Op::Compare {
+                    op: CmpOp::StrictEq,
+                    lhs: v_i32_m1,
+                    rhs: v_neg_one,
+                })
+                .0,
+            );
+            tracked.push(
+                b.emit(Op::UnaryOp {
+                    op: UnOp::IsTrue,
+                    operand: v_acc,
+                })
+                .0,
+            );
+            tracked.push(
+                b.emit(Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: v_acc,
+                    rhs: v_three,
+                })
+                .0,
+            );
+
             b.emit_void(Op::Return { value: None });
         }
         verify_ok(&module);
@@ -210,10 +262,12 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
         false, // 0n
         false, // -0x00n
         true,  // 42n
-        false, // Int8(0)
-        true,  // Int8(7)
         false, // Int32(0)
+        true,  // Int32(1)
+        true,  // Int32(7)
         true,  // Int32(9)
+        true,  // Int32(255)
+        true,  // Int32((-1i32) as u32)
         false, // Int64(0)
         true,  // Int64(-5)
         false, // UInt64(0)
@@ -224,7 +278,8 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
         false, // Null
         false, // Undefined
         false, // -0.0
-        true,  // AllocObject
+        true,  // AllocObject(empty)
+        true,  // AllocObject(AccessorPlaceholder entry)
         true,  // AllocArray
         true,  // AllocRegExp
     ];
@@ -249,6 +304,14 @@ fn peephole_and_sccp_ecma262_kernel_parity() {
     assert_eq!(tail[9], Some(Const::Bool(true)));
     assert_eq!(tail[10], Some(Const::Bool(true)));
     assert_eq!(tail[11], None, "null == undefined loose eq stays unfolded");
+    assert_eq!(tail[12], Some(Const::number(258.0)));
+    assert_eq!(tail[13], Some(Const::number(2.0)));
+    assert_eq!(tail[14], Some(Const::Bool(true)));
+    assert_eq!(tail[15], None, "AccessorPlaceholder IsTrue stays unfolded");
+    assert_eq!(
+        tail[16], None,
+        "AccessorPlaceholder + Number stays unfolded"
+    );
 }
 
 /// 2a. `CondBranch(c, T, T) -> Branch(T)` preserves throwing/effectful `c`

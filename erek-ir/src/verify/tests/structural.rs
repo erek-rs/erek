@@ -1377,7 +1377,7 @@ fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() 
 
     m.block_mut(b2).unwrap().preds.clear(); // SuccessorMissingPred(b2)
     let c_arr = m.consts.push_array(vec![c1]);
-    let c_acc = m.consts.push(Const::Accessor(0));
+    let c_acc = m.consts.push(Const::AccessorPlaceholder);
     let sw_iid = m.block(entry).unwrap().insts[0];
     m.inst_mut(sw_iid).unwrap().op = Op::Switch(Box::new(SwitchData {
         discriminant: disc,
@@ -1398,7 +1398,7 @@ fn switch_terminator_preds_const_shapes_and_env_base_patch_rules_are_verified() 
     expect_error(
         &bad,
         |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_acc),
-        "InvalidConstShape(Switch Accessor)",
+        "InvalidConstShape(Switch AccessorPlaceholder)",
     );
     expect_error(
         &bad,

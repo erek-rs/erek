@@ -350,47 +350,38 @@ impl<'m> TaintProblem<'m> {
         };
         for &asite in &alloc_sites {
             if let Some(Op::AllocObject { shape }) = self.module.inst(asite).map(|i| &i.op) {
-                let mut cstack = vec![*shape];
-                let mut cseen = Vec::new();
-                while let Some(cid) = cstack.pop() {
-                    if cseen.contains(&cid) || cseen.len() >= 32 {
-                        continue;
-                    }
-                    cseen.push(cid);
-                    match self.module.consts.get(cid) {
-                        Some(ConstView::ObjectLiteral(entries)) => {
-                            for &ObjectEntry { key: kc, value: vc } in entries {
-                                if let (
-                                    Some(ConstView::String(ks)),
-                                    Some(ConstView::MethodRef { func, .. }),
-                                ) = (self.module.consts.get(kc), self.module.consts.get(vc))
-                                    && self.module.sym.resolve(ks) == Some(prop_name)
-                                    && is_valid(func)
-                                {
-                                    out.insert(func);
-                                }
+                match self.module.consts.get(*shape) {
+                    Some(ConstView::ObjectLiteral(entries)) => {
+                        for &ObjectEntry { key: kc, value: vc } in entries {
+                            if let (
+                                Some(ConstView::String(ks)),
+                                Some(ConstView::MethodRef { func, .. }),
+                            ) = (self.module.consts.get(kc), self.module.consts.get(vc))
+                                && self.module.sym.resolve(ks) == Some(prop_name)
+                                && is_valid(func)
+                            {
+                                out.insert(func);
                             }
                         }
-                        Some(ConstView::ArrayLiteral(items)) => {
-                            let mut prev_match = false;
-                            for &ic in items {
-                                match self.module.consts.get(ic) {
-                                    Some(ConstView::String(ks)) => {
-                                        prev_match = self.module.sym.resolve(ks) == Some(prop_name);
-                                    }
-                                    Some(ConstView::MethodRef { func, .. }) => {
-                                        if prev_match && is_valid(func) {
-                                            out.insert(func);
-                                        }
-                                        prev_match = false;
-                                    }
-                                    _ => {}
+                    }
+                    Some(ConstView::ArrayLiteral(items)) => {
+                        let mut prev_match = false;
+                        for &ic in items {
+                            match self.module.consts.get(ic) {
+                                Some(ConstView::String(ks)) => {
+                                    prev_match = self.module.sym.resolve(ks) == Some(prop_name);
                                 }
+                                Some(ConstView::MethodRef { func, .. }) => {
+                                    if prev_match && is_valid(func) {
+                                        out.insert(func);
+                                    }
+                                    prev_match = false;
+                                }
+                                _ => {}
                             }
                         }
-                        Some(ConstView::LiteralBufferRef(inner)) => cstack.push(inner),
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }

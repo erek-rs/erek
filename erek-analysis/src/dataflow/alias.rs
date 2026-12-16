@@ -175,9 +175,7 @@ fn is_non_object_const(module: &Module, cid: ConstId) -> bool {
             ConstView::Undefined
                 | ConstView::Hole
                 | ConstView::Null
-                | ConstView::LitNull(_)
                 | ConstView::Bool(_)
-                | ConstView::Int8(_)
                 | ConstView::Int32(_)
                 | ConstView::Float32(_)
                 | ConstView::Number(_)
@@ -185,10 +183,8 @@ fn is_non_object_const(module: &Module, cid: ConstId) -> bool {
                 | ConstView::UInt64(_)
                 | ConstView::String(_)
                 | ConstView::BigInt(_)
-                | ConstView::Accessor(_)
+                | ConstView::AccessorPlaceholder
                 | ConstView::MethodAffiliate(_)
-                | ConstView::BuiltinTypeIndex(_)
-                | ConstView::EtsImplements(_)
         )
     )
 }

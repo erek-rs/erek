@@ -42,7 +42,8 @@ use super::{
     StaticFieldInfo, StaticMethodInfo, StaticTable, parse_static_local_type_descriptor,
     validate_static_lit_array,
 };
-use crate::lift::resolve::{self, LitWrap};
+use crate::fidelity::{LitOpKind, RawLitOccurrence};
+use crate::lift::resolve;
 use crate::lift::{LiftBackend, LiftError, Lifter};
 
 /// Constant-pool side effect recorded by a parallel worker during Pass 2b and
@@ -65,6 +66,13 @@ pub(crate) trait StaticMethodBackend<'f> {
     fn sym_of_sid(&self, sid: StringId) -> Option<Sym>;
     fn intern_const(&mut self, c: Const) -> ConstId;
     fn resolve_lit_array(&mut self, table_idx: u32) -> Result<ConstId, LiftError>;
+    fn record_lit_occurrence(
+        &mut self,
+        func_id: FuncId,
+        inst_id: InstId,
+        op_kind: LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    );
     fn resolve_source_code(&mut self, sid: StringId) -> Option<Arc<str>>;
 }
 
@@ -123,6 +131,18 @@ impl<'f> StaticMethodBackend<'f> for SeqStaticBackend<'_, 'f> {
     }
 
     #[inline]
+    fn record_lit_occurrence(
+        &mut self,
+        func_id: FuncId,
+        inst_id: InstId,
+        op_kind: LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    ) {
+        self.lf
+            .backend_record_lit_occurrence(func_id, inst_id, op_kind, orig_idx);
+    }
+
+    #[inline]
     fn resolve_source_code(&mut self, sid: StringId) -> Option<Arc<str>> {
         self.lf.backend_resolve_source_code(sid)
     }
@@ -136,11 +156,13 @@ pub(crate) struct ParStaticBackend<'a, 'f> {
     base_consts: &'a ConstPool,
     base_const_len: usize,
     base_sid_to_sym: &'a [u32],
-    base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
+    base_lit_cache: &'a HashMap<u32, ConstId>,
     lit_valid_cache: &'a [AtomicU8],
     total_method_count: usize,
+    record_fidelity: bool,
     pub(crate) arenas: LocalArenas,
     pub(crate) const_events: Vec<StaticConstEvent>,
+    pub(crate) raw_occurrences: Vec<RawLitOccurrence>,
     local_consts: HashMap<Const, ConstId>,
     local_lit_cache: HashMap<u32, ConstId>,
     pub(crate) debug_source_code_sid: Option<StringId>,
@@ -157,12 +179,13 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
         table: &'a StaticTable,
         base_consts: &'a ConstPool,
         base_sid_to_sym: &'a [u32],
-        base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
+        base_lit_cache: &'a HashMap<u32, ConstId>,
         lit_valid_cache: &'a [AtomicU8],
         total_method_count: usize,
         insn_hint: usize,
+        record_fidelity: bool,
     ) -> Self {
-        Self::new_with_base_const_len(
+        let mut s = Self::new_with_base_const_len(
             file,
             table,
             base_consts,
@@ -172,7 +195,9 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
             lit_valid_cache,
             total_method_count,
             insn_hint,
-        )
+        );
+        s.record_fidelity = record_fidelity;
+        s
     }
 
     #[expect(
@@ -185,7 +210,7 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
         base_consts: &'a ConstPool,
         base_const_len: usize,
         base_sid_to_sym: &'a [u32],
-        base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
+        base_lit_cache: &'a HashMap<u32, ConstId>,
         lit_valid_cache: &'a [AtomicU8],
         total_method_count: usize,
         insn_hint: usize,
@@ -199,12 +224,14 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
             base_lit_cache,
             lit_valid_cache,
             total_method_count,
+            record_fidelity: false,
             arenas: LocalArenas::with_capacity(
                 if insn_hint > 0 { 4 } else { 0 },
                 insn_hint,
                 insn_hint,
             ),
             const_events: Vec::new(),
+            raw_occurrences: Vec::new(),
             local_consts: HashMap::new(),
             local_lit_cache: HashMap::new(),
             debug_source_code_sid: None,
@@ -278,7 +305,7 @@ impl<'f> StaticMethodBackend<'f> for ParStaticBackend<'_, 'f> {
     }
 
     fn resolve_lit_array(&mut self, table_idx: u32) -> Result<ConstId, LiftError> {
-        if let Some(&cached) = self.base_lit_cache.get(&(table_idx, LitWrap::PlainArray)) {
+        if let Some(&cached) = self.base_lit_cache.get(&table_idx) {
             return Ok(cached);
         }
         if let Some(&local) = self.local_lit_cache.get(&table_idx) {
@@ -293,6 +320,24 @@ impl<'f> StaticMethodBackend<'f> for ParStaticBackend<'_, 'f> {
         let id = self.alloc_local_const(StaticConstEvent::LitArray(table_idx));
         self.local_lit_cache.insert(table_idx, id);
         Ok(id)
+    }
+
+    #[inline]
+    fn record_lit_occurrence(
+        &mut self,
+        func_id: FuncId,
+        inst_id: InstId,
+        op_kind: LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    ) {
+        if self.record_fidelity {
+            self.raw_occurrences.push(RawLitOccurrence {
+                func: func_id,
+                inst: inst_id,
+                op_kind,
+                orig_idx,
+            });
+        }
     }
 
     fn resolve_source_code(&mut self, sid: StringId) -> Option<Arc<str>> {
@@ -351,6 +396,7 @@ pub(super) fn populate_bodyless_params<'f, B: StaticMethodBackend<'f>>(
 /// Per-method static SSA lifting context.
 struct StaticFnLift<'a, 'f, B: StaticMethodBackend<'f>> {
     backend: &'a mut B,
+    func_id: FuncId,
     method: &'f Method,
     entities: &'a StaticMethodEntities,
     enclosing_ret_ty: Option<Ty>,
@@ -373,6 +419,7 @@ impl<'a, 'f, B: StaticMethodBackend<'f>> StaticFnLift<'a, 'f, B> {
     )]
     fn new(
         backend: &'a mut B,
+        func_id: FuncId,
         method: &'f Method,
         entities: &'a StaticMethodEntities,
         enclosing_ret_ty: Option<Ty>,
@@ -401,6 +448,7 @@ impl<'a, 'f, B: StaticMethodBackend<'f>> StaticFnLift<'a, 'f, B> {
 
         Self {
             backend,
+            func_id,
             method,
             entities,
             enclosing_ret_ty,
@@ -636,13 +684,17 @@ impl<'a, 'f, B: StaticMethodBackend<'f>> StaticFnLift<'a, 'f, B> {
             .ok_or(LiftError::UnresolvedEntity(id.0))
     }
 
-    fn resolve_lit(&mut self, id: EntityId) -> Result<ConstId, LiftError> {
-        let Some(StaticEntityRef::LiteralArray(la_idx)) =
+    fn resolve_lit(
+        &mut self,
+        id: EntityId,
+    ) -> Result<(ConstId, erek_abc::LiteralArrayIdx), LiftError> {
+        let Some(&StaticEntityRef::LiteralArray(la_idx)) =
             self.entities.get(&(StaticEntityKind::LiteralarrayId, id.0))
         else {
             return Err(LiftError::UnresolvedEntity(id.0));
         };
-        self.backend.resolve_lit_array(la_idx.0)
+        let cid = self.backend.resolve_lit_array(la_idx.0)?;
+        Ok((cid, la_idx))
     }
 
     fn resolve_type_class(&self, id: EntityId) -> Result<ClassId, LiftError> {
@@ -837,6 +889,7 @@ const fn elem_result_ty(elem: StaticElemTy) -> Ty {
 pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
     backend: &mut B,
     class_id: ClassId,
+    func_id: FuncId,
     method: &'f Method,
     body: &'f MethodBody,
     fd: &mut FunctionData,
@@ -967,6 +1020,7 @@ pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
     let enclosing_ret_ty = fd.sig.as_ref().and_then(|s| s.return_ty.clone());
     let mut fx = StaticFnLift::new(
         backend,
+        func_id,
         method,
         &static_code.entities,
         enclosing_ret_ty,
@@ -1843,8 +1897,13 @@ fn translate_static_bytecode<'f, B: StaticMethodBackend<'f>>(
             fx.write_acc(block, v);
         }
         LdaConst(rd, lit_id) => {
-            let shape = fx.resolve_lit(lit_id)?;
-            let v = fx.emit_val(block, Op::AllocArray { shape: Some(shape) }, Ty::Any, loc);
+            let (shape, orig_idx) = fx.resolve_lit(lit_id)?;
+            let (iid, res) =
+                fx.emit_typed(block, Op::AllocArray { shape: Some(shape) }, Ty::Any, loc);
+            let fid = fx.func_id;
+            fx.backend
+                .record_lit_occurrence(fid, iid, LitOpKind::AllocArray, orig_idx);
+            let v = res.expect("AllocArray produces a result");
             fx.write_reg(rd, block, v)?;
         }
         LdaType(type_id) => {

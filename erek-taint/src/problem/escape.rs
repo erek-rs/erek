@@ -694,24 +694,12 @@ impl<'m> TaintProblem<'m> {
                     });
                 }
                 Op::AllocObject { shape } => {
-                    let mut cstack = vec![*shape];
-                    let mut cseen = Vec::new();
-                    while let Some(cid) = cstack.pop() {
-                        if cseen.contains(&cid) || cseen.len() >= 32 {
-                            continue;
-                        }
-                        cseen.push(cid);
-                        match self.module.consts.get(cid) {
-                            Some(ConstView::LiteralBufferRef(inner)) => cstack.push(inner),
-                            Some(ConstView::ObjectLiteral(entries))
-                                if entries.iter().any(|e| {
-                                    self.module.consts.get(e.key) == Some(ConstView::String(tj_sym))
-                                }) =>
-                            {
-                                tj_sites.insert(iid);
-                            }
-                            _ => {}
-                        }
+                    if let Some(ConstView::ObjectLiteral(entries)) = self.module.consts.get(*shape)
+                        && entries.iter().any(|e| {
+                            self.module.consts.get(e.key) == Some(ConstView::String(tj_sym))
+                        })
+                    {
+                        tj_sites.insert(iid);
                     }
                 }
                 Op::StoreProp { object, name, .. }

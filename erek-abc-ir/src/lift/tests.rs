@@ -27,6 +27,7 @@ use erek_ir::modules_structurally_eq;
 
 use super::{
     LiftError, LiftOptions, Lifter, lift_file, lift_file_forced_parallel, lift_file_with_options,
+    lift_lossless, lift_lossless_forced_parallel,
 };
 
 #[test]
@@ -2212,20 +2213,26 @@ fn const_pool_overflow_preserves_typed_source_and_escapes_annotation_lit_array_f
         fn backend_resolve_lit_array(
             &mut self,
             _table_idx: u32,
-            _wrap: super::resolve::LitWrap,
         ) -> Result<erek_ir::ConstId, LiftError> {
             Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
         }
         fn backend_try_lit_array_or_null(
             &mut self,
             table_idx: u32,
-            _wrap: super::resolve::LitWrap,
         ) -> Result<erek_ir::ConstId, LiftError> {
             if table_idx == 777 {
                 Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
             } else {
                 Ok(self.inner.const_scalar(erek_ir::Const::Null))
             }
+        }
+        fn backend_record_lit_occurrence(
+            &mut self,
+            _func_id: erek_ir::FuncId,
+            _inst_id: erek_ir::InstId,
+            _op_kind: crate::fidelity::LitOpKind,
+            _orig_idx: erek_abc::LiteralArrayIdx,
+        ) {
         }
         fn backend_this_param_index(&self, fd: &erek_ir::FunctionData) -> Option<usize> {
             self.inner.backend_this_param_index(fd)
@@ -2384,6 +2391,7 @@ fn worker_local_const_id_boundary_and_deferred_overflow_precedence() {
         class_module_slots: &lf.class_module_slots,
         standalone_module_slots: &lf.standalone_module_slots,
         scope_name_fields: &lf.scope_name_fields,
+        record_fidelity: false,
         lit_valid_cache: Vec::new(),
         min_err_idx: AtomicUsize::new(usize::MAX),
     };
@@ -2473,4 +2481,142 @@ fn worker_local_const_id_boundary_and_deferred_overflow_precedence() {
         lf.check_const_overflow(Ok(())),
         Err(LiftError::ConstPoolOverflow(ConstPoolOverflow))
     ));
+}
+
+#[test]
+fn lift_lossless_forced_parallel_matches_sequential_module_and_fidelity_bit_for_bit() {
+    use erek_abc::isa::StaticBytecode as S;
+    use erek_abc::static_builder::{StaticAbcBuilder, StaticType, StaticTypedArray};
+
+    // 1. Dynamic fixture with unreferenced literal array carrying an uninterned MUTF-8 string
+    //    plus duplicate wire-tagged literal arrays across multiple small methods.
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let cls = b.add_global_class();
+    let proto = b.create_proto(Type::Tagged, &[]);
+    let placeholder = EntityId(0);
+    let EncodedCode {
+        code: insns,
+        inst_offsets: offs,
+    } = encode_bytecodes(&[
+        Bytecode::Createarraywithbuffer(Imm(0), placeholder),
+        Bytecode::Createarraywithbuffer(Imm(1), placeholder),
+        Bytecode::Return,
+    ])
+    .unwrap();
+
+    let la0 = b.add_literal_array("la0");
+    b.literal_array_add_integer(la0, 42);
+    let la1 = b.add_literal_array("la1");
+    b.literal_array_add_integer(la1, 77);
+
+    for mi in 0_u32..4 {
+        let m = b.class_add_method(
+            cls,
+            &format!("fn_{mi}"),
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+            &insns,
+            0,
+            0,
+        );
+        b.relocate_code_id(
+            m,
+            offs[0],
+            0,
+            erek_abc::builder::CodeEntity::LiteralArray(la0),
+        )
+        .unwrap();
+        b.relocate_code_id(
+            m,
+            offs[1],
+            0,
+            erek_abc::builder::CodeEntity::LiteralArray(la1),
+        )
+        .unwrap();
+    }
+    let mut dyn_file = decode(&b.finalize().unwrap()).unwrap();
+    // Append an unreferenced literal array carrying a wire-only string with lone surrogate
+    // MUTF-8 bytes so `WireText::RawMutf8` is exercised without perturbing `Module::sym`!
+    let unref_sid = dyn_file
+        .strings
+        .intern_mutf8(&[b'u', b'n', b'r', b'e', b'f', 0xED, 0xA0, 0x80]);
+    dyn_file.literal_arrays.push(LiteralArray {
+        source_offset: Some(0xDEAD),
+        values: vec![
+            LiteralValue::EtsImplements(unref_sid),
+            LiteralValue::Integer8(42),
+            LiteralValue::NullValue(0x7F),
+            LiteralValue::Accessor(0x03),
+        ],
+    });
+
+    let seq_opts = LiftOptions {
+        retain_tail_capacity: false,
+        parallel: false,
+    };
+    let plain_dyn = lift_file_with_options(&dyn_file, &seq_opts).expect("plain dynamic lift");
+    let seq_dyn = lift_lossless(&dyn_file, &seq_opts).expect("sequential dynamic lift_lossless");
+    let par_dyn = lift_lossless_forced_parallel(&dyn_file, false)
+        .expect("forced-parallel dynamic lift_lossless");
+
+    assert_eq!(modules_structurally_eq(&plain_dyn, &seq_dyn.module), Ok(()));
+    assert_eq!(plain_dyn.sym.len(), seq_dyn.module.sym.len());
+    assert_eq!(plain_dyn.consts.len(), seq_dyn.module.consts.len());
+    assert_eq!(
+        modules_structurally_eq(&seq_dyn.module, &par_dyn.module),
+        Ok(())
+    );
+    assert_eq!(seq_dyn.fidelity, par_dyn.fidelity);
+
+    // 2. Static `0.1.0.7` fixture with small methods exercised through `lift_lossless_forced_parallel`.
+    let mut sb = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let glob = sb.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let i32_arr = sb.add_region_only_external_class("[I");
+    let st_la0 = sb.add_typed_literal_array(StaticTypedArray::I32(vec![10, 20]));
+    let st_la1 = sb.add_typed_literal_array(StaticTypedArray::I32(vec![30, 40]));
+    let p_arr = sb.add_proto(StaticType::Reference(i32_arr), &[]);
+    for mi in 0_u32..4 {
+        let m = sb.add_method(
+            glob,
+            &format!("st_fn_{mi}"),
+            p_arr,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        let la = if mi.is_multiple_of(2) { st_la0 } else { st_la1 };
+        sb.method_set_body(
+            m,
+            1,
+            0,
+            &[
+                S::LdaConst(Reg(0), la.entity_id()),
+                S::LdaObj(Reg(0)),
+                S::ReturnObj,
+            ],
+        )
+        .unwrap();
+    }
+    let mut st_file = decode(&sb.finalize().unwrap()).unwrap();
+    let st_unref_sid = st_file.strings.get_or_intern("Lcom/example/UnrefIface;");
+    st_file.literal_arrays.push(LiteralArray {
+        source_offset: Some(0xBEEF),
+        values: vec![
+            LiteralValue::EtsImplements(st_unref_sid),
+            LiteralValue::AsyncMethod(MethodIdx(0)),
+        ],
+    });
+
+    let plain_st = lift_file_with_options(&st_file, &seq_opts).expect("plain static lift");
+    let seq_st = lift_lossless(&st_file, &seq_opts).expect("sequential static lift_lossless");
+    let par_st = lift_lossless_forced_parallel(&st_file, false)
+        .expect("forced-parallel static lift_lossless");
+
+    assert_eq!(modules_structurally_eq(&plain_st, &seq_st.module), Ok(()));
+    assert_eq!(plain_st.sym.len(), seq_st.module.sym.len());
+    assert_eq!(plain_st.consts.len(), seq_st.module.consts.len());
+    assert_eq!(
+        modules_structurally_eq(&seq_st.module, &par_st.module),
+        Ok(())
+    );
+    assert_eq!(seq_st.fidelity, par_st.fidelity);
 }

@@ -35,7 +35,7 @@
 //! - **Nullish & coercion semantics**: loose `Eq`/`NotEq` never mis-coerces
 //!   `null` or `undefined` through `ToNumber` (`N38(iii)` / `N41`), arithmetic
 //!   coerces `undefined -> NaN` and `null -> +0.0`, `ToBoolean` handles all
-//!   primitive scalar constants (`Bool`, `Int8`, `Int32`, `Int64`, `UInt64`,
+//!   primitive scalar constants (`Bool`, `Int32`, `Int64`, `UInt64`,
 //!   `Float32`, `Number`, `String`, `BigInt`, `Null`, `Undefined`) plus
 //!   allocation shapes, and instructions carrying [`erek_ir::Ty::Static`] skip
 //!   dynamic JS `f64` folding (`R3-A11`), routing orthogonal

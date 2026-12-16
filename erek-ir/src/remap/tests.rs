@@ -25,6 +25,18 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
     c_str.for_each_sym_mut(|s| *s = Sym::new(s.raw() + 10));
     assert_eq!(c_str, Const::String(Sym::new(12)));
 
+    let mut c_big = Const::BigInt(Sym::new(4));
+    c_big.for_each_sym_mut(|s| *s = Sym::new(s.raw() + 20));
+    assert_eq!(c_big, Const::BigInt(Sym::new(24)));
+
+    let mut c_acc = Const::AccessorPlaceholder;
+    c_acc.for_each_sym(|_| panic!("AccessorPlaceholder has zero Syms"));
+    c_acc.for_each_const_id(|_| panic!("AccessorPlaceholder has zero ConstIds"));
+    c_acc.for_each_func_id(|_| panic!("AccessorPlaceholder has zero FuncIds"));
+    c_acc.for_each_sym_mut(|_| panic!("AccessorPlaceholder has zero Syms"));
+    c_acc.for_each_const_id_mut(|_| panic!("AccessorPlaceholder has zero ConstIds"));
+    c_acc.for_each_func_id_mut(|_| panic!("AccessorPlaceholder has zero FuncIds"));
+
     let mut c_obj = Const::ObjectLiteral(vec![
         ObjectEntry::new(ConstId::new(1), ConstId::new(3)),
         ObjectEntry::new(ConstId::new(2), ConstId::new(4)),

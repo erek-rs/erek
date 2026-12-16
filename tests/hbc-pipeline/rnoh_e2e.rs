@@ -188,13 +188,14 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
     let hbc_dec =
         HbcFile::decode(pkg_mods[layout.hbc_indices[0]].data.as_slice()).expect("dec hbc");
 
-    let mut abc_ir = erek_abc_ir::lift::lift_file(&abc_dec).expect("lift abc");
+    let mut abc_lifted = erek_abc_ir::lift_lossless(&abc_dec, &erek_abc_ir::LiftOptions::default())
+        .expect("lift abc");
     let mut hbc_ir = erek_hbc_ir::lift::lift_hbc(&hbc_dec).expect("lift hbc");
-    assert!(verify_module(&abc_ir).is_ok());
+    assert!(verify_module(&abc_lifted.module).is_ok());
     assert!(verify_module(&hbc_ir).is_ok());
 
     // Decompile both modules cleanly
-    let dec_abc = decompile_module(&abc_ir, &EmitOptions::default());
+    let dec_abc = decompile_module(&abc_lifted.module, &EmitOptions::default());
     let dec_hbc = decompile_module(&hbc_ir, &EmitOptions::default());
     assert_eq!(dec_abc.stats.functions_with_fallbacks, 0);
     assert_eq!(dec_hbc.stats.functions_with_fallbacks, 0);
@@ -203,7 +204,7 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
     // Cross-bridge link + RNOH taint
     let cfg = rnoh_preset();
     let (linked_ir, taint_rep, link_rep) = run_rnoh_taint(
-        vec![("ets/modules.abc".to_owned(), abc_ir.clone())],
+        vec![("ets/modules.abc".to_owned(), abc_lifted.module.clone())],
         vec![(
             "resources/rawfile/bundle.harmony.js".to_owned(),
             hbc_ir.clone(),
@@ -227,7 +228,7 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
 
     // Also verify standalone link_rnoh_modules + dual-pillar opt + rewrite
     let (linked_only, _) = link_rnoh_modules(
-        vec![("ets/modules.abc".to_owned(), abc_ir.clone())],
+        vec![("ets/modules.abc".to_owned(), abc_lifted.module.clone())],
         vec![(
             "resources/rawfile/bundle.harmony.js".to_owned(),
             hbc_ir.clone(),
@@ -235,14 +236,11 @@ fn l1_hybrid_rnoh_hap_full_pipeline_taint_decompile_and_dual_rewrite() {
     );
     assert!(verify_module(&linked_only).is_ok());
 
-    erek_opt::optimize_module(&mut abc_ir);
+    erek_opt::optimize_module(&mut abc_lifted.module);
     erek_opt::optimize_module(&mut hbc_ir);
-    let rw_abc_file = erek_abc_ir::lower::rewrite_file(
-        &abc_ir,
-        &abc_dec,
-        erek_abc_ir::lower::LowerOptions::default(),
-    )
-    .expect("rewrite abc");
+    let rw_abc_file =
+        erek_abc_ir::rewrite_lossless(&abc_lifted, &abc_dec, erek_abc_ir::LowerOptions::default())
+            .expect("rewrite abc");
     let rw_abc_bytes = erek_abc::encode(&rw_abc_file).expect("encode rewritten abc");
     assert!(erek_abc::decode(&rw_abc_bytes).is_ok());
 

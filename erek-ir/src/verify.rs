@@ -302,7 +302,7 @@ pub enum VerifyErrorKind {
     /// A symbol reference outside `module.sym`.
     #[error("symbol {0} is outside the symbol table")]
     SymOutOfRange(Sym),
-    /// A cycle in `ConstPool` literal references (`ArrayLiteral` / `ObjectLiteral`).
+    /// A cycle in `ConstPool` literal references (`ArrayLiteral`, `TypedArrayLiteral`, or `ObjectLiteral`).
     #[error("constant {0} participates in a literal-shape cycle")]
     ConstCycle(ConstId),
     /// A bodyless declaration (`EXTERNAL`, `ABSTRACT`, or `NATIVE`) carries body blocks (`T6`).
@@ -2228,23 +2228,9 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                     .errors
                     .push(module_err(VerifyErrorKind::FuncOutOfRange(func)));
             }
-            ConstView::String(s) | ConstView::BigInt(s) | ConstView::EtsImplements(s) => {
+            ConstView::String(s) | ConstView::BigInt(s) => {
                 check_sym(s, None, &mut report.errors);
             }
-            ConstView::LiteralBufferRef(child) => match module.consts.get(child) {
-                None => report
-                    .errors
-                    .push(module_err(VerifyErrorKind::ConstOutOfRange(child))),
-                Some(inner) if !is_literal_shape_const(inner) => {
-                    report
-                        .errors
-                        .push(module_err(VerifyErrorKind::InvalidConstShape {
-                            const_id: cid,
-                            detail: "LiteralBufferRef target must be a literal-shape constant",
-                        }));
-                }
-                Some(_) => {}
-            },
             ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. } => {
                 for &child in items {
                     if module.consts.get(child).is_none() {
@@ -2285,7 +2271,6 @@ pub fn verify_module(module: &Module) -> VerifyReport {
         while let Some((ci, child_pos)) = dfs_stack.last_mut() {
             let cur = *ci;
             let next_child = match module.consts.get(ConstId::new(cur as u32)) {
-                Some(ConstView::LiteralBufferRef(child)) => (*child_pos == 0).then_some(child),
                 Some(
                     ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. },
                 ) => items.get(*child_pos).copied(),

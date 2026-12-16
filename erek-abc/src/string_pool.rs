@@ -233,7 +233,8 @@ pub(crate) struct StaticContainerMeta {
     pub(crate) region_only_classes: Vec<StringId>,
     /// Sorted, deduplicated snapshot of external class `StringId`s whose
     /// `header.class_idx` vs. `RegionHeader`-only visibility was explicitly
-    /// observed (`decode`) or configured (`File::set_static_region_only_classes`).
+    /// observed (`decode`) or configured (`File::set_static_region_only_classes`
+    /// / `File::set_static_known_external_classes`).
     pub(crate) known_external_classes: Option<Vec<StringId>>,
 }
 
@@ -282,6 +283,13 @@ impl StringPool {
             .static_container_meta
             .get_or_insert_with(|| Arc::new(StaticContainerMeta::default()));
         Arc::make_mut(arc)
+    }
+
+    #[inline]
+    pub(crate) fn static_container_meta_mut_if_present(
+        &mut self,
+    ) -> Option<&mut StaticContainerMeta> {
+        self.static_container_meta.as_mut().map(Arc::make_mut)
     }
 
     pub(crate) fn set_static_container_meta(&mut self, meta: StaticContainerMeta) {

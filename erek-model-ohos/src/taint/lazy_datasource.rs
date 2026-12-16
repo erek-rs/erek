@@ -143,10 +143,6 @@ pub(super) fn resolve_lazy_datasource_get_data(
                                 }
                                 prev_is_gd = false;
                             }
-                            Some(ConstView::LiteralBufferRef(inner)) => {
-                                prev_is_gd = false;
-                                stack.push(inner);
-                            }
                             Some(ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_)) => {
                                 prev_is_gd = false;
                                 stack.push(ic);
@@ -169,7 +165,6 @@ pub(super) fn resolve_lazy_datasource_get_data(
                         stack.push(entry.value);
                     }
                 }
-                Some(ConstView::LiteralBufferRef(inner)) => stack.push(inner),
                 _ => {}
             }
         }

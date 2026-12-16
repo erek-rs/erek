@@ -1649,20 +1649,34 @@ impl File {
         self.strings.static_container_meta_mut().export_metadata = metadata;
     }
 
+    /// Sorted slice of external class descriptor [`StringId`]s recorded as
+    /// `RegionHeader`-only (omitted from top-level `header.class_idx`), or
+    /// `&[]` when none is present.
+    #[inline]
+    #[must_use]
+    pub fn static_region_only_classes(&self) -> &[StringId] {
+        self.strings
+            .static_container_meta()
+            .map_or(&[], |m| m.region_only_classes.as_slice())
+    }
+
     /// Whether `class_descriptor` was recorded as a `RegionHeader`-only
     /// external class (omitted from top-level `header.class_idx`).
     #[inline]
     #[must_use]
     pub fn is_static_region_only_class(&self, class_descriptor: StringId) -> bool {
-        self.strings.static_container_meta().is_some_and(|m| {
-            m.region_only_classes
-                .binary_search(&class_descriptor)
-                .is_ok()
-        })
+        self.static_region_only_classes()
+            .binary_search(&class_descriptor)
+            .is_ok()
     }
 
     /// Set the external class descriptors that should be emitted only in
     /// `RegionHeader::class_idx` (and omitted from top-level `header.class_idx`).
+    ///
+    /// Also snapshots all external classes currently present in [`Self::classes`]
+    /// (together with `classes`) into [`Self::static_known_external_classes`];
+    /// use [`Self::set_static_known_external_classes`] to override or clear
+    /// that snapshot independently.
     pub fn set_static_region_only_classes(&mut self, mut classes: Vec<StringId>) {
         classes.sort_unstable();
         classes.dedup();
@@ -1679,10 +1693,50 @@ impl File {
         meta.known_external_classes = Some(known);
     }
 
-    pub(crate) fn is_known_static_external_class(&self, class_descriptor: StringId) -> bool {
+    /// Explicit sorted slice of external class descriptor [`StringId`]s whose
+    /// `header.class_idx` vs. `RegionHeader`-only visibility is known on this
+    /// static `.abc` file, or `None` when not explicitly populated.
+    ///
+    /// During static [`crate::encode`], external classes present in this slice
+    /// and absent from [`Self::static_region_only_classes`] are emitted in
+    /// top-level `header.class_idx`, whereas external classes absent from both
+    /// slices fall back to descriptor-prefix heuristics (`[` / `{` / `L{`
+    /// default to `RegionHeader`-only).
+    #[inline]
+    #[must_use]
+    pub fn static_known_external_classes(&self) -> Option<&[StringId]> {
         self.strings
             .static_container_meta()
-            .and_then(|m| m.known_external_classes.as_ref())
+            .and_then(|m| m.known_external_classes.as_deref())
+    }
+
+    /// Set or clear the explicit sorted list of external class descriptor
+    /// [`StringId`]s whose `header.class_idx` vs. `RegionHeader`-only
+    /// visibility is known on this static `.abc` file.
+    ///
+    /// Passing `Some(list)` sorts and deduplicates `list` before storing it.
+    /// Passing `None` clears the explicit known-external-class list if static
+    /// container metadata is already present, without allocating metadata when
+    /// none exists yet.
+    pub fn set_static_known_external_classes(&mut self, classes: Option<Vec<StringId>>) {
+        match classes {
+            Some(mut list) => {
+                list.sort_unstable();
+                list.dedup();
+                self.strings
+                    .static_container_meta_mut()
+                    .known_external_classes = Some(list);
+            }
+            None => {
+                if let Some(meta) = self.strings.static_container_meta_mut_if_present() {
+                    meta.known_external_classes = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_known_static_external_class(&self, class_descriptor: StringId) -> bool {
+        self.static_known_external_classes()
             .is_some_and(|known| known.binary_search(&class_descriptor).is_ok())
     }
 }
@@ -1690,5 +1744,138 @@ impl File {
 impl HasAccessFlags for Method {
     fn access_flags(&self) -> AccessFlags {
         self.access_flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::static_builder::{StaticAbcBuilder, StaticType};
+    use crate::{decode, encode};
+
+    fn mk_external_class(descriptor: StringId) -> Class {
+        Class {
+            descriptor,
+            name: descriptor,
+            access_flags: AccessFlags::empty(),
+            source_lang: SourceLang::ArkTs,
+            source_file: None,
+            is_external: true,
+            super_class: None,
+            interfaces: Vec::new(),
+            methods: Vec::new(),
+            fields: Vec::new(),
+            annotations: Annotations::default(),
+        }
+    }
+
+    #[test]
+    fn static_external_class_metadata_accessors_and_override() {
+        let mut fresh = File {
+            version: Version::new(0, 1, 0, 7),
+            checksum: 0,
+            size: 0,
+            file_type: FileType::Static,
+            strings: StringPool::new(),
+            classes: BTreeMap::new(),
+            literal_arrays: Vec::new(),
+            literal_array_header_offsets: Vec::new(),
+        };
+
+        // Fresh file carries no allocated static metadata.
+        assert!(fresh.strings.static_container_meta().is_none());
+        assert_eq!(fresh.static_region_only_classes(), &[]);
+        assert_eq!(fresh.static_known_external_classes(), None);
+
+        // Clearing `known_external_classes` on a fresh file must not allocate metadata.
+        fresh.set_static_known_external_classes(None);
+        assert!(fresh.strings.static_container_meta().is_none());
+        assert_eq!(fresh.static_region_only_classes(), &[]);
+        assert_eq!(fresh.static_known_external_classes(), None);
+
+        // Build and decode a static `.abc` with one header-visible and one region-only
+        // external class, then insert an additional `[I` external class into `file.classes`.
+        let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+        let c_ets = b.add_class("Lapp/ETSGLOBAL;", AccessFlags::PUBLIC);
+        let c_hdr = b.add_external_class("Lext/HeaderVisible;");
+        let c_reg_a = b.add_region_only_external_class("Lext/RegionA;");
+        let c_reg_b = b.add_region_only_external_class("Lext/RegionB;");
+        let proto = b.add_proto(
+            StaticType::Void,
+            &[
+                StaticType::Reference(c_hdr),
+                StaticType::Reference(c_reg_a),
+                StaticType::Reference(c_reg_b),
+            ],
+        );
+        let m = b.add_method(
+            c_ets,
+            "run",
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        b.method_set_body(m, 0, 3, &[StaticBytecode::ReturnVoid])
+            .expect("set body");
+
+        let mut file = decode(&b.finalize().expect("finalize")).expect("decode");
+        let hdr_sid = file.strings.get("Lext/HeaderVisible;").expect("hdr");
+        let reg_a_sid = file.strings.get("Lext/RegionA;").expect("reg_a");
+        let reg_b_sid = file.strings.get("Lext/RegionB;").expect("reg_b");
+
+        let mut orig_region = vec![reg_a_sid, reg_b_sid];
+        orig_region.sort_unstable();
+        let mut orig_known = vec![hdr_sid, reg_a_sid, reg_b_sid];
+        orig_known.sort_unstable();
+
+        assert_eq!(file.static_region_only_classes(), orig_region.as_slice());
+        assert_eq!(
+            file.static_known_external_classes(),
+            Some(orig_known.as_slice())
+        );
+
+        // Insert a new external array class `[I` and call `set_static_region_only_classes`,
+        // which snapshots all current `is_external` classes (including `[I`) as known.
+        let arr_sid = file.strings.get_or_intern("[I");
+        file.classes.insert(arr_sid, mk_external_class(arr_sid));
+        let app_sid = file.strings.get("Lapp/ETSGLOBAL;").expect("app");
+        let run_method = &mut file.classes.get_mut(&app_sid).expect("app cls").methods[0];
+        run_method.arg_types.push(Type::Reference(arr_sid));
+        run_method.body.as_mut().expect("body").num_args = 4;
+
+        file.set_static_region_only_classes(vec![reg_b_sid, reg_a_sid, reg_b_sid]);
+        assert_eq!(file.static_region_only_classes(), orig_region.as_slice());
+        let mut expanded_known = vec![hdr_sid, reg_a_sid, reg_b_sid, arr_sid];
+        expanded_known.sort_unstable();
+        assert_eq!(
+            file.static_known_external_classes(),
+            Some(expanded_known.as_slice())
+        );
+
+        // Override `known_external_classes` independently (with unsorted/duplicate input)
+        // so `[I` is treated as newly added rather than header-visible on encode.
+        file.set_static_known_external_classes(Some(vec![reg_b_sid, hdr_sid, reg_a_sid, hdr_sid]));
+        assert_eq!(file.static_region_only_classes(), orig_region.as_slice());
+        assert_eq!(
+            file.static_known_external_classes(),
+            Some(orig_known.as_slice())
+        );
+        assert!(file.is_known_static_external_class(hdr_sid));
+        assert!(!file.is_known_static_external_class(arr_sid));
+
+        let roundtrip = decode(&encode(&file).expect("encode")).expect("decode roundtrip");
+        assert!(!roundtrip.is_static_region_only_class(
+            roundtrip.strings.get("Lext/HeaderVisible;").expect("hdr")
+        ));
+        assert!(
+            roundtrip
+                .is_static_region_only_class(roundtrip.strings.get("Lext/RegionA;").expect("regA"))
+        );
+        assert!(roundtrip.is_static_region_only_class(roundtrip.strings.get("[I").expect("arr")));
+
+        // Clearing `known_external_classes` when metadata is present retains `region_only_classes`.
+        file.set_static_known_external_classes(None);
+        assert!(file.strings.static_container_meta().is_some());
+        assert_eq!(file.static_known_external_classes(), None);
+        assert_eq!(file.static_region_only_classes(), orig_region.as_slice());
     }
 }

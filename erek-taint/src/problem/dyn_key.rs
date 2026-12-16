@@ -48,8 +48,7 @@ fn is_num_const_id(module: &Module, cid: ConstId) -> bool {
     matches!(
         module.consts.get(cid),
         Some(
-            ConstView::Int8(_)
-                | ConstView::Int32(_)
+            ConstView::Int32(_)
                 | ConstView::Float32(_)
                 | ConstView::Number(_)
                 | ConstView::Int64(_)
@@ -124,9 +123,6 @@ fn record_const_accessors(module: &Module, root_cid: ConstId, out: &mut HashSet<
                         stack.push(vc);
                     }
                 }
-            }
-            Some(ConstView::LiteralBufferRef(inner)) if !seen.contains(inner.raw()) => {
-                stack.push(inner);
             }
             _ => {}
         }
@@ -658,67 +654,56 @@ impl<'m> TaintProblem<'m> {
                                 *shape,
                                 &mut getter_or_dyn_accessor_props,
                             );
-                            let mut lstack = vec![*shape];
-                            let mut lseen = erek_ir::collections::HybridBitSet::new();
-                            while let Some(lcid) = lstack.pop() {
-                                if !lseen.insert(lcid.raw()) {
-                                    continue;
-                                }
-                                match module.consts.get(lcid) {
-                                    Some(ConstView::ObjectLiteral(entries)) => {
-                                        for &ObjectEntry { key: kc, value: vc } in entries {
-                                            if let Some(ConstView::String(s)) =
-                                                module.consts.get(kc)
-                                                && !matches!(
-                                                    module.consts.get(vc),
-                                                    Some(ConstView::MethodRef {
-                                                        kind: LitMethodKind::Getter
-                                                            | LitMethodKind::Setter,
-                                                        ..
-                                                    })
-                                                )
-                                            {
-                                                if is_num_const_id(module, vc) {
-                                                    numeric_lit_inited_site_props.insert((iid, s));
-                                                } else {
-                                                    non_numeric_site_props.insert((iid, s));
-                                                }
+                            match module.consts.get(*shape) {
+                                Some(ConstView::ObjectLiteral(entries)) => {
+                                    for &ObjectEntry { key: kc, value: vc } in entries {
+                                        if let Some(ConstView::String(s)) = module.consts.get(kc)
+                                            && !matches!(
+                                                module.consts.get(vc),
+                                                Some(ConstView::MethodRef {
+                                                    kind: LitMethodKind::Getter
+                                                        | LitMethodKind::Setter,
+                                                    ..
+                                                })
+                                            )
+                                        {
+                                            if is_num_const_id(module, vc) {
+                                                numeric_lit_inited_site_props.insert((iid, s));
+                                            } else {
+                                                non_numeric_site_props.insert((iid, s));
                                             }
                                         }
                                     }
-                                    Some(ConstView::ArrayLiteral(items)) => {
-                                        let mut pending_prop: Option<Sym> = None;
-                                        for &ic in items {
-                                            match module.consts.get(ic) {
-                                                Some(ConstView::String(s))
-                                                    if pending_prop.is_none() =>
-                                                {
-                                                    pending_prop = Some(s);
-                                                }
-                                                Some(ConstView::MethodRef {
-                                                    kind:
-                                                        LitMethodKind::Getter | LitMethodKind::Setter,
-                                                    ..
-                                                }) => {
-                                                    pending_prop = None;
-                                                }
-                                                _ => {
-                                                    if let Some(ps) = pending_prop.take() {
-                                                        if is_num_const_id(module, ic) {
-                                                            numeric_lit_inited_site_props
-                                                                .insert((iid, ps));
-                                                        } else {
-                                                            non_numeric_site_props
-                                                                .insert((iid, ps));
-                                                        }
+                                }
+                                Some(ConstView::ArrayLiteral(items)) => {
+                                    let mut pending_prop: Option<Sym> = None;
+                                    for &ic in items {
+                                        match module.consts.get(ic) {
+                                            Some(ConstView::String(s))
+                                                if pending_prop.is_none() =>
+                                            {
+                                                pending_prop = Some(s);
+                                            }
+                                            Some(ConstView::MethodRef {
+                                                kind: LitMethodKind::Getter | LitMethodKind::Setter,
+                                                ..
+                                            }) => {
+                                                pending_prop = None;
+                                            }
+                                            _ => {
+                                                if let Some(ps) = pending_prop.take() {
+                                                    if is_num_const_id(module, ic) {
+                                                        numeric_lit_inited_site_props
+                                                            .insert((iid, ps));
+                                                    } else {
+                                                        non_numeric_site_props.insert((iid, ps));
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    Some(ConstView::LiteralBufferRef(inner)) => lstack.push(inner),
-                                    _ => {}
                                 }
+                                _ => {}
                             }
                         }
                         Op::Call { args, .. } => {
@@ -1446,8 +1431,7 @@ impl<'m> TaintProblem<'m> {
             matches!(
                 module.consts.get(cid),
                 Some(
-                    ConstView::Int8(_)
-                        | ConstView::Int32(_)
+                    ConstView::Int32(_)
                         | ConstView::Float32(_)
                         | ConstView::Number(_)
                         | ConstView::Int64(_)
@@ -2095,7 +2079,7 @@ mod tests {
     use super::record_const_accessors;
 
     #[test]
-    fn record_const_accessors_traverses_past_64_nodes_and_nested_literal_buffer_refs() {
+    fn record_const_accessors_traverses_past_64_nodes_and_deep_nested_composites() {
         let mut module = Module::new();
         let global_sym = module.sym.intern("L_GLOBAL;");
         let mut global_cls = ClassData::new(global_sym, global_sym);
@@ -2126,10 +2110,13 @@ mod tests {
         let acc_arr_sym = module.sym.intern("lateArrGetter");
         let acc_obj_sym = module.sym.intern("lateObjSetter");
         let normal_sym = module.sym.intern("plainMethod");
+        let placeholder_sym = module.sym.intern("placeholderSlot");
 
         let c_acc_arr_key = module.consts.intern(Const::String(acc_arr_sym));
         let c_acc_obj_key = module.consts.intern(Const::String(acc_obj_sym));
         let c_normal_key = module.consts.intern(Const::String(normal_sym));
+        let c_placeholder_key = module.consts.intern(Const::String(placeholder_sym));
+        let c_acc_placeholder = module.consts.intern(Const::AccessorPlaceholder);
 
         let c_getter = module.consts.intern(Const::method_ref_with_kind(
             getter_fid,
@@ -2141,19 +2128,34 @@ mod tests {
         ));
         let c_plain_method = module.consts.intern(Const::method_ref(method_fid));
 
-        // Nested `ArrayLiteral` behind a `LiteralBufferRef` placed inside an `ArrayLiteral`:
-        let inner_arr =
-            module
-                .consts
-                .push_array(vec![c_normal_key, c_plain_method, c_acc_arr_key, c_getter]);
-        let buf_ref_in_arr = module.consts.push(Const::LiteralBufferRef(inner_arr));
+        // Nested `ArrayLiteral` inside a 40-hop `ArrayLiteral` chain:
+        let inner_arr = module.consts.push_array(vec![
+            c_placeholder_key,
+            c_acc_placeholder,
+            c_normal_key,
+            c_plain_method,
+            c_acc_arr_key,
+            c_getter,
+        ]);
+        let mut nested_in_arr = inner_arr;
+        for _ in 0..40 {
+            nested_in_arr = module.consts.push_array(vec![nested_in_arr]);
+        }
 
-        // Nested `ObjectLiteral` behind a `LiteralBufferRef` placed at index 80 of an
+        // Nested `ObjectLiteral` inside a 40-hop `ObjectLiteral` chain placed past index 80 of an
         // outer `ObjectLiteral` (past the old `seen.len() >= 64` truncation cap):
-        let inner_obj = module
-            .consts
-            .push_object([ObjectEntry::new(c_acc_obj_key, c_setter)]);
-        let buf_ref_in_obj = module.consts.push(Const::LiteralBufferRef(inner_obj));
+        let inner_obj = module.consts.push_object([
+            ObjectEntry::new(c_placeholder_key, c_acc_placeholder),
+            ObjectEntry::new(c_acc_obj_key, c_setter),
+        ]);
+        let wrap_sym = module.sym.intern("innerWrap");
+        let k_wrap_cid = module.consts.intern(Const::String(wrap_sym));
+        let mut nested_in_obj = inner_obj;
+        for _ in 0..40 {
+            nested_in_obj = module
+                .consts
+                .push_object([ObjectEntry::new(k_wrap_cid, nested_in_obj)]);
+        }
 
         let mut entries: Vec<ObjectEntry> = Vec::with_capacity(82);
         for i in 0..80u32 {
@@ -2165,10 +2167,10 @@ mod tests {
         let k_arr_child = module.sym.intern("nestedArr");
         let k_obj_child = module.sym.intern("nestedObj");
         let k_arr_cid = module.consts.intern(Const::String(k_arr_child));
-        let v_arr_cid = module.consts.push_array(vec![buf_ref_in_arr]);
+        let v_arr_cid = module.consts.push_array(vec![nested_in_arr]);
         entries.push(ObjectEntry::new(k_arr_cid, v_arr_cid));
         let k_obj_cid = module.consts.intern(Const::String(k_obj_child));
-        entries.push(ObjectEntry::new(k_obj_cid, buf_ref_in_obj));
+        entries.push(ObjectEntry::new(k_obj_cid, nested_in_obj));
 
         let root = module.consts.push_object(entries);
 
@@ -2182,16 +2184,42 @@ mod tests {
         record_const_accessors(&module, root, &mut out);
         assert!(
             out.contains(&acc_arr_sym),
-            "must discover getter behind LiteralBufferRef inside ArrayLiteral"
+            "must discover getter behind 40-hop nested ArrayLiteral chain"
         );
         assert!(
             out.contains(&acc_obj_sym),
-            "must discover setter behind LiteralBufferRef past 80 ObjectLiteral properties"
+            "must discover setter behind 40-hop nested ObjectLiteral chain past 80 ObjectLiteral properties"
         );
         assert!(
-            !out.contains(&normal_sym),
-            "non-accessor LitMethodKind::Method must not be recorded as an accessor"
+            !out.contains(&normal_sym) && !out.contains(&placeholder_sym),
+            "non-accessor LitMethodKind::Method and AccessorPlaceholder must not be recorded as static accessors"
         );
+
+        // Deep 512-hop alternating `ArrayLiteral` / `ObjectLiteral` chain + malformed
+        // self-referential `ArrayLiteral` cycle under a `256 KiB` stack budget.
+        let mut deep_cid = root;
+        for _ in 0..512 {
+            let arr_cid = module.consts.push_array(vec![deep_cid]);
+            deep_cid = module
+                .consts
+                .push_object([ObjectEntry::new(k_wrap_cid, arr_cid)]);
+        }
+        let cyc_cid = erek_ir::ConstId::new(module.consts.len() as u32);
+        let _ = module.consts.push_array(vec![cyc_cid, deep_cid]);
+
+        let cyclic_out = std::thread::Builder::new()
+            .name("dyn-key-256k".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut acc = HashSet::new();
+                record_const_accessors(&module, cyc_cid, &mut acc);
+                acc
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("256 KiB thread must not overflow stack or loop on cycle");
+        assert!(cyclic_out.contains(&acc_arr_sym));
+        assert!(cyclic_out.contains(&acc_obj_sym));
     }
 
     #[test]
@@ -2276,14 +2304,13 @@ mod tests {
         let nested_obj = module
             .consts
             .push_object([ObjectEntry::new(k_nested_acc, v_nested_getter)]);
-        let nested_obj_ref = module.consts.push(Const::LiteralBufferRef(nested_obj));
+        let nested_obj_arr = module.consts.push_array(vec![nested_obj]);
 
-        let cls_obj_raw = module.consts.push_object([
+        let cls_members = module.consts.push_object([
             ObjectEntry::new(k_idx, v_raw_getter_tag),
             ObjectEntry::new(k_real_get, v_raw_method_tag),
-            ObjectEntry::new(k_data_bag, nested_obj_ref),
+            ObjectEntry::new(k_data_bag, nested_obj_arr),
         ]);
-        let cls_members = module.consts.push(Const::LiteralBufferRef(cls_obj_raw));
 
         let c_zero = module.consts.intern(Const::Int32(0));
         let box_shape = module.consts.push_object([

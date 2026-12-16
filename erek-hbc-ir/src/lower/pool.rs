@@ -209,9 +209,8 @@ impl PoolInterner {
     pub fn try_const_to_sld_value(&mut self, module: &Module, cid: ConstId) -> Option<SldValue> {
         match module.consts.get(cid)? {
             ConstView::Undefined => Some(SldValue::Undefined),
-            ConstView::Null | ConstView::LitNull(_) => Some(SldValue::Null),
+            ConstView::Null => Some(SldValue::Null),
             ConstView::Bool(b) => Some(SldValue::Bool(b)),
-            ConstView::Int8(b) => Some(SldValue::Integer(i32::from(b))),
             ConstView::Int32(v) => Some(SldValue::Integer(v as i32)),
             ConstView::Float32(bits) => {
                 let f = f64::from(f32::from_bits(bits));
@@ -225,15 +224,12 @@ impl PoolInterner {
             ConstView::Hole
             | ConstView::Int64(_)
             | ConstView::UInt64(_)
-            | ConstView::Accessor(_)
+            | ConstView::AccessorPlaceholder
             | ConstView::MethodAffiliate(_)
-            | ConstView::BuiltinTypeIndex(_)
-            | ConstView::EtsImplements(_)
             | ConstView::BigInt(_)
             | ConstView::ArrayLiteral(_)
             | ConstView::TypedArrayLiteral { .. }
             | ConstView::ObjectLiteral(_)
-            | ConstView::LiteralBufferRef(_)
             | ConstView::MethodRef { .. } => None,
         }
     }

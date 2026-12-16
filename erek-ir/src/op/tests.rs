@@ -1589,7 +1589,7 @@ fn mk_test_module_with_funcs(kinds: &[FunctionKind]) -> (Module, Vec<FuncId>) {
 }
 
 #[test]
-fn class_member_projection_sendable_literal_buffer_ref_name_accessors_affiliates_and_layout() {
+fn class_member_projection_sendable_array_literal_name_accessors_affiliates_and_layout() {
     let (mut m, fids) = mk_test_module_with_funcs(&[
         FunctionKind::Function, // ctor
         FunctionKind::Function, // getter body (tag = Getter)
@@ -1632,11 +1632,10 @@ fn class_member_projection_sendable_literal_buffer_ref_name_accessors_affiliates
     //   3: ("loadAsync", Method(f_stat)) -> static (`pair_index = 3 >= nonStaticNum = 3`)
     let non_static_num = m.consts.intern(Const::Int32(3));
 
-    // Trailing sendable field-layout buffer ref (stripped ONLY when `is_sendable == true`):
+    // Trailing sendable field-layout array (stripped ONLY when `is_sendable == true`):
     let k_field = m.consts.intern(Const::String(s_field));
     let t_mask = m.consts.intern(Const::Int32(1));
     let field_layout_arr = m.consts.push_array([k_field, t_mask]);
-    let field_layout_ref = m.consts.intern(Const::LiteralBufferRef(field_layout_arr));
 
     let raw_arr = m.consts.push_array([
         k_name,
@@ -1651,16 +1650,13 @@ fn class_member_projection_sendable_literal_buffer_ref_name_accessors_affiliates
         m_stat,
         aff_2,
         non_static_num,
-        field_layout_ref,
+        field_layout_arr,
     ]);
-    // Wrap root twice in `LiteralBufferRef` to exercise iterative root unwrapping!
-    let wrap1 = m.consts.intern(Const::LiteralBufferRef(raw_arr));
-    let root_ref = m.consts.intern(Const::LiteralBufferRef(wrap1));
 
     let data = DefineClassData {
         ctor,
         heritage: None,
-        members: root_ref,
+        members: raw_arr,
         member_attrs: Vec::new(),
         count: 0,
     };
@@ -1738,7 +1734,7 @@ fn class_member_projection_sendable_literal_buffer_ref_name_accessors_affiliates
     );
     assert!(!methods[2].is_accessor());
 
-    // Also verify sendable suffix stripping when trailing element is a direct `ArrayLiteral`
+    // Also verify sendable suffix stripping with `nonStaticNum = 0`
     // AND verify `Op::DefineClass` (`is_sendable = false`) does NOT strip the trailing pair!
     let zero_count = m.consts.intern(Const::Int32(0));
     let raw_arr_direct_layout =
@@ -1999,9 +1995,8 @@ fn class_member_projection_numeric_counts_cycles_attr_precedence_and_partial_fal
     ));
     let m_oob = m.consts.intern(Const::method_ref(FuncId::new(9_999)));
 
-    // 1. Valid `nonStaticNum = 1` encodings: Int8(1), Int32(1), Int64(1), UInt64(1), Number(1.0).
+    // 1. Valid `nonStaticNum = 1` encodings: Int32(1), Int64(1), UInt64(1), Number(1.0).
     let valid_ones = [
-        m.consts.intern(Const::Int8(1)),
         m.consts.intern(Const::Int32(1)),
         m.consts.intern(Const::Int64(1)),
         m.consts.intern(Const::UInt64(1)),
@@ -2025,11 +2020,12 @@ fn class_member_projection_numeric_counts_cycles_attr_precedence_and_partial_fal
         );
     }
 
-    // 2. Invalid `nonStaticNum` tails: negative Int8/Int32/Int64, negative/fractional/NaN/Inf/OOB Number,
-    //    OOB Int32/UInt64, and non-numeric tail -> fallback `trailing_non_static = None` (all `false`).
+    // 2. Invalid `nonStaticNum` tails: negative Int32/Int64, OOB Int32(255)/Int32(3)/UInt64,
+    //    negative/fractional/NaN/Inf/OOB Number, and non-numeric/AccessorPlaceholder tails
+    //    -> fallback `trailing_non_static = None` (all `false`).
     let invalid_tails = [
-        m.consts.intern(Const::Int8((-1i8) as u8)),
         m.consts.intern(Const::Int32((-1i32) as u32)),
+        m.consts.intern(Const::Int32(255)), // 255u32 > pair_count (2)
         m.consts.intern(Const::Int64(-1)),
         m.consts.intern(Const::Int32(3)), // > pair_count (2)
         m.consts.intern(Const::UInt64(u64::MAX)),
@@ -2040,6 +2036,7 @@ fn class_member_projection_numeric_counts_cycles_attr_precedence_and_partial_fal
         m.consts.intern(Const::Number(f64::NEG_INFINITY.to_bits())),
         m.consts.intern(Const::Number(3.0f64.to_bits())), // > pair_count (2)
         m.consts.intern(Const::String(m.sym.intern("not_a_count"))),
+        m.consts.intern(Const::AccessorPlaceholder),
     ];
     for tail in invalid_tails {
         let arr = m.consts.push_array([k0, m0, k1, m1, tail]);
@@ -2090,32 +2087,14 @@ fn class_member_projection_numeric_counts_cycles_attr_precedence_and_partial_fal
     assert!(partial_methods[2].is_static);
     assert_eq!(partial_methods[2].kind, FunctionKind::Function);
 
-    // 4. Missing/scalar/TypedArrayLiteral roots and cyclic `LiteralBufferRef` chains yield 0 members.
+    // 4. Missing, scalar, AccessorPlaceholder, and TypedArrayLiteral roots yield 0 members.
+    let c_acc = m.consts.intern(Const::AccessorPlaceholder);
     let typed_arr = m.consts.push(Const::TypedArrayLiteral {
         tag: TypedArrayTag::I32,
         items: vec![c_one],
     });
-    // Build a 2-node `LiteralBufferRef` cycle (`cyc_a -> cyc_b -> cyc_a`) using a fresh pool:
-    let mut cyc_mod = Module::new();
-    // Placeholder at ConstId(0) won't work since ConstPool is append-only; ConstId(1) referenced forward!
-    let cyc_a = cyc_mod
-        .consts
-        .push(Const::LiteralBufferRef(ConstId::new(1)));
-    let cyc_b = cyc_mod.consts.push(Const::LiteralBufferRef(cyc_a));
-    assert_eq!(cyc_a, ConstId::new(0));
-    assert_eq!(cyc_b, ConstId::new(1));
-    let self_cyc = cyc_mod
-        .consts
-        .push(Const::LiteralBufferRef(ConstId::new(2)));
-    assert_eq!(self_cyc, ConstId::new(2));
 
-    for (target_mod, bad_root) in [
-        (&m, ConstId::new(99_999)),
-        (&m, c_one),
-        (&m, typed_arr),
-        (&cyc_mod, cyc_a),
-        (&cyc_mod, self_cyc),
-    ] {
+    for bad_root in [ConstId::new(99_999), c_one, c_acc, typed_arr] {
         let bad_data = DefineClassData {
             ctor,
             heritage: None,
@@ -2124,11 +2103,8 @@ fn class_member_projection_numeric_counts_cycles_attr_precedence_and_partial_fal
             count: 0,
         };
         let mut count = 0usize;
-        bad_data.for_each_member(target_mod, true, |_| count += 1);
-        assert_eq!(
-            count, 0,
-            "bad/cyclic root {bad_root:?} must yield 0 members"
-        );
+        bad_data.for_each_member(&m, true, |_| count += 1);
+        assert_eq!(count, 0, "bad root {bad_root:?} must yield 0 members");
     }
 }
 

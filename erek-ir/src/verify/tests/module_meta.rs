@@ -237,13 +237,16 @@ fn detached_inst_value_class_methods_bijection_debug_and_const_shapes_are_checke
         ..DebugData::default()
     });
 
-    // InvalidConstShape: LiteralBufferRef pointing to scalar + AllocObject pointing to scalar + LoadConst of ArrayLiteral.
+    // InvalidConstShape: AllocObject pointing to scalar / AccessorPlaceholder + LoadConst of ArrayLiteral / AccessorPlaceholder.
     let c_scalar = m2.consts.push(Const::Null);
-    let c_bad_bref = m2.consts.push(Const::LiteralBufferRef(c_scalar));
+    let c_acc_shape = m2.consts.push(Const::AccessorPlaceholder);
+    let c_acc_load = m2.consts.push(Const::AccessorPlaceholder);
     let c_arr = m2.consts.push_array(vec![c_scalar]);
     m2.block_mut(e2).unwrap().insts.clear();
     let _ = emit(&mut m2, e2, Op::AllocObject { shape: c_scalar });
+    let _ = emit(&mut m2, e2, Op::AllocObject { shape: c_acc_shape });
     let _ = emit(&mut m2, e2, Op::LoadConst(c_arr));
+    let _ = emit(&mut m2, e2, Op::LoadConst(c_acc_load));
     emit_void(&mut m2, e2, Op::Return { value: None });
 
     let r2 = verify_module(&m2);
@@ -301,8 +304,13 @@ fn detached_inst_value_class_methods_bijection_debug_and_const_shapes_are_checke
     }));
     expect_error(
         &r2,
-        |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_bad_bref),
-        "InvalidConstShape(LiteralBufferRef)",
+        |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_acc_shape),
+        "InvalidConstShape(AllocObject AccessorPlaceholder)",
+    );
+    expect_error(
+        &r2,
+        |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_acc_load),
+        "InvalidConstShape(LoadConst AccessorPlaceholder)",
     );
     expect_error(
         &r2,
@@ -314,6 +322,52 @@ fn detached_inst_value_class_methods_bijection_debug_and_const_shapes_are_checke
         |k| matches!(k, VerifyErrorKind::InvalidConstShape { const_id, .. } if *const_id == c_arr),
         "InvalidConstShape(LoadConst)",
     );
+}
+
+#[test]
+fn const_sym_bounds_and_composite_cycles_are_checked() {
+    use crate::consts::TypedArrayTag;
+
+    let (mut m, _f) = minimal_func_module();
+    let c_acc = m.consts.push(Const::AccessorPlaceholder);
+
+    // Out-of-range symbols on String and BigInt constants.
+    m.consts.push(Const::String(Sym::new(555)));
+    m.consts.push(Const::BigInt(Sym::new(556)));
+
+    // Self-referential ArrayLiteral, ObjectLiteral, and TypedArrayLiteral + 2-node cycle.
+    let self_arr = ConstId::new(m.consts.len() as u32);
+    m.consts.push_array([self_arr]);
+
+    let self_obj = ConstId::new(m.consts.len() as u32);
+    m.consts.push_object([ObjectEntry::new(c_acc, self_obj)]);
+
+    let self_tarr = ConstId::new(m.consts.len() as u32);
+    m.consts.push_typed_array(TypedArrayTag::I32, [self_tarr]);
+
+    let cyc_a = ConstId::new(m.consts.len() as u32);
+    let cyc_b = ConstId::new(m.consts.len() as u32 + 1);
+    m.consts.push_array([cyc_b]);
+    m.consts.push_object([ObjectEntry::new(cyc_a, c_acc)]);
+
+    let r = verify_module(&m);
+    expect_error(
+        &r,
+        |k| matches!(k, VerifyErrorKind::SymOutOfRange(s) if *s == Sym::new(555)),
+        "SymOutOfRange(Const::String)",
+    );
+    expect_error(
+        &r,
+        |k| matches!(k, VerifyErrorKind::SymOutOfRange(s) if *s == Sym::new(556)),
+        "SymOutOfRange(Const::BigInt)",
+    );
+    for cyc in [self_arr, self_obj, self_tarr, cyc_a] {
+        expect_error(
+            &r,
+            |k| matches!(k, VerifyErrorKind::ConstCycle(c) if *c == cyc),
+            "ConstCycle",
+        );
+    }
 }
 
 // ── Diagnostic Display + Error::source() & Quick Start smoke ─────────────

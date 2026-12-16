@@ -8,22 +8,12 @@
 //! on an explicit heap workstack.
 
 use erek_abc::isa::{EntityId, EntityKind};
-use erek_abc::{EntityRef, File, LiteralValue, MethodBody, MethodIdx};
+use erek_abc::{EntityRef, File, LiteralArrayIdx, LiteralValue, MethodBody, MethodIdx};
 use erek_ir::module::FunctionKind;
 use erek_ir::op::MemberAttrs;
 use erek_ir::{Const, ConstId, FuncId, LitMethodKind, Sym, TypedArrayTag};
 
 use crate::lift::{LiftBackend, LiftError, Lifter};
-
-/// Wrapper shape produced when finishing an expanded literal-array buffer (`#57` `R3-H9`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum LitWrap {
-    /// Plain [`Const::ArrayLiteral`] (`LiteralTag::LITERALARRAY` or top-level buffer).
-    PlainArray,
-    /// [`Const::LiteralBufferRef`] wrapping a pooled [`Const::ArrayLiteral`]
-    /// (`LiteralTag::LITERALBUFFERINDEX`).
-    BufferRef,
-}
 
 /// Resolve an [`EntityId`] through the owning method's typed [`EntityRef`]
 /// table to a symbol (string-pool entities).
@@ -86,14 +76,16 @@ fn literal_table_index(body: &MethodBody, id: EntityId) -> Result<u32, LiftError
     }
 }
 
-/// Resolve a literal-array [`EntityId`] to its pooled shape constant.
-pub(crate) fn resolve_literal_const<'f, B: LiftBackend<'f>>(
+/// Resolve a literal-array [`EntityId`] to its pooled shape constant and
+/// original [`LiteralArrayIdx`].
+pub(crate) fn resolve_literal_const_with_idx<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     body: &MethodBody,
     id: EntityId,
-) -> Result<ConstId, LiftError> {
+) -> Result<(ConstId, LiteralArrayIdx), LiftError> {
     let idx = literal_table_index(body, id)?;
-    lf.backend_resolve_lit_array(idx, LitWrap::PlainArray)
+    let cid = lf.backend_resolve_lit_array(idx)?;
+    Ok((cid, LiteralArrayIdx(idx)))
 }
 
 /// Parse the per-member attribute payloads (B2 — [`MemberAttrs`]) out of
@@ -225,20 +217,9 @@ pub fn class_member_attrs_for_index(
 }
 
 /// Convert the literal array at `table_idx` into a pooled [`Const::ArrayLiteral`]
-/// [`ConstId`] iteratively (memoized, cycle-guarded, O(1) native stack).
+/// [`ConstId`] iteratively (memoized, cycle-guarded, `O(1)` native stack).
 pub fn const_for_literal_array(lf: &mut Lifter, table_idx: u32) -> Result<ConstId, LiftError> {
-    const_for_literal_array_with_wrap(lf, table_idx, LitWrap::PlainArray)
-}
-
-/// Convert the literal array at `table_idx` under `root_wrap` into a pooled
-/// [`ConstId`] iteratively (memoized per `(table_idx, wrap)`, cycle-guarded,
-/// O(1) native stack).
-pub(crate) fn const_for_literal_array_with_wrap(
-    lf: &mut Lifter,
-    table_idx: u32,
-    root_wrap: LitWrap,
-) -> Result<ConstId, LiftError> {
-    let first = match enter_literal_array(lf, table_idx, root_wrap)? {
+    let first = match enter_literal_array(lf, table_idx)? {
         Ok(cached) => return Ok(cached),
         Err(frame) => frame,
     };
@@ -280,34 +261,27 @@ pub(crate) fn const_for_literal_array_with_wrap(
                         parent.consts.push(cid);
                     }
                 }
-                LitStep::Nested { child_idx, wrap } => {
-                    match enter_literal_array(lf, child_idx, wrap) {
-                        Ok(Ok(cached)) => {
-                            if let Some(parent) = stack.last_mut() {
-                                parent.consts.push(cached);
-                            }
-                        }
-                        Ok(Err(child_frame)) => stack.push(child_frame),
-                        Err(e) => {
-                            for f in &stack {
-                                lf.lit_active.remove(&f.table_idx);
-                            }
-                            return Err(e);
+                LitStep::Nested { child_idx } => match enter_literal_array(lf, child_idx) {
+                    Ok(Ok(cached)) => {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.consts.push(cached);
                         }
                     }
-                }
+                    Ok(Err(child_frame)) => stack.push(child_frame),
+                    Err(e) => {
+                        for f in &stack {
+                            lf.lit_active.remove(&f.table_idx);
+                        }
+                        return Err(e);
+                    }
+                },
             }
         } else {
             let Some(finished) = stack.pop() else {
                 break;
             };
             lf.lit_active.remove(&finished.table_idx);
-            let cid = match finish_literal_frame(
-                lf,
-                finished.table_idx,
-                finished.wrap,
-                finished.consts,
-            ) {
+            let cid = match finish_literal_frame(lf, finished.table_idx, finished.consts) {
                 Ok(cid) => cid,
                 Err(e) => {
                     for f in &stack {
@@ -327,27 +301,15 @@ pub(crate) fn const_for_literal_array_with_wrap(
     unreachable!("literal-array stack always returns when popping the root frame")
 }
 
-/// Pool and memoize a finished literal-array frame under its [`LitWrap`] shape,
-/// keeping plain `ArrayLiteral` entries distinct from `LiteralBufferRef`
-/// wrappers (`#57` `R3-H9`).
+/// Pool and memoize a finished literal-array frame directly as a canonical
+/// [`Const::ArrayLiteral`].
 fn finish_literal_frame(
     lf: &mut Lifter,
     table_idx: u32,
-    wrap: LitWrap,
     consts: Vec<ConstId>,
 ) -> Result<ConstId, LiftError> {
-    let cid = match wrap {
-        LitWrap::PlainArray => lf.module.consts.try_intern_array(&consts)?,
-        LitWrap::BufferRef => {
-            let arr_cid = lf.module.consts.try_intern_array(&consts)?;
-            lf.lit_cache
-                .insert((table_idx, LitWrap::PlainArray), arr_cid);
-            lf.module
-                .consts
-                .try_intern(Const::LiteralBufferRef(arr_cid))?
-        }
-    };
-    lf.lit_cache.insert((table_idx, wrap), cid);
+    let cid = lf.module.consts.try_intern_array(&consts)?;
+    lf.lit_cache.insert(table_idx, cid);
     Ok(cid)
 }
 
@@ -356,40 +318,27 @@ fn finish_literal_frame(
 enum LitStep {
     /// Immediate scalar, string, or method-ref constant.
     Ready(Const),
-    /// Nested literal-array reference at `child_idx` to expand on the
-    /// explicit work stack under `wrap`.
-    Nested { child_idx: u32, wrap: LitWrap },
+    /// Nested literal-array or literal-buffer reference at `child_idx` to
+    /// expand on the explicit work stack.
+    Nested { child_idx: u32 },
 }
 
 /// Active frame on the iterative literal-array conversion stack.
 struct LitFrame<'f> {
     table_idx: u32,
-    wrap: LitWrap,
     values: &'f [LiteralValue],
     next_elem: usize,
     consts: Vec<ConstId>,
 }
 
-/// Look up `(table_idx, wrap)` in the memo cache or validate and activate a
-/// new [`LitFrame`] for iterative expansion.
+/// Look up `table_idx` in the memo cache or validate and activate a new
+/// [`LitFrame`] for iterative expansion.
 fn enter_literal_array<'f>(
     lf: &mut Lifter<'f>,
     table_idx: u32,
-    wrap: LitWrap,
 ) -> Result<Result<ConstId, LitFrame<'f>>, LiftError> {
-    if let Some(&cid) = lf.lit_cache.get(&(table_idx, wrap)) {
+    if let Some(&cid) = lf.lit_cache.get(&table_idx) {
         return Ok(Ok(cid));
-    }
-    if matches!(wrap, LitWrap::BufferRef)
-        && let Some(&arr_cid) = lf.lit_cache.get(&(table_idx, LitWrap::PlainArray))
-    {
-        let buf_cid = lf
-            .module
-            .consts
-            .try_intern(Const::LiteralBufferRef(arr_cid))?;
-        lf.lit_cache
-            .insert((table_idx, LitWrap::BufferRef), buf_cid);
-        return Ok(Ok(buf_cid));
     }
     let file = lf.file;
     let Some(arr) = file.literal_arrays.get(table_idx as usize) else {
@@ -400,7 +349,6 @@ fn enter_literal_array<'f>(
     }
     Ok(Err(LitFrame {
         table_idx,
-        wrap,
         values: &arr.values,
         next_elem: 0,
         consts: Vec::with_capacity(arr.values.len()),
@@ -416,38 +364,30 @@ pub(crate) fn const_for_literal_value_or_null<'f, B: LiftBackend<'f>>(
 ) -> Result<ConstId, LiftError> {
     match step_literal_value(lf, v) {
         Ok(LitStep::Ready(c)) => Ok(lf.backend_const_scalar(c)),
-        Ok(LitStep::Nested { child_idx, wrap }) => {
-            lf.backend_try_lit_array_or_null(child_idx, wrap)
-        }
+        Ok(LitStep::Nested { child_idx }) => lf.backend_try_lit_array_or_null(child_idx),
         Err(e @ LiftError::ConstPoolOverflow(_)) => Err(e),
         Err(_) => Ok(lf.backend_const_scalar(Const::Null)),
     }
 }
 
-/// Classify a single [`LiteralValue`] into its lossless [`Const`] or a nested
-/// literal-array expansion without recursing (`#57` `R3-H9`).
+/// Classify a single [`LiteralValue`] into its canonical semantic [`Const`] or
+/// a nested literal-array expansion without recursing (`#148`).
 fn step_literal_value<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     v: &LiteralValue,
 ) -> Result<LitStep, LiftError> {
     Ok(match v {
         LiteralValue::Bool(b) => LitStep::Ready(Const::Bool(*b)),
-        LiteralValue::Integer8(n) => LitStep::Ready(Const::Int8(*n)),
+        LiteralValue::Integer8(n) => LitStep::Ready(Const::Int32(u32::from(*n))),
         LiteralValue::Integer(n) => LitStep::Ready(Const::Int32(*n)),
         LiteralValue::BigInt(n) => LitStep::Ready(Const::Int64(*n)),
         LiteralValue::Float(f) => LitStep::Ready(Const::float32(*f)),
         LiteralValue::Double(d) => LitStep::Ready(Const::number(*d)),
-        LiteralValue::String(sid) => {
+        LiteralValue::String(sid) | LiteralValue::EtsImplements(sid) => {
             let sym = lf
                 .backend_sym_of_file_sid(*sid)
                 .ok_or(LiftError::UnresolvedEntity(sid.index() as u32))?;
             LitStep::Ready(Const::String(sym))
-        }
-        LiteralValue::EtsImplements(sid) => {
-            let sym = lf
-                .backend_sym_of_file_sid(*sid)
-                .ok_or(LiftError::UnresolvedEntity(sid.index() as u32))?;
-            LitStep::Ready(Const::EtsImplements(sym))
         }
         LiteralValue::Method(idx) => LitStep::Ready(Const::method_ref_with_kind(
             func_of_idx(lf, *idx)?,
@@ -473,18 +413,13 @@ fn step_literal_value<'f, B: LiftBackend<'f>>(
             func_of_idx(lf, *idx)?,
             LitMethodKind::Setter,
         )),
-        LiteralValue::Accessor(n) => LitStep::Ready(Const::Accessor(*n)),
+        LiteralValue::Accessor(_) => LitStep::Ready(Const::AccessorPlaceholder),
         LiteralValue::MethodAffiliate(n) => LitStep::Ready(Const::MethodAffiliate(*n)),
-        LiteralValue::BuiltinTypeIndex(n) => LitStep::Ready(Const::BuiltinTypeIndex(*n)),
-        LiteralValue::NullValue(n) => LitStep::Ready(Const::LitNull(*n)),
-        LiteralValue::LiteralArray(idx) => LitStep::Nested {
-            child_idx: idx.0,
-            wrap: LitWrap::PlainArray,
-        },
-        LiteralValue::LiteralBufferIndex(idx) => LitStep::Nested {
-            child_idx: idx.0,
-            wrap: LitWrap::BufferRef,
-        },
+        LiteralValue::BuiltinTypeIndex(n) => LitStep::Ready(Const::Int32(u32::from(*n))),
+        LiteralValue::NullValue(_) => LitStep::Ready(Const::Null),
+        LiteralValue::LiteralArray(idx) | LiteralValue::LiteralBufferIndex(idx) => {
+            LitStep::Nested { child_idx: idx.0 }
+        }
         LiteralValue::ArrayU1(elems) => {
             let items = elems
                 .iter()
@@ -498,7 +433,7 @@ fn step_literal_value<'f, B: LiftBackend<'f>>(
         LiteralValue::ArrayU8(elems) => {
             let items = elems
                 .iter()
-                .map(|&x| lf.backend_const_scalar(Const::Int8(x)))
+                .map(|&x| lf.backend_const_scalar(Const::Int32(u32::from(x))))
                 .collect();
             LitStep::Ready(Const::TypedArrayLiteral {
                 tag: TypedArrayTag::U8,
@@ -508,7 +443,7 @@ fn step_literal_value<'f, B: LiftBackend<'f>>(
         LiteralValue::ArrayI8(elems) => {
             let items = elems
                 .iter()
-                .map(|&x| lf.backend_const_scalar(Const::Int8(x as u8)))
+                .map(|&x| lf.backend_const_scalar(Const::Int32(i32::from(x) as u32)))
                 .collect();
             LitStep::Ready(Const::TypedArrayLiteral {
                 tag: TypedArrayTag::I8,

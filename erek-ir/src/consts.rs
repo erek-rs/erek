@@ -1,8 +1,10 @@
 //! Typed constant pool, borrowed [`ConstView`] access, and whole-pool
 //! method-reference indexing (`#57` `R3-H9`, `#72`, `#77`, `#148`):
 //! literal-array table indices and container offsets stay in the file layer;
-//! the IR stores semantic [`Const`] values and [`ConstId`]-linked literal
-//! shapes with lossless tag fidelity.
+//! [`ConstPool`] stores canonical engine-neutral semantic [`Const`] values and
+//! [`ConstId`]-linked composite literal shapes (preserving typed primitive
+//! array tags via [`TypedArrayTag`] while keeping format-specific `.abc` wire
+//! tags in format-bridge sidecars).
 //!
 //! The pool is append-only (`T1`): pushing or interning a constant never
 //! changes an existing [`ConstId`]. Array, typed-array, and paired
@@ -20,9 +22,8 @@
 //!   [`Const::for_each_child`], [`ConstPool::is_composite`], and
 //!   [`ConstPool::for_each_child`] expose one canonical left-to-right child
 //!   ordering across [`ConstView::ArrayLiteral`],
-//!   [`ConstView::TypedArrayLiteral`], [`ConstView::ObjectLiteral`] (all entry
-//!   `key`s followed by all entry `value`s: `[k0, k1, ..., v0, v1, ...]`), and
-//!   [`ConstView::LiteralBufferRef`].
+//!   [`ConstView::TypedArrayLiteral`], and [`ConstView::ObjectLiteral`] (all
+//!   entry `key`s followed by all entry `value`s: `[k0, k1, ..., v0, v1, ...]`).
 //! - **Per-root cycle-safe iterative queries**: [`ConstPool::visit_method_refs`],
 //!   [`ConstPool::collect_method_refs`], and [`ConstPool::contains_method_ref`]
 //!   fast-path out-of-bounds and non-`MethodRef` scalar entries in `O(1)` time
@@ -163,8 +164,6 @@ pub enum Const {
     Null,
     /// A boolean literal.
     Bool(bool),
-    /// A 1-byte literal tag value (`LiteralTag::TAGVALUE` / `Integer8`).
-    Int8(u8),
     /// A 32-bit integer literal (`LiteralTag::INTEGER`).
     Int32(u32),
     /// A 32-bit float literal (`LiteralTag::FLOAT`), stored as raw `f32` bits.
@@ -176,16 +175,11 @@ pub enum Const {
     Int64(i64),
     /// An unsigned 64-bit integer literal (`StaticTy::U64`, `#36`).
     UInt64(u64),
-    /// `LiteralTag::ACCESSOR` byte payload.
-    Accessor(u8),
+    /// Uninitialized runtime accessor descriptor placeholder slot inside an
+    /// object or class literal shape.
+    AccessorPlaceholder,
     /// `LiteralTag::METHODAFFILIATE` `u16` payload.
     MethodAffiliate(u16),
-    /// `LiteralTag::BUILTINTYPEINDEX` `u8` payload.
-    BuiltinTypeIndex(u8),
-    /// `LiteralTag::ETS_IMPLEMENTS` symbol payload.
-    EtsImplements(Sym),
-    /// `LiteralTag::NULLVALUE` `u8` payload (distinct from JS `Const::Null` tag).
-    LitNull(u8),
     /// A string literal (its identity is a symbol).
     String(Sym),
     /// A BigInt literal (decimal repr as a symbol). Never collapsible
@@ -205,9 +199,6 @@ pub enum Const {
     /// An object literal shape (`createobjectwithbuffer`): paired property
     /// `(key, value)` [`ObjectEntry`] list in [`ConstPool`].
     ObjectLiteral(Vec<ObjectEntry>),
-    /// Nested literal-buffer reference (`LiteralTag::LITERALBUFFERINDEX`)
-    /// pointing to a pooled array [`ConstId`].
-    LiteralBufferRef(ConstId),
     /// A reference to a function in the module's function table with its
     /// literal method-tag kind (`#57` `R3-H9`).
     MethodRef {
@@ -231,8 +222,6 @@ pub enum ConstView<'a> {
     Null,
     /// A boolean literal.
     Bool(bool),
-    /// A 1-byte literal tag value (`LiteralTag::TAGVALUE` / `Integer8`).
-    Int8(u8),
     /// A 32-bit integer literal (`LiteralTag::INTEGER`).
     Int32(u32),
     /// A 32-bit float literal (`LiteralTag::FLOAT`), stored as raw `f32` bits.
@@ -244,16 +233,11 @@ pub enum ConstView<'a> {
     Int64(i64),
     /// An unsigned 64-bit integer literal (`StaticTy::U64`, `#36`).
     UInt64(u64),
-    /// `LiteralTag::ACCESSOR` byte payload.
-    Accessor(u8),
+    /// Uninitialized runtime accessor descriptor placeholder slot inside an
+    /// object or class literal shape.
+    AccessorPlaceholder,
     /// `LiteralTag::METHODAFFILIATE` `u16` payload.
     MethodAffiliate(u16),
-    /// `LiteralTag::BUILTINTYPEINDEX` `u8` payload.
-    BuiltinTypeIndex(u8),
-    /// `LiteralTag::ETS_IMPLEMENTS` symbol payload.
-    EtsImplements(Sym),
-    /// `LiteralTag::NULLVALUE` `u8` payload (distinct from JS `Const::Null` tag).
-    LitNull(u8),
     /// A string literal (its identity is a symbol).
     String(Sym),
     /// A BigInt literal (decimal repr as a symbol). Never collapsible
@@ -273,9 +257,6 @@ pub enum ConstView<'a> {
     /// An object literal shape (`createobjectwithbuffer`): borrowed paired
     /// property `(key, value)` [`ObjectEntry`] slice.
     ObjectLiteral(&'a [ObjectEntry]),
-    /// Nested literal-buffer reference (`LiteralTag::LITERALBUFFERINDEX`)
-    /// pointing to a pooled array [`ConstId`].
-    LiteralBufferRef(ConstId),
     /// A reference to a function in the module's function table with its
     /// literal method-tag kind (`#57` `R3-H9`).
     MethodRef {
@@ -328,17 +309,13 @@ impl<'a> ConstView<'a> {
             Self::Hole => Const::Hole,
             Self::Null => Const::Null,
             Self::Bool(v) => Const::Bool(v),
-            Self::Int8(v) => Const::Int8(v),
             Self::Int32(v) => Const::Int32(v),
             Self::Float32(v) => Const::Float32(v),
             Self::Number(v) => Const::Number(v),
             Self::Int64(v) => Const::Int64(v),
             Self::UInt64(v) => Const::UInt64(v),
-            Self::Accessor(v) => Const::Accessor(v),
+            Self::AccessorPlaceholder => Const::AccessorPlaceholder,
             Self::MethodAffiliate(v) => Const::MethodAffiliate(v),
-            Self::BuiltinTypeIndex(v) => Const::BuiltinTypeIndex(v),
-            Self::EtsImplements(s) => Const::EtsImplements(s),
-            Self::LitNull(v) => Const::LitNull(v),
             Self::String(s) => Const::String(s),
             Self::BigInt(s) => Const::BigInt(s),
             Self::ArrayLiteral(items) => Const::ArrayLiteral(items.to_vec()),
@@ -347,7 +324,6 @@ impl<'a> ConstView<'a> {
                 items: items.to_vec(),
             },
             Self::ObjectLiteral(entries) => Const::ObjectLiteral(entries.to_vec()),
-            Self::LiteralBufferRef(cid) => Const::LiteralBufferRef(cid),
             Self::MethodRef { func, kind } => Const::MethodRef { func, kind },
         }
     }
@@ -398,17 +374,13 @@ impl<'a> ConstView<'a> {
 
     /// Return `true` when this constant view is a composite container
     /// referencing child [`ConstId`]s ([`Self::ArrayLiteral`],
-    /// [`Self::TypedArrayLiteral`], [`Self::ObjectLiteral`], or
-    /// [`Self::LiteralBufferRef`]).
+    /// [`Self::TypedArrayLiteral`], or [`Self::ObjectLiteral`]).
     #[must_use]
     #[inline]
     pub const fn is_composite(self) -> bool {
         matches!(
             self,
-            Self::ArrayLiteral(_)
-                | Self::TypedArrayLiteral { .. }
-                | Self::ObjectLiteral(_)
-                | Self::LiteralBufferRef(_)
+            Self::ArrayLiteral(_) | Self::TypedArrayLiteral { .. } | Self::ObjectLiteral(_)
         )
     }
 
@@ -416,22 +388,19 @@ impl<'a> ConstView<'a> {
     /// [`crate::Op::LoadConst`] and [`crate::Op::Switch`] cases.
     ///
     /// Excludes composite literal shapes ([`Self::ArrayLiteral`],
-    /// [`Self::TypedArrayLiteral`], [`Self::ObjectLiteral`],
-    /// [`Self::LiteralBufferRef`]), [`Self::MethodRef`], and non-value
-    /// literal-buffer metadata tags ([`Self::Accessor`],
-    /// [`Self::MethodAffiliate`], [`Self::BuiltinTypeIndex`]).
+    /// [`Self::TypedArrayLiteral`], [`Self::ObjectLiteral`]),
+    /// [`Self::MethodRef`], and non-value literal-shape descriptor tags
+    /// ([`Self::AccessorPlaceholder`], [`Self::MethodAffiliate`]).
     #[must_use]
     #[inline]
     pub const fn is_loadable_scalar(self) -> bool {
         !matches!(
             self,
-            Self::Accessor(_)
+            Self::AccessorPlaceholder
                 | Self::MethodAffiliate(_)
-                | Self::BuiltinTypeIndex(_)
                 | Self::ArrayLiteral(_)
                 | Self::TypedArrayLiteral { .. }
                 | Self::ObjectLiteral(_)
-                | Self::LiteralBufferRef(_)
                 | Self::MethodRef { .. }
         )
     }
@@ -442,8 +411,8 @@ impl<'a> ConstView<'a> {
     ///   slice order;
     /// - [`Self::ObjectLiteral`]: all entry `key`s in slice order followed by
     ///   all entry `value`s in slice order (`[k0, k1, ..., v0, v1, ...]`);
-    /// - [`Self::LiteralBufferRef`]: the single target [`ConstId`];
-    /// - All scalar and [`Self::MethodRef`] variants: zero children.
+    /// - All scalar, placeholder/metadata, and [`Self::MethodRef`] variants:
+    ///   zero children.
     #[inline]
     pub fn for_each_child(self, mut f: impl FnMut(ConstId)) {
         match self {
@@ -460,22 +429,17 @@ impl<'a> ConstView<'a> {
                     f(e.value);
                 }
             }
-            Self::LiteralBufferRef(inner) => f(inner),
             Self::Undefined
             | Self::Hole
             | Self::Null
             | Self::Bool(_)
-            | Self::Int8(_)
             | Self::Int32(_)
             | Self::Float32(_)
             | Self::Number(_)
             | Self::Int64(_)
             | Self::UInt64(_)
-            | Self::Accessor(_)
+            | Self::AccessorPlaceholder
             | Self::MethodAffiliate(_)
-            | Self::BuiltinTypeIndex(_)
-            | Self::EtsImplements(_)
-            | Self::LitNull(_)
             | Self::String(_)
             | Self::BigInt(_)
             | Self::MethodRef { .. } => {}
@@ -487,7 +451,6 @@ impl<'a> ConstView<'a> {
         match self {
             Self::ArrayLiteral(items) | Self::TypedArrayLiteral { items, .. } => items.len(),
             Self::ObjectLiteral(entries) => entries.len().saturating_mul(2),
-            Self::LiteralBufferRef(_) => 1,
             _ => 0,
         }
     }
@@ -506,7 +469,6 @@ impl<'a> ConstView<'a> {
                     entries.get(idx - n).map(|e| e.value)
                 }
             }
-            Self::LiteralBufferRef(inner) => (idx == 0).then_some(inner),
             _ => None,
         }
     }
@@ -549,17 +511,13 @@ impl Const {
             Self::Hole => ConstView::Hole,
             Self::Null => ConstView::Null,
             Self::Bool(v) => ConstView::Bool(*v),
-            Self::Int8(v) => ConstView::Int8(*v),
             Self::Int32(v) => ConstView::Int32(*v),
             Self::Float32(v) => ConstView::Float32(*v),
             Self::Number(v) => ConstView::Number(*v),
             Self::Int64(v) => ConstView::Int64(*v),
             Self::UInt64(v) => ConstView::UInt64(*v),
-            Self::Accessor(v) => ConstView::Accessor(*v),
+            Self::AccessorPlaceholder => ConstView::AccessorPlaceholder,
             Self::MethodAffiliate(v) => ConstView::MethodAffiliate(*v),
-            Self::BuiltinTypeIndex(v) => ConstView::BuiltinTypeIndex(*v),
-            Self::EtsImplements(s) => ConstView::EtsImplements(*s),
-            Self::LitNull(v) => ConstView::LitNull(*v),
             Self::String(s) => ConstView::String(*s),
             Self::BigInt(s) => ConstView::BigInt(*s),
             Self::ArrayLiteral(items) => ConstView::ArrayLiteral(items.as_slice()),
@@ -568,7 +526,6 @@ impl Const {
                 items: items.as_slice(),
             },
             Self::ObjectLiteral(entries) => ConstView::ObjectLiteral(entries.as_slice()),
-            Self::LiteralBufferRef(cid) => ConstView::LiteralBufferRef(*cid),
             Self::MethodRef { func, kind } => ConstView::MethodRef {
                 func: *func,
                 kind: *kind,
@@ -610,7 +567,7 @@ impl Const {
 
     /// Return `true` when this constant is a composite container referencing
     /// child [`ConstId`]s ([`Self::ArrayLiteral`], [`Self::TypedArrayLiteral`],
-    /// [`Self::ObjectLiteral`], or [`Self::LiteralBufferRef`]).
+    /// or [`Self::ObjectLiteral`]).
     #[must_use]
     #[inline]
     pub const fn is_composite(&self) -> bool {
@@ -632,8 +589,8 @@ impl Const {
     ///   slice order;
     /// - [`Self::ObjectLiteral`]: all entry `key`s in slice order followed by
     ///   all entry `value`s in slice order (`[k0, k1, ..., v0, v1, ...]`);
-    /// - [`Self::LiteralBufferRef`]: the single target [`ConstId`];
-    /// - All scalar and [`Self::MethodRef`] variants: zero children.
+    /// - All scalar, placeholder/metadata, and [`Self::MethodRef`] variants:
+    ///   zero children.
     #[inline]
     pub fn for_each_child(&self, f: impl FnMut(ConstId)) {
         self.as_view().for_each_child(f);
@@ -646,17 +603,13 @@ enum PackedConst {
     Hole,
     Null,
     Bool(bool),
-    Int8(u8),
     Int32(u32),
     Float32(u32),
     Number(u64),
     Int64(i64),
     UInt64(u64),
-    Accessor(u8),
+    AccessorPlaceholder,
     MethodAffiliate(u16),
-    BuiltinTypeIndex(u8),
-    EtsImplements(Sym),
-    LitNull(u8),
     String(Sym),
     BigInt(Sym),
     ArrayLiteral {
@@ -672,7 +625,6 @@ enum PackedConst {
         len: u32,
         start: usize,
     },
-    LiteralBufferRef(ConstId),
     MethodRef {
         func: FuncId,
         kind: LitMethodKind,
@@ -714,17 +666,13 @@ impl PackedStorage {
             PackedConst::Hole => ConstView::Hole,
             PackedConst::Null => ConstView::Null,
             PackedConst::Bool(v) => ConstView::Bool(v),
-            PackedConst::Int8(v) => ConstView::Int8(v),
             PackedConst::Int32(v) => ConstView::Int32(v),
             PackedConst::Float32(v) => ConstView::Float32(v),
             PackedConst::Number(v) => ConstView::Number(v),
             PackedConst::Int64(v) => ConstView::Int64(v),
             PackedConst::UInt64(v) => ConstView::UInt64(v),
-            PackedConst::Accessor(v) => ConstView::Accessor(v),
+            PackedConst::AccessorPlaceholder => ConstView::AccessorPlaceholder,
             PackedConst::MethodAffiliate(v) => ConstView::MethodAffiliate(v),
-            PackedConst::BuiltinTypeIndex(v) => ConstView::BuiltinTypeIndex(v),
-            PackedConst::EtsImplements(s) => ConstView::EtsImplements(s),
-            PackedConst::LitNull(v) => ConstView::LitNull(v),
             PackedConst::String(s) => ConstView::String(s),
             PackedConst::BigInt(s) => ConstView::BigInt(s),
             PackedConst::ArrayLiteral { len, start } => {
@@ -742,7 +690,6 @@ impl PackedStorage {
                 let end = start.checked_add(len as usize)?;
                 ConstView::ObjectLiteral(self.properties.get(start..end)?)
             }
-            PackedConst::LiteralBufferRef(cid) => ConstView::LiteralBufferRef(cid),
             PackedConst::MethodRef { func, kind } => ConstView::MethodRef { func, kind },
         })
     }
@@ -800,20 +747,15 @@ impl PackedStorage {
             | ConstView::Hole
             | ConstView::Null
             | ConstView::Bool(_)
-            | ConstView::Int8(_)
             | ConstView::Int32(_)
             | ConstView::Float32(_)
             | ConstView::Number(_)
             | ConstView::Int64(_)
             | ConstView::UInt64(_)
-            | ConstView::Accessor(_)
+            | ConstView::AccessorPlaceholder
             | ConstView::MethodAffiliate(_)
-            | ConstView::BuiltinTypeIndex(_)
-            | ConstView::EtsImplements(_)
-            | ConstView::LitNull(_)
             | ConstView::String(_)
             | ConstView::BigInt(_)
-            | ConstView::LiteralBufferRef(_)
             | ConstView::MethodRef { .. } => {
                 self.entries.try_reserve(1).map_err(|_| ConstPoolOverflow)?;
             }
@@ -829,17 +771,13 @@ impl PackedStorage {
             ConstView::Hole => PackedConst::Hole,
             ConstView::Null => PackedConst::Null,
             ConstView::Bool(b) => PackedConst::Bool(b),
-            ConstView::Int8(n) => PackedConst::Int8(n),
             ConstView::Int32(n) => PackedConst::Int32(n),
             ConstView::Float32(n) => PackedConst::Float32(n),
             ConstView::Number(n) => PackedConst::Number(n),
             ConstView::Int64(n) => PackedConst::Int64(n),
             ConstView::UInt64(n) => PackedConst::UInt64(n),
-            ConstView::Accessor(n) => PackedConst::Accessor(n),
+            ConstView::AccessorPlaceholder => PackedConst::AccessorPlaceholder,
             ConstView::MethodAffiliate(n) => PackedConst::MethodAffiliate(n),
-            ConstView::BuiltinTypeIndex(n) => PackedConst::BuiltinTypeIndex(n),
-            ConstView::EtsImplements(s) => PackedConst::EtsImplements(s),
-            ConstView::LitNull(n) => PackedConst::LitNull(n),
             ConstView::String(s) => PackedConst::String(s),
             ConstView::BigInt(s) => PackedConst::BigInt(s),
             ConstView::ArrayLiteral(items) => {
@@ -860,7 +798,6 @@ impl PackedStorage {
                 self.properties.extend_from_slice(props);
                 PackedConst::ObjectLiteral { len, start }
             }
-            ConstView::LiteralBufferRef(cid) => PackedConst::LiteralBufferRef(cid),
             ConstView::MethodRef { func, kind } => PackedConst::MethodRef { func, kind },
         };
         self.entries.push(packed);
@@ -1839,7 +1776,7 @@ mod tests {
         let c_nested_arr = pool.push_array(vec![c_null]);
         let c_str = pool.intern(Const::String(sym));
         let c_two = pool.intern_view(ConstView::number(2.0));
-        let c_false = pool.intern(Const::Bool(false));
+        let c_acc = pool.intern(Const::AccessorPlaceholder);
         let c_mref = pool.intern_view(ConstView::method_ref(FuncId::new(3)));
 
         let values = [
@@ -1847,18 +1784,16 @@ mod tests {
             Const::Hole,
             Const::Null,
             Const::Bool(true),
-            Const::Int8(7),
+            Const::Int32(255),
+            Const::Int32((-1i32) as u32),
             Const::Int32(0x1234_5678),
             Const::float32(-1.5),
             Const::number(-0.0),
             Const::number(f64::NAN),
             Const::Int64(-42),
             Const::UInt64(u64::MAX),
-            Const::Accessor(1),
+            Const::AccessorPlaceholder,
             Const::MethodAffiliate(2),
-            Const::BuiltinTypeIndex(5),
-            Const::EtsImplements(sym),
-            Const::LitNull(0),
             Const::String(sym),
             Const::BigInt(sym),
             Const::ArrayLiteral(vec![c_one, c_nested_arr]),
@@ -1867,10 +1802,9 @@ mod tests {
                 items: vec![c_one],
             },
             Const::ObjectLiteral(vec![
-                ObjectEntry::new(c_str, c_false),
+                ObjectEntry::new(c_str, c_acc),
                 ObjectEntry::new(c_two, c_mref),
             ]),
-            Const::LiteralBufferRef(c_nested_arr),
             Const::method_ref_with_kind(FuncId::new(7), LitMethodKind::Getter),
         ];
         let ids: Vec<ConstId> = values.iter().cloned().map(|c| pool.push(c)).collect();
@@ -1880,40 +1814,54 @@ mod tests {
             assert_eq!(&view.to_owned_const(), want);
             assert_eq!(view.is_composite(), want.is_composite());
             assert_eq!(view.is_loadable_scalar(), want.is_loadable_scalar());
-            // Accessor (11), MethodAffiliate (12), BuiltinTypeIndex (13), composites (18..=21),
-            // and MethodRef (22) are NOT loadable scalars; all other 15 variants ARE loadable.
-            let expect_loadable = !matches!(idx, 11..=13 | 18..=22);
+            let expect_composite = matches!(idx, 16..=18);
+            assert_eq!(view.is_composite(), expect_composite, "composite {idx}");
+            // AccessorPlaceholder (12), MethodAffiliate (13), composites (16..=18),
+            // and MethodRef (19) are NOT loadable scalars; all other variants ARE loadable.
+            let expect_loadable = !matches!(idx, 12..=13 | 16..=19);
             assert_eq!(view.is_loadable_scalar(), expect_loadable, "variant {idx}");
         }
         assert_eq!(pool.intern(Const::Null), c_null);
         assert_eq!(pool.intern_view(ConstView::Null), c_null);
+        assert_eq!(pool.intern(Const::AccessorPlaceholder), c_acc);
+        assert_eq!(pool.intern_view(ConstView::AccessorPlaceholder), c_acc);
+
+        // Signed vs. unsigned 32-bit `Const::Int32` bit patterns (`255u32` vs `(-1i32) as u32`).
+        assert_ne!(values[4], values[5]);
+        assert_ne!(ids[4], ids[5]);
+        assert_ne!(
+            pool.intern(Const::Int32(255)),
+            pool.intern(Const::Int32((-1i32) as u32))
+        );
+        assert_eq!(pool.get(ids[4]), Some(ConstView::Int32(255)));
+        assert_eq!(pool.get(ids[5]), Some(ConstView::Int32(u32::MAX)));
 
         // Query parity across `ConstView` and `Const`.
-        assert_eq!(pool.get(ids[6]).and_then(ConstView::as_f32), Some(-1.5));
-        assert_eq!(values[6].as_f32(), Some(-1.5));
+        assert_eq!(pool.get(ids[7]).and_then(ConstView::as_f32), Some(-1.5));
+        assert_eq!(values[7].as_f32(), Some(-1.5));
         assert_eq!(
             ConstView::float32(-1.5).to_owned_const(),
             Const::float32(-1.5)
         );
-        assert_eq!(pool.get(ids[7]).and_then(ConstView::as_f64), Some(-0.0));
-        assert_eq!(values[7].as_f64(), Some(-0.0));
+        assert_eq!(pool.get(ids[8]).and_then(ConstView::as_f64), Some(-0.0));
+        assert_eq!(values[8].as_f64(), Some(-0.0));
         assert!(
-            pool.get(ids[8])
+            pool.get(ids[9])
                 .and_then(ConstView::as_f64)
                 .unwrap()
                 .is_nan()
         );
-        assert!(values[8].as_f64().unwrap().is_nan());
-        assert_eq!(pool.get(ids[9]).and_then(ConstView::as_i64), Some(-42));
-        assert_eq!(values[9].as_i64(), Some(-42));
+        assert!(values[9].as_f64().unwrap().is_nan());
+        assert_eq!(pool.get(ids[10]).and_then(ConstView::as_i64), Some(-42));
+        assert_eq!(values[10].as_i64(), Some(-42));
         assert_eq!(
-            pool.get(ids[10]).and_then(ConstView::as_u64),
+            pool.get(ids[11]).and_then(ConstView::as_u64),
             Some(u64::MAX)
         );
-        assert_eq!(values[10].as_u64(), Some(u64::MAX));
+        assert_eq!(values[11].as_u64(), Some(u64::MAX));
         assert_eq!(
             ConstView::method_ref_with_kind(FuncId::new(7), LitMethodKind::Getter).to_owned_const(),
-            values[22]
+            values[19]
         );
         assert_eq!(pool.get(ConstId::new(999)), None);
     }
@@ -2305,17 +2253,21 @@ mod tests {
     fn const_composite_queries_and_unbounded_250_element_nested_method_refs() {
         let mut pool = ConstPool::new();
         let scalar = pool.intern(Const::Int32(42));
+        let acc = pool.intern(Const::AccessorPlaceholder);
         assert!(!pool.is_composite(scalar));
+        assert!(!pool.is_composite(acc));
         assert!(!pool.is_composite(ConstId::new(9999)));
         assert!(!pool.contains_method_ref(scalar));
+        assert!(!pool.contains_method_ref(acc));
         assert!(!pool.contains_method_ref(ConstId::new(9999)));
         let mut none_children = Vec::new();
         pool.for_each_child(scalar, |c| none_children.push(c));
+        pool.for_each_child(acc, |c| none_children.push(c));
         pool.for_each_child(ConstId::new(9999), |c| none_children.push(c));
         assert!(none_children.is_empty());
 
         // Build > 200 distinct nested MethodRefs across ArrayLiteral, TypedArrayLiteral,
-        // ObjectLiteral (keys + values), and LiteralBufferRef to prove zero 64/128 truncation!
+        // and ObjectLiteral (keys + values + AccessorPlaceholder) to prove zero 64/128 truncation!
         let count = 240u32;
         let mut arr_items = Vec::with_capacity(count as usize);
         let mut expected_visit = Vec::with_capacity(count as usize);
@@ -2331,7 +2283,7 @@ mod tests {
             let mref = pool.push(Const::method_ref_with_kind(fid, kind));
             let wrapped = match i % 4 {
                 0 => mref,
-                1 => pool.push(Const::LiteralBufferRef(mref)),
+                1 => pool.push_array([acc, mref]),
                 2 => pool.push_typed_array(TypedArrayTag::U32, [scalar, mref]),
                 _ => {
                     let key_id = pool.intern(Const::Int32(i));
@@ -2346,7 +2298,7 @@ mod tests {
         arr_items.push(ConstId::new(999_999));
 
         let big_arr = pool.push_array(arr_items);
-        let root_buf = pool.push(Const::LiteralBufferRef(big_arr));
+        let root_buf = pool.push_array([big_arr]);
         assert!(pool.is_composite(big_arr));
         assert!(pool.is_composite(root_buf));
         assert!(pool.contains_method_ref(root_buf));
@@ -2389,12 +2341,13 @@ mod tests {
 
     #[test]
     fn const_method_index_diamond_arc_sharing_cycles_and_256kib_stack_3000_chain() {
-        // 1. Diamond DAG zero-copy Arc::ptr_eq sharing + forward & cyclic SCCs.
+        // 1. Deep ArrayLiteral + ObjectLiteral diamond DAG zero-copy Arc::ptr_eq sharing.
         let mut pool = ConstPool::new();
+        let key_0 = pool.intern(Const::Int32(0));
         let leaf_m = pool.intern(Const::method_ref(FuncId::new(42)));
         let mut layer = leaf_m;
         for _ in 0..48 {
-            let left = pool.push(Const::LiteralBufferRef(layer));
+            let left = pool.push_object([ObjectEntry::new(key_0, layer)]);
             let right = pool.push_array(vec![layer]);
             layer = pool.push_array(vec![left, right]);
         }
@@ -2409,17 +2362,18 @@ mod tests {
         assert_eq!(diamond_funcs, vec![FuncId::new(42)]);
         assert!(pool.contains_method_ref(layer));
 
-        // 2. Self-cycle, 3-cycle (including forward ObjectLiteral), and forward ConstId edges.
+        // 2. Self-cycle, 3-cycle across ArrayLiteral -> TypedArrayLiteral -> ObjectLiteral,
+        //    and forward ConstId edges.
         let mut cyc_pool = ConstPool::new();
-        // c0: self-cycle with no MethodRef -> empty!
-        let c0 = cyc_pool.push(Const::LiteralBufferRef(ConstId::new(0)));
-        // c1 -> [c2, c4(forward)], c2 -> c3, c3 -> ObjectLiteral[(c1, c5(forward))] (3-cycle)
+        // c0: self-referential ArrayLiteral with no MethodRef -> empty!
+        let c0 = cyc_pool.push_array(vec![ConstId::new(0)]);
+        // c1 -> [c2, c4(forward)], c2 -> TypedArrayLiteral[c3], c3 -> ObjectLiteral[(c1, c5(forward))]
         let c1 = cyc_pool.push_array(vec![ConstId::new(2), ConstId::new(4), ConstId::new(8888)]);
-        let c2 = cyc_pool.push(Const::LiteralBufferRef(ConstId::new(3)));
+        let c2 = cyc_pool.push_typed_array(TypedArrayTag::U32, [ConstId::new(3)]);
         let c3 = cyc_pool.push_object([ObjectEntry::new(ConstId::new(1), ConstId::new(5))]);
         let c4 = cyc_pool.push(Const::method_ref(FuncId::new(9)));
         let c5 = cyc_pool.push(Const::method_ref(FuncId::new(3)));
-        let c6 = cyc_pool.push(Const::LiteralBufferRef(c1));
+        let c6 = cyc_pool.push_array(vec![c1]);
 
         assert!(!cyc_pool.contains_method_ref(c0));
         let mut c0_refs = Vec::new();
@@ -2451,18 +2405,27 @@ mod tests {
             cyc_idx.get_arc(c6).unwrap(),
         ));
 
-        // 3. 3,000-deep forward & backward LiteralBufferRef chains on a 256 KiB stack.
+        // 3. 3,000-deep forward & backward ArrayLiteral / ObjectLiteral chains on a 256 KiB stack.
         let handle = std::thread::Builder::new()
             .name("const-3000-256k".into())
             .stack_size(256 * 1024)
             .spawn(|| {
                 let depth = 3_000u32;
                 let mut fwd_pool = ConstPool::new();
-                // Forward chain: 0 -> 1 -> ... -> 2999 -> 3000 (MethodRef(77))
+                // Forward chain: 0 -> 1 -> ... -> 2999 -> 3000 (MethodRef(77)),
+                // with forward key ConstId(3001) (`AccessorPlaceholder`) on odd ObjectLiteral steps.
+                let fwd_key = ConstId::new(depth + 1);
                 for i in 0..depth {
-                    let _ = fwd_pool.push(Const::LiteralBufferRef(ConstId::new(i + 1)));
+                    let next = ConstId::new(i + 1);
+                    if i % 2 == 0 {
+                        let _ = fwd_pool.push_array([next]);
+                    } else {
+                        let _ = fwd_pool.push_object([ObjectEntry::new(fwd_key, next)]);
+                    }
                 }
                 let leaf = fwd_pool.push(Const::method_ref(FuncId::new(77)));
+                let pushed_key = fwd_pool.push(Const::AccessorPlaceholder);
+                assert_eq!(pushed_key, fwd_key);
                 let head = ConstId::new(0);
 
                 assert!(fwd_pool.contains_method_ref(head));
@@ -2475,6 +2438,29 @@ mod tests {
                 assert!(Arc::ptr_eq(
                     idx.get_arc(head).unwrap(),
                     idx.get_arc(leaf).unwrap(),
+                ));
+
+                // Backward 3,000-deep alternating ArrayLiteral / ObjectLiteral chain.
+                let mut bwd_pool = ConstPool::new();
+                let bwd_key = bwd_pool.push(Const::AccessorPlaceholder);
+                let bwd_leaf = bwd_pool.push(Const::method_ref(FuncId::new(88)));
+                let mut bwd_cur = bwd_leaf;
+                for i in 0..depth {
+                    bwd_cur = if i % 2 == 0 {
+                        bwd_pool.push_array([bwd_cur])
+                    } else {
+                        bwd_pool.push_object([ObjectEntry::new(bwd_key, bwd_cur)])
+                    };
+                }
+                assert!(bwd_pool.contains_method_ref(bwd_cur));
+                let mut bwd_out = Vec::new();
+                bwd_pool.collect_method_refs(bwd_cur, &mut bwd_out);
+                assert_eq!(bwd_out, vec![FuncId::new(88)]);
+                let bwd_idx = ConstMethodIndex::build(&bwd_pool);
+                assert_eq!(bwd_idx.get(bwd_cur), &[FuncId::new(88)]);
+                assert!(Arc::ptr_eq(
+                    bwd_idx.get_arc(bwd_cur).unwrap(),
+                    bwd_idx.get_arc(bwd_leaf).unwrap(),
                 ));
             })
             .expect("spawn 256k thread");

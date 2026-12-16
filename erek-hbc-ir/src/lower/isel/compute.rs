@@ -332,7 +332,7 @@ pub(super) fn try_emit_scalar_const_reg8(
         ConstView::Undefined => {
             ctx.emit(HbcOp::LoadConstUndefined { dst: dst8 });
         }
-        ConstView::Accessor(_) | ConstView::MethodAffiliate(_) => {
+        ConstView::AccessorPlaceholder | ConstView::MethodAffiliate(_) => {
             if allow_literal_placeholder {
                 ctx.emit(HbcOp::LoadConstUndefined { dst: dst8 });
             } else {
@@ -342,10 +342,7 @@ pub(super) fn try_emit_scalar_const_reg8(
                 });
             }
         }
-        ConstView::BuiltinTypeIndex(_)
-        | ConstView::EtsImplements(_)
-        | ConstView::LiteralBufferRef(_)
-        | ConstView::TypedArrayLiteral { .. } => {
+        ConstView::TypedArrayLiteral { .. } => {
             return Err(LowerError::UnsupportedInstruction {
                 func: ctx.func_id,
                 message: format!("non-JS constant {c:?} cannot be lowered to Hermes bytecode"),
@@ -354,7 +351,7 @@ pub(super) fn try_emit_scalar_const_reg8(
         ConstView::Hole => {
             ctx.emit(HbcOp::LoadConstEmpty { dst: dst8 });
         }
-        ConstView::Null | ConstView::LitNull(_) => {
+        ConstView::Null => {
             ctx.emit(HbcOp::LoadConstNull { dst: dst8 });
         }
         ConstView::Bool(true) => {
@@ -362,16 +359,6 @@ pub(super) fn try_emit_scalar_const_reg8(
         }
         ConstView::Bool(false) => {
             ctx.emit(HbcOp::LoadConstFalse { dst: dst8 });
-        }
-        ConstView::Int8(b) => {
-            if b == 0 {
-                ctx.emit(HbcOp::LoadConstZero { dst: dst8 });
-            } else {
-                ctx.emit(HbcOp::LoadConstInt {
-                    dst: dst8,
-                    value: i32::from(b),
-                });
-            }
         }
         ConstView::Int32(raw) => {
             let v = raw as i32;

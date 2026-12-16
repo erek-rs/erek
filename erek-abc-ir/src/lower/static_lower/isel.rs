@@ -40,6 +40,8 @@ pub(crate) enum SymbolicStaticEntity {
     },
     /// Literal array constant (`StaticEntityKind::LiteralarrayId`).
     LiteralArray(ConstId),
+    /// Validated original literal-array occurrence (`StaticEntityKind::LiteralarrayId`, `#148` `B1`).
+    OriginalLiteralArray(erek_abc::LiteralArrayIdx),
     /// Structural union/interface property access (`ets.ldobj.name*` / `ets.stobj.name*`).
     ByNameField {
         /// Field identifier symbol.
@@ -149,11 +151,12 @@ fn meet_acc_state(preds: &[Edge], exit_states: &HashMap<BlockId, AccState>) -> A
 }
 
 /// Run static instruction selection over `func_id`.
-pub(crate) fn select_static(
+pub(crate) fn select_static_with_occurrences(
     module: &Module,
     func_id: FuncId,
     alloc: &StaticRegAlloc,
     fusion: &StaticFusion,
+    valid_occs: Option<&crate::fidelity::ValidOccurrences>,
 ) -> Result<StaticIselResult, LowerError> {
     let func = module
         .func(func_id)
@@ -229,6 +232,7 @@ pub(crate) fn select_static(
         alloc,
         fusion,
         use_counts: &use_counts,
+        valid_occs,
         pool: SymbolicEntityPool::default(),
         any_ic_counter: 0,
         next_internal_label: 0x8000_0000,
@@ -445,6 +449,7 @@ struct StaticIselCtx<'a> {
     alloc: &'a StaticRegAlloc,
     fusion: &'a StaticFusion,
     use_counts: &'a HashMap<ValueId, u32>,
+    valid_occs: Option<&'a crate::fidelity::ValidOccurrences>,
     pool: SymbolicEntityPool,
     any_ic_counter: u32,
     next_internal_label: u32,
@@ -628,7 +633,6 @@ impl<'a> StaticIselCtx<'a> {
         };
         match c {
             ConstView::Bool(b) => codes.push(StaticBytecode::Ldai(Imm(i64::from(b)))),
-            ConstView::Int8(n) => codes.push(StaticBytecode::Ldai(Imm(i64::from(n as i8)))),
             ConstView::Int32(n) => {
                 // Sign-extend `u32` bits as `i32 -> i64` so values `>= 0x8000_0000`
                 // fit `ldai`'s `i32::MIN..=i32::MAX` immediate check.
@@ -692,10 +696,6 @@ impl<'a> StaticIselCtx<'a> {
             match c {
                 ConstView::Bool(b) => {
                     codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(b))));
-                    return Ok(());
-                }
-                ConstView::Int8(n) => {
-                    codes.push(StaticBytecode::Movi(Reg(dst), Imm(i64::from(n as i8))));
                     return Ok(());
                 }
                 ConstView::Int32(n) => {
@@ -788,11 +788,20 @@ impl<'a> StaticIselCtx<'a> {
             }
 
             Op::AllocArray { shape: Some(cid) } => {
-                let eid = self.pool.intern(
-                    self.func_id,
-                    StaticEntityKind::LiteralarrayId,
-                    SymbolicStaticEntity::LiteralArray(*cid),
-                )?;
+                let sym_ent = match self.valid_occs.and_then(|occs| {
+                    occs.lookup(
+                        self.func_id,
+                        iid,
+                        crate::fidelity::LitOpKind::AllocArray,
+                        *cid,
+                    )
+                }) {
+                    Some(orig_idx) => SymbolicStaticEntity::OriginalLiteralArray(orig_idx),
+                    None => SymbolicStaticEntity::LiteralArray(*cid),
+                };
+                let eid =
+                    self.pool
+                        .intern(self.func_id, StaticEntityKind::LiteralarrayId, sym_ent)?;
                 if let Some(v) = res
                     && self.is_used(v)
                 {
@@ -1925,12 +1934,7 @@ impl<'a> StaticIselCtx<'a> {
             _ => None,
         };
         cid.and_then(|c| self.module.consts.get(c))
-            .is_some_and(|c| {
-                matches!(
-                    c,
-                    ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Int8(0)
-                )
-            })
+            .is_some_and(|c| matches!(c, ConstView::Int32(0) | ConstView::Bool(false)))
     }
 
     fn is_null_const(&self, val: ValueId) -> bool {
@@ -2333,10 +2337,7 @@ impl<'a> StaticIselCtx<'a> {
                 });
             };
             match (disc_kind, c) {
-                (
-                    RegKind::Bits32,
-                    ConstView::Int32(0) | ConstView::Bool(false) | ConstView::Int8(0),
-                ) => {
+                (RegKind::Bits32, ConstView::Int32(0) | ConstView::Bool(false)) => {
                     self.ensure_acc(data.discriminant, RegKind::Bits32, acc, codes)?;
                     codes.push(StaticBytecode::Jeqz(lbl));
                 }
@@ -2355,18 +2356,6 @@ impl<'a> StaticIselCtx<'a> {
                 (RegKind::Bits32, ConstView::Bool(b)) => {
                     let s0 = self.scratch(0)?;
                     codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(b))));
-                    self.ensure_acc_with_scratch(
-                        data.discriminant,
-                        RegKind::Bits32,
-                        2,
-                        acc,
-                        codes,
-                    )?;
-                    codes.push(StaticBytecode::Jeq(Reg(s0), lbl));
-                }
-                (RegKind::Bits32, ConstView::Int8(n)) => {
-                    let s0 = self.scratch(0)?;
-                    codes.push(StaticBytecode::Movi(Reg(s0), Imm(i64::from(n as i8))));
                     self.ensure_acc_with_scratch(
                         data.discriminant,
                         RegKind::Bits32,

@@ -2827,7 +2827,9 @@ fn strict_eq_key_of_lit(lit: &crate::expr::Lit) -> Option<SwitchStrictEqKey> {
     const MAX_SAFE_INT_MAG: u64 = 9_007_199_254_740_991;
     use crate::expr::Lit;
     match lit {
-        Lit::Undefined | Lit::Hole | Lit::MethodRef(_) => Some(SwitchStrictEqKey::Undefined),
+        Lit::Undefined | Lit::Hole | Lit::AccessorPlaceholder | Lit::MethodRef(_) => {
+            Some(SwitchStrictEqKey::Undefined)
+        }
         Lit::Null => Some(SwitchStrictEqKey::Null),
         Lit::Bool(b) => Some(SwitchStrictEqKey::Bool(*b)),
         Lit::Number(bits) => {

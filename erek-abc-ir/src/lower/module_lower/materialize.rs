@@ -11,22 +11,11 @@ use erek_abc::{
 use erek_ir::{ConstId, ConstView, FuncId, LitMethodKind, Module, ObjectEntry, Sym, TypedArrayTag};
 
 use super::intern_sym;
+use crate::fidelity::AbcFidelity;
 use crate::lower::LowerError;
+use crate::lower::isel::SymbolicLiteral;
 use crate::lower::layout::{LayoutResult, LoweredTryBlock};
 use crate::lower::method_body::{BaseEntityIndex, relocate_and_compact_entities_in_place};
-
-#[derive(Clone, Copy)]
-enum MatNestedWrap {
-    Array,
-    BufferRef { wrapper_cid: ConstId },
-}
-
-fn wrap_literal_array_value(wrap: MatNestedWrap, idx: LiteralArrayIdx) -> LiteralValue {
-    match wrap {
-        MatNestedWrap::Array => LiteralValue::LiteralArray(idx),
-        MatNestedWrap::BufferRef { .. } => LiteralValue::LiteralBufferIndex(idx),
-    }
-}
 
 pub(crate) struct Materializer<'m, 'f> {
     module: &'m Module,
@@ -34,6 +23,7 @@ pub(crate) struct Materializer<'m, 'f> {
     literal_arrays: &'f mut Vec<LiteralArray>,
     func_to_method_idx: &'m [MethodIdx],
     base_index: Option<&'m BaseEntityIndex>,
+    is_static_dialect: bool,
     /// Lazy dense `ConstId -> Option<LiteralArrayIdx>` cache (`None` = unvisited,
     /// `Some(Some(idx))` = materialized, `Some(None)` = permanently invalid/cyclic,
     /// `#103`).
@@ -49,6 +39,7 @@ impl<'m, 'f> Materializer<'m, 'f> {
         literal_arrays: &'f mut Vec<LiteralArray>,
         func_to_method_idx: &'m [MethodIdx],
         base_index: Option<&'m BaseEntityIndex>,
+        is_static_dialect: bool,
     ) -> Self {
         Self {
             module,
@@ -56,9 +47,30 @@ impl<'m, 'f> Materializer<'m, 'f> {
             literal_arrays,
             func_to_method_idx,
             base_index,
+            is_static_dialect,
             synth_shapes: Vec::new(),
             synth_inline_typed: HashMap::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn strings(&self) -> &StringPool {
+        self.strings
+    }
+
+    #[inline]
+    pub(crate) fn strings_mut(&mut self) -> &mut StringPool {
+        self.strings
+    }
+
+    #[inline]
+    pub(crate) fn literal_arrays(&self) -> &[LiteralArray] {
+        self.literal_arrays
+    }
+
+    #[inline]
+    pub(crate) fn strings_and_lits_mut(&mut self) -> (&mut StringPool, &mut Vec<LiteralArray>) {
+        (self.strings, self.literal_arrays)
     }
 
     pub(super) fn build_method_body_owned(
@@ -100,6 +112,86 @@ impl<'m, 'f> Materializer<'m, 'f> {
                     EntityKind::LiteralarrayId => {
                         let cid = ConstId::new(raw);
                         self.literal_array_idx(cid)
+                            .map(EntityRef::LiteralArray)
+                            .ok_or(LowerError::UntraceableEntity {
+                                func: func_id,
+                                kind,
+                                raw,
+                            })
+                    }
+                }
+            })?;
+
+        let try_blocks = self.materialize_try_blocks(&result.try_blocks, func_id)?;
+
+        Ok(MethodBody {
+            num_vregs: u32::from(result.num_regs),
+            num_args: param_count as u32,
+            code: MethodCode::Decoded(result.bytecodes),
+            entities,
+            try_blocks,
+            ic_size: Some(result.ic_size),
+        })
+    }
+
+    pub(crate) fn build_lossless_method_body_owned(
+        &mut self,
+        func_id: FuncId,
+        mut result: LayoutResult,
+        symbolic_literals: &[SymbolicLiteral],
+        fidelity: &AbcFidelity,
+        mut resolve_orig_lit: impl FnMut(&mut Self, LiteralArrayIdx) -> Option<LiteralArrayIdx>,
+    ) -> Result<MethodBody, LowerError> {
+        let param_count = self
+            .module
+            .func(func_id)
+            .map(|f| f.params.len())
+            .unwrap_or_default();
+
+        let entities =
+            relocate_and_compact_entities_in_place(func_id, &mut result.bytecodes, |kind, raw| {
+                match kind {
+                    EntityKind::StringId => {
+                        let sym = Sym::new(raw);
+                        if let Some(r) = self.base_index
+                            && let Some(eref) = r.string_ref(self.module, self.strings, sym)
+                        {
+                            Ok(eref)
+                        } else {
+                            let sid = intern_sym(&self.module.sym, self.strings, sym).ok_or(
+                                LowerError::UntraceableEntity {
+                                    func: func_id,
+                                    kind,
+                                    raw,
+                                },
+                            )?;
+                            Ok(EntityRef::String {
+                                id: sid,
+                                source_offset: fidelity.string_source_offset(&self.module.sym, sym),
+                            })
+                        }
+                    }
+                    EntityKind::MethodId => {
+                        self.method_ref(FuncId::new(raw))
+                            .ok_or(LowerError::UntraceableEntity {
+                                func: func_id,
+                                kind,
+                                raw,
+                            })
+                    }
+                    EntityKind::LiteralarrayId => {
+                        let sym_lit = symbolic_literals.get(raw as usize).copied().ok_or(
+                            LowerError::UntraceableEntity {
+                                func: func_id,
+                                kind,
+                                raw,
+                            },
+                        )?;
+                        let idx_opt = match sym_lit {
+                            SymbolicLiteral::Original(orig_idx) => resolve_orig_lit(self, orig_idx),
+                            SymbolicLiteral::Canonical(cid) => self.literal_array_idx(cid),
+                        };
+                        idx_opt
                             .map(EntityRef::LiteralArray)
                             .ok_or(LowerError::UntraceableEntity {
                                 func: func_id,
@@ -189,6 +281,17 @@ impl<'m, 'f> Materializer<'m, 'f> {
     }
 
     pub(crate) fn literal_array_idx(&mut self, shape: ConstId) -> Option<LiteralArrayIdx> {
+        self.literal_array_idx_with_guard(shape, None)
+    }
+
+    fn literal_array_idx_with_guard(
+        &mut self,
+        shape: ConstId,
+        forbidden_root: Option<ConstId>,
+    ) -> Option<LiteralArrayIdx> {
+        if forbidden_root == Some(shape) {
+            return None;
+        }
         if let Some(base) = self.base_index
             && let Some(idx) = base.literal_array_idx(shape)
         {
@@ -201,7 +304,47 @@ impl<'m, 'f> Materializer<'m, 'f> {
         if let Some(&Some(cached)) = self.synth_shapes.get(shape_usize) {
             return cached;
         }
-        self.materialize_shape_tree(shape)
+        self.materialize_shape_tree(shape, forbidden_root)
+    }
+
+    /// Materialize a composite [`ConstId`] (`ArrayLiteral`, `TypedArrayLiteral`,
+    /// or `ObjectLiteral`) iteratively into inline `AnnotationValue::LiteralArray`
+    /// elements (`#148` `B2`).
+    pub(crate) fn materialize_inline_annotation_literal_array(
+        &mut self,
+        root_cid: ConstId,
+    ) -> Option<Vec<LiteralValue>> {
+        let module = self.module;
+        let root_const = module.consts.get(root_cid)?;
+        if let ConstView::TypedArrayLiteral { tag, items } = root_const {
+            let lv = self.get_or_materialize_inline_typed(root_cid, tag, items)?;
+            return Some(vec![lv]);
+        }
+        if let ConstView::ArrayLiteral(arr_items) = root_const
+            && arr_items.len() == 1
+            && let Some(ConstView::TypedArrayLiteral { tag, items }) =
+                module.consts.get(arr_items[0])
+        {
+            let lv = self.get_or_materialize_inline_typed(arr_items[0], tag, items)?;
+            return Some(vec![lv]);
+        }
+        let (mut cursor, cap, _) = ShapeCursor::from_const(root_const)?;
+        let mut out = Vec::with_capacity(cap);
+        while let Some(child_cid) = cursor.next_id() {
+            let elem = module.consts.get(child_cid)?;
+            if matches!(
+                elem,
+                ConstView::ArrayLiteral(_)
+                    | ConstView::ObjectLiteral(_)
+                    | ConstView::TypedArrayLiteral { .. }
+            ) {
+                let child_idx = self.literal_array_idx_with_guard(child_cid, Some(root_cid))?;
+                out.push(LiteralValue::LiteralArray(child_idx));
+            } else {
+                out.push(self.materialize_scalar_elem(elem)?);
+            }
+        }
+        Some(out)
     }
 
     #[inline]
@@ -221,29 +364,11 @@ impl<'m, 'f> Materializer<'m, 'f> {
         }
     }
 
-    fn finish_wrapper_chain(&mut self, chain: &[ConstId], val: Option<LiteralArrayIdx>) {
-        for &cid in chain {
-            self.record_synth(cid, val);
-        }
-    }
-
-    fn abort_mat_stack(
-        &mut self,
-        chain: &[ConstId],
-        cur: ShapeFrame<'_>,
-        stack: Vec<ShapeFrame<'_>>,
-    ) {
+    fn abort_mat_stack(&mut self, cur: ShapeFrame<'_>, stack: Vec<ShapeFrame<'_>>) {
         self.record_synth(cur.cid, None);
-        if let Some(MatNestedWrap::BufferRef { wrapper_cid }) = cur.parent_wrap {
-            self.record_synth(wrapper_cid, None);
-        }
         for f in stack {
             self.record_synth(f.cid, None);
-            if let Some(MatNestedWrap::BufferRef { wrapper_cid }) = f.parent_wrap {
-                self.record_synth(wrapper_cid, None);
-            }
         }
-        self.finish_wrapper_chain(chain, None);
     }
 
     fn get_or_materialize_inline_typed(
@@ -260,57 +385,77 @@ impl<'m, 'f> Materializer<'m, 'f> {
         computed
     }
 
-    fn materialize_shape_tree(&mut self, root_cid: ConstId) -> Option<LiteralArrayIdx> {
+    fn materialize_standalone_typed_array(
+        &mut self,
+        ta_cid: ConstId,
+        tag: TypedArrayTag,
+        items: &[ConstId],
+        active: &HashSet<ConstId>,
+    ) -> Option<LiteralArrayIdx> {
+        if let Some(cached) = self.lookup_cached_standalone(ta_cid) {
+            return cached;
+        }
+        if active.contains(&ta_cid) {
+            return None;
+        }
+        let res = self
+            .get_or_materialize_inline_typed(ta_cid, tag, items)
+            .map(|lit_val| {
+                let idx = LiteralArrayIdx(self.literal_arrays.len() as u32);
+                self.literal_arrays.push(LiteralArray::new(vec![lit_val]));
+                idx
+            });
+        self.record_synth(ta_cid, res);
+        res
+    }
+
+    fn materialize_shape_tree(
+        &mut self,
+        root_cid: ConstId,
+        forbidden_root: Option<ConstId>,
+    ) -> Option<LiteralArrayIdx> {
         let module = self.module;
         if self.synth_shapes.is_empty() && !module.consts.is_empty() {
             self.synth_shapes.resize(module.consts.len(), None);
         }
 
+        if let Some(cached) = self.lookup_cached_standalone(root_cid) {
+            return cached;
+        }
+        let root_const = module.consts.get(root_cid)?;
+
         let mut active: HashSet<ConstId> = HashSet::new();
-        let mut wrapper_chain: Vec<ConstId> = Vec::new();
-        let mut actual_root = root_cid;
-        let root_const = loop {
-            if let Some(cached) = self.lookup_cached_standalone(actual_root) {
-                self.finish_wrapper_chain(&wrapper_chain, cached);
-                return cached;
-            }
-            if !active.insert(actual_root) {
-                self.finish_wrapper_chain(&wrapper_chain, None);
-                return None;
-            }
-            let Some(c) = module.consts.get(actual_root) else {
-                self.finish_wrapper_chain(&wrapper_chain, None);
-                return None;
-            };
-            match c {
-                ConstView::LiteralBufferRef(inner) => {
-                    wrapper_chain.push(actual_root);
-                    actual_root = inner;
-                }
-                other => break other,
-            }
-        };
+        if let Some(forbid) = forbidden_root {
+            active.insert(forbid);
+        }
 
         if let ConstView::TypedArrayLiteral { tag, items } = root_const {
-            let res = self
-                .get_or_materialize_inline_typed(actual_root, tag, items)
-                .map(|lit_val| {
-                    let idx = LiteralArrayIdx(self.literal_arrays.len() as u32);
-                    self.literal_arrays.push(LiteralArray::new(vec![lit_val]));
-                    idx
-                });
-            self.record_synth(actual_root, res);
-            self.finish_wrapper_chain(&wrapper_chain, res);
+            return self.materialize_standalone_typed_array(root_cid, tag, items, &active);
+        }
+        if let ConstView::ArrayLiteral(arr_items) = root_const
+            && arr_items.len() == 1
+            && let Some(ConstView::TypedArrayLiteral { tag, items }) =
+                module.consts.get(arr_items[0])
+        {
+            if !active.insert(root_cid) {
+                return None;
+            }
+            let res = self.materialize_standalone_typed_array(arr_items[0], tag, items, &active);
+            self.record_synth(root_cid, res);
             return res;
         }
-        let Some((root_cursor, root_cap)) = ShapeCursor::from_const(root_const) else {
-            self.record_synth(actual_root, None);
-            self.finish_wrapper_chain(&wrapper_chain, None);
+        if !active.insert(root_cid) {
+            return None;
+        }
+
+        let Some((root_cursor, root_cap, root_is_single_arr)) = ShapeCursor::from_const(root_const)
+        else {
+            self.record_synth(root_cid, None);
             return None;
         };
         let mut stack = vec![ShapeFrame {
-            cid: actual_root,
-            parent_wrap: None,
+            cid: root_cid,
+            is_single_elem_array: root_is_single_arr,
             cursor: root_cursor,
             values: Vec::with_capacity(root_cap),
         }];
@@ -318,141 +463,105 @@ impl<'m, 'f> Materializer<'m, 'f> {
         'outer: while let Some(mut frame) = stack.pop() {
             while let Some(child_cid) = frame.cursor.next_id() {
                 let Some(elem) = module.consts.get(child_cid) else {
-                    self.abort_mat_stack(&wrapper_chain, frame, stack);
+                    self.abort_mat_stack(frame, stack);
                     return None;
                 };
                 if let ConstView::TypedArrayLiteral { tag, items } = elem {
-                    let Some(lit_val) = self.get_or_materialize_inline_typed(child_cid, tag, items)
-                    else {
-                        self.abort_mat_stack(&wrapper_chain, frame, stack);
-                        return None;
-                    };
-                    frame.values.push(lit_val);
+                    if frame.is_single_elem_array {
+                        let Some(lit_val) =
+                            self.get_or_materialize_inline_typed(child_cid, tag, items)
+                        else {
+                            self.abort_mat_stack(frame, stack);
+                            return None;
+                        };
+                        frame.values.push(lit_val);
+                    } else {
+                        // `B5`: Both dynamic and static `.abc` formats require
+                        // `LiteralValue::Array*` to be the sole element of its
+                        // `LiteralArray`. Inside a multi-element `ArrayLiteral` or
+                        // `ObjectLiteral`, materialize the `TypedArrayLiteral` as its
+                        // own standalone 1-element `LiteralArray` and reference it via
+                        // `LiteralValue::LiteralArray(child_idx)`.
+                        let Some(child_idx) =
+                            self.materialize_standalone_typed_array(child_cid, tag, items, &active)
+                        else {
+                            self.abort_mat_stack(frame, stack);
+                            return None;
+                        };
+                        frame.values.push(LiteralValue::LiteralArray(child_idx));
+                    }
                     continue;
                 }
-                let nested = match elem {
-                    ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_) => {
-                        Some((child_cid, elem, MatNestedWrap::Array))
-                    }
-                    ConstView::LiteralBufferRef(inner_cid) => {
-                        if active.contains(&child_cid) {
-                            self.abort_mat_stack(&wrapper_chain, frame, stack);
-                            return None;
-                        }
-                        let Some(inner_elem) = module.consts.get(inner_cid) else {
-                            self.record_synth(child_cid, None);
-                            self.abort_mat_stack(&wrapper_chain, frame, stack);
-                            return None;
-                        };
-                        if let ConstView::TypedArrayLiteral { tag, items } = inner_elem {
-                            let child_opt = if let Some(cached) =
-                                self.lookup_cached_standalone(inner_cid)
-                            {
-                                cached
-                            } else if active.contains(&inner_cid) {
-                                None
-                            } else {
-                                let built = self
-                                    .get_or_materialize_inline_typed(inner_cid, tag, items)
-                                    .map(|lit_val| {
-                                        let idx = LiteralArrayIdx(self.literal_arrays.len() as u32);
-                                        self.literal_arrays.push(LiteralArray::new(vec![lit_val]));
-                                        idx
-                                    });
-                                self.record_synth(inner_cid, built);
-                                built
-                            };
-                            self.record_synth(child_cid, child_opt);
-                            let Some(child_idx) = child_opt else {
-                                self.abort_mat_stack(&wrapper_chain, frame, stack);
-                                return None;
-                            };
-                            frame
-                                .values
-                                .push(LiteralValue::LiteralBufferIndex(child_idx));
-                            continue;
-                        }
-                        if !matches!(
-                            inner_elem,
-                            ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_)
-                        ) {
-                            self.abort_mat_stack(&wrapper_chain, frame, stack);
-                            return None;
-                        }
-                        Some((
-                            inner_cid,
-                            inner_elem,
-                            MatNestedWrap::BufferRef {
-                                wrapper_cid: child_cid,
-                            },
-                        ))
-                    }
-                    _ => None,
-                };
 
-                if let Some((target_cid, target_elem, wrap)) = nested {
-                    if let Some(cached_opt) = self.lookup_cached_standalone(target_cid) {
-                        if let MatNestedWrap::BufferRef { wrapper_cid } = wrap {
-                            self.record_synth(wrapper_cid, cached_opt);
-                        }
+                if matches!(
+                    elem,
+                    ConstView::ArrayLiteral(_) | ConstView::ObjectLiteral(_)
+                ) {
+                    if let Some(cached_opt) = self.lookup_cached_standalone(child_cid) {
                         let Some(child_idx) = cached_opt else {
-                            self.abort_mat_stack(&wrapper_chain, frame, stack);
+                            self.abort_mat_stack(frame, stack);
                             return None;
                         };
-                        frame.values.push(wrap_literal_array_value(wrap, child_idx));
+                        frame.values.push(LiteralValue::LiteralArray(child_idx));
                         continue;
                     }
-                    if active.contains(&target_cid) {
-                        if let MatNestedWrap::BufferRef { wrapper_cid } = wrap {
-                            self.record_synth(wrapper_cid, None);
-                        }
-                        self.abort_mat_stack(&wrapper_chain, frame, stack);
+                    if active.contains(&child_cid) {
+                        self.abort_mat_stack(frame, stack);
                         return None;
                     }
-                    let Some((child_cursor, child_cap)) = ShapeCursor::from_const(target_elem)
+                    if let ConstView::ArrayLiteral(arr_items) = elem
+                        && arr_items.len() == 1
+                        && let Some(ConstView::TypedArrayLiteral { tag, items }) =
+                            module.consts.get(arr_items[0])
+                    {
+                        active.insert(child_cid);
+                        let child_opt = self.materialize_standalone_typed_array(
+                            arr_items[0],
+                            tag,
+                            items,
+                            &active,
+                        );
+                        active.remove(&child_cid);
+                        self.record_synth(child_cid, child_opt);
+                        let Some(child_idx) = child_opt else {
+                            self.abort_mat_stack(frame, stack);
+                            return None;
+                        };
+                        frame.values.push(LiteralValue::LiteralArray(child_idx));
+                        continue;
+                    }
+                    let Some((child_cursor, child_cap, child_is_single_arr)) =
+                        ShapeCursor::from_const(elem)
                     else {
-                        self.record_synth(target_cid, None);
-                        if let MatNestedWrap::BufferRef { wrapper_cid } = wrap {
-                            self.record_synth(wrapper_cid, None);
-                        }
-                        self.abort_mat_stack(&wrapper_chain, frame, stack);
+                        self.record_synth(child_cid, None);
+                        self.abort_mat_stack(frame, stack);
                         return None;
                     };
-                    if let MatNestedWrap::BufferRef { wrapper_cid } = wrap {
-                        active.insert(wrapper_cid);
-                    }
-                    active.insert(target_cid);
+                    active.insert(child_cid);
                     stack.push(frame);
                     stack.push(ShapeFrame {
-                        cid: target_cid,
-                        parent_wrap: Some(wrap),
+                        cid: child_cid,
+                        is_single_elem_array: child_is_single_arr,
                         cursor: child_cursor,
                         values: Vec::with_capacity(child_cap),
                     });
                     continue 'outer;
                 }
+
                 let Some(scalar) = self.materialize_scalar_elem(elem) else {
-                    self.abort_mat_stack(&wrapper_chain, frame, stack);
+                    self.abort_mat_stack(frame, stack);
                     return None;
                 };
                 frame.values.push(scalar);
             }
 
             active.remove(&frame.cid);
-            if let Some(MatNestedWrap::BufferRef { wrapper_cid }) = frame.parent_wrap {
-                active.remove(&wrapper_cid);
-            }
             let idx = LiteralArrayIdx(self.literal_arrays.len() as u32);
             self.literal_arrays.push(LiteralArray::new(frame.values));
             self.record_synth(frame.cid, Some(idx));
-            if let Some(MatNestedWrap::BufferRef { wrapper_cid }) = frame.parent_wrap {
-                self.record_synth(wrapper_cid, Some(idx));
-            }
             if let Some(parent) = stack.last_mut() {
-                let wrap = frame.parent_wrap.unwrap_or(MatNestedWrap::Array);
-                parent.values.push(wrap_literal_array_value(wrap, idx));
+                parent.values.push(LiteralValue::LiteralArray(idx));
             } else {
-                self.finish_wrapper_chain(&wrapper_chain, Some(idx));
                 return Some(idx);
             }
         }
@@ -462,22 +571,16 @@ impl<'m, 'f> Materializer<'m, 'f> {
     fn materialize_scalar_elem(&mut self, c: ConstView<'_>) -> Option<LiteralValue> {
         Some(match c {
             ConstView::Bool(b) => LiteralValue::Bool(b),
-            ConstView::Int8(n) => LiteralValue::Integer8(n),
             ConstView::Int32(n) => LiteralValue::Integer(n),
+            ConstView::Int64(n) if self.is_static_dialect => LiteralValue::BigInt(n),
             ConstView::Float32(bits) => LiteralValue::Float(f32::from_bits(bits)),
             ConstView::Number(bits) => LiteralValue::Double(f64::from_bits(bits)),
-            ConstView::Accessor(n) => LiteralValue::Accessor(n),
+            ConstView::AccessorPlaceholder => LiteralValue::Accessor(0),
             ConstView::MethodAffiliate(n) => LiteralValue::MethodAffiliate(n),
-            ConstView::BuiltinTypeIndex(n) => LiteralValue::BuiltinTypeIndex(n),
-            ConstView::LitNull(n) => LiteralValue::NullValue(n),
             ConstView::Null | ConstView::Undefined | ConstView::Hole => LiteralValue::NullValue(0),
             ConstView::String(sym) | ConstView::BigInt(sym) => {
                 let sid = intern_sym(&self.module.sym, self.strings, sym)?;
                 LiteralValue::String(sid)
-            }
-            ConstView::EtsImplements(sym) => {
-                let sid = intern_sym(&self.module.sym, self.strings, sym)?;
-                LiteralValue::EtsImplements(sid)
             }
             ConstView::MethodRef { func, kind } => {
                 let midx = self.method_idx(func)?;
@@ -493,8 +596,7 @@ impl<'m, 'f> Materializer<'m, 'f> {
             | ConstView::UInt64(_)
             | ConstView::ArrayLiteral(_)
             | ConstView::TypedArrayLiteral { .. }
-            | ConstView::ObjectLiteral(_)
-            | ConstView::LiteralBufferRef(_) => return None,
+            | ConstView::ObjectLiteral(_) => return None,
         })
     }
 
@@ -510,7 +612,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 for &cid in items {
                     let b = match module.consts.get(cid)? {
                         ConstView::Bool(b) => b,
-                        ConstView::Int8(n) if n <= 1 => n != 0,
                         ConstView::Int32(n) if n <= 1 => n != 0,
                         _ => return None,
                     };
@@ -522,7 +623,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        ConstView::Int8(n) => n,
                         ConstView::Int32(n) => u8::try_from(n).ok()?,
                         ConstView::UInt64(n) => u8::try_from(n).ok()?,
                         ConstView::Int64(n) => u8::try_from(n).ok()?,
@@ -536,7 +636,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        ConstView::Int8(n) => n as i8,
                         ConstView::Int32(n) => i8::try_from(n as i32).ok()?,
                         ConstView::Int64(n) => i8::try_from(n).ok()?,
                         _ => return None,
@@ -549,7 +648,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        ConstView::Int8(n) => u16::from(n),
                         ConstView::Int32(n) => u16::try_from(n).ok()?,
                         ConstView::UInt64(n) => u16::try_from(n).ok()?,
                         ConstView::Int64(n) => u16::try_from(n).ok()?,
@@ -563,7 +661,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        ConstView::Int8(n) => i16::from(n as i8),
                         ConstView::Int32(n) => i16::try_from(n as i32).ok()?,
                         ConstView::Int64(n) => i16::try_from(n).ok()?,
                         _ => return None,
@@ -576,7 +673,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        ConstView::Int8(n) => u32::from(n),
                         ConstView::Int32(n) => n,
                         ConstView::UInt64(n) => u32::try_from(n).ok()?,
                         ConstView::Int64(n) => u32::try_from(n).ok()?,
@@ -590,7 +686,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                 let mut out = Vec::with_capacity(items.len());
                 for &cid in items {
                     let v = match module.consts.get(cid)? {
-                        ConstView::Int8(n) => i32::from(n as i8),
                         ConstView::Int32(n) => n as i32,
                         ConstView::Int64(n) => i32::try_from(n).ok()?,
                         _ => return None,
@@ -606,7 +701,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                         ConstView::UInt64(n) => n,
                         ConstView::Int64(n) => u64::try_from(n).ok()?,
                         ConstView::Int32(n) => u64::from(n),
-                        ConstView::Int8(n) => u64::from(n),
                         _ => return None,
                     };
                     out.push(v);
@@ -620,7 +714,6 @@ impl<'m, 'f> Materializer<'m, 'f> {
                         ConstView::Int64(n) => n,
                         ConstView::UInt64(n) => i64::try_from(n).ok()?,
                         ConstView::Int32(n) => i64::from(n as i32),
-                        ConstView::Int8(n) => i64::from(n as i8),
                         _ => return None,
                     };
                     out.push(v);
@@ -678,11 +771,15 @@ enum ShapeCursor<'t> {
 }
 
 impl<'t> ShapeCursor<'t> {
-    fn from_const(tree: ConstView<'t>) -> Option<(Self, usize)> {
+    fn from_const(tree: ConstView<'t>) -> Option<(Self, usize, bool)> {
         match tree {
-            ConstView::ArrayLiteral(items) => Some((Self::Array { items, next: 0 }, items.len())),
+            ConstView::ArrayLiteral(items) => Some((
+                Self::Array { items, next: 0 },
+                items.len(),
+                items.len() == 1,
+            )),
             ConstView::ObjectLiteral(entries) => {
-                Some((Self::Object { entries, next: 0 }, entries.len() * 2))
+                Some((Self::Object { entries, next: 0 }, entries.len() * 2, false))
             }
             _ => None,
         }
@@ -711,7 +808,7 @@ impl<'t> ShapeCursor<'t> {
 
 struct ShapeFrame<'t> {
     cid: ConstId,
-    parent_wrap: Option<MatNestedWrap>,
+    is_single_elem_array: bool,
     cursor: ShapeCursor<'t>,
     values: Vec<LiteralValue>,
 }

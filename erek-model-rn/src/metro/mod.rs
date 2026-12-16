@@ -319,23 +319,13 @@ fn extract_dep_map(
         },
         _ => None,
     };
-    if let Some(mut cid) = shape_cid {
-        let mut hops = 0usize;
-        while hops < 16 {
-            hops += 1;
-            match module.consts.get(cid) {
-                Some(ConstView::LiteralBufferRef(inner)) => cid = inner,
-                Some(
-                    ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. },
-                ) => {
-                    for (idx, &elem_cid) in items.iter().enumerate() {
-                        if let Some(tid) = const_u32_from_const(module, elem_cid) {
-                            map.insert(idx as u32, tid);
-                        }
-                    }
-                    break;
-                }
-                _ => break,
+    if let Some(cid) = shape_cid
+        && let Some(ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. }) =
+            module.consts.get(cid)
+    {
+        for (idx, &elem_cid) in items.iter().enumerate() {
+            if let Some(tid) = const_u32_from_const(module, elem_cid) {
+                map.insert(idx as u32, tid);
             }
         }
     }

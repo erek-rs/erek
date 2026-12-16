@@ -19,10 +19,16 @@
 //!   intern losslessly as content-keyed [`Sym`]s (UTF-8 or raw MUTF-8 bytes);
 //!   method references resolve via dense [`erek_abc::MethodIdx`] slots into
 //!   [`FuncId`] indices (never name-keyed, never raw offsets).
-//! - **Literal arrays → [`erek_ir::ConstPool`]** — lossless typed [`Const`]
-//!   trees (including nested arrays, literal-buffer refs, and inline typed
-//!   primitive/string arrays), with method references lifted to
-//!   [`Const::MethodRef`].
+//! - **Literal arrays → [`erek_ir::ConstPool`] vs. [`crate::LiftedAbc`]** —
+//!   [`crate::lift_file`] projects `.abc` literal arrays into canonical typed
+//!   [`Const`] trees in [`erek_ir::ConstPool`] (including nested arrays,
+//!   literal-buffer refs, inline typed primitive/string arrays, and
+//!   [`Const::MethodRef`]), normalizing wire-level scalar tags (`Integer8` vs.
+//!   `Integer`, `BuiltinTypeIndex`, `EtsImplements`, `AsyncMethod`, etc.) to
+//!   canonical IR shapes; [`crate::lift_lossless`] additionally captures
+//!   per-instruction literal occurrences and exact wire-tag templates inside
+//!   [`crate::LiftedAbc`] for [`crate::lower_lossless`] and
+//!   [`crate::rewrite_lossless`].
 //! - **Module records → [`erek_ir::ModuleRecord`] / [`erek_ir::EsModule`]** —
 //!   standalone `_ESModuleRecord` and `--merge-abc` `moduleRecordIdx`
 //!   field blobs (`FieldValue::ModuleData`) parse into declarations with
@@ -87,6 +93,7 @@ use self::cfg::{RawCfg, build_cfg};
 
 pub use self::static_lift::{lift_static_file, lift_static_file_with_options};
 pub use self::translate::{SuperKeyForm, super_key};
+pub use crate::fidelity::LiftedAbc;
 
 const PARALLEL_MIN_METHODS: usize = 32;
 const PARALLEL_MIN_BYTECODES: usize = 1_024;
@@ -319,17 +326,17 @@ pub(crate) trait LiftBackend<'f> {
         self.backend_const_shape(Const::ObjectLiteral(Vec::new()))
     }
 
-    fn backend_resolve_lit_array(
-        &mut self,
-        table_idx: u32,
-        wrap: resolve::LitWrap,
-    ) -> Result<ConstId, LiftError>;
+    fn backend_resolve_lit_array(&mut self, table_idx: u32) -> Result<ConstId, LiftError>;
 
-    fn backend_try_lit_array_or_null(
+    fn backend_try_lit_array_or_null(&mut self, table_idx: u32) -> Result<ConstId, LiftError>;
+
+    fn backend_record_lit_occurrence(
         &mut self,
-        table_idx: u32,
-        wrap: resolve::LitWrap,
-    ) -> Result<ConstId, LiftError>;
+        func_id: FuncId,
+        inst_id: InstId,
+        op_kind: crate::fidelity::LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    );
 
     fn backend_this_param_index(&self, fd: &FunctionData) -> Option<usize>;
     fn backend_is_const_bool(&self, cid: ConstId) -> bool;
@@ -365,10 +372,14 @@ pub(crate) struct Lifter<'f> {
     pub(crate) class_to_id: HashMap<erek_abc::StringId, ClassId>,
     /// Dense field index (`FieldIdx`) → `(owning ClassId, FieldId)` (`#50`).
     pub(crate) field_ids: Vec<(ClassId, FieldId)>,
-    /// `(literal_array_idx, wrapper_kind)` → pooled [`ConstId`] (memoized).
-    pub(crate) lit_cache: HashMap<(u32, resolve::LitWrap), ConstId>,
+    /// `literal_array_idx` → pooled [`ConstId`] (memoized).
+    pub(crate) lit_cache: HashMap<u32, ConstId>,
     /// Cycle guard for nested literal arrays.
     pub(crate) lit_active: BTreeSet<u32>,
+    /// Whether to record per-instruction literal-array occurrences for [`LiftedAbc`].
+    pub(crate) record_fidelity: bool,
+    /// Encounter-ordered literal-array instruction occurrences (populated only when `record_fidelity` is `true`).
+    pub(crate) raw_occurrences: Vec<crate::fidelity::RawLitOccurrence>,
     /// Deduplicated `Arc<str>` debug source-code payloads keyed by `StringId` (`#58` `R3-A6`).
     pub(crate) source_code_cache: HashMap<erek_abc::StringId, Arc<str>>,
     /// `_ESModuleRecord` blobs, in class/field iteration order.
@@ -387,7 +398,12 @@ pub(crate) struct Lifter<'f> {
 }
 
 impl<'f> Lifter<'f> {
+    #[cfg(test)]
     fn new(file: &'f File) -> Self {
+        Self::new_with_fidelity(file, false)
+    }
+
+    pub(crate) fn new_with_fidelity(file: &'f File, record_fidelity: bool) -> Self {
         let dialect = match file.dialect() {
             Some(erek_abc::Dialect::Static) => erek_ir::Dialect::StaticArkTS,
             Some(erek_abc::Dialect::DynamicModern | erek_abc::Dialect::DynamicLegacy) | None => {
@@ -403,6 +419,8 @@ impl<'f> Lifter<'f> {
             field_ids: Vec::new(),
             lit_cache: HashMap::new(),
             lit_active: BTreeSet::new(),
+            record_fidelity,
+            raw_occurrences: Vec::new(),
             source_code_cache: HashMap::new(),
             module_datas: Vec::new(),
             module_phases: Vec::new(),
@@ -581,24 +599,35 @@ impl<'f> LiftBackend<'f> for Lifter<'f> {
     }
 
     #[inline]
-    fn backend_resolve_lit_array(
-        &mut self,
-        table_idx: u32,
-        wrap: resolve::LitWrap,
-    ) -> Result<ConstId, LiftError> {
-        resolve::const_for_literal_array_with_wrap(self, table_idx, wrap)
+    fn backend_resolve_lit_array(&mut self, table_idx: u32) -> Result<ConstId, LiftError> {
+        resolve::const_for_literal_array(self, table_idx)
     }
 
     #[inline]
-    fn backend_try_lit_array_or_null(
-        &mut self,
-        table_idx: u32,
-        wrap: resolve::LitWrap,
-    ) -> Result<ConstId, LiftError> {
-        match resolve::const_for_literal_array_with_wrap(self, table_idx, wrap) {
+    fn backend_try_lit_array_or_null(&mut self, table_idx: u32) -> Result<ConstId, LiftError> {
+        match resolve::const_for_literal_array(self, table_idx) {
             Ok(cid) => Ok(cid),
             Err(e @ LiftError::ConstPoolOverflow(_)) => Err(e),
             Err(_) => Ok(self.module.consts.try_intern(Const::Null)?),
+        }
+    }
+
+    #[inline]
+    fn backend_record_lit_occurrence(
+        &mut self,
+        func_id: FuncId,
+        inst_id: InstId,
+        op_kind: crate::fidelity::LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    ) {
+        if self.record_fidelity {
+            self.raw_occurrences
+                .push(crate::fidelity::RawLitOccurrence {
+                    func: func_id,
+                    inst: inst_id,
+                    op_kind,
+                    orig_idx,
+                });
         }
     }
 
@@ -668,6 +697,56 @@ pub fn lift_file_with_options(file: &File, options: &LiftOptions) -> Result<Modu
     lift_file_impl(file, options, false)
 }
 
+/// Lift an entire ABC file (dynamic `FileType::Dynamic` or static
+/// `Dialect::Static`) into a [`LiftedAbc`] pairing the canonical
+/// [`erek_ir::Module`] with `.abc` wire-fidelity provenance (`#148`).
+///
+/// The returned `LiftedAbc::module` is `100%` bit-for-bit identical to
+/// [`lift_file_with_options`], and `options.parallel = true` vs `false` produces
+/// identical `module` and fidelity provenance.
+pub fn lift_lossless(file: &File, options: &LiftOptions) -> Result<LiftedAbc, LiftError> {
+    lift_lossless_impl(file, options, false)
+}
+
+/// Force-enable parallel lossless lifting regardless of file size (used by unit tests).
+#[cfg(test)]
+pub(crate) fn lift_lossless_forced_parallel(
+    file: &File,
+    retain_tail_capacity: bool,
+) -> Result<LiftedAbc, LiftError> {
+    lift_lossless_impl(
+        file,
+        &LiftOptions {
+            retain_tail_capacity,
+            parallel: true,
+        },
+        true,
+    )
+}
+
+fn lift_lossless_impl(
+    file: &File,
+    options: &LiftOptions,
+    force_parallel: bool,
+) -> Result<LiftedAbc, LiftError> {
+    if file.dialect() == Some(erek_abc::Dialect::Static) {
+        return static_lift::lift_static_lossless_impl(file, options, force_parallel);
+    }
+    let lf = lift_dynamic_core(file, options, force_parallel, true)?;
+    let fidelity = crate::fidelity::AbcFidelity::capture(
+        file,
+        &lf.module,
+        &lf.sid_to_sym,
+        &lf.class_to_id,
+        &lf.field_ids,
+        lf.raw_occurrences,
+    );
+    Ok(LiftedAbc {
+        module: lf.module,
+        fidelity,
+    })
+}
+
 /// Force-enable parallel method lifting regardless of file size (used by unit tests).
 #[cfg(test)]
 pub(crate) fn lift_file_forced_parallel(
@@ -692,6 +771,15 @@ fn lift_file_impl(
     if file.dialect() == Some(erek_abc::Dialect::Static) {
         return static_lift::lift_static_file_impl(file, options, force_parallel);
     }
+    lift_dynamic_core(file, options, force_parallel, false).map(|lf| lf.module)
+}
+
+fn lift_dynamic_core<'f>(
+    file: &'f File,
+    options: &LiftOptions,
+    force_parallel: bool,
+    record_fidelity: bool,
+) -> Result<Lifter<'f>, LiftError> {
     if file.all_methods().any(|(_, m)| {
         matches!(
             m.body.as_ref().map(|b| &b.code),
@@ -701,7 +789,7 @@ fn lift_file_impl(
         return Err(LiftError::StaticFileRequiresStaticLifter);
     }
 
-    let mut lf = Lifter::new(file);
+    let mut lf = Lifter::new_with_fidelity(file, record_fidelity);
 
     let total_classes = file.classes.len();
     let total_methods: usize = file.classes.values().map(|c| c.methods.len()).sum();
@@ -850,7 +938,7 @@ fn lift_file_impl(
         lf.module.module_requests.shrink_to_fit();
     }
 
-    Ok(lf.module)
+    Ok(lf)
 }
 
 /// Lift a single method body against `lf` (sequential [`Lifter`] or worker-local
@@ -859,7 +947,7 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     class_id: ClassId,
     method: &'f Method,
-    _func_id: FuncId,
+    func_id: FuncId,
 ) -> Result<FunctionData, LiftError> {
     let dialect = lf.backend_dialect();
     let name = lf
@@ -1026,6 +1114,7 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         method,
         body,
         class_id,
+        func_id,
         bytecodes.len(),
         frame_limit,
         block_base,

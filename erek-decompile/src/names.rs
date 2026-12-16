@@ -357,20 +357,10 @@ fn scan_shape_buffer_affiliates(
         if let Some(ConstView::MethodRef { func: fid, .. }) = module.consts.get(items[i]) {
             concise.insert(fid);
             on_method(fid);
-            if let Some(next_cid) = items.get(i + 1) {
-                let aff = match module.consts.get(*next_cid) {
-                    Some(ConstView::MethodAffiliate(len)) => Some(len),
-                    Some(ConstView::Int32(n)) => u16::try_from(n).ok(),
-                    Some(ConstView::Number(bits)) => {
-                        let v = f64::from_bits(bits);
-                        (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= u16::MAX as f64)
-                            .then_some(v as u16)
-                    }
-                    _ => None,
-                };
-                if let Some(len) = aff {
-                    record_expected_len(expected_lens, fid, len);
-                }
+            if let Some(next_cid) = items.get(i + 1)
+                && let Some(ConstView::MethodAffiliate(len)) = module.consts.get(*next_cid)
+            {
+                record_expected_len(expected_lens, fid, len);
             }
         }
         i += 1;
@@ -2237,8 +2227,8 @@ mod tests {
     }
 
     #[test]
-    fn round3_patch_lexenv_and_literal_buffer_ref_children() {
-        use erek_ir::consts::TypedArrayTag;
+    fn patch_lexenv_and_nested_composite_children() {
+        use erek_ir::consts::{ObjectEntry, TypedArrayTag};
 
         let mut m = mk_module();
         let child_a = add_fn(&mut m, "child_a");
@@ -2261,19 +2251,21 @@ mod tests {
             },
         );
 
-        // `parent` defines `child_a` through `LiteralBufferRef -> TypedArrayLiteral -> MethodRef`
-        // and `child_b` through `DefineClass` members behind `LiteralBufferRef`.
+        // `parent` defines `child_a` through `ObjectLiteral -> TypedArrayLiteral -> MethodRef`
+        // and `child_b` through `DefineClass` members behind nested `ArrayLiteral`.
+        let k_sym = m.sym.intern("slot");
+        let ck = m.consts.intern(Const::String(k_sym));
         let ma = m.consts.intern(Const::method_ref(child_a));
         let tarr = m.consts.push(Const::TypedArrayLiteral {
             tag: TypedArrayTag::I32,
             items: vec![ma],
         });
-        let bref_a = m.consts.push(Const::LiteralBufferRef(tarr));
-        let _ = emit_val(&mut m, pb, Op::AllocObject { shape: bref_a });
+        let obj_a = m.consts.push_object([ObjectEntry::new(ck, tarr)]);
+        let _ = emit_val(&mut m, pb, Op::AllocObject { shape: obj_a });
 
         let mb = m.consts.intern(Const::method_ref(child_b));
         let arr_b = m.consts.push_array(vec![mb]);
-        let bref_b = m.consts.push(Const::LiteralBufferRef(arr_b));
+        let nested_b = m.consts.push_array(vec![arr_b]);
         let ctor = add_fn(&mut m, "C");
         let _ = emit_val(
             &mut m,
@@ -2281,7 +2273,7 @@ mod tests {
             Op::DefineClass(Box::new(erek_ir::DefineClassData {
                 ctor,
                 heritage: None,
-                members: bref_b,
+                members: nested_b,
                 member_attrs: vec![],
                 count: 0,
             })),
@@ -2323,5 +2315,70 @@ mod tests {
             assert_eq!(scopes.name_of(get_patch), Some("v999999_0"));
             assert!(scopes.has_fallback_lexenv_name());
         }
+    }
+
+    #[test]
+    fn scan_shape_buffer_affiliates_requires_method_affiliate_tag() {
+        let mut m = mk_module();
+        let fn_with_aff = add_fn(&mut m, "withAff");
+        let fn_before_trail = add_fn(&mut m, "beforeTrail");
+        let fn_before_num_key = add_fn(&mut m, "beforeNumKey");
+        let ctor = add_fn(&mut m, "C");
+        let main = add_fn(&mut m, "main");
+        let mb = entry_of(&m, main);
+
+        for f in [fn_with_aff, fn_before_trail, fn_before_num_key, ctor] {
+            let b = entry_of(&m, f);
+            push_inst(&mut m, b, Op::Return { value: None });
+        }
+
+        // `DefineClass` member buffer: `withAff` carries `MethodAffiliate(2)`,
+        // while `beforeTrail` has NO `MethodAffiliate` and is immediately followed
+        // by trailing `Const::Int32(2)` (`nonStaticNum`).
+        let s_with = m.sym.intern("withAff");
+        let s_trail = m.sym.intern("beforeTrail");
+        let c_with = m.consts.intern(Const::String(s_with));
+        let c_m_with = m.consts.intern(Const::method_ref(fn_with_aff));
+        let c_aff_2 = m.consts.intern(Const::MethodAffiliate(2));
+        let c_trail = m.consts.intern(Const::String(s_trail));
+        let c_m_trail = m.consts.intern(Const::method_ref(fn_before_trail));
+        let c_non_static_num = m.consts.intern(Const::Int32(2));
+        let cls_members = m.consts.push_array(vec![
+            c_with,
+            c_m_with,
+            c_aff_2,
+            c_trail,
+            c_m_trail,
+            c_non_static_num,
+        ]);
+        let _ = emit_val(
+            &mut m,
+            mb,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor,
+                heritage: None,
+                members: cls_members,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+
+        // `AllocObject` array buffer: `beforeNumKey` has NO `MethodAffiliate` and is
+        // followed by numeric property key `2: "val"`.
+        let s_m = m.sym.intern("m");
+        let s_val = m.sym.intern("val");
+        let c_m_key = m.consts.intern(Const::String(s_m));
+        let c_m_ref = m.consts.intern(Const::method_ref(fn_before_num_key));
+        let c_key_2 = m.consts.intern(Const::Int32(2));
+        let c_val = m.consts.intern(Const::String(s_val));
+        let obj_shape = m.consts.push_array(vec![c_m_key, c_m_ref, c_key_2, c_val]);
+        let _ = emit_val(&mut m, mb, Op::AllocObject { shape: obj_shape });
+        push_inst(&mut m, mb, Op::Return { value: None });
+
+        let index = DecompileIndex::build(&m);
+        assert_eq!(index.expected_length_of(ctor), Some(1));
+        assert_eq!(index.expected_length_of(fn_with_aff), Some(2));
+        assert_eq!(index.expected_length_of(fn_before_trail), None);
+        assert_eq!(index.expected_length_of(fn_before_num_key), None);
     }
 }

@@ -380,30 +380,53 @@ fn shape_buffer_method_entries() {
     let f = add_fn(&mut m, "f");
     let b = entry_of(&m, f);
     let mname = m.sym.intern("m");
+    let sval = m.sym.intern("val");
     let cmname = m.consts.intern(Const::String(mname));
     let cmeth = m.consts.intern(Const::method_ref(meth));
-    let c7 = m.consts.intern(Const::number(7.0));
-    // No trailing attrs payload: `i += 2` (1624).
+    let caff7 = m.consts.intern(Const::MethodAffiliate(7));
+    let ckey2 = m.consts.intern(Const::Int32(2));
+    let cval = m.consts.intern(Const::String(sval));
+    // No trailing affiliate payload: `i += 2`.
     let shape_plain = m.consts.push_array(vec![cmname, cmeth]);
-    // Trailing numeric attrs payload: `i += 3` (1621-1622).
-    let shape_attrs = m.consts.push_array(vec![cmname, cmeth, c7]);
-    for shape in [shape_plain, shape_attrs] {
+    // Explicit `Const::MethodAffiliate` payload: `i += 3`.
+    let shape_attrs = m.consts.push_array(vec![cmname, cmeth, caff7]);
+    // Method without `MethodAffiliate` followed by numeric property key `2: "val"`
+    // (`M1`: `Int32(2)` must NOT be skipped as a method affiliate).
+    let shape_followed_by_num_key = m.consts.push_array(vec![cmname, cmeth, ckey2, cval]);
+    for shape in [shape_plain, shape_attrs, shape_followed_by_num_key] {
         let v = emit_val(&mut m, b, Op::AllocObject { shape });
         push_inst(&mut m, b, Op::Return { value: Some(v) });
     }
     let rf = recover_func(&m, f);
-    let expected = Stmt::Return(Some(Expr::ObjectBuild {
-        entries: vec![ObjEntry::Method(
-            "m".to_string(),
-            Expr::Closure {
-                body: meth,
-                name: "meth".to_string(),
-                kind: FunctionKind::Function,
-                captures: Vec::new(),
-            },
-        )],
+    let meth_entry = ObjEntry::Method(
+        "m".to_string(),
+        Expr::Closure {
+            body: meth,
+            name: "meth".to_string(),
+            kind: FunctionKind::Function,
+            captures: Vec::new(),
+        },
+    );
+    let expected_single = Stmt::Return(Some(Expr::ObjectBuild {
+        entries: vec![meth_entry.clone()],
     }));
-    assert_eq!(rf.blocks[0].stmts, vec![expected.clone(), expected.clone()]);
+    let expected_with_num_key = Stmt::Return(Some(Expr::ObjectBuild {
+        entries: vec![
+            meth_entry,
+            ObjEntry::KeyValue(
+                Lit::Number(2.0f64.to_bits()),
+                Expr::Lit(Lit::String("val".to_string())),
+            ),
+        ],
+    }));
+    assert_eq!(
+        rf.blocks[0].stmts,
+        vec![
+            expected_single.clone(),
+            expected_single,
+            expected_with_num_key,
+        ]
+    );
 }
 
 // ── TestProp Index/Dynamic keys (1740) ───────────────────────────
@@ -1099,5 +1122,112 @@ fn deep_mov_chain_recovers_alloc_closure_chase_mov_and_null_sentinels() {
         ),
         "expected Return(Closure(inner)), got {:?}",
         rec.blocks[0].stmts
+    );
+}
+
+#[test]
+fn static_alloc_array_typed_int32_elements_and_contextual_null() {
+    use erek_ir::consts::TypedArrayTag;
+
+    let mut m = Module::new();
+    let c_u1_1 = m.consts.intern(Const::Int32(1));
+    let c_u1_0 = m.consts.intern(Const::Int32(0));
+    let c_i8_neg5 = m.consts.intern(Const::Int32((-5_i8 as i32) as u32));
+    let c_u8_250 = m.consts.intern(Const::Int32(250));
+    let c_f64_3 = m.consts.intern(Const::Int32(3));
+    let c_null = m.consts.intern(Const::Null);
+
+    let ta_u1 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::U1,
+        items: vec![c_u1_1, c_u1_0],
+    });
+    let ta_i8 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::I8,
+        items: vec![c_i8_neg5],
+    });
+    let ta_u8 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::U8,
+        items: vec![c_u8_250],
+    });
+    let ta_f64 = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::F64,
+        items: vec![c_f64_3],
+    });
+    let arr_null = m.consts.push_array(vec![c_null]);
+
+    let fn_sym = m.sym.intern("staticArrays");
+    let fid = {
+        let mut b = erek_ir::FuncBuilder::new(
+            &mut m,
+            fn_sym,
+            FunctionKind::Function,
+            erek_ir::Dialect::StaticArkTS,
+            erek_ir::FrameAbi::for_static_arkts(true),
+            &[],
+        );
+        for shape in [ta_u1, ta_i8, ta_u8, ta_f64, arr_null] {
+            let v = b.emit_val(Op::AllocArray { shape: Some(shape) }, Ty::Any);
+            b.ret(Some(v));
+        }
+        let top_null = b.emit_val(Op::LoadConst(c_null), Ty::Any);
+        b.ret(Some(top_null));
+        b.finish()
+    };
+
+    let rec = recover_func(&m, fid);
+    assert_eq!(rec.blocks[0].stmts.len(), 6);
+    assert_eq!(
+        rec.blocks[0].stmts[0],
+        Stmt::Return(Some(Expr::ArrayBuild {
+            elements: vec![
+                crate::expr::ArrayElem::Item(Expr::Lit(Lit::Bool(true))),
+                crate::expr::ArrayElem::Item(Expr::Lit(Lit::Bool(false))),
+            ],
+        }))
+    );
+    // `I8` (-5).toByte() and `U8` (250).toByte()
+    let Stmt::Return(Some(Expr::ArrayBuild { elements: i8_elems })) = &rec.blocks[0].stmts[1]
+    else {
+        panic!("expected ArrayBuild for I8: {:?}", rec.blocks[0].stmts[1]);
+    };
+    assert!(
+        matches!(
+            i8_elems.as_slice(),
+            [crate::expr::ArrayElem::Item(Expr::Call { callee, .. })]
+                if matches!(callee.as_ref(), Expr::PropName { object, name, .. }
+                    if name == "toByte" && **object == Expr::Lit(Lit::Int64(-5)))
+        ),
+        "unexpected I8 elements: {i8_elems:?}"
+    );
+    let Stmt::Return(Some(Expr::ArrayBuild { elements: u8_elems })) = &rec.blocks[0].stmts[2]
+    else {
+        panic!("expected ArrayBuild for U8: {:?}", rec.blocks[0].stmts[2]);
+    };
+    assert!(
+        matches!(
+            u8_elems.as_slice(),
+            [crate::expr::ArrayElem::Item(Expr::Call { callee, .. })]
+                if matches!(callee.as_ref(), Expr::PropName { object, name, .. }
+                    if name == "toByte" && **object == Expr::Lit(Lit::Int64(250)))
+        ),
+        "unexpected U8 elements: {u8_elems:?}"
+    );
+    assert_eq!(
+        rec.blocks[0].stmts[3],
+        Stmt::Return(Some(Expr::ArrayBuild {
+            elements: vec![crate::expr::ArrayElem::Item(Expr::Lit(Lit::Number(
+                3.0_f64.to_bits()
+            )))],
+        }))
+    );
+    assert_eq!(
+        rec.blocks[0].stmts[4],
+        Stmt::Return(Some(Expr::ArrayBuild {
+            elements: vec![crate::expr::ArrayElem::Item(Expr::Lit(Lit::Null))],
+        }))
+    );
+    assert_eq!(
+        rec.blocks[0].stmts[5],
+        Stmt::Return(Some(Expr::Lit(Lit::Undefined)))
     );
 }

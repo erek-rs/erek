@@ -2297,7 +2297,7 @@ pub(super) fn seal_carriers_and_instances(
                                 && entries.iter().any(|entry| {
                                     matches!(
                                         module.consts.get(entry.value),
-                                        Some(ConstView::Accessor(_))
+                                        Some(ConstView::AccessorPlaceholder)
                                     ) || matches!(
                                         resolve_const_prop_key(module, entry.key),
                                         ConstPropKey::Sym(s)

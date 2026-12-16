@@ -150,7 +150,7 @@ fn is_nullish_const_peeled(module: &Module, pv: ValueId) -> bool {
     cid.is_some_and(|c| {
         matches!(
             module.consts.get(c),
-            Some(ConstView::Undefined | ConstView::Null | ConstView::LitNull(_) | ConstView::Hole)
+            Some(ConstView::Undefined | ConstView::Null | ConstView::Hole)
         )
     })
 }
@@ -168,12 +168,7 @@ fn is_null_const_peeled(module: &Module, pv: ValueId) -> bool {
         },
         _ => None,
     };
-    cid.is_some_and(|c| {
-        matches!(
-            module.consts.get(c),
-            Some(ConstView::Null | ConstView::LitNull(_))
-        )
-    })
+    cid.is_some_and(|c| matches!(module.consts.get(c), Some(ConstView::Null)))
 }
 
 pub(super) fn may_be_null_val(module: &Module, v: ValueId) -> bool {
@@ -224,10 +219,8 @@ fn is_definitely_primitive_peeled(module: &Module, pv: ValueId) -> bool {
             Some(
                 ConstView::Undefined
                     | ConstView::Null
-                    | ConstView::LitNull(_)
                     | ConstView::Hole
                     | ConstView::Bool(_)
-                    | ConstView::Int8(_)
                     | ConstView::Int32(_)
                     | ConstView::Float32(_)
                     | ConstView::Int64(_)

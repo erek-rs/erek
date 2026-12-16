@@ -38,9 +38,8 @@ const METH_NOW: u8 = 1 << 6;
 const METH_STRINGIFY: u8 = 1 << 7;
 
 /// Pass-wide memo of `FuncId`s reachable via `Const::MethodRef` inside nested
-/// `ConstPool` aggregates (`ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`,
-/// `LiteralBufferRef`), delegated to [`erek_ir::ConstPool::collect_method_refs`]
-/// (`#104`, `#148`).
+/// `ConstPool` aggregates (`ArrayLiteral`, `TypedArrayLiteral`, `ObjectLiteral`),
+/// delegated to [`erek_ir::ConstPool::collect_method_refs`] (`#104`, `#148`).
 #[derive(Default)]
 pub(super) struct ConstMethodRefMemo {
     cache: HashMap<ConstId, Box<[FuncId]>>,
@@ -1865,19 +1864,19 @@ mod tests {
             items: vec![m_typed, m_buf, m_typed],
         });
 
-        // `LiteralBufferRef` pointing to an `ArrayLiteral` wrapping both `MethodRef`
+        // Nested `ArrayLiteral` pointing to an `ArrayLiteral` wrapping both `MethodRef`
         // and `TypedArrayLiteral`.
         let inner_arr = m.consts.push(Const::ArrayLiteral(vec![m_buf, typed_arr]));
-        let buf_ref = m.consts.push(Const::LiteralBufferRef(inner_arr));
+        let outer_arr = m.consts.push(Const::ArrayLiteral(vec![inner_arr]));
 
-        // Outer `ObjectLiteral` embedding `LiteralBufferRef` and `TypedArrayLiteral`.
+        // Outer `ObjectLiteral` embedding nested `ArrayLiteral` and `MethodRef`.
         let k0_sym = m.sym.intern("buf");
         let k1_sym = m.sym.intern("fn");
         let k0 = m.consts.push(Const::String(k0_sym));
         let k1 = m.consts.push(Const::String(k1_sym));
         let root_obj = m
             .consts
-            .push_object([ObjectEntry::new(k0, buf_ref), ObjectEntry::new(k1, m_obj)]);
+            .push_object([ObjectEntry::new(k0, outer_arr), ObjectEntry::new(k1, m_obj)]);
 
         let scalar = m.consts.push(Const::Int32(42));
         assert!(verify_module(&m).is_ok());
@@ -1885,7 +1884,7 @@ mod tests {
         let mut memo = ConstMethodRefMemo::default();
         assert_eq!(memo.get(&m, scalar), &[]);
         assert_eq!(memo.get(&m, typed_arr), &[f_typed, f_buf]);
-        assert_eq!(memo.get(&m, buf_ref), &[f_buf, f_typed]);
+        assert_eq!(memo.get(&m, outer_arr), &[f_buf, f_typed]);
         assert_eq!(memo.get(&m, root_obj), &[f_buf, f_typed, f_obj]);
         // Repeated cached lookup preserves exact deterministic slice (`N20`).
         assert_eq!(memo.get(&m, root_obj), &[f_buf, f_typed, f_obj]);

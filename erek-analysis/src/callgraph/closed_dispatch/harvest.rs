@@ -1097,7 +1097,7 @@ impl ClosedHarvest {
                                 ClassMemberValue::Value(val_cid) => {
                                     let is_accessor_placeholder = matches!(
                                         module.consts.get(val_cid),
-                                        Some(ConstView::Accessor(_))
+                                        Some(ConstView::AccessorPlaceholder)
                                     );
                                     match resolve_const_prop_key(module, m.key) {
                                         ConstPropKey::Sym(name_sym) => {

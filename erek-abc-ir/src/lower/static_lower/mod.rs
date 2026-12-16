@@ -99,8 +99,18 @@ pub fn lower_static_function_with_options(
 pub(crate) fn lower_static_function_core(
     module: &Module,
     func_id: FuncId,
+    options: LowerOptions,
+    populate_arena_vecs: bool,
+) -> Result<StaticLayoutResult, LowerError> {
+    lower_static_function_core_with_occurrences(module, func_id, options, populate_arena_vecs, None)
+}
+
+pub(crate) fn lower_static_function_core_with_occurrences(
+    module: &Module,
+    func_id: FuncId,
     _options: LowerOptions,
     populate_arena_vecs: bool,
+    valid_occs: Option<&crate::fidelity::ValidOccurrences>,
 ) -> Result<StaticLayoutResult, LowerError> {
     let func = module
         .func(func_id)
@@ -125,6 +135,7 @@ pub(crate) fn lower_static_function_core(
 
     let fusion_plan = fusion::analyze(module, &func.blocks);
     let alloc = regalloc::allocate_static(module, func_id, &fusion_plan)?;
-    let isel_res = isel::select_static(module, func_id, &alloc, &fusion_plan)?;
+    let isel_res =
+        isel::select_static_with_occurrences(module, func_id, &alloc, &fusion_plan, valid_occs)?;
     layout::layout_static_owned(module, func_id, isel_res, &alloc, populate_arena_vecs)
 }

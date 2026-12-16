@@ -1250,6 +1250,7 @@ impl<'m> Emitter<'m> {
                             | Lit::Bool(_)
                             | Lit::Null
                             | Lit::Undefined
+                            | Lit::AccessorPlaceholder
                             | Lit::String(_)
                     )
                 ) {

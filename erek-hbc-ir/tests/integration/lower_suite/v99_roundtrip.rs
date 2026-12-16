@@ -16,7 +16,7 @@ use erek_ir::{
     FunctionData, FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Loc, MemberAttrs,
     Modifiers, Module, ModuleRecord, ModuleRecordKind, ModuleVarKind, ObjectEntry, Op,
     OwnStoreKind, PhiInput, PropKey, SuperCheck, SuperKey, SwitchCase, SwitchData, TryRegion, Ty,
-    UnOp, Value, ValueDef, ValueId,
+    TypedArrayTag, UnOp, Value, ValueDef, ValueId,
 };
 
 struct IrTestBuilder {
@@ -348,7 +348,7 @@ fn compute_constants_and_frame_loaders_roundtrip() {
     let _ = b.const_val(bb, Const::Null);
     let _ = b.const_val(bb, Const::Hole);
     let _ = b.const_val(bb, Const::Bool(true));
-    let _ = b.const_val(bb, Const::Int8(7));
+    let _ = b.const_val(bb, Const::Int32(7));
     let _ = b.const_val(bb, Const::Int32((-42i32) as u32));
     let _ = b.const_val(bb, Const::float32(1.5));
     let _ = b.const_val(bb, Const::number(-0.0));
@@ -1873,11 +1873,21 @@ fn ra4a_m4_m7_m8_low_honest_rejection_and_delegated_yield() {
         b.emit_void(bb, Op::Return { value: Some(v) }, 1);
     });
     assert_rejects(|b, bb, _| {
-        let v = b.const_val(bb, Const::BuiltinTypeIndex(0));
+        let v = b.const_val(
+            bb,
+            Const::TypedArrayLiteral {
+                tag: TypedArrayTag::I32,
+                items: Vec::new(),
+            },
+        );
         b.emit_void(bb, Op::Return { value: Some(v) }, 1);
     });
     assert_rejects(|b, bb, _| {
-        let v = b.const_val(bb, Const::Accessor(0));
+        let v = b.const_val(bb, Const::MethodAffiliate(0));
+        b.emit_void(bb, Op::Return { value: Some(v) }, 1);
+    });
+    assert_rejects(|b, bb, _| {
+        let v = b.const_val(bb, Const::AccessorPlaceholder);
         b.emit_void(bb, Op::Return { value: Some(v) }, 1);
     });
     assert_rejects(|b, bb, _| {

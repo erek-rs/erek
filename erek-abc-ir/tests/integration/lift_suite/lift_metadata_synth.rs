@@ -869,7 +869,7 @@ fn array_ranked_record_field_defaults_lift_losslessly_and_preserve_u32_side_chan
     let b_f = m_pa.consts.intern(Const::Bool(false));
     let n_1_5 = m_pa.consts.intern(Const::number(1.5));
     let n_neg_2_5 = m_pa.consts.intern(Const::number(-2.5));
-    let bti_0 = m_pa.consts.intern(Const::BuiltinTypeIndex(0));
+    let bti_0 = m_pa.consts.intern(Const::Int32(0));
     let s_hello = m_pa.sym.intern("hello");
     let s_world = m_pa.sym.intern("world");
     let c_hello = m_pa.consts.intern(Const::String(s_hello));

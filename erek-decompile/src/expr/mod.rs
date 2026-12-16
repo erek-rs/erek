@@ -41,6 +41,11 @@ pub enum Lit {
     /// `undefined` by the emitter (a hole read is itself a compiler
     /// artifact the guard-elision rules remove).
     Hole,
+    /// Uninitialized runtime accessor descriptor placeholder slot inside an
+    /// object or class literal shape ([`erek_ir::Const::AccessorPlaceholder`]);
+    /// spliced out when folded with `DefineGetterSetterByValue` or rendered as
+    /// `undefined` if left unfolded.
+    AccessorPlaceholder,
     /// `null`.
     Null,
     /// A boolean literal.

@@ -975,6 +975,12 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
                             return (v as i64).to_string();
                         }
                     }
+                    (StaticTy::I8, erek_ir::ConstView::Int32(n)) => {
+                        return (n as i8).to_string();
+                    }
+                    (StaticTy::U8, erek_ir::ConstView::Int32(n)) => {
+                        return (n as u8).to_string();
+                    }
                     (StaticTy::F32, erek_ir::ConstView::Number(bits)) => {
                         let v = f64::from_bits(bits) as f32;
                         return crate::consts::render_static_float32(v.to_bits());
@@ -983,8 +989,8 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
                         let v = (n as i32) as f32;
                         return crate::consts::render_static_float32(v.to_bits());
                     }
-                    (StaticTy::U1, erek_ir::ConstView::Int8(n)) => {
-                        return (if n != 0 { "true" } else { "false" }).to_string();
+                    (StaticTy::F64, erek_ir::ConstView::Int32(n)) => {
+                        return crate::consts::render_static_float64(f64::from(n as i32).to_bits());
                     }
                     (StaticTy::U1, erek_ir::ConstView::Int32(n)) => {
                         return (if n != 0 { "true" } else { "false" }).to_string();
@@ -992,7 +998,7 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
                     _ => {}
                 }
             }
-            crate::consts::render_const_static(module, *cid)
+            crate::consts::render_const_static_child(module, *cid)
                 .unwrap_or_else(|| "undefined".to_string())
         }
         AnnValue::Class(cid) => format_static_class_ty(module, *cid),
@@ -3994,7 +4000,6 @@ fn format_single_static_enum_const(
 ) -> Option<String> {
     let c = module.consts.get(const_id)?;
     let (cand_str, cand_int): (String, Option<i64>) = match c {
-        erek_ir::ConstView::Int8(n) => (n.to_string(), Some(i64::from(n))),
         erek_ir::ConstView::Int32(n) => {
             let v = n as i32;
             (v.to_string(), Some(i64::from(v)))
@@ -4059,7 +4064,7 @@ fn format_expected_static_enum_const(
                 let mut parts = Vec::with_capacity(items.len());
                 for &ecid in items {
                     let s = format_single_static_enum_const(module, &enum_name, &members, ecid)
-                        .or_else(|| crate::consts::render_const_static(module, ecid))?;
+                        .or_else(|| crate::consts::render_const_static_child(module, ecid))?;
                     parts.push(s);
                 }
                 return Some(format!("[{}]", parts.join(", ")));

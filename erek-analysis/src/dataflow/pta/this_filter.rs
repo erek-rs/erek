@@ -105,7 +105,7 @@ fn is_nullish_const(module: &Module, v: ValueId) -> bool {
     cid.is_some_and(|c| {
         matches!(
             module.consts.get(c),
-            Some(ConstView::Undefined | ConstView::Null | ConstView::LitNull(_) | ConstView::Hole)
+            Some(ConstView::Undefined | ConstView::Null | ConstView::Hole)
         )
     })
 }

@@ -30,8 +30,9 @@ use erek_ir::{
     ValueId,
 };
 
+use crate::fidelity::{LitOpKind, RawLitOccurrence};
 use crate::lift::metadata::{self, LegacyModuleSlotIndex};
-use crate::lift::resolve::{self, LitWrap};
+use crate::lift::resolve;
 use crate::lift::{LiftBackend, LiftError, Lifter, lift_method_with};
 
 /// Exact encounter-ordered table mutation recorded while lifting one method in parallel.
@@ -44,10 +45,10 @@ pub(crate) enum MethodEvent {
     ForeignClass(erek_abc::StringId),
     /// Intern a direct [`Const`] (after remapping child local `Sym`/`ConstId`s) -> next local [`ConstId`].
     ConstIntern(Const),
-    /// Resolve `(idx, wrap)` through `Lifter::lit_cache` / `file.literal_arrays` -> next local [`ConstId`].
-    LitArray { idx: u32, wrap: LitWrap },
-    /// Resolve `(idx, wrap)` inside an annotation literal-array element, degrading `Err` to `Const::Null`.
-    TryLitArrayOrNull { idx: u32, wrap: LitWrap },
+    /// Resolve `idx` through `Lifter::lit_cache` / `file.literal_arrays` -> next local [`ConstId`].
+    LitArray { idx: u32 },
+    /// Resolve `idx` inside an annotation literal-array element, degrading `Err` to `Const::Null`.
+    TryLitArrayOrNull { idx: u32 },
 }
 
 /// Completed per-method IR fragment produced by a Rayon worker.
@@ -55,6 +56,7 @@ pub(crate) struct MethodFragment {
     pub(crate) fd: FunctionData,
     pub(crate) arenas: LocalArenas,
     pub(crate) events: Vec<MethodEvent>,
+    pub(crate) raw_occurrences: Vec<RawLitOccurrence>,
     pub(crate) legacy_modvar_patches: Vec<(InstId, Sym)>,
     pub(crate) debug_source_code_sid: Option<erek_abc::StringId>,
     pub(crate) local_const_overflow: bool,
@@ -90,13 +92,14 @@ pub(crate) struct SharedLiftState<'a, 'f> {
     pub(crate) method_names: &'a [Sym],
     pub(crate) field_ids: &'a [(ClassId, FieldId)],
     pub(crate) base_sid_to_sym: &'a [u32],
-    pub(crate) base_lit_cache: &'a HashMap<(u32, LitWrap), ConstId>,
+    pub(crate) base_lit_cache: &'a HashMap<u32, ConstId>,
     pub(crate) base_imports: &'a [ImportDecl],
     pub(crate) base_exports: &'a [ExportDecl],
     pub(crate) base_module_requests: &'a [ModuleRequest],
     pub(crate) class_module_slots: &'a [OnceLock<Box<LegacyModuleSlotIndex>>],
     pub(crate) standalone_module_slots: &'a OnceLock<Box<LegacyModuleSlotIndex>>,
     pub(crate) scope_name_fields: &'a HashMap<Sym, ConstId>,
+    pub(crate) record_fidelity: bool,
     /// Lock-free `0 = unchecked`, `1 = validated acyclic` cache per `file.literal_arrays` slot.
     pub(crate) lit_valid_cache: Vec<AtomicU8>,
     /// Lowest method index that returned `Err(LiftError)` (`usize::MAX` while error-free).
@@ -117,7 +120,8 @@ pub(crate) struct MethodLiftCtx<'a, 'f> {
     /// Maps `local_const_rel -> index in self.events`.
     local_const_events: Vec<u32>,
     local_scalar_consts: HashMap<Const, ConstId>,
-    local_lit_cache: HashMap<(u32, LitWrap), ConstId>,
+    local_lit_cache: HashMap<u32, ConstId>,
+    raw_occurrences: Vec<RawLitOccurrence>,
     cached_undefined: Option<ConstId>,
     cached_hole: Option<ConstId>,
     cached_null: Option<ConstId>,
@@ -156,6 +160,7 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
             local_const_events: Vec::new(),
             local_scalar_consts: HashMap::new(),
             local_lit_cache: HashMap::new(),
+            raw_occurrences: Vec::new(),
             cached_undefined: None,
             cached_hole: None,
             cached_null: None,
@@ -462,50 +467,47 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
         self.intern_const(c)
     }
 
-    fn backend_resolve_lit_array(
-        &mut self,
-        table_idx: u32,
-        wrap: LitWrap,
-    ) -> Result<ConstId, LiftError> {
-        if let Some(&cid) = self.shared.base_lit_cache.get(&(table_idx, wrap)) {
+    fn backend_resolve_lit_array(&mut self, table_idx: u32) -> Result<ConstId, LiftError> {
+        if let Some(&cid) = self.shared.base_lit_cache.get(&table_idx) {
             return Ok(cid);
         }
-        if let Some(&local_cid) = self.local_lit_cache.get(&(table_idx, wrap)) {
+        if let Some(&local_cid) = self.local_lit_cache.get(&table_idx) {
             return Ok(local_cid);
         }
-        if !(matches!(wrap, LitWrap::BufferRef)
-            && self
-                .shared
-                .base_lit_cache
-                .contains_key(&(table_idx, LitWrap::PlainArray)))
-        {
-            validate_literal_array(
-                self.shared.file,
-                self.shared.method_names.len(),
-                &self.shared.lit_valid_cache,
-                table_idx,
-            )?;
-        }
-        let cid = self.alloc_local_const(MethodEvent::LitArray {
-            idx: table_idx,
-            wrap,
-        });
-        self.local_lit_cache.insert((table_idx, wrap), cid);
+        validate_literal_array(
+            self.shared.file,
+            self.shared.method_names.len(),
+            &self.shared.lit_valid_cache,
+            table_idx,
+        )?;
+        let cid = self.alloc_local_const(MethodEvent::LitArray { idx: table_idx });
+        self.local_lit_cache.insert(table_idx, cid);
         Ok(cid)
     }
 
-    fn backend_try_lit_array_or_null(
-        &mut self,
-        table_idx: u32,
-        wrap: LitWrap,
-    ) -> Result<ConstId, LiftError> {
-        if let Some(&cid) = self.shared.base_lit_cache.get(&(table_idx, wrap)) {
+    fn backend_try_lit_array_or_null(&mut self, table_idx: u32) -> Result<ConstId, LiftError> {
+        if let Some(&cid) = self.shared.base_lit_cache.get(&table_idx) {
             return Ok(cid);
         }
-        Ok(self.alloc_local_const(MethodEvent::TryLitArrayOrNull {
-            idx: table_idx,
-            wrap,
-        }))
+        Ok(self.alloc_local_const(MethodEvent::TryLitArrayOrNull { idx: table_idx }))
+    }
+
+    #[inline]
+    fn backend_record_lit_occurrence(
+        &mut self,
+        func_id: FuncId,
+        inst_id: InstId,
+        op_kind: LitOpKind,
+        orig_idx: erek_abc::LiteralArrayIdx,
+    ) {
+        if self.shared.record_fidelity {
+            self.raw_occurrences.push(RawLitOccurrence {
+                func: func_id,
+                inst: inst_id,
+                op_kind,
+                orig_idx,
+            });
+        }
     }
 
     fn backend_this_param_index(&self, fd: &FunctionData) -> Option<usize> {
@@ -753,6 +755,7 @@ pub(crate) fn finalize_worker_fragment(
         fd,
         arenas: ctx.arenas,
         events: ctx.events,
+        raw_occurrences: ctx.raw_occurrences,
         legacy_modvar_patches: ctx.legacy_modvar_patches,
         debug_source_code_sid: ctx.debug_source_code_sid,
         local_const_overflow: ctx.local_const_overflow,
@@ -806,6 +809,7 @@ pub(crate) fn lift_methods_parallel<'f>(
             class_module_slots: &lf.class_module_slots,
             standalone_module_slots: &lf.standalone_module_slots,
             scope_name_fields: &lf.scope_name_fields,
+            record_fidelity: lf.record_fidelity,
             lit_valid_cache,
             min_err_idx: AtomicUsize::new(usize::MAX),
         };
@@ -923,12 +927,12 @@ pub(crate) fn lift_methods_parallel<'f>(
                     c.remap_ids(&mut const_remapper);
                     const_map.push(lf.module.consts.try_intern(c)?);
                 }
-                MethodEvent::LitArray { idx, wrap } => {
-                    let cid = resolve::const_for_literal_array_with_wrap(lf, idx, wrap)?;
+                MethodEvent::LitArray { idx } => {
+                    let cid = resolve::const_for_literal_array(lf, idx)?;
                     const_map.push(cid);
                 }
-                MethodEvent::TryLitArrayOrNull { idx, wrap } => {
-                    let cid = match resolve::const_for_literal_array_with_wrap(lf, idx, wrap) {
+                MethodEvent::TryLitArrayOrNull { idx } => {
+                    let cid = match resolve::const_for_literal_array(lf, idx) {
                         Ok(cid) => cid,
                         Err(e @ LiftError::ConstPoolOverflow(_)) => return Err(e),
                         Err(_) => lf.module.consts.try_intern(Const::Null)?,
@@ -975,6 +979,18 @@ pub(crate) fn lift_methods_parallel<'f>(
         }
         for val in &mut frag.arenas.values {
             val.remap_ids(&mut remapper);
+        }
+
+        if lf.record_fidelity && !frag.raw_occurrences.is_empty() {
+            lf.raw_occurrences.reserve(frag.raw_occurrences.len());
+            for occ in frag.raw_occurrences {
+                lf.raw_occurrences.push(RawLitOccurrence {
+                    func: occ.func,
+                    inst: remapper.remap_inst(occ.inst),
+                    op_kind: occ.op_kind,
+                    orig_idx: occ.orig_idx,
+                });
+            }
         }
 
         if let Some(sid) = frag.debug_source_code_sid
