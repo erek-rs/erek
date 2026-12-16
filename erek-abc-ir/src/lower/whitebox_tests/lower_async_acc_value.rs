@@ -5,8 +5,8 @@
 //! `isa.yaml:1311-1314`; `interpreter-inl.cpp:5357-5366`; resolve
 //! `:6577-6589`; reject `:6605-6617`).
 
-use crate::lower_suite::common;
-use erek_abc_ir::lower::lower_function;
+use super::common;
+use crate::lower::lower_function;
 use erek_ir::{FunctionKind, Module, Op};
 
 use common::{Halt, Machine, V2Builder};

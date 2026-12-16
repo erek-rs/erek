@@ -1,5 +1,5 @@
 //! Width-typed `Dialect::StaticArkTS` register allocation and frame layout
-//! (`design/static-core.md` §7.4).
+//! (`#137`).
 //!
 //! Wraps [`erek_ir::regalloc`] (`DomColorer` + `N21` `HandlerStorePlan` +
 //! `verify_coloring_with_hooks`) without duplicating SSA dominance coloring or

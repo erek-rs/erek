@@ -1,13 +1,47 @@
-//! Shared ECMA-262 and ArkTS 1.2 (`static_core`, [`erek_ir::Dialect::StaticArkTS`])
-//! constant-evaluation kernel, branch/switch-folding helpers, and non-recursive
-//! SSA utility routines (`design/ir.md`, `design/static-core.md` §4 & §7,
-//! `design/decisions.md` `N23`, `N37`–`N42`, `ADR-19`, `#60`, `#93`, `#107`, `#137`).
+//! Shared dynamic ECMA-262 and fixed-width static ArkTS 1.2
+//! ([`erek_ir::Dialect::StaticArkTS`]) constant-evaluation kernel,
+//! conditional-branch / [`erek_ir::Op::Switch`] folding helpers, and
+//! non-recursive SSA utility routines (`N20`, `N23`, `N27`, `N37`–`N42`,
+//! `ADR-19`, `#60`, `#93`, `#100`, `#107`, `#137`).
 //!
 //! Both [`crate::peephole::Peephole`] and [`crate::sccp::Sccp`] evaluate
-//! constants exclusively through this module (in left-to-right `lhs OP rhs`
-//! operand order) so their dynamic ECMAScript and fixed-width static ArkTS
-//! numeric, bitwise, equality, conversion, truthiness, and terminator-rewriting
-//! semantics can never drift.
+//! constants exclusively through this module in canonical left-to-right
+//! `lhs OP rhs` operand order (`#107`), guaranteeing identical semantics across
+//! local and sparse global constant folding:
+//!
+//! - **Dynamic ECMAScript folding** (gated by `!`[`has_static_ty`], `R3-A11`):
+//!   - [`eval_binary_op`] & [`ecma_pow`]: IEEE-754 `f64` arithmetic preserving
+//!     `-0.0` bit patterns (`N37`), canonicalizing computed `NaN` values to
+//!     [`CANONICAL_NAN_BITS`] (`0x7ff8_0000_0000_0000`, `#60`), evaluating
+//!     `**` ([`erek_ir::BinOp::Exp`]) via pure-Rust FDLIBM `libm::pow`
+//!     (`ADR-19`), and wrapping 32-bit bitwise/shift operands modulo $2^{32}$
+//!     via [`to_int32`] / [`to_uint32`] (`N42`, masking `& 0x1f` after wrap).
+//!   - [`eval_strict_eq`] & [`eval_compare_op`]: IEEE-754 `===` / `!==`
+//!     (`+0.0 === -0.0` is `true`, `NaN === NaN` is `false`, `N40`), UTF-16
+//!     string equality, normalized decimal `BigInt` `===`, and loose `==` /
+//!     `!=` nullish non-coercion (`N38(iii)` / `N41`), driving both
+//!     [`erek_ir::Op::Compare`] and constant-discriminant
+//!     [`erek_ir::Op::Switch`] case evaluation in declaration order.
+//!   - [`eval_unary_op`], [`const_to_boolean`], & [`eval_truthiness`]: distinct
+//!     32-bit [`erek_ir::UnOp::BitNot`], boolean [`erek_ir::UnOp::LogicalNot`],
+//!     and raw VM [`erek_ir::UnOp::JumpEqz`] / [`erek_ir::UnOp::JumpNez`]
+//!     predicates ([`eval_jump_eqz`], [`eval_jump_nez`], `N39`, `R3-X1`), plus
+//!     scalar and allocation truthiness ([`value_known_truthy_alloc`]).
+//! - **Fixed-width [`erek_ir::Dialect::StaticArkTS`] folding (`#137`)**:
+//!   - [`eval_static_unary_op`] & [`eval_static_binary_op`]: two's-complement
+//!     wrapping arithmetic, width-masked shifts (`& 0x1f` for 32-bit, `& 0x3f`
+//!     for 64-bit), `MIN / -1 -> MIN` and `MIN % -1 -> 0` wrapping, zero-divisor
+//!     integer `Div`/`UDiv`/`Rem`/`URem` refusal (preserving `ArithmeticError`
+//!     throws), 3-way `Cmp`/`UCmp`/`FCmpl`/`FCmpg` (`Const::Int32`), and
+//!     canonical `f32`/`f64` `NaN` ([`CANONICAL_NAN_F32_BITS`] `0x7fc0_0000` /
+//!     [`CANONICAL_NAN_BITS`] `0x7ff8_0000_0000_0000`) with `-0.0` fidelity.
+//!   - [`eval_static_compare_op`], [`eval_static_cast_op`], &
+//!     [`eval_ets_is_null_value`]: signed/unsigned integer, IEEE-754 float, and
+//!     reference `null` / non-null comparisons; all 35 `static_core` primitive
+//!     casts with sticky-bit `RNE` integer-to-float rounding and saturating
+//!     float-to-integer clamping; [`erek_ir::Op::EtsNullValue`] vs
+//!     [`erek_ir::Const::Null`] discrimination; and non-JS `!= 0` static
+//!     integer [`erek_ir::Op::CondBranch`] truthiness.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};

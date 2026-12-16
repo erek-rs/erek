@@ -8,7 +8,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional Meta He
 
 - **Workspace dependencies**: strictly `erek-hbc` and `erek-ir` (`rayon` + `thiserror` external; `erek-decompile` in `[dev-dependencies]` only; zero `erek-abc*` cross-pillar dependencies).
 - **Root re-exports ([`src/lib.rs`](src/lib.rs))**:
-  - **Lifter (`pub mod lift`)**: `lift_hbc`, `lift_hbc_with_options`, `LiftOptions`, `DEFAULT_MAX_SLD_ELEMENTS`, `LiftError`.
+  - **Lifter (`pub mod lift`)**: `lift_hbc`, `lift_hbc_with_options`, `lift_hbc_report`, `LiftOptions`, `LiftOutput`, `LiftDiagnostic`, `LiftDiagnosticKind`, `DEFAULT_MAX_SLD_ELEMENTS`, `LiftError`.
   - **Lowerer (`pub mod lower`)**: `lower_to_hbc_v99`, `lower_to_hbc_v99_with_options`, `lower_to_hbc_builder_v99`, `LowerOptions`, `LowerStats`, `LowerError`.
 
 ## Architecture
@@ -17,7 +17,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional Meta He
 
 | Module | Responsibility |
 | :--- | :--- |
-| [`src/lift/mod.rs`](src/lift/mod.rs) | Public lifting entrypoints (`lift_hbc`, `lift_hbc_with_options`, `LiftOptions`, `DEFAULT_MAX_SLD_ELEMENTS`) and Pass 1–3 orchestration |
+| [`src/lift/mod.rs`](src/lift/mod.rs) | Public lifting entrypoints (`lift_hbc`, `lift_hbc_with_options`, `lift_hbc_report`, `LiftOptions`, `LiftOutput`, `LiftDiagnostic`, `LiftDiagnosticKind`, `DEFAULT_MAX_SLD_ELEMENTS`) and Pass 1–3 orchestration |
 | [`src/lift/error.rs`](src/lift/error.rs) | Typed `LiftError` taxonomy (`ADR-07` — zero `Unsupported*` variants) |
 | [`src/lift/prescan.rs`](src/lift/prescan.rs) | `ModuleRecord` (`Cjs` / `Metro`) setup, deterministic `SLD` & V1 `ShapeTable` budget enforcement, coroutine (`Generator` vs `Async`) classification, and helper reservation |
 | [`src/lift/backend.rs`](src/lift/backend.rs) | `ADR-09` string/`BigInt` pool pre-interning, `SeqBackend`, and Rayon `ParBackend` with `N20` deterministic `FuncEvent` replay |

@@ -136,8 +136,7 @@
 //! `deprecated.defineclasswithbuffer` lifts to `DefineClass{ctor,
 //! heritage: Some(base), members, member_attrs, count}` with the
 //! vendor-grounded operand roles `v1 = lexenv`, `v2 = proto`
-//! (`interpreter_assembly.cpp:4624-4648`, `design/decisions.md`
-//! ADR-08, `#38` overturning `N54`).
+//! (`interpreter_assembly.cpp:4624-4648`, `ADR-08`, `#38` overturning `N54`).
 //!
 //! Super-property access by constant INDEX: the ISA has no such opcode
 //! — [`LiftError::UnsupportedSuperByIndex`], a hard error, never
@@ -161,20 +160,33 @@ use crate::lift::{LiftBackend, LiftError};
 
 /// A super-property key in the three conceivable forms; the ISA
 /// provides name/dynamic producers only.
-pub enum SuperKeyForm {
+pub(crate) enum SuperKeyForm {
     /// A statically known property name (`ld/stsuperbyname`).
     Name(Sym),
     /// A computed key (`ld/stsuperbyvalue`).
     Dynamic(ValueId),
     /// A constant index — NO ArkCompiler opcode exists.
-    Index(u32),
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exercised by white-box unit test guarding UnsupportedSuperByIndex"
+        )
+    )]
+    Index(
+        #[expect(
+            dead_code,
+            reason = "matched via wildcard in super_key to reject UnsupportedSuperByIndex"
+        )]
+        u32,
+    ),
 }
 
 /// Convert a super-property key form to the IR key. The constant-index
 /// form is a hard error: `isa.yaml` has no super-by-index opcode, so
 /// the form is unconstructible from real bytecode and no semantics may
 /// be invented for it (v0.1 lower's `UnsupportedInstruction` ruling).
-pub fn super_key(form: SuperKeyForm) -> Result<SuperKey, LiftError> {
+pub(crate) fn super_key(form: SuperKeyForm) -> Result<SuperKey, LiftError> {
     match form {
         SuperKeyForm::Name(n) => Ok(SuperKey::Name(n)),
         SuperKeyForm::Dynamic(k) => Ok(SuperKey::Dynamic(k)),
@@ -437,8 +449,7 @@ impl<'l, 'f, B: LiftBackend<'f>> FnLift<'l, 'f, B> {
     }
 
     /// The `this` value (N67): the this-role frame slot per the vendored
-    /// frame-slot model ([`erek_ir::frame`] — `design/ir.md` §2,
-    /// `design/decisions.md` ADR-05),
+    /// frame-slot model ([`erek_ir::frame`], `ADR-05`),
     /// resolved at entry seeding into [`FnLift::this_param`]. `ldthis`
     /// reads the frame's `thisObj`
     /// (`EcmaInterpreter::GetThis`, interpreter-inl.cpp:7907-7912), which

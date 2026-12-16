@@ -10,8 +10,8 @@ use crate::lift::backend::HbcLiftBackend;
 use crate::lift::diamond::PendingDiamond;
 use crate::lift::error::LiftError;
 
-use super::FnLiftCtx;
 use super::prop_env::TrackedExclKey;
+use super::{FnLiftCtx, require_invariant};
 
 pub(super) fn translate_calls_builtins<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
@@ -172,6 +172,7 @@ pub(super) fn translate_calls_builtins<B: HbcLiftBackend>(
                     marker_dst,
                     proto: proto_v,
                     loc: ctx.cur_loc,
+                    span: ctx.cur_span,
                 });
                 marker_v
             };
@@ -206,6 +207,7 @@ pub(super) fn translate_calls_builtins<B: HbcLiftBackend>(
                     this_obj: t_v,
                     constructed: c_v,
                     loc: ctx.cur_loc,
+                    span: ctx.cur_span,
                 });
                 ctx.write_reg(dst, marker_v);
             }
@@ -231,7 +233,7 @@ pub(super) fn translate_calls_builtins<B: HbcLiftBackend>(
                     builtin_idx,
                 },
             )?;
-            let fn_v = materialize_builtin_closure(ctx, builtin);
+            let fn_v = materialize_builtin_closure(ctx, builtin)?;
             ctx.write_reg(dst, fn_v);
         }
         HbcOp::JmpBuiltinIs {
@@ -260,7 +262,7 @@ pub(super) fn translate_calls_builtins<B: HbcLiftBackend>(
                 },
             )?;
             let (_, args) = read_frame_call_args(ctx, argc, false);
-            translate_call_builtin(ctx, dst, builtin, args);
+            translate_call_builtin(ctx, dst, builtin, args)?;
         }
 
         _ => unreachable!("dispatched exclusively to calls_builtins"),
@@ -283,7 +285,7 @@ fn emit_jmp_builtin_is<B: HbcLiftBackend>(
         },
     )?;
     let cond_v = ctx.read_reg(cond);
-    let builtin_v = materialize_builtin_closure(ctx, builtin);
+    let builtin_v = materialize_builtin_closure(ctx, builtin)?;
     let cmp_op = if negate {
         CmpOp::StrictNotEq
     } else {
@@ -379,15 +381,14 @@ pub(super) fn invalidate_call_args<B: HbcLiftBackend>(
 fn materialize_builtin_closure<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
     builtin: HbcBuiltin,
-) -> ValueId {
+) -> Result<ValueId, LiftError> {
     let wk = ctx.backend.base().wk;
-    match builtin {
+    let val = match builtin {
         HbcBuiltin::HermesBuiltinSpawnAsync => {
-            let sp = ctx
-                .prescan
-                .helpers
-                .spawn_async
-                .expect("spawn_async helper reserved in prescan");
+            let sp = require_invariant(
+                ctx.prescan.helpers.spawn_async,
+                "spawn_async helper reserved in prescan",
+            )?;
             let def = ctx.emit_val(Op::DefineFunc {
                 body: sp.entry,
                 env: EnvBase::Current,
@@ -399,11 +400,10 @@ fn materialize_builtin_closure<B: HbcLiftBackend>(
             cls
         }
         HbcBuiltin::HermesBuiltinExportAll => {
-            let fid = ctx
-                .prescan
-                .helpers
-                .export_all
-                .expect("export_all helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.export_all,
+                "export_all helper reserved in prescan",
+            )?;
             let def = ctx.emit_val(Op::DefineFunc {
                 body: fid,
                 env: EnvBase::Current,
@@ -413,11 +413,10 @@ fn materialize_builtin_closure<B: HbcLiftBackend>(
             ctx.emit_val(Op::AllocClosure { func: def })
         }
         HbcBuiltin::HermesBuiltinCopyDataProperties => {
-            let fid = ctx
-                .prescan
-                .helpers
-                .copy_data_props
-                .expect("copy_data_props helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.copy_data_props,
+                "copy_data_props helper reserved in prescan",
+            )?;
             let def = ctx.emit_val(Op::DefineFunc {
                 body: fid,
                 env: EnvBase::Current,
@@ -427,11 +426,10 @@ fn materialize_builtin_closure<B: HbcLiftBackend>(
             ctx.emit_val(Op::AllocClosure { func: def })
         }
         HbcBuiltin::HermesBuiltinSetFunctionName => {
-            let fid = ctx
-                .prescan
-                .helpers
-                .set_function_name
-                .expect("set_function_name helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.set_function_name,
+                "set_function_name helper reserved in prescan",
+            )?;
             let def = ctx.emit_val(Op::DefineFunc {
                 body: fid,
                 env: EnvBase::Current,
@@ -441,11 +439,10 @@ fn materialize_builtin_closure<B: HbcLiftBackend>(
             ctx.emit_val(Op::AllocClosure { func: def })
         }
         HbcBuiltin::HermesBuiltinMakeAsyncIterator => {
-            let mai = ctx
-                .prescan
-                .helpers
-                .make_async_iterator
-                .expect("make_async_iterator helper reserved in prescan");
+            let mai = require_invariant(
+                ctx.prescan.helpers.make_async_iterator,
+                "make_async_iterator helper reserved in prescan",
+            )?;
             let def = ctx.emit_val(Op::DefineFunc {
                 body: mai.entry,
                 env: EnvBase::Current,
@@ -455,11 +452,10 @@ fn materialize_builtin_closure<B: HbcLiftBackend>(
             ctx.emit_val(Op::AllocClosure { func: def })
         }
         HbcBuiltin::HermesBuiltinAwaitAsyncGenerator => {
-            let fid = ctx
-                .prescan
-                .helpers
-                .await_async_generator
-                .expect("await_async_generator helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.await_async_generator,
+                "await_async_generator helper reserved in prescan",
+            )?;
             let def = ctx.emit_val(Op::DefineFunc {
                 body: fid,
                 env: EnvBase::Current,
@@ -531,7 +527,8 @@ fn materialize_builtin_closure<B: HbcLiftBackend>(
                 })
             }
         },
-    }
+    };
+    Ok(val)
 }
 
 fn arg_or_undef<B: HbcLiftBackend>(
@@ -552,7 +549,7 @@ fn translate_call_builtin<B: HbcLiftBackend>(
     dst: Reg,
     builtin: HbcBuiltin,
     args: Vec<ValueId>,
-) {
+) -> Result<(), LiftError> {
     let wk = ctx.backend.base().wk;
     let common = ctx.backend.base().common;
 
@@ -577,7 +574,7 @@ fn translate_call_builtin<B: HbcLiftBackend>(
             kind: CallKind::Dynamic,
         });
         ctx.write_reg(dst, res);
-        return;
+        return Ok(());
     }
 
     if let HbcBuiltinKind::PublicMethod { object, method } = builtin.kind() {
@@ -599,7 +596,7 @@ fn translate_call_builtin<B: HbcLiftBackend>(
             kind: CallKind::Dynamic,
         });
         ctx.write_reg(dst, res);
-        return;
+        return Ok(());
     }
 
     match builtin {
@@ -808,11 +805,10 @@ fn translate_call_builtin<B: HbcLiftBackend>(
                     ctx.write_reg(dst, res);
                 } else {
                     ctx.invalidate_tracked_obj(target);
-                    let fid = ctx
-                        .prescan
-                        .helpers
-                        .copy_data_props
-                        .expect("copy_data_props helper reserved in prescan");
+                    let fid = require_invariant(
+                        ctx.prescan.helpers.copy_data_props,
+                        "copy_data_props helper reserved in prescan",
+                    )?;
                     let res = ctx.emit_helper_call(fid, 3, vec![target, source, excl]);
                     ctx.write_reg(dst, res);
                 }
@@ -882,6 +878,7 @@ fn translate_call_builtin<B: HbcLiftBackend>(
                 obj,
                 prop,
                 loc: ctx.cur_loc,
+                span: ctx.cur_span,
             });
             ctx.write_reg(dst, marker_v);
         }
@@ -925,11 +922,10 @@ fn translate_call_builtin<B: HbcLiftBackend>(
         HbcBuiltin::HermesBuiltinExportAll => {
             let exports_v = arg_or_undef(ctx, &args, 0);
             let source_v = arg_or_undef(ctx, &args, 1);
-            let fid = ctx
-                .prescan
-                .helpers
-                .export_all
-                .expect("export_all helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.export_all,
+                "export_all helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(fid, 2, vec![exports_v, source_v]);
             ctx.write_reg(dst, res);
         }
@@ -949,11 +945,10 @@ fn translate_call_builtin<B: HbcLiftBackend>(
                     kind: CallKind::Apply,
                 })
             } else {
-                let sp = ctx
-                    .prescan
-                    .helpers
-                    .spawn_async
-                    .expect("spawn_async helper reserved in prescan");
+                let sp = require_invariant(
+                    ctx.prescan.helpers.spawn_async,
+                    "spawn_async helper reserved in prescan",
+                )?;
                 ctx.emit_helper_call(sp.entry, 3, vec![gen_cls, this_arg, args_arr])
             };
             ctx.write_reg(dst, res);
@@ -962,31 +957,28 @@ fn translate_call_builtin<B: HbcLiftBackend>(
             let fn_v = arg_or_undef(ctx, &args, 0);
             let key_v = arg_or_undef(ctx, &args, 1);
             let prefix_v = arg_or_undef(ctx, &args, 2);
-            let fid = ctx
-                .prescan
-                .helpers
-                .set_function_name
-                .expect("set_function_name helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.set_function_name,
+                "set_function_name helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(fid, 3, vec![fn_v, key_v, prefix_v]);
             ctx.write_reg(dst, res);
         }
         HbcBuiltin::HermesBuiltinMakeAsyncIterator => {
             let obj_v = arg_or_undef(ctx, &args, 0);
-            let mai = ctx
-                .prescan
-                .helpers
-                .make_async_iterator
-                .expect("make_async_iterator helper reserved in prescan");
+            let mai = require_invariant(
+                ctx.prescan.helpers.make_async_iterator,
+                "make_async_iterator helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(mai.entry, 1, vec![obj_v]);
             ctx.write_reg(dst, res);
         }
         HbcBuiltin::HermesBuiltinAwaitAsyncGenerator => {
             let val_v = arg_or_undef(ctx, &args, 0);
-            let fid = ctx
-                .prescan
-                .helpers
-                .await_async_generator
-                .expect("await_async_generator helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.await_async_generator,
+                "await_async_generator helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(fid, 1, vec![val_v]);
             ctx.write_reg(dst, res);
         }
@@ -1068,6 +1060,7 @@ fn translate_call_builtin<B: HbcLiftBackend>(
             unreachable!("PublicMethod builtins handled above");
         }
     }
+    Ok(())
 }
 
 pub(super) fn build_dense_array<B: HbcLiftBackend>(

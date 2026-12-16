@@ -1,12 +1,32 @@
-//! Sparse Conditional Constant Propagation (Wegman–Zadeck 1991; `design/ir.md`,
-//! `design/static-core.md` §7, `design/decisions.md` `N23`, `N37`–`N42`, `N47`, `#107`, `#137`).
+//! Sparse Conditional Constant Propagation (Wegman–Zadeck 1991; `ADR-04`,
+//! `N23`, `N27`, `N37`–`N42`, `N47`, `#60`, `#100`, `#107`, `#137`).
 //!
-//! Lattice: `Top → Constant(Const) → Bottom`.
-//! Dual worklist: kinded CFG edges `(from, to, EdgeKind)` + SSA value users.
-//! All dynamic ECMAScript and fixed-width `Dialect::StaticArkTS` operator
-//! (`lhs OP rhs`), comparison, unary, cast, `ets.isnullvalue`, truthiness, and
-//! `Switch` (`===`) evaluations delegate to the shared kernel in
-//! [`crate::const_eval`].
+//! - **Three-point scalar lattice**: `Top → Constant(Const) → Bottom`, where
+//!   [`erek_ir::Const::Number`] (`u64`) and [`erek_ir::Const::Float32`] (`u32`)
+//!   compare raw IEEE-754 `to_bits()` representations so `meet(+0.0, -0.0)`
+//!   produces `Bottom` (`N37`, `R3-H5`) while [`crate::const_eval::eval_strict_eq`]
+//!   evaluates `+0.0 === -0.0` to `true` (`N40`). Non-scalar shapes and
+//!   [`erek_ir::ConstView::Hole`] remain `Bottom`
+//!   ([`crate::const_eval::is_sccp_lattice_const`]).
+//! - **Exception-augmented dual worklist**: propagates reachability over kinded
+//!   `(from, to, EdgeKind)` CFG edges paired with an SSA value-user worklist.
+//!   Newly reached blocks immediately seed throwing-only
+//!   [`erek_ir::EdgeKind::Exceptional`] handler edges via
+//!   [`erek_ir::ExceptionHandlerMap::throwing_handlers_of`] (even when ending
+//!   in [`erek_ir::Op::Return`] or [`erek_ir::Op::Unreachable`], `N38(i)`,
+//!   `N47`, `#100`), entry terminators seed only live arms, and both
+//!   [`erek_ir::ValueDef::ExceptionParam`] values and catch-handler leading
+//!   [`erek_ir::Op::Phi`]s are forced to `Bottom` (`N38(ii)`).
+//! - **Shared dynamic & static fold kernel**: all left-to-right `lhs OP rhs`
+//!   dynamic ECMAScript ops (`!has_static_ty`) and fixed-width
+//!   [`erek_ir::Dialect::StaticArkTS`] ops ([`erek_ir::Op::StaticUnary`],
+//!   [`erek_ir::Op::StaticBinary`], [`erek_ir::Op::StaticCompare`],
+//!   [`erek_ir::Op::StaticCast`], [`erek_ir::Op::EtsIsNullValue`], `#137`),
+//!   [`erek_ir::Op::CondBranch`] truthiness, and IEEE-754 `===`
+//!   [`erek_ir::Op::Switch`] resolution delegate to [`crate::const_eval`].
+//!   Folded phis move out of the leading phi prefix in a single `O(|insts|)`
+//!   pass per block (`R3-X7`), and folded terminators prune dropped
+//!   predecessor edges and phi entries (`N23`, `N27`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

@@ -1,4 +1,4 @@
-//! V4 regression (`design/decisions.md`):
+//! V4 regression (`erek_opt::dce`):
 //! empty-jump elimination must not merge converging edges that carry
 //! DIFFERENT phi values.
 //!
@@ -20,7 +20,7 @@ use crate::common;
 use erek_abc::isa::{Bytecode, EncodedCode, Imm, Label, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::lower_function;
+use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
 use erek_ir::verify_module;
 use erek_ir::{BlockId, FuncId, FunctionKind, Module, Op, PhiInput, ValueId};
 use erek_opt::optimize_module;
@@ -240,27 +240,27 @@ fn optimized_optional_chain_shape_preserves_default_value() {
         report.errors
     );
 
-    let result = lower_function(&module, func).expect("optimized function must lower");
+    let bodies = lower_module_bodies(&module, &file, LowerOptions::default())
+        .expect("optimized function must lower");
+    let body = bodies[func.index()].as_ref().expect("lowered body");
+    let bytecodes = body.bytecodes();
+    let num_regs = body.num_vregs as u16;
 
     // a0 = 5 (defined): the direct edge carries the parameter through.
-    let halt = Machine::new()
-        .with_reg(result.num_regs, 5)
-        .run(&result.bytecodes);
+    let halt = Machine::new().with_reg(num_regs, 5).run(&bytecodes);
     assert_eq!(
         halt,
         Halt::Return(5),
         "defined parameter must be returned unchanged (bytecodes: {:?})",
-        result.bytecodes
+        bytecodes
     );
 
     // a0 = undefined: the B-mediated edge must deliver the default 7.
-    let halt = Machine::new()
-        .with_reg(result.num_regs, UNDEFINED)
-        .run(&result.bytecodes);
+    let halt = Machine::new().with_reg(num_regs, UNDEFINED).run(&bytecodes);
     assert_eq!(
         halt,
         Halt::Return(THREADED_SENTINEL),
         "undefined parameter must select the default value 7 (V4; bytecodes: {:?})",
-        result.bytecodes
+        bytecodes
     );
 }

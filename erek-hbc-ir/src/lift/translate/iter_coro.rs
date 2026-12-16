@@ -10,7 +10,7 @@ use crate::lift::backend::HbcLiftBackend;
 use crate::lift::diamond::PendingDiamond;
 use crate::lift::error::LiftError;
 
-use super::FnLiftCtx;
+use super::{FnLiftCtx, require_invariant};
 
 pub(super) fn translate_iter_coro<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
@@ -49,6 +49,7 @@ pub(super) fn translate_iter_coro<B: HbcLiftBackend>(
                 iter: iter_v,
                 next_fn: next_v,
                 loc: ctx.cur_loc,
+                span: ctx.cur_span,
             });
             ctx.write_reg(dst, dst_out);
             ctx.write_reg(iter_or_idx, iter_out);
@@ -64,6 +65,7 @@ pub(super) fn translate_iter_coro<B: HbcLiftBackend>(
                 iter: iter_v,
                 ignore_inner_exception,
                 loc: ctx.cur_loc,
+                span: ctx.cur_span,
             });
         }
 
@@ -132,11 +134,10 @@ pub(super) fn translate_iter_coro<B: HbcLiftBackend>(
                     .copied()
                     .unwrap_or(false)
             {
-                let cg = ctx
-                    .prescan
-                    .helpers
-                    .create_generator
-                    .expect("create_generator helper reserved in prescan");
+                let cg = require_invariant(
+                    ctx.prescan.helpers.create_generator,
+                    "create_generator helper reserved in prescan",
+                )?;
                 ctx.emit_helper_call(cg.entry, 1, vec![cls])
             } else {
                 let args_arr = ctx.emit_val(Op::GetUnmappedArgs);
@@ -157,35 +158,33 @@ pub(super) fn translate_iter_coro<B: HbcLiftBackend>(
                 let resumed_v = if ctx.fd.kind == FunctionKind::Async {
                     ctx.emit_val(Op::Await { value: yielded_v })
                 } else {
-                    let genobj = ctx
-                        .dummy_gen_obj
-                        .expect("generator function allocated dummy_gen_obj");
+                    let genobj = require_invariant(
+                        ctx.dummy_gen_obj,
+                        "generator function allocated dummy_gen_obj",
+                    )?;
                     ctx.emit_val(Op::SuspendGenerator {
                         genobj,
                         value: yielded_v,
                     })
                 };
-                let creg = ctx
-                    .facts
-                    .coro_reg
-                    .expect("coro_reg allocated for SaveGenerator");
+                let creg =
+                    require_invariant(ctx.facts.coro_reg, "coro_reg allocated for SaveGenerator")?;
                 ctx.ssa.write_variable(creg, ctx.write_bb, resumed_v);
             }
         }
         HbcOp::ResumeGenerator { dst, is_return } => {
-            let creg = ctx
-                .facts
-                .coro_reg
-                .expect("coro_reg allocated for ResumeGenerator");
+            let creg =
+                require_invariant(ctx.facts.coro_reg, "coro_reg allocated for ResumeGenerator")?;
             let resumed_v = ctx
                 .ssa
                 .read_variable(creg, ctx.cur_bb, ctx.backend.arenas_mut());
             let is_ret_v = if ctx.fd.kind == FunctionKind::Async {
                 ctx.emit_const_val(common.bool_false)
             } else {
-                let genobj = ctx
-                    .dummy_gen_obj
-                    .expect("non-async coroutine allocated dummy_gen_obj");
+                let genobj = require_invariant(
+                    ctx.dummy_gen_obj,
+                    "non-async coroutine allocated dummy_gen_obj",
+                )?;
                 let mode = ctx.emit_val(Op::GetResumeMode { genobj });
                 let zero = ctx.emit_const_val(common.int_zero);
                 ctx.emit_val(Op::Compare {

@@ -1,71 +1,209 @@
-//! # erek-opt — optimization passes for the SSA IR (`erek-ir`)
+//! Format-independent Static Single Assignment (SSA) optimization pipeline
+//! (`Module → Module`) over [`erek_ir::Module`].
 //!
-//! Format-independent optimization pipeline over [`erek_ir::Module`]:
-//! [`peephole`] (local constant and branch folding), [`sccp`] (sparse
-//! conditional constant propagation), [`dce`] (effects-driven aggressive dead
-//! code elimination + `DebugData` sweep + CFG simplification), and [`copyprop`]
-//! (trivial-phi and `Mov`-chain propagation), all backed by the shared ECMA-262
-//! and ArkTS 1.2 (`Dialect::StaticArkTS`) constant-evaluation kernel in
-//! [`const_eval`]. [`inline`] provides a guarded single-callee SSA function
-//! inliner for `Dialect::DynamicEcma` on an **opt-in** basis (never run by
-//! [`optimize_module`], preserving function boundaries for callers such as
-//! `erek-decompile`).
+//! `erek-opt` sits at Layer 3 of the `erek` dependency ring and transforms
+//! [`erek_ir::Module`] in place while preserving [`erek_ir::verify_module`]
+//! structural and split-dominance invariants (`T1`–`T10`, `N20`), dynamic
+//! ECMAScript ([`erek_ir::Dialect::DynamicEcma`]) and fixed-width typed ArkTS
+//! 1.2 ([`erek_ir::Dialect::StaticArkTS`]) runtime semantics, and VM
+//! exception-dispatch behavior.
 //!
-//! ## Format independence (structurally enforced)
+//! # Layering & Format Independence
 //!
-//! Every pass operates on [`erek_ir::Module`] alone (`design/ir.md`). This
-//! crate's `Cargo.toml` `[dependencies]` list **only** `erek-ir` and pure-Rust
-//! zero-dep `libm` (for cross-platform deterministic IEEE-754 math) — never
-//! `erek-abc`, `erek-abc-ir`, `erek-hbc`, `erek-hbc-ir`, or any `*-sys` crate.
+//! Every pass operates on [`erek_ir::Module`] alone:
 //!
-//! ## ECMAScript & exception soundness invariants (`design/decisions.md`)
+//! - `Cargo.toml` `[dependencies]` lists **only** [`erek_ir`] and pure-Rust
+//!   zero-dependency `libm` (for cross-platform bit-exact IEEE-754 math) —
+//!   never `erek-abc`, `erek-abc-ir`, `erek-hbc`, `erek-hbc-ir`,
+//!   `erek-model-*`, or any `*-sys` crate.
+//! - Zero container header versions, byte offsets, entity pool indices, or
+//!   frontend-specific annotation names appear anywhere in `erek-opt`
+//!   (mechanically enforced by `tests/dependency_ring_gate.rs`,
+//!   `tests/public_api_surface_gate.rs`, and `tests/ir_neutrality_gate.rs`).
+//! - Crate-wide `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`,
+//!   `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`, and zero direct,
+//!   mutual, or derived-trait recursion (`O(1)` call stack; all graph, chain,
+//!   and nested-closure traversals run on explicit heap workstacks or bounded
+//!   iterators with cycle guards).
+//! - **No panics on data**: arena lookups return `Option` and passes skip any
+//!   construct that cannot be rewritten soundly.
 //!
-//! - **Single shared ECMA-262 fold kernel**: [`peephole`] and [`sccp`] share
-//!   [`const_eval`], evaluating binary and comparison operators in canonical
-//!   left-to-right `lhs OP rhs` operand order (`#107`) and folding both
-//!   [`erek_ir::Op::CondBranch`] (`ToBoolean`) and [`erek_ir::Op::Switch`]
-//!   (ECMA-262 `===` case order + single-target collapse).
-//! - **Signed zero, canonical `NaN`, & ECMA-262 `**`**: folds preserve `-0.0`
-//!   bit-exactly via [`erek_ir::Const::Number`] while canonicalizing computed
-//!   `NaN` values to `0x7ff8_0000_0000_0000` (`#60`) and evaluating
-//!   exponentiation per ECMA-262 `Number::exponentiate` over `libm::pow`
-//!   (`R3-H6`). `Sccp`'s lattice meet compares numbers bitwise (`+0.0` and
-//!   `-0.0` meet to `Bottom`, `R3-H5`), whereas `StrictEq` compares numbers
-//!   with IEEE `==` (`0 === -0` is `true`, `NaN !== NaN`, `N40`).
-//! - **Nullish & coercion semantics**: loose `Eq`/`NotEq` never mis-coerces
-//!   `null` or `undefined` through `ToNumber` (`N38(iii)` / `N41`), arithmetic
-//!   coerces `undefined -> NaN` and `null -> +0.0`, `ToBoolean` handles all
-//!   primitive scalar constants (`Bool`, `Int32`, `Int64`, `UInt64`,
-//!   `Float32`, `Number`, `String`, `BigInt`, `Null`, `Undefined`) plus
-//!   allocation shapes, and instructions carrying [`erek_ir::Ty::Static`] skip
-//!   dynamic JS `f64` folding (`R3-A11`), routing orthogonal
-//!   [`erek_ir::Dialect::StaticArkTS`] operations (`Op::StaticUnary`,
-//!   `Op::StaticBinary`, `Op::StaticCompare`, `Op::StaticCast`,
-//!   `Op::EtsIsNullValue`) through fixed-width two's-complement / IEEE-754
-//!   evaluators that preserve zero-divisor `ArithmeticError` throws (`#137`).
-//! - **Unary, `jeqz`/`jnez`, & bitwise semantics**: `UnOp::BitNot` performs
-//!   32-bit bitwise NOT, `UnOp::LogicalNot` performs boolean negation, and
-//!   [`erek_ir::UnOp::JumpEqz`] / [`erek_ir::UnOp::JumpNez`] match ArkCompiler's
-//!   exact raw branch predicates (`R3-X1`); bitwise and shift folds apply
-//!   ECMA-262 `ToInt32` / `ToUint32` (`N42`), never Rust's saturating casts.
-//! - **SCCP & CFG exception soundness (`#100`, `X5`)**: reachability traverses
-//!   [`erek_ir::ExceptionHandlerMap::throwing_handlers_of`] edges (including
-//!   throwing blocks ending in `Return`/`Unreachable`), seeds entry
-//!   `CondBranch` edges accurately, forces
-//!   [`erek_ir::ValueDef::ExceptionParam`] plus handler-block phis to lattice
-//!   `Bottom`, and prunes non-throwing `EdgeKind::Exceptional` edges / catch
-//!   phi arms while preserving lexical `TryRegion::protected` coverage for all
-//!   live blocks.
-//! - **Effects-derived ADCE & `DebugData` hygiene**: instruction essentiality
-//!   derives solely from [`erek_ir::Op::effects_in`] and
-//!   [`erek_ir::Effects::is_removable_if_unused`] (`T3` / `R2-D2`), sweeping
-//!   dead `frame_init_consts` and dead `DebugData` instruction rows so
-//!   [`erek_ir::verify_module`] stays clean after every pass.
+//! # Fixed Two-Round Pass Schedule & Opt-In Inlining
 //!
-//! ## Library rule
+//! [`optimize_func`] (and [`optimize_module`] across every non-empty function
+//! body) executes a deterministic two-round pass schedule with conditional
+//! trailing copy/dead-code cleanup:
 //!
-//! No panics on data: arena lookups return `Option`; passes skip what
-//! they cannot soundly rewrite.
+//! 1. **Round 1**: [`peephole::Peephole`] → [`sccp::Sccp`] → [`dce::Adce`] →
+//!    [`dce::CfgSimplify`] → [`copyprop::CopyProp`]
+//! 2. **Round 2 (cleanup, `R3-A12`)**: [`peephole::Peephole`] → [`dce::Adce`] →
+//!    [`dce::CfgSimplify`] → [`copyprop::CopyProp`]
+//! 3. **Conditional trailing cleanup**: whenever Round 2 [`copyprop::CopyProp`]
+//!    folds a newly exposed trivial [`erek_ir::Op::Phi`] or [`erek_ir::Op::Mov`]
+//!    chain, a final [`dce::Adce`] + [`dce::CfgSimplify`] pair sweeps the
+//!    orphaned instructions, non-throwing [`erek_ir::EdgeKind::Exceptional`]
+//!    edges, and stale [`erek_ir::DebugData`] entries.
+//!
+//! | Module | Entrypoint | Responsibility |
+//! | :--- | :--- | :--- |
+//! | [`const_eval`] | `eval_*` helpers | Single shared dynamic ECMA-262 and fixed-width [`erek_ir::Dialect::StaticArkTS`] constant-evaluation kernel, branch/switch rewriting, batched operand substitution, and [`erek_ir::DebugData`] pruning |
+//! | [`peephole`] | [`peephole::Peephole`] | Local constant folding into [`erek_ir::Op::LoadConst`] plus local [`erek_ir::Op::CondBranch`] and [`erek_ir::Op::Switch`] (`===`) folding |
+//! | [`sccp`] | [`sccp::Sccp`] | Wegman–Zadeck Sparse Conditional Constant Propagation over kinded `(from, to, EdgeKind)` CFG edges and SSA use lists |
+//! | [`dce`] | [`dce::Adce`], [`dce::CfgSimplify`] | Effects-derived reverse mark-sweep dead-code elimination + `frame_init_consts` / [`erek_ir::DebugData`] sweep, single-target `Switch` collapse, `O(B + I)` union-find chain merging, empty-jump threading, and unreachable-block pruning |
+//! | [`copyprop`] | [`copyprop::CopyProp`] | Iterative trivial-[`erek_ir::Op::Phi`] and [`erek_ir::Op::Mov`]-chain propagation with function-ownership and [`erek_ir::Ty`]-width guards |
+//! | [`inline`] | [`inline::inline_module`] | **Opt-in** conservative intra-module function inliner for [`erek_ir::Dialect::DynamicEcma`] (never invoked by [`optimize_func`] or [`optimize_module`], preserving source function boundaries ahead of `erek-decompile`) |
+//!
+//! # Dynamic ECMAScript Constant & Branch Folding ([`const_eval`], [`peephole`], [`sccp`])
+//!
+//! Both [`peephole::Peephole`] and [`sccp::Sccp`] delegate every operator,
+//! truthiness, and switch check to [`const_eval`] so local and global constant
+//! folding never drift:
+//!
+//! - **Canonical left-to-right `lhs OP rhs` evaluation (`#107`)**:
+//!   [`erek_ir::Op::BinaryOp`] (`{ op, lhs, rhs }`) and
+//!   [`erek_ir::Op::Compare`] (`{ op, lhs, rhs }`) evaluate strictly left to
+//!   right across all frontends (register-accumulator operand-order swaps are
+//!   confined to frontend lifters), including logical `>>>`
+//!   ([`erek_ir::BinOp::Shr`]) vs arithmetic `>>` ([`erek_ir::BinOp::Ashr`])
+//!   shifts.
+//! - **IEEE-754 `===` [`erek_ir::Op::Switch`] folding (`#107`, `N23`, `N27`)**:
+//!   constant-discriminant [`erek_ir::Op::Switch`] terminators evaluate cases
+//!   in [`erek_ir::SwitchData::cases`] declaration order under ECMA-262
+//!   §7.2.16 `IsStrictlyEqual` ([`const_eval::eval_strict_eq`]). When a case
+//!   matches (or every case evaluates to `false`, selecting `default_dest`),
+//!   or when all arms share one unique target
+//!   (`erek_ir::normal_succs(&op).len() == 1`), the terminator folds to
+//!   [`erek_ir::Op::Branch`], pruning dropped [`erek_ir::EdgeKind::Normal`]
+//!   predecessor edges and 1-to-1 leading [`erek_ir::Op::Phi`] inputs (`N23`)
+//!   while refusing to leave a zero-predecessor `Op::Phi` on `entry` (`N27`).
+//!   If an unresolvable case precedes any `true` match, [`sccp::Sccp`] keeps
+//!   that case, all subsequent cases, and `default_dest` conservatively
+//!   reachable.
+//! - **`-0.0` `to_bits()` lattice meet (`N37`) vs `0 === -0` (`N40`)**:
+//!   [`erek_ir::Const::Number`] stores raw IEEE-754 `u64` bits (and
+//!   [`erek_ir::Const::Float32`] stores raw `u32` bits), preserving `-0.0`
+//!   (`0x8000_0000_0000_0000`) across folds. [`sccp::Sccp`]'s lattice meet
+//!   compares raw `to_bits()` patterns so `meet(+0.0, -0.0) == Bottom`
+//!   (`N37`, `R3-H5`), whereas [`const_eval::eval_strict_eq`] uses IEEE-754
+//!   `==` so `+0.0 === -0.0` is `true` and `NaN === NaN` is `false` (`N40`).
+//! - **Cross-architecture canonical `NaN` & FDLIBM `ecma_pow` (`#60`, `ADR-19`, `N20`)**:
+//!   computed `f64` `NaN` values normalize to
+//!   [`const_eval::CANONICAL_NAN_BITS`] (`0x7ff8_0000_0000_0000`) and `f32`
+//!   `NaN` values normalize to [`const_eval::CANONICAL_NAN_F32_BITS`]
+//!   (`0x7fc0_0000`) across x86 and ARM. [`erek_ir::BinOp::Exp`] (`**`)
+//!   evaluates full ECMA-262 §6.1.6.1.3 `Number::exponentiate` via
+//!   [`const_eval::ecma_pow`] backed by pure-Rust FDLIBM `libm::pow` (`R3-H6`).
+//! - **Nullish non-coercion (`N38` / `N41`), `jeqz`/`jnez`, & `ToBoolean` (`N39`, `R3-X1`)**:
+//!   loose [`erek_ir::CmpOp::Eq`] / [`erek_ir::CmpOp::NotEq`] never coerce
+//!   `null` or `undefined` through `ToNumber` (`N38(iii)` / `N41`), whereas
+//!   numeric arithmetic/relational operators coerce `null -> +0.0` and
+//!   `undefined -> NaN` ([`const_eval::const_to_number`]). [`const_eval::eval_unary_op`]
+//!   keeps [`erek_ir::UnOp::BitNot`], [`erek_ir::UnOp::LogicalNot`], and raw VM
+//!   branch predicates [`erek_ir::UnOp::JumpEqz`] / [`erek_ir::UnOp::JumpNez`]
+//!   ([`const_eval::eval_jump_eqz`], [`const_eval::eval_jump_nez`], where
+//!   `JumpNez(NaN) == true` and nullish/strings/bigints/objects are `false`)
+//!   distinct, while [`const_eval::const_to_boolean`] and
+//!   [`const_eval::eval_truthiness`] handle all scalar constants plus known-truthy
+//!   heap allocations ([`const_eval::value_known_truthy_alloc`]).
+//! - **Modular `ToInt32` / `ToUint32` (`N42`)**: [`const_eval::to_int32`] and
+//!   [`const_eval::to_uint32`] wrap modulo $2^{32}$ and map `NaN` / `±Infinity`
+//!   to `+0` (never Rust's saturating `as` casts), masking shift counts
+//!   `& 0x1f` *after* wrapping (so `-1` wraps to `0xFFFF_FFFF` and masks to `31`).
+//!
+//! # Fixed-Width [`erek_ir::Dialect::StaticArkTS`] Constant & Branch Folding (`#137`)
+//!
+//! Dynamic [`erek_ir::Op::BinaryOp`], [`erek_ir::Op::Compare`], and
+//! [`erek_ir::Op::UnaryOp`] are gated by `!`[`const_eval::has_static_ty`]
+//! (`R3-A11`) so [`erek_ir::Ty::Static`] values never fold through JS `f64`
+//! coercions. Orthogonal static typed operations fold in both
+//! [`peephole::Peephole`] and [`sccp::Sccp`]:
+//!
+//! - **[`erek_ir::Op::StaticUnary`] ([`const_eval::eval_static_unary_op`])**:
+//!   two's-complement wrapping `Neg` (`I8`, `I16`, `I32`, `I64`), fixed-width
+//!   `BitNot` (`I8`–`U64`), and IEEE-754 sign-bit `FNeg` (`F32`, `F64`,
+//!   preserving `-0.0` and canonicalizing `NaN` to `0x7fc0_0000` /
+//!   `0x7ff8_0000_0000_0000`).
+//! - **[`erek_ir::Op::StaticBinary`] ([`const_eval::eval_static_binary_op`])**:
+//!   two's-complement wrapping `Add`/`Sub`/`Mul`, bitwise
+//!   `BitAnd`/`BitOr`/`BitXor`, width-masked shifts (`& 0x1f` on 32-bit
+//!   `I32`/`U32`, `& 0x3f` on 64-bit `I64`/`U64`), signed `MIN / -1 -> MIN`
+//!   and `MIN % -1 -> 0` wrapping, 3-way `Cmp`/`UCmp`/`FCmpl`/`FCmpg`
+//!   producing `Const::Int32` (`-1`, `0`, `+1`), and IEEE-754 `F32`/`F64`
+//!   arithmetic (`libm::fmodf` / `libm::fmod` for `Rem`). Zero-divisor integer
+//!   `Div`/`UDiv`/`Rem`/`URem` return `None` so `ArithmeticError` throws are
+//!   preserved; once a divisor folds to a proven non-zero constant, replacing
+//!   the instruction with [`erek_ir::Op::LoadConst`] lets
+//!   [`erek_ir::Op::effects_in`] and [`dce::CfgSimplify`] prune stale
+//!   [`erek_ir::EdgeKind::Exceptional`] edges (`#100`, `X5`).
+//! - **[`erek_ir::Op::StaticCompare`] ([`const_eval::eval_static_compare_op`]) & static `CondBranch`**:
+//!   signed/unsigned `I32`/`U32`/`I64`/`U64` and IEEE-754 `F32`/`F64`
+//!   relational/equality folds, reflexive and `null` vs non-null allocation/string
+//!   [`erek_ir::StaticCmpTy::Ref`] `Eq`/`Ne` folds, and strict `!= 0` integer/boolean
+//!   [`erek_ir::Op::CondBranch`] truthiness without JS `ToBoolean` coercions.
+//! - **[`erek_ir::Op::StaticCast`] ([`const_eval::eval_static_cast_op`])**:
+//!   all 35 `static_core` primitive conversions (plus identity and
+//!   narrow-integer casts) with sign/zero-extension across integer widths,
+//!   bit-exact sticky-bit round-to-nearest-even (`RNE`) integer-to-`f32`/`f64`
+//!   rounding (zero double-rounding or host FPU rounding-mode drift),
+//!   canonical-`NaN` float-to-float conversions, and saturating float-to-integer
+//!   clamping (`NaN -> 0`, out-of-range / `±Inf` clamped to `[MIN, MAX]`,
+//!   in-range truncated toward zero).
+//! - **[`erek_ir::Op::EtsIsNullValue`] ([`const_eval::eval_ets_is_null_value`])**:
+//!   folds to `true` on [`erek_ir::Op::EtsNullValue`] and `false` on
+//!   [`erek_ir::Const::Null`] (distinguishing `ets.nullvalue` from `null`),
+//!   [`erek_ir::Const::String`], and static/dynamic heap allocations.
+//!
+//! # Exception-Augmented CFG, Effects-Driven ADCE & `O(B + I)` CFG Simplification
+//!
+//! - **Exception-augmented [`sccp::Sccp`] (`ADR-04`, `N38`, `N47`, `#100`)**:
+//!   traverses [`erek_ir::ExceptionHandlerMap::throwing_handlers_of`] edges on
+//!   block entry (including throwing blocks ending in `Return` or
+//!   `Unreachable`), seeds `entry` terminators accurately without marking dead
+//!   arms reachable, and forces [`erek_ir::ValueDef::ExceptionParam`] and
+//!   catch-handler leading [`erek_ir::Op::Phi`]s to lattice `Bottom`.
+//! - **Effects-derived [`dce::Adce`] & arena/debug hygiene (`T3`, `N48`, `N50`, `R2-D2`)**:
+//!   marks roots solely from `op.is_terminator() || !op.effects_in(module).is_removable_if_unused()`
+//!   ([`erek_ir::Op::effects_in`], [`erek_ir::Effects::is_removable_if_unused`]),
+//!   preserving observable dead-result getter/iterator/private-brand/global/RegExp
+//!   ops and effectful folded-branch producers while sweeping dead pure
+//!   instructions, unused `FunctionData::frame_init_consts`, and stale
+//!   [`erek_ir::DebugData`] (`line_table`, `column_table`, and
+//!   [`erek_ir::LocalScope`] extents).
+//! - **Linear [`dce::CfgSimplify`] (`ADR-19`, `N11`, `N23`, `N27`, `T5`, `X5`, `V4`)**:
+//!   prunes non-throwing [`erek_ir::EdgeKind::Exceptional`] predecessor edges
+//!   and catch-phi arms while retaining lexical [`erek_ir::TryRegion::protected`]
+//!   coverage for live blocks, collapses single-target [`erek_ir::Op::Switch`]
+//!   terminators to [`erek_ir::Op::Branch`], contracts maximal single-edge
+//!   block chains in `O(B + I)` via union-find leader compression +
+//!   [`erek_ir::ExceptionHandlerMap`] (substituting single-input phis per `N27`),
+//!   threads predecessors around empty jump-only blocks (guarding converging
+//!   distinct phi inputs per `V4`), and sweeps unreachable blocks over
+//!   exception-augmented edges (`N11`).
+//!
+//! # Opt-In Intra-Module Inlining ([`inline::inline_module`])
+//!
+//! [`inline::inline_module`] splices single-callee [`erek_ir::Dialect::DynamicEcma`]
+//! direct/dynamic call sites under [`inline::InlinePolicy`] and reports
+//! structured [`inline::SkipReason`] counts in [`inline::InlineReport`]:
+//!
+//! - **Pre-validation before caller CFG mutation (`N82`)**: rejects
+//!   block-terminal calls (`SkipReason::BlockTerminalCall`), cross-class or
+//!   cross-[`erek_ir::ModuleRecord`] module ops, `super` / `arguments` /
+//!   lexical-env / private-name / suspension ops,
+//!   `Modifiers::{CONCURRENT, SENDABLE}`-into-plain calls, callees with
+//!   `TryRegion`s or entry predecessors, nested closures that transitively
+//!   access outer lexical environments (memoizing composite `ConstPool`
+//!   `MethodRef` DAGs via [`erek_ir::consts::ConstMethodIndex`]), and sites
+//!   exceeding instruction or `ic8` (`254`) / `u16` (`0xFFFE`) inline-cache
+//!   budgets before mutating caller arenas.
+//! - **[`erek_ir::FrameAbi`] binding & pre-call handler-phi snapshots (`D2`, `D6`, `N44`, `R3-H10`, `#93`)**:
+//!   binds `[func][new.target][this]` + left-aligned `undefined`-padded formals
+//!   via [`erek_ir::FunctionData::frame_abi`], materializes fresh caller-owned
+//!   constants (never sharing `frame_init_consts` [`erek_ir::ValueId`]s across
+//!   functions), snapshots pre-call catch-handler [`erek_ir::Op::Phi`] values
+//!   before call-result substitution, and splices callee blocks (including
+//!   [`erek_ir::Op::Switch`]) into enclosing caller [`erek_ir::TryRegion`]s
+//!   with throwing-only [`erek_ir::EdgeKind::Exceptional`] edges.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -87,10 +225,16 @@ pub trait FuncPass {
     fn run(&self, module: &mut Module, func: FuncId) -> bool;
 }
 
-/// Run the full optimization pipeline on a single function.
-/// Pipeline: peephole → sccp → adce + cfg-simplify → copyprop → peephole
-/// → adce + cfg-simplify → trailing copyprop (+ adce).
-/// Returns `true` if any pass modified the IR.
+/// Run the fixed two-round optimization pipeline on a single function (`func`):
+///
+/// 1. **Round 1**: [`peephole::Peephole`] → [`sccp::Sccp`] → [`dce::Adce`] →
+///    [`dce::CfgSimplify`] → [`copyprop::CopyProp`]
+/// 2. **Round 2 (cleanup)**: [`peephole::Peephole`] → [`dce::Adce`] →
+///    [`dce::CfgSimplify`] → [`copyprop::CopyProp`], followed by conditional
+///    trailing [`dce::Adce`] + [`dce::CfgSimplify`] whenever Round 2
+///    [`copyprop::CopyProp`] folds newly exposed trivial phis or copies.
+///
+/// Returns `true` if any pass modified `module`.
 pub fn optimize_func(module: &mut Module, func: FuncId) -> bool {
     let mut changed = false;
 

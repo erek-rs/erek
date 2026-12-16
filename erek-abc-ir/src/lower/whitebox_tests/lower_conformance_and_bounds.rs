@@ -19,15 +19,14 @@
 
 use std::sync::Arc;
 
+use crate::lift::lift_file;
+use crate::lower::method_body::EntityResolver;
+use crate::lower::regalloc;
+use crate::lower::{LowerOptions, fusion, lower_function, lower_module, rewrite_file};
 use erek_abc::isa::{Bytecode, BytecodeFlags, Imm, Reg, encode as encode_bytecodes};
 use erek_abc::model::{AnnotationValue, LineEntry, LocalVarInfo, MethodDebugInfo, ParamInfo};
 use erek_abc::{
     AccessFlags, Builder, FileType, LiteralValue, SourceLang as FileSourceLang, Type, Version,
-};
-use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::regalloc;
-use erek_abc_ir::lower::{
-    EntityResolver, LowerOptions, fusion, lower_function, lower_module, rewrite_file,
 };
 use erek_ir::{
     BinOp, CallKind, Catch, ClassData, ClassId, CmpOp, ColumnEntry as IrColumnEntry, Const,
@@ -36,7 +35,7 @@ use erek_ir::{
     Ty, TypedArrayTag, UnOp, verify_module,
 };
 
-use crate::lower_suite::common::{Halt, Machine, V2Builder};
+use super::common::{Halt, Machine, V2Builder};
 
 // ─── R3-X2: IC slot widths, 0xFF skip, and pure 16-bit overflow ──────────────
 

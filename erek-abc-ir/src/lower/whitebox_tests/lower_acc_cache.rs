@@ -9,12 +9,12 @@
 //! cache-hit `Lda` elision on def→use chains, and the block-entry meet
 //! rule.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::regalloc::{self, RegSlot};
+use crate::lower::{fusion, isel, lower_function};
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::regalloc::{self, RegSlot};
-use erek_abc_ir::lower::{fusion, isel, lower_function};
 use erek_ir::{BinOp, BlockId, Catch, FunctionKind, Module, Op, TryRegion, UnOp, ValueDef};
 
 use common::{Halt, Machine, V2Builder};

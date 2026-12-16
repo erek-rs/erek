@@ -197,6 +197,7 @@ fn static_corpus_offline_gate() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: true,
+            ..LiftOptions::default()
         },
     )
     .expect("lift etsstdlib.abc");

@@ -13,10 +13,12 @@ use erek_hbc::isa::{BigIntId, StringId};
 use erek_hbc::{HbcFile, HbcString, SldValue};
 use erek_ir::ssa_build::{IrArenas, LocalArenas};
 use erek_ir::{
-    BlockId, ClassId, Const, ConstId, ConstPool, ConstView, FuncId, FunctionData, IdRemapper,
-    InstId, Module, ModuleRecordId, ObjectEntry, Sym, SymbolTable, ValueDef, ValueId,
+    BlockId, BytecodeProvenance, BytecodeSpan, ClassId, Const, ConstId, ConstPool, ConstView,
+    FuncId, FunctionData, IdRemapper, Inst, InstId, Loc, Module, ModuleRecordId, ObjectEntry, Op,
+    Sym, SymbolTable, Ty, Value, ValueDef, ValueId,
 };
 
+use crate::lift::LiftDiagnostic;
 use crate::lift::error::LiftError;
 
 /// Pre-interned well-known [`Sym`] handles used across opcode translation.
@@ -354,6 +356,51 @@ impl SharedModuleBase {
     }
 }
 
+/// Emit a value-producing IR instruction in `block`, allocating and returning
+/// `(InstId, ValueId)` directly by construction without `Option::expect` while
+/// preserving the leading-phi invariant on `block.insts`.
+pub(crate) fn emit_val_inst<A: IrArenas>(
+    arenas: &mut A,
+    block: BlockId,
+    op: Op,
+    loc: Option<Loc>,
+) -> (InstId, ValueId) {
+    debug_assert!(
+        op.has_result(),
+        "emit_val_inst requires a value-producing Op"
+    );
+    let is_phi = op.is_phi();
+    let inst_id = InstId::new(arenas.insts().len() as u32);
+    let val = {
+        let values = arenas.values_mut();
+        let vid = ValueId::new(values.len() as u32);
+        values.push(Value {
+            def: ValueDef::Inst(inst_id),
+            ty: Ty::Any,
+        });
+        vid
+    };
+    arenas.insts_mut().push(Inst {
+        op,
+        result: Some(val),
+        block,
+        loc,
+    });
+    let (blocks, insts) = arenas.blocks_and_insts_mut();
+    let bb = &mut blocks[block.index()];
+    if is_phi {
+        let phi_len = bb
+            .insts
+            .iter()
+            .take_while(|&&iid| insts.get(iid.index()).is_some_and(|i| i.op.is_phi()))
+            .count();
+        bb.insts.insert(phi_len, inst_id);
+    } else {
+        bb.insts.push(inst_id);
+    }
+    (inst_id, val)
+}
+
 /// Abstract module/worker table + arena interface for lifting a single function.
 pub(crate) trait HbcLiftBackend {
     type Arenas: IrArenas;
@@ -365,6 +412,12 @@ pub(crate) trait HbcLiftBackend {
     fn intern_str(&mut self, s: &str) -> Sym;
     fn intern_const(&mut self, c: Const) -> ConstId;
     fn get_const(&self, id: ConstId) -> Option<ConstView<'_>>;
+
+    /// Record the method-relative [`BytecodeSpan`] of `inst` when provenance capture is active.
+    #[inline]
+    fn record_span(&mut self, inst: InstId, span: BytecodeSpan) {
+        let _ = (inst, span);
+    }
 
     /// Convert a decoded [`SldValue`] into a pooled scalar [`ConstId`].
     fn intern_sld_value(&mut self, val: SldValue) -> Result<ConstId, LiftError> {
@@ -436,7 +489,9 @@ pub(crate) trait HbcLiftBackend {
 pub(crate) struct SeqBackend<'a> {
     pub base: &'a SharedModuleBase,
     pub module: &'a mut Module,
+    pub bytecode_spans: Option<&'a mut BytecodeProvenance>,
     pub const_overflow: bool,
+    pub provenance_overflow: bool,
 }
 
 impl HbcLiftBackend for SeqBackend<'_> {
@@ -477,6 +532,15 @@ impl HbcLiftBackend for SeqBackend<'_> {
     fn get_const(&self, id: ConstId) -> Option<ConstView<'_>> {
         self.module.consts.get(id)
     }
+
+    #[inline]
+    fn record_span(&mut self, inst: InstId, span: BytecodeSpan) {
+        if let Some(ref mut prov) = self.bytecode_spans
+            && prov.try_set(inst, span).is_err()
+        {
+            self.provenance_overflow = true;
+        }
+    }
 }
 
 /// Encounter-ordered pool mutation recorded by a parallel worker.
@@ -490,6 +554,8 @@ pub(crate) struct FuncFragment {
     pub fd: FunctionData,
     pub arenas: LocalArenas,
     pub events: Vec<FuncEvent>,
+    pub local_spans: Vec<(InstId, BytecodeSpan)>,
+    pub diagnostics: Vec<LiftDiagnostic>,
     pub const_overflow: bool,
 }
 
@@ -499,8 +565,10 @@ pub(crate) struct ParBackend<'a> {
     base_sym: &'a SymbolTable,
     base_consts: &'a ConstPool,
     base_const_len: usize,
+    capture_spans: bool,
     pub arenas: LocalArenas,
     pub events: Vec<FuncEvent>,
+    pub local_spans: Vec<(InstId, BytecodeSpan)>,
     pub const_overflow: bool,
     local_str_to_sym: HashMap<String, Sym>,
     local_sym_count: u32,
@@ -514,8 +582,16 @@ impl<'a> ParBackend<'a> {
         base_sym: &'a SymbolTable,
         base_consts: &'a ConstPool,
         insn_hint: usize,
+        capture_spans: bool,
     ) -> Self {
-        Self::new_with_base_const_len(base, base_sym, base_consts, base_consts.len(), insn_hint)
+        Self::new_with_base_const_len(
+            base,
+            base_sym,
+            base_consts,
+            base_consts.len(),
+            insn_hint,
+            capture_spans,
+        )
     }
 
     fn new_with_base_const_len(
@@ -524,18 +600,25 @@ impl<'a> ParBackend<'a> {
         base_consts: &'a ConstPool,
         base_const_len: usize,
         insn_hint: usize,
+        capture_spans: bool,
     ) -> Self {
         Self {
             base,
             base_sym,
             base_consts,
             base_const_len,
+            capture_spans,
             arenas: LocalArenas::with_capacity(
                 if insn_hint > 0 { 4 } else { 1 },
                 insn_hint.saturating_add(4),
                 insn_hint.saturating_add(4),
             ),
             events: Vec::new(),
+            local_spans: if capture_spans {
+                Vec::with_capacity(insn_hint)
+            } else {
+                Vec::new()
+            },
             const_overflow: false,
             local_str_to_sym: HashMap::new(),
             local_sym_count: 0,
@@ -630,6 +713,13 @@ impl HbcLiftBackend for ParBackend<'_> {
                 .map(Const::as_view)
         }
     }
+
+    #[inline]
+    fn record_span(&mut self, inst: InstId, span: BytecodeSpan) {
+        if self.capture_spans {
+            self.local_spans.push((inst, span));
+        }
+    }
 }
 
 struct HbcFragmentRemapper<'a> {
@@ -697,6 +787,8 @@ pub(crate) fn replay_and_merge_fragments(
     base_sym_len: usize,
     base_const_len: usize,
     fragments: Vec<FuncFragment>,
+    mut bytecode_spans: Option<&mut BytecodeProvenance>,
+    diagnostics: &mut Vec<LiftDiagnostic>,
 ) -> Result<(), LiftError> {
     if fragments.iter().any(|f| f.const_overflow) {
         return Err(LiftError::ArenaOverflow {
@@ -781,6 +873,16 @@ pub(crate) fn replay_and_merge_fragments(
         for val in &mut frag.arenas.values {
             val.remap_ids(&mut remapper);
         }
+        if let Some(prov) = bytecode_spans.as_deref_mut() {
+            for (local_iid, span) in frag.local_spans {
+                let global_iid = remapper.remap_inst(local_iid);
+                prov.try_set(global_iid, span)
+                    .map_err(|_| LiftError::ArenaOverflow {
+                        context: "BytecodeProvenance capacity overflow",
+                    })?;
+            }
+        }
+        diagnostics.extend(frag.diagnostics);
 
         module.blocks.append(&mut frag.arenas.blocks);
         module.insts.append(&mut frag.arenas.insts);
@@ -828,6 +930,7 @@ mod tests {
             &module.consts,
             near_max_base_len,
             4,
+            false,
         );
 
         // Last valid non-sentinel `ConstId(u32::MAX - 1)` succeeds and deduplicates cleanly.
@@ -857,11 +960,20 @@ mod tests {
             ),
             arenas: par.arenas,
             events: par.events,
+            local_spans: par.local_spans,
+            diagnostics: Vec::new(),
             const_overflow: par.const_overflow,
         };
-        let err =
-            replay_and_merge_fragments(&mut module, base_sym_len, near_max_base_len, vec![frag])
-                .expect_err("replay_and_merge_fragments must reject overflowed fragment");
+        let mut diags = Vec::new();
+        let err = replay_and_merge_fragments(
+            &mut module,
+            base_sym_len,
+            near_max_base_len,
+            vec![frag],
+            None,
+            &mut diags,
+        )
+        .expect_err("replay_and_merge_fragments must reject overflowed fragment");
         assert_eq!(
             err,
             LiftError::ArenaOverflow {
@@ -870,8 +982,14 @@ mod tests {
         );
 
         // Also verify `usize::MAX` checked_add guard rejects without wrapping.
-        let mut par_usize_max =
-            ParBackend::new_with_base_const_len(&base, &module.sym, &module.consts, usize::MAX, 1);
+        let mut par_usize_max = ParBackend::new_with_base_const_len(
+            &base,
+            &module.sym,
+            &module.consts,
+            usize::MAX,
+            1,
+            false,
+        );
         assert_eq!(
             par_usize_max.intern_const(Const::Int32(303)),
             base.common.undefined

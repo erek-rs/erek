@@ -1,7 +1,7 @@
-//! N11 regression (`design/decisions.md`): the
+//! N11 regression (`erek_opt::dce`): the
 //! optimizer's unreachable-block removal must preserve catch handlers.
 //!
-//! The invariant is structural (`T5`, `design/ir.md`): catch handlers are
+//! The invariant is structural (`T5`, `erek_ir`): catch handlers are
 //! reached through first-class `EdgeKind::Exceptional` edges sourced from
 //! the function's `TryRegion`s. `remove_unreachable_blocks` and
 //! `rebuild_predecessors` must use the AUGMENTED successor relation
@@ -14,7 +14,7 @@ use erek_abc::builder::{CatchBlockDef, CodeEntity};
 use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::lower_function;
+use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
 use erek_ir::verify_module;
 use erek_ir::{BlockId, FuncId, FunctionKind, Module, Op, PhiInput};
 use erek_opt::optimize_module;
@@ -395,11 +395,13 @@ fn lifted_try_function_optimized_lowers_with_handler() {
         module.func(func).unwrap().try_regions
     );
 
-    let result = lower_function(&module, func).expect("optimized try function must lower");
+    let bodies = lower_module_bodies(&module, &file, LowerOptions::default())
+        .expect("optimized try function must lower");
+    let body = bodies[func.index()].as_ref().expect("lowered body");
+    let bytecodes = body.bytecodes();
 
     // The handler's sentinel load is present in the flat stream.
-    let handler_pc = result
-        .bytecodes
+    let handler_pc = bytecodes
         .iter()
         .position(|bc| matches!(bc, Bytecode::Ldai(Imm(v)) if *v == HANDLER_SENTINEL))
         .expect("handler bytecodes must survive optimize+lower (N11)");
@@ -410,8 +412,8 @@ fn lifted_try_function_optimized_lowers_with_handler() {
     // (CFG merges must not cross try-region boundaries — that would
     // change exception-dispatch ranges), so the try range ends before
     // the handler.
-    assert_eq!(result.try_blocks.len(), 1, "{:?}", result.try_blocks);
-    let tb = &result.try_blocks[0];
+    assert_eq!(body.try_blocks.len(), 1, "{:?}", body.try_blocks);
+    let tb = &body.try_blocks[0];
     assert_eq!(tb.start, 0, "try region starts at the entry block");
     assert!(
         (tb.start + tb.len) as usize <= handler_pc,
@@ -425,25 +427,25 @@ fn lifted_try_function_optimized_lowers_with_handler() {
     );
     assert_eq!(
         tb.catches[0].handler as usize + tb.catches[0].len as usize,
-        result.bytecodes.len(),
+        bytecodes.len(),
         "the handler is the last block in the stream (no trampolines in this fixture)"
     );
 
     // Semantics: normal path from pc 0 returns the normal sentinel;
     // simulated exception dispatch (entering at the catch offset) returns
     // the handler's sentinel.
-    let halt = Machine::new().run(&result.bytecodes);
+    let halt = Machine::new().run(&bytecodes);
     assert_eq!(
         halt,
         Halt::Return(NORMAL_SENTINEL),
         "normal path must return its sentinel (bytecodes: {:?})",
-        result.bytecodes
+        bytecodes
     );
-    let halt = Machine::new().run_at(&result.bytecodes, handler_pc);
+    let halt = Machine::new().run_at(&bytecodes, handler_pc);
     assert_eq!(
         halt,
         Halt::Return(HANDLER_SENTINEL),
         "handler path must return its sentinel (bytecodes: {:?})",
-        result.bytecodes
+        bytecodes
     );
 }

@@ -284,6 +284,7 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
         &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: config.lifecycle_harness,
             parallel: true,
+            ..erek_abc_ir::lift::LiftOptions::default()
         },
     )
     .expect("parallel lift modules.abc");
@@ -373,6 +374,7 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
         &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: config.lifecycle_harness,
             parallel: true,
+            ..erek_abc_ir::lift::LiftOptions::default()
         },
     )
     .expect("parallel lift modules.abc");
@@ -472,6 +474,7 @@ fn wild_haps_public_ohos_taint_scale_gate() {
                 &erek_abc_ir::lift::LiftOptions {
                     retain_tail_capacity: config.lifecycle_harness,
                     parallel: true,
+                    ..erek_abc_ir::lift::LiftOptions::default()
                 },
             )
             .unwrap_or_else(|e| panic!("lift {rel}#{}: {e}", m.entry_name));

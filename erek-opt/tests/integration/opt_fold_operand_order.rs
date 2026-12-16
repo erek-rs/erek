@@ -1,4 +1,4 @@
-//! `#107` left-to-right operand-order regression (`design/ir.md`):
+//! `#107` left-to-right operand-order regression (`erek_opt::const_eval`):
 //! constant folding in BOTH engines (`Peephole` and `Sccp`) evaluates
 //! `Op::BinaryOp { op, lhs, rhs }` and `Op::Compare { op, lhs, rhs }`
 //! directly as `lhs OP rhs` across all frontends, including ECMA-262

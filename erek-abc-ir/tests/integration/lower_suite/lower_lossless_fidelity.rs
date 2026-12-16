@@ -1054,8 +1054,10 @@ fn annotations_4_buckets_exact_64bit_nested_param_anns_slot_sync_and_mutation_in
     // synchronizes to lowered `ic_size`!
     let lifted = lift_lossless(&base_file, &LiftOptions::default()).expect("lift_lossless");
     let expected_ic = {
-        let layout = erek_abc_ir::lower_function(&lifted.module, FuncId::new(0)).unwrap();
-        layout.ic_size
+        let bodies =
+            erek_abc_ir::lower_module_bodies(&lifted.module, &base_file, LowerOptions::default())
+                .unwrap();
+        bodies[0].as_ref().unwrap().ic_size.unwrap()
     };
     assert_ne!(expected_ic, 99);
 
@@ -1688,10 +1690,12 @@ fn base_fingerprint_rejection_template_invalidation_parallel_determinism_and_256
     let seq_opts = LiftOptions {
         retain_tail_capacity: false,
         parallel: false,
+        ..LiftOptions::default()
     };
     let par_opts = LiftOptions {
         retain_tail_capacity: false,
         parallel: true,
+        ..LiftOptions::default()
     };
     let dyn_plain = lift_file_with_options(&dyn_many, &par_opts).unwrap();
     let dyn_seq = lift_lossless(&dyn_many, &seq_opts).unwrap();

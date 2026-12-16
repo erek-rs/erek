@@ -1,4 +1,4 @@
-//! Slot-level parallel-copy resolution (`design/ir.md` §5, `N20`).
+//! Slot-level parallel-copy resolution (`N20`).
 //!
 //! Phi elimination produces, per CFG edge, a set of parallel copies: every
 //! destination must receive the value its source held *before* any copy of

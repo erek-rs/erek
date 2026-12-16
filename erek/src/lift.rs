@@ -7,8 +7,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use erek_hbc::isa::{DecodedInst, HbcOp, RawMnemonic, Reg};
-
 use crate::error::{ErekError, Result};
 use crate::input::InputModule;
 use crate::observer::{ExecOptions, ForensicWarning, PhaseTiming, PipelineObserver};
@@ -177,6 +175,48 @@ pub fn decode_abc_arc(
     Ok(file)
 }
 
+/// Lazily decode `abc`, lift to SSA IR with `lift_opts` (including non-mutating
+/// forensic method repair and optional [`erek_ir::BytecodeProvenance`] capture),
+/// and immediately drop both the decoded [`erek_abc::File`] and `abc: Arc<[u8]>`
+/// before returning [`erek_abc_ir::lift::LiftOutput`].
+pub fn lift_abc_report_arc(
+    abc: Arc<[u8]>,
+    name: &str,
+    provenance: &str,
+    lift_opts: &erek_abc_ir::lift::LiftOptions,
+    exec: ExecOptions,
+    observer: &mut dyn PipelineObserver,
+) -> Result<erek_abc_ir::lift::LiftOutput> {
+    let mut exec = exec;
+    exec.forensic |= lift_opts.forensic;
+    let file = decode_abc_arc(abc, name, provenance, exec, observer)?;
+    let mut opts = *lift_opts;
+    opts.forensic = exec.forensic;
+    let t_lift = observer.wants_timings().then(Instant::now);
+    let report = erek_abc_ir::lift::lift_file_report(&file, &opts)
+        .map_err(|e| ErekError::processing(format!("failed to lift {name} ({provenance}): {e}")))?;
+    if opts.forensic {
+        for d in &report.diagnostics {
+            observer.on_forensic_warning(ForensicWarning {
+                module: name.to_string(),
+                provenance: provenance.to_string(),
+                kind: d.category().to_string(),
+                offset: Some(d.method_offset as usize),
+                message: d.to_string(),
+            });
+        }
+    }
+    if let Some(start) = t_lift {
+        observer.on_phase_timing(PhaseTiming {
+            label: name.to_string(),
+            phase: "lift",
+            elapsed: start.elapsed(),
+        });
+    }
+    drop(file);
+    Ok(report)
+}
+
 /// Lazily decode `abc`, lift to SSA IR with `lift_opts`, and immediately drop
 /// both the decoded [`erek_abc::File`] and `abc: Arc<[u8]>` before returning
 /// [`erek_ir::Module`].
@@ -188,58 +228,7 @@ pub fn lift_abc_arc(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<erek_ir::Module> {
-    let mut file = decode_abc_arc(abc, name, provenance, exec, observer)?;
-    if exec.forensic {
-        let is_static_dialect = file.dialect() == Some(erek_abc::Dialect::Static);
-        for cls in file.classes.values_mut() {
-            for method in &mut cls.methods {
-                let is_static_bodyless_decl = is_static_dialect
-                    && method.access_flags.intersects(
-                        erek_abc::AccessFlags::ABSTRACT
-                            | erek_abc::AccessFlags::NATIVE
-                            | erek_abc::AccessFlags::FAST_NATIVE
-                            | erek_abc::AccessFlags::CRITICAL_NATIVE,
-                    );
-                if (method.is_external || is_static_bodyless_decl) && method.body.is_some() {
-                    observer.on_forensic_warning(ForensicWarning {
-                        module: name.to_string(),
-                        provenance: provenance.to_string(),
-                        kind: "method_body".to_string(),
-                        offset: Some(method.offset as usize),
-                        message: "unexpected bytecode body on external/abstract/native declaration stripped".to_string(),
-                    });
-                    method.body = None;
-                } else if !method.is_external
-                    && !is_static_bodyless_decl
-                    && method.body.as_ref().is_none_or(|b| b.insn_count() == 0)
-                {
-                    if method.body.is_some() {
-                        observer.on_forensic_warning(ForensicWarning {
-                            module: name.to_string(),
-                            provenance: provenance.to_string(),
-                            kind: "method_body".to_string(),
-                            offset: Some(method.offset as usize),
-                            message: "empty bytecode body degraded to external stub".to_string(),
-                        });
-                    }
-                    method.body = None;
-                    method.is_external = true;
-                }
-            }
-        }
-    }
-    let t_lift = observer.wants_timings().then(Instant::now);
-    let ir = erek_abc_ir::lift::lift_file_with_options(&file, lift_opts)
-        .map_err(|e| ErekError::processing(format!("failed to lift {name} ({provenance}): {e}")))?;
-    if let Some(start) = t_lift {
-        observer.on_phase_timing(PhaseTiming {
-            label: name.to_string(),
-            phase: "lift",
-            elapsed: start.elapsed(),
-        });
-    }
-    drop(file);
-    Ok(ir)
+    lift_abc_report_arc(abc, name, provenance, lift_opts, exec, observer).map(|out| out.module)
 }
 
 /// Decode `bytes` into an owned [`erek_hbc::HbcFile`] in `Strict` or `Forensic`
@@ -284,6 +273,48 @@ pub fn decode_hbc_arc(
     Ok(file)
 }
 
+/// Decode `bytes`, lift to SSA IR with `lift_opts` (including non-mutating
+/// forensic function/handler repair and optional [`erek_ir::BytecodeProvenance`]
+/// capture), and immediately drop both `bytes: Arc<[u8]>` and the intermediate
+/// [`erek_hbc::HbcFile`] before returning [`erek_hbc_ir::lift::LiftOutput`].
+pub fn lift_hbc_report_arc(
+    bytes: Arc<[u8]>,
+    name: &str,
+    provenance: &str,
+    lift_opts: &erek_hbc_ir::lift::LiftOptions,
+    exec: ExecOptions,
+    observer: &mut dyn PipelineObserver,
+) -> Result<erek_hbc_ir::lift::LiftOutput> {
+    let mut exec = exec;
+    exec.forensic |= lift_opts.forensic;
+    let file = decode_hbc_arc(bytes, name, provenance, exec, observer)?;
+    let mut opts = *lift_opts;
+    opts.forensic = exec.forensic;
+    let t_lift = observer.wants_timings().then(Instant::now);
+    let report = erek_hbc_ir::lift::lift_hbc_report(&file, opts)
+        .map_err(|e| ErekError::processing(format!("failed to lift {name} ({provenance}): {e}")))?;
+    if opts.forensic {
+        for d in &report.diagnostics {
+            observer.on_forensic_warning(ForensicWarning {
+                module: name.to_string(),
+                provenance: provenance.to_string(),
+                kind: d.category().to_string(),
+                offset: Some(d.function_offset as usize),
+                message: d.to_string(),
+            });
+        }
+    }
+    if let Some(start) = t_lift {
+        observer.on_phase_timing(PhaseTiming {
+            label: name.to_string(),
+            phase: "lift",
+            elapsed: start.elapsed(),
+        });
+    }
+    drop(file);
+    Ok(report)
+}
+
 /// Decode `bytes`, lift to SSA IR with `lift_opts`, and immediately drop both
 /// `bytes: Arc<[u8]>` and the intermediate [`erek_hbc::HbcFile`] before returning
 /// [`erek_ir::Module`].
@@ -295,70 +326,7 @@ pub fn lift_hbc_arc(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<erek_ir::Module> {
-    let mut file = decode_hbc_arc(bytes, name, provenance, exec, observer)?;
-    if exec.forensic {
-        for func in &mut file.functions {
-            if func.instructions.is_empty() {
-                observer.on_forensic_warning(ForensicWarning {
-                    module: name.to_string(),
-                    provenance: provenance.to_string(),
-                    kind: "function_body".to_string(),
-                    offset: Some(func.offset as usize),
-                    message: format!(
-                        "empty or unlinked bytecode body in fn{} degraded to return-undefined stub",
-                        func.id.0
-                    ),
-                });
-                func.instructions = vec![
-                    DecodedInst {
-                        byte_offset: 0,
-                        byte_len: 2,
-                        raw_opcode: 0,
-                        raw_mnemonic: RawMnemonic::LoadConstUndefined,
-                        op: HbcOp::LoadConstUndefined { dst: Reg(0) },
-                    },
-                    DecodedInst {
-                        byte_offset: 2,
-                        byte_len: 2,
-                        raw_opcode: 0,
-                        raw_mnemonic: RawMnemonic::Ret,
-                        op: HbcOp::Ret { value: Reg(0) },
-                    },
-                ];
-                func.bytecode_size_in_bytes = 4;
-                func.frame_size = func.frame_size.max(1);
-                func.forensic_unlinked = None;
-                func.exception_handlers.clear();
-                func.debug_offsets = None;
-            } else if !func.exception_handlers.is_empty() {
-                let bc_sz = func.bytecode_size_in_bytes;
-                let insns = &func.instructions;
-                let idx_ok = |off: u32| -> bool {
-                    off == bc_sz || insns.binary_search_by_key(&off, |i| i.byte_offset).is_ok()
-                };
-                func.exception_handlers.retain(|eh| {
-                    eh.start <= eh.end
-                        && eh.end <= bc_sz
-                        && eh.target < bc_sz
-                        && idx_ok(eh.start)
-                        && idx_ok(eh.end)
-                        && idx_ok(eh.target)
-                });
-            }
-        }
-    }
-    let t_lift = observer.wants_timings().then(Instant::now);
-    let ir = erek_hbc_ir::lift::lift_hbc_with_options(&file, lift_opts)
-        .map_err(|e| ErekError::processing(format!("failed to lift {name} ({provenance}): {e}")))?;
-    if let Some(start) = t_lift {
-        observer.on_phase_timing(PhaseTiming {
-            label: name.to_string(),
-            phase: "lift",
-            elapsed: start.elapsed(),
-        });
-    }
-    drop(file);
-    Ok(ir)
+    lift_hbc_report_arc(bytes, name, provenance, &lift_opts, exec, observer).map(|out| out.module)
 }
 
 /// Unified `.abc` / `.hbc` decode + SSA lift helper over raw module parts,
@@ -382,6 +350,8 @@ pub fn lift_module_parts(
             let opts = erek_abc_ir::lift::LiftOptions {
                 retain_tail_capacity,
                 parallel: true,
+                forensic: exec.forensic,
+                ..erek_abc_ir::lift::LiftOptions::default()
             };
             lift_abc_arc(bytes, name, provenance, &opts, exec, observer)
         }
@@ -534,5 +504,68 @@ mod tests {
             .filter(|w| w.kind == "method_body")
             .count();
         assert_eq!(body_warnings, 2);
+    }
+
+    #[test]
+    fn lift_report_arc_forwards_hbc_forensic_warnings_and_captures_spans() {
+        use crate::observer::CollectedDiagnostics;
+        use erek_hbc::isa::{HbcOp, HbcVersion, Reg};
+        use erek_hbc::{ExceptionHandlerInfo, FunctionSpec, HbcBuilder};
+
+        let mut hb = HbcBuilder::new(HbcVersion::V99);
+        let gid = hb.add_identifier("global");
+        let mut f0 = FunctionSpec::new(
+            gid,
+            1,
+            2,
+            vec![
+                HbcOp::LoadConstInt {
+                    dst: Reg(0),
+                    value: 7,
+                },
+                HbcOp::Ret { value: Reg(0) },
+            ],
+        );
+        f0.exception_handlers.push(ExceptionHandlerInfo {
+            start: 0,
+            end: 2,
+            target: 999,
+        });
+        hb.add_function(f0);
+        let mut raw_hbc = hb.build().expect("build hbc");
+        // Also corrupt the SHA-1 footer byte and verify setting `lift_opts.forensic: true`
+        // alone enables forensic decode + lift recovery (`ExecOptions::default()`).
+        let last = raw_hbc.len() - 1;
+        raw_hbc[last] ^= 0xff;
+
+        let mut obs = CollectedDiagnostics::new();
+        let report = lift_hbc_report_arc(
+            Arc::from(raw_hbc),
+            "bad_eh",
+            "bad_eh.hbc",
+            &erek_hbc_ir::lift::LiftOptions {
+                forensic: true,
+                capture_bytecode_spans: true,
+                ..erek_hbc_ir::lift::LiftOptions::default()
+            },
+            ExecOptions::default(),
+            &mut obs,
+        )
+        .expect("forensic lift_hbc_report_arc must filter invalid exception handler");
+        assert!(erek_ir::verify_module(&report.module).is_ok());
+        assert!(
+            obs.warnings.iter().any(|w| w.kind == "footer_hash")
+                && obs.warnings.iter().any(|w| w.kind == "exception_handler"),
+            "expected footer_hash + exception_handler ForensicWarnings, got: {:?}",
+            obs.warnings
+        );
+        let spans = report
+            .bytecode_spans
+            .expect("capture_bytecode_spans must populate BytecodeProvenance");
+        assert!(
+            spans.span_count() >= 2,
+            "expected >=2 spans, got {}",
+            spans.span_count()
+        );
     }
 }

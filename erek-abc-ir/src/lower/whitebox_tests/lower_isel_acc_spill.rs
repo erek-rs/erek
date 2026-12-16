@@ -6,12 +6,12 @@
 //! always read their homes, and `ensure_acc` — the only acc writer
 //! besides result homing — consults the emission-time acc tracker.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
+use crate::lower::{LowerError, fusion, isel, lower_function};
 use erek_abc::isa::{Bytecode, Reg};
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
-use erek_abc_ir::lower::{LowerError, fusion, isel, lower_function};
 use erek_ir::{BinOp, FunctionKind, Module, Op, ValueId};
 
 use common::{Halt, Machine, V2Builder};

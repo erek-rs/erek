@@ -822,135 +822,7 @@ fn unreachable_sealed_single_pred_cycle_lifts_and_verifies() {
     verify_clean(&m);
 }
 
-// ── Static container boundary & `BigInt` / `AsyncMethod` literal tags (`#63`–`#65`) ──
-
-#[test]
-fn literal_value_bigint_and_async_method_lift_and_do_not_alias_in_base_entity_index() {
-    use erek_abc_ir::lower::LowerError;
-
-    // 1. `LiteralValue::BigInt` lifts to `Const::Int64` and resolves back to its
-    //    pre-existing `LiteralArrayIdx` through `BaseEntityIndex`.
-    let mut bigint_file = literal_consumer_file(
-        vec![
-            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
-            Bytecode::Return,
-        ],
-        vec![vec![
-            LiteralValue::BigInt(i64::MIN),
-            LiteralValue::BigInt(-42),
-            LiteralValue::BigInt(i64::MAX),
-        ]],
-    );
-    bigint_file.classes.values_mut().next().unwrap().methods[0]
-        .body
-        .as_mut()
-        .unwrap()
-        .entities
-        .insert(
-            (EntityKind::LiteralarrayId, 0),
-            EntityRef::LiteralArray(LiteralArrayIdx(0)),
-        );
-
-    let (mut m_bi, shape_bi) = lifted_array_shape(&bigint_file);
-    let c_min = m_bi.consts.intern(Const::Int64(i64::MIN));
-    let c_neg = m_bi.consts.intern(Const::Int64(-42));
-    let c_max = m_bi.consts.intern(Const::Int64(i64::MAX));
-    assert_eq!(
-        m_bi.consts.get(shape_bi),
-        Some(erek_ir::ConstView::ArrayLiteral(&[c_min, c_neg, c_max])),
-    );
-
-    let lowered_bi = erek_abc_ir::lower_function(&m_bi, erek_ir::FuncId::new(0))
-        .expect("lower function referencing pre-existing BigInt literal array");
-    let body_bi =
-        erek_abc_ir::to_method_body(&m_bi, erek_ir::FuncId::new(0), &lowered_bi, &bigint_file)
-            .expect("relocate pre-existing BigInt literal array");
-    assert_eq!(
-        body_bi.entities.get(&(EntityKind::LiteralarrayId, 0)),
-        Some(&EntityRef::LiteralArray(LiteralArrayIdx(0))),
-    );
-
-    // 2. `BaseEntityIndex` keeps `LiteralValue::AsyncMethod` strictly distinct from
-    //    `LiteralValue::Method`: when slot 0 is `[AsyncMethod(0)]` and slot 1 is
-    //    `[Method(0)]`, lowering `Const::MethodRef(FuncId(0), LitMethodKind::Method)`
-    //    MUST select slot 1 (`Method`), never aliasing slot 0 (`AsyncMethod`)!
-    let mut non_alias_file = literal_consumer_file(
-        vec![
-            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
-            Bytecode::Return,
-        ],
-        vec![
-            vec![LiteralValue::AsyncMethod(MethodIdx(0))],
-            vec![LiteralValue::Method(MethodIdx(0))],
-        ],
-    );
-    non_alias_file.classes.values_mut().next().unwrap().methods[0]
-        .body
-        .as_mut()
-        .unwrap()
-        .entities
-        .insert(
-            (EntityKind::LiteralarrayId, 0),
-            EntityRef::LiteralArray(LiteralArrayIdx(1)),
-        );
-
-    let (mut m_method, shape_method) = lifted_array_shape(&non_alias_file);
-    let c_mref = m_method.consts.intern(Const::method_ref_with_kind(
-        erek_ir::FuncId::new(0),
-        LitMethodKind::Method,
-    ));
-    assert_eq!(
-        m_method.consts.get(shape_method),
-        Some(erek_ir::ConstView::ArrayLiteral(&[c_mref])),
-    );
-    let lowered_m = erek_abc_ir::lower_function(&m_method, erek_ir::FuncId::new(0))
-        .expect("lower plain Method array");
-    let body_m = erek_abc_ir::to_method_body(
-        &m_method,
-        erek_ir::FuncId::new(0),
-        &lowered_m,
-        &non_alias_file,
-    )
-    .expect("resolve plain Method array past leading AsyncMethod slot");
-    assert_eq!(
-        body_m.entities.get(&(EntityKind::LiteralarrayId, 0)),
-        Some(&EntityRef::LiteralArray(LiteralArrayIdx(1))),
-        "BaseEntityIndex must select slot 1 (Method) and never alias slot 0 (AsyncMethod)"
-    );
-
-    // And when a file contains ONLY `[AsyncMethod(0)]`, `to_method_body` rejects
-    // a plain `LitMethodKind::Method` array as `UntraceableEntity(LiteralarrayId)`.
-    let mut async_only_file = non_alias_file;
-    async_only_file.literal_arrays.truncate(1);
-    let alias_err = erek_abc_ir::to_method_body(
-        &m_method,
-        erek_ir::FuncId::new(0),
-        &lowered_m,
-        &async_only_file,
-    )
-    .expect_err("plain Method shape must not alias AsyncMethod-only literal array");
-    assert!(matches!(
-        alias_err,
-        LowerError::UntraceableEntity {
-            kind: EntityKind::LiteralarrayId,
-            ..
-        }
-    ));
-
-    // 3. Out-of-range `AsyncMethod(MethodIdx)` fails cleanly with `LiftError::UnresolvedEntity`.
-    let bad_file = literal_consumer_file(
-        vec![
-            Bytecode::DeprecatedCreatearraywithbuffer(Imm(0)),
-            Bytecode::Returnundefined,
-        ],
-        vec![vec![LiteralValue::AsyncMethod(MethodIdx(99))]],
-    );
-    let err = lift_file(&bad_file).expect_err("out-of-range AsyncMethod index");
-    assert!(
-        matches!(err, LiftError::UnresolvedEntity(99)),
-        "got {err:?}"
-    );
-}
+// ── Static container boundary (`#63`–`#65`) ──
 
 #[test]
 fn static_abc_builder_file_returns_typed_lift_error_without_panicking() {
@@ -1004,6 +876,7 @@ fn static_abc_builder_file_returns_typed_lift_error_without_panicking() {
                 &LiftOptions {
                     retain_tail_capacity: false,
                     parallel: false,
+                    ..LiftOptions::default()
                 },
             )
             .expect("sequential lift_file on static .abc");

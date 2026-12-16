@@ -16,12 +16,12 @@
 //! with imm = 0 (zero keys) — the consecutive/wide paths have NO corpus
 //! coverage, so these regressions are synthetic.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
+use crate::lower::{fusion, isel, lower_function};
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
-use erek_abc_ir::lower::{fusion, isel, lower_function};
 use erek_ir::{CallKind, FunctionKind, Module, Op, verify_module};
 
 use common::{Halt, Machine, V2Builder};

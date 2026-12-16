@@ -1,7 +1,7 @@
 //! ArkTS 1.2 (`static_core`, `Dialect::Static`, `0.0.0.6`–`0.1.0.7`) two-pass
 //! deterministic (`N20`) entity/OOP reservation and Braun SSA lifter (`#66`).
 //!
-//! Architecture (`design/static-core.md` §3–§4):
+//! Architecture:
 //! - **Pass 1 (`N20` deterministic, sequential)**:
 //!   1. Reserves `ClassId` slots `0..file.classes.len()` in `File::classes`
 //!      (`BTreeMap`) order, then deterministically appends `Modifiers::EXTERNAL`
@@ -51,13 +51,13 @@ use erek_ir::{
 };
 
 use crate::lift::{
-    LiftBackend, LiftError, LiftOptions, Lifter, PARALLEL_MIN_BYTECODES, PARALLEL_MIN_METHODS,
-    metadata, resolve,
+    LiftBackend, LiftDiagnostic, LiftDiagnosticKind, LiftError, LiftOptions, LiftOutput, Lifter,
+    PARALLEL_MIN_BYTECODES, PARALLEL_MIN_METHODS, metadata, resolve,
 };
 
 use self::translate::{
-    ParStaticBackend, SeqStaticBackend, StaticConstEvent, lift_static_method_body,
-    populate_bodyless_params,
+    LiftedStaticBody, ParStaticBackend, SeqStaticBackend, StaticConstEvent,
+    lift_static_method_body, populate_bodyless_params,
 };
 
 /// Lift a `Dialect::Static` (`0.0.0.6`–`0.1.0.7`) `.abc` container into a
@@ -72,7 +72,7 @@ pub fn lift_static_file_with_options(
     file: &File,
     options: &LiftOptions,
 ) -> Result<Module, LiftError> {
-    lift_static_file_impl(file, options, false)
+    lift_static_report_impl(file, options, false).map(|o| o.module)
 }
 
 /// Force-enable parallel static method-body lifting regardless of file size
@@ -82,14 +82,16 @@ pub(crate) fn lift_static_file_forced_parallel(
     file: &File,
     retain_tail_capacity: bool,
 ) -> Result<Module, LiftError> {
-    lift_static_file_impl(
+    lift_static_report_impl(
         file,
         &LiftOptions {
             retain_tail_capacity,
             parallel: true,
+            ..LiftOptions::default()
         },
         true,
     )
+    .map(|o| o.module)
 }
 
 /// Resolved call/signature metadata for a reserved [`FuncId`] (`0..total_funcs`).
@@ -515,7 +517,7 @@ fn classify_static_class_role(desc: &str, is_external: bool) -> ClassRole {
     }
 }
 
-fn method_has_async_signal(file: &File, method: &Method) -> bool {
+fn method_has_async_signal(file: &File, method: &Method, ignore_body: bool) -> bool {
     for ann in method
         .annotations
         .compile_time
@@ -528,7 +530,8 @@ fn method_has_async_signal(file: &File, method: &Method) -> bool {
             return true;
         }
     }
-    if let Some(body) = &method.body
+    if !ignore_body
+        && let Some(body) = &method.body
         && let MethodCode::Static(_) = &body.code
     {
         let bcs = body.static_bytecodes();
@@ -553,6 +556,7 @@ fn classify_static_function_kind(
     method: &Method,
     name_str: &str,
     is_static: bool,
+    ignore_body: bool,
 ) -> FunctionKind {
     if !is_static
         && (name_str == "<ctor>"
@@ -560,7 +564,7 @@ fn classify_static_function_kind(
     {
         return FunctionKind::Constructor;
     }
-    if method_has_async_signal(file, method) {
+    if method_has_async_signal(file, method, ignore_body) {
         return FunctionKind::Async;
     }
     if !is_static && name_str.starts_with("%%get-") {
@@ -720,12 +724,17 @@ fn classify_array_descriptor(
     (prim, elem_cid)
 }
 
-pub(crate) fn lift_static_file_impl(
+pub(crate) fn lift_static_report_impl(
     file: &File,
     options: &LiftOptions,
     force_parallel: bool,
-) -> Result<Module, LiftError> {
-    lift_static_core(file, options, force_parallel, false).map(|lf| lf.module)
+) -> Result<LiftOutput, LiftError> {
+    let lf = lift_static_core(file, options, force_parallel, false)?;
+    Ok(LiftOutput {
+        module: lf.module,
+        bytecode_spans: lf.bytecode_spans,
+        diagnostics: lf.diagnostics,
+    })
 }
 
 pub(crate) fn lift_static_lossless_impl(
@@ -744,6 +753,8 @@ pub(crate) fn lift_static_lossless_impl(
     );
     Ok(crate::fidelity::LiftedAbc {
         module: lf.module,
+        bytecode_spans: lf.bytecode_spans,
+        diagnostics: lf.diagnostics,
         fidelity,
     })
 }
@@ -831,6 +842,12 @@ fn lift_static_core<'f>(
     let mut seen_forensic_methods: HashSet<ForensicMethodKey> = HashSet::new();
     let mut forensic_non_static: HashSet<ForensicMethodKey> = HashSet::new();
     let mut forensic_is_ctor: HashSet<ForensicMethodKey> = HashSet::new();
+    let mut forensic_repaired: Vec<Option<LiftDiagnosticKind>> = if options.forensic {
+        vec![None; total_file_methods]
+    } else {
+        Vec::new()
+    };
+    let mut p1b_func_idx = 0usize;
 
     for class in file.classes.values() {
         if let Some(sup) = class.super_class {
@@ -853,6 +870,8 @@ fn lift_static_core<'f>(
         }
 
         for method in &class.methods {
+            let cur_func_idx = p1b_func_idx;
+            p1b_func_idx += 1;
             let method_mods = static_method_modifiers(
                 method.access_flags,
                 method.is_external || class.is_external,
@@ -890,20 +909,72 @@ fn lift_static_core<'f>(
             }
 
             match (is_bodyless_decl, method.body.as_ref()) {
-                (true, Some(_)) => return Err(LiftError::BodylessMethodHasBody),
+                (true, Some(_)) => {
+                    if !options.forensic {
+                        return Err(LiftError::BodylessMethodHasBody);
+                    }
+                    forensic_repaired[cur_func_idx] =
+                        Some(LiftDiagnosticKind::DeclarationBodyStripped);
+                    lf.diagnostics.push(LiftDiagnostic {
+                        func: FuncId::new(cur_func_idx as u32),
+                        method_offset: method.offset,
+                        kind: LiftDiagnosticKind::DeclarationBodyStripped,
+                    });
+                    continue;
+                }
                 (true, None) => continue,
-                (false, None) => return Err(LiftError::NoBody),
+                (false, None) => {
+                    if !options.forensic {
+                        return Err(LiftError::NoBody);
+                    }
+                    forensic_repaired[cur_func_idx] = Some(LiftDiagnosticKind::MissingBodyStubbed);
+                    lf.diagnostics.push(LiftDiagnostic {
+                        func: FuncId::new(cur_func_idx as u32),
+                        method_offset: method.offset,
+                        kind: LiftDiagnosticKind::MissingBodyStubbed,
+                    });
+                    continue;
+                }
                 (false, Some(body)) => {
+                    let MethodCode::Static(static_code) = &body.code else {
+                        return Err(LiftError::ExpectedStaticMethodCode);
+                    };
+                    if options.forensic {
+                        let known_empty = match &static_code.storage {
+                            erek_abc::model::StaticCodeStorage::Decoded(v) => v.is_empty(),
+                            erek_abc::model::StaticCodeStorage::Span(s) => {
+                                s.insn_count == 0 || s.bytes().is_empty()
+                            }
+                        };
+                        if known_empty {
+                            forensic_repaired[cur_func_idx] =
+                                Some(LiftDiagnosticKind::EmptyBodyStubbed);
+                            lf.diagnostics.push(LiftDiagnostic {
+                                func: FuncId::new(cur_func_idx as u32),
+                                method_offset: method.offset,
+                                kind: LiftDiagnosticKind::EmptyBodyStubbed,
+                            });
+                            continue;
+                        }
+                    }
+                    let upper_bc_len = static_code.storage.len();
                     for tb in &body.try_blocks {
+                        if options.forensic
+                            && !crate::lift::is_valid_forensic_try_range(tb, upper_bc_len)
+                        {
+                            continue;
+                        }
                         for cb in &tb.catches {
+                            if options.forensic
+                                && !crate::lift::is_valid_forensic_catch_range(cb, upper_bc_len)
+                            {
+                                continue;
+                            }
                             if let Some(tc) = cb.type_class {
                                 let _ = p1.ensure_sid(&mut lf, tc)?;
                             }
                         }
                     }
-                    let MethodCode::Static(static_code) = &body.code else {
-                        return Err(LiftError::ExpectedStaticMethodCode);
-                    };
                     for (_, eref) in &static_code.entities {
                         match *eref {
                             StaticEntityRef::String { id, .. } => {
@@ -1143,18 +1214,26 @@ fn lift_static_core<'f>(
     }
     let mut method_infos: Vec<StaticMethodInfo> = Vec::with_capacity(total_funcs);
 
-    for &(class_id, class, _base) in &class_schedule {
+    for &(class_id, class, base) in &class_schedule {
         let cls_role = lf.module.classes[class_id.index()].role;
-        for method in &class.methods {
+        for (mi, method) in class.methods.iter().enumerate() {
+            let cur_func_idx = base as usize + mi;
+            let repair = forensic_repaired.get(cur_func_idx).copied().flatten();
+            let degraded_ext = matches!(
+                repair,
+                Some(LiftDiagnosticKind::MissingBodyStubbed | LiftDiagnosticKind::EmptyBodyStubbed)
+            );
+            let ignore_body = repair.is_some();
             let name_sym = lf.sym_of_file_sid(method.name).expect("pre-interned");
             let name_str = file.strings.resolve(method.name).unwrap_or("");
             let mods = static_method_modifiers(
                 method.access_flags,
-                method.is_external || class.is_external,
+                method.is_external || class.is_external || degraded_ext,
             );
             let is_static = mods.contains(Modifiers::STATIC);
             let is_external = mods.contains(Modifiers::EXTERNAL);
-            let kind = classify_static_function_kind(file, method, name_str, is_static);
+            let kind =
+                classify_static_function_kind(file, method, name_str, is_static, ignore_body);
             let mut fd = FunctionData::with_dialect_and_modifiers(
                 class_id,
                 name_sym,
@@ -1267,7 +1346,7 @@ fn lift_static_core<'f>(
             &table,
             &class_schedule,
             total_file_methods,
-            options.retain_tail_capacity,
+            options,
         );
         lf.check_const_overflow(res)?;
     } else {
@@ -1289,6 +1368,12 @@ fn lift_static_core<'f>(
             lf.module.values.reserve_exact(total_bytecodes);
             lf.module.blocks.reserve_exact(est_blocks);
         }
+        let mut seq_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans
+        {
+            Vec::with_capacity(total_bytecodes)
+        } else {
+            Vec::new()
+        };
         for &(class_id, class, base) in &class_schedule {
             for (mi, method) in class.methods.iter().enumerate() {
                 let func_id = FuncId::new(base + mi as u32);
@@ -1308,6 +1393,7 @@ fn lift_static_core<'f>(
                     };
                     if fd.is_bodyless() {
                         populate_bodyless_params(&mut backend, class_id, method, &mut fd)
+                            .map(|()| LiftedStaticBody::default())
                     } else {
                         match method.body.as_ref() {
                             Some(body) => lift_static_method_body(
@@ -1317,15 +1403,35 @@ fn lift_static_core<'f>(
                                 method,
                                 body,
                                 &mut fd,
+                                options.forensic,
+                                options.capture_bytecode_spans,
                             ),
                             None => Err(LiftError::NoBody),
                         }
                     }
                 };
-                lf.check_const_overflow(res)?;
+                let lifted_body = lf.check_const_overflow(res)?;
+                if let Some(diag) = lifted_body.extra_diagnostic {
+                    lf.diagnostics.push(diag);
+                }
+                if options.capture_bytecode_spans {
+                    seq_spans.extend(lifted_body.inst_spans);
+                }
                 lf.module.functions[func_id.index()] = fd;
             }
         }
+        if options.capture_bytecode_spans {
+            lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
+                lf.module.insts.len(),
+                seq_spans,
+                &lf.module,
+                options.retain_tail_capacity,
+            )?);
+        }
+    }
+
+    if options.forensic && lf.diagnostics.len() > 1 {
+        lf.diagnostics.sort_by_key(|d| d.func.raw());
     }
 
     // Populate `params` on forensic `ExternalMethod` stubs (`total_file_methods..total_funcs`).
@@ -1348,6 +1454,7 @@ fn lift_static_core<'f>(
     }
 
     if !options.retain_tail_capacity {
+        lf.diagnostics.shrink_to_fit();
         for cls in &mut lf.module.classes {
             cls.interfaces.shrink_to_fit();
             cls.fields.shrink_to_fit();
@@ -1367,6 +1474,8 @@ fn lift_static_core<'f>(
 /// Completed per-method fragment produced by a Rayon worker during static Pass 2b.
 pub(super) struct StaticMethodFragment {
     pub(super) fd: FunctionData,
+    pub(super) extra_diagnostic: Option<LiftDiagnostic>,
+    pub(super) inst_spans: Vec<(InstId, erek_ir::BytecodeSpan)>,
     pub(super) arenas: LocalArenas,
     pub(super) const_events: Vec<StaticConstEvent>,
     pub(super) raw_occurrences: Vec<crate::fidelity::RawLitOccurrence>,
@@ -1380,16 +1489,18 @@ pub(super) struct StaticMethodFragment {
 pub(super) fn finalize_static_worker_fragment(
     backend: ParStaticBackend<'_, '_>,
     fd: FunctionData,
-    res: Result<(), LiftError>,
+    res: Result<LiftedStaticBody, LiftError>,
 ) -> Result<StaticMethodFragment, LiftError> {
     if backend.local_const_overflow {
         return Err(LiftError::ConstPoolOverflow(
             erek_ir::consts::ConstPoolOverflow,
         ));
     }
-    res?;
+    let lifted_body = res?;
     Ok(StaticMethodFragment {
         fd,
+        extra_diagnostic: lifted_body.extra_diagnostic,
+        inst_spans: lifted_body.inst_spans,
         arenas: backend.arenas,
         const_events: backend.const_events,
         raw_occurrences: backend.raw_occurrences,
@@ -1538,9 +1649,17 @@ fn lift_static_methods_parallel<'f>(
     table: &StaticTable,
     class_schedule: &[(ClassId, &'f Class, u32)],
     total_file_methods: usize,
-    retain_tail_capacity: bool,
+    options: &LiftOptions,
 ) -> Result<(), LiftError> {
     if total_file_methods == 0 {
+        if options.capture_bytecode_spans {
+            lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
+                0,
+                std::iter::empty(),
+                &lf.module,
+                options.retain_tail_capacity,
+            )?);
+        }
         return Ok(());
     }
 
@@ -1575,6 +1694,8 @@ fn lift_static_methods_parallel<'f>(
         let base_lit_cache = &lf.lit_cache;
         let total_method_count = lf.method_names.len();
         let record_fidelity = lf.record_fidelity;
+        let forensic = options.forensic;
+        let capture_bytecode_spans = options.capture_bytecode_spans;
 
         jobs.into_par_iter()
             .map(|(job_idx, class_id, method, mut fd)| {
@@ -1595,6 +1716,7 @@ fn lift_static_methods_parallel<'f>(
                 );
                 let res = if fd.is_bodyless() {
                     populate_bodyless_params(&mut backend, class_id, method, &mut fd)
+                        .map(|()| LiftedStaticBody::default())
                 } else {
                     match method.body.as_ref() {
                         Some(body) => lift_static_method_body(
@@ -1604,6 +1726,8 @@ fn lift_static_methods_parallel<'f>(
                             method,
                             body,
                             &mut fd,
+                            forensic,
+                            capture_bytecode_spans,
                         ),
                         None => Err(LiftError::NoBody),
                     }
@@ -1644,7 +1768,7 @@ fn lift_static_methods_parallel<'f>(
         unreachable!("has_err implies at least one Err in results");
     }
 
-    if retain_tail_capacity {
+    if options.retain_tail_capacity {
         lf.module
             .blocks
             .reserve(sum_blocks.saturating_add((sum_blocks >> 4).max(64)));
@@ -1659,6 +1783,12 @@ fn lift_static_methods_parallel<'f>(
         lf.module.insts.reserve_exact(sum_insts);
         lf.module.values.reserve_exact(sum_values);
     }
+
+    let mut par_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans {
+        Vec::with_capacity(sum_insts)
+    } else {
+        Vec::new()
+    };
 
     let mut const_map: Vec<ConstId> = Vec::new();
     for (func_idx, item) in results.into_iter().enumerate() {
@@ -1719,6 +1849,17 @@ fn lift_static_methods_parallel<'f>(
             }
         }
 
+        if let Some(diag) = frag.extra_diagnostic {
+            lf.diagnostics.push(diag);
+        }
+
+        if options.capture_bytecode_spans {
+            for (local_iid, span) in frag.inst_spans {
+                let global_iid = remapper.remap_inst(local_iid);
+                par_spans.push((global_iid, span));
+            }
+        }
+
         if let Some(sid) = frag.debug_source_code_sid
             && let Some(dbg) = &mut frag.fd.debug
         {
@@ -1729,6 +1870,15 @@ fn lift_static_methods_parallel<'f>(
         lf.module.insts.append(&mut frag.arenas.insts);
         lf.module.values.append(&mut frag.arenas.values);
         lf.module.functions[func_idx] = frag.fd;
+    }
+
+    if options.capture_bytecode_spans {
+        lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
+            sum_insts,
+            par_spans,
+            &lf.module,
+            options.retain_tail_capacity,
+        )?);
     }
 
     Ok(())

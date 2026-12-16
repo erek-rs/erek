@@ -21,65 +21,79 @@ use erek_ir::ssa_build::{
     prune_non_throwing_exceptional_edges, shrink_function_data, sweep_dead_blocks,
 };
 use erek_ir::{
-    Block, BlockId, CallKind, Catch, Const, ConstId, ConstView, Dialect, Edge, EdgeKind, EnvBase,
-    FrameAbi, FuncId, FuncRole, FunctionData, FunctionKind, InstId, Loc, Modifiers, Op,
-    OwnStoreKind, TryRegion, Ty, Value, ValueDef, ValueId,
+    Block, BlockId, BytecodeSpan, CallKind, Catch, Const, ConstId, ConstView, Dialect, Edge,
+    EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole, FunctionData, FunctionKind, InstId, Loc,
+    Modifiers, Op, OwnStoreKind, TryRegion, Ty, Value, ValueDef, ValueId,
 };
 
-use crate::lift::backend::HbcLiftBackend;
+use crate::lift::backend::{HbcLiftBackend, emit_val_inst};
 use crate::lift::cfg::{FuncBytecodeFacts, build_hbc_cfg};
 use crate::lift::debug::FuncDebugCtx;
 use crate::lift::diamond::{PendingDiamond, expand_pending_diamonds};
 use crate::lift::error::LiftError;
 use crate::lift::prescan::ModulePreScan;
+use crate::lift::{LiftDiagnostic, LiftDiagnosticKind, LiftOptions};
 
 /// Deferred V1 `PutOwnBySlotIdx` / `GetOwnBySlotIdx` emitted while `obj_val`
 /// referenced an unsealed loop-header `Op::Phi`, resolved once all blocks seal.
-pub(crate) struct DeferredSlotOp {
-    pub inst_id: InstId,
-    pub obj_val: ValueId,
-    pub slot_idx: u32,
-    pub val_opt: Option<ValueId>,
+pub(super) struct DeferredSlotOp {
+    pub(super) inst_id: InstId,
+    pub(super) obj_val: ValueId,
+    pub(super) slot_idx: u32,
+    pub(super) val_opt: Option<ValueId>,
+}
+
+/// Result of resolving an object SSA value's uniform V1 [`ShapeId`] across `Mov` and `Phi` defs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedObjShape {
+    /// Uniform [`ShapeId`] shared by all reaching definitions, if known.
+    pub(super) shape_id: Option<ShapeId>,
+    /// `true` when traversal encountered an empty (unsealed loop-header) `Op::Phi`
+    /// that must be revisited after all blocks seal.
+    pub(super) saw_unsealed_phi: bool,
 }
 
 /// Per-function translation state shared across domain opcode translators.
-pub(crate) struct FnLiftCtx<'a, B: HbcLiftBackend> {
-    pub file: &'a HbcFile,
-    pub func: &'a HbcFunction,
-    pub prescan: &'a ModulePreScan,
-    pub facts: FuncBytecodeFacts,
-    pub dbg_ctx: FuncDebugCtx<'a>,
-    pub backend: &'a mut B,
-    pub fd: FunctionData,
-    pub ssa: SsaBuilder,
-    pub block_map: Vec<BlockId>,
-    pub out_block_map: Vec<BlockId>,
-    pub handler_exc_params: HashMap<BlockId, ValueId>,
-    pub entry_env: Option<ValueId>,
-    pub dummy_gen_obj: Option<ValueId>,
-    pub outer_scope_names_cid: Option<ConstId>,
-    pub global_obj_vals: HashSet<ValueId>,
-    pub constructed_new_vals: HashSet<ValueId>,
-    pub spawn_async_closures: HashSet<ValueId>,
-    pub async_wrapper_closures: HashSet<ValueId>,
-    pub fresh_plain_objects: HashMap<ValueId, InstId>,
-    pub null_proto_key_sets: HashMap<ValueId, Vec<prop_env::TrackedExclKey>>,
-    pub obj_shapes: HashMap<ValueId, ShapeId>,
-    pub shape_key_cache: HashMap<ShapeId, Vec<SldValue>>,
-    pub deferred_slot_ops: Vec<DeferredSlotOp>,
-    pub closure_envs: HashMap<ValueId, ValueId>,
-    pub pending_diamonds: Vec<PendingDiamond>,
-    pub cur_raw_bi: usize,
-    pub cur_pc: usize,
-    pub cur_bb: BlockId,
-    pub write_bb: BlockId,
-    pub cur_loc: Option<Loc>,
+pub(super) struct FnLiftCtx<'a, B: HbcLiftBackend> {
+    pub(super) file: &'a HbcFile,
+    pub(super) func: &'a HbcFunction,
+    pub(super) func_id: FuncId,
+    pub(super) capture_bytecode_spans: bool,
+    pub(super) prescan: &'a ModulePreScan,
+    pub(super) facts: FuncBytecodeFacts,
+    pub(super) dbg_ctx: FuncDebugCtx<'a>,
+    pub(super) backend: &'a mut B,
+    pub(super) fd: FunctionData,
+    pub(super) ssa: SsaBuilder,
+    pub(super) block_map: Vec<BlockId>,
+    pub(super) out_block_map: Vec<BlockId>,
+    pub(super) handler_exc_params: HashMap<BlockId, ValueId>,
+    pub(super) entry_env: Option<ValueId>,
+    pub(super) dummy_gen_obj: Option<ValueId>,
+    pub(super) outer_scope_names_cid: Option<ConstId>,
+    pub(super) global_obj_vals: HashSet<ValueId>,
+    pub(super) constructed_new_vals: HashSet<ValueId>,
+    pub(super) spawn_async_closures: HashSet<ValueId>,
+    pub(super) async_wrapper_closures: HashSet<ValueId>,
+    pub(super) fresh_plain_objects: HashMap<ValueId, InstId>,
+    pub(super) null_proto_key_sets: HashMap<ValueId, Vec<prop_env::TrackedExclKey>>,
+    pub(super) obj_shapes: HashMap<ValueId, ShapeId>,
+    pub(super) shape_key_cache: HashMap<ShapeId, Vec<SldValue>>,
+    pub(super) deferred_slot_ops: Vec<DeferredSlotOp>,
+    pub(super) closure_envs: HashMap<ValueId, ValueId>,
+    pub(super) pending_diamonds: Vec<PendingDiamond>,
+    pub(super) cur_raw_bi: usize,
+    pub(super) cur_pc: usize,
+    pub(super) cur_bb: BlockId,
+    pub(super) write_bb: BlockId,
+    pub(super) cur_loc: Option<Loc>,
+    pub(super) cur_span: Option<BytecodeSpan>,
 }
 
 impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
     /// Read the SSA value currently bound to virtual register `r` in `cur_bb`.
     #[inline]
-    pub fn read_reg(&mut self, r: Reg) -> ValueId {
+    pub(super) fn read_reg(&mut self, r: Reg) -> ValueId {
         self.ssa.read_variable(
             RegOrAcc::Reg(r.0 as u16),
             self.cur_bb,
@@ -90,31 +104,47 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
     /// Bind virtual register `r` to `val` in `write_bb` (`commit_bb` when at the
     /// end of a `try`-protected throwing block, else `cur_bb`).
     #[inline]
-    pub fn write_reg(&mut self, r: Reg, val: ValueId) {
+    pub(super) fn write_reg(&mut self, r: Reg, val: ValueId) {
         self.ssa
             .write_variable(RegOrAcc::Reg(r.0 as u16), self.write_bb, val);
     }
 
-    /// Emit a void or value-producing `op` into `cur_bb` at `cur_loc`.
+    /// Emit a void or value-producing `op` into `cur_bb` at `cur_loc`, recording
+    /// `cur_span` when bytecode span provenance capture is enabled.
     #[inline]
-    pub fn emit(&mut self, op: Op) -> (InstId, Option<ValueId>) {
-        emit_inst(self.backend.arenas_mut(), self.cur_bb, op, self.cur_loc)
+    pub(super) fn emit(&mut self, op: Op) -> (InstId, Option<ValueId>) {
+        let (iid, val) = emit_inst(self.backend.arenas_mut(), self.cur_bb, op, self.cur_loc);
+        if let Some(span) = self.cur_span {
+            self.backend.record_span(iid, span);
+        }
+        (iid, val)
+    }
+
+    /// Emit a value-producing `op` into `cur_bb` at `cur_loc`, recording `cur_span`
+    /// when bytecode span provenance capture is enabled, and return `(InstId, ValueId)`.
+    #[inline]
+    pub(super) fn emit_with_val(&mut self, op: Op) -> (InstId, ValueId) {
+        let (iid, val) = emit_val_inst(self.backend.arenas_mut(), self.cur_bb, op, self.cur_loc);
+        if let Some(span) = self.cur_span {
+            self.backend.record_span(iid, span);
+        }
+        (iid, val)
     }
 
     /// Emit a value-producing `op` into `cur_bb` at `cur_loc` and return its [`ValueId`].
     #[inline]
-    pub fn emit_val(&mut self, op: Op) -> ValueId {
-        self.emit(op).1.expect("emitted Op must produce a ValueId")
+    pub(super) fn emit_val(&mut self, op: Op) -> ValueId {
+        self.emit_with_val(op).1
     }
 
     /// Emit `Op::LoadConst(cid)` into `cur_bb` at `cur_loc`.
     #[inline]
-    pub fn emit_const_val(&mut self, cid: ConstId) -> ValueId {
+    pub(super) fn emit_const_val(&mut self, cid: ConstId) -> ValueId {
         self.emit_val(Op::LoadConst(cid))
     }
 
     /// Invoke a synthesized pure-IR helper function (`CallKind::Direct`).
-    pub fn emit_helper_call(
+    pub(super) fn emit_helper_call(
         &mut self,
         helper_fid: FuncId,
         length: u16,
@@ -136,42 +166,41 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
     }
 
     /// Emit a placeholder `Op::Mov` instruction in `cur_bb` to anchor a [`PendingDiamond`].
-    pub fn emit_diamond_marker(&mut self) -> (InstId, ValueId) {
+    pub(super) fn emit_diamond_marker(&mut self) -> (InstId, ValueId) {
         let undef_v = self
             .ssa
             .frame_initial(RegOrAcc::Reg(0), self.backend.arenas_mut());
-        let (iid, val) = emit_inst(
+        emit_val_inst(
             self.backend.arenas_mut(),
             self.cur_bb,
             Op::Mov { src: undef_v },
             self.cur_loc,
-        );
-        (iid, val.expect("Mov produces a ValueId"))
+        )
     }
 
     /// Resolve an instruction [`Label`] to its IR basic block [`BlockId`].
     #[inline]
-    pub fn target_block(&self, lbl: Label) -> BlockId {
+    pub(super) fn target_block(&self, lbl: Label) -> BlockId {
         let raw_bi = self.facts.raw_cfg.leader_to_block[&(lbl.0 as usize)];
         self.block_map[raw_bi]
     }
 
     /// Resolve the fallthrough [`BlockId`] (`cur_pc + 1`) of a conditional jump.
     #[inline]
-    pub fn fallthrough_block(&self) -> BlockId {
+    pub(super) fn fallthrough_block(&self) -> BlockId {
         let raw_bi = self.facts.raw_cfg.leader_to_block[&(self.cur_pc + 1)];
         self.block_map[raw_bi]
     }
 
     /// Drop tracked fresh-object / excluded-key-set state if `val` escapes.
     #[inline]
-    pub fn invalidate_tracked_obj(&mut self, val: ValueId) {
+    pub(super) fn invalidate_tracked_obj(&mut self, val: ValueId) {
         self.fresh_plain_objects.remove(&val);
         self.null_proto_key_sets.remove(&val);
     }
 
     /// Decode and cache the `num_props` keys of V1 `shape_id`.
-    pub fn shape_keys(&mut self, shape_id: ShapeId) -> Result<&[SldValue], LiftError> {
+    pub(super) fn shape_keys(&mut self, shape_id: ShapeId) -> Result<&[SldValue], LiftError> {
         if !self.shape_key_cache.contains_key(&shape_id) {
             let keys = self.file.decode_v1_shape_keys(shape_id).map_err(|e| {
                 LiftError::InvalidSldLiteral {
@@ -187,10 +216,12 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
 
     /// Resolve the uniform V1 [`ShapeId`] of `root` across `Mov` and SSA `Phi`
     /// definitions using an explicit iterative workstack (zero recursion).
-    /// Returns `(shape_opt, saw_unsealed_phi)`.
-    pub fn resolve_obj_shape(&mut self, root: ValueId) -> (Option<ShapeId>, bool) {
+    pub(super) fn resolve_obj_shape(&mut self, root: ValueId) -> ResolvedObjShape {
         if let Some(&sid) = self.obj_shapes.get(&root) {
-            return (Some(sid), false);
+            return ResolvedObjShape {
+                shape_id: Some(sid),
+                saw_unsealed_phi: false,
+            };
         }
         let mut agreed: Option<ShapeId> = None;
         let mut visited: HashSet<ValueId> = HashSet::new();
@@ -202,18 +233,32 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
                 match agreed {
                     None => agreed = Some(sid),
                     Some(prev) if prev == sid => {}
-                    Some(_) => return (None, false),
+                    Some(_) => {
+                        return ResolvedObjShape {
+                            shape_id: None,
+                            saw_unsealed_phi: false,
+                        };
+                    }
                 }
                 continue;
             }
             let Some(val_rec) = self.backend.arenas().values().get(cur.index()) else {
-                return (None, false);
+                return ResolvedObjShape {
+                    shape_id: None,
+                    saw_unsealed_phi: false,
+                };
             };
             let ValueDef::Inst(iid) = val_rec.def else {
-                return (None, false);
+                return ResolvedObjShape {
+                    shape_id: None,
+                    saw_unsealed_phi: false,
+                };
             };
             let Some(inst) = self.backend.arenas().insts().get(iid.index()) else {
-                return (None, false);
+                return ResolvedObjShape {
+                    shape_id: None,
+                    saw_unsealed_phi: false,
+                };
             };
             match &inst.op {
                 Op::Mov { src } => {
@@ -224,7 +269,10 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
                 }
                 Op::Phi { entries } => {
                     if entries.is_empty() {
-                        return (None, true);
+                        return ResolvedObjShape {
+                            shape_id: None,
+                            saw_unsealed_phi: true,
+                        };
                     }
                     for entry in entries {
                         if visited.insert(entry.value) {
@@ -232,18 +280,26 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
                         }
                     }
                 }
-                _ => return (None, false),
+                _ => {
+                    return ResolvedObjShape {
+                        shape_id: None,
+                        saw_unsealed_phi: false,
+                    };
+                }
             }
         }
 
         if let Some(sid) = agreed {
             self.obj_shapes.insert(root, sid);
         }
-        (agreed, false)
+        ResolvedObjShape {
+            shape_id: agreed,
+            saw_unsealed_phi: false,
+        }
     }
 
     /// Resolve the captured environment SSA [`ValueId`] of `closure` across `Mov` and `Phi`s.
-    pub fn resolve_closure_env(&mut self, root: ValueId) -> Option<ValueId> {
+    pub(super) fn resolve_closure_env(&mut self, root: ValueId) -> Option<ValueId> {
         if let Some(&ev) = self.closure_envs.get(&root) {
             return Some(ev);
         }
@@ -291,35 +347,78 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
     }
 }
 
+/// Unwrap a pre-scanned helper or CFG-allocated slot without panicking.
+#[inline]
+pub(super) fn require_invariant<T>(opt: Option<T>, context: &'static str) -> Result<T, LiftError> {
+    opt.ok_or(LiftError::ArenaOverflow { context })
+}
+
+/// Per-function lift result combining the verified [`FunctionData`] and any
+/// non-fatal forensic [`LiftDiagnostic`]s.
+pub(crate) struct LiftedFunction {
+    pub fd: FunctionData,
+    pub diagnostics: Vec<LiftDiagnostic>,
+}
+
 /// Lift one [`HbcFunction`] (`func_idx`) into a verified [`FunctionData`].
 pub(crate) fn lift_function<B: HbcLiftBackend>(
     file: &HbcFile,
     func_idx: usize,
     prescan: &ModulePreScan,
     backend: &mut B,
-    retain_tail_capacity: bool,
-) -> Result<FunctionData, LiftError> {
+    options: LiftOptions,
+) -> Result<LiftedFunction, LiftError> {
+    let func_id = FuncId::new(func_idx as u32);
     let func = &file.functions[func_idx];
-    let fn_name = backend.base().sym_of_str_id(func.name_id)?;
+    let mut diagnostics = Vec::new();
+    let fn_name = match backend.base().sym_of_str_id(func.name_id) {
+        Ok(sym) => sym,
+        Err(_) if options.forensic => {
+            diagnostics.push(LiftDiagnostic {
+                func: func_id,
+                function_offset: func.offset,
+                kind: LiftDiagnosticKind::InvalidFunctionNameRecovered {
+                    hbc_func_id: func.id.0,
+                    raw_name_id: func.name_id.0,
+                },
+            });
+            backend.intern_str(&format!("fn{}", func.id.0))
+        }
+        Err(err) => return Err(err),
+    };
     let kind = prescan.func_kinds[func_idx];
     let class_id = prescan.func_classes[func_idx];
     let has_coro_semantics = matches!(kind, FunctionKind::Generator | FunctionKind::Async);
     let is_async_fn = kind == FunctionKind::Async;
     let source_code = prescan.func_sources[func_idx]
         .and_then(|sid| backend.base().source_text_arcs.get(&sid).cloned());
-    let dbg_ctx = FuncDebugCtx::new(file, func, prescan.cjs_filenames[func_idx], source_code);
 
-    // Hermes V1 (`v98`–`v99`) emits 0-byte function headers (`instructions.is_empty()`
-    // with `forensic_unlinked.is_none()`) for implicit default base-class constructors
-    // (`class C {}`) and dead `-O` stubs. Lift them cleanly without entering `build_raw_cfg`.
-    if func.instructions.is_empty() && func.forensic_unlinked.is_none() {
+    // Hermes V1 (`v98`–`v99`) legitimately emits 0-byte function headers
+    // (`instructions.is_empty()`, `forensic_unlinked.is_none()`, `bytecode_size_in_bytes == 0`,
+    // `exception_handlers.is_empty()`) for implicit default base-class constructors
+    // (`class C {}`) and dead `-O` stubs. Handle them BEFORE forensic empty-body
+    // degradation so legitimate V1 constructors preserve their `new.target` `TypeError`
+    // guard and emit zero spurious `EmptyOrUnlinkedBodyStubbed` diagnostics.
+    if file.version.is_v1()
+        && func.instructions.is_empty()
+        && func.forensic_unlinked.is_none()
+        && func.bytecode_size_in_bytes == 0
+        && func.exception_handlers.is_empty()
+    {
         if func.param_count_incl_this > u32::from(u16::MAX) {
             return Err(LiftError::ParamCountOverflow {
                 func_id: func.id,
                 count: func.param_count_incl_this,
             });
         }
-        return Ok(lift_empty_stub_function(
+        let dbg_ctx = FuncDebugCtx::new(
+            file,
+            func,
+            prescan.cjs_filenames[func_idx],
+            source_code,
+            false,
+        );
+        let fd = lift_empty_stub_function(
             file,
             func_idx,
             func,
@@ -328,11 +427,75 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
             class_id,
             dbg_ctx,
             backend,
-            retain_tail_capacity,
-        ));
+            options.retain_tail_capacity,
+        );
+        return Ok(LiftedFunction { fd, diagnostics });
     }
 
-    let facts = build_hbc_cfg(file, func, has_coro_semantics, is_async_fn)?;
+    // Forensic recovery mode (`options.forensic`): degrade any genuinely empty or unlinked
+    // `HbcFunction` body (`func.instructions.is_empty()`, including
+    // `func.forensic_unlinked.is_some()`) into a verified 1-block `return undefined`
+    // stub without mutating `HbcFile`, ignoring `exception_handlers` and `debug_offsets`.
+    if options.forensic && func.instructions.is_empty() {
+        if func.param_count_incl_this > u32::from(u16::MAX) {
+            return Err(LiftError::ParamCountOverflow {
+                func_id: func.id,
+                count: func.param_count_incl_this,
+            });
+        }
+        let dbg_ctx = FuncDebugCtx::new(
+            file,
+            func,
+            prescan.cjs_filenames[func_idx],
+            source_code,
+            true,
+        );
+        let fd = lift_forensic_return_undefined_stub(
+            file,
+            func_idx,
+            func,
+            fn_name,
+            kind,
+            class_id,
+            dbg_ctx,
+            backend,
+            options.retain_tail_capacity,
+        );
+        diagnostics.push(LiftDiagnostic {
+            func: func_id,
+            function_offset: func.offset,
+            kind: LiftDiagnosticKind::EmptyOrUnlinkedBodyStubbed {
+                hbc_func_id: func.id.0,
+            },
+        });
+        return Ok(LiftedFunction { fd, diagnostics });
+    }
+
+    let dbg_ctx = FuncDebugCtx::new(
+        file,
+        func,
+        prescan.cjs_filenames[func_idx],
+        source_code,
+        false,
+    );
+
+    let facts = build_hbc_cfg(
+        file,
+        func,
+        has_coro_semantics,
+        is_async_fn,
+        options.forensic,
+    )?;
+    if options.forensic && facts.dropped_exception_handlers > 0 {
+        diagnostics.push(LiftDiagnostic {
+            func: func_id,
+            function_offset: func.offset,
+            kind: LiftDiagnosticKind::InvalidExceptionHandlersFiltered {
+                hbc_func_id: func.id.0,
+                dropped_count: facts.dropped_exception_handlers,
+            },
+        });
+    }
 
     let mut fd = FunctionData::with_dialect(class_id, fn_name, kind, Dialect::DynamicEcma);
     fd.frame_abi = FrameAbi::HERMES_DEFAULT;
@@ -425,7 +588,7 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     let prologue_loc = dbg_ctx.loc_for_offset(0);
     let entry_env = if facts.has_env_ops {
         Some(
-            emit_inst(
+            emit_val_inst(
                 backend.arenas_mut(),
                 entry_bb,
                 Op::GetEnv {
@@ -434,31 +597,27 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
                 },
                 prologue_loc,
             )
-            .1
-            .expect("GetEnv produces a ValueId"),
+            .1,
         )
     } else {
         None
     };
 
     let dummy_gen_obj = if facts.coro_reg.is_some() && kind != FunctionKind::Async {
-        let fn_val = emit_inst(
+        let (_, fn_val) = emit_val_inst(
             backend.arenas_mut(),
             entry_bb,
             Op::LoadFunction,
             prologue_loc,
-        )
-        .1
-        .expect("LoadFunction produces a ValueId");
+        );
         Some(
-            emit_inst(
+            emit_val_inst(
                 backend.arenas_mut(),
                 entry_bb,
                 Op::CreateGenerator { func: fn_val },
                 prologue_loc,
             )
-            .1
-            .expect("CreateGenerator produces a ValueId"),
+            .1,
         )
     } else {
         None
@@ -489,6 +648,8 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     let mut ctx = FnLiftCtx {
         file,
         func,
+        func_id,
+        capture_bytecode_spans: options.capture_bytecode_spans,
         prescan,
         facts,
         dbg_ctx,
@@ -517,6 +678,7 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
         cur_bb: entry_bb,
         write_bb: entry_bb,
         cur_loc: None,
+        cur_span: None,
     };
 
     for raw_bi in 0..num_raw_blocks {
@@ -549,11 +711,70 @@ pub(crate) fn lift_function<B: HbcLiftBackend>(
     ctx.dbg_ctx
         .attach_to_function(&mut ctx.fd, ctx.outer_scope_names_cid, ctx.backend);
 
-    if !retain_tail_capacity {
+    if !options.retain_tail_capacity {
         shrink_function_data(&mut ctx.fd, ctx.backend.arenas_mut());
     }
 
-    Ok(ctx.fd)
+    Ok(LiftedFunction {
+        fd: ctx.fd,
+        diagnostics,
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "direct scalar metadata for forensic empty/unlinked return-undefined stub functions"
+)]
+fn lift_forensic_return_undefined_stub<B: HbcLiftBackend>(
+    file: &HbcFile,
+    func_idx: usize,
+    func: &HbcFunction,
+    fn_name: erek_ir::Sym,
+    kind: FunctionKind,
+    class_id: erek_ir::ClassId,
+    dbg_ctx: FuncDebugCtx<'_>,
+    backend: &mut B,
+    retain_tail_capacity: bool,
+) -> FunctionData {
+    let mut fd = FunctionData::with_dialect(class_id, fn_name, kind, Dialect::DynamicEcma);
+    fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+    if func.flags.strict_mode {
+        fd.modifiers |= Modifiers::STRICT;
+    }
+    if func_idx == file.header.global_code_index as usize {
+        fd.role = FuncRole::ModuleInit;
+    }
+    let param_cnt = (func.param_count_incl_this as u16).max(1);
+    fd.params.reserve(usize::from(param_cnt));
+    for p_idx in 0..param_cnt {
+        let vid = ValueId::new(backend.arenas().values().len() as u32);
+        backend.arenas_mut().values_mut().push(Value {
+            def: ValueDef::Param(p_idx),
+            ty: Ty::Any,
+        });
+        fd.params.push(vid);
+    }
+
+    let undef_cid = backend.base().common.undefined;
+    let entry_bb = alloc_block(&mut fd, backend);
+    let (_, u_v) = emit_val_inst(
+        backend.arenas_mut(),
+        entry_bb,
+        Op::LoadConst(undef_cid),
+        None,
+    );
+    emit_inst(
+        backend.arenas_mut(),
+        entry_bb,
+        Op::Return { value: Some(u_v) },
+        None,
+    );
+
+    dbg_ctx.attach_to_function(&mut fd, None, backend);
+    if !retain_tail_capacity {
+        shrink_function_data(&mut fd, backend.arenas_mut());
+    }
+    fd
 }
 
 #[allow(
@@ -599,18 +820,14 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
         let throw_bb = alloc_block(&mut fd, backend);
         let ret_bb = alloc_block(&mut fd, backend);
 
-        let nt = emit_inst(backend.arenas_mut(), entry_bb, Op::LoadNewTarget, loc)
-            .1
-            .expect("LoadNewTarget value");
-        let u_v = emit_inst(
+        let (_, nt) = emit_val_inst(backend.arenas_mut(), entry_bb, Op::LoadNewTarget, loc);
+        let (_, u_v) = emit_val_inst(
             backend.arenas_mut(),
             entry_bb,
             Op::LoadConst(undef_cid),
             loc,
-        )
-        .1
-        .expect("LoadConst value");
-        let is_call = emit_inst(
+        );
+        let (_, is_call) = emit_val_inst(
             backend.arenas_mut(),
             entry_bb,
             Op::Compare {
@@ -619,9 +836,7 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
                 rhs: u_v,
             },
             loc,
-        )
-        .1
-        .expect("Compare value");
+        );
         emit_inst(
             backend.arenas_mut(),
             entry_bb,
@@ -647,7 +862,7 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
 
         let msg_sym = backend.intern_str("Cannot call a class constructor without new");
         let msg_cid = backend.intern_const(Const::String(msg_sym));
-        let te_ctor = emit_inst(
+        let (_, te_ctor) = emit_val_inst(
             backend.arenas_mut(),
             throw_bb,
             Op::TryGetGlobal {
@@ -655,13 +870,9 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
                 default: None,
             },
             loc,
-        )
-        .1
-        .expect("TryGetGlobal value");
-        let msg_v = emit_inst(backend.arenas_mut(), throw_bb, Op::LoadConst(msg_cid), loc)
-            .1
-            .expect("LoadConst value");
-        let err_v = emit_inst(
+        );
+        let (_, msg_v) = emit_val_inst(backend.arenas_mut(), throw_bb, Op::LoadConst(msg_cid), loc);
+        let (_, err_v) = emit_val_inst(
             backend.arenas_mut(),
             throw_bb,
             Op::Call {
@@ -671,9 +882,7 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
                 kind: CallKind::New,
             },
             loc,
-        )
-        .1
-        .expect("Call value");
+        );
         emit_inst(
             backend.arenas_mut(),
             throw_bb,
@@ -690,14 +899,12 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
         );
     } else {
         let entry_bb = alloc_block(&mut fd, backend);
-        let u_v = emit_inst(
+        let (_, u_v) = emit_val_inst(
             backend.arenas_mut(),
             entry_bb,
             Op::LoadConst(undef_cid),
             loc,
-        )
-        .1
-        .expect("LoadConst value");
+        );
         emit_inst(
             backend.arenas_mut(),
             entry_bb,
@@ -716,7 +923,7 @@ fn lift_empty_stub_function<B: HbcLiftBackend>(
 fn patch_deferred_slot_ops<B: HbcLiftBackend>(ctx: &mut FnLiftCtx<'_, B>) -> Result<(), LiftError> {
     let deferred = std::mem::take(&mut ctx.deferred_slot_ops);
     for item in deferred {
-        let (Some(sid), _) = ctx.resolve_obj_shape(item.obj_val) else {
+        let Some(sid) = ctx.resolve_obj_shape(item.obj_val).shape_id else {
             continue;
         };
         let key_opt = ctx.shape_keys(sid)?.get(item.slot_idx as usize).copied();
@@ -945,13 +1152,23 @@ fn translate_raw_block<B: HbcLiftBackend>(
         ctx.null_proto_key_sets.clear();
     }
 
+    let func_id = ctx.func_id;
+    let capture_spans = ctx.capture_bytecode_spans;
     for pc in rb_start..rb_end {
         ctx.cur_pc = pc;
         ctx.write_bb = if pc + 1 == rb_end { out_bb } else { ir_bb };
         let inst = &ctx.func.instructions[pc];
         ctx.cur_loc = ctx.dbg_ctx.loc_for_offset(inst.byte_offset);
+        ctx.cur_span = capture_spans.then(|| {
+            BytecodeSpan::new(
+                func_id,
+                inst.byte_offset,
+                inst.byte_offset.saturating_add(u32::from(inst.byte_len)),
+            )
+        });
         translate_inst(ctx, &inst.op)?;
     }
+    ctx.cur_span = None;
 
     if out_bb != ir_bb {
         let succ_bb = ctx.block_map[ctx.facts.raw_cfg.blocks[raw_bi].succs[0]];

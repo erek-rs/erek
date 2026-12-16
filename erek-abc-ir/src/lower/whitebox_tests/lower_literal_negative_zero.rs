@@ -6,9 +6,9 @@
 //! bit. `1 / -0` is `-Infinity`, `Object.is(-0, 0)` is false: the VM can
 //! observe the difference (corpus: literals opt variant).
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::lower_function;
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::lower_function;
 use erek_ir::{Const, FunctionKind, Module, Op};
 
 use common::V2Builder;

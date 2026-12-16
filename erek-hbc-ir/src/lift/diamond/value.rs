@@ -4,14 +4,15 @@
 
 use erek_ir::ssa_build::IrArenas;
 use erek_ir::{
-    CallKind, CmpOp, Const, FunctionData, InstId, Loc, Op, PhiInput, Sym, UnOp, ValueId,
+    BlockId, BytecodeSpan, CallKind, CmpOp, Const, FunctionData, InstId, Loc, Op, PhiInput, Sym,
+    UnOp, ValueId,
 };
 
 use crate::lift::backend::{HbcLiftBackend, WellKnownSyms};
 
 use super::{
-    alloc_sub_block, emit_branch, emit_cond_branch, emit_const_val, emit_v, finish_marker_as_phi,
-    inherit_outer_try_regions, split_block_tail,
+    alloc_sub_block, emit_branch, emit_cond_branch, emit_const_val, emit_phi, emit_v,
+    finish_marker_as_phi, inherit_outer_try_regions, split_block_tail,
 };
 
 /// Expand escaping `CreateThis` (`OrdinaryCreateFromConstructor`):
@@ -22,6 +23,7 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
     marker_dst: InstId,
     proto: ValueId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
     backend: &mut B,
 ) {
     let cur_blk = backend.arenas().insts()[marker_dst.index()].block;
@@ -57,8 +59,9 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             operand: proto,
         },
         loc,
+        span,
     );
-    let fn_lit = emit_const_val(backend, cur_blk, str_fn_cid, loc);
+    let fn_lit = emit_const_val(backend, cur_blk, str_fn_cid, loc, span);
     let is_fn = emit_v(
         backend,
         cur_blk,
@@ -68,11 +71,20 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             rhs: fn_lit,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, cur_blk, is_fn, use_given_blk, check_obj_blk, loc);
+    emit_cond_branch(
+        backend,
+        cur_blk,
+        is_fn,
+        use_given_blk,
+        check_obj_blk,
+        loc,
+        span,
+    );
 
     // `check_obj_blk` (0 throws): `typeof proto === "object" ? check_nn_blk : get_fb_obj_blk`
-    let obj_lit = emit_const_val(backend, check_obj_blk, str_obj_cid, loc);
+    let obj_lit = emit_const_val(backend, check_obj_blk, str_obj_cid, loc, span);
     let is_obj = emit_v(
         backend,
         check_obj_blk,
@@ -82,6 +94,7 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             rhs: obj_lit,
         },
         loc,
+        span,
     );
     emit_cond_branch(
         backend,
@@ -90,10 +103,11 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
         check_nn_blk,
         get_fb_obj_blk,
         loc,
+        span,
     );
 
     // `check_nn_blk` (0 throws): `proto !== null ? use_given_blk : get_fb_obj_blk`
-    let null_lit = emit_const_val(backend, check_nn_blk, null_cid, loc);
+    let null_lit = emit_const_val(backend, check_nn_blk, null_cid, loc, span);
     let not_null = emit_v(
         backend,
         check_nn_blk,
@@ -103,6 +117,7 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             rhs: null_lit,
         },
         loc,
+        span,
     );
     emit_cond_branch(
         backend,
@@ -111,10 +126,11 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
         use_given_blk,
         get_fb_obj_blk,
         loc,
+        span,
     );
 
     // `use_given_blk` (0 throws) -> `join_proto_blk`
-    emit_branch(backend, use_given_blk, join_proto_blk, loc);
+    emit_branch(backend, use_given_blk, join_proto_blk, loc, span);
 
     // `get_fb_obj_blk` (1 throw): `fb_obj = TryGetGlobal("Object")` -> `load_fb_proto_blk`
     let fb_obj = emit_v(
@@ -125,8 +141,9 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             default: None,
         },
         loc,
+        span,
     );
-    emit_branch(backend, get_fb_obj_blk, load_fb_proto_blk, loc);
+    emit_branch(backend, get_fb_obj_blk, load_fb_proto_blk, loc, span);
 
     // `load_fb_proto_blk` (1 throw): `fb_proto = fb_obj.prototype` -> `join_proto_blk`
     let fb_proto = emit_v(
@@ -137,19 +154,18 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             name: wk.prototype,
         },
         loc,
+        span,
     );
-    emit_branch(backend, load_fb_proto_blk, join_proto_blk, loc);
+    emit_branch(backend, load_fb_proto_blk, join_proto_blk, loc, span);
 
     // `join_proto_blk` (1 throw): `use_proto = Phi(...)`; `obj_ctor = TryGetGlobal("Object")`
-    let use_proto = emit_v(
+    let use_proto = emit_phi(
         backend,
         join_proto_blk,
-        Op::Phi {
-            entries: vec![
-                PhiInput::normal(use_given_blk, proto),
-                PhiInput::normal(load_fb_proto_blk, fb_proto),
-            ],
-        },
+        vec![
+            PhiInput::normal(use_given_blk, proto),
+            PhiInput::normal(load_fb_proto_blk, fb_proto),
+        ],
         loc,
     );
     let obj_ctor = emit_v(
@@ -160,8 +176,9 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             default: None,
         },
         loc,
+        span,
     );
-    emit_branch(backend, join_proto_blk, load_create_blk, loc);
+    emit_branch(backend, join_proto_blk, load_create_blk, loc, span);
 
     // `load_create_blk` (1 throw): `create_fn = obj_ctor.create`
     let create_fn = emit_v(
@@ -172,8 +189,9 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             name: wk.create,
         },
         loc,
+        span,
     );
-    emit_branch(backend, load_create_blk, call_create_blk, loc);
+    emit_branch(backend, load_create_blk, call_create_blk, loc, span);
 
     // `call_create_blk` (1 throw): `created = create_fn.call(obj_ctor, use_proto)`
     let created = emit_v(
@@ -186,8 +204,9 @@ pub(super) fn expand_create_this<B: HbcLiftBackend>(
             kind: CallKind::Dynamic,
         },
         loc,
+        span,
     );
-    emit_branch(backend, call_create_blk, cont_blk, loc);
+    emit_branch(backend, call_create_blk, cont_blk, loc, span);
 
     finish_marker_as_phi(
         backend.arenas_mut(),
@@ -223,6 +242,7 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
     this_obj: ValueId,
     constructed: ValueId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
     backend: &mut B,
 ) {
     let cur_blk = backend.arenas().insts()[marker_dst.index()].block;
@@ -253,8 +273,9 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
             operand: constructed,
         },
         loc,
+        span,
     );
-    let fn_lit = emit_const_val(backend, cur_blk, str_fn_cid, loc);
+    let fn_lit = emit_const_val(backend, cur_blk, str_fn_cid, loc, span);
     let is_fn = emit_v(
         backend,
         cur_blk,
@@ -264,10 +285,19 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
             rhs: fn_lit,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, cur_blk, is_fn, pick_c_blk, check_obj_blk, loc);
+    emit_cond_branch(
+        backend,
+        cur_blk,
+        is_fn,
+        pick_c_blk,
+        check_obj_blk,
+        loc,
+        span,
+    );
 
-    let obj_lit = emit_const_val(backend, check_obj_blk, str_obj_cid, loc);
+    let obj_lit = emit_const_val(backend, check_obj_blk, str_obj_cid, loc, span);
     let is_obj = emit_v(
         backend,
         check_obj_blk,
@@ -277,6 +307,7 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
             rhs: obj_lit,
         },
         loc,
+        span,
     );
     emit_cond_branch(
         backend,
@@ -285,9 +316,10 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
         check_nn_blk,
         pick_t_blk,
         loc,
+        span,
     );
 
-    let null_lit = emit_const_val(backend, check_nn_blk, null_cid, loc);
+    let null_lit = emit_const_val(backend, check_nn_blk, null_cid, loc, span);
     let not_null = emit_v(
         backend,
         check_nn_blk,
@@ -297,11 +329,20 @@ pub(super) fn expand_select_object<B: HbcLiftBackend>(
             rhs: null_lit,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, check_nn_blk, not_null, pick_c_blk, pick_t_blk, loc);
+    emit_cond_branch(
+        backend,
+        check_nn_blk,
+        not_null,
+        pick_c_blk,
+        pick_t_blk,
+        loc,
+        span,
+    );
 
-    emit_branch(backend, pick_c_blk, cont_blk, loc);
-    emit_branch(backend, pick_t_blk, cont_blk, loc);
+    emit_branch(backend, pick_c_blk, cont_blk, loc, span);
+    emit_branch(backend, pick_t_blk, cont_blk, loc, span);
 
     finish_marker_as_phi(
         backend.arenas_mut(),
@@ -335,6 +376,7 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
     marker_dst: InstId,
     src: ValueId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
     backend: &mut B,
 ) {
     let cur_blk = backend.arenas().insts()[marker_dst.index()].block;
@@ -353,8 +395,8 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
     );
 
     let wk = backend.base().wk;
-    let undef_v = emit_const_val(backend, cur_blk, backend.base().common.undefined, loc);
-    let null_v = emit_const_val(backend, cur_blk, backend.base().common.null, loc);
+    let undef_v = emit_const_val(backend, cur_blk, backend.base().common.undefined, loc, span);
+    let null_v = emit_const_val(backend, cur_blk, backend.base().common.null, loc, span);
 
     let is_u = emit_v(
         backend,
@@ -365,8 +407,9 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
             rhs: undef_v,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, cur_blk, is_u, glob_blk, check_n_blk, loc);
+    emit_cond_branch(backend, cur_blk, is_u, glob_blk, check_n_blk, loc, span);
 
     let is_n = emit_v(
         backend,
@@ -377,11 +420,12 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
             rhs: null_v,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, check_n_blk, is_n, glob_blk, get_obj_blk, loc);
+    emit_cond_branch(backend, check_n_blk, is_n, glob_blk, get_obj_blk, loc, span);
 
-    let glob_val = emit_v(backend, glob_blk, Op::LoadGlobalObject, loc);
-    emit_branch(backend, glob_blk, cont_blk, loc);
+    let glob_val = emit_v(backend, glob_blk, Op::LoadGlobalObject, loc, span);
+    emit_branch(backend, glob_blk, cont_blk, loc, span);
 
     let obj_ctor = emit_v(
         backend,
@@ -391,8 +435,9 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
             default: None,
         },
         loc,
+        span,
     );
-    emit_branch(backend, get_obj_blk, call_obj_blk, loc);
+    emit_branch(backend, get_obj_blk, call_obj_blk, loc, span);
 
     let boxed_val = emit_v(
         backend,
@@ -404,8 +449,9 @@ pub(super) fn expand_coerce_this<B: HbcLiftBackend>(
             kind: CallKind::Dynamic,
         },
         loc,
+        span,
     );
-    emit_branch(backend, call_obj_blk, cont_blk, loc);
+    emit_branch(backend, call_obj_blk, cont_blk, loc, span);
 
     finish_marker_as_phi(
         backend.arenas_mut(),
@@ -434,6 +480,7 @@ pub(super) fn expand_get_method<B: HbcLiftBackend>(
     obj: ValueId,
     prop: ValueId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
     backend: &mut B,
 ) {
     let cur_blk = backend.arenas().insts()[marker_dst.index()].block;
@@ -462,11 +509,12 @@ pub(super) fn expand_get_method<B: HbcLiftBackend>(
             key: prop,
         },
         loc,
+        span,
     );
-    emit_branch(backend, cur_blk, check_u_blk, loc);
+    emit_branch(backend, cur_blk, check_u_blk, loc, span);
 
-    let undef_v = emit_const_val(backend, check_u_blk, undef_cid, loc);
-    let null_v = emit_const_val(backend, check_u_blk, null_cid, loc);
+    let undef_v = emit_const_val(backend, check_u_blk, undef_cid, loc, span);
+    let null_v = emit_const_val(backend, check_u_blk, null_cid, loc, span);
     let is_u = emit_v(
         backend,
         check_u_blk,
@@ -476,8 +524,17 @@ pub(super) fn expand_get_method<B: HbcLiftBackend>(
             rhs: undef_v,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, check_u_blk, is_u, nullish_blk, check_n_blk, loc);
+    emit_cond_branch(
+        backend,
+        check_u_blk,
+        is_u,
+        nullish_blk,
+        check_n_blk,
+        loc,
+        span,
+    );
 
     let is_n = emit_v(
         backend,
@@ -488,11 +545,20 @@ pub(super) fn expand_get_method<B: HbcLiftBackend>(
             rhs: null_v,
         },
         loc,
+        span,
     );
-    emit_cond_branch(backend, check_n_blk, is_n, nullish_blk, present_blk, loc);
+    emit_cond_branch(
+        backend,
+        check_n_blk,
+        is_n,
+        nullish_blk,
+        present_blk,
+        loc,
+        span,
+    );
 
-    emit_branch(backend, nullish_blk, cont_blk, loc);
-    emit_branch(backend, present_blk, cont_blk, loc);
+    emit_branch(backend, nullish_blk, cont_blk, loc, span);
+    emit_branch(backend, present_blk, cont_blk, loc, span);
 
     finish_marker_as_phi(
         backend.arenas_mut(),
@@ -615,12 +681,26 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
     src: ValueId,
     mask: u16,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
     backend: &mut B,
 ) {
     let wk = backend.base().wk;
     let common = backend.base().common;
     let (clauses, invert) = decompose_typeof_mask(mask, &wk);
     debug_assert!(!clauses.is_empty());
+
+    enum LoweredClause {
+        IsUndefined,
+        IsNull,
+        TypeOfEq {
+            sym: Sym,
+            typeof_val: ValueId,
+        },
+        IsNonNullObject {
+            nn_blk: BlockId,
+            typeof_val: ValueId,
+        },
+    }
 
     let cur_blk = backend.arenas().insts()[marker_dst.index()].block;
     let mut clause_entry_blks = Vec::with_capacity(clauses.len());
@@ -656,8 +736,8 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
         cont_blk,
     );
 
-    let typeof_val = if clauses.iter().any(|c| c.needs_typeof()) {
-        Some(emit_v(
+    let lowered_clauses: Vec<LoweredClause> = if clauses.iter().any(|c| c.needs_typeof()) {
+        let t_v = emit_v(
             backend,
             cur_blk,
             Op::UnaryOp {
@@ -665,21 +745,48 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
                 operand: src,
             },
             loc,
-        ))
+            span,
+        );
+        clauses
+            .into_iter()
+            .zip(non_null_sub_blks)
+            .filter_map(|(c, nn_opt)| match (c, nn_opt) {
+                (TypeOfClause::IsUndefined, _) => Some(LoweredClause::IsUndefined),
+                (TypeOfClause::IsNull, _) => Some(LoweredClause::IsNull),
+                (TypeOfClause::TypeOfEq(sym), _) => Some(LoweredClause::TypeOfEq {
+                    sym,
+                    typeof_val: t_v,
+                }),
+                (TypeOfClause::IsNonNullObject, Some(nn_blk)) => {
+                    Some(LoweredClause::IsNonNullObject {
+                        nn_blk,
+                        typeof_val: t_v,
+                    })
+                }
+                (TypeOfClause::IsNonNullObject, None) => None,
+            })
+            .collect()
     } else {
-        None
+        clauses
+            .into_iter()
+            .filter_map(|c| match c {
+                TypeOfClause::IsUndefined => Some(LoweredClause::IsUndefined),
+                TypeOfClause::IsNull => Some(LoweredClause::IsNull),
+                TypeOfClause::TypeOfEq(_) | TypeOfClause::IsNonNullObject => None,
+            })
+            .collect()
     };
 
-    for (idx, &clause) in clauses.iter().enumerate() {
+    for (idx, clause) in lowered_clauses.iter().enumerate() {
         let c_blk = clause_entry_blks[idx];
-        let next_blk = if idx + 1 < clauses.len() {
+        let next_blk = if idx + 1 < lowered_clauses.len() {
             clause_entry_blks[idx + 1]
         } else {
             miss_blk
         };
-        match clause {
-            TypeOfClause::IsUndefined => {
-                let u_v = emit_const_val(backend, c_blk, common.undefined, loc);
+        match *clause {
+            LoweredClause::IsUndefined => {
+                let u_v = emit_const_val(backend, c_blk, common.undefined, loc, span);
                 let cmp = emit_v(
                     backend,
                     c_blk,
@@ -689,11 +796,12 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
                         rhs: u_v,
                     },
                     loc,
+                    span,
                 );
-                emit_cond_branch(backend, c_blk, cmp, match_blk, next_blk, loc);
+                emit_cond_branch(backend, c_blk, cmp, match_blk, next_blk, loc, span);
             }
-            TypeOfClause::IsNull => {
-                let n_v = emit_const_val(backend, c_blk, common.null, loc);
+            LoweredClause::IsNull => {
+                let n_v = emit_const_val(backend, c_blk, common.null, loc, span);
                 let cmp = emit_v(
                     backend,
                     c_blk,
@@ -703,13 +811,16 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
                         rhs: n_v,
                     },
                     loc,
+                    span,
                 );
-                emit_cond_branch(backend, c_blk, cmp, match_blk, next_blk, loc);
+                emit_cond_branch(backend, c_blk, cmp, match_blk, next_blk, loc, span);
             }
-            TypeOfClause::TypeOfEq(sym) => {
-                let t_v = typeof_val.expect("typeof_val emitted in cur_blk");
+            LoweredClause::TypeOfEq {
+                sym,
+                typeof_val: t_v,
+            } => {
                 let s_cid = backend.intern_const(Const::String(sym));
-                let s_v = emit_const_val(backend, c_blk, s_cid, loc);
+                let s_v = emit_const_val(backend, c_blk, s_cid, loc, span);
                 let cmp = emit_v(
                     backend,
                     c_blk,
@@ -719,14 +830,16 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
                         rhs: s_v,
                     },
                     loc,
+                    span,
                 );
-                emit_cond_branch(backend, c_blk, cmp, match_blk, next_blk, loc);
+                emit_cond_branch(backend, c_blk, cmp, match_blk, next_blk, loc, span);
             }
-            TypeOfClause::IsNonNullObject => {
-                let nn_blk = non_null_sub_blks[idx].expect("allocated non_null_sub_blk");
-                let t_v = typeof_val.expect("typeof_val emitted in cur_blk");
+            LoweredClause::IsNonNullObject {
+                nn_blk,
+                typeof_val: t_v,
+            } => {
                 let s_cid = backend.intern_const(Const::String(wk.typeof_object));
-                let s_v = emit_const_val(backend, c_blk, s_cid, loc);
+                let s_v = emit_const_val(backend, c_blk, s_cid, loc, span);
                 let is_obj = emit_v(
                     backend,
                     c_blk,
@@ -736,10 +849,11 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
                         rhs: s_v,
                     },
                     loc,
+                    span,
                 );
-                emit_cond_branch(backend, c_blk, is_obj, nn_blk, next_blk, loc);
+                emit_cond_branch(backend, c_blk, is_obj, nn_blk, next_blk, loc, span);
 
-                let n_v = emit_const_val(backend, nn_blk, common.null, loc);
+                let n_v = emit_const_val(backend, nn_blk, common.null, loc, span);
                 let nn = emit_v(
                     backend,
                     nn_blk,
@@ -749,8 +863,9 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
                         rhs: n_v,
                     },
                     loc,
+                    span,
                 );
-                emit_cond_branch(backend, nn_blk, nn, match_blk, next_blk, loc);
+                emit_cond_branch(backend, nn_blk, nn, match_blk, next_blk, loc, span);
             }
         }
     }
@@ -765,10 +880,10 @@ pub(super) fn expand_typeof_is<B: HbcLiftBackend>(
     } else {
         common.bool_false
     };
-    let match_val = emit_const_val(backend, match_blk, match_cid, loc);
-    emit_branch(backend, match_blk, cont_blk, loc);
-    let miss_val = emit_const_val(backend, miss_blk, miss_cid, loc);
-    emit_branch(backend, miss_blk, cont_blk, loc);
+    let match_val = emit_const_val(backend, match_blk, match_cid, loc, span);
+    emit_branch(backend, match_blk, cont_blk, loc, span);
+    let miss_val = emit_const_val(backend, miss_blk, miss_cid, loc, span);
+    emit_branch(backend, miss_blk, cont_blk, loc, span);
 
     finish_marker_as_phi(
         backend.arenas_mut(),

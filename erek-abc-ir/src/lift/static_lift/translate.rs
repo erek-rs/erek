@@ -44,7 +44,7 @@ use super::{
 };
 use crate::fidelity::{LitOpKind, RawLitOccurrence};
 use crate::lift::resolve;
-use crate::lift::{LiftBackend, LiftError, Lifter};
+use crate::lift::{LiftBackend, LiftDiagnostic, LiftDiagnosticKind, LiftError, Lifter};
 
 /// Constant-pool side effect recorded by a parallel worker during Pass 2b and
 /// replayed sequentially in declaration order during Pass 2c.
@@ -883,9 +883,21 @@ const fn elem_result_ty(elem: StaticElemTy) -> Ty {
     }
 }
 
+/// Auxiliary diagnostic and bytecode-span metadata produced while lifting one
+/// static method body (`#148`).
+#[derive(Default)]
+pub(crate) struct LiftedStaticBody {
+    pub(super) extra_diagnostic: Option<LiftDiagnostic>,
+    pub(super) inst_spans: Vec<(InstId, erek_ir::BytecodeSpan)>,
+}
+
 /// Lift a single static method body into `fd` (whose header fields `class_id`,
 /// `name`, `kind`, `modifiers`, `dialect`, `frame_abi`, `role`, `sig`, and
 /// `annotations` were populated in Pass 1).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "method body lifting threads pre-built header, forensic toggle, and span-capture flag directly"
+)]
 pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
     backend: &mut B,
     class_id: ClassId,
@@ -893,13 +905,44 @@ pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
     method: &'f Method,
     body: &'f MethodBody,
     fd: &mut FunctionData,
-) -> Result<(), LiftError> {
+    forensic: bool,
+    capture_bytecode_spans: bool,
+) -> Result<LiftedStaticBody, LiftError> {
     let MethodCode::Static(static_code) = &body.code else {
         return Err(LiftError::ExpectedStaticMethodCode);
     };
-    let bytecodes_cow = body.static_bytecodes();
+    let mut span_wire_offsets: Option<(Vec<u32>, u32)> = None;
+    let bytecodes_cow: std::borrow::Cow<'_, [StaticBytecode]> =
+        match (capture_bytecode_spans, &static_code.storage) {
+            (true, erek_abc::model::StaticCodeStorage::Span(span)) => {
+                let pairs = span.decode_with_offsets();
+                let mut bcs = Vec::with_capacity(pairs.len());
+                let mut offs = Vec::with_capacity(pairs.len());
+                for (bc, off) in pairs {
+                    bcs.push(bc);
+                    offs.push(off);
+                }
+                let byte_len = u32::try_from(span.bytes().len()).unwrap_or(u32::MAX);
+                span_wire_offsets = Some((offs, byte_len));
+                std::borrow::Cow::Owned(bcs)
+            }
+            _ => body.static_bytecodes(),
+        };
     let bytecodes: &[StaticBytecode] = &bytecodes_cow;
     if bytecodes.is_empty() {
+        if forensic {
+            fd.set_external(true);
+            fd.role = erek_ir::FuncRole::Normal;
+            populate_bodyless_params(backend, class_id, method, fd)?;
+            return Ok(LiftedStaticBody {
+                extra_diagnostic: Some(LiftDiagnostic {
+                    func: func_id,
+                    method_offset: method.offset,
+                    kind: LiftDiagnosticKind::EmptyBodyStubbed,
+                }),
+                inst_spans: Vec::new(),
+            });
+        }
         return Err(LiftError::EmptyBytecode);
     }
 
@@ -929,20 +972,33 @@ pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
             num_args: body.num_args,
         })?;
 
+    let (try_blocks_cow, dropped_handlers) = if forensic {
+        crate::lift::filter_forensic_try_blocks(&body.try_blocks, bytecodes.len())
+    } else {
+        (std::borrow::Cow::Borrowed(body.try_blocks.as_slice()), 0)
+    };
+    let try_blocks: &[erek_abc::TryBlock] = &try_blocks_cow;
+    let extra_diagnostic = (dropped_handlers > 0).then_some(LiftDiagnostic {
+        func: func_id,
+        method_offset: method.offset,
+        kind: LiftDiagnosticKind::InvalidExceptionHandlersFiltered {
+            dropped_count: dropped_handlers,
+        },
+    });
+
     let raw_cfg = build_static_cfg(
         bytecodes,
         &static_code.entities,
         backend.table(),
         frame_limit,
-        &body.try_blocks,
+        try_blocks,
     )?;
 
     let needs_pre_entry = raw_cfg
         .blocks
         .iter()
         .any(|rb| rb.succs.contains(&0) || rb.catch_succs.contains(&0))
-        || body
-            .try_blocks
+        || try_blocks
             .iter()
             .flat_map(|tb| &tb.catches)
             .any(|c| c.handler == 0);
@@ -1015,7 +1071,7 @@ pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
         }
     }
 
-    fd.try_regions = build_static_try_regions(backend.table(), body, &raw_cfg, &block_map)?;
+    fd.try_regions = build_static_try_regions(backend.table(), try_blocks, &raw_cfg, &block_map)?;
 
     let enclosing_ret_ty = fd.sig.as_ref().and_then(|s| s.return_ty.clone());
     let mut fx = StaticFnLift::new(
@@ -1175,19 +1231,49 @@ pub(super) fn lift_static_method_body<'f, B: StaticMethodBackend<'f>>(
 
     finish_static_debug(&mut fx, fd);
 
+    let mut inst_spans = Vec::new();
+    if capture_bytecode_spans {
+        let wire_offsets = match &span_wire_offsets {
+            Some((offs, byte_len)) => Some((offs.as_slice(), *byte_len)),
+            None => body
+                .wire_offsets()
+                .map(|w| (w.inst_offsets, w.code_byte_len)),
+        };
+        if let Some((offs, code_byte_len)) = wire_offsets {
+            let blocks_arena = fx.backend.arenas().blocks();
+            for &bb in &fd.blocks {
+                for &iid in &blocks_arena[bb.index()].insts {
+                    if let Some(&pc_idx) = fx.inst_pc.get(&iid)
+                        && let Some(&start_pc) = offs.get(pc_idx as usize)
+                    {
+                        let end_pc = offs
+                            .get((pc_idx as usize).saturating_add(1))
+                            .copied()
+                            .unwrap_or(code_byte_len);
+                        inst_spans
+                            .push((iid, erek_ir::BytecodeSpan::new(func_id, start_pc, end_pc)));
+                    }
+                }
+            }
+        }
+    }
+
     shrink_function_data(fd, fx.backend.arenas_mut());
 
-    Ok(())
+    Ok(LiftedStaticBody {
+        extra_diagnostic,
+        inst_spans,
+    })
 }
 
 fn build_static_try_regions(
     table: &StaticTable,
-    body: &MethodBody,
+    try_blocks: &[erek_abc::TryBlock],
     raw_cfg: &RawCfg,
     block_map: &[BlockId],
 ) -> Result<Vec<TryRegion>, LiftError> {
-    let mut regions = Vec::with_capacity(body.try_blocks.len());
-    for try_block in &body.try_blocks {
+    let mut regions = Vec::with_capacity(try_blocks.len());
+    for try_block in try_blocks {
         let try_start = try_block.start as usize;
         let try_end = try_start.saturating_add(try_block.len as usize);
         let first_bi = raw_cfg.blocks.partition_point(|b| b.end <= try_start);
@@ -1609,7 +1695,7 @@ fn collect_static_call_args<'f, B: StaticMethodBackend<'f>>(
 /// wildcard** so any future ISA addition fails to compile until modeled.
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive 308-arm ISA match kept cohesive per design/standards.md §1.4"
+    reason = "exhaustive 308-arm ISA match kept cohesive so static opcode invariants stay co-located"
 )]
 fn translate_static_bytecode<'f, B: StaticMethodBackend<'f>>(
     fx: &mut StaticFnLift<'_, 'f, B>,

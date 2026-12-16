@@ -6,7 +6,9 @@ use erek_hbc::{
     HbcVersion, Label, LabelExceptionHandler, ProhibitInvoke, Reg, ShapeId, SldValue,
     V1_PROPERTY_CACHING_DISABLED, call_arg_reg_for, call_this_reg_for,
 };
-use erek_hbc_ir::lift::{LiftError, LiftOptions, lift_hbc, lift_hbc_with_options};
+use erek_hbc_ir::lift::{
+    LiftDiagnosticKind, LiftError, LiftOptions, lift_hbc, lift_hbc_report, lift_hbc_with_options,
+};
 use erek_ir::{
     CallKind, ConstId, ConstView, FuncId, Module, Op, OwnStoreKind, modules_structurally_eq,
     verify_module,
@@ -1367,6 +1369,52 @@ fn v1_synthesized_helpers_noreturn_builtins_apply_args_and_empty_ctor_verify() {
         assert!(
             ctor_ops.iter().any(|op| matches!(op, Op::LoadNewTarget)),
             "0-byte Constructor stub must guard `new.target !== undefined`"
+        );
+
+        // Forensic mode must also preserve legitimate 0-byte V1 implicit constructors
+        // (`new.target` guard intact, zero spurious `EmptyOrUnlinkedBodyStubbed` warnings),
+        // while still degrading genuinely corrupt V1 empty-instruction functions.
+        for parallel in [false, true] {
+            let forensic_rep = lift_hbc_report(
+                &hbc,
+                LiftOptions {
+                    parallel,
+                    forensic: true,
+                    ..LiftOptions::default()
+                },
+            )
+            .expect("forensic lift on valid V1 container");
+            assert!(verify_module(&forensic_rep.module).is_ok());
+            assert!(
+                forensic_rep.diagnostics.is_empty(),
+                "legitimate 0-byte V1 constructor must emit 0 forensic diagnostics, got {:?}",
+                forensic_rep.diagnostics
+            );
+            let forensic_ctor_ops = collect_func_ops(&forensic_rep.module, FuncId::new(3));
+            assert!(
+                forensic_ctor_ops
+                    .iter()
+                    .any(|op| matches!(op, Op::LoadNewTarget)),
+                "forensic mode must preserve V1 0-byte Constructor `new.target` guard (parallel={parallel})"
+            );
+        }
+
+        let mut corrupt_v1 = hbc;
+        corrupt_v1.functions[3].bytecode_size_in_bytes = 4;
+        let corrupt_rep = lift_hbc_report(
+            &corrupt_v1,
+            LiftOptions {
+                parallel: true,
+                forensic: true,
+                ..LiftOptions::default()
+            },
+        )
+        .expect("forensic lift on corrupt V1 function");
+        assert!(verify_module(&corrupt_rep.module).is_ok());
+        assert_eq!(corrupt_rep.diagnostics.len(), 1);
+        assert_eq!(
+            corrupt_rep.diagnostics[0].kind,
+            LiftDiagnosticKind::EmptyOrUnlinkedBodyStubbed { hbc_func_id: 3 }
         );
     }
 }

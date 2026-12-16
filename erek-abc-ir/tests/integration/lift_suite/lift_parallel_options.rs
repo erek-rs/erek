@@ -137,6 +137,7 @@ fn lazy_span_and_parallel_options_produce_structurally_identical_modules() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential eager lift");
@@ -167,6 +168,7 @@ fn lazy_span_and_parallel_options_produce_structurally_identical_modules() {
                     &LiftOptions {
                         retain_tail_capacity: false,
                         parallel: true,
+                        ..LiftOptions::default()
                     },
                 )
             })
@@ -204,6 +206,7 @@ fn retain_tail_capacity_preserves_ir_equivalence_and_arena_headroom() {
             &LiftOptions {
                 retain_tail_capacity: true,
                 parallel,
+                ..LiftOptions::default()
             },
         )
         .expect("retain_tail_capacity lift");
@@ -251,6 +254,7 @@ fn parallel_lift_with_options_preserves_lowest_method_error_above_threshold() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect_err("sequential error");
@@ -269,6 +273,7 @@ fn parallel_lift_with_options_preserves_lowest_method_error_above_threshold() {
                     &LiftOptions {
                         retain_tail_capacity: false,
                         parallel: true,
+                        ..LiftOptions::default()
                     },
                 )
             })

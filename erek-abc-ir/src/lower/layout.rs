@@ -1,5 +1,4 @@
-//! Block layout and jump target resolution (`design/ir.md` §5,
-//! `design/decisions.md` `ADR-04`).
+//! Block layout and jump target resolution (`ADR-04`).
 //!
 //! Arranges basic blocks in reverse post-order, flattens them into a linear
 //! bytecode sequence, and resolves Block references in jump instructions
@@ -37,7 +36,7 @@ use crate::lower::regalloc::{RegAlloc, RegSlot};
 
 /// Format-independent catch handler range on [`LayoutResult`] (`#50` `R3-D2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LoweredCatchBlock {
+pub(crate) struct LoweredCatchBlock {
     /// Caught exception class in [`Module::classes`], or `None` for catch-all.
     pub type_class: Option<ClassId>,
     /// Instruction index where the catch handler starts.
@@ -48,7 +47,7 @@ pub struct LoweredCatchBlock {
 
 /// Format-independent try range on [`LayoutResult`] (`#50` `R3-D2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoweredTryBlock {
+pub(crate) struct LoweredTryBlock {
     /// Instruction index where the try region starts.
     pub start: u32,
     /// Number of instructions covered by the try region.
@@ -59,7 +58,7 @@ pub struct LoweredTryBlock {
 
 /// Result of layout: a flat bytecode sequence + try blocks + frame size.
 #[derive(Debug)]
-pub struct LayoutResult {
+pub(crate) struct LayoutResult {
     /// The flattened bytecodes.
     pub bytecodes: Vec<Bytecode>,
     /// The reconstructed IR-typed try blocks.
@@ -71,6 +70,13 @@ pub struct LayoutResult {
     pub num_regs: u16,
     /// Entity operand traceability inherited from instruction selection,
     /// keyed by (entity kind, raw operand value).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "populated during layout for white-box entity-trace inspection"
+        )
+    )]
     pub entity_traces: HashMap<(EntityKind, u32), EntityTrace>,
     /// Total IC-slot consumption of the flattened sequence (after the
     /// N71 rearrangement, when it fired).
@@ -81,7 +87,8 @@ pub struct LayoutResult {
 ///
 /// Prefer [`layout_owned`] on hot lowering paths so per-block bytecode buffers
 /// and entity traces move in-place without cloning (`#103`).
-pub fn layout(
+#[cfg(test)]
+pub(crate) fn layout(
     module: &Module,
     func_id: FuncId,
     isel: &IselResult,

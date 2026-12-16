@@ -10,11 +10,11 @@
 //! opcode is in its subset; otherwise the emitted bytecode is pinned
 //! directly.
 
-use crate::lower_suite::common;
+use super::common;
 
+use crate::lower::regalloc::{RegAlloc, RegSlot};
+use crate::lower::{fusion, isel, lower_function};
 use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm, Reg};
-use erek_abc_ir::lower::regalloc::{RegAlloc, RegSlot};
-use erek_abc_ir::lower::{fusion, isel, lower_function};
 use erek_ir::{CallKind, Const, FunctionKind, InstId, Module, Op, UnOp, ValueId};
 
 use common::{Halt, Machine, V2Builder};
@@ -41,12 +41,11 @@ fn select_and_layout(
     func: erek_ir::FuncId,
     alloc: &RegAlloc,
     suppression: &fusion::Suppression,
-) -> erek_abc_ir::lower::LayoutResult {
+) -> crate::lower::layout::LayoutResult {
     let rpo = vec![module.functions[func.index()].blocks[0]];
     let selected =
         isel::select(module, func, alloc, &rpo, suppression).expect("selection must succeed");
-    erek_abc_ir::lower::layout::layout(module, func, &selected, alloc, &rpo)
-        .expect("layout must succeed")
+    crate::lower::layout::layout(module, func, &selected, alloc, &rpo).expect("layout must succeed")
 }
 
 // ── UnOp::Void → ldundefined (isel.rs:1086) ─────────────────────────────
@@ -784,7 +783,7 @@ fn super_spread_validates_shape_and_lowers_spread_array() {
     assert!(
         matches!(
             lower_function(&module, func),
-            Err(erek_abc_ir::lower::LowerError::UnsupportedInstruction { .. })
+            Err(crate::lower::LowerError::UnsupportedInstruction { .. })
         ),
         "empty super-spread must return UnsupportedInstruction"
     );
@@ -1117,11 +1116,11 @@ fn switch_with_critical_edge_phi_copies_and_noncommutative_sub_executes_and_roun
     assert_eq!(run_case(99), Halt::Return(18));
 
     // Full `.abc` container encode -> decode -> lift_file -> verify_module round-trip!
-    let file = erek_abc_ir::lower::lower_module(&module, erek_abc::Version::new(12, 0, 6, 0))
+    let file = crate::lower::lower_module(&module, erek_abc::Version::new(12, 0, 6, 0))
         .expect("lower_module for Switch");
     let bytes = erek_abc::encode(&file).expect("encode Switch .abc");
     let decoded = erek_abc::decode(&bytes).expect("decode Switch .abc");
-    let relifted = erek_abc_ir::lift::lift_file(&decoded).expect("lift Switch .abc");
+    let relifted = crate::lift::lift_file(&decoded).expect("lift Switch .abc");
     assert!(verify_module(&relifted).is_ok());
 
     // 2. Also verify a `Switch` where `case 1` AND `default_dest` share `(entry -> b_merge)`!

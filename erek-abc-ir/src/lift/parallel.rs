@@ -33,7 +33,10 @@ use erek_ir::{
 use crate::fidelity::{LitOpKind, RawLitOccurrence};
 use crate::lift::metadata::{self, LegacyModuleSlotIndex};
 use crate::lift::resolve;
-use crate::lift::{LiftBackend, LiftError, Lifter, lift_method_with};
+use crate::lift::{
+    LiftBackend, LiftDiagnostic, LiftError, LiftOptions, LiftedDynamicMethod, Lifter,
+    lift_method_with,
+};
 
 /// Exact encounter-ordered table mutation recorded while lifting one method in parallel.
 pub(crate) enum MethodEvent {
@@ -54,6 +57,8 @@ pub(crate) enum MethodEvent {
 /// Completed per-method IR fragment produced by a Rayon worker.
 pub(crate) struct MethodFragment {
     pub(crate) fd: FunctionData,
+    pub(crate) diagnostic: Option<LiftDiagnostic>,
+    pub(crate) inst_spans: Vec<(InstId, erek_ir::BytecodeSpan)>,
     pub(crate) arenas: LocalArenas,
     pub(crate) events: Vec<MethodEvent>,
     pub(crate) raw_occurrences: Vec<RawLitOccurrence>,
@@ -743,16 +748,18 @@ impl IdRemapper for MergeRemapper<'_> {
 #[inline]
 pub(crate) fn finalize_worker_fragment(
     ctx: MethodLiftCtx<'_, '_>,
-    res: Result<FunctionData, LiftError>,
+    res: Result<LiftedDynamicMethod, LiftError>,
 ) -> Result<MethodFragment, LiftError> {
     if ctx.local_const_overflow {
         return Err(LiftError::ConstPoolOverflow(
             erek_ir::consts::ConstPoolOverflow,
         ));
     }
-    let fd = res?;
+    let lifted = res?;
     Ok(MethodFragment {
-        fd,
+        fd: lifted.fd,
+        diagnostic: lifted.diagnostic,
+        inst_spans: lifted.inst_spans,
         arenas: ctx.arenas,
         events: ctx.events,
         raw_occurrences: ctx.raw_occurrences,
@@ -769,9 +776,17 @@ pub(crate) fn lift_methods_parallel<'f>(
     lf: &mut Lifter<'f>,
     class_schedule: &[(ClassId, &'f Class, u32)],
     total_methods: usize,
-    retain_tail_capacity: bool,
+    options: &LiftOptions,
 ) -> Result<(), LiftError> {
     if total_methods == 0 {
+        if options.capture_bytecode_spans {
+            lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
+                0,
+                std::iter::empty(),
+                &lf.module,
+                options.retain_tail_capacity,
+            )?);
+        }
         return Ok(());
     }
 
@@ -821,7 +836,14 @@ pub(crate) fn lift_methods_parallel<'f>(
                 }
                 let insn_hint = method.body.as_ref().map_or(0, |b| b.insn_count());
                 let mut ctx = MethodLiftCtx::new(&shared, insn_hint);
-                let res = lift_method_with(&mut ctx, class_id, method, func_id);
+                let res = lift_method_with(
+                    &mut ctx,
+                    class_id,
+                    method,
+                    func_id,
+                    options.forensic,
+                    options.capture_bytecode_spans,
+                );
                 match finalize_worker_fragment(ctx, res) {
                     Ok(frag) => Some(Ok(frag)),
                     Err(err) => {
@@ -860,7 +882,7 @@ pub(crate) fn lift_methods_parallel<'f>(
         }
         unreachable!("has_err implies at least one Err in results");
     }
-    if retain_tail_capacity {
+    if options.retain_tail_capacity {
         lf.module
             .blocks
             .reserve(sum_blocks.saturating_add((sum_blocks >> 4).max(64)));
@@ -875,6 +897,12 @@ pub(crate) fn lift_methods_parallel<'f>(
         lf.module.insts.reserve_exact(sum_insts);
         lf.module.values.reserve_exact(sum_values);
     }
+
+    let mut par_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans {
+        Vec::with_capacity(sum_insts)
+    } else {
+        Vec::new()
+    };
 
     let mut sym_map: Vec<Sym> = Vec::new();
     let mut const_map: Vec<ConstId> = Vec::new();
@@ -993,6 +1021,17 @@ pub(crate) fn lift_methods_parallel<'f>(
             }
         }
 
+        if let Some(diag) = frag.diagnostic {
+            lf.diagnostics.push(diag);
+        }
+
+        if options.capture_bytecode_spans {
+            for (local_iid, span) in frag.inst_spans {
+                let global_iid = remapper.remap_inst(local_iid);
+                par_spans.push((global_iid, span));
+            }
+        }
+
         if let Some(sid) = frag.debug_source_code_sid
             && let Some(dbg) = &mut frag.fd.debug
         {
@@ -1003,6 +1042,15 @@ pub(crate) fn lift_methods_parallel<'f>(
         lf.module.insts.append(&mut frag.arenas.insts);
         lf.module.values.append(&mut frag.arenas.values);
         lf.module.functions[func_idx] = frag.fd;
+    }
+
+    if options.capture_bytecode_spans {
+        lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
+            sum_insts,
+            par_spans,
+            &lf.module,
+            options.retain_tail_capacity,
+        )?);
     }
 
     Ok(())

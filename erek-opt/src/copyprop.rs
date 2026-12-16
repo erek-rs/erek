@@ -1,16 +1,21 @@
-//! Copy Propagation: eliminate trivial phis and `Op::Mov` chains across SSA
-//! blocks (`design/ir.md`, `#93`).
+//! Copy propagation ([`CopyProp`]): iteratively eliminate trivial
+//! [`erek_ir::Op::Phi`] nodes and [`erek_ir::Op::Mov`] chains across SSA basic
+//! blocks (`#29`, `#93`, `#100`).
 //!
-//! - **Trivial phi**: all non-self incoming values resolve to the same
-//!   [`ValueId`] → substitute that value across the function and drop the phi.
-//!   Phi entries key on full kind-qualified [`erek_ir::Edge`]s, while
-//!   triviality is decided on the incoming values alone: a phi whose normal and
-//!   exceptional in-edges carry the same value is trivial and sound to fold
-//!   even in catch handlers.
-//! - **Pure copy (`Op::Mov { src }`)**: resolves transitive `Mov` chains
-//!   iteratively with an explicit cycle guard and substitutes `src` across all
-//!   instruction operands (`Op::for_each_operand_mut`), skipping malformed
-//!   dangling/foreign values or differing static ArkTS widths.
+//! - **Trivial phi**: when all non-self incoming values of an
+//!   [`erek_ir::Op::Phi`] resolve to a single function-owned [`erek_ir::ValueId`]
+//!   with a compatible [`erek_ir::Ty`] (never widening narrower type proofs or
+//!   mixing distinct [`erek_ir::Ty::Static`] scalar widths), [`CopyProp`]
+//!   substitutes that value across the function and removes the phi. Phi inputs
+//!   stay keyed on full kind-qualified [`erek_ir::Edge`]s, while triviality is
+//!   decided on incoming values alone — a catch-handler phi whose normal and
+//!   exceptional incoming edges all carry the same value is trivial and sound
+//!   to fold.
+//! - **Pure copy ([`erek_ir::Op::Mov`])**: resolves transitive `Mov` chains
+//!   iteratively with a bounded cycle guard, verifies function ownership and
+//!   [`erek_ir::Ty`] compatibility, applies all substitutions in one batched
+//!   [`erek_ir::Op::for_each_operand_mut`] pass per iteration, and prunes
+//!   [`erek_ir::DebugData`] instruction references once convergence is reached.
 
 use std::collections::{HashMap, HashSet};
 

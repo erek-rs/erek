@@ -60,6 +60,8 @@ pub(crate) struct FuncBytecodeFacts {
     pub reified_env_op: Vec<ReifiedEnvOp>,
     /// Exact IR-level `may_throw` flag per instruction index.
     pub insn_may_throw: Vec<bool>,
+    /// Number of out-of-bounds or unaligned exception handler rows ignored in `forensic` mode.
+    pub dropped_exception_handlers: u32,
 }
 
 struct HbcCfgInsn<'a> {
@@ -236,6 +238,7 @@ pub(crate) fn build_hbc_cfg(
     func: &HbcFunction,
     has_coro_semantics: bool,
     is_async_fn: bool,
+    forensic: bool,
 ) -> Result<FuncBytecodeFacts, LiftError> {
     if func.instructions.is_empty() && func.forensic_unlinked.is_some() {
         return Err(LiftError::UnlinkedForensicFunction { func_id: func.id });
@@ -281,41 +284,40 @@ pub(crate) fn build_hbc_cfg(
 
     // Convert and group `ExceptionHandlerInfo` byte offsets into `RawTryBlock`s first
     // so straight-line register facts also respect `try_start`/`try_end`/`target` leaders.
+    let bc_sz = func.bytecode_size_in_bytes;
+    let idx_at = |off: u32| -> Option<usize> {
+        if off == bc_sz {
+            Some(n)
+        } else {
+            insns.binary_search_by_key(&off, |i| i.byte_offset).ok()
+        }
+    };
     let mut is_protected = vec![false; n];
     let mut force_split_after = vec![false; n];
     let mut raw_try_blocks: Vec<RawTryBlock> = Vec::new();
+    let mut dropped_exception_handlers: u32 = 0;
     for eh in &func.exception_handlers {
-        if eh.start > eh.end {
+        let resolved_eh = if eh.start <= eh.end && eh.end <= bc_sz && eh.target < bc_sz {
+            match (idx_at(eh.start), idx_at(eh.end), idx_at(eh.target)) {
+                (Some(s), Some(e), Some(t)) if t < n && e <= n && s <= e => Some((s, e, t)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some((start_pc, end_pc, target_pc)) = resolved_eh else {
+            if forensic {
+                dropped_exception_handlers = dropped_exception_handlers.saturating_add(1);
+                continue;
+            }
             return Err(LiftError::InvalidExceptionHandler {
                 func_id: func.id,
                 start: eh.start,
                 end: eh.end,
                 target: eh.target,
-                bytecode_size: func.bytecode_size_in_bytes,
-            });
-        }
-        let (Some(start_pc), Some(end_pc), Some(target_pc)) = (
-            func.instruction_index_at_offset(eh.start),
-            func.instruction_index_at_offset(eh.end),
-            func.instruction_index_at_offset(eh.target),
-        ) else {
-            return Err(LiftError::InvalidExceptionHandler {
-                func_id: func.id,
-                start: eh.start,
-                end: eh.end,
-                target: eh.target,
-                bytecode_size: func.bytecode_size_in_bytes,
+                bytecode_size: bc_sz,
             });
         };
-        if target_pc >= n || end_pc > n || start_pc > end_pc {
-            return Err(LiftError::InvalidExceptionHandler {
-                func_id: func.id,
-                start: eh.start,
-                end: eh.end,
-                target: eh.target,
-                bytecode_size: func.bytecode_size_in_bytes,
-            });
-        }
         if target_pc == 0 || start_pc == 0 {
             needs_pre_entry = true;
         }
@@ -662,6 +664,7 @@ pub(crate) fn build_hbc_cfg(
         folded_empty_this_check,
         reified_env_op,
         insn_may_throw,
+        dropped_exception_handlers,
     })
 }
 

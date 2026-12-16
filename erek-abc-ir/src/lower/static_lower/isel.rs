@@ -1,4 +1,4 @@
-//! Instruction selection for `Dialect::StaticArkTS` (`design/static-core.md` §7.4).
+//! Instruction selection for `Dialect::StaticArkTS` (`#137`).
 //!
 //! Mirrors `crate::lift::static_lift::translate` across all `Dialect::StaticArkTS`
 //! SSA IR operations, tracking the physical accumulator (`AccState`) across
@@ -734,7 +734,7 @@ impl<'a> StaticIselCtx<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "exhaustive static IR Op instruction-selection dispatch kept cohesive per design/standards.md §1.4"
+        reason = "exhaustive static IR Op instruction-selection dispatch kept cohesive so opcode invariants stay co-located"
     )]
     fn select_inst(
         &mut self,

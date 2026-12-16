@@ -2,16 +2,19 @@
 //! width-typed SSA lowering, `lower_module_bodies`, container-preserving
 //! `rewrite_file_owned`, and standalone `lower_module` (`#137`).
 
+use crate::lower::lower_function;
+use crate::lower::method_body::to_method_body;
+use crate::lower::static_lower::lower_static_function;
+use crate::{
+    LowerError, LowerOptions, lift_file, lift_static_file, lower_module, lower_module_bodies,
+    rewrite_file, rewrite_file_owned,
+};
 use erek_abc::isa::{Imm, Label, Reg, StaticBytecode as S, Version, encode_static};
 use erek_abc::static_builder::{
     StaticAbcBuilder, StaticAnnotationElem, StaticAnnotationValue, StaticCatchDef, StaticFieldInit,
     StaticMethodDebugDef, StaticTryDef, StaticType, StaticTypedArray,
 };
 use erek_abc::{AccessFlags, Builder, FileType, MethodCode, Type, decode, encode};
-use erek_abc_ir::{
-    LowerError, LowerOptions, lift_file, lift_static_file, lower_function, lower_module,
-    lower_module_bodies, lower_static_function, rewrite_file, rewrite_file_owned, to_method_body,
-};
 use erek_ir::build::FuncBuilder;
 use erek_ir::op::{
     CallKind, CmpOp, EtsAsyncKind, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,

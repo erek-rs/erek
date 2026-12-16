@@ -4,14 +4,14 @@
 //! conditional branches (`JLess*` / `JNotLess*`).
 
 use erek_hbc::isa::{HbcOp, Label, Reg};
-use erek_ir::ssa_build::{IrArenas, RegOrAcc, emit_inst};
+use erek_ir::ssa_build::{IrArenas, RegOrAcc};
 use erek_ir::{BinOp, CmpOp, Const, EdgeKind, Op, PhiInput, SwitchCase, SwitchData, UnOp, ValueId};
 
-use crate::lift::backend::HbcLiftBackend;
+use crate::lift::backend::{HbcLiftBackend, emit_val_inst};
 use crate::lift::diamond::{PendingDiamond, TypeOfClause, decompose_typeof_mask};
 use crate::lift::error::LiftError;
 
-use super::FnLiftCtx;
+use super::{FnLiftCtx, require_invariant};
 
 pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
@@ -100,6 +100,7 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                 marker_dst,
                 src: src_v,
                 loc: ctx.cur_loc,
+                span: ctx.cur_span,
             });
             ctx.write_reg(dst, marker_v);
         }
@@ -284,13 +285,13 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                             PhiInput::new(e, val)
                         })
                         .collect();
-                    let (_, phi_res) = emit_inst(
+                    let (_, phi_res) = emit_val_inst(
                         ctx.backend.arenas_mut(),
                         bb,
                         Op::Phi { entries },
                         ctx.cur_loc,
                     );
-                    ctx.write_reg(dst, phi_res.expect("Phi produces a ValueId"));
+                    ctx.write_reg(dst, phi_res);
                 }
             } else {
                 let u = ctx.emit_const_val(common.undefined);
@@ -307,11 +308,10 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
         }
         HbcOp::ThrowIfUndefined { dst, src } => {
             let val = ctx.read_reg(src);
-            let fid = ctx
-                .prescan
-                .helpers
-                .throw_if_undef
-                .expect("throw_if_undef helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.throw_if_undef,
+                "throw_if_undef helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(fid, 1, vec![val]);
             ctx.write_reg(dst, res);
         }
@@ -558,6 +558,7 @@ fn emit_typeof_is_bool<B: HbcLiftBackend>(
         src: src_v,
         mask: m,
         loc: ctx.cur_loc,
+        span: ctx.cur_span,
     });
     marker_v
 }

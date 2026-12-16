@@ -17,10 +17,11 @@ pub(crate) use value::{TypeOfClause, decompose_typeof_mask};
 use erek_ir::cfg::normal_succs;
 use erek_ir::ssa_build::{IrArenas, emit_inst};
 use erek_ir::{
-    Block, BlockId, ConstId, Edge, EdgeKind, FunctionData, InstId, Loc, Op, PhiInput, ValueId,
+    Block, BlockId, BytecodeSpan, ConstId, Edge, EdgeKind, FunctionData, InstId, Loc, Op, PhiInput,
+    ValueId,
 };
 
-use crate::lift::backend::HbcLiftBackend;
+use crate::lift::backend::{HbcLiftBackend, emit_val_inst};
 
 /// Deferred multi-block control-flow expansion recorded during linear translation.
 pub(crate) enum PendingDiamond {
@@ -31,6 +32,7 @@ pub(crate) enum PendingDiamond {
         iter: ValueId,
         next_fn: ValueId,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
     /// `IteratorClose`: if `iter != null`, invoke `iter.return?.()` (suppressing
     /// inner exceptions when `ignore_inner_exception` is `true`).
@@ -39,6 +41,7 @@ pub(crate) enum PendingDiamond {
         iter: ValueId,
         ignore_inner_exception: bool,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
     /// Escaping `CreateThis` (`OrdinaryCreateFromConstructor`):
     /// `use_proto = (typeof p === "function" || (typeof p === "object" && p !== null)) ? p : Object.prototype; Object.create(use_proto)`.
@@ -46,6 +49,7 @@ pub(crate) enum PendingDiamond {
         marker_dst: InstId,
         proto: ValueId,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
     /// Standalone `SelectObject`: `(typeof c === "object" && c !== null || typeof c === "function") ? c : this_obj`.
     SelectObject {
@@ -53,12 +57,14 @@ pub(crate) enum PendingDiamond {
         this_obj: ValueId,
         constructed: ValueId,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
     /// `CoerceThisNS`: `(src === undefined || src === null) ? globalThis : Object(src)`.
     CoerceThisNS {
         marker_dst: InstId,
         src: ValueId,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
     /// `HermesBuiltin.getMethod(obj, prop)`: `m = obj[prop]; (m == null) ? undefined : m`.
     GetMethod {
@@ -66,6 +72,7 @@ pub(crate) enum PendingDiamond {
         obj: ValueId,
         prop: ValueId,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
     /// V1 `TypeOfIs` / `JmpTypeOfIs` multi-clause boolean bitmask test (`Typeof.h`).
     TypeOfIs {
@@ -73,6 +80,7 @@ pub(crate) enum PendingDiamond {
         src: ValueId,
         mask: u16,
         loc: Option<Loc>,
+        span: Option<BytecodeSpan>,
     },
 }
 
@@ -90,50 +98,73 @@ pub(crate) fn expand_pending_diamonds<B: HbcLiftBackend>(
                 iter,
                 next_fn,
                 loc,
-            } => {
-                iter::expand_iterator_next(fd, marker_dst, marker_iter, iter, next_fn, loc, backend)
-            }
+                span,
+            } => iter::expand_iterator_next(
+                fd,
+                marker_dst,
+                marker_iter,
+                iter,
+                next_fn,
+                loc,
+                span,
+                backend,
+            ),
             PendingDiamond::IteratorClose {
                 marker_void,
                 iter,
                 ignore_inner_exception,
                 loc,
+                span,
             } => iter::expand_iterator_close(
                 fd,
                 marker_void,
                 iter,
                 ignore_inner_exception,
                 loc,
+                span,
                 backend,
             ),
             PendingDiamond::CreateThis {
                 marker_dst,
                 proto,
                 loc,
-            } => value::expand_create_this(fd, marker_dst, proto, loc, backend),
+                span,
+            } => value::expand_create_this(fd, marker_dst, proto, loc, span, backend),
             PendingDiamond::SelectObject {
                 marker_dst,
                 this_obj,
                 constructed,
                 loc,
-            } => value::expand_select_object(fd, marker_dst, this_obj, constructed, loc, backend),
+                span,
+            } => value::expand_select_object(
+                fd,
+                marker_dst,
+                this_obj,
+                constructed,
+                loc,
+                span,
+                backend,
+            ),
             PendingDiamond::CoerceThisNS {
                 marker_dst,
                 src,
                 loc,
-            } => value::expand_coerce_this(fd, marker_dst, src, loc, backend),
+                span,
+            } => value::expand_coerce_this(fd, marker_dst, src, loc, span, backend),
             PendingDiamond::GetMethod {
                 marker_dst,
                 obj,
                 prop,
                 loc,
-            } => value::expand_get_method(fd, marker_dst, obj, prop, loc, backend),
+                span,
+            } => value::expand_get_method(fd, marker_dst, obj, prop, loc, span, backend),
             PendingDiamond::TypeOfIs {
                 marker_dst,
                 src,
                 mask,
                 loc,
-            } => value::expand_typeof_is(fd, marker_dst, src, mask, loc, backend),
+                span,
+            } => value::expand_typeof_is(fd, marker_dst, src, mask, loc, span, backend),
         }
     }
 }
@@ -154,10 +185,38 @@ pub(super) fn emit_v<B: HbcLiftBackend>(
     bb: BlockId,
     op: Op,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
 ) -> ValueId {
-    emit_inst(backend.arenas_mut(), bb, op, loc)
-        .1
-        .expect("Op produces a ValueId")
+    debug_assert!(!matches!(op, Op::Phi { .. }));
+    let (iid, val) = emit_val_inst(backend.arenas_mut(), bb, op, loc);
+    if let Some(s) = span {
+        backend.record_span(iid, s);
+    }
+    val
+}
+
+#[inline]
+pub(super) fn emit_void<B: HbcLiftBackend>(
+    backend: &mut B,
+    bb: BlockId,
+    op: Op,
+    loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
+) {
+    let (iid, _) = emit_inst(backend.arenas_mut(), bb, op, loc);
+    if let Some(s) = span {
+        backend.record_span(iid, s);
+    }
+}
+
+#[inline]
+pub(super) fn emit_phi<B: HbcLiftBackend>(
+    backend: &mut B,
+    bb: BlockId,
+    entries: Vec<PhiInput>,
+    loc: Option<Loc>,
+) -> ValueId {
+    emit_val_inst(backend.arenas_mut(), bb, Op::Phi { entries }, loc).1
 }
 
 #[inline]
@@ -166,8 +225,9 @@ pub(super) fn emit_const_val<B: HbcLiftBackend>(
     bb: BlockId,
     cid: ConstId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
 ) -> ValueId {
-    emit_v(backend, bb, Op::LoadConst(cid), loc)
+    emit_v(backend, bb, Op::LoadConst(cid), loc, span)
 }
 
 pub(super) fn emit_branch<B: HbcLiftBackend>(
@@ -175,8 +235,12 @@ pub(super) fn emit_branch<B: HbcLiftBackend>(
     from: BlockId,
     dest: BlockId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
 ) {
-    emit_inst(backend.arenas_mut(), from, Op::Branch { dest }, loc);
+    let (iid, _) = emit_inst(backend.arenas_mut(), from, Op::Branch { dest }, loc);
+    if let Some(s) = span {
+        backend.record_span(iid, s);
+    }
     add_normal_pred(backend.arenas_mut(), dest, from);
 }
 
@@ -187,8 +251,9 @@ pub(super) fn emit_cond_branch<B: HbcLiftBackend>(
     true_dest: BlockId,
     false_dest: BlockId,
     loc: Option<Loc>,
+    span: Option<BytecodeSpan>,
 ) {
-    emit_inst(
+    let (iid, _) = emit_inst(
         backend.arenas_mut(),
         from,
         Op::CondBranch {
@@ -198,6 +263,9 @@ pub(super) fn emit_cond_branch<B: HbcLiftBackend>(
         },
         loc,
     );
+    if let Some(s) = span {
+        backend.record_span(iid, s);
+    }
     add_normal_pred(backend.arenas_mut(), true_dest, from);
     add_normal_pred(backend.arenas_mut(), false_dest, from);
 }

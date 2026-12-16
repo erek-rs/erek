@@ -11,14 +11,14 @@
 //! ruling 2026-10-04) participate in `rewrite_branch_target` and
 //! `resolve_labels`.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::isel::IselResult;
+use crate::lower::layout;
+use crate::lower::regalloc::{RegAlloc, RegSlot};
+use crate::lower::{LowerError, lower_function};
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::isel::IselResult;
-use erek_abc_ir::lower::layout;
-use erek_abc_ir::lower::regalloc::{RegAlloc, RegSlot};
-use erek_abc_ir::lower::{LowerError, lower_function};
 use erek_ir::{BlockId, Catch, FunctionKind, Module, Op, TryRegion, ValueId};
 
 use common::V2Builder;
@@ -332,7 +332,7 @@ fn dangling_jump_targets_fail_with_unresolved_label() {
 /// `layout::layout_owned` and `layout::layout`.
 #[test]
 fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_bit() {
-    use erek_abc_ir::lower::{LowerOptions, fusion, isel, regalloc};
+    use crate::lower::{LowerOptions, fusion, isel, regalloc};
     use erek_ir::{BinOp, CmpOp, Const, PhiInput, UnOp, verify_module};
 
     // 1. Single-block zero-reallocation buffer reuse check.

@@ -1332,7 +1332,7 @@ pub fn lower_module_with_options(
 ///   same-PC and consecutive-identical-line/column entries.
 /// - Clears `local_vars` (`Vec::new()`) because register numbers and scope PCs
 ///   are invalidated by SSA + register allocation + block layout.
-pub fn rebuild_method_debug(
+pub(crate) fn rebuild_method_debug(
     module: &Module,
     func_data: &erek_ir::FunctionData,
     layout: Option<&LayoutResult>,

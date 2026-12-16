@@ -9,10 +9,10 @@
 //! hand-built modules carrying a dangling block/inst id — the analysis must
 //! skip them, never panic.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::fusion::{self, Suppression};
+use crate::lower::lower_function;
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::fusion::{self, Suppression};
-use erek_abc_ir::lower::lower_function;
 use erek_ir::{
     BinOp, Capture, Const, FuncId, FunctionKind, InstId, Module, Op, Ty, Value, ValueDef, ValueId,
 };

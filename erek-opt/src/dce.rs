@@ -1,26 +1,60 @@
-//! Aggressive Dead Code Elimination (ADCE) + CFG simplification (`design/ir.md`).
+//! Aggressive Dead Code Elimination ([`Adce`]) and CFG simplification
+//! ([`CfgSimplify`]) (`ADR-19`, `T3`, `T5`, `N11`, `N20`, `N23`, `N27`,
+//! `N48`, `N50`, `X5`, `V4`, `#100`, `#107`).
 //!
-//! ADCE: mark essential roots (side-effecting instructions + terminators),
-//! propagate liveness backward along use-def chains, sweep dead instructions,
-//! unused `frame_init_consts`, and stale `DebugData` instruction references
-//! (`line_table`, `column_table`, `local_names` scope extents).
+//! # [`Adce`] — Effects-Derived Dead-Code, `frame_init_consts` & `DebugData` Sweep
 //!
-//! ## Essentiality is DERIVED, not listed (`N48`/`N50`, `design/decisions.md`)
+//! [`Adce`] marks essential roots (terminators plus instructions with
+//! non-removable effects), propagates liveness backward over SSA use-def edges
+//! on an explicit workqueue, and sweeps dead instructions, unused
+//! [`erek_ir::FunctionData::frame_init_consts`], and stale
+//! [`erek_ir::DebugData`] instruction rows (`line_table`, `column_table`, and
+//! binary-searched `local_names` [`erek_ir::LocalScope`] extents).
 //!
-//! Observable load forms (`GetIterator`, `GetAsyncIterator`, `LoadProp`,
-//! `LoadPrivate`, `TestPrivate`, `AllocRegExp`, `TryGetGlobal`, `LoadSuper`)
-//! invoke user getters, check private brands, or raise `SyntaxError` /
-//! `ReferenceError` / `TypeError` even when their result is dead. Rather than
-//! maintaining a separate list in the optimizer, that runtime evidence lives in
-//! ONE place — the `T3` effects model ([`erek_ir::Op::effects_in`] and
-//! [`erek_ir::Effects::is_removable_if_unused`], `design/ir.md`).
+//! ## Essentiality is Derived, Never Hand-Listed (`T3`, `N48`, `N50`, `R2-D2`)
 //!
-//! CFG simplify: collapse single-target `Switch` terminators, merge
-//! single-pred/single-succ block pairs, eliminate empty jump-only blocks,
-//! remove unreachable blocks — all exception-neutral (`N11`: reachability and
-//! predecessor rebuilds use [`erek_ir::ExceptionHandlerMap`] +
-//! [`erek_ir::normal_succs`]; merges/eliminations refuse to disturb try-region
-//! semantics or handler-phi edge values).
+//! Observable load and guard forms ([`erek_ir::Op::GetIterator`],
+//! [`erek_ir::Op::GetAsyncIterator`], [`erek_ir::Op::LoadProp`],
+//! [`erek_ir::Op::LoadPrivate`], [`erek_ir::Op::TestPrivate`],
+//! [`erek_ir::Op::AllocRegExp`], [`erek_ir::Op::TryGetGlobal`],
+//! [`erek_ir::Op::LoadSuper`], untyped coercing arithmetic, and zero-divisor
+//! static integer divisions) invoke user getters, check private brands, or
+//! throw runtime exceptions even when their SSA result is unused. Rather than
+//! duplicating an opcode allowlist in `erek-opt`, essentiality derives solely
+//! from [`erek_ir::Op::is_terminator`], [`erek_ir::Op::effects_in`], and
+//! [`erek_ir::Effects::is_removable_if_unused`].
+//!
+//! # [`CfgSimplify`] — Exception-Sound `O(B + I)` CFG Contraction
+//!
+//! [`CfgSimplify`] simplifies control flow while preserving exception-dispatch
+//! semantics (`T5`, `N11`, `#100`, `X5`):
+//!
+//! 1. **Non-throwing `Exceptional`-edge pruning (`#100`, `X5`)**: drops stale
+//!    [`erek_ir::EdgeKind::Exceptional`] predecessor edges and matching
+//!    catch-header [`erek_ir::Op::Phi`] inputs whenever a protected block no
+//!    longer throws ([`erek_ir::ExceptionHandlerMap::block_may_throw`], e.g.
+//!    after static non-zero division folding), retaining lexical
+//!    [`erek_ir::TryRegion::protected`] coverage for live blocks, collapsing
+//!    reduced single-input phis without widening [`erek_ir::Ty`] proofs, and
+//!    pruning empty `TryRegion`s once [`erek_ir::ValueDef::ExceptionParam`]
+//!    values are unused.
+//! 2. **Uniform-target [`erek_ir::Op::Switch`] collapse (`#107`)**: rewrites
+//!    `Op::Switch` terminators whose deduplicated [`erek_ir::normal_succs`] set
+//!    has length `1` into [`erek_ir::Op::Branch`].
+//! 3. **`O(B + I)` union-find chain contraction (`ADR-19`, `R3-A1`, `N27`)**:
+//!    identifies maximal single-predecessor/single-successor block chains
+//!    (`A -> B -> C -> ...`) with identical `TryRegion` membership, matching
+//!    throwing status, and agreeing catch-handler phi inputs via
+//!    [`erek_ir::ExceptionHandlerMap`], compresses chain leaders
+//!    (`redirect_to_head`), substitutes single-input successor phis rather than
+//!    re-keying onto zero-predecessor entry blocks (`N27`), and splices
+//!    instructions in linear time.
+//! 4. **Empty-jump threading (`V4`) & unreachable-block sweep (`N11`)**:
+//!    threads predecessors around empty [`erek_ir::Op::Branch`]-only blocks
+//!    (refusing to merge converging edges carrying distinct [`erek_ir::Op::Phi`]
+//!    values, `V4`), removes blocks unreachable over `Normal` + throwing
+//!    `Exceptional` edges, rebuilds 1-to-1 predecessors and phi entries, and
+//!    prunes [`erek_ir::DebugData`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -145,7 +179,7 @@ impl FuncPass for Adce {
 }
 
 /// An instruction is essential if it is a terminator or its context-refined
-/// effects forbid dead-result removal (`R2-D2`, `N48`/`N50`, `design/ir.md`).
+/// effects forbid dead-result removal (`T3`, `R2-D2`, `N48`/`N50`).
 fn is_essential(module: &Module, op: &Op) -> bool {
     op.is_terminator() || !op.effects_in(module).is_removable_if_unused()
 }

@@ -32,8 +32,8 @@
 //! iteration; `exit` returns `px - py`, whose sign reveals the parity of
 //! executed swaps.
 
-use crate::lower_suite::common;
-use erek_abc_ir::lower::lower_function;
+use super::common;
+use crate::lower::lower_function;
 use erek_ir::{BinOp, CmpOp, FunctionKind, Module, Op, PhiInput, ValueDef};
 
 use common::{Halt, Machine, V2Builder};

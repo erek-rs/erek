@@ -9,8 +9,8 @@
 //!
 //! The degenerate shape is real: a 0-argument static method whose only
 //! bytecode is a bare `return` never writes the accumulator, so the
-//! lift resolves the `Return` operand to the frame-initial constant
-//! (`design/ir.md` §3). es2abc's real output never produces it
+//! lift resolves the `Return` operand to the frame-initial constant.
+//! es2abc's real output never produces it
 //! (every method carries the `[func][new.target][this]` implicit frame
 //! slots as params, anchoring the range), which is why the corpus never
 //! tripped it.
@@ -18,9 +18,9 @@
 //! `frame_init_consts` reads `FunctionData::frame_init_consts` and appends
 //! any unrecorded `ValueDef::Const` operand referenced in `func.blocks`.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::{LowerOptions, lower_function, lower_function_with_options};
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::{LowerOptions, lower_function, lower_function_with_options};
 use erek_ir::{Const, FuncId, FunctionKind, Module, Op, Ty, Value, ValueDef, ValueId};
 
 use common::V2Builder;

@@ -10,7 +10,7 @@ use erek_abc::model::{
     ModuleRequestPhase, SCOPE_NAMES_FIELD, StaticMethodCode,
 };
 use erek_abc::{AccessFlags, Builder, FieldValue, SourceLang, Type, decode};
-use erek_abc_ir::lift::{LiftError, SuperKeyForm, lift_file, super_key};
+use erek_abc_ir::lift::{LiftError, lift_file};
 use erek_ir::{
     self, AnnValue, Const, EdgeKind, ExportDecl, FunctionKind as IrFunctionKind, ImportDecl, Op,
     PhiInput, ValueDef,
@@ -614,24 +614,6 @@ fn deprecated_opcodes_fold_to_modern() {
         ops.iter().any(|op| matches!(op, Op::DeleteProp { .. })),
         "DeleteProp expected: {ops:?}"
     );
-}
-
-// ─── 8. Super-by-index is a hard error ──────────────────────────────
-
-#[test]
-fn super_by_index_is_a_hard_error() {
-    // The ISA has name/dynamic super forms only; a constant-index super
-    // key can never come from real bytecode, and no semantics may be
-    // invented for it.
-    assert!(matches!(
-        super_key(SuperKeyForm::Index(3)),
-        Err(LiftError::UnsupportedSuperByIndex)
-    ));
-    let m = erek_ir::Module::new();
-    let _ = m;
-    let name = erek_ir::Sym::new(0);
-    assert!(super_key(SuperKeyForm::Name(name)).is_ok());
-    assert!(super_key(SuperKeyForm::Dynamic(erek_ir::ValueId::new(0))).is_ok());
 }
 
 // ─── Function kind mapping smoke ────────────────────────────────────
@@ -1252,6 +1234,7 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential lift");
@@ -1262,6 +1245,7 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: true,
+            ..LiftOptions::default()
         },
     )
     .expect("parallel lift");

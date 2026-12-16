@@ -1,6 +1,5 @@
 //! N67 regression: `Bytecode::Ldthis` must bind the THIS-role frame slot
-//! of the vendored frame-slot model (`design/ir.md` §2, `design/decisions.md`
-//! ADR-05; `erek_ir::frame`), NOT `params[0]`.
+//! of the vendored frame-slot model (`ADR-05`; `erek_ir::frame`), NOT `params[0]`.
 //!
 //! Vendor grounding (arkcompiler_ets_runtime-master): `ldthis` reads the
 //! frame's `thisObj` (`EcmaInterpreter::GetThis`,

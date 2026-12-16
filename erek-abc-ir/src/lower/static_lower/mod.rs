@@ -1,5 +1,5 @@
 //! Width-typed SSA lowering and container-preserving rewriting for
-//! [`Dialect::StaticArkTS`] (`design/static-core.md` §7.4).
+//! [`Dialect::StaticArkTS`] (`#137`).
 
 pub(crate) mod container;
 pub(crate) mod fusion;
@@ -21,7 +21,7 @@ use crate::lower::{LowerError, LowerOptions};
 /// `static_core` bytecodes, register-frame dimensions, try/catch tables, and
 /// post-layout block/instruction offsets.
 #[derive(Clone, Debug)]
-pub struct StaticLayoutResult {
+pub(crate) struct StaticLayoutResult {
     /// Flattened `static_core` bytecode stream with all jump labels resolved to
     /// flat instruction indices and entity operands compacted into dense
     /// per-method `0..=65535` local IDs.
@@ -37,21 +37,23 @@ pub struct StaticLayoutResult {
     pub try_blocks: Vec<LoweredTryBlock>,
     /// Post-layout starting bytecode instruction index per basic block,
     /// indexed by [`erek_ir::BlockId::index`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "populated when populate_arena_vecs is enabled for white-box layout verification"
+        )
+    )]
     pub block_offsets: Vec<Option<u32>>,
     /// Post-layout starting bytecode instruction index per IR instruction,
     /// indexed by [`erek_ir::InstId::index`].
+    #[expect(
+        dead_code,
+        reason = "populated when populate_arena_vecs is enabled for white-box layout verification"
+    )]
     pub inst_first_bc: Vec<Option<u32>>,
     pub(crate) inst_pcs: HashMap<InstId, u32>,
     pub(crate) entities: Vec<(StaticEntityKind, u32, SymbolicStaticEntity)>,
-}
-
-impl StaticLayoutResult {
-    /// Look up the post-layout starting bytecode instruction index of `inst`.
-    #[inline]
-    #[must_use]
-    pub fn inst_pc(&self, inst: InstId) -> Option<u32> {
-        self.inst_pcs.get(&inst).copied()
-    }
 }
 
 /// Validate that every function in a `Dialect::StaticArkTS` module also carries
@@ -79,7 +81,8 @@ pub(crate) fn check_static_module_homogeneity(module: &Module) -> Result<(), Low
 
 /// Lower a single [`Dialect::StaticArkTS`] IR function to [`StaticBytecode`]s
 /// with default [`LowerOptions`].
-pub fn lower_static_function(
+#[cfg(test)]
+pub(crate) fn lower_static_function(
     module: &Module,
     func_id: FuncId,
 ) -> Result<StaticLayoutResult, LowerError> {
@@ -88,7 +91,8 @@ pub fn lower_static_function(
 
 /// Lower a single [`Dialect::StaticArkTS`] IR function to [`StaticBytecode`]s
 /// with explicit [`LowerOptions`].
-pub fn lower_static_function_with_options(
+#[cfg(test)]
+pub(crate) fn lower_static_function_with_options(
     module: &Module,
     func_id: FuncId,
     options: LowerOptions,

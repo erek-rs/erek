@@ -11,7 +11,7 @@ use erek_ir::{
     OwnStoreKind, PhiInput, PropKey, Sym, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
 };
 
-use crate::lift::backend::SharedModuleBase;
+use crate::lift::backend::{SharedModuleBase, emit_val_inst};
 use crate::lift::error::LiftError;
 use crate::lift::prescan::{
     CreateGenHelpers, HelperFuncIds, MakeAsyncIterHelpers, SpawnAsyncHelpers,
@@ -143,9 +143,7 @@ fn wire_exceptional(module: &mut Module, from: BlockId, to: BlockId) {
 }
 
 fn emit_val(module: &mut Module, bb: BlockId, op: Op) -> ValueId {
-    emit_inst(module, bb, op, None)
-        .1
-        .expect("op produces a ValueId")
+    emit_val_inst(module, bb, op, None).1
 }
 
 fn emit_cond(

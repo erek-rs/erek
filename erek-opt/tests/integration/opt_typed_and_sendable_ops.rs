@@ -1,4 +1,4 @@
-//! Optimizer behavior pins across `erek-ir` ops (`design/ir.md`, `design/decisions.md`):
+//! Optimizer behavior pins across `erek-ir` ops (`N37`, `N57`–`N61`):
 //!
 //! - **N37 (opt side)**: folds must preserve `-0.0` bit-exactly
 //!   (`Const::Number` stores raw bits; a `LoadConst(-0.0)` must never be

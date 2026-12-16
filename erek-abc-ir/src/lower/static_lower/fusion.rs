@@ -1,5 +1,5 @@
 //! Pre-register-allocation instruction fusion analysis for `Dialect::StaticArkTS`
-//! lowering (`design/static-core.md` §7.4).
+//! lowering (`#137`).
 //!
 //! Identifies single-use intra-block expansion idioms so register allocation
 //! allocates zero dead intermediate registers and instruction selection emits

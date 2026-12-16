@@ -1,5 +1,5 @@
 //! Width-typed register storage classes (`RegKind`) for `Dialect::StaticArkTS`
-//! lowering (`design/static-core.md` §7.4).
+//! lowering (`#137`).
 //!
 //! Every SSA [`ValueId`] in a static-core function maps to one of four physical
 //! register / accumulator transfer banks:

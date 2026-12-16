@@ -10,11 +10,11 @@
 //! defined in the pred (including the entry block's seed materialization,
 //! which is the definition site of a frame-initial const).
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::fusion::{self, Suppression};
+use crate::lower::lower_function;
+use crate::lower::regalloc::{self, RegSlot};
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::fusion::{self, Suppression};
-use erek_abc_ir::lower::lower_function;
-use erek_abc_ir::lower::regalloc::{self, RegSlot};
 use erek_ir::{Catch, Const, FunctionKind, Module, Op, PhiInput, TryRegion};
 
 use common::{Halt, Machine, V2Builder};
@@ -302,9 +302,8 @@ fn pinned_store_skipped_when_source_and_dest_are_co_located() {
         low_scratch_base: None,
     };
     let rpo = regalloc::compute_rpo(&module, func);
-    let selected =
-        erek_abc_ir::lower::isel::select(&module, func, &alloc, &rpo, &Suppression::default())
-            .expect("co-located pinned store must select");
+    let selected = crate::lower::isel::select(&module, func, &alloc, &rpo, &Suppression::default())
+        .expect("co-located pinned store must select");
     let entry_codes = &selected.block_codes[0].1;
     assert!(
         entry_codes
@@ -318,7 +317,7 @@ fn pinned_store_skipped_when_source_and_dest_are_co_located() {
     );
 
     // Behavioral: the handler observes the seed through the shared slot.
-    let laid_out = erek_abc_ir::lower::layout::layout(&module, func, &selected, &alloc, &rpo)
+    let laid_out = crate::lower::layout::layout(&module, func, &selected, &alloc, &rpo)
         .expect("layout must succeed");
     let mut machine = Machine::new();
     let halt = machine.run(&laid_out.bytecodes);
