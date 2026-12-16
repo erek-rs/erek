@@ -28,7 +28,7 @@ use erek_taint::platform::{
     PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx, TaintPlatformModel,
 };
 use erek_taint::reactive::ReactiveTaintIndex;
-use erek_taint::summary::Summary;
+use erek_taint::summary::{Summary, SummaryRule};
 
 use crate::bridge::OhosAnalysisModel;
 use crate::reactive::{OhosChannelDomains, default_v2_storage_domain};
@@ -196,7 +196,7 @@ impl TaintPlatformModel for OhosPlatformModel {
             .build_reactive_model_with_lex_env(module, links, lex_env)
     }
 
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
+    fn framework_summaries(&self) -> Vec<SummaryRule> {
         Vec::new()
     }
 

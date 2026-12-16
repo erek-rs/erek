@@ -1,19 +1,34 @@
 //! OpenHarmony ArkTS / ArkUI declarative UI sugar recovery and OHMUrl
-//! `--split-modules` path policy (`feature = "decompile"`, `ADR-26` §3, `#109`, `#35`).
+//! `--split-modules` path policy (`feature = "decompile"`, `#109`, `#35`, `#148`).
 //!
-//! Reconstructs `ets_loader` / `ui2abc`-lowered imperative `ViewPU` / `View` /
-//! `ViewV2` / `BaseCustomDialog` / `@Observed*` classes, `Repeat` chains,
-//! `@Extend`, and `@Builder` functions back into readable ArkTS declarative
-//! definitions via [`ArkUiDecompileExtension`], and rewrites `@bundle:`,
-//! `@package:`, and `@normalized:` OHMUrl specifiers into navigable POSIX
-//! relative imports via [`OHOS_SPLIT_POLICY`].
+//! - **Dynamic ArkUI V1 & V2 (`Dialect::DynamicEcma`)**: Reconstructs
+//!   `ets_loader` / `ui2abc`-lowered imperative `ViewPU` / `View` / `ViewV2` /
+//!   `BaseCustomDialog` / `@Observed*` classes, `ObservedProperty*PU` /
+//!   `SynchedProperty*` state wrappers, `@Watch` / `@Monitor` / `@Computed`
+//!   bindings, `@Extend` / `@AnimatableExtend` / `@Styles` / `@Builder`
+//!   top-level helpers, and `observeComponentCreation2` / `If` / `ForEach` /
+//!   `LazyForEach` / `Repeat` imperative chains into readable `@Entry` /
+//!   `@Component*` / `@CustomDialog` / `@Reusable* struct` and `build() { ... }`
+//!   ArkTS syntax via [`ArkUiDecompileExtension`].
+//! - **Static ArkTS 1.2 (`Dialect::StaticArkTS`)**: Recognizes `ets2panda`
+//!   `CustomComponent` / `CustomComponentV2` / `CustomDialogController`
+//!   hierarchies and `Larkui/annotations/*` class/field/method annotations,
+//!   suppresses compiler-synthesized `__Options_*` parameter carriers and
+//!   `$`-prefixed backing fields/accessors, and reconstructs typed `@State` /
+//!   `@Prop` / `@Link` / `@Provide` / `@Consume` / `@Local` / `@Param` /
+//!   `@Trace` properties and trailing-lambda `build()` trees.
+//! - **Multi-File `.ets` Splitting & Overlay Synergy**: [`OHOS_SPLIT_POLICY`]
+//!   peels `@bundle:`, `@package:`, and `@normalized:` OHMUrl specifiers into
+//!   navigable POSIX relative imports, composing seamlessly with zero-mutation
+//!   [`crate::NameCache::to_symbol_overlay`] via `EmitOptions::symbol_overlay`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use erek_decompile::sugar::{
     ClassDecoratorPlan, DecompileExtension, EmitOptions, Emitter, Expr, Leaf, Lit, ObjEntry,
-    PreparedFunc, SNode, SplitPathPolicy, Stmt, extract_ts_decorators, sanitize, strip_known_ext,
+    PreparedFunc, SNode, SplitPathPolicy, Stmt, TopLevelSugarEmit, extract_ts_decorators, sanitize,
+    strip_known_ext,
 };
 use erek_ir::id::FuncId;
 use erek_ir::module::FunctionKind;
@@ -126,7 +141,7 @@ impl DecompileExtension for ArkUiDecompileExtension {
         em: &mut Emitter<'_>,
         func: FuncId,
         out: &mut String,
-    ) -> Option<(String, String)> {
+    ) -> Option<TopLevelSugarEmit> {
         if em
             .module()
             .func(func)
@@ -413,13 +428,11 @@ fn scan_main_body(
                                     .is_some()
                                     .then(|| em_ref.peek_prepared(*ctor, false).body().to_vec())
                             });
-                            let mod_opt = em.as_deref().map(|e| e.module());
                             if let Some(ckind) = classify_arkui_class(
                                 heritage.as_deref(),
-                                *members,
+                                members,
                                 merged_decs.as_ref(),
                                 env,
-                                mod_opt,
                                 ctor_body_opt.as_deref(),
                             ) {
                                 plan.has_arkui_construct = true;
@@ -1351,8 +1364,8 @@ fn emit_arkui_main_leaf(
             ctor,
             name: cname,
             heritage,
+            member_buffer,
             members,
-            member_attrs,
             sendable: false,
         },
     )) = extract_leaf_class_def(leaf)
@@ -1385,8 +1398,8 @@ fn emit_arkui_main_leaf(
             display_raw,
             *ctor,
             heritage.as_deref(),
-            *members,
-            member_attrs,
+            *member_buffer,
+            members,
             &extra,
             class_kind,
             cls_decs.as_ref(),
@@ -1409,8 +1422,10 @@ fn emit_arkui_main_leaf(
     // 2. `func_main_0`-bound `@Extend`, `@Styles`, or standalone `@Builder` closures!
     if let Some((bname, fn_id)) = extract_leaf_closure_def(leaf)
         && plan.arkui_closure_funcs.contains_key(bname)
-        && let Some((emitted_fn, _)) =
-            try_emit_arkui_top_level_func(em, fn_id, Some(bname), false, out)
+        && let Some(TopLevelSugarEmit {
+            emitted_name: emitted_fn,
+            ..
+        }) = try_emit_arkui_top_level_func(em, fn_id, Some(bname), false, out)
     {
         if let Leaf::Raw(Stmt::ModuleStore {
             name: slot_name, ..

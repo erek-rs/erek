@@ -322,7 +322,7 @@ fn thresholded_dyn_storage_canary_isolates_const_keys_and_scopes_dyn_mutation() 
     );
     assert!(arkui.dyn_channel_write_pressure(ChannelDomain::DOMAIN_0, &base) > 8);
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     for &(rval, riid) in &flag_reads {
         let q = oracle.query(rval, riid);
@@ -364,7 +364,11 @@ fn thresholded_dyn_storage_canary_isolates_const_keys_and_scopes_dyn_mutation() 
     );
     emit_void(&mut m_proj, mb, Op::Return { value: None });
 
-    let (_, tables_p, stats_p) = run(&m_proj).into_parts();
+    let PtaParts {
+        tables: tables_p,
+        stats: stats_p,
+        ..
+    } = run(&m_proj).into_parts();
     let oracle_p = Rung2AliasOracle::new(&m_proj, tables_p, stats_p);
     assert_eq!(
         oracle_p.site_may_escape_to_host(nested_child_iid),
@@ -391,7 +395,11 @@ fn thresholded_dyn_storage_canary_isolates_const_keys_and_scopes_dyn_mutation() 
     );
     emit_void(&mut m_mut, mb, Op::Return { value: None });
 
-    let (_, tables_m, stats_m) = run(&m_mut).into_parts();
+    let PtaParts {
+        tables: tables_m,
+        stats: stats_m,
+        ..
+    } = run(&m_mut).into_parts();
     let oracle_m = Rung2AliasOracle::new(&m_mut, tables_m, stats_m);
     for &diid in &dyn_obj_iids {
         assert_eq!(oracle_m.site_may_escape_to_host(diid), Some(true));
@@ -712,7 +720,7 @@ fn wave24_scanned_concrete_sites_at_preserves_sites_despite_mega_storage_canary(
         harness_func: Some(main_fn),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &whole_cfg).into_parts();
+    let PtaParts { tables, stats, .. } = analyze(&m, &base, &whole_cfg).into_parts();
     assert!(!stats.capped && !stats.root_sliced);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -769,7 +777,11 @@ fn wave24_scanned_concrete_sites_at_preserves_sites_despite_mega_storage_canary(
     let links = ohos_links(&m);
     let mut sliced_session = ohos_pta_session(&m, &links, &base, &PtaConfig::default());
     sliced_session.expand_roots(Some(&[main_fn]));
-    let (_, sliced_tables, sliced_stats) = sliced_session.finish().into_parts();
+    let PtaParts {
+        tables: sliced_tables,
+        stats: sliced_stats,
+        ..
+    } = sliced_session.finish().into_parts();
     assert!(sliced_stats.root_sliced);
     let sliced_oracle = Rung2AliasOracle::new(&m, sliced_tables, sliced_stats);
     assert_eq!(sliced_oracle.scanned_concrete_sites_at(merged_val), None);
@@ -781,7 +793,11 @@ fn wave24_scanned_concrete_sites_at_preserves_sites_despite_mega_storage_canary(
         step_budget: 1,
         ..PtaConfig::default()
     };
-    let (_, capped_tables, capped_stats) = analyze(&m, &base, &capped_cfg).into_parts();
+    let PtaParts {
+        tables: capped_tables,
+        stats: capped_stats,
+        ..
+    } = analyze(&m, &base, &capped_cfg).into_parts();
     assert!(capped_stats.capped);
     let capped_oracle = Rung2AliasOracle::new(&m, capped_tables, capped_stats);
     assert_eq!(capped_oracle.scanned_concrete_sites_at(merged_val), None);

@@ -11,8 +11,9 @@ use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
-    CONTEXT_ANY_SYM, ChannelHandleInfo, HandlePropStore, ReactiveTaintIndex, channel_sym,
-    channel_sym_or_any, context_sym, scoped_param_sym,
+    CONTEXT_ANY_SYM, ChannelHandleInfo, ChannelValueOperand, ChannelValueWrite,
+    ContextProviderEdge, ContextProviderLink, HandlePropStore, ReactiveTaintIndex,
+    WrapperCandidateSite, channel_sym, channel_sym_or_any, context_sym, scoped_param_sym,
 };
 
 use crate::reactive::OhosChannelDomains;
@@ -31,12 +32,12 @@ pub(super) struct HarvestedPass1 {
     pub(super) confirmed_channel_has_calls: HashSet<InstId>,
     pub(super) wrapper_sites: HashSet<InstId>,
     pub(super) wrapper_init_args: HashMap<InstId, ValueId>,
-    pub(super) provide_calls: HashMap<InstId, (Sym, ValueId)>,
+    pub(super) provide_calls: HashMap<InstId, ContextProviderLink>,
     pub(super) channel_read_calls: HashMap<InstId, Sym>,
-    pub(super) channel_write_calls: HashMap<InstId, Vec<(Sym, ValueId)>>,
+    pub(super) channel_write_calls: HashMap<InstId, Vec<ChannelValueOperand>>,
     pub(super) confirmed_storage_writes: HashMap<InstId, ChannelDomain>,
     pub(super) confirmed_storage_reads: HashMap<InstId, ChannelDomain>,
-    pub(super) channel_value_operands: Vec<(Sym, InstId, ValueId)>,
+    pub(super) channel_value_operands: Vec<ChannelValueWrite>,
     pub(super) providers_by_psym: BTreeMap<Sym, Vec<(InstId, ValueId)>>,
     pub(super) get_raw_object_calls: HashMap<InstId, ValueId>,
     pub(super) readable_wrapper_vals: HashMap<ValueId, Vec<Sym>>,
@@ -48,8 +49,8 @@ pub(super) struct HarvestedPass1 {
     pub(super) bookkeeping_noop_calls: HashSet<InstId>,
     pub(super) local_storage_new_calls: HashSet<InstId>,
     pub(super) local_storage_new_inits: HashMap<InstId, ValueId>,
-    pub(super) wrapper_channel_read_cands: Vec<(FuncId, InstId, Option<ValueId>)>,
-    pub(super) consume_provider_links: Vec<(InstId, InstId, ValueId)>,
+    pub(super) wrapper_channel_read_cands: Vec<WrapperCandidateSite>,
+    pub(super) consume_provider_links: Vec<ContextProviderEdge>,
     pub(super) val_handles: HashMap<ValueId, Vec<InstId>>,
     pub(super) handle_prop_stores: Vec<HandlePropStore>,
     pub(super) v2_context_props: Vec<V2ContextPropSpec>,
@@ -200,12 +201,12 @@ fn harvest_pass1(
     let mut wrapper_sites: HashSet<InstId> = HashSet::new();
     let mut wrapper_init_args: HashMap<InstId, ValueId> = HashMap::new();
     let mut consume_calls: HashMap<InstId, Sym> = HashMap::new();
-    let mut provide_calls: HashMap<InstId, (Sym, ValueId)> = HashMap::new();
+    let mut provide_calls: HashMap<InstId, ContextProviderLink> = HashMap::new();
     let mut channel_read_calls: HashMap<InstId, Sym> = HashMap::new();
-    let mut channel_write_calls: HashMap<InstId, Vec<(Sym, ValueId)>> = HashMap::new();
+    let mut channel_write_calls: HashMap<InstId, Vec<ChannelValueOperand>> = HashMap::new();
     let mut confirmed_storage_writes: HashMap<InstId, ChannelDomain> = HashMap::new();
     let mut confirmed_storage_reads: HashMap<InstId, ChannelDomain> = HashMap::new();
-    let mut channel_value_operands: Vec<(Sym, InstId, ValueId)> = Vec::new();
+    let mut channel_value_operands: Vec<ChannelValueWrite> = Vec::new();
     let mut providers_by_psym: BTreeMap<Sym, Vec<(InstId, ValueId)>> = BTreeMap::new();
     let mut all_providers: Vec<(InstId, ValueId)> = Vec::new();
     let mut get_raw_object_calls: HashMap<InstId, ValueId> = HashMap::new();
@@ -267,7 +268,7 @@ fn harvest_pass1(
                                     ..
                                 },
                             ) if peel_movs(module, *object) == p_init => {
-                                channel_value_operands.push((
+                                channel_value_operands.push(ChannelValueWrite::new(
                                     channel_sym(ls_dom, *name),
                                     new_iid,
                                     *value,
@@ -283,7 +284,8 @@ fn harvest_pass1(
                                     ls_dom,
                                     prop_idx.resolve_const_string_sym(module, *key),
                                 );
-                                channel_value_operands.push((ssym, new_iid, *value));
+                                channel_value_operands
+                                    .push(ChannelValueWrite::new(ssym, new_iid, *value));
                             }
                             _ => {}
                         }
@@ -313,7 +315,7 @@ fn harvest_pass1(
     // Pass 1: Harvest wrapper constructors, `@Provide` / `@Consume`, `AppStorage` /
     // `LocalStorage`, `@Link` (`SynchedTwoWay`), V2 `@Param` (`initParam` / `updateParam`),
     // and `ObservedObject.GetRawObject`.
-    let mut wrapper_channel_read_cands: Vec<(FuncId, InstId, Option<ValueId>)> = Vec::new();
+    let mut wrapper_channel_read_cands: Vec<WrapperCandidateSite> = Vec::new();
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
@@ -362,7 +364,11 @@ fn harvest_pass1(
                                     let psym = context_sym(alias);
                                     consume_calls.insert(iid, psym);
                                     channel_read_calls.insert(iid, psym);
-                                    wrapper_channel_read_cands.push((fid, iid, inst.result));
+                                    wrapper_channel_read_cands.push(WrapperCandidateSite::new(
+                                        fid,
+                                        iid,
+                                        inst.result,
+                                    ));
                                     if let Some(res) = inst.result {
                                         push_sym_uniq(&mut readable_wrapper_vals, res, psym);
                                         push_sym_uniq(&mut writable_wrapper_vals, res, psym);
@@ -386,7 +392,11 @@ fn harvest_pass1(
                                         let psym = alias_opt.map_or(CONTEXT_ANY_SYM, context_sym);
                                         consume_calls.insert(iid, psym);
                                         channel_read_calls.insert(iid, psym);
-                                        wrapper_channel_read_cands.push((fid, iid, inst.result));
+                                        wrapper_channel_read_cands.push(WrapperCandidateSite::new(
+                                            fid,
+                                            iid,
+                                            inst.result,
+                                        ));
                                         if let Some(res) = inst.result {
                                             push_sym_uniq(&mut readable_wrapper_vals, res, psym);
                                             push_sym_uniq(&mut writable_wrapper_vals, res, psym);
@@ -449,14 +459,19 @@ fn harvest_pass1(
                                             },
                                         );
                                         channel_read_calls.insert(iid, ssym);
-                                        wrapper_channel_read_cands.push((fid, iid, inst.result));
+                                        wrapper_channel_read_cands.push(WrapperCandidateSite::new(
+                                            fid,
+                                            iid,
+                                            inst.result,
+                                        ));
                                         if has_default_arg && let Some(&init_v) = args.get(1) {
                                             wrapper_init_args.insert(iid, init_v);
                                             channel_write_calls
                                                 .entry(iid)
                                                 .or_default()
-                                                .push((ssym, init_v));
-                                            channel_value_operands.push((ssym, iid, init_v));
+                                                .push(ChannelValueOperand::new(ssym, init_v));
+                                            channel_value_operands
+                                                .push(ChannelValueWrite::new(ssym, iid, init_v));
                                         }
                                         if let Some(res) = inst.result {
                                             push_sym_uniq(&mut readable_wrapper_vals, res, ssym);
@@ -484,7 +499,7 @@ fn harvest_pass1(
                                 let psym = prop_idx
                                     .resolve_const_string_sym(module, args[0])
                                     .map_or(CONTEXT_ANY_SYM, context_sym);
-                                provide_calls.insert(iid, (psym, args[1]));
+                                provide_calls.insert(iid, ContextProviderLink::new(psym, args[1]));
                                 let p_arg = peel_movs(module, args[1]);
                                 if wrapper_val_sites.contains(&p_arg) {
                                     if let Some(ValueDef::Inst(wiid)) =
@@ -494,18 +509,19 @@ fn harvest_pass1(
                                         channel_write_calls
                                             .entry(iid)
                                             .or_default()
-                                            .push((psym, init_v));
-                                        channel_value_operands.push((psym, wiid, init_v));
+                                            .push(ChannelValueOperand::new(psym, init_v));
+                                        channel_value_operands
+                                            .push(ChannelValueWrite::new(psym, wiid, init_v));
                                     }
                                     channel_write_calls
                                         .entry(iid)
                                         .or_default()
-                                        .push((psym, args[1]));
+                                        .push(ChannelValueOperand::new(psym, args[1]));
                                 } else {
                                     channel_write_calls
                                         .entry(iid)
                                         .or_default()
-                                        .push((psym, args[1]));
+                                        .push(ChannelValueOperand::new(psym, args[1]));
                                     let is_backing_load = matches!(
                                         module.value(p_arg).and_then(|v| match v.def {
                                             ValueDef::Inst(li) => module.inst(li).map(|i| &i.op),
@@ -515,7 +531,8 @@ fn harvest_pass1(
                                             if idx.backing_props.contains(name)
                                     );
                                     if !is_backing_load {
-                                        channel_value_operands.push((psym, iid, args[1]));
+                                        channel_value_operands
+                                            .push(ChannelValueWrite::new(psym, iid, args[1]));
                                     }
                                 }
                                 providers_by_psym
@@ -582,9 +599,12 @@ fn harvest_pass1(
                                                     channel_write_calls
                                                         .entry(iid)
                                                         .or_default()
-                                                        .push((ssym, args[1]));
-                                                    channel_value_operands
-                                                        .push((ssym, iid, args[1]));
+                                                        .push(ChannelValueOperand::new(
+                                                            ssym, args[1],
+                                                        ));
+                                                    channel_value_operands.push(
+                                                        ChannelValueWrite::new(ssym, iid, args[1]),
+                                                    );
                                                 } else {
                                                     bookkeeping_noop_calls.insert(iid);
                                                 }
@@ -631,11 +651,13 @@ fn harvest_pass1(
                                                         },
                                                     );
                                                     channel_read_calls.insert(iid, ssym);
-                                                    wrapper_channel_read_cands.push((
-                                                        fid,
-                                                        iid,
-                                                        inst.result,
-                                                    ));
+                                                    wrapper_channel_read_cands.push(
+                                                        WrapperCandidateSite::new(
+                                                            fid,
+                                                            iid,
+                                                            inst.result,
+                                                        ),
+                                                    );
                                                     if matches!(
                                                         mname,
                                                         "setAndLink"
@@ -648,9 +670,14 @@ fn harvest_pass1(
                                                         channel_write_calls
                                                             .entry(iid)
                                                             .or_default()
-                                                            .push((ssym, init_v));
-                                                        channel_value_operands
-                                                            .push((ssym, iid, init_v));
+                                                            .push(ChannelValueOperand::new(
+                                                                ssym, init_v,
+                                                            ));
+                                                        channel_value_operands.push(
+                                                            ChannelValueWrite::new(
+                                                                ssym, iid, init_v,
+                                                            ),
+                                                        );
                                                     }
                                                     if let Some(res) = inst.result {
                                                         wrapper_val_sites.insert(res);
@@ -779,8 +806,9 @@ fn harvest_pass1(
                                             channel_write_calls
                                                 .entry(iid)
                                                 .or_default()
-                                                .push((ssym, s_args[1]));
-                                            channel_value_operands.push((ssym, iid, s_args[1]));
+                                                .push(ChannelValueOperand::new(ssym, s_args[1]));
+                                            channel_value_operands
+                                                .push(ChannelValueWrite::new(ssym, iid, s_args[1]));
                                         } else {
                                             bookkeeping_noop_calls.insert(iid);
                                         }
@@ -829,11 +857,9 @@ fn harvest_pass1(
                                                 },
                                             );
                                             channel_read_calls.insert(iid, ssym);
-                                            wrapper_channel_read_cands.push((
-                                                fid,
-                                                iid,
-                                                inst.result,
-                                            ));
+                                            wrapper_channel_read_cands.push(
+                                                WrapperCandidateSite::new(fid, iid, inst.result),
+                                            );
                                             if matches!(
                                                 mname,
                                                 "setAndLink"
@@ -848,8 +874,10 @@ fn harvest_pass1(
                                                 channel_write_calls
                                                     .entry(iid)
                                                     .or_default()
-                                                    .push((ssym, init_v));
-                                                channel_value_operands.push((ssym, iid, init_v));
+                                                    .push(ChannelValueOperand::new(ssym, init_v));
+                                                channel_value_operands.push(
+                                                    ChannelValueWrite::new(ssym, iid, init_v),
+                                                );
                                             }
                                             if let Some(res) = inst.result {
                                                 wrapper_val_sites.insert(res);
@@ -928,7 +956,8 @@ fn harvest_pass1(
                             if let Some(Op::Return { value: Some(rv) }) =
                                 module.inst(ciid).map(|i| &i.op)
                             {
-                                channel_value_operands.push((ssym, ciid, *rv));
+                                channel_value_operands
+                                    .push(ChannelValueWrite::new(ssym, ciid, *rv));
                             }
                         }
                     }
@@ -941,8 +970,8 @@ fn harvest_pass1(
             channel_write_calls
                 .entry(iid)
                 .or_default()
-                .push((ssym, seed_val));
-            channel_value_operands.push((ssym, iid, seed_val));
+                .push(ChannelValueOperand::new(ssym, seed_val));
+            channel_value_operands.push(ChannelValueWrite::new(ssym, iid, seed_val));
         }
     }
 
@@ -964,10 +993,11 @@ fn harvest_pass1(
                 continue;
             };
             let writes = channel_write_calls.entry(iid).or_default();
-            if !writes.contains(&(psym, val_arg)) {
-                writes.push((psym, val_arg));
+            let op_entry = ChannelValueOperand::new(psym, val_arg);
+            if !writes.contains(&op_entry) {
+                writes.push(op_entry);
             }
-            channel_value_operands.push((psym, iid, val_arg));
+            channel_value_operands.push(ChannelValueWrite::new(psym, iid, val_arg));
             param_prop_set.insert((child_cid, cs, prop_sym, psym));
         }
         v2_param_props.extend(param_prop_set);
@@ -992,27 +1022,28 @@ fn harvest_pass1(
         return Err(idx);
     }
 
-    let mut consume_provider_links: Vec<(InstId, InstId, ValueId)> = Vec::new();
+    let mut consume_provider_links: Vec<ContextProviderEdge> = Vec::new();
     let dyn_providers = providers_by_psym
         .get(&CONTEXT_ANY_SYM)
         .map_or(&[][..], Vec::as_slice);
     for (&cons_iid, &psym) in &consume_calls {
         if psym == CONTEXT_ANY_SYM {
             for &(prov_iid, prov_val) in &all_providers {
-                consume_provider_links.push((cons_iid, prov_iid, prov_val));
+                consume_provider_links.push(ContextProviderEdge::new(cons_iid, prov_iid, prov_val));
             }
         } else {
             if let Some(provs) = providers_by_psym.get(&psym) {
                 for &(prov_iid, prov_val) in provs {
-                    consume_provider_links.push((cons_iid, prov_iid, prov_val));
+                    consume_provider_links
+                        .push(ContextProviderEdge::new(cons_iid, prov_iid, prov_val));
                 }
             }
             for &(prov_iid, prov_val) in dyn_providers {
-                consume_provider_links.push((cons_iid, prov_iid, prov_val));
+                consume_provider_links.push(ContextProviderEdge::new(cons_iid, prov_iid, prov_val));
             }
         }
     }
-    consume_provider_links.sort_by_key(|&(c, p, v)| (c, p, v));
+    consume_provider_links.sort();
     consume_provider_links.dedup();
 
     idx.channel_handles = storage_handles;

@@ -14,6 +14,7 @@ use crate::callgraph::{CallGraph, ReactiveModelIndex};
 use crate::control::CoroutineIndex;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::dataflow::lex_env::StaticLexEnvIndex;
+use crate::execution::{ExecutionError, check_cancel};
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 use super::channel_canary::StorageCanaryGroup;
@@ -297,12 +298,89 @@ pub(super) struct Pta<'m> {
     pub(super) load_results: Vec<Ptr>,
     /// Lazily populated `FuncId` → returned values (block/inst order).
     pub(super) returns_of: DetHashMap<FuncId, Vec<ValueId>>,
+    pub(super) cancelled: bool,
+    pub(super) cancel_poll_tick: u32,
+    #[cfg(test)]
+    pub(super) cancel_on_poll_tick: Option<u32>,
     pub(super) stats: PtaStats,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PTA_TRY_NEW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_test_pta_try_new_count() {
+    TEST_PTA_TRY_NEW_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn test_pta_try_new_count() -> usize {
+    TEST_PTA_TRY_NEW_COUNT.with(std::cell::Cell::get)
+}
+
 impl<'m> Pta<'m> {
+    #[inline]
+    pub(super) fn check_cancelled(&mut self) -> Result<(), ExecutionError> {
+        if self.cancelled {
+            return Err(ExecutionError::Cancelled);
+        }
+        if let Some(tok) = &self.config.cancel
+            && tok.is_cancelled()
+        {
+            self.cancelled = true;
+            return Err(ExecutionError::Cancelled);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn poll_cancelled_periodic(&mut self) -> Result<(), ExecutionError> {
+        if self.cancelled {
+            return Err(ExecutionError::Cancelled);
+        }
+        self.cancel_poll_tick = self.cancel_poll_tick.wrapping_add(1);
+        #[cfg(test)]
+        if self.cancel_on_poll_tick == Some(self.cancel_poll_tick)
+            && let Some(tok) = &self.config.cancel
+        {
+            tok.cancel();
+        }
+        if (self.cancel_poll_tick & 63) == 0 {
+            self.check_cancelled()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     #[inline(never)]
     pub(super) fn new_boxed(
+        module: &'m Module,
+        links: &'m ModuleLinkTable,
+        base: &'m CallGraph,
+        mut config: PtaConfig,
+        env_stack_at: Vec<Arc<EnvState>>,
+        slice_init: Option<SliceInit>,
+        const_method_refs: ConstMethodRefMemo,
+    ) -> Box<Self> {
+        config.cancel = None;
+        match Self::try_new_boxed(
+            module,
+            links,
+            base,
+            config,
+            env_stack_at,
+            slice_init,
+            const_method_refs,
+        ) {
+            Ok(pta) => pta,
+            Err(_) => unreachable!("uncancelled Pta::new_boxed cannot return ExecutionError"),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn try_new_boxed(
         module: &'m Module,
         links: &'m ModuleLinkTable,
         base: &'m CallGraph,
@@ -310,7 +388,10 @@ impl<'m> Pta<'m> {
         env_stack_at: Vec<Arc<EnvState>>,
         slice_init: Option<SliceInit>,
         const_method_refs: ConstMethodRefMemo,
-    ) -> Box<Self> {
+    ) -> Result<Box<Self>, ExecutionError> {
+        #[cfg(test)]
+        TEST_PTA_TRY_NEW_COUNT.with(|c| c.set(c.get() + 1));
+        check_cancel(config.cancel.as_ref())?;
         let mut pta = Self::alloc_shell(
             module,
             links,
@@ -320,8 +401,8 @@ impl<'m> Pta<'m> {
             slice_init,
             const_method_refs,
         );
-        pta.init_static_tables();
-        pta
+        pta.try_init_static_tables()?;
+        Ok(pta)
     }
 
     #[inline(never)]
@@ -515,12 +596,17 @@ impl<'m> Pta<'m> {
             tainted_calls: BTreeSet::new(),
             load_results: Vec::new(),
             returns_of: DetHashMap::default(),
+            cancelled: false,
+            cancel_poll_tick: 0,
+            #[cfg(test)]
+            cancel_on_poll_tick: None,
             stats: PtaStats::default(),
         })
     }
 
     #[inline(never)]
-    fn init_static_tables(&mut self) {
+    fn try_init_static_tables(&mut self) -> Result<(), ExecutionError> {
+        self.check_cancelled()?;
         let module = self.module;
         let links = self.links;
         let base = self.base;
@@ -547,6 +633,9 @@ impl<'m> Pta<'m> {
         let mut raw_class_defs: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
+            if (fi & 63) == 0 {
+                self.check_cancelled()?;
+            }
             if fd.is_bodyless() {
                 continue;
             }
@@ -906,6 +995,7 @@ impl<'m> Pta<'m> {
                     > self.config.canary_policy.max_exact_wildcard_writes;
             self.dyn_storage_read_active[ci] = self.reactive.has_any_dyn_channel_read(ch);
         }
+        self.check_cancelled()
     }
 
     pub(super) fn is_base_slice_allowed(&self, callee: FuncId) -> bool {
@@ -948,7 +1038,11 @@ impl<'m> Pta<'m> {
     }
 
     /// Promote an unseeded or previously sliced solver to whole-module mode (`#98`).
-    pub(super) fn promote_to_whole_module(&mut self, steps: &mut usize) {
+    pub(super) fn try_promote_to_whole_module(
+        &mut self,
+        steps: &mut usize,
+    ) -> Result<(), ExecutionError> {
+        self.check_cancelled()?;
         self.graph
             .enable_whole_module_local_cache(self.module.values.len());
         let had_sliced_scans = self.root_keep.is_some() && !self.scanned.is_empty();
@@ -1043,18 +1137,19 @@ impl<'m> Pta<'m> {
                 self.activate(FuncId::new(fi as u32), PackedCtx::NONE);
             }
         }
-        self.pump(steps);
+        self.try_pump(steps)
     }
 
     /// Expand a demand-driven session with newly accumulated roots (`#98`).
-    pub(super) fn expand_sliced(
+    pub(super) fn try_expand_sliced(
         &mut self,
         accumulated_roots: &BTreeSet<FuncId>,
         new_allow: &[bool],
         new_hop: &[u8],
         new_roots: &[FuncId],
         steps: &mut usize,
-    ) {
+    ) -> Result<(), ExecutionError> {
+        self.check_cancelled()?;
         let had_previous_scans = !self.scanned.is_empty();
         self.root_keep = Some(accumulated_roots.clone());
         match &mut self.slice_allow {
@@ -1149,7 +1244,7 @@ impl<'m> Pta<'m> {
         for &rf in new_roots {
             self.activate(rf, PackedCtx::NONE);
         }
-        self.pump(steps);
+        self.try_pump(steps)
     }
 
     fn rescan_harness_calls(&mut self, hfunc: FuncId, root_keep: Option<&BTreeSet<FuncId>>) {
@@ -1329,7 +1424,15 @@ impl<'m> Pta<'m> {
     /// Iteratively drain all pending `FireStep`s on `self.fire_stack` without
     /// direct or mutual call-stack recursion.
     pub(super) fn drain_fires(&mut self) {
+        if self.cancelled {
+            self.fire_stack.clear();
+            return;
+        }
         while let Some(step) = self.fire_stack.pop() {
+            if self.poll_cancelled_periodic().is_err() {
+                self.fire_stack.clear();
+                return;
+            }
             let (id, oid, o) = match step {
                 FireStep::AddEdge(s, t) => {
                     self.add_edge(s, t);
@@ -2141,23 +2244,30 @@ impl<'m> Pta<'m> {
     /// The main loop: activations (in `(FuncId, ctx)` order) and facts
     /// (FIFO) through one deterministic worklist, followed by empty-bucket
     /// and incomplete-call escape post-passes until quiescence or `step_budget`.
-    pub(super) fn pump(&mut self, steps: &mut usize) {
+    pub(super) fn try_pump(&mut self, steps: &mut usize) -> Result<(), ExecutionError> {
         loop {
+            self.check_cancelled()?;
             loop {
                 if let Some((func, ctx)) = self.pending_activations.pop_first() {
+                    self.poll_cancelled_periodic()?;
                     self.scanned.insert((func, ctx));
                     self.scan(func, ctx);
+                    if self.cancelled {
+                        return Err(ExecutionError::Cancelled);
+                    }
                     continue;
                 }
                 let Some((pid, mut delta)) = self.graph.pop_worklist() else {
                     break;
                 };
+                self.poll_cancelled_periodic()?;
                 let batch_len = delta.len();
-                if *steps + batch_len > self.config.step_budget {
-                    if *steps >= self.config.step_budget {
-                        *steps += 1;
+                let remaining = self.config.step_budget.saturating_sub(*steps);
+                if batch_len > remaining {
+                    if remaining == 0 {
+                        self.graph.requeue_front(pid, delta);
                         self.stats.capped = true;
-                        return;
+                        return Ok(());
                     }
                     let Some(first_raw) = delta.pop_first() else {
                         continue;
@@ -2166,9 +2276,9 @@ impl<'m> Pta<'m> {
                     let mut single = HybridBitSet::new();
                     single.insert(first_raw);
                     delta = single;
-                    *steps += 1;
+                    *steps = steps.saturating_add(1);
                 } else {
-                    *steps += batch_len;
+                    *steps = steps.saturating_add(batch_len);
                 }
                 self.stats.facts += delta.len();
                 self.graph.propagate_delta_to_edges(pid, &delta);
@@ -2216,13 +2326,22 @@ impl<'m> Pta<'m> {
                     {
                         self.note_dyn_slot_callable_deferred(cfid);
                         self.drain_fires();
+                        if self.cancelled {
+                            return Err(ExecutionError::Cancelled);
+                        }
                     }
                     if escapes_storage {
                         self.taint_escaped_obj_deferred(o);
                         self.drain_fires();
+                        if self.cancelled {
+                            return Err(ExecutionError::Cancelled);
+                        }
                     } else if escapes_activation {
                         self.activate_escaped_obj_deferred(o);
                         self.drain_fires();
+                        if self.cancelled {
+                            return Err(ExecutionError::Cancelled);
+                        }
                     }
                     let cur_hlen = self.graph.handlers_on(pid).len();
                     for hi in 0..cur_hlen {
@@ -2231,9 +2350,13 @@ impl<'m> Pta<'m> {
                         };
                         self.fire_stack.push(FireStep::FireId(hid, oid));
                         self.drain_fires();
+                        if self.cancelled {
+                            return Err(ExecutionError::Cancelled);
+                        }
                     }
                 }
             }
+            self.check_cancelled()?;
             let mut empty_to_taint: Vec<Ptr> = Vec::new();
             let mut keep_loads: Vec<Ptr> = Vec::with_capacity(self.load_results.len());
             for &result in &self.load_results {
@@ -2367,8 +2490,12 @@ impl<'m> Pta<'m> {
                         }
                         _ => {}
                     }
+                    if self.cancelled {
+                        return Err(ExecutionError::Cancelled);
+                    }
                 }
             }
         }
+        Ok(())
     }
 }

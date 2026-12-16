@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_ir::module::{FunctionKind, Module};
-use erek_ir::op::{CallKind, MemberAttrs, UnOp};
+use erek_ir::op::{CallKind, UnOp};
 
 use crate::consts::lit_of;
 use crate::expr::{ArrayElem, Expr, Lit, LogicalOp};
@@ -277,32 +277,20 @@ struct EmittedClassMemberInfo {
 
 fn extract_emitted_class_member_info(
     module: &Module,
-    members: erek_ir::ConstId,
-    member_attrs: &[MemberAttrs],
+    members: &[crate::expr::ClassMember],
 ) -> EmittedClassMemberInfo {
     let mut per_key_kinds: BTreeMap<DecoratedMemberKey, Vec<FunctionKind>> = BTreeMap::new();
-    if let Some(items) = lit_of(module, members).and_then(Lit::into_array) {
-        let mut pending: Option<String> = None;
-        let mut member_idx = 0usize;
-        for mut item in items {
-            match &mut item {
-                Lit::String(s) => pending = Some(std::mem::take(s)),
-                Lit::MethodRef(f) => {
-                    let mname = pending.take().unwrap_or_else(|| format!("m${}", f.index()));
-                    let attrs = member_attrs.get(member_idx);
-                    member_idx += 1;
-                    let kind = attrs
-                        .map(|a| a.kind)
-                        .unwrap_or_else(|| crate::recover::effective_kind(module, *f));
-                    let mkey = DecoratedMemberKey {
-                        is_static: attrs.is_some_and(|a| a.is_static),
-                        name: mname,
-                    };
-                    per_key_kinds.entry(mkey).or_default().push(kind);
-                }
-                _ => {}
-            }
-        }
+    for m in members {
+        let kind = m
+            .attrs
+            .as_ref()
+            .map(|a| a.kind)
+            .unwrap_or_else(|| crate::recover::effective_kind(module, m.func));
+        let mkey = DecoratedMemberKey {
+            is_static: m.attrs.as_ref().is_some_and(|a| a.is_static),
+            name: m.name.clone(),
+        };
+        per_key_kinds.entry(mkey).or_default().push(kind);
     }
     let mut claimable_methods = BTreeSet::new();
     let mut ambiguous_dup_methods = BTreeSet::new();
@@ -338,7 +326,7 @@ fn emitted_decorated_class_target_of_leaf(leaf: &Leaf) -> Option<String> {
     }
 }
 
-fn leaf_direct_class_expr(leaf: &Leaf) -> Option<(erek_ir::ConstId, &[MemberAttrs])> {
+fn leaf_direct_class_expr(leaf: &Leaf) -> Option<&[crate::expr::ClassMember]> {
     let val = match leaf {
         Leaf::Decl {
             value: Some(val), ..
@@ -353,11 +341,7 @@ fn leaf_direct_class_expr(leaf: &Leaf) -> Option<(erek_ir::ConstId, &[MemberAttr
         _ => return None,
     };
     match val {
-        Expr::Class {
-            members,
-            member_attrs,
-            ..
-        } => Some((*members, member_attrs.as_slice())),
+        Expr::Class { members, .. } => Some(members.as_slice()),
         _ => None,
     }
 }
@@ -380,12 +364,7 @@ fn collect_unique_emitted_classes(
                         if let Leaf::Raw(Stmt::Declare {
                             name: tmp_cls,
                             mutable: false,
-                            value:
-                                Expr::Class {
-                                    members,
-                                    member_attrs,
-                                    ..
-                                },
+                            value: Expr::Class { members, .. },
                             ..
                         }) = &leaves[i]
                             && i + 1 < leaves.len()
@@ -401,29 +380,21 @@ fn collect_unique_emitted_classes(
                             let slot = found.entry(dst_name).or_insert((0, None));
                             slot.0 += 1;
                             if scannable && slot.0 == 1 {
-                                slot.1 = Some(extract_emitted_class_member_info(
-                                    module,
-                                    *members,
-                                    member_attrs,
-                                ));
+                                slot.1 = Some(extract_emitted_class_member_info(module, members));
                             } else {
                                 slot.1 = None;
                             }
                             i += 2;
                             continue;
                         }
-                        if let Some((members, member_attrs)) = leaf_direct_class_expr(&leaves[i])
+                        if let Some(members) = leaf_direct_class_expr(&leaves[i])
                             && let Some(emitted_name) =
                                 emitted_decorated_class_target_of_leaf(&leaves[i])
                         {
                             let slot = found.entry(emitted_name).or_insert((0, None));
                             slot.0 += 1;
                             if scannable && slot.0 == 1 {
-                                slot.1 = Some(extract_emitted_class_member_info(
-                                    module,
-                                    members,
-                                    member_attrs,
-                                ));
+                                slot.1 = Some(extract_emitted_class_member_info(module, members));
                             } else {
                                 slot.1 = None;
                             }
@@ -853,9 +824,17 @@ fn collect_child_referenced_helpers(
                             Expr::Closure { body, .. } => {
                                 work.push(*body);
                             }
-                            Expr::Class { ctor, members, .. } => {
+                            Expr::Class {
+                                ctor,
+                                member_buffer,
+                                members,
+                                ..
+                            } => {
                                 work.push(*ctor);
-                                if let Some(lit) = lit_of(module, *members) {
+                                for m in members {
+                                    work.push(m.func);
+                                }
+                                if let Some(lit) = lit_of(module, *member_buffer) {
                                     push_lit_method_refs(&lit, &mut work);
                                 }
                             }
@@ -1211,9 +1190,17 @@ impl DecoratorUseCensus {
                     self.has_nested_closures = true;
                     self.direct_child_funcs.push(*body);
                 }
-                Expr::Class { ctor, members, .. } => {
+                Expr::Class {
+                    ctor,
+                    member_buffer,
+                    members,
+                    ..
+                } => {
                     self.direct_child_funcs.push(*ctor);
-                    self.direct_class_member_pools.push(*members);
+                    for m in members {
+                        self.direct_child_funcs.push(m.func);
+                    }
+                    self.direct_class_member_pools.push(*member_buffer);
                 }
                 Expr::Lit(lit) => {
                     if push_lit_method_refs(lit, &mut self.direct_child_funcs) {

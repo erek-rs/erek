@@ -2,7 +2,7 @@
 
 use super::*;
 
-// ── d-P8: LexStore scope reconstruction (design §4.3 "Names") ──────
+// ── d-P8: LexStore scope reconstruction ─────────────────────────────
 //
 // v1 (d-P4) printed every lexical binding as a function-top `let n;`
 // plus plain `n = value;` assignments, with `/* scope-push […] */`
@@ -1536,6 +1536,7 @@ pub(in crate::folds) fn stmt_exprs_of(s: &Stmt) -> Vec<&Expr> {
 /// See the section comment. Runs AFTER [`scope_fold`] (it consumes the
 /// stores scope_fold could not turn into declarations). `top_level`
 /// gates both declarative-record and object-record global stores.
+#[cfg(test)]
 pub fn late_decl_fold(
     nodes: &mut [SNode],
     params: &[String],

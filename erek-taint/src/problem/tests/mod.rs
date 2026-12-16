@@ -733,8 +733,11 @@ fn normal_vs_exceptional_exit_and_harness_heap_isolation_regressions() {
         harness_func: Some(h_fid),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::new();
     let cfg = TaintConfig::default();
     let prob = TaintProblem::new_with_harness(
@@ -1281,9 +1284,12 @@ fn heap_fact_reader_cone_matches_uncached_predicate_across_multi_component_modul
 
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
     let reg = SummaryRegistry::new();
     let cfg = TaintConfig {
@@ -1607,7 +1613,11 @@ fn dead_unreachable_functions_do_not_poison_cones_and_platform_date_summaries_ho
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
     // Demand-driven PTA rooted ONLY at `fid_main_a` so `fid_dead` is unscanned (`has_unknown == true`).
-    let (cg, tables, stats) = analyze_with_links_and_roots(
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(
         &m,
         &links,
         &base_cg,
@@ -2359,7 +2369,7 @@ fn require_module_propagates_exports_and_summary_and_tainted_specifier() {
     );
 
     // `./app`:
-    // 1. `v1 = RequireModule(7)` (Metro/CJS numeric ID -> `./lib`) -> `sink_cjs(v1)`
+    // 1. `v1 = RequireModule(7)` (bundled CJS numeric ID -> `./lib`) -> `sink_cjs(v1)`
     let c_id7 = m.consts.push(Const::Int32(7));
     let v_id7 = emit_val(&mut m, b_app, Op::LoadConst(c_id7));
     let v_req_cjs = emit_val(&mut m, b_app, Op::RequireModule { specifier: v_id7 });
@@ -2477,9 +2487,9 @@ fn require_module_propagates_exports_and_summary_and_tainted_specifier() {
                 name: "require".to_owned(),
             },
         ],
-        extra_summaries: vec![(
-            "native-secret-mod".to_owned(),
-            Some(1),
+        extra_summaries: vec![crate::summary::SummaryRule::exact(
+            "native-secret-mod",
+            1,
             Summary::new("native module summary").flow(Endpoint::Param(0), Endpoint::Return),
         )],
         ..TaintConfig::default()
@@ -3134,8 +3144,11 @@ fn explicit_ssa_lex_var_wildcard_id_matches_unconditionally_across_rungs() {
     assert_eq!(LEX_ENV_WILDCARD_ID, 0x1FFF_FFFF);
     let links = ModuleLinkTable::build(&m);
     let cg = CallGraph::build_with_links(&m, &links);
-    let (r2_graph, r2_tables, r2_stats) =
-        analyze_with_links_and_roots(&m, &links, &cg, &PtaConfig::default(), None).into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: r2_graph,
+        tables: r2_tables,
+        stats: r2_stats,
+    } = analyze_with_links_and_roots(&m, &links, &cg, &PtaConfig::default(), None).into_parts();
     let reg = SummaryRegistry::new();
     let cfg_r2 = TaintConfig {
         alias_rung: 2,

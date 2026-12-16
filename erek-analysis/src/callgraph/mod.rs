@@ -1,26 +1,29 @@
-//! The on-the-fly call graph (`design/analysis.md`, `design/ir.md`).
+//! The on-the-fly call graph and static class-hierarchy dispatch resolver.
 //!
-//! For a language whose call targets are *values*, there is no class-hierarchy
-//! (CHA) fallback: resolution is value flow. `CallGraph::build` performs the
-//! rung-0/rung-1-shared resolution step — a backward def-chain trace of
-//! the callee `ValueId` through `Mov` / `Phi` / `LoadConst` /
-//! `AllocClosure` / `DefineFunc` to function bodies — and records an
-//! explicit [`CallTargets::UnknownCallees`] marker for every site it
-//! cannot resolve (`TryGetGlobal` results, property loads, call returns,
-//! parameters, …). **Unresolved sites are never silently dropped.**
+//! For dynamic calls whose targets are *values*, resolution is value flow:
+//! [`CallGraph::build`] performs the rung-0/rung-1-shared resolution step — a
+//! backward def-chain trace of the callee `ValueId` through `Mov` / `Phi` /
+//! `LoadConst` / `AllocClosure` / `DefineFunc` to function bodies — while for
+//! static-typed [`Op::CallStatic`], [`Op::CallVirt`], and [`Op::EtsCallByName`]
+//! sites it combines exact Class Hierarchy Analysis over
+//! [`erek_ir::ClassData::super_class`] and [`erek_ir::ClassData::interfaces`]
+//! with receiver allocation narrowing (`Op::NewObject` / `Op::CheckCast`).
+//! Every site that cannot be closed (global loads, dynamic property loads,
+//! unsealed external interfaces, …) records an explicit
+//! [`CallTargets::UnknownCallees`] marker. **Unresolved sites are never
+//! silently dropped.**
 //!
 //! Because stored lambdas materialize as explicit `AllocClosure` /
 //! `DefineFunc` instructions in SSA IR, backward def-chain tracing resolves
 //! direct and local higher-order calls directly, and is then refined by the
-//! same `points_to` mechanisms across the precision ladder (`design/analysis.md`).
-//! Co-evolution with a points-to engine (rebuilding as rung-1/2
-//! queries refine callee sets) is a consumer-side discipline: the graph
-//! is an immutable snapshot keyed by [`InstId`], cheap to rebuild.
+//! same `points_to` mechanisms across the precision ladder. Co-evolution with a
+//! points-to engine (rebuilding as rung-1/2 queries refine callee sets) is a
+//! consumer-side discipline: the graph is an immutable snapshot keyed by
+//! [`InstId`], cheap to rebuild.
 //!
-//! Determinism (`design/decisions.md` N20): construction walks functions,
-//! blocks, and instructions in arena order; target sets are sorted
-//! `BTreeSet`s; all maps are `BTreeMap`s. Two builds over the same module
-//! are equal, and the corpus smoke test pins this.
+//! Determinism (`N20`): construction walks functions, blocks, and instructions
+//! in arena order; target sets are sorted `BTreeSet`s; all maps are
+//! `BTreeMap`s. Two builds over the same module are bit-exact equal.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -28,6 +31,7 @@ use erek_ir::{CallKind, ConstView, FuncId, InstId, Module, Op, ValueDef, ValueId
 
 use crate::dataflow::alias::Rung1AliasOracle;
 use crate::dataflow::ifds::CallGraphOracle;
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 mod class_hierarchy;
@@ -50,8 +54,9 @@ pub use reactive::{
     AttachedClassAccessor, CandChannelHandleCall, CandChannelOp, ChannelApiCall,
     ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, ContextProvideSite,
     DYNAMIC_CONTEXT_CHANNEL_SYM, DataSourceIterCall, DataSourceMethodKind, DeclareWatchCall,
-    ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind, ViewParamSyncCall,
-    ViewRenderCall, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
+    LifecycleMethod, ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind,
+    RecognizedReactiveGetter, ViewLifecycleEntry, ViewParamSyncCall, ViewRenderCall,
+    WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
 };
 
 /// The targets of one call site.
@@ -63,7 +68,7 @@ pub enum CallTargets {
     Resolved(Vec<FuncId>),
     /// The callee value could not be traced to any function body
     /// (global loads, property loads, call results, …). Explicit and
-    /// counted — never silently dropped (`design/analysis.md`).
+    /// counted — never silently dropped.
     UnknownCallees,
 }
 
@@ -71,7 +76,7 @@ pub enum CallTargets {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CallEdgeKind {
     /// [`CallKind::Direct`]: the callee value traced to a function body
-    /// (the statically bound call convention in `design/ir.md`).
+    /// under the statically bound call convention.
     Direct,
     /// A value-flow call (`Dynamic`, `Apply`, `New`, `Super*`) whose
     /// callee traced to function bodies through the def chain.
@@ -86,7 +91,7 @@ pub enum CallEdgeKind {
 pub struct CallEdge {
     /// The function containing the call.
     pub caller: FuncId,
-    /// The call's kind (`design/ir.md`).
+    /// The call's kind.
     pub kind: CallKind,
     /// The edge classification.
     pub edge_kind: CallEdgeKind,
@@ -123,9 +128,8 @@ impl ResolutionHistogram {
 
 /// The call graph of a module: an immutable, deterministic snapshot.
 ///
-/// Consumed by the IFDS solver through [`CallGraphOracle`] only
-/// (`design/analysis.md`: the supergraph indirection keeps batch vs
-/// on-the-fly call-graph construction swappable).
+/// Consumed by the IFDS solver through [`CallGraphOracle`] only so batch and
+/// on-the-fly call-graph construction remain swappable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallGraph {
     /// Call instruction → edge.
@@ -149,8 +153,8 @@ impl CallGraph {
     /// # Note
     ///
     /// Constructs an internal [`ModuleLinkTable`] with
-    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
-    /// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
+    /// [`crate::module_link::SpecifierPolicy::STANDARD`]. Custom-specifier
+    /// bundle callers should build a linkage table via
     /// [`ModuleLinkTable::build_with_policy`] and call [`Self::build_with_links`]
     /// or [`Self::build_with_reactive`].
     pub fn build(module: &Module) -> CallGraph {
@@ -353,9 +357,8 @@ impl CallGraph {
         h
     }
 
-    /// Rung-1 refinement pass (`design/analysis.md` — one demand-driven
-    /// query engine serving both alias keying and call resolution):
-    /// re-resolve call sites the base trace
+    /// Rung-1 refinement pass (one demand-driven query engine serving both
+    /// alias keying and call resolution): re-resolve call sites the base trace
     /// marked [`CallTargets::UnknownCallees`] by asking the alias
     /// engine's `points_to` for the callee VALUE's allocation sites and
     /// mapping closure sites back to their function bodies
@@ -380,14 +383,38 @@ impl CallGraph {
     ///   (objects/arrays) or nothing stay explicitly unknown.
     ///
     /// Returns a fresh graph (the base is immutable).
+    /// Uncancelled convenience wrapper around [`Self::try_refine_with_points_to`].
+    ///
+    /// Use [`Self::try_refine_with_points_to`] when cooperative [`CancelToken`]
+    /// cancellation is required.
     pub fn refine_with_points_to(
         module: &Module,
         base: &CallGraph,
         oracle: &Rung1AliasOracle,
     ) -> CallGraph {
-        let open_funcs = compute_open_caller_funcs(module, base);
+        Self::try_refine_with_points_to(module, base, oracle, None)
+            .unwrap_or_else(|e| unreachable!("uncancelled refine_with_points_to returned {e}"))
+    }
+
+    /// Fallible Rung-1 points-to call-graph refinement polling an optional
+    /// [`CancelToken`] across call sites.
+    ///
+    /// Re-resolves call sites that `base` marked [`CallTargets::UnknownCallees`]
+    /// (plus incomplete static virtual/named dispatches) by querying `engine`
+    /// for allocation sites and mapping closure/object sites back to function
+    /// bodies. Returns `Err(ExecutionError::Cancelled)` immediately if `cancel`
+    /// is triggered before or during refinement.
+    pub fn try_refine_with_points_to(
+        module: &Module,
+        base: &CallGraph,
+        engine: &Rung1AliasOracle<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<CallGraph, ExecutionError> {
+        check_cancel(cancel)?;
+        let open_funcs = compute_open_caller_funcs(module, base, cancel)?;
         let mut sites = base.sites.clone();
         for (iid, edge) in base.sites() {
+            check_cancel(cancel)?;
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
@@ -396,7 +423,7 @@ impl CallGraph {
                     if edge.edge_kind != CallEdgeKind::UnknownCallees {
                         continue;
                     }
-                    let answer = oracle.query(*callee, iid);
+                    let answer = engine.query(*callee, iid);
                     let mut funcs = BTreeSet::new();
                     for site in answer.sites.iter() {
                         trace_alloc_site(module, site, &mut funcs);
@@ -427,7 +454,7 @@ impl CallGraph {
                     if edge.edge_kind != CallEdgeKind::UnknownCallees && edge.resolution_complete {
                         continue;
                     }
-                    let answer = oracle.query(*receiver, iid);
+                    let answer = engine.query(*receiver, iid);
                     if answer.sites.is_empty() {
                         continue;
                     }
@@ -479,7 +506,7 @@ impl CallGraph {
                     if edge.edge_kind != CallEdgeKind::UnknownCallees && edge.resolution_complete {
                         continue;
                     }
-                    let answer = oracle.query(*receiver, iid);
+                    let answer = engine.query(*receiver, iid);
                     if answer.sites.is_empty() {
                         continue;
                     }
@@ -529,7 +556,8 @@ impl CallGraph {
                 _ => {}
             }
         }
-        Self::from_edges(sites)
+        check_cancel(cancel)?;
+        Ok(Self::from_edges(sites))
     }
 
     /// Refine `base` using whole-module closed class, singleton, lexical-scope,
@@ -589,7 +617,11 @@ impl CallGraph {
 /// non-callee values, methods/constructors, or targeted by an incomplete call
 /// edge), so unbalanced parameter fan-out inside them does not claim
 /// `resolution_complete == true`.
-fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
+fn compute_open_caller_funcs(
+    module: &Module,
+    base: &CallGraph,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<bool>, ExecutionError> {
     let n = module.functions.len();
     let mut open = vec![false; n];
     let mut val_funcs: Vec<BTreeSet<FuncId>> = vec![BTreeSet::new(); module.values.len()];
@@ -611,6 +643,9 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
     }
 
     for (vi, v) in module.values.iter().enumerate() {
+        if (vi & 255) == 0 {
+            check_cancel(cancel)?;
+        }
         if let ValueDef::Const(cid) = v.def
             && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
         {
@@ -619,6 +654,9 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
         }
     }
     for (fi, fd) in module.functions.iter().enumerate() {
+        if (fi & 63) == 0 {
+            check_cancel(cancel)?;
+        }
         let fid = FuncId::new(fi as u32);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -700,7 +738,12 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
             }
         }
     }
+    let mut pops = 0usize;
     while let Some(v) = q.pop_front() {
+        if (pops & 63) == 0 {
+            check_cancel(cancel)?;
+        }
+        pops = pops.wrapping_add(1);
         let cur = val_funcs.get(v.index()).cloned().unwrap_or_default();
         for dst in copy_edges.get(v.index()).cloned().unwrap_or_default() {
             if let Some(ds) = val_funcs.get_mut(dst.index()) {
@@ -712,7 +755,10 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
             }
         }
     }
-    for fd in &module.functions {
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if (fi & 63) == 0 {
+            check_cancel(cancel)?;
+        }
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -771,7 +817,7 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
             }
         }
     }
-    open
+    Ok(open)
 }
 
 /// Map one allocation site found by the engine back to function bodies:

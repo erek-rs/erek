@@ -1,18 +1,29 @@
-//! OpenHarmony / ArkTS host cross-VM [`BridgeSurface`] extraction and
-//! [`OhosAnalysisModel`] (`ADR-27`, `#125`).
+//! OpenHarmony / ArkTS host cross-VM [`BridgeSurface`] extraction, hybrid
+//! ArkTS 1.1↔1.2 pre-analysis preparation, and [`OhosAnalysisModel`] (`#125`, `#148`).
 //!
-//! Discovers ArkTS `UITurboModule` / `TurboModule` / `AnyThreadTurboModule` /
-//! `RNOHTurboModule` implementations, factory registrations,
-//! `rnInstance.emitDeviceEvent` calls, and `rnInstance.callRNFunction` event
-//! emissions as engine-neutral [`erek_analysis::bridge`] descriptors with zero
-//! guest-VM (`erek-model-rn`) dependencies.
+//! - **RNOH Host [`BridgeSurface`] Extraction**: Discovers ArkTS
+//!   `UITurboModule` / `TurboModule` / `AnyThreadTurboModule` /
+//!   `RNOHTurboModule` implementations, factory registrations,
+//!   [`OhosSymbols::BRIDGE_HOST_CONTEXT`] (`this.ctx.{uiAbilityContext,
+//!   abilityContext, rnInstance}` and `this.context` rooted at
+//!   [`OhosSymbols::CONTEXT_GLOBAL`]), `rnInstance.emitDeviceEvent` calls, and
+//!   `rnInstance.callRNFunction` event emissions as engine-neutral
+//!   [`erek_analysis::bridge`] descriptors with zero guest-VM (`erek-model-rn`)
+//!   dependencies.
+//! - **Hybrid ArkTS 1.1 ↔ ArkTS 1.2 Interop Preparation**: Delegates
+//!   [`AnalysisPlatform::needs_prepare_module`] and
+//!   [`AnalysisPlatform::prepare_module`] to internal `interop_js` bridging so
+//!   `std.interop.ESValue.load` / `JSRuntime.loadModule*` + `invokeMethod` and
+//!   dynamic ES `import` / `Panda.getClass` calls connect directly across
+//!   `Dialect::DynamicEcma` and `Dialect::StaticArkTS` functions before
+//!   call-graph and Rung-2 pointer analysis run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use erek_analysis::bridge::{
-    AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeHostContextSpec,
-    BridgeModuleExport, BridgeSurface, const_u32_of,
+    AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeModuleExport, BridgeSurface,
+    const_u32_of,
 };
 use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
@@ -26,10 +37,10 @@ use erek_ir::module::{ClassRole, Dialect, FunctionKind, Modifiers, Module};
 use erek_ir::op::{CallKind, ClassMemberValue, CmpOp, Op};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 
-use crate::lifecycle::{OHOS_CONTEXT_GLOBAL, plan_ohos_entry_model};
+use crate::lifecycle::{OhosSymbols, plan_ohos_entry_model};
 use crate::ohmurl::OHOS_SPECIFIER_POLICY;
 use crate::reactive::{
-    DEFAULT_V2_STORAGE_DOMAIN, OHOS_CHANNEL_CANARY_POLICY, OhosChannelDomains,
+    DEFAULT_V2_STORAGE_DOMAIN, OhosChannelDomains, OhosChannels,
     build_ohos_reactive_index_with_lex_env_and_all_channels, default_v2_storage_domain,
 };
 
@@ -40,18 +51,8 @@ const TURBO_BASES: &[&str] = &[
     "RNOHTurboModule",
 ];
 
-/// Host-context materialization spec for OpenHarmony / RNOH `TurboModule`
-/// instances (`this.ctx.{uiAbilityContext, abilityContext, rnInstance}` and
-/// `this.context` rooted at [`OHOS_CONTEXT_GLOBAL`]).
-pub const OHOS_BRIDGE_HOST_CONTEXT: BridgeHostContextSpec = BridgeHostContextSpec {
-    root_context_global: OHOS_CONTEXT_GLOBAL,
-    wrapper_context_props: &["uiAbilityContext", "abilityContext"],
-    wrapper_fresh_obj_props: &["rnInstance"],
-    instance_wrapper_prop: Some("ctx"),
-    instance_root_prop: Some("context"),
-};
-
-/// Composable OpenHarmony / HarmonyOS NEXT / ArkUI [`AnalysisPlatform`] adapter (`ADR-27`).
+/// Composable OpenHarmony / HarmonyOS NEXT / ArkUI [`AnalysisPlatform`] adapter
+/// for standalone OpenHarmony bundles and multi-platform `CompositePlatform` pipelines (`#125`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OhosAnalysisModel {
     channels: OhosChannelDomains,
@@ -184,7 +185,7 @@ impl AnalysisPlatform for OhosAnalysisModel {
     }
 
     fn canary_policy(&self) -> ChannelCanaryPolicy {
-        OHOS_CHANNEL_CANARY_POLICY
+        OhosChannels::CANARY_POLICY
     }
 
     fn extract_bridge_surface_in_range(
@@ -651,7 +652,7 @@ fn finalize_bridge_module(module: &Module, mut cand: RawClassCand) -> Option<Bri
         registered_names: names.into_iter().collect(),
         ctor: cand.ctor,
         methods: cand.methods,
-        host_context: Some(OHOS_BRIDGE_HOST_CONTEXT),
+        host_context: Some(OhosSymbols::BRIDGE_HOST_CONTEXT),
     })
 }
 
@@ -1372,7 +1373,7 @@ mod tests {
         let exp = &surface.module_exports[0];
         assert_eq!(exp.class_name, "PayBridgeModule");
         assert_eq!(exp.ctor, Some(ctor_tm));
-        assert_eq!(exp.host_context, Some(OHOS_BRIDGE_HOST_CONTEXT));
+        assert_eq!(exp.host_context, Some(OhosSymbols::BRIDGE_HOST_CONTEXT));
         assert_eq!(
             exp.registered_names,
             vec![
@@ -1523,7 +1524,7 @@ mod tests {
             }
         );
         assert!(surface.event_emits[1].from_host);
-        assert_eq!(model.canary_policy(), OHOS_CHANNEL_CANARY_POLICY);
+        assert_eq!(model.canary_policy(), OhosChannels::CANARY_POLICY);
     }
 
     #[test]

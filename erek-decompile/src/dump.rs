@@ -513,15 +513,15 @@ fn dump_expr_into(root: &Expr, out: &mut String) {
                     ctor,
                     name,
                     heritage,
-                    members,
-                    member_attrs: _,
+                    member_buffer,
+                    members: _,
                     sendable,
                 } => {
                     let _ = write!(out, "class(fn#{} {:?}", ctor.index(), name);
                     let tag = if *sendable { " /*sendable*/" } else { "" };
                     tasks.push(DumpTask::Owned(format!(
                         " members=c#{}){tag}",
-                        members.index()
+                        member_buffer.index()
                     )));
                     if let Some(h) = heritage {
                         tasks.push(DumpTask::Expr(h));
@@ -576,6 +576,12 @@ fn dump_expr_into(root: &Expr, out: &mut String) {
                     }
                 }
                 Expr::TaggedTemplate { tag, quasis, exprs } => {
+                    debug_assert!(
+                        Expr::has_valid_tagged_template_shape(quasis, exprs),
+                        "TaggedTemplate invariant violated: quasis.len() ({}) != exprs.len() + 1 ({})",
+                        quasis.len(),
+                        exprs.len() + 1
+                    );
                     tasks.push(DumpTask::Str("`"));
                     for (i, q) in quasis.iter().enumerate().rev() {
                         if let Some(arg) = exprs.get(i) {

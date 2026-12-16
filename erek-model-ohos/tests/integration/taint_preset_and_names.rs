@@ -16,11 +16,10 @@ use erek_model_ohos::taint::{
     kit_canonical_alias, normalize_sdk_specifier, sdk_factory_return_type,
 };
 use erek_model_ohos::{
-    OHOS_APP_STORAGE_CHANNEL, OHOS_HARNESS_FUNC, OHOS_LOCAL_STORAGE_CHANNEL, OHOS_PRESET_VERSION,
-    OHOS_SPECIFIER_POLICY, OHOS_WANT_GLOBAL, OhosBridgeHostNameRules, OhosChannelDomains,
-    OhosNameRules, OhosPlatformModel, apply_ohos_preset, attach_ohos_model,
-    ohos_bridge_host_platform_model, ohos_platform_model, ohos_preset, ohos_sinks, ohos_sources,
-    ohos_summaries,
+    OHOS_PRESET_VERSION, OHOS_SPECIFIER_POLICY, OhosBridgeHostNameRules, OhosChannelDomains,
+    OhosChannels, OhosNameRules, OhosPlatformModel, OhosSymbols, apply_ohos_preset,
+    attach_ohos_model, ohos_bridge_host_platform_model, ohos_platform_model, ohos_preset,
+    ohos_sinks, ohos_sources, ohos_summaries,
 };
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
 use erek_taint::names::{
@@ -118,12 +117,15 @@ fn ohos_preset_and_apply_ohos_preset_are_idempotent_and_wire_platform_model() {
     assert!(model.framework_summaries().is_empty());
     let all_sums = ohos_summaries();
     assert!(all_sums.len() >= 1_900);
-    for (name, arity, sum) in &all_sums {
+    for rule in &all_sums {
+        let name = rule.name.as_ref();
+        let arity = rule.arity;
+        let sum = &rule.summary;
         assert!(
             model.has_any_framework_summary(name),
             "missing has_any_framework_summary for {name}"
         );
-        let probe_argc = arity.unwrap_or(99);
+        let probe_argc = arity.to_option().unwrap_or(99);
         let resolved = model
             .lookup_framework_summary(name, probe_argc)
             .unwrap_or_else(|| panic!("missing lookup_framework_summary({name}, {probe_argc})"));
@@ -218,7 +220,10 @@ fn ohos_name_rules_normalize_kits_factories_context_and_telemetry() {
         Some("ViewPU")
     );
     assert!(!rules.jsbridge_registrars().is_empty());
-    assert_eq!(rules.global_source_wildcard_depth(OHOS_WANT_GLOBAL), 2);
+    assert_eq!(
+        rules.global_source_wildcard_depth(OhosSymbols::WANT_GLOBAL),
+        2
+    );
     assert!(rules.is_unshadowable_sdk_global("AppStorage"));
     assert!(rules.is_unshadowable_sdk_global("LocalStorage"));
     assert!(rules.is_unshadowable_sdk_global("Environment"));
@@ -443,8 +448,13 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
         let cid = ClassId::new(0);
         m.classes.push(ClassData::new(d_glob, n_glob));
 
-        let (decoy_fn, b_decoy, _) =
-            add_fn(&mut m, cid, OHOS_HARNESS_FUNC, FunctionKind::Function, 3);
+        let (decoy_fn, b_decoy, _) = add_fn(
+            &mut m,
+            cid,
+            OhosSymbols::HARNESS_FUNC,
+            FunctionKind::Function,
+            3,
+        );
         let s_src = m.sym.intern("USER_SECRET");
         let s_sink = m.sym.intern("sink");
         let secret = emit_val(
@@ -571,7 +581,7 @@ fn decoy_user_func_named_ohos_harness_is_never_suppressed_or_scrubbed() {
                     name: "USER_SECRET".to_owned(),
                 },
                 SourceSpec::GlobalLoad {
-                    name: OHOS_WANT_GLOBAL.to_owned(),
+                    name: OhosSymbols::WANT_GLOBAL.to_owned(),
                 },
             ],
             sinks: vec![SinkSpec::Call {
@@ -994,10 +1004,10 @@ fn bind_channels_shifts_app_and_local_storage_domains_and_reuses_lex_env() {
         .bind_channels(&mut reg)
         .expect("allocate shifted OHOS channel domains");
     let d_app = reg
-        .lookup(OHOS_APP_STORAGE_CHANNEL)
+        .lookup(OhosChannels::APP_STORAGE)
         .expect("app_storage registered");
     let d_local = reg
-        .lookup(OHOS_LOCAL_STORAGE_CHANNEL)
+        .lookup(OhosChannels::LOCAL_STORAGE)
         .expect("local_storage registered");
     assert_eq!(d_app, ChannelDomain::new(2).expect("domain 2"));
     assert_eq!(d_local, ChannelDomain::new(3).expect("domain 3"));
@@ -1224,13 +1234,13 @@ fn bind_channels_shifts_app_and_local_storage_domains_and_reuses_lex_env() {
     assert!(
         rmodel
             .channel_registry
-            .lookup(OHOS_APP_STORAGE_CHANNEL)
+            .lookup(OhosChannels::APP_STORAGE)
             .is_some()
     );
     assert!(
         rmodel
             .channel_registry
-            .lookup(OHOS_LOCAL_STORAGE_CHANNEL)
+            .lookup(OhosChannels::LOCAL_STORAGE)
             .is_some()
     );
 

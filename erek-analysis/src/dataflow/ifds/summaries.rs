@@ -8,6 +8,7 @@ use erek_ir::{FuncId, InstId, Module};
 use hashbrown::HashTable;
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
+use crate::execution::ExecutionError;
 
 use super::factored::{CompactU32Set, FactoredGraph, VId};
 use super::solver::DetHashMap;
@@ -161,7 +162,7 @@ impl CallSiteEntry {
         self.id_bindings.get(idx as usize).map(|&(_, vid)| vid)
     }
 
-    fn insert_id_vid(&mut self, d3_aid: u32, call_vid: VId) {
+    fn try_insert_id_vid(&mut self, d3_aid: u32, call_vid: VId) -> Result<(), ExecutionError> {
         let hash = hash_u32_id(d3_aid);
         let bindings = &self.id_bindings;
         if self
@@ -169,13 +170,23 @@ impl CallSiteEntry {
             .find(hash, |&bi| bindings[bi as usize].0 == d3_aid)
             .is_some()
         {
-            return;
+            return Ok(());
         }
-        let idx = self.id_bindings.len() as u32;
+        let idx = u32::try_from(self.id_bindings.len())
+            .ok()
+            .filter(|&i| i < u32::MAX)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "CallSiteEntry id_bindings overflow ({})",
+                    self.id_bindings.len()
+                ),
+            })?;
         self.id_bindings.push((d3_aid, call_vid));
         let bindings = &self.id_bindings;
         self.id_table
             .insert_unique(hash, idx, |&bi| hash_u32_id(bindings[bi as usize].0));
+        Ok(())
     }
 
     #[inline]
@@ -196,22 +207,31 @@ impl CallSiteEntry {
         self.non_id_bindings.get(idx as usize).map(|(_, s)| s)
     }
 
-    fn non_id_mut(&mut self, d3_aid: u32) -> &mut CompactU32Set {
+    fn try_non_id_mut(&mut self, d3_aid: u32) -> Result<&mut CompactU32Set, ExecutionError> {
         let hash = hash_u32_id(d3_aid);
         let bindings = &self.non_id_bindings;
         if let Some(&idx) = self
             .non_id_table
             .find(hash, |&bi| bindings[bi as usize].0 == d3_aid)
         {
-            return &mut self.non_id_bindings[idx as usize].1;
+            return Ok(&mut self.non_id_bindings[idx as usize].1);
         }
-        let idx = self.non_id_bindings.len() as u32;
+        let idx = u32::try_from(self.non_id_bindings.len())
+            .ok()
+            .filter(|&i| i < u32::MAX)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "CallSiteEntry non_id_bindings overflow ({})",
+                    self.non_id_bindings.len()
+                ),
+            })?;
         self.non_id_bindings
             .push((d3_aid, CompactU32Set::default()));
         let bindings = &self.non_id_bindings;
         self.non_id_table
             .insert_unique(hash, idx, |&bi| hash_u32_id(bindings[bi as usize].0));
-        &mut self.non_id_bindings[idx as usize].1
+        Ok(&mut self.non_id_bindings[idx as usize].1)
     }
 }
 
@@ -365,15 +385,21 @@ impl SummaryTable {
             .is_some_and(|cv| fg.anchors_of(cv).contains(ZERO_ANCHOR_ID))
     }
 
-    fn alloc_exit_vid(
+    fn try_alloc_exit_vid(
         &mut self,
         func: FuncId,
         rep_exit: InstId,
         cache_exit: InstId,
         d_exit: u32,
         is_ret_exit: bool,
-    ) -> ExitVId {
-        let id = self.exits.len() as u32;
+    ) -> Result<ExitVId, ExecutionError> {
+        let id = u32::try_from(self.exits.len())
+            .ok()
+            .filter(|&id| id < DEAD_EXIT_RAW)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("SummaryTable ExitVId arena overflow ({})", self.exits.len()),
+            })?;
         self.exits.push(ExitNode {
             func,
             rep_exit,
@@ -387,7 +413,7 @@ impl SummaryTable {
         if let Some(list) = self.func_exits.get_mut(func.index()) {
             list.push(ev);
         }
-        ev
+        Ok(ev)
     }
 
     /// Canonicalize `(func, exit_inst, is_ret_exit, is_uncaught_call, d_exit)` to a
@@ -397,7 +423,7 @@ impl SummaryTable {
         clippy::too_many_arguments,
         reason = "canonicalizes exit kind, return-invariance, and caller-relevance in one lookup"
     )]
-    pub(super) fn resolve_exit_vid<P: IfdsProblem>(
+    pub(super) fn try_resolve_exit_vid<P: IfdsProblem>(
         &mut self,
         module: &Module,
         problem: &P,
@@ -408,7 +434,7 @@ impl SummaryTable {
         is_ret_exit: bool,
         is_uncaught_call: bool,
         d_exit: u32,
-    ) -> Option<ExitVId> {
+    ) -> Result<Option<ExitVId>, ExecutionError> {
         if is_uncaught_call {
             let canon = if self.coalesce_unc {
                 CanonExit::CoalescedUncaughtCall
@@ -421,7 +447,7 @@ impl SummaryTable {
                 d_exit,
             };
             if let Some(&raw) = self.exit_lookup.get(&key) {
-                return (raw != DEAD_EXIT_RAW).then_some(ExitVId(raw));
+                return Ok((raw != DEAD_EXIT_RAW).then_some(ExitVId(raw)));
             }
             let live = d_exit == self.zero_fact_id
                 || problem.can_exit_fact_affect_any_caller(
@@ -433,16 +459,16 @@ impl SummaryTable {
                 );
             if !live {
                 self.exit_lookup.insert(key, DEAD_EXIT_RAW);
-                return None;
+                return Ok(None);
             }
             let cache_exit = if self.coalesce_unc {
                 CACHE_EXIT_COALESCED_UNC
             } else {
                 exit_inst
             };
-            let ev = self.alloc_exit_vid(func, exit_inst, cache_exit, d_exit, false);
+            let ev = self.try_alloc_exit_vid(func, exit_inst, cache_exit, d_exit, false)?;
             self.exit_lookup.insert(key, ev.0);
-            return Some(ev);
+            return Ok(Some(ev));
         }
 
         let exact_key = ExitKey {
@@ -451,7 +477,7 @@ impl SummaryTable {
             d_exit,
         };
         if let Some(&raw) = self.exit_lookup.get(&exact_key) {
-            return (raw != DEAD_EXIT_RAW).then_some(ExitVId(raw));
+            return Ok((raw != DEAD_EXIT_RAW).then_some(ExitVId(raw)));
         }
 
         let live = d_exit == self.zero_fact_id
@@ -464,7 +490,7 @@ impl SummaryTable {
             );
         if !live {
             self.exit_lookup.insert(exact_key, DEAD_EXIT_RAW);
-            return None;
+            return Ok(None);
         }
 
         if is_ret_exit
@@ -484,17 +510,18 @@ impl SummaryTable {
             };
             if let Some(&raw) = self.exit_lookup.get(&coal_key) {
                 self.exit_lookup.insert(exact_key, raw);
-                return (raw != DEAD_EXIT_RAW).then_some(ExitVId(raw));
+                return Ok((raw != DEAD_EXIT_RAW).then_some(ExitVId(raw)));
             }
-            let ev = self.alloc_exit_vid(func, exit_inst, CACHE_EXIT_COALESCED_RET, d_exit, true);
+            let ev =
+                self.try_alloc_exit_vid(func, exit_inst, CACHE_EXIT_COALESCED_RET, d_exit, true)?;
             self.exit_lookup.insert(coal_key, ev.0);
             self.exit_lookup.insert(exact_key, ev.0);
-            return Some(ev);
+            return Ok(Some(ev));
         }
 
-        let ev = self.alloc_exit_vid(func, exit_inst, exit_inst, d_exit, is_ret_exit);
+        let ev = self.try_alloc_exit_vid(func, exit_inst, exit_inst, d_exit, is_ret_exit)?;
         self.exit_lookup.insert(exact_key, ev.0);
-        Some(ev)
+        Ok(Some(ev))
     }
 
     /// Bulk-insert `src \ (e_settled ∪ e_delta)` into `e_delta[ev]`, returning `true`
@@ -661,18 +688,28 @@ impl SummaryTable {
         }
     }
 
-    pub(super) fn intern_call_site(
+    pub(super) fn try_intern_call_site(
         &mut self,
         call_site: InstId,
         callee: FuncId,
         caller_func: Option<FuncId>,
         may_throw_uncaught: bool,
         skip_all_non_ret: bool,
-    ) -> CallSiteId {
+    ) -> Result<CallSiteId, ExecutionError> {
         if let Some(&sid) = self.site_lookup.get(&(call_site, callee)) {
-            return sid;
+            return Ok(sid);
         }
-        let sid = CallSiteId(self.sites.len() as u32);
+        let raw_sid = u32::try_from(self.sites.len())
+            .ok()
+            .filter(|&id| id < u32::MAX)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "SummaryTable CallSiteId arena overflow ({})",
+                    self.sites.len()
+                ),
+            })?;
+        let sid = CallSiteId(raw_sid);
         self.sites.push(CallSiteEntry::new(
             call_site,
             callee,
@@ -684,9 +721,29 @@ impl SummaryTable {
         if let Some(list) = self.callee_sites.get_mut(callee.index()) {
             list.push(sid);
         }
-        sid
+        Ok(sid)
     }
 
+    #[cfg(test)]
+    pub(super) fn intern_call_site(
+        &mut self,
+        call_site: InstId,
+        callee: FuncId,
+        caller_func: Option<FuncId>,
+        may_throw_uncaught: bool,
+        skip_all_non_ret: bool,
+    ) -> CallSiteId {
+        self.try_intern_call_site(
+            call_site,
+            callee,
+            caller_func,
+            may_throw_uncaught,
+            skip_all_non_ret,
+        )
+        .unwrap()
+    }
+
+    #[cfg(test)]
     pub(super) fn register_call_d3(
         &mut self,
         sid: CallSiteId,
@@ -696,6 +753,19 @@ impl SummaryTable {
         sub_ret: bool,
         sub_non_ret: bool,
     ) {
+        self.try_register_call_d3(sid, d3_aid, call_vid, is_identity, sub_ret, sub_non_ret)
+            .unwrap();
+    }
+
+    pub(super) fn try_register_call_d3(
+        &mut self,
+        sid: CallSiteId,
+        d3_aid: u32,
+        call_vid: VId,
+        is_identity: bool,
+        sub_ret: bool,
+        sub_non_ret: bool,
+    ) -> Result<(), ExecutionError> {
         let callee = self.sites[sid.index()].callee;
         if d3_aid == ZERO_ANCHOR_ID
             && let Some(slot) = self.has_zero_balanced_entry.get_mut(callee.index())
@@ -706,7 +776,7 @@ impl SummaryTable {
         let newly_added = site.d3_set.insert(d3_aid);
         if is_identity {
             site.id_present.insert(d3_aid);
-            site.insert_id_vid(d3_aid, call_vid);
+            site.try_insert_id_vid(d3_aid, call_vid)?;
             if sub_ret {
                 site.id_sub_ret.insert(d3_aid);
             }
@@ -714,11 +784,12 @@ impl SummaryTable {
                 site.id_sub_non_ret.insert(d3_aid);
             }
         } else {
-            site.non_id_mut(d3_aid).insert(call_vid.0);
+            site.try_non_id_mut(d3_aid)?.insert(call_vid.0);
         }
         if newly_added && let Some(by_anchor) = self.sites_by_anchor.get_mut(callee.index()) {
             by_anchor.entry(d3_aid).or_default().insert(sid.0);
         }
+        Ok(())
     }
 
     #[inline]

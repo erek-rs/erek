@@ -8,7 +8,7 @@ use crate::rnoh_common::{
 };
 use erek_hbc::{FunctionId, FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg as HbcReg};
 use erek_ir::verify::verify_module;
-use erek_model_ohos::OHOS_WANT_GLOBAL;
+use erek_model_ohos::OhosSymbols;
 
 /// `RNOH001`: RN `.hbc` (`v99`) `Linking.getInitialURL()` ->
 /// `TurboModuleRegistry.getEnforcing("BridgeLauncher").openWant(url)` ->
@@ -162,7 +162,7 @@ fn rnoh002_arkts_pasteboard_and_want_to_rn_sync_and_promise_then_sinks() {
 .function any getDeviceToken(any a0, any a1, any a2) <static> {{
 	asyncfunctionenter
 	sta v0
-	tryldglobalbyname 0x0, "{OHOS_WANT_GLOBAL}"
+	tryldglobalbyname 0x0, "{want_global}"
 	asyncfunctionresolve v0
 	return
 }}
@@ -178,7 +178,8 @@ fn rnoh002_arkts_pasteboard_and_want_to_rn_sync_and_promise_then_sinks() {
 # ====================
 # STRING
 
-"#
+"#,
+        want_global = OhosSymbols::WANT_GLOBAL
     );
     let abc_bytes = assemble_abc(&pa, &["getDeviceToken"]);
     assert_rnoh002_cross_bridge(&abc_bytes);

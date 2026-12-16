@@ -1,6 +1,8 @@
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::FactId;
-use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{
+    PtaConfig, PtaParts, Rung2AliasOracle, analyze_with_links_and_roots,
+};
 use erek_ir::function::{Block, FunctionData, Inst, Value};
 use erek_ir::module::{
     ClassData, ClassRole, EsModule, ExportDecl, FuncRole, FunctionKind, Modifiers, ModuleRecord,
@@ -832,9 +834,12 @@ fn ordinal73_lex_scope_idx_cones_and_dyn_key_precision() {
 
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
     let reg = SummaryRegistry::with_builtins();
     let cfg = TaintConfig {
@@ -1481,12 +1486,15 @@ fn lazy_foreach_create_and_pop_end_to_end_without_escaping_view_or_datasource() 
         harness_func: Some(harness_fid),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(aug, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(aug, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(aug, tables, stats));
     let mut reg = SummaryRegistry::with_builtins();
-    for (name, arity, s) in cfg.platform_model.as_ref().unwrap().framework_summaries() {
-        reg.register(name, arity, s);
+    for rule in cfg.platform_model.as_ref().unwrap().framework_summaries() {
+        reg.register_framework_rule(rule);
     }
     let prob = TaintProblem::new_with_indexed_and_reactive(
         aug,
@@ -1814,8 +1822,11 @@ fn context_animate_to_spawns_cb_and_onfinish_without_leaking_local_lex_env() {
         reactive_model: Some(std::sync::Arc::clone(&rm)),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
     let mut reg = SummaryRegistry::with_builtins();
     reg.register("Context.animateTo", Some(2), anim_summary);
@@ -2122,9 +2133,12 @@ fn dyn_key_per_site_prop_writes_super_init_and_4hop_params() {
 
         let links = ModuleLinkTable::build(&m);
         let base_cg = CallGraph::build_with_links(&m, &links);
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-                .into_parts();
+        let PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+            .into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
         let reg = SummaryRegistry::with_builtins();
         let cfg = TaintConfig::default();
@@ -2534,9 +2548,12 @@ fn owner_local_env_call_scope_traces_async_callee_sealed_put_lex_var() {
 
         let links = ModuleLinkTable::build(&m);
         let base_cg = CallGraph::build_with_links(&m, &links);
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-                .into_parts();
+        let PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+            .into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
         let reg = SummaryRegistry::with_builtins();
         let prob = TaintProblem::new_with_links(&m, links, &cg, oracle, &reg, &cfg);

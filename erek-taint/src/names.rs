@@ -3547,7 +3547,7 @@ fn resolve_require_module_record(
     let Some(cid) = const_id else {
         return (None, None);
     };
-    let find_metro = |mid: u32| -> (Option<Sym>, Option<ClassId>) {
+    let find_bundled_module = |mid: u32| -> (Option<Sym>, Option<ClassId>) {
         let rec = module.module_records.iter().find(|r| {
             matches!(
                 &r.kind,
@@ -3571,13 +3571,15 @@ fn resolve_require_module_record(
             });
             (Some(sym), owner)
         }
-        Some(ConstView::Int32(n)) => find_metro(n),
-        Some(ConstView::Int64(n)) if n >= 0 && n <= i64::from(u32::MAX) => find_metro(n as u32),
-        Some(ConstView::UInt64(n)) if n <= u64::from(u32::MAX) => find_metro(n as u32),
+        Some(ConstView::Int32(n)) => find_bundled_module(n),
+        Some(ConstView::Int64(n)) if n >= 0 && n <= i64::from(u32::MAX) => {
+            find_bundled_module(n as u32)
+        }
+        Some(ConstView::UInt64(n)) if n <= u64::from(u32::MAX) => find_bundled_module(n as u32),
         Some(ConstView::Float32(bits)) => {
             let f = f64::from(f32::from_bits(bits));
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
-                find_metro(f as u32)
+                find_bundled_module(f as u32)
             } else {
                 (None, None)
             }
@@ -3585,7 +3587,7 @@ fn resolve_require_module_record(
         Some(ConstView::Number(bits)) => {
             let f = f64::from_bits(bits);
             if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
-                find_metro(f as u32)
+                find_bundled_module(f as u32)
             } else {
                 (None, None)
             }

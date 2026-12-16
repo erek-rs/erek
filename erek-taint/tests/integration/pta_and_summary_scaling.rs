@@ -13,6 +13,7 @@ use erek_ir::{
     BlockId, CallKind, ClassId, DefineClassData, FuncId, FunctionKind, InstId, LitMethodKind,
     MemberAttrs, Module, ModuleVarKind, Op, ValueId,
 };
+use erek_taint::reactive::{ChannelValueOperand, ChannelValueWrite, ScopedPropKey};
 use erek_taint::{
     Fact, PreparedModule, SinkSpec, SourceSpec, TaintBase, TaintConfig, UNCAUGHT_EXCEPTION_VALUE,
     run_taint_prepared_full,
@@ -552,25 +553,40 @@ fn dynamic_add_provided_var_does_not_collapse_static_provide_consume_aliases() {
                 .extend([sp_w_val, pub_w, sec_w, dyn_w]);
             idx.wrapper_init_args.insert(sp_w_iid, sp_init_v);
             idx.bookkeeping_noop_calls.insert(sp_add_iid);
-            idx.channel_write_calls
-                .insert(dp_add_iid, vec![(ctx_any, dp_clean_v)]);
+            idx.channel_write_calls.insert(
+                dp_add_iid,
+                vec![ChannelValueOperand::new(ctx_any, dp_clean_v)],
+            );
             idx.channel_value_operands
-                .push((ctx_any, dp_add_iid, dp_clean_v));
-            idx.channel_write_calls
-                .insert(sp_add_iid, vec![(ctx_sec, sp_init_v)]);
+                .push(ChannelValueWrite::new(ctx_any, dp_add_iid, dp_clean_v));
+            idx.channel_write_calls.insert(
+                sp_add_iid,
+                vec![ChannelValueOperand::new(ctx_sec, sp_init_v)],
+            );
             idx.channel_value_operands
-                .push((ctx_sec, sp_add_iid, sp_init_v));
-            idx.channel_value_operands
-                .push((ctx_sec, sp_store_iid, sp_taint_v));
+                .push(ChannelValueWrite::new(ctx_sec, sp_add_iid, sp_init_v));
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                ctx_sec,
+                sp_store_iid,
+                sp_taint_v,
+            ));
             for prop in [data_sym, backing_data_sym] {
-                idx.writable_channel_props
-                    .insert((cid, Some(sp_cls_iid), prop), vec![ctx_sec]);
-                idx.readable_channel_props
-                    .insert((cid, Some(pub_cls_iid), prop), vec![ctx_pub]);
-                idx.readable_channel_props
-                    .insert((cid, Some(sec_cls_iid), prop), vec![ctx_sec]);
-                idx.readable_channel_props
-                    .insert((cid, Some(dyn_cls_iid), prop), vec![ctx_any]);
+                idx.writable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(sp_cls_iid), prop),
+                    vec![ctx_sec],
+                );
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(pub_cls_iid), prop),
+                    vec![ctx_pub],
+                );
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(sec_cls_iid), prop),
+                    vec![ctx_sec],
+                );
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(dyn_cls_iid), prop),
+                    vec![ctx_any],
+                );
             }
             idx.channel_global_readers.push((ctx_pub, pub_ren));
             idx.channel_global_readers.push((ctx_sec, sec_ren));
@@ -843,10 +859,12 @@ fn harness_binary_dispatch_tree_prunes_unrelated_subtrees_and_dead_main_exports(
             );
         })
         .with_taint(move |_ctx, idx| {
-            idx.channel_write_calls
-                .insert(p0_add_iid, vec![(ctx_theme, p0_taint_v)]);
+            idx.channel_write_calls.insert(
+                p0_add_iid,
+                vec![ChannelValueOperand::new(ctx_theme, p0_taint_v)],
+            );
             idx.channel_value_operands
-                .push((ctx_theme, p0_add_iid, p0_taint_v));
+                .push(ChannelValueWrite::new(ctx_theme, p0_add_iid, p0_taint_v));
             idx.channel_read_calls.insert(p1_cons_iid, ctx_theme);
             idx.channel_global_readers.push((ctx_theme, p1_reren_fid));
         })

@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use erek_analysis::callgraph::reactive::{AttachedClassAccessor, peel_callable_func};
+use erek_analysis::callgraph::reactive::{
+    AttachedClassAccessor, ViewLifecycleEntry, peel_callable_func,
+};
 use erek_analysis::dataflow::{FieldKey, classify_dyn_prop_key, peel_movs};
 use erek_ir::op::ClassMemberValue;
 use erek_ir::query::{
@@ -36,7 +38,7 @@ pub(super) struct CollectedAccessors {
     pub(super) opaque_inst_member_classes: HashSet<InstId>,
     pub(super) view_related_funcs: HashSet<FuncId>,
     pub(super) view_inst_func_owners: HashMap<FuncId, Vec<InstId>>,
-    pub(super) view_lifecycle_methods: HashMap<InstId, Vec<(Sym, FuncId, bool)>>,
+    pub(super) view_lifecycle_methods: HashMap<InstId, Vec<ViewLifecycleEntry>>,
 }
 
 pub(super) fn collect_prototypes_and_accessors(
@@ -89,7 +91,7 @@ pub(super) fn collect_prototypes_and_accessors(
     let mut opaque_inst_member_classes: HashSet<InstId> = HashSet::new();
     let mut view_related_funcs: HashSet<FuncId> = HashSet::new();
     let mut view_inst_func_owners: HashMap<FuncId, Vec<InstId>> = HashMap::new();
-    let mut view_lifecycle_methods: HashMap<InstId, Vec<(Sym, FuncId, bool)>> = HashMap::new();
+    let mut view_lifecycle_methods: HashMap<InstId, Vec<ViewLifecycleEntry>> = HashMap::new();
     let record_view_owner =
         |map: &mut HashMap<FuncId, Vec<InstId>>, fn_id: FuncId, cls_site: InstId| {
             let list = map.entry(fn_id).or_default();
@@ -97,7 +99,7 @@ pub(super) fn collect_prototypes_and_accessors(
                 list.push(cls_site);
             }
         };
-    let record_view_lifecycle = |map: &mut HashMap<InstId, Vec<(Sym, FuncId, bool)>>,
+    let record_view_lifecycle = |map: &mut HashMap<InstId, Vec<ViewLifecycleEntry>>,
                                  cls_site: InstId,
                                  sym: Sym,
                                  mfid: FuncId| {
@@ -107,8 +109,12 @@ pub(super) fn collect_prototypes_and_accessors(
             .and_then(classify_view_lifecycle_method_name)
         {
             let list = map.entry(cls_site).or_default();
-            if !list.iter().any(|&(s, f, _)| s == sym && f == mfid) {
-                list.push((sym, mfid, takes_params));
+            if !list.iter().any(|e| e.prop == sym && e.func == mfid) {
+                list.push(ViewLifecycleEntry {
+                    prop: sym,
+                    func: mfid,
+                    takes_params_obj: takes_params,
+                });
             }
         }
     };
@@ -157,7 +163,7 @@ pub(super) fn collect_prototypes_and_accessors(
                             && is_view_cls
                             && let Some(list) = view_lifecycle_methods.get_mut(&cls_site)
                         {
-                            list.retain(|&(s, _, _)| s != name_sym);
+                            list.retain(|e| e.prop != name_sym);
                         }
                     }
                     FunctionKind::Setter => {
@@ -166,7 +172,7 @@ pub(super) fn collect_prototypes_and_accessors(
                             && is_view_cls
                             && let Some(list) = view_lifecycle_methods.get_mut(&cls_site)
                         {
-                            list.retain(|&(s, _, _)| s != name_sym);
+                            list.retain(|e| e.prop != name_sym);
                         }
                     }
                     _ => {
@@ -176,7 +182,7 @@ pub(super) fn collect_prototypes_and_accessors(
                             own_non_bridge_inst_members.insert((cls_site, name_sym));
                             if is_view_cls {
                                 if let Some(list) = view_lifecycle_methods.get_mut(&cls_site) {
-                                    list.retain(|&(s, _, _)| s != name_sym);
+                                    list.retain(|e| e.prop != name_sym);
                                 }
                                 record_view_lifecycle(
                                     &mut view_lifecycle_methods,
@@ -199,7 +205,7 @@ pub(super) fn collect_prototypes_and_accessors(
                             && is_view_cls
                             && let Some(list) = view_lifecycle_methods.get_mut(&cls_site)
                         {
-                            list.retain(|&(s, _, _)| s != name_sym);
+                            list.retain(|e| e.prop != name_sym);
                         }
                     }
                     if !m.is_static {
@@ -425,7 +431,10 @@ mod tests {
     use std::sync::Arc;
 
     use erek_analysis::callgraph::CallGraph;
-    use erek_analysis::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze_with_links_and_roots};
+    use erek_analysis::dataflow::const_strings::AccessorPair;
+    use erek_analysis::dataflow::pta::{
+        PtaConfig, PtaParts, Rung2AliasOracle, analyze_with_links_and_roots,
+    };
     use erek_analysis::module_link::ModuleLinkTable;
     use erek_ir::consts::{Const, LitMethodKind};
     use erek_ir::function::{Block, FunctionData, Inst, Value};
@@ -436,7 +445,7 @@ mod tests {
     use erek_ir::{ValueDef, verify_module};
 
     use crate::ohmurl::OHOS_SPECIFIER_POLICY;
-    use crate::reactive::{OHOS_CHANNEL_CANARY_POLICY, build_ohos_reactive_index};
+    use crate::reactive::{OhosChannels, build_ohos_reactive_index};
 
     use super::*;
 
@@ -875,13 +884,13 @@ mod tests {
         // while still firing the unshadowed inherited getter on `sub.unshadowedProp`.
         let pta_cfg = PtaConfig {
             reactive_model: Some(Arc::new(reactive)),
-            canary_policy: OHOS_CHANNEL_CANARY_POLICY,
+            canary_policy: OhosChannels::CANARY_POLICY,
             ..PtaConfig::default()
         };
         let base_cg =
             CallGraph::build_with_reactive(&m, &links, pta_cfg.reactive_model.as_ref().unwrap());
         let pta = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None);
-        let (_, tables, stats) = pta.into_parts();
+        let PtaParts { tables, stats, .. } = pta.into_parts();
         assert!(!stats.capped);
         let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -1215,7 +1224,10 @@ mod tests {
         assert!(reactive.bridge_for(base_cls_site, s_method_prop).is_some());
         assert_eq!(
             reactive.non_bridge_accessor_on(base_cls_site, false, s_null),
-            Some((Some(f_null_get), None))
+            Some(AccessorPair {
+                getter: Some(f_null_get),
+                setter: None,
+            })
         );
 
         // `SubView` must expose zero stale `AttachedClassAccessor`s or `ReactiveAccessorBridge`s
@@ -1246,13 +1258,13 @@ mod tests {
         // Rung-2 PTA confirms `sub["null"]` does not invoke `BaseView`'s shadowed `"null"` getter.
         let pta_cfg = PtaConfig {
             reactive_model: Some(Arc::new(reactive)),
-            canary_policy: OHOS_CHANNEL_CANARY_POLICY,
+            canary_policy: OhosChannels::CANARY_POLICY,
             ..PtaConfig::default()
         };
         let base_cg =
             CallGraph::build_with_reactive(&m, &links, pta_cfg.reactive_model.as_ref().unwrap());
         let pta = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None);
-        let (_, tables, stats) = pta.into_parts();
+        let PtaParts { tables, stats, .. } = pta.into_parts();
         assert!(!stats.capped);
         let oracle = Rung2AliasOracle::new(&m, tables, stats);
         assert!(

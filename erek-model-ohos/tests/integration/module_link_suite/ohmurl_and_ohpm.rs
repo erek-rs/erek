@@ -637,7 +637,7 @@ fn lossy_export_syms_extend_appended_and_decoy_harness_check() {
     let (f_extra, b_extra, _) = push_fn_with_params(
         &mut m,
         ClassId::new(1),
-        erek_model_ohos::OHOS_HARNESS_FUNC,
+        erek_model_ohos::OhosSymbols::HARNESS_FUNC,
         FunctionKind::Function,
         3,
     );

@@ -16,8 +16,8 @@ use erek_hbc::{FunctionSpec, HbcBuilder, HbcFile, disassemble_hbc};
 use erek_hbc_ir::lift::lift_hbc;
 use erek_ir::{FuncId, verify_module};
 use erek_model_rn::{
-    RN_CHANNEL_CANARY_POLICY, RN_HARNESS_FUNC, RN_SPECIFIER_POLICY, RN_SPLIT_POLICY,
-    build_rn_reactive_index, recover_metro_modules, rn_preset, synthesize_rn_harness,
+    RN_SPECIFIER_POLICY, RN_SPLIT_POLICY, RnChannels, RnSymbols, build_rn_reactive_index,
+    recover_metro_modules, rn_preset, synthesize_rn_harness,
 };
 use erek_opt::optimize_module;
 use erek_pkg::{BytecodeKind, ContainerKind, pkg_modules};
@@ -512,7 +512,7 @@ fn apk_ipa_and_rnoh_hap_full_pipeline_across_v84_v89_v96() {
 
         let pta_cfg = PtaConfig {
             reactive_model: Some(Arc::clone(&reactive)),
-            canary_policy: RN_CHANNEL_CANARY_POLICY,
+            canary_policy: RnChannels::CANARY_POLICY,
             ..PtaConfig::default()
         };
         let pta_out = pta::analyze_with_links_and_roots(&ir_mod, &links, &base_cg, &pta_cfg, None);
@@ -525,7 +525,7 @@ fn apk_ipa_and_rnoh_hap_full_pipeline_across_v84_v89_v96() {
             ir_mod
                 .sym
                 .resolve(ir_mod.func(harness_fid).expect("harness").name),
-            Some(RN_HARNESS_FUNC)
+            Some(RnSymbols::HARNESS_FUNC)
         );
         assert!(verify_module(&ir_mod).is_ok());
 

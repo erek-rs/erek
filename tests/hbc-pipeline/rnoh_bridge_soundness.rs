@@ -14,7 +14,7 @@ use erek_hbc::{
     Reg as HbcReg, SldValue, call_this_reg_for,
 };
 use erek_ir::verify_module;
-use erek_model_rn::RN_BRIDGE_PAYLOAD_GLOBAL;
+use erek_model_rn::RnSymbols;
 use erek_taint::driver::SourceSpec;
 
 fn synth_h1_abc(emit_device_event: bool) -> Vec<u8> {
@@ -264,7 +264,7 @@ fn h1_four_domain_channel_isolation_and_emit_device_event_positive() {
 
     let mut cfg = rnoh_preset();
     cfg.sources.retain(
-        |s| !matches!(s, SourceSpec::GlobalLoad { name } if name == RN_BRIDGE_PAYLOAD_GLOBAL),
+        |s| !matches!(s, SourceSpec::GlobalLoad { name } if name == RnSymbols::BRIDGE_PAYLOAD_GLOBAL),
     );
 
     let (abc_neg, hbc_neg, _) = build_and_lift_rnoh_hap(&synth_h1_abc(false), &hbc_bytes);
@@ -461,7 +461,7 @@ fn h2_call_rn_function_rct_device_event_emitter_emit_flows_to_listener() {
 
     let mut cfg = rnoh_preset();
     cfg.sources.retain(
-        |s| !matches!(s, SourceSpec::GlobalLoad { name } if name == RN_BRIDGE_PAYLOAD_GLOBAL),
+        |s| !matches!(s, SourceSpec::GlobalLoad { name } if name == RnSymbols::BRIDGE_PAYLOAD_GLOBAL),
     );
     let (abc_ir, hbc_ir, _) = build_and_lift_rnoh_hap(&abc_bytes, &hbc_bytes);
     let (linked, taint_report, link_report) = run_rnoh_taint(abc_ir, hbc_ir, &cfg);
@@ -1019,7 +1019,7 @@ fn m4_and_m5_metro_numeric_id_lexical_carrier_and_try_catch_bridge() {
 
     let mut cfg = rnoh_preset();
     cfg.sources.retain(
-        |s| !matches!(s, SourceSpec::GlobalLoad { name } if name == RN_BRIDGE_PAYLOAD_GLOBAL),
+        |s| !matches!(s, SourceSpec::GlobalLoad { name } if name == RnSymbols::BRIDGE_PAYLOAD_GLOBAL),
     );
     let (abc_ir, hbc_ir, _) = build_and_lift_rnoh_hap(&abc_bytes, &hbc_bytes);
     let (linked, taint_report, link_report) = run_rnoh_taint(abc_ir, hbc_ir, &cfg);

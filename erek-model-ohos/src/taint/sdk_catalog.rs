@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use erek_analysis::dataflow::heap::{DEFAULT_MAX_FIELD_CHAIN, FieldChain, FieldKey};
-use erek_taint::summary::{Endpoint, Summary};
+use erek_taint::summary::{ArityMatch, Endpoint, Summary, SummaryRule};
 
 use super::names::canonicalize_kit_callee;
 use crate::generated::sdk_tables::{
@@ -506,13 +506,17 @@ impl OhosSummaryCatalog {
         is_interop_transfer_wildcard(name)
     }
 
-    pub(super) fn all_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
+    pub(super) fn all_summaries(&self) -> Vec<SummaryRule> {
         let mut out = Vec::with_capacity(self.ordered_keys.len());
         for &(name, arity) in &self.ordered_keys {
             if let Some(entries) = self.by_name.get(name)
                 && let Some((_, sum)) = entries.iter().find(|(a, _)| *a == arity)
             {
-                out.push((name, arity, sum.clone()));
+                out.push(SummaryRule::new(
+                    name,
+                    ArityMatch::from_option(arity),
+                    sum.clone(),
+                ));
             }
         }
         out

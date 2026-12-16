@@ -690,8 +690,11 @@ fn lazy_foreach_create_preserves_view_and_datasource_sealing_wires_generators_an
             harness_func: Some(harness_fid),
             ..PtaConfig::default()
         };
-        let (pta_cg, tables, stats) =
-            analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
+        let PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
         assert!(!stats.capped);
         let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 

@@ -484,7 +484,7 @@ fn ohos_sdk_lifecycle_base_classes_super_ctor_and_super_method_do_not_escape_or_
         harness_func: Some(hfunc),
         ..PtaConfig::default()
     };
-    let (_cg, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 
@@ -580,7 +580,7 @@ fn shadowed_global_ui_ability_remains_conservative() {
     emit_void(&mut m, mb, Op::Return { value: None });
 
     let out = run(&m);
-    let (_cg, tables, stats) = out.into_parts();
+    let PtaParts { tables, stats, .. } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     assert!(oracle.query(inst, call_new).has_unknown);
 }

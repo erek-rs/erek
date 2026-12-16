@@ -17,8 +17,8 @@ use crate::names::{
     resolve_namespace_classes_cached, resolve_static_field_sym,
 };
 use crate::reactive::{
-    ChannelDomain, LAZY_BRIDGE_VAL_TAG, channel_domain_of_sym, is_context_sym, is_scoped_param_sym,
-    matches_channel_sym,
+    ChannelDomain, LAZY_BRIDGE_VAL_TAG, ScopedPropKey, channel_domain_of_sym, is_context_sym,
+    is_scoped_param_sym, matches_channel_sym,
 };
 
 use super::indexes::is_global_object;
@@ -563,7 +563,7 @@ impl<'m> TaintProblem<'m> {
                             if let Some(syms) = self
                                 .reactive
                                 .readable_channel_props
-                                .get(&(func_cid, func_csite, *name))
+                                .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                             {
                                 for &s in syms {
                                     reactive_channel_insts.push((iid, s));
@@ -682,7 +682,7 @@ impl<'m> TaintProblem<'m> {
                                     && let Some(syms) = self
                                         .reactive
                                         .readable_channel_props
-                                        .get(&(func_cid, func_csite, *name))
+                                        .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                                 {
                                     for &s in syms {
                                         reactive_channel_insts.push((iid, s));
@@ -1564,7 +1564,7 @@ impl<'m> TaintProblem<'m> {
                     if let Some(syms) = self
                         .reactive
                         .readable_channel_props
-                        .get(&(func_cid, func_csite, *name))
+                        .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                         && !self.is_immutable_builtin_numeric_load(inst)
                         && syms.iter().any(|&s| self.channel_fact_matches(s, tf))
                     {
@@ -2188,7 +2188,7 @@ impl<'m> TaintProblem<'m> {
                 if self
                     .reactive
                     .readable_channel_props
-                    .get(&(func_cid, func_csite, *name))
+                    .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                     .is_some_and(|syms| syms.iter().any(|&s| self.channel_fact_matches(s, tf)))
                 {
                     return true;
@@ -2198,7 +2198,9 @@ impl<'m> TaintProblem<'m> {
         if (reactive_mask & REACTIVE_CHANNEL_WRITE) != 0
             && let Some(writes) = self.reactive.channel_write_calls.get(&call)
         {
-            for &(csym, val_v) in writes {
+            for op in writes {
+                let csym = op.channel_sym;
+                let val_v = op.value;
                 if self.operand_matches_fact(val_v, tf, call) {
                     return true;
                 }

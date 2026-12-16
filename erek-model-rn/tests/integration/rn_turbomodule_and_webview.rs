@@ -7,8 +7,12 @@ use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{FuncRole, FunctionKind};
 use erek_ir::verify_module;
-use erek_model_rn::{RN_PRESET_VERSION, RN_RULES, RN_SPECIFIER_POLICY, rn_preset, rn_sources};
+use erek_model_rn::{
+    RN_PRESET_VERSION, RN_RULES, RN_SPECIFIER_POLICY, RnChannels, RnSymbols, rn_preset, rn_sources,
+    rn_summaries,
+};
 use erek_taint::driver::{SourceSpec, run_taint};
+use erek_taint::summary::{ArityMatch, Summary, SummaryRule};
 
 #[test]
 fn turbomodule_registry_get_enforcing_clipboard_to_linking_open_url() {
@@ -531,6 +535,35 @@ fn rn_rules_catalog_and_source_specs_invariants() {
             "missing SourceSpec::CallbackParam for {cb_name} at arg {expected_arg}"
         );
     }
+
+    let summaries = rn_summaries();
+    assert!(
+        summaries.iter().any(|rule| {
+            rule.name == "AppRegistry.registerComponent" && rule.arity == ArityMatch::Any
+        }),
+        "expected variadic AppRegistry.registerComponent SummaryRule"
+    );
+    assert!(
+        summaries
+            .iter()
+            .any(|rule| { rule.name == "JSON.parse" && rule.arity == ArityMatch::Exact(1) }),
+        "expected exact-arity JSON.parse SummaryRule"
+    );
+    assert_eq!(RnSymbols::COND_GLOBAL, RnSymbols::LIFECYCLE_COND_GLOBAL);
+    assert_eq!(RnChannels::DEVICE_EVENT, "rn.device_event");
+    assert_eq!(RnChannels::ASYNC_STORAGE, "rn.async_storage");
+
+    let mut cfg_with_extra = rn_preset();
+    cfg_with_extra.extra_summaries.push(SummaryRule::any(
+        "CustomRnHelper.passthrough",
+        Summary::new("custom test passthrough"),
+    ));
+    assert!(
+        cfg_with_extra
+            .extra_summaries
+            .iter()
+            .any(|r| r.name == "CustomRnHelper.passthrough")
+    );
 }
 
 #[test]
@@ -578,11 +611,11 @@ fn rewritten_bridge_module_global_preserves_native_modules_rn008_sink() {
     let rebound = model.bind_channels(&mut reg).expect("bind RN channels");
     assert_eq!(reg.len(), 4);
     assert_eq!(
-        reg.lookup(erek_model_rn::RN_DEVICE_EVENT_CHANNEL),
+        reg.lookup(RnChannels::DEVICE_EVENT),
         Some(ChannelDomain::DOMAIN_2)
     );
     assert_eq!(
-        reg.lookup(erek_model_rn::RN_ASYNC_STORAGE_CHANNEL),
+        reg.lookup(RnChannels::ASYNC_STORAGE),
         Some(ChannelDomain::DOMAIN_3)
     );
     let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(&prepped, &links);

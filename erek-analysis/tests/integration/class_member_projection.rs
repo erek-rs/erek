@@ -731,7 +731,11 @@ fn sendable_literal_buffer_ref_and_object_literal_class_members_across_analyses(
 
     // 5. Rung-2 PTA: instance `this` filtering, inline getter/setter dispatch,
     //    and `ObjectLiteral` class member projection.
-    let (_pta_cg, tables, stats) = analyze(&m, &base_cg, &PtaConfig::default()).into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _pta_cg,
+        tables,
+        stats,
+    } = analyze(&m, &base_cg, &PtaConfig::default()).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -876,7 +880,11 @@ fn pta_json_stringify_honors_projected_to_json_getter_returning_callable() {
     let rep = verify_module(&m);
     assert!(rep.is_ok(), "{rep:?}");
     let base = CallGraph::build(&m);
-    let (_cg, tables, stats) = analyze(&m, &base, &PtaConfig::default()).into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &PtaConfig::default()).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     assert_eq!(
         oracle.site_may_escape_to_host(local_site),
@@ -5841,7 +5849,11 @@ fn pta_opaque_subclass_blocks_inherited_bridge_and_unseals_invalidated_accessor_
 
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
-    let (_, tables, stats) = analyze_with_links_and_roots(
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(
         &m,
         &links,
         &base_cg,
@@ -15160,7 +15172,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_s.is_ok(), "{rep_s:?}");
         let links_s = ModuleLinkTable::build(&ms);
         let cg_s = CallGraph::build_with_links(&ms, &links_s);
-        let (pta_cg_s, tables_s, stats_s) = analyze(&ms, &cg_s, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_s,
+            tables: tables_s,
+            stats: stats_s,
+        } = analyze(&ms, &cg_s, &PtaConfig::default()).into_parts();
         assert!(!stats_s.capped);
         for cid in [c1_run_call, c2_run_call, c3_run_call] {
             assert!(
@@ -15400,7 +15416,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         let react_g =
             ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&mg, &links_g, &lex_g);
         let cg_g = CallGraph::build_with_links(&mg, &links_g);
-        let (pta_cg_g, tables_g, stats_g) = analyze(&mg, &cg_g, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_g,
+            tables: tables_g,
+            stats: stats_g,
+        } = analyze(&mg, &cg_g, &PtaConfig::default()).into_parts();
         assert!(!stats_g.capped);
         for cid in [c1_run_call, c2_run_call] {
             assert!(
@@ -15755,7 +15775,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_a.is_ok(), "{rep_a:?}");
         let links_a = ModuleLinkTable::build(&ma);
         let cg_a = CallGraph::build_with_links(&ma, &links_a);
-        let (pta_cg_a, tables_a, stats_a) = analyze(&ma, &cg_a, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_a,
+            tables: tables_a,
+            stats: stats_a,
+        } = analyze(&ma, &cg_a, &PtaConfig::default()).into_parts();
         assert!(!stats_a.capped);
         assert!(
             pta_cg_a
@@ -15978,7 +16002,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_c.is_ok(), "{rep_c:?}");
         let links_c = ModuleLinkTable::build(&mc);
         let cg_c = CallGraph::build_with_links(&mc, &links_c);
-        let (pta_cg_c, tables_c, stats_c) = analyze(&mc, &cg_c, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_c,
+            tables: tables_c,
+            stats: stats_c,
+        } = analyze(&mc, &cg_c, &PtaConfig::default()).into_parts();
         assert!(!stats_c.capped);
         for cid in [c1_run_call, c2_run_call] {
             assert!(
@@ -16153,7 +16181,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_b.is_ok(), "{rep_b:?}");
         let links_b = ModuleLinkTable::build(&mb);
         let cg_b = CallGraph::build_with_links(&mb, &links_b);
-        let (pta_cg_b, tables_b, stats_b) = analyze(&mb, &cg_b, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_b,
+            tables: tables_b,
+            stats: stats_b,
+        } = analyze(&mb, &cg_b, &PtaConfig::default()).into_parts();
         assert!(!stats_b.capped);
         assert!(
             pta_cg_b
@@ -16404,7 +16436,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_i.is_ok(), "{rep_i:?}");
         let links_i = ModuleLinkTable::build(&mi);
         let cg_i = CallGraph::build_with_links(&mi, &links_i);
-        let (pta_cg_i, tables_i, stats_i) = analyze(&mi, &cg_i, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_i,
+            tables: tables_i,
+            stats: stats_i,
+        } = analyze(&mi, &cg_i, &PtaConfig::default()).into_parts();
         assert!(!stats_i.capped);
         for cid in [c1_run_call, c2_run_call, c2_caller_run_call] {
             assert!(
@@ -16567,7 +16603,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_j.is_ok(), "{rep_j:?}");
         let links_j = ModuleLinkTable::build(&mj);
         let cg_j = CallGraph::build_with_links(&mj, &links_j);
-        let (pta_cg_j, tables_j, stats_j) = analyze(&mj, &cg_j, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_j,
+            tables: tables_j,
+            stats: stats_j,
+        } = analyze(&mj, &cg_j, &PtaConfig::default()).into_parts();
         assert!(!stats_j.capped);
         assert!(
             pta_cg_j
@@ -16732,7 +16772,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_k.is_ok(), "{rep_k:?}");
         let links_k = ModuleLinkTable::build(&mk);
         let cg_k = CallGraph::build_with_links(&mk, &links_k);
-        let (pta_cg_k, tables_k, stats_k) = analyze(&mk, &cg_k, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_k,
+            tables: tables_k,
+            stats: stats_k,
+        } = analyze(&mk, &cg_k, &PtaConfig::default()).into_parts();
         assert!(!stats_k.capped);
         assert!(
             pta_cg_k
@@ -16910,7 +16954,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_l.is_ok(), "{rep_l:?}");
         let links_l = ModuleLinkTable::build(&ml);
         let cg_l = CallGraph::build_with_links(&ml, &links_l);
-        let (pta_cg_l, tables_l, stats_l) = analyze(&ml, &cg_l, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_l,
+            tables: tables_l,
+            stats: stats_l,
+        } = analyze(&ml, &cg_l, &PtaConfig::default()).into_parts();
         assert!(!stats_l.capped);
         assert!(
             pta_cg_l
@@ -17096,7 +17144,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_m.is_ok(), "{rep_m:?}");
         let links_m = ModuleLinkTable::build(&mm);
         let cg_m = CallGraph::build_with_links(&mm, &links_m);
-        let (pta_cg_m, tables_m, stats_m) = analyze(&mm, &cg_m, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_m,
+            tables: tables_m,
+            stats: stats_m,
+        } = analyze(&mm, &cg_m, &PtaConfig::default()).into_parts();
         assert!(!stats_m.capped);
         assert!(
             pta_cg_m
@@ -17244,8 +17296,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep_n2.is_ok(), "{rep_n2:?}");
         let links_n2 = ModuleLinkTable::build(&ma2);
         let cg_n2 = CallGraph::build_with_links(&ma2, &links_n2);
-        let (pta_cg_n2, tables_n2, stats_n2) =
-            analyze(&ma2, &cg_n2, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg_n2,
+            tables: tables_n2,
+            stats: stats_n2,
+        } = analyze(&ma2, &cg_n2, &PtaConfig::default()).into_parts();
         assert!(!stats_n2.capped);
         assert!(
             pta_cg_n2
@@ -17414,7 +17469,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mo1);
         let cg = CallGraph::build_with_links(&mo1, &links);
-        let (pta_cg, tables, stats) = analyze(&mo1, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mo1, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -17588,7 +17647,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mo2);
         let cg = CallGraph::build_with_links(&mo2, &links);
-        let (pta_cg, tables, stats) = analyze(&mo2, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mo2, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -17780,7 +17843,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mp1);
         let cg = CallGraph::build_with_links(&mp1, &links);
-        let (pta_cg, tables, stats) = analyze(&mp1, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mp1, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -17955,7 +18022,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mp2);
         let cg = CallGraph::build_with_links(&mp2, &links);
-        let (pta_cg, tables, stats) = analyze(&mp2, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mp2, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -18154,7 +18225,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mq);
         let cg = CallGraph::build_with_links(&mq, &links);
-        let (pta_cg, tables, stats) = analyze(&mq, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mq, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -18337,7 +18412,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mr);
         let cg = CallGraph::build_with_links(&mr, &links);
-        let (pta_cg, tables, stats) = analyze(&mr, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mr, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -18538,7 +18617,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&ms1);
         let cg = CallGraph::build_with_links(&ms1, &links);
-        let (pta_cg, tables, stats) = analyze(&ms1, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&ms1, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -18837,7 +18920,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&ms2);
         let cg = CallGraph::build_with_links(&ms2, &links);
-        let (pta_cg, tables, stats) = analyze(&ms2, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&ms2, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         for (label, call_iid) in [
             ("ret_id_0(c.run)()", ret_id0_inv_call),
@@ -19065,7 +19152,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mt);
         let cg = CallGraph::build_with_links(&mt, &links);
-        let (pta_cg, tables, stats) = analyze(&mt, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mt, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         assert!(
             pta_cg
@@ -19336,7 +19427,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             assert!(rep.is_ok(), "{rep:?}");
             let links = ModuleLinkTable::build(&mu);
             let cg = CallGraph::build_with_links(&mu, &links);
-            let (pta_cg, tables, stats) = analyze(&mu, &cg, &PtaConfig::default()).into_parts();
+            let erek_analysis::dataflow::pta::PtaParts {
+                graph: pta_cg,
+                tables,
+                stats,
+            } = analyze(&mu, &cg, &PtaConfig::default()).into_parts();
             assert!(!stats.capped);
             let tag = if use_apply {
                 "put.apply(null, [setterObj, c])"
@@ -19553,7 +19648,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             assert!(rep.is_ok(), "{rep:?}");
             let links = ModuleLinkTable::build(&mu);
             let cg = CallGraph::build_with_links(&mu, &links);
-            let (pta_cg, tables, stats) = analyze(&mu, &cg, &PtaConfig::default()).into_parts();
+            let erek_analysis::dataflow::pta::PtaParts {
+                graph: pta_cg,
+                tables,
+                stats,
+            } = analyze(&mu, &cg, &PtaConfig::default()).into_parts();
             assert!(!stats.capped);
             assert!(
                 pta_cg
@@ -21240,7 +21339,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         assert!(rep.is_ok(), "{rep:?}");
         let links = ModuleLinkTable::build(&mv);
         let cg = CallGraph::build_with_links(&mv, &links);
-        let (pta_cg, tables, stats) = analyze(&mv, &cg, &PtaConfig::default()).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: pta_cg,
+            tables,
+            stats,
+        } = analyze(&mv, &cg, &PtaConfig::default()).into_parts();
         assert!(!stats.capped);
         let expected_reopened = [
             ("new c.factory()", new_factory_call),

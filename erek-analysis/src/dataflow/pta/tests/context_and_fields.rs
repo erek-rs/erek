@@ -167,7 +167,11 @@ fn call_site_contexts_separate_factory_callers() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let a1 = oracle.query(r1, InstId::new(0));
     let a2 = oracle.query(r2, InstId::new(0));
@@ -262,7 +266,11 @@ fn field_buckets_are_object_and_kind_sensitive() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let one = |v: ValueId| {
         let a = oracle.query(v, InstId::new(0));
@@ -315,7 +323,11 @@ fn dynamic_store_reaches_named_and_index_reads() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     for x in [ln, li] {
         let a = oracle.query(x, InstId::new(0));
@@ -373,7 +385,11 @@ fn store_load_through_call_result_base() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let ans = oracle.query(x, InstId::new(0));
     assert!(!ans.has_unknown, "{ans:?}");
@@ -421,7 +437,11 @@ fn phi_unions_sites_and_marks_has_phi() {
     emit_void(&mut m, join, Op::Return { value: None });
 
     let out = run(&m);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let ans = oracle.query(phi, InstId::new(0));
     assert_eq!(ans.sites.len(), 2);
@@ -468,7 +488,11 @@ fn step_budget_cut_sets_capped() {
     );
     assert!(out.stats().capped, "the tiny budget fires");
     // The oracle's answers carry the cap flag (consumers fall back).
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     assert!(oracle.query(o, InstId::new(0)).capped);
 }
@@ -568,8 +592,16 @@ fn two_runs_are_identical() {
     let a = run(&m);
     let b = run(&m);
     assert_eq!(a.graph(), b.graph(), "graphs identical");
-    let (_, ta, sa) = a.into_parts();
-    let (_, tb, sb) = b.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: ta,
+        stats: sa,
+    } = a.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: tb,
+        stats: sb,
+    } = b.into_parts();
     assert_eq!(ta, tb, "tables identical");
     assert_eq!(sa, sb, "stats identical");
 }
@@ -664,7 +696,11 @@ fn packed_ctx_sizes_order_isomorphism_sparse_answers_and_decoy_harness() {
         Some(&[decoy]),
     );
     assert!(out.stats().root_sliced);
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     assert_eq!(
         tables.answer_entries.len(),
         2,
@@ -882,7 +918,11 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
     // `edge.resolution_complete == true`, `compute_externally_invocable` must
     // still retain `ctx = None` `has_unknown` on `closed_fn` when PTA capped
     // before `loaded_late` propagated into `closed_params[3]`.
-    let (_, tables, stats) = out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = out.into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
     let param_ans = oracle.query(closed_params[3], ret_iid);
     assert!(param_ans.capped && param_ans.has_unknown, "{param_ans:?}");
@@ -1041,7 +1081,11 @@ fn capped_and_hop_cut_pta_preserve_syntactically_complete_base_edges() {
         !hop_pta_edge.resolution_complete,
         "PTA-newly-resolved call must keep resolution_complete == false under hop_cut_calls"
     );
-    let (_, hop_tables, hop_stats) = hop_out.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: hop_tables,
+        stats: hop_stats,
+    } = hop_out.into_parts();
     let hop_oracle = Rung2AliasOracle::new(&mh, hop_tables, hop_stats);
     assert!(
         hop_oracle.query(h6_params[3], h5_ret).has_unknown,

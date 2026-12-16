@@ -14,15 +14,23 @@
 //! bare `u32` indices without duplicating string keys and can be released via
 //! [`SymbolTable::drop_index`] once lifting/linking completes while keeping all
 //! `&self` queries total.
+//!
+//! For non-mutating display symbolication and de-obfuscation views over an
+//! immutable [`crate::Module`] snapshot, [`SymbolOverlay`] (constructed from
+//! [`SymbolOverlayParts`] and per-function [`FunctionSymbolOverride`] entries)
+//! stores class-scoped property mappings, per-function display/leaf overrides,
+//! and logical module-record path overrides without mutating [`crate::Module`]
+//! or [`SymbolTable`] (`#148`).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 use hashbrown::HashTable;
 
-use crate::id::Sym;
+use crate::id::{ClassId, FuncId, Sym};
 
 /// Capacity overflow error returned by [`SymbolTable::try_intern`] and its
 /// MUTF-8 variants when the symbol count reaches `u32::MAX` (`Sym(u32::MAX)` is
@@ -499,6 +507,275 @@ impl SymbolTable {
     }
 }
 
+/// Per-[`FuncId`] display and leaf-identifier symbolication overrides (`#148`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionSymbolOverride {
+    /// Optional qualified display-name override for reports, call graphs, and xrefs.
+    pub display: Option<String>,
+    /// Optional unqualified identifier leaf-name override for emitted declarations.
+    pub leaf: Option<String>,
+}
+
+impl FunctionSymbolOverride {
+    /// Construct a [`FunctionSymbolOverride`] from optional `display` and `leaf`
+    /// symbolication overrides.
+    #[must_use]
+    #[inline]
+    pub fn new(display: Option<String>, leaf: Option<String>) -> Self {
+        Self { display, leaf }
+    }
+
+    /// Return `true` when neither [`Self::display`] nor [`Self::leaf`] carries an
+    /// override.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.display.is_none() && self.leaf.is_none()
+    }
+}
+
+/// Owned construction inputs for [`SymbolOverlay::from_parts`] (`#148`).
+///
+/// Groups dense [`ClassId`] coverage and [`FuncId`] [`FunctionSymbolOverride`]
+/// entries with property and logical module-record path de-obfuscation mappings
+/// so callers can assemble an immutable [`SymbolOverlay`] in a single step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SymbolOverlayParts {
+    /// Dense `ClassId::index() -> bool` mask indicating which classes are
+    /// covered for class-scoped property symbolication.
+    pub covered_classes: Vec<bool>,
+    /// Dense `FuncId::index() -> FunctionSymbolOverride` function display/leaf overrides.
+    pub functions: Vec<FunctionSymbolOverride>,
+    /// Unambiguous `obfuscated_property -> restored_property` display mapping.
+    pub properties: BTreeMap<String, String>,
+    /// Exact normalized logical module-record path overrides
+    /// (`obfuscated_path -> restored_path`).
+    pub exact_record_paths: BTreeMap<String, String>,
+    /// Per-segment logical module-record path stem fallbacks
+    /// (`obfuscated_segment -> restored_segment`).
+    pub record_segment_fallbacks: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FunctionSymbolSlot {
+    display: Option<Box<str>>,
+    leaf: Option<Box<str>>,
+}
+
+impl FunctionSymbolSlot {
+    #[inline]
+    fn from_override(entry: FunctionSymbolOverride) -> Self {
+        Self {
+            display: entry.display.map(String::into_boxed_str),
+            leaf: entry.leaf.map(String::into_boxed_str),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.display.is_none() && self.leaf.is_none()
+    }
+}
+
+/// Immutable, snapshot-scoped display symbolication overlay keyed by [`ClassId`],
+/// [`FuncId`], property name, and logical module-record paths (`#148`).
+///
+/// Leaves the underlying [`crate::Module`] and [`SymbolTable`] untouched so
+/// display-only symbolication can be toggled or replaced without re-lifting or
+/// invalidating analysis indexes.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+///
+/// use erek_ir::symbol::{FunctionSymbolOverride, SymbolOverlay, SymbolOverlayParts};
+/// use erek_ir::{ClassId, FuncId};
+///
+/// let overlay = SymbolOverlay::from_parts(SymbolOverlayParts {
+///     covered_classes: vec![true],
+///     functions: vec![FunctionSymbolOverride::new(
+///         Some("app/service.fetchItems".to_owned()),
+///         Some("fetchItems".to_owned()),
+///     )],
+///     properties: BTreeMap::from([("p0".to_owned(), "items".to_owned())]),
+///     ..SymbolOverlayParts::default()
+/// });
+///
+/// assert!(!overlay.is_empty());
+/// assert_eq!(
+///     overlay.function_display_name(FuncId::new(0)),
+///     Some("app/service.fetchItems")
+/// );
+/// assert_eq!(overlay.function_leaf_name(FuncId::new(0)), Some("fetchItems"));
+/// assert_eq!(overlay.property_name_in_class(ClassId::new(0), "p0"), Some("items"));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SymbolOverlay {
+    covered_classes: Box<[bool]>,
+    functions: Box<[FunctionSymbolSlot]>,
+    properties: BTreeMap<Box<str>, Box<str>>,
+    exact_record_paths: BTreeMap<Box<str>, Box<str>>,
+    record_segment_fallbacks: BTreeMap<Box<str>, Box<str>>,
+    non_empty: bool,
+}
+
+fn box_str_map(entries: BTreeMap<String, String>) -> BTreeMap<Box<str>, Box<str>> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
+        .collect()
+}
+
+impl SymbolOverlay {
+    /// Create an empty [`SymbolOverlay`] with zero display overrides.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build an immutable [`SymbolOverlay`] from owned [`SymbolOverlayParts`].
+    #[must_use]
+    pub fn from_parts(parts: SymbolOverlayParts) -> Self {
+        let covered_classes = parts.covered_classes.into_boxed_slice();
+        let functions: Box<[FunctionSymbolSlot]> = parts
+            .functions
+            .into_iter()
+            .map(FunctionSymbolSlot::from_override)
+            .collect();
+        let properties = box_str_map(parts.properties);
+        let exact_record_paths = box_str_map(parts.exact_record_paths);
+        let record_segment_fallbacks = box_str_map(parts.record_segment_fallbacks);
+        let has_scoped_properties = !properties.is_empty() && covered_classes.contains(&true);
+        let non_empty = has_scoped_properties
+            || functions.iter().any(|slot| !slot.is_empty())
+            || !exact_record_paths.is_empty()
+            || !record_segment_fallbacks.is_empty();
+        Self {
+            covered_classes,
+            functions,
+            properties,
+            exact_record_paths,
+            record_segment_fallbacks,
+            non_empty,
+        }
+    }
+
+    /// Return `true` when this overlay carries zero effective display overrides
+    /// (`O(1)` precomputed check: no covered class paired with non-empty
+    /// [`Self::properties`], no non-empty entry in
+    /// [`Self::function_display_name`] or [`Self::function_leaf_name`], and
+    /// empty [`Self::exact_record_paths`] and
+    /// [`Self::record_segment_fallbacks`]).
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        !self.non_empty
+    }
+
+    /// Dense `ClassId::index() -> bool` coverage mask gating class-scoped
+    /// property symbolication.
+    #[must_use]
+    #[inline]
+    pub fn covered_classes(&self) -> &[bool] {
+        &self.covered_classes
+    }
+
+    /// Return `true` if `class_id` is covered for class-scoped property
+    /// symbolication (`false` when uncovered or out of range).
+    #[must_use]
+    #[inline]
+    pub fn is_class_covered(&self, class_id: ClassId) -> bool {
+        self.covered_classes
+            .get(class_id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Look up the qualified display-name override for `func`, returning `None`
+    /// when unmapped or out of range.
+    #[must_use]
+    #[inline]
+    pub fn function_display_name(&self, func: FuncId) -> Option<&str> {
+        self.functions
+            .get(func.index())
+            .and_then(|slot| slot.display.as_deref())
+    }
+
+    /// Look up the unqualified leaf identifier override for `func`, returning
+    /// `None` when unmapped or out of range.
+    #[must_use]
+    #[inline]
+    pub fn function_leaf_name(&self, func: FuncId) -> Option<&str> {
+        self.functions
+            .get(func.index())
+            .and_then(|slot| slot.leaf.as_deref())
+    }
+
+    /// Look up a restored property display name in [`Self::properties`] without
+    /// checking class coverage.
+    #[must_use]
+    #[inline]
+    pub fn property_name_unscoped(&self, obf_prop: &str) -> Option<&str> {
+        self.properties.get(obf_prop).map(Box::as_ref)
+    }
+
+    /// Look up a restored property display name gated by
+    /// [`Self::is_class_covered`]`(class_id)`.
+    #[must_use]
+    #[inline]
+    pub fn property_name_in_class(&self, class_id: ClassId, obf_prop: &str) -> Option<&str> {
+        self.is_class_covered(class_id)
+            .then(|| self.property_name_unscoped(obf_prop))
+            .flatten()
+    }
+
+    /// Look up a restored property display name for interned symbol `prop`
+    /// inside `class_id`.
+    ///
+    /// Resolves `prop` strictly via [`SymbolTable::as_str`] (lossless UTF-8
+    /// symbols only; lone-surrogate MUTF-8 entries and foreign [`Sym`]s return
+    /// `None`) and gates lookup by [`Self::is_class_covered`]`(class_id)`.
+    #[must_use]
+    #[inline]
+    pub fn property_sym_in_class<'a>(
+        &'a self,
+        sym_table: &SymbolTable,
+        class_id: ClassId,
+        prop: Sym,
+    ) -> Option<&'a str> {
+        let raw = sym_table.as_str(prop)?;
+        self.property_name_in_class(class_id, raw)
+    }
+
+    /// Borrow the `obfuscated_property -> restored_property` display mapping.
+    #[must_use]
+    #[inline]
+    pub fn properties(&self) -> &BTreeMap<Box<str>, Box<str>> {
+        &self.properties
+    }
+
+    /// Borrow the exact normalized logical module-record path override table.
+    #[must_use]
+    #[inline]
+    pub fn exact_record_paths(&self) -> &BTreeMap<Box<str>, Box<str>> {
+        &self.exact_record_paths
+    }
+
+    /// Borrow the per-segment logical module-record path stem fallback table.
+    #[must_use]
+    #[inline]
+    pub fn record_segment_fallbacks(&self) -> &BTreeMap<Box<str>, Box<str>> {
+        &self.record_segment_fallbacks
+    }
+}
+
+impl From<SymbolOverlayParts> for SymbolOverlay {
+    fn from(parts: SymbolOverlayParts) -> Self {
+        Self::from_parts(parts)
+    }
+}
+
 fn mutf8_encode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for ch in s.chars() {
@@ -877,5 +1154,254 @@ mod tests {
             .unwrap();
         assert_eq!(b, c);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn symbol_overlay_is_send_sync_and_tracks_effective_emptiness() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FunctionSymbolOverride>();
+        assert_send_sync::<SymbolOverlay>();
+        assert_send_sync::<SymbolOverlayParts>();
+
+        let empty_fn = FunctionSymbolOverride::default();
+        assert_eq!(empty_fn, FunctionSymbolOverride::new(None, None));
+        assert!(empty_fn.is_empty());
+        assert!(!FunctionSymbolOverride::new(Some("pkg.run".to_owned()), None).is_empty());
+        assert!(!FunctionSymbolOverride::new(None, Some("run".to_owned())).is_empty());
+        assert!(
+            !FunctionSymbolOverride::new(Some("pkg.run".to_owned()), Some("run".to_owned()))
+                .is_empty()
+        );
+
+        const fn const_is_empty(overlay: &SymbolOverlay) -> bool {
+            overlay.is_empty()
+        }
+
+        let empty = SymbolOverlay::new();
+        assert_eq!(empty, SymbolOverlay::default());
+        assert_eq!(
+            empty,
+            SymbolOverlay::from_parts(SymbolOverlayParts::default())
+        );
+        assert!(const_is_empty(&empty));
+        assert!(empty.covered_classes().is_empty());
+
+        // Uncovered classes with global property entries or all-empty function slots
+        // carry zero effective overrides for this module snapshot.
+        let uncovered_props = SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![false, false],
+            functions: vec![
+                FunctionSymbolOverride::default(),
+                FunctionSymbolOverride::new(None, None),
+            ],
+            properties: BTreeMap::from([("a".to_owned(), "alpha".to_owned())]),
+            ..SymbolOverlayParts::default()
+        });
+        assert!(uncovered_props.is_empty());
+        assert_eq!(uncovered_props.property_name_unscoped("a"), Some("alpha"));
+        assert_eq!(
+            uncovered_props.property_name_in_class(ClassId::new(0), "a"),
+            None
+        );
+
+        // Covered classes without any property, function, or record-path overrides
+        // are likewise effectively empty.
+        let covered_without_entries = SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![true, false],
+            functions: vec![FunctionSymbolOverride::default()],
+            ..SymbolOverlayParts::default()
+        });
+        assert!(covered_without_entries.is_empty());
+
+        // Each active override channel independently flips `is_empty()` to `false`.
+        let with_scoped_prop = SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![false, true],
+            properties: BTreeMap::from([("a".to_owned(), "alpha".to_owned())]),
+            ..SymbolOverlayParts::default()
+        });
+        assert!(!with_scoped_prop.is_empty());
+
+        let with_display_fn = SymbolOverlay::from_parts(SymbolOverlayParts {
+            functions: vec![
+                FunctionSymbolOverride::default(),
+                FunctionSymbolOverride::new(Some("pkg/service.run".to_owned()), None),
+            ],
+            ..SymbolOverlayParts::default()
+        });
+        assert!(!with_display_fn.is_empty());
+
+        let with_leaf_fn = SymbolOverlay::from_parts(SymbolOverlayParts {
+            functions: vec![FunctionSymbolOverride::new(None, Some("run".to_owned()))],
+            ..SymbolOverlayParts::default()
+        });
+        assert!(!with_leaf_fn.is_empty());
+
+        let with_exact_path = SymbolOverlay::from_parts(SymbolOverlayParts {
+            exact_record_paths: BTreeMap::from([(
+                "pkg/a/b".to_owned(),
+                "pkg/service/client.ts".to_owned(),
+            )]),
+            ..SymbolOverlayParts::default()
+        });
+        assert!(!with_exact_path.is_empty());
+
+        let with_segment_fallback = SymbolOverlay::from_parts(SymbolOverlayParts {
+            record_segment_fallbacks: BTreeMap::from([("a".to_owned(), "service".to_owned())]),
+            ..SymbolOverlayParts::default()
+        });
+        assert!(!with_segment_fallback.is_empty());
+    }
+
+    #[test]
+    fn symbol_overlay_queries_gate_classes_functions_paths_and_lossy_syms() {
+        let mut sym = SymbolTable::new();
+        let sym_prop = sym.intern("p0");
+        let sym_unmapped = sym.intern("unmapped");
+        let sym_fffd_lossless = sym.intern("\u{FFFD}\u{FFFD}\u{FFFD}");
+        let sym_lossy = sym.intern_raw_mutf8(&[0xED, 0xA0, 0x80]);
+        assert_eq!(sym.resolve(sym_lossy), Some("\u{FFFD}\u{FFFD}\u{FFFD}"));
+        assert_eq!(sym.as_str(sym_lossy), None);
+
+        let parts = SymbolOverlayParts {
+            covered_classes: vec![true, false],
+            functions: vec![
+                FunctionSymbolOverride::new(
+                    Some("app/service.fetchItems".to_owned()),
+                    Some("fetchItems".to_owned()),
+                ),
+                FunctionSymbolOverride::new(None, Some("helperLeaf".to_owned())),
+                FunctionSymbolOverride::new(Some("app/service.onlyDisplay".to_owned()), None),
+                FunctionSymbolOverride::default(),
+            ],
+            properties: BTreeMap::from([
+                ("p0".to_owned(), "items".to_owned()),
+                (
+                    "\u{FFFD}\u{FFFD}\u{FFFD}".to_owned(),
+                    "replacementKey".to_owned(),
+                ),
+            ]),
+            exact_record_paths: BTreeMap::from([(
+                "app/a/b".to_owned(),
+                "app/service/client.ts".to_owned(),
+            )]),
+            record_segment_fallbacks: BTreeMap::from([
+                ("a".to_owned(), "service".to_owned()),
+                ("b".to_owned(), "client".to_owned()),
+            ]),
+        };
+        let overlay = SymbolOverlay::from_parts(parts.clone());
+        assert_eq!(overlay, SymbolOverlay::from(parts));
+        assert!(!overlay.is_empty());
+
+        // Class coverage and out-of-range `ClassId` handling.
+        assert_eq!(overlay.covered_classes(), &[true, false]);
+        assert!(overlay.is_class_covered(ClassId::new(0)));
+        assert!(!overlay.is_class_covered(ClassId::new(1)));
+        assert!(!overlay.is_class_covered(ClassId::new(2)));
+        assert!(!overlay.is_class_covered(ClassId::new(u32::MAX)));
+
+        // Unscoped vs class-scoped property lookups.
+        assert_eq!(overlay.property_name_unscoped("p0"), Some("items"));
+        assert_eq!(overlay.property_name_unscoped("unmapped"), None);
+        assert_eq!(
+            overlay.property_name_in_class(ClassId::new(0), "p0"),
+            Some("items")
+        );
+        assert_eq!(
+            overlay.property_name_in_class(ClassId::new(0), "unmapped"),
+            None
+        );
+        assert_eq!(overlay.property_name_in_class(ClassId::new(1), "p0"), None);
+        assert_eq!(overlay.property_name_in_class(ClassId::new(99), "p0"), None);
+        assert_eq!(
+            overlay.property_name_in_class(ClassId::new(u32::MAX), "p0"),
+            None
+        );
+
+        // `Sym`-keyed property lookups (lossless UTF-8 vs lone-surrogate MUTF-8 and foreign IDs).
+        for drop_idx in [false, true] {
+            if drop_idx {
+                sym.drop_index();
+            }
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(0), sym_prop),
+                Some("items")
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(0), sym_unmapped),
+                None
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(1), sym_prop),
+                None
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(99), sym_prop),
+                None
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(0), sym_fffd_lossless),
+                Some("replacementKey")
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(0), sym_lossy),
+                None,
+                "lone-surrogate MUTF-8 symbol must never collide with lossless U+FFFD key"
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(0), Sym::new(999)),
+                None
+            );
+            assert_eq!(
+                overlay.property_sym_in_class(&sym, ClassId::new(0), Sym::new(u32::MAX)),
+                None
+            );
+        }
+
+        // Function display vs leaf overrides and out-of-range `FuncId`s.
+        assert_eq!(
+            overlay.function_display_name(FuncId::new(0)),
+            Some("app/service.fetchItems")
+        );
+        assert_eq!(overlay.function_display_name(FuncId::new(1)), None);
+        assert_eq!(
+            overlay.function_display_name(FuncId::new(2)),
+            Some("app/service.onlyDisplay")
+        );
+        assert_eq!(overlay.function_display_name(FuncId::new(3)), None);
+        assert_eq!(overlay.function_display_name(FuncId::new(4)), None);
+        assert_eq!(overlay.function_display_name(FuncId::new(u32::MAX)), None);
+
+        assert_eq!(
+            overlay.function_leaf_name(FuncId::new(0)),
+            Some("fetchItems")
+        );
+        assert_eq!(
+            overlay.function_leaf_name(FuncId::new(1)),
+            Some("helperLeaf")
+        );
+        assert_eq!(overlay.function_leaf_name(FuncId::new(2)), None);
+        assert_eq!(overlay.function_leaf_name(FuncId::new(3)), None);
+        assert_eq!(overlay.function_leaf_name(FuncId::new(4)), None);
+        assert_eq!(overlay.function_leaf_name(FuncId::new(u32::MAX)), None);
+
+        // Borrowed property and logical module-record path maps.
+        assert_eq!(overlay.properties().len(), 2);
+        assert_eq!(
+            overlay.properties().get("p0").map(Box::as_ref),
+            Some("items")
+        );
+        assert_eq!(
+            overlay.exact_record_paths().get("app/a/b").map(Box::as_ref),
+            Some("app/service/client.ts")
+        );
+        assert_eq!(
+            overlay.record_segment_fallbacks().get("a").map(Box::as_ref),
+            Some("service")
+        );
+        assert_eq!(
+            overlay.record_segment_fallbacks().get("b").map(Box::as_ref),
+            Some("client")
+        );
     }
 }

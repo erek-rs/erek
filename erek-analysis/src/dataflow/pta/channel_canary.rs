@@ -379,7 +379,11 @@ impl<'m> Pta<'m> {
             let has_bridge_or_getter = sites.iter().any(|&cls_site| {
                 matches!(
                     self.resolve_class_inst_prop(cls_site, prop),
-                    Some(Ok(_)) | Some(Err((Some(_), _)))
+                    Some(Ok(_))
+                        | Some(Err(crate::dataflow::const_strings::AccessorPair {
+                            getter: Some(_),
+                            ..
+                        }))
                 )
             });
             if has_bridge_or_getter {
@@ -436,7 +440,10 @@ impl<'m> Pta<'m> {
                     && self.accessor_props.contains(&prop)
                     && matches!(
                         self.static_accessor_for_class_loc(m_loc, prop),
-                        Some((Some(_), _))
+                        Some(crate::dataflow::const_strings::AccessorPair {
+                            getter: Some(_),
+                            ..
+                        })
                     )
                 {
                     props.insert(prop);
@@ -580,7 +587,10 @@ impl<'m> Pta<'m> {
                             backing_props.push(bridge.backing_prop);
                         }
                     }
-                    Some(Err((Some(gfid), _))) => {
+                    Some(Err(crate::dataflow::const_strings::AccessorPair {
+                        getter: Some(gfid),
+                        ..
+                    })) => {
                         getters.insert(gfid);
                     }
                     _ => {}
@@ -596,7 +606,9 @@ impl<'m> Pta<'m> {
                 self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
             }
         } else if self.accessor_props.contains(&prop)
-            && let Some((Some(gfid), _)) = self.static_accessor_for_class_loc(m_loc, prop)
+            && let Some(crate::dataflow::const_strings::AccessorPair {
+                getter: Some(gfid), ..
+            }) = self.static_accessor_for_class_loc(m_loc, prop)
         {
             self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
         }

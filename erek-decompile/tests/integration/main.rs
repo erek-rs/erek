@@ -2,6 +2,7 @@
 
 mod common;
 
+mod anchors_overlay_and_prepared;
 mod closures_and_scopes_fidelity;
 mod folds_and_esm_conformance;
 mod golden_async;

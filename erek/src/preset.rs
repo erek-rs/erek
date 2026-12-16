@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use erek_taint::platform::{CompositePlatform, TaintPlatformModel, apply_taint_config};
-use erek_taint::{Endpoint, SinkSpec, SourceSpec, Summary, TaintConfig};
+use erek_taint::{ArityMatch, Endpoint, SinkSpec, SourceSpec, Summary, SummaryRule, TaintConfig};
 use serde::Deserialize;
 
 use crate::error::{ErekError, Result};
@@ -233,7 +233,7 @@ impl FlowToml {
 }
 
 impl SummaryToml {
-    fn build(&self) -> Result<(String, Option<usize>, Summary)> {
+    fn build(&self) -> Result<SummaryRule> {
         let mut summary = Summary::new(&self.doc);
         for f in &self.flows {
             let (from, to) = f.endpoints()?;
@@ -252,7 +252,11 @@ impl SummaryToml {
         if let Some(param) = self.callback_param {
             summary = summary.callback(param);
         }
-        Ok((self.name.clone(), self.arity, summary))
+        Ok(SummaryRule::new(
+            self.name.clone(),
+            ArityMatch::from_option(self.arity),
+            summary,
+        ))
     }
 }
 
@@ -316,6 +320,7 @@ impl TaintToml {
             manifest_json: None,
             ifds_step_budget: self.ifds_step_budget,
             platform_model: None,
+            cancel: None,
         };
         if let Some(preset) = &self.preset {
             apply_preset_by_name(&mut cfg, preset)?;

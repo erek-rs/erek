@@ -315,7 +315,7 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     let pta_cfg = erek_analysis::dataflow::pta::PtaConfig {
         harness_func: harness_fid,
         reactive_model: Some(std::sync::Arc::clone(prepared.reactive_model())),
-        canary_policy: erek_model_ohos::OHOS_CHANNEL_CANARY_POLICY,
+        canary_policy: erek_model_ohos::OhosChannels::CANARY_POLICY,
         ..Default::default()
     };
     let roots: Vec<erek_ir::FuncId> = harness_fid.into_iter().collect();

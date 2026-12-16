@@ -48,7 +48,7 @@ use crate::folds::*;
 // TypeError) is exactly what the source-level operator specifies —
 // every piece dissolves.
 //
-// SOUNDNESS / HONESTY (design §8 R4 budget, mirroring d-P11/13/14):
+// SOUNDNESS / HONESTY (R4 budget, mirroring d-P11/13/14):
 // per-site all-or-nothing. The site matches ONLY the vendor shape,
 // anchored on: the GetIterator/GetAsyncIterator setup, the phi-init
 // (mode=NEXT, received=undefined, flag=false), the loop-header mode

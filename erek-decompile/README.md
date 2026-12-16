@@ -1,13 +1,13 @@
 # erek-decompile
 
-Format-independent SSA IR → JavaScript / TypeScript / ArkTS decompiler ([`design/decompile.md`](../design/decompile.md)).
+Format-independent SSA IR → JavaScript / TypeScript / Static ArkTS 1.2 decompiler.
 
 ## Purpose, Layering & Pipeline Contract
 
-`erek-decompile` consumes a lifted `erek_ir::Module` and emits readable, semantics-preserving JS/TS/ArkTS source code.
+`erek-decompile` consumes a lifted `erek_ir::Module` and emits readable, semantics-preserving JS/TS/ArkTS source code, with optional multi-module directory splitting (`--split-modules`), zero-mutation `erek_ir::SymbolOverlay` symbolication, three-way `SourceAnchor` provenance + UTF-16 `LineColIndex`, and snapshot-reusable `PreparedDecompile` on-demand rendering.
 
 - **Strict crate-graph boundary**: the library depends **strictly** on `erek-ir` as its sole internal workspace dependency (`0` dependency on `erek-analysis`, plus `rayon` for deterministic parallel per-function preparation). It never depends on `erek-analysis`, container or ISA crates (`erek-abc`, `erek-hbc`, `erek-pkg`), nor on `erek-abc-ir`, `erek-hbc-ir`, or `erek-opt`.
-- **Pipeline contract (`design/decompile.md` §3.2)**: **never run `erek-opt::inline` before decompilation**. Function inlining erases source call boundaries — the primary structural unit readers rely on — and expression recovery expects pre-inlined SSA definitions and per-function `FunctionData::dialect` / `FunctionData::frame_abi` (`FrameAbi::DYNAMIC_DEFAULT` `[func][new.target][this]`, `FrameAbi::HERMES_DEFAULT` `[this]`, and `Dialect::StaticArkTS` typed frames; [`design/ir.md`](../design/ir.md)).
+- **Pipeline contract**: **never run `erek-opt::inline` before decompilation**. Function inlining erases source call boundaries — the primary structural unit readers rely on — and expression recovery expects pre-inlined SSA definitions and per-function `FunctionData::dialect` / `FunctionData::frame_abi` (`FrameAbi::DYNAMIC_DEFAULT` `[func][new.target][this]`, `FrameAbi::HERMES_DEFAULT` `[this]`, and `Dialect::StaticArkTS` typed frames).
 
 ## Three-Stage Pipeline & Presentation Modes
 
@@ -43,7 +43,7 @@ Format-independent SSA IR → JavaScript / TypeScript / ArkTS decompiler ([`desi
 
 ## Fallback-Honesty & Engineering Invariants
 
-Core invariants (see [`design/decompile.md`](../design/decompile.md), [`design/standards.md`](../design/standards.md), and [`design/decisions.md`](../design/decisions.md)):
+Core invariants:
 
 1. **Loud fallbacks, never silent omission**: unrecovered ops and unfolded state-machine residuals render as explicit `Expr::Fallback` / `Stmt::Fallback` comments naming the op and source location, counted in `DecompileStats::fallback_comments`. The nine fitness-class-`H` ops (`IteratorReturn`, `IteratorThrow`, `DefineSendableClass`, `ResumeGenerator`, `GetResumeMode`, `AsyncResolve`, `AsyncReject`, `AsyncGeneratorResolve`, `AsyncGeneratorReject`) and `ThrowDeleteSuperProperty` are never silently dropped; intentional `Throw*` / `AsyncFunctionEnter` guard elisions record `Stmt::Elided` markers (`DecompileStats::elided_comments`).
 2. **Absolute zero recursion (`AGENTS.md` §3.1)**: zero direct call-stack recursion, zero mutual function-call cycles, and zero compiler-derived recursive traits (`Drop`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Debug`) on any recursive AST or region type (`Expr`, `OptionalStep`, `Lit`, `ObjEntry`, `ObjKey`, `ArrayElem`, `SNode`, `CatchClause`, `SwitchCase`, `CutSplit`, `ArmCut`, `TryPlan`). Enforced statically by `tests/zero_recursion_gate.rs` and verified dynamically on `256 KiB` thread stacks over `5,000`-depth trees.

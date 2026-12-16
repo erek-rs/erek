@@ -1,11 +1,29 @@
 //! OpenHarmony `arkguard` / `ArkObfuscator` `nameCache.json` parser, deterministic
-//! IR de-obfuscation pass, and `--split-modules` path-map builder (`#70`).
+//! IR de-obfuscation pass, and unconditional zero-mutation [`erek_ir::SymbolOverlay`]
+//! builder (`#70`, `#148`).
 //!
 //! Supports gray-box restoration of obfuscated ArkTS / JS modules when the
-//! build-produced `nameCache.json` artifact is available, while preserving
-//! strict `N20` determinism (`BTreeMap` / `BTreeSet` everywhere), append-only
-//! constant-pool safety (never mutating pooled string literals or JSON assets
-//! in place), and honest skipping of many-to-one obfuscation collisions.
+//! build-produced `nameCache.json` artifact (`IdentifierCache`,
+//! `MemberMethodCache`, `PropertyCache`, and obfuscated file/record keys) is
+//! available, in two complementary modes:
+//!
+//! - **Zero-mutation display & `--split-modules` overlay**
+//!   ([`NameCache::to_symbol_overlay`] and class-masked
+//!   [`NameCache::to_symbol_overlay_for_classes`], available unconditionally
+//!   even under `--no-default-features`): builds an immutable
+//!   [`erek_ir::SymbolOverlay`] covering matched OHOS [`ClassId`] records,
+//!   symbolicated function display & unambiguous leaf names, unambiguous global
+//!   `PropertyCache` entries, and forward-rewritten record path tables without
+//!   mutating [`Module`] or interning into [`Module::sym`]. In hybrid bundles
+//!   (such as RNOH `.abc` + `.hbc` merged modules), passing `eligible_classes`
+//!   ensures foreign uncovered classes receive `None` for function names and
+//!   skip `PropertyCache` rewrites.
+//! - **In-place semantic IR restoration** ([`NameCache::apply_to_module`]):
+//!   rewrites [`Module`] identifiers, lexical bindings, properties, and
+//!   ESM import/export names while preserving strict `N20` determinism
+//!   (`BTreeMap` / `BTreeSet` everywhere), append-only constant-pool safety
+//!   (never mutating pooled string literals or JSON assets in place), and
+//!   honest skipping of many-to-one obfuscation collisions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -374,11 +392,7 @@ impl NameCache {
         self.path_index = index;
     }
 
-    /// Build a container-neutral `RecordPathMap` for `erek-decompile`
-    /// `--split-modules` logical file path and relative-import restoration.
-    #[cfg(feature = "decompile")]
-    #[must_use]
-    pub fn to_record_path_map(&self) -> erek_decompile::RecordPathMap {
+    fn build_record_path_tables(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         let mut obf_index: BTreeMap<String, Option<usize>> = BTreeMap::new();
         let entry_pkg = self.effective_entry_pkg();
         let mut forward_file_segs: BTreeMap<&str, &str> = BTreeMap::new();
@@ -413,9 +427,97 @@ impl NameCache {
             }
         }
 
+        (exact_paths, self.resolved_file_segs.clone())
+    }
+
+    /// Build an immutable, zero-mutation [`erek_ir::SymbolOverlay`] covering all
+    /// matched records in `module` (`#148`).
+    #[must_use]
+    pub fn to_symbol_overlay(&self, module: &Module) -> erek_ir::SymbolOverlay {
+        self.to_symbol_overlay_for_classes(module, None)
+    }
+
+    /// Build an immutable, zero-mutation [`erek_ir::SymbolOverlay`] for `module`,
+    /// optionally intersecting class coverage with `eligible_classes` (for example,
+    /// restricting symbolication to OpenHarmony `.abc` classes inside a hybrid
+    /// RNOH merged module while leaving React Native `.hbc` classes untouched; `#148`).
+    ///
+    /// When zero classes in `module` remain covered after intersecting
+    /// `eligible_classes`, returns an overlay with empty `properties`,
+    /// `exact_record_paths`, and `record_segment_fallbacks` (`overlay.is_empty()`).
+    #[must_use]
+    pub fn to_symbol_overlay_for_classes(
+        &self,
+        module: &Module,
+        eligible_classes: Option<&[bool]>,
+    ) -> erek_ir::SymbolOverlay {
+        let mut covered = self.covered_classes(module);
+        if let Some(elig) = eligible_classes {
+            for (idx, slot) in covered.iter_mut().enumerate() {
+                *slot &= elig.get(idx).copied().unwrap_or(false);
+            }
+        }
+
+        let mut functions =
+            vec![erek_ir::symbol::FunctionSymbolOverride::default(); module.functions.len()];
+        if !covered.contains(&true) {
+            return erek_ir::SymbolOverlay::from_parts(erek_ir::symbol::SymbolOverlayParts {
+                covered_classes: covered,
+                functions,
+                properties: BTreeMap::new(),
+                exact_record_paths: BTreeMap::new(),
+                record_segment_fallbacks: BTreeMap::new(),
+            });
+        }
+
+        if !self.is_empty() && !module.functions.is_empty() {
+            let is_standalone = is_standalone_module(module);
+            let st = build_module_structure(module, is_standalone, false);
+
+            let mut class_file_map: BTreeMap<ClassId, usize> = BTreeMap::new();
+            for ci in 0..module.classes.len() {
+                let cid = ClassId::new(ci as u32);
+                if let Some(fidx) = self.match_class_to_file(module, cid) {
+                    class_file_map.insert(cid, fidx);
+                }
+            }
+            let restored_funcs = self.resolve_func_table(module, &st, &class_file_map, None);
+            for (fi, fd) in module.functions.iter().enumerate() {
+                if !covered.get(fd.class_id.index()).copied().unwrap_or(false) {
+                    continue;
+                }
+                let fid = FuncId::new(fi as u32);
+                let display = self.symbolicate_function_with_tables(
+                    module,
+                    fid,
+                    &st,
+                    &class_file_map,
+                    &restored_funcs,
+                );
+                let leaf = restored_funcs.get(&fid).cloned();
+                functions[fi] = erek_ir::symbol::FunctionSymbolOverride::new(display, leaf);
+            }
+        }
+
+        let (exact_record_paths, record_segment_fallbacks) = self.build_record_path_tables();
+        erek_ir::SymbolOverlay::from_parts(erek_ir::symbol::SymbolOverlayParts {
+            covered_classes: covered,
+            functions,
+            properties: self.resolved_props.clone(),
+            exact_record_paths,
+            record_segment_fallbacks,
+        })
+    }
+
+    /// Build a container-neutral `RecordPathMap` for `erek-decompile`
+    /// `--split-modules` logical file path and relative-import restoration.
+    #[cfg(feature = "decompile")]
+    #[must_use]
+    pub fn to_record_path_map(&self) -> erek_decompile::RecordPathMap {
+        let (exact_paths, segment_fallbacks) = self.build_record_path_tables();
         erek_decompile::RecordPathMap {
             exact_paths,
-            segment_fallbacks: self.resolved_file_segs.clone(),
+            segment_fallbacks,
         }
     }
 }
@@ -758,7 +860,6 @@ fn split_ets_root_prefix(path: &str) -> (&str, &str) {
     ("", path)
 }
 
-#[cfg(feature = "decompile")]
 fn rewrite_segments_forward(path: &str, forward_segs: &BTreeMap<&str, &str>) -> Option<String> {
     let (prefix, rel_tail) = split_ets_root_prefix(path);
     let mut changed = false;

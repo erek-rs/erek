@@ -14,9 +14,9 @@ use erek_decompile::split::{
     normalize_record_path, normalize_record_path_with_policy, strip_known_ext,
 };
 use erek_decompile::sugar::{
-    ConstMethodRefCache, DecompileIndex, Expr, Leaf, Lit, MemberAttrs, ObjEntry, SNode, Stmt,
-    effective_kind, expr_children, expr_children_mut, is_legal_ident, leaf_exprs, lex_decls,
-    lit_of, render_string, sanitize, stmt_exprs,
+    ConstMethodRefCache, DecompileIndex, Expr, Leaf, Lit, ObjEntry, SNode, Stmt, effective_kind,
+    expr_children, expr_children_mut, is_legal_ident, leaf_exprs, lex_decls, lit_of, render_string,
+    sanitize, stmt_exprs,
 };
 use erek_ir::ValueDef;
 use erek_ir::consts::Const;
@@ -242,7 +242,12 @@ impl DecompileExtension for MockComponentSugar {
 
         let mut fstack = vec![(root_func, true)];
         let mut visited = BTreeSet::new();
-        let mut cands: Vec<(String, FuncId, erek_ir::ConstId, Vec<MemberAttrs>)> = Vec::new();
+        let mut cands: Vec<(
+            String,
+            FuncId,
+            erek_ir::ConstId,
+            Vec<erek_decompile::sugar::ClassMember>,
+        )> = Vec::new();
 
         while let Some((fid, top)) = fstack.pop() {
             if !visited.insert(fid) || em.module().func(fid).is_none() {
@@ -258,8 +263,8 @@ impl DecompileExtension for MockComponentSugar {
                                 Expr::Class {
                                     ctor,
                                     heritage: Some(h),
+                                    member_buffer,
                                     members,
-                                    member_attrs,
                                     sendable: false,
                                     ..
                                 },
@@ -267,16 +272,24 @@ impl DecompileExtension for MockComponentSugar {
                         }) = l
                             && matches!(h.as_ref(), Expr::Ident(s) | Expr::Temp { name: s, .. } if s.starts_with("WidgetBase"))
                         {
-                            cands.push((name.clone(), *ctor, *members, member_attrs.clone()));
+                            cands.push((name.clone(), *ctor, *member_buffer, members.clone()));
                         }
                         for e in leaf_exprs(l) {
                             let mut estack = vec![e];
                             while let Some(cur) = estack.pop() {
                                 match cur {
                                     Expr::Closure { body, .. } => fstack.push((*body, false)),
-                                    Expr::Class { ctor, members, .. } => {
+                                    Expr::Class {
+                                        ctor,
+                                        member_buffer,
+                                        members,
+                                        ..
+                                    } => {
                                         fstack.push((*ctor, false));
-                                        for &m in method_refs.get(*members) {
+                                        for m in members {
+                                            fstack.push((m.func, false));
+                                        }
+                                        for &m in method_refs.get(*member_buffer) {
                                             fstack.push((m, false));
                                         }
                                     }
@@ -290,7 +303,7 @@ impl DecompileExtension for MockComponentSugar {
             }
         }
 
-        for (name, ctor, members, member_attrs) in cands.into_iter().rev() {
+        for (name, ctor, member_buffer, members) in cands.into_iter().rev() {
             if em.has_sugar_component(ctor, &name) {
                 continue;
             }
@@ -300,7 +313,7 @@ impl DecompileExtension for MockComponentSugar {
             let saved_depth = em.class_depth();
             let saved_hoisted = std::mem::take(em.hoisted_mut());
 
-            let rendered = render_mock_component(em, &name, ctor, members, &member_attrs);
+            let rendered = render_mock_component(em, &name, ctor, member_buffer, &members);
 
             let delta_stats = std::mem::replace(em.stats_mut(), saved_stats);
             let had_fb = em.current_fn_has_fallback();
@@ -390,10 +403,10 @@ fn render_mock_component(
     em: &mut Emitter<'_>,
     raw_name: &str,
     ctor: FuncId,
-    members: erek_ir::ConstId,
-    member_attrs: &[MemberAttrs],
+    member_buffer: erek_ir::ConstId,
+    members: &[erek_decompile::sugar::ClassMember],
 ) -> Option<String> {
-    let items = lit_of(em.module(), members).and_then(Lit::into_array)?;
+    let _items = lit_of(em.module(), member_buffer).and_then(Lit::into_array)?;
     em.stats_mut().classes += 1;
     let clean_name = clean_mock_component_name(raw_name);
     assert!(is_legal_ident(&clean_name));
@@ -430,26 +443,16 @@ fn render_mock_component(
 
     let prev_depth = em.class_depth();
     em.set_class_depth(prev_depth + 1);
-    let mut pending_name: Option<String> = None;
-    let mut midx = 0usize;
-    for item in &items {
-        match item {
-            Lit::String(s) => pending_name = Some(s.clone()),
-            Lit::MethodRef(mfid) => {
-                let mname = pending_name
-                    .take()
-                    .unwrap_or_else(|| format!("m${}", mfid.index()));
-                let attrs = member_attrs.get(midx);
-                midx += 1;
-                let _kind = effective_kind(em.module(), *mfid);
-                if mname == "syntheticHook" {
-                    let _ = em.render_lit_js(&Lit::String(mname));
-                    continue;
-                }
-                em.emit_class_method("", 0, &mname, *mfid, attrs, &mut out);
-            }
-            _ => {}
+    for m in members {
+        let mname = m.name.clone();
+        let mfid = m.func;
+        let attrs = m.attrs.as_ref();
+        let _kind = effective_kind(em.module(), mfid);
+        if mname == "syntheticHook" {
+            let _ = em.render_lit_js(&Lit::String(mname));
+            continue;
         }
+        em.emit_class_method("", 0, &mname, mfid, attrs, &mut out);
     }
     em.set_class_depth(prev_depth);
     out.push_str("}\n");

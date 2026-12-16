@@ -278,7 +278,7 @@ fn report_arc(
             erek_model_rn::RN_SPECIFIER_POLICY,
         );
         let reactive = Arc::new(erek_model_rn::build_rn_reactive_index(&ir, &links));
-        (links, reactive, erek_model_rn::RN_CHANNEL_CANARY_POLICY)
+        (links, reactive, erek_model_rn::RnChannels::CANARY_POLICY)
     } else {
         let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
             &ir,
@@ -286,7 +286,11 @@ fn report_arc(
             erek_model_ohos::OHOS_SPECIFIER_POLICY,
         );
         let reactive = Arc::new(erek_model_ohos::build_ohos_reactive_index(&ir, &links));
-        (links, reactive, erek_model_ohos::OHOS_CHANNEL_CANARY_POLICY)
+        (
+            links,
+            reactive,
+            erek_model_ohos::OhosChannels::CANARY_POLICY,
+        )
     };
     let base = CallGraph::build_with_reactive(&ir, &links, &reactive);
     let (graph, pta_report) = match opts.alias_rung {
@@ -302,27 +306,19 @@ fn report_arc(
                 canary_policy,
                 ..PtaConfig::default()
             };
-            let mut outcome = pta::analyze_with_links_and_roots(&ir, &links, &base, &cfg, None);
-            if outcome.stats().capped && opts.pta_budget.is_none() {
-                drop(outcome);
-                outcome = pta::analyze_with_links_and_roots(
-                    &ir,
-                    &links,
-                    &base,
-                    &PtaConfig {
-                        context_collapse_threshold: Some(0),
-                        ..cfg
-                    },
-                    None,
-                );
-            }
-            let stats = *outcome.stats();
-            let (cg, alias_rung_used) = if stats.capped {
-                drop(outcome);
-                let oracle = Rung1AliasOracle::with_links(&ir, &base, &links, None);
-                (CallGraph::refine_with_points_to(&ir, &base, &oracle), 1)
-            } else {
-                (outcome.into_parts().0, 2)
+            let stage = pta::analyze_adaptive_with_links(
+                &ir,
+                &links,
+                &base,
+                &cfg,
+                opts.pta_budget.is_none(),
+            )
+            .into_value();
+            let stats = *stage.stats();
+            let alias_rung_used = stage.alias_rung_used();
+            let cg = match stage {
+                pta::AdaptivePtaStage::Rung2 { outcome, .. } => outcome.into_parts().graph,
+                pta::AdaptivePtaStage::Rung1Fallback { graph, .. } => *graph,
             };
             let rep = PtaReport {
                 alias_rung_used,

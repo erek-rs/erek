@@ -123,9 +123,9 @@ fn exclusive_summary_kills_call_edge() {
 
     // Exclusive sanitizer: the call edge is killed, the body never runs.
     let mut config = std_config();
-    config.extra_summaries.push((
-        "sanitize".to_owned(),
-        Some(1),
+    config.extra_summaries.push(erek_taint::SummaryRule::exact(
+        "sanitize",
+        1,
         Summary::new("sanitizer: kills all taint").exclusive(),
     ));
     let report = erek_taint::run_taint(&build(), &config);
@@ -507,9 +507,8 @@ fn summary_hit_applies_flows() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = std_config();
-    config.extra_summaries.push((
-        "String".to_owned(),
-        None,
+    config.extra_summaries.push(erek_taint::SummaryRule::any(
+        "String",
         Summary::new("coercion").flow(Endpoint::Param(0), Endpoint::Return),
     ));
     let report = erek_taint::run_taint(&m, &config);
@@ -545,9 +544,9 @@ fn summary_clear_kills_taint() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = std_config();
-    config.extra_summaries.push((
-        "bleach".to_owned(),
-        Some(1),
+    config.extra_summaries.push(erek_taint::SummaryRule::exact(
+        "bleach",
+        1,
         Summary::new("sanitizer")
             .flow(Endpoint::Param(0), Endpoint::Return)
             .clear(Endpoint::Param(0)),
@@ -591,9 +590,9 @@ fn summary_base_endpoint_via_loadprop() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut config = std_config();
-    config.extra_summaries.push((
-        "coll.push".to_owned(),
-        Some(1),
+    config.extra_summaries.push(erek_taint::SummaryRule::exact(
+        "coll.push",
+        1,
         Summary::new("mutator: element taint → base").flow(Endpoint::Param(0), Endpoint::Base),
     ));
     let report = erek_taint::run_taint(&m, &config);
@@ -1154,9 +1153,8 @@ fn rung1_summary_endpoint_matches_heap_field_taint() {
         m
     };
     let config = |rung: u8| TaintConfig {
-        extra_summaries: vec![(
-            "Object.assign".to_owned(),
-            None,
+        extra_summaries: vec![erek_taint::SummaryRule::any(
+            "Object.assign",
             Summary::new("test; srcs → dst").alias_flow(Endpoint::Param(1), Endpoint::Param(0)),
         )],
         alias_rung: rung,

@@ -83,10 +83,10 @@ impl TaintPlatformModel for StubModel {
         &StubRules
     }
 
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
-        vec![(
+    fn framework_summaries(&self) -> Vec<crate::summary::SummaryRule> {
+        vec![crate::summary::SummaryRule::exact(
             "@ext.json.encode",
-            Some(1),
+            1,
             Summary::new("@ext.json.encode")
                 .flow(Endpoint::Param(0), Endpoint::Return)
                 .with_returns_primitive()
@@ -728,10 +728,19 @@ fn jsbridge_registrars_async_promise_and_thin_channel_specialization() {
         ) -> ReactiveTaintIndex {
             let mut idx =
                 ReactiveTaintIndex::from_reactive_model_bridges(ctx.module, ctx.reactive_model);
-            idx.channel_write_calls
-                .insert(self.inner_write_iid, vec![(DOMAIN_0_ANY_SYM, self.p_put_v)]);
+            idx.channel_write_calls.insert(
+                self.inner_write_iid,
+                vec![crate::reactive::ChannelValueOperand::new(
+                    DOMAIN_0_ANY_SYM,
+                    self.p_put_v,
+                )],
+            );
             idx.channel_value_operands
-                .push((DOMAIN_0_ANY_SYM, self.inner_write_iid, self.p_put_v));
+                .push(crate::reactive::ChannelValueWrite::new(
+                    DOMAIN_0_ANY_SYM,
+                    self.inner_write_iid,
+                    self.p_put_v,
+                ));
             idx.confirmed_channel_writes
                 .insert(self.inner_write_iid, ChannelDomain::DOMAIN_0);
             idx.channel_read_calls
@@ -1501,11 +1510,15 @@ fn all_sixteen_channel_domains_propagate_named_and_wildcard_without_cross_domain
                         }
                     })
                     .with_taint(move |_ctx, idx| {
-                        idx.channel_write_calls
-                            .insert(write_iid, vec![(write_csym, v_src)]);
+                        idx.channel_write_calls.insert(
+                            write_iid,
+                            vec![crate::reactive::ChannelValueOperand::new(write_csym, v_src)],
+                        );
                         idx.confirmed_channel_writes.insert(write_iid, write_dom);
                         idx.channel_value_operands
-                            .push((write_csym, write_iid, v_src));
+                            .push(crate::reactive::ChannelValueWrite::new(
+                                write_csym, write_iid, v_src,
+                            ));
                         if use_dynamic_write {
                             idx.set_dynamic_writer(write_dom);
                         }
@@ -2148,12 +2161,12 @@ fn composite_name_rules_allocates_distinct_instance_ids_and_delegates_in_order()
     let sums = comp_ab.framework_summaries();
     let shared_sum = sums
         .iter()
-        .find(|(n, a, _)| *n == "@ext.shared.fn" && *a == Some(1))
+        .find(|r| r.name == "@ext.shared.fn" && r.arity == crate::summary::ArityMatch::Exact(1))
         .expect("shared summary present");
-    assert_eq!(shared_sum.2.doc, "HostFn");
+    assert_eq!(shared_sum.summary.doc, "HostFn");
     assert!(
         sums.iter()
-            .any(|(n, a, _)| *n == "@ext.guest.only" && a.is_none())
+            .any(|r| r.name == "@ext.guest.only" && r.arity == crate::summary::ArityMatch::Any)
     );
 
     let c1 = TaintConfig {
@@ -2163,7 +2176,11 @@ fn composite_name_rules_allocates_distinct_instance_ids_and_delegates_in_order()
         sinks: vec![SinkSpec::Call {
             name: "SINK_A".to_owned(),
         }],
-        extra_summaries: vec![("custom.op".to_owned(), Some(1), Summary::new("First"))],
+        extra_summaries: vec![crate::summary::SummaryRule::exact(
+            "custom.op",
+            1,
+            Summary::new("First"),
+        )],
         lifecycle_harness: false,
         ..TaintConfig::default()
     };
@@ -2185,8 +2202,8 @@ fn composite_name_rules_allocates_distinct_instance_ids_and_delegates_in_order()
             },
         ],
         extra_summaries: vec![
-            ("custom.op".to_owned(), Some(1), Summary::new("Duplicate")),
-            ("custom.op2".to_owned(), None, Summary::new("Second")),
+            crate::summary::SummaryRule::exact("custom.op", 1, Summary::new("Duplicate")),
+            crate::summary::SummaryRule::any("custom.op2", Summary::new("Second")),
         ],
         lifecycle_harness: true,
         ..TaintConfig::default()
@@ -2198,7 +2215,7 @@ fn composite_name_rules_allocates_distinct_instance_ids_and_delegates_in_order()
     assert_eq!(composed.sources.len(), 2);
     assert_eq!(composed.sinks.len(), 2);
     assert_eq!(composed.extra_summaries.len(), 2);
-    assert_eq!(composed.extra_summaries[0].2.doc, "First");
+    assert_eq!(composed.extra_summaries[0].summary.doc, "First");
 }
 
 #[test]
@@ -4378,9 +4395,9 @@ fn builtin_summaries_false_keeps_platform_and_three_tier_precedence_in_driver() 
 
     // Run C: User `extra_summaries` overrides platform `String.raw` arity-2 (`Param(0) -> Return`)!
     let cfg_user_override = TaintConfig {
-        extra_summaries: vec![(
-            "String.raw".to_owned(),
-            Some(2),
+        extra_summaries: vec![crate::summary::SummaryRule::exact(
+            "String.raw",
+            2,
             Summary::new("user-raw-param0")
                 .flow(Endpoint::Param(0), Endpoint::Return)
                 .exclusive(),

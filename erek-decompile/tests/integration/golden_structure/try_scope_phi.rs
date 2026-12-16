@@ -256,14 +256,12 @@ fn s29_try_join_hoist_late_rejoin() {
 /// dream-gate hang, d-P5).
 #[test]
 fn s30_switch_fold_keeps_loop_break_chain() {
-    use erek_decompile::expr::Expr;
     use erek_decompile::structure::SNode;
+    use erek_decompile::sugar::{Expr, FoldStats, Lit, fold};
     let cond = |lit: f64| Expr::Compare {
         op: CmpOp::StrictEq,
         left: Box::new(Expr::Ident("x".to_string())),
-        right: Box::new(erek_decompile::expr::Expr::Lit(
-            erek_decompile::expr::Lit::Number(lit.to_bits()),
-        )),
+        right: Box::new(Expr::Lit(Lit::Number(lit.to_bits()))),
     };
     let break_arm = vec![SNode::Break { label: None }];
     let continue_arm = vec![SNode::Continue { label: None }];
@@ -276,9 +274,9 @@ fn s30_switch_fold_keeps_loop_break_chain() {
             otherwise: Vec::new(),
         }],
     }];
-    let mut stats = erek_decompile::folds::FoldStats::default();
+    let mut stats = FoldStats::default();
     let mut nodes = chain.clone();
-    erek_decompile::folds::fold(&mut nodes, &mut stats);
+    fold(&mut nodes, &mut stats);
     assert_eq!(
         nodes, chain,
         "the chain carries an unlabeled loop break — it must NOT become a switch"
@@ -368,7 +366,7 @@ fn s31_while_exit_phi_break_bypass() {
     assert_eq!(decompiled(&m), want);
 }
 
-/// s32 — the d-P8 finally fold (design §4.2 item 5): es2abc duplicates
+/// s32 — the d-P8 finally fold: es2abc duplicates
 /// the finally body onto every exit path (here: before the try arm's
 /// `return 3` and the catch's `return e + 1`) and registers a dispatch
 /// handler (switch on a phi, `case undefined:` runs the body, rethrow
@@ -1005,9 +1003,9 @@ function outer() {
 /// residue throwing the loop header's own uncaught-`await` temp.
 #[test]
 fn s39_dead_loop_exit_throw_swept() {
-    use erek_decompile::expr::Expr;
     use erek_decompile::recover::Stmt;
     use erek_decompile::structure::{Leaf, SNode};
+    use erek_decompile::sugar::{Expr, FoldStats, fold};
     let temp = |id: u32, name: &str| Expr::Temp {
         value: erek_ir::ValueId::new(id),
         name: name.to_string(),
@@ -1042,8 +1040,8 @@ fn s39_dead_loop_exit_throw_swept() {
         },
         residue,
     ];
-    let mut stats = erek_decompile::folds::FoldStats::default();
-    erek_decompile::folds::fold(&mut nodes, &mut stats);
+    let mut stats = FoldStats::default();
+    fold(&mut nodes, &mut stats);
     assert_eq!(stats.dead_exit_throw, 1, "the residue must be swept");
     assert!(
         matches!(nodes.get(1), Some(SNode::Honest(_))),
@@ -1060,9 +1058,9 @@ fn s39_dead_loop_exit_throw_swept() {
 /// unreachable — the sweep must keep it (any doubt keeps the block).
 #[test]
 fn s40_dead_loop_exit_throw_kept_live_break() {
-    use erek_decompile::expr::Expr;
     use erek_decompile::recover::Stmt;
     use erek_decompile::structure::{Leaf, SNode};
+    use erek_decompile::sugar::{Expr, FoldStats, fold};
     let temp = |id: u32, name: &str| Expr::Temp {
         value: erek_ir::ValueId::new(id),
         name: name.to_string(),
@@ -1095,8 +1093,8 @@ fn s40_dead_loop_exit_throw_kept_live_break() {
         residue,
     ];
     let before = nodes.clone();
-    let mut stats = erek_decompile::folds::FoldStats::default();
-    erek_decompile::folds::fold(&mut nodes, &mut stats);
+    let mut stats = FoldStats::default();
+    fold(&mut nodes, &mut stats);
     assert_eq!(
         stats.dead_exit_throw, 0,
         "a live exit break keeps the block"
@@ -1110,9 +1108,9 @@ fn s40_dead_loop_exit_throw_kept_live_break() {
 /// labeled jump anywhere in the loop subtree bails the proof.
 #[test]
 fn s41_dead_loop_exit_throw_kept_on_doubt() {
-    use erek_decompile::expr::Expr;
     use erek_decompile::recover::Stmt;
     use erek_decompile::structure::{Leaf, SNode};
+    use erek_decompile::sugar::{Expr, FoldStats, fold};
     let temp = |id: u32, name: &str| Expr::Temp {
         value: erek_ir::ValueId::new(id),
         name: name.to_string(),
@@ -1149,8 +1147,8 @@ fn s41_dead_loop_exit_throw_kept_on_doubt() {
         ]),
     ];
     let before = nodes.clone();
-    let mut stats = erek_decompile::folds::FoldStats::default();
-    erek_decompile::folds::fold(&mut nodes, &mut stats);
+    let mut stats = FoldStats::default();
+    fold(&mut nodes, &mut stats);
     assert_eq!(stats.dead_exit_throw, 0, "non-residue temp: keep");
     assert_eq!(nodes, before, "out-of-scope dead code stays: {nodes:#?}");
     // (b) A labeled jump anywhere in the loop subtree bails the proof.
@@ -1172,8 +1170,8 @@ fn s41_dead_loop_exit_throw_kept_on_doubt() {
         ]),
     ];
     let before = nodes.clone();
-    let mut stats = erek_decompile::folds::FoldStats::default();
-    erek_decompile::folds::fold(&mut nodes, &mut stats);
+    let mut stats = FoldStats::default();
+    fold(&mut nodes, &mut stats);
     assert_eq!(stats.dead_exit_throw, 0, "a labeled jump bails the proof");
     assert_eq!(nodes, before, "doubt keeps the block: {nodes:#?}");
 }

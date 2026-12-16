@@ -8,11 +8,11 @@
 
 use crate::common::*;
 use erek_decompile::emit::{EmitOptions, decompile_module};
-use erek_decompile::legalize::Legalizer;
 use erek_decompile::split::{
     SplitPathPolicy, decompile_module_split, normalize_record_path,
     normalize_record_path_with_policy,
 };
+use erek_decompile::sugar::Legalizer;
 use erek_ir::consts::Const;
 use erek_ir::function::{DebugData, FunctionData, Loc};
 use erek_ir::module::{

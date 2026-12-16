@@ -1,6 +1,40 @@
-//! React Native application, bridge, event-emitter, WebView, and navigation
+//! React Native application, bridge, event-emitter, `WebView`, and React Navigation
 //! entry discovery and steady-state `while (*)` [`erek_analysis::lifecycle::EntryPlan`]
-//! synthesis (`ADR-26` §3, `#110`).
+//! synthesis (`feature = "analysis"`).
+//!
+//! ## Modeled Entry Categories & Synthetic Globals ([`RnSymbols`])
+//!
+//! - **Root Components ([`RnEntryKind::AppComponent`])**: Discovered from
+//!   `AppRegistry.registerComponent(appKey, () => Root)` and
+//!   `AppRegistry.registerRunnable(appKey, fn)` across provider closures, module
+//!   imports, `RequireModule` CJS exports, and Babel interop wrappers. Class
+//!   components bind `this.props` to [`RnSymbols::INITIAL_PROPS_GLOBAL`] and
+//!   schedule `componentWillMount` / `componentDidMount`, steady-state `render` /
+//!   `shouldComponentUpdate` / `componentWillUpdate` / `componentDidUpdate`, and
+//!   `componentWillUnmount`; function components re-execute in the steady-state
+//!   loop with [`RnSymbols::INITIAL_PROPS_GLOBAL`] so React Hooks (`useState`,
+//!   `useRef`, `useReducer`, `useCallback`, `useMemo`) observe repeated renders.
+//! - **React Navigation Screens ([`RnEntryKind::NavigationScreen`])**: Discovered
+//!   from `<Stack.Screen component={...} />` (`Tab.Screen`, `Drawer.Screen`,
+//!   `React.createElement` and `react/jsx-runtime` `jsx`/`jsxs`/`jsxDEV`) and
+//!   `create*Navigator` static route objects, seeded with
+//!   [`RnSymbols::DEEP_LINK_GLOBAL`] (`{ route: { params } }`).
+//! - **Callable JS Bridge & `WebView` Handlers ([`RnEntryKind::CallableModule`],
+//!   [`RnEntryKind::WebViewMessageHandler`])**: Discovered from
+//!   `BatchedBridge.registerCallableModule(name, moduleObj)` and
+//!   `<WebView onMessage={handler} />`, seeded in steady state with
+//!   [`RnSymbols::BRIDGE_PAYLOAD_GLOBAL`].
+//! - **Deep-Link, Bridge Event & AppState Listeners ([`RnEntryKind::DeepLinkListener`],
+//!   [`RnEntryKind::BridgeEventListener`], [`RnEntryKind::AppStateListener`])**:
+//!   Discovered from `Linking.addEventListener` ([`RnSymbols::DEEP_LINK_GLOBAL`]),
+//!   `DeviceEventEmitter` / `NativeEventEmitter` ([`RnSymbols::BRIDGE_PAYLOAD_GLOBAL`]
+//!   when no intra-bundle JS `DeviceEventEmitter.emit` is present), and
+//!   `AppState.addEventListener`.
+//! - **Merged-Container Initializer Filtering**: When [`erek_ir::Module`] merges
+//!   Hermes ([`erek_ir::FrameAbi::HERMES_DEFAULT`]) guest functions with non-Hermes
+//!   host functions (e.g. hybrid RNOH bundles), [`plan_rn_entry_model`] restricts
+//!   automatic global `FuncId(0)` / `ModuleInit` scheduling to Hermes initializers
+//!   and unrequired Metro/CJS root factories.
 
 mod harness;
 mod resolve;
@@ -24,27 +58,34 @@ use self::resolve::{
 };
 use crate::metro::peel_closure_func;
 
-/// Synthetic harness function name appended to React Native modules.
-pub const RN_HARNESS_FUNC: &str = "__erek_rn_harness__";
+/// Synthetic global and lifecycle-harness symbol names used by React Native
+/// entry planning, guest bridge wiring, and taint seeding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RnSymbols;
 
-/// Synthetic global condition marker driving non-deterministic dispatch in
-/// [`RN_HARNESS_FUNC`]'s steady-state lifecycle loop.
-pub const RN_LIFECYCLE_COND_GLOBAL: &str = "__rn_lifecycle_cond__";
+impl RnSymbols {
+    /// Synthetic harness function name appended to React Native modules.
+    pub const HARNESS_FUNC: &'static str = "__erek_rn_harness__";
 
-/// Alias for [`RN_LIFECYCLE_COND_GLOBAL`].
-pub const RN_COND_GLOBAL: &str = RN_LIFECYCLE_COND_GLOBAL;
+    /// Synthetic global condition marker driving non-deterministic dispatch in
+    /// [`Self::HARNESS_FUNC`]'s steady-state lifecycle loop.
+    pub const LIFECYCLE_COND_GLOBAL: &'static str = "__rn_lifecycle_cond__";
 
-/// Synthetic global marker representing native launch `initialProps` passed into
-/// `AppRegistry.registerComponent` root components.
-pub const RN_INITIAL_PROPS_GLOBAL: &str = "__rn_initial_props__";
+    /// Alias for [`Self::LIFECYCLE_COND_GLOBAL`].
+    pub const COND_GLOBAL: &'static str = Self::LIFECYCLE_COND_GLOBAL;
 
-/// Synthetic global marker representing inbound deep-link URLs and React Navigation
-/// route parameters (`Linking`, `Stack.Screen` `{ route: { params } }`).
-pub const RN_DEEP_LINK_GLOBAL: &str = "__rn_deep_link__";
+    /// Synthetic global marker representing native launch `initialProps` passed into
+    /// `AppRegistry.registerComponent` root components.
+    pub const INITIAL_PROPS_GLOBAL: &'static str = "__rn_initial_props__";
 
-/// Synthetic global marker representing untrusted native-to-JS bridge / `WebView`
-/// `onMessage` event payloads.
-pub const RN_BRIDGE_PAYLOAD_GLOBAL: &str = "__rn_bridge_payload__";
+    /// Synthetic global marker representing inbound deep-link URLs and React Navigation
+    /// route parameters (`Linking`, `Stack.Screen` `{ route: { params } }`).
+    pub const DEEP_LINK_GLOBAL: &'static str = "__rn_deep_link__";
+
+    /// Synthetic global marker representing untrusted native-to-JS bridge / `WebView`
+    /// `onMessage` event payloads.
+    pub const BRIDGE_PAYLOAD_GLOBAL: &'static str = "__rn_bridge_payload__";
+}
 
 /// Category of a discovered React Native entry point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,7 +101,7 @@ pub enum RnEntryKind {
     DeepLinkListener,
     /// Native or JS bridge event listener (`DeviceEventEmitter` / `NativeEventEmitter`).
     BridgeEventListener {
-        /// `true` when registered on `DeviceEventEmitter` ([`crate::RN_DEVICE_EVENT_CHANNEL`]).
+        /// `true` when registered on `DeviceEventEmitter` ([`crate::RnChannels::DEVICE_EVENT`]).
         is_device_emitter: bool,
     },
     /// App foreground/background listener (`AppState.addEventListener`).

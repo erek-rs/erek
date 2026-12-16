@@ -10,7 +10,7 @@ use erek_analysis::callgraph::reactive::{
     ViewParamSyncCall, ViewRenderCall,
 };
 use erek_analysis::dataflow::const_strings::{
-    AccessorKey, AccessorPair, is_nullish_val, peel_movs_and_hole_checks,
+    AccessorKey, AccessorPair, Placement, is_nullish_val, peel_movs_and_hole_checks,
 };
 use erek_analysis::dataflow::{
     ParamBinding, StaticLexEnvIndex, const_string_sym, param_binding, peel_movs,
@@ -140,7 +140,11 @@ pub(super) fn view_hierarchy_defines_member_in(
         if own_non_bridge_inst_members.contains(&(cur, prop))
             || opaque_inst_member_classes.contains(&cur)
             || bridges_by_class_prop.contains_key(&(cur, prop))
-            || accessor_lookup.contains_key(&(cur, false, prop))
+            || accessor_lookup.contains_key(&AccessorKey {
+                class_site: cur,
+                placement: Placement::Instance,
+                prop,
+            })
         {
             return true;
         }
@@ -186,7 +190,11 @@ pub(super) fn view_family_defines_member_in(
                     if own_non_bridge_inst_members.contains(&(sub, prop))
                         || opaque_inst_member_classes.contains(&sub)
                         || bridges_by_class_prop.contains_key(&(sub, prop))
-                        || accessor_lookup.contains_key(&(sub, false, prop))
+                        || accessor_lookup.contains_key(&AccessorKey {
+                            class_site: sub,
+                            placement: Placement::Instance,
+                            prop,
+                        })
                     {
                         return true;
                     }

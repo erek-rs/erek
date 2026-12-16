@@ -10,8 +10,11 @@ pub(super) use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet, WordAcc};
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
 
-use super::factored::{CompactU32Set, FactoredGraph, FuncAnchorTable, UncVId, VId};
+use super::factored::{
+    CompactU32Set, FactoredGraph, FuncAnchorTable, SettledFactoredGraph, UncVId, VId,
+};
 use super::global_lane::GlobalLane;
 use super::sparse::SparseJumpCache;
 use super::summaries::{
@@ -293,12 +296,25 @@ pub(super) struct Supergraph<'m, 'b> {
 }
 
 impl<'m, 'b> Supergraph<'m, 'b> {
+    #[cfg(test)]
     pub(super) fn new(module: &'m Module, shared_block_func: Option<&'b [Option<FuncId>]>) -> Self {
+        Self::try_new(module, shared_block_func, None).unwrap()
+    }
+
+    pub(super) fn try_new(
+        module: &'m Module,
+        shared_block_func: Option<&'b [Option<FuncId>]>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self, ExecutionError> {
+        check_cancel(cancel)?;
         let block_func = match shared_block_func {
             Some(bf) if bf.len() >= module.blocks.len() => BlockFuncMap::Borrowed(bf),
             _ => {
                 let mut owned = vec![None; module.blocks.len()];
                 for (fi, f) in module.functions.iter().enumerate() {
+                    if (fi & 63) == 0 {
+                        check_cancel(cancel)?;
+                    }
                     let func = FuncId::new(fi as u32);
                     for &b in &f.blocks {
                         if let Some(slot) = owned.get_mut(b.index()) {
@@ -311,11 +327,11 @@ impl<'m, 'b> Supergraph<'m, 'b> {
         };
         let mut funcs = Vec::with_capacity(module.functions.len());
         funcs.resize_with(module.functions.len(), || None);
-        Supergraph {
+        Ok(Supergraph {
             module,
             block_func,
             funcs,
-        }
+        })
     }
 
     #[inline(always)]
@@ -535,6 +551,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
     ) -> Self {
         let num_funcs = module.functions.len();
         let coalesce_unc = problem.coalesce_uncaught_call_exits();
+        let global_lane_enabled = config.follow_returns_past_seeds && problem.sparse_enabled();
         Self {
             module,
             problem,
@@ -548,9 +565,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             fg: FactoredGraph::new(),
             summaries: SummaryTable::new(num_funcs, zero_id, coalesce_unc),
             sparse: SparseJumpCache::new(problem.sparse_enabled()),
-            global_lane: GlobalLane::new(
-                config.follow_returns_past_seeds && problem.sparse_enabled(),
-            ),
+            global_lane: GlobalLane::new(global_lane_enabled),
             return_arena: vec![CachedReturnSite {
                 ret_vids: Box::new([]),
                 unc_vids: Box::new([]),
@@ -588,6 +603,11 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
     }
 
     #[inline]
+    fn check_cancelled(&self) -> Result<(), ExecutionError> {
+        check_cancel(self.config.cancel.as_ref())
+    }
+
+    #[inline]
     fn try_charge_step(&mut self) -> bool {
         if let Some(limit) = self.config.step_budget
             && self.steps_taken >= limit
@@ -595,7 +615,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             self.capped = true;
             return false;
         }
-        self.steps_taken += 1;
+        self.steps_taken = self.steps_taken.saturating_add(1);
         true
     }
 
@@ -667,11 +687,20 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         self.scratch_reopened_funcs = reopened;
     }
 
-    fn intern_fact(&mut self, fact: P::Fact) -> u32 {
+    fn try_intern_fact(&mut self, fact: P::Fact) -> Result<u32, ExecutionError> {
         if let Some(&id) = self.fact_ids.get(&fact) {
-            return id;
+            return Ok(id);
         }
-        let id = self.facts.len() as u32;
+        let id = u32::try_from(self.facts.len())
+            .ok()
+            .filter(|&id| id < u32::MAX)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "IFDS interned fact table exceeded u32 limit ({})",
+                    self.facts.len()
+                ),
+            })?;
         self.fact_ids.insert(fact.clone(), id);
         self.facts.push(fact);
         if self.global_lane.is_enabled() && id != self.zero_id {
@@ -680,7 +709,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 .is_global_channel_fact(FactId(id), &self.facts[id as usize]);
             self.global_lane.set_fact_global(id, is_glob);
         }
-        id
+        Ok(id)
     }
 
     #[inline(always)]
@@ -688,13 +717,13 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         self.global_lane.is_global(fact_id)
     }
 
-    fn publish_global(
+    fn try_publish_global(
         &mut self,
         fact_id: u32,
         publisher: InstId,
         pred_fact_id: u32,
         is_initial_seed: bool,
-    ) {
+    ) -> Result<(), ExecutionError> {
         let Some(scope_key) = self.global_lane.publish(
             self.module,
             self.problem,
@@ -704,7 +733,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             pred_fact_id,
             is_initial_seed,
         ) else {
-            return;
+            return Ok(());
         };
         let mut projs = std::mem::take(&mut self.scratch_global_projs);
         projs.clear();
@@ -717,15 +746,23 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             &mut projs,
         );
         let mut last_proj: Option<(P::Fact, u32)> = None;
+        let mut drain_res = Ok(());
         for (pf, p_scope) in projs.drain(..) {
             let pid = if let Some((ref prev_pf, prev_id)) = last_proj
                 && *prev_pf == pf
             {
                 prev_id
             } else {
-                let id = self.intern_fact(pf.clone());
-                last_proj = Some((pf, id));
-                id
+                match self.try_intern_fact(pf.clone()) {
+                    Ok(id) => {
+                        last_proj = Some((pf, id));
+                        id
+                    }
+                    Err(err) => {
+                        drain_res = Err(err);
+                        break;
+                    }
+                }
             };
             if self.is_global_channel(pid) {
                 self.global_lane.publish_with_scope(
@@ -738,6 +775,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             }
         }
         self.scratch_global_projs = projs;
+        drain_res
     }
 
     fn mark_func_seeded_or_unbalanced(&mut self, func: FuncId) {
@@ -758,43 +796,48 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         }
     }
 
-    fn drain_one_global_publication(&mut self) {
+    fn try_drain_one_global_publication(&mut self) -> Result<(), ExecutionError> {
         let Some((fact_id, len)) =
             self.global_lane
                 .pop_and_collect_readers(self.module, self.problem, &self.facts)
         else {
-            return;
+            return Ok(());
         };
         for idx in 0..len {
+            if (idx & 63) == 0 {
+                self.check_cancelled()?;
+            }
             let reader_inst = self.global_lane.reader_at(idx);
             let Some(r_func) = self.graph.func_of(reader_inst) else {
                 continue;
             };
             self.mark_func_seeded_or_unbalanced(r_func);
-            self.fg.seed_normal(ZERO_ANCHOR_ID, reader_inst, fact_id);
+            self.fg
+                .try_seed_normal(ZERO_ANCHOR_ID, reader_inst, fact_id)?;
         }
+        Ok(())
     }
 
     /// Resolve `(target_node, target_fact)` via `SparseJumpCache` (when enabled
     /// and `target_fact != zero_id`) and push target `VId`s to `fg`'s active `scratch_out`.
     #[inline]
-    fn add_sparse_out_edges(
+    fn try_add_sparse_out_edges(
         &mut self,
         func: Option<FuncId>,
         target_node: InstId,
         target_fact: u32,
-    ) {
+    ) -> Result<(), ExecutionError> {
         if !self.sparse.is_enabled() || target_fact == self.zero_id {
-            let dst_vid = self.fg.intern_vid(target_node, target_fact);
+            let dst_vid = self.fg.try_intern_vid(target_node, target_fact)?;
             self.fg.push_out_edge(dst_vid);
-            return;
+            return Ok(());
         }
         let Some(f) = func.or_else(|| self.graph.func_of(target_node)) else {
-            let dst_vid = self.fg.intern_vid(target_node, target_fact);
+            let dst_vid = self.fg.try_intern_vid(target_node, target_fact)?;
             self.fg.push_out_edge(dst_vid);
-            return;
+            return Ok(());
         };
-        let span = self.sparse.resolve_at(
+        let span = self.sparse.try_resolve_at(
             &mut self.graph,
             self.module,
             self.problem,
@@ -802,33 +845,34 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             target_node,
             FactId(target_fact),
             &self.facts[target_fact as usize],
-        );
+        )?;
         for idx in 0..span.len() {
             let dst = self.sparse.target_at(span, target_node, idx);
-            let dst_vid = self.fg.intern_vid(dst, target_fact);
+            let dst_vid = self.fg.try_intern_vid(dst, target_fact)?;
             self.fg.push_out_edge(dst_vid);
         }
+        Ok(())
     }
 
     /// Seed `anchor` onto the sparse-resolved target `VId`s of `(target_node, target_fact)`
     /// inside `func` (used by Phase-2 unbalanced returns).
     #[inline]
-    fn seed_sparse_anchor(
+    fn try_seed_sparse_anchor(
         &mut self,
         anchor: u32,
         func: Option<FuncId>,
         target_node: InstId,
         target_fact: u32,
-    ) {
+    ) -> Result<(), ExecutionError> {
         if !self.sparse.is_enabled() || target_fact == self.zero_id {
-            self.fg.seed_normal(anchor, target_node, target_fact);
-            return;
+            self.fg.try_seed_normal(anchor, target_node, target_fact)?;
+            return Ok(());
         }
         let Some(f) = func.or_else(|| self.graph.func_of(target_node)) else {
-            self.fg.seed_normal(anchor, target_node, target_fact);
-            return;
+            self.fg.try_seed_normal(anchor, target_node, target_fact)?;
+            return Ok(());
         };
-        let span = self.sparse.resolve_at(
+        let span = self.sparse.try_resolve_at(
             &mut self.graph,
             self.module,
             self.problem,
@@ -836,22 +880,23 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             target_node,
             FactId(target_fact),
             &self.facts[target_fact as usize],
-        );
+        )?;
         for idx in 0..span.len() {
             let dst = self.sparse.target_at(span, target_node, idx);
-            self.fg.seed_normal(anchor, dst, target_fact);
+            self.fg.try_seed_normal(anchor, dst, target_fact)?;
         }
+        Ok(())
     }
 
     /// Drain `sink` into caller-provided `ids` scratch buffer without allocating
     /// a fresh `Vec` per edge (`#84` Part 3a).
-    fn drain_sink_into(
+    fn try_drain_sink_into(
         &mut self,
         source: u32,
         keep_zero: bool,
         mut sink: FlowSink<P::Fact>,
         ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), ExecutionError> {
         ids.clear();
         let extra_cap = usize::from(sink.pass_through) + usize::from(keep_zero);
         ids.reserve(sink.extra_ids.len() + sink.facts.len() + extra_cap);
@@ -870,37 +915,49 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 ids.push(raw_id.0);
             }
         }
+        let mut err_opt = None;
         for fact in sink.facts.drain(..) {
-            let id = self.intern_fact(fact);
-            if id == self.zero_id {
-                saw_zero = true;
+            match self.try_intern_fact(fact) {
+                Ok(id) => {
+                    if id == self.zero_id {
+                        saw_zero = true;
+                    }
+                    ids.push(id);
+                }
+                Err(err) => {
+                    err_opt = Some(err);
+                    break;
+                }
             }
-            ids.push(id);
         }
         self.scratch_sink = sink;
+        if let Some(err) = err_opt {
+            return Err(err);
+        }
         if keep_zero && !saw_zero {
             ids.push(self.zero_id);
         }
+        Ok(())
     }
 
     /// Compute a leaf flow function's interned target fact IDs into `scratch_ids`.
-    fn compute_targets(
+    fn try_compute_targets(
         &mut self,
         source: u32,
         f: impl FnOnce(&P, &Module, FactId, &P::Fact, &mut FlowSink<P::Fact>),
-    ) -> Vec<u32> {
+    ) -> Result<Vec<u32>, ExecutionError> {
         let keep_zero = source == self.zero_id;
-        self.compute_targets_with_zero(source, keep_zero, f)
+        self.try_compute_targets_with_zero(source, keep_zero, f)
     }
 
     /// Compute a leaf flow function's interned target fact IDs into `scratch_ids`,
     /// auto-injecting `Λ` only when `keep_zero` is `true`.
-    fn compute_targets_with_zero(
+    fn try_compute_targets_with_zero(
         &mut self,
         source: u32,
         keep_zero: bool,
         f: impl FnOnce(&P, &Module, FactId, &P::Fact, &mut FlowSink<P::Fact>),
-    ) -> Vec<u32> {
+    ) -> Result<Vec<u32>, ExecutionError> {
         let mut sink = std::mem::take(&mut self.scratch_sink);
         sink.clear();
         f(
@@ -911,19 +968,19 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             &mut sink,
         );
         let mut ids = std::mem::take(&mut self.scratch_ids);
-        self.drain_sink_into(source, keep_zero, sink, &mut ids);
-        ids
+        self.try_drain_sink_into(source, keep_zero, sink, &mut ids)?;
+        Ok(ids)
     }
 
     /// Compute `call_uncaught_exit_flow_out` target fact IDs into `scratch_ids`
     /// without injecting `Λ`.
-    fn compute_uncaught_targets(
+    fn try_compute_uncaught_targets(
         &mut self,
         call_site: InstId,
         callee: FuncId,
         callee_exit: InstId,
         source: u32,
-    ) -> Vec<u32> {
+    ) -> Result<Vec<u32>, ExecutionError> {
         let mut sink = std::mem::take(&mut self.scratch_sink);
         sink.clear();
         self.problem.call_uncaught_exit_flow_out(
@@ -936,12 +993,17 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             &mut sink,
         );
         let mut ids = std::mem::take(&mut self.scratch_ids);
-        self.drain_sink_into(source, false, sink, &mut ids);
-        ids
+        self.try_drain_sink_into(source, false, sink, &mut ids)?;
+        Ok(ids)
     }
 
     /// Compute `call_flow_out` target fact IDs into `scratch_call_ids`.
-    fn compute_call_targets(&mut self, call: InstId, callee: FuncId, source: u32) -> Vec<u32> {
+    fn try_compute_call_targets(
+        &mut self,
+        call: InstId,
+        callee: FuncId,
+        source: u32,
+    ) -> Result<Vec<u32>, ExecutionError> {
         let mut sink = std::mem::take(&mut self.scratch_sink);
         sink.clear();
         self.problem.call_flow_out(
@@ -955,29 +1017,34 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let keep_zero =
             source == self.zero_id && self.problem.propagate_zero_to_callee(call, callee);
         let mut ids = std::mem::take(&mut self.scratch_call_ids);
-        self.drain_sink_into(source, keep_zero, sink, &mut ids);
-        ids
+        self.try_drain_sink_into(source, keep_zero, sink, &mut ids)?;
+        Ok(ids)
     }
 
-    pub(super) fn run(mut self) -> IfdsResult<P::Fact> {
+    pub(super) fn try_run(mut self) -> Result<IfdsResult<P::Fact>, ExecutionError> {
+        self.check_cancelled()?;
         let zero_id = self.zero_id;
-        for (func, fact) in self.problem.initial_seeds() {
+        for (seed_idx, (func, fact)) in self.problem.initial_seeds().into_iter().enumerate() {
+            if (seed_idx & 63) == 0 {
+                self.check_cancelled()?;
+            }
             if let Some(flag) = self.seeded_or_unbalanced.get_mut(func.index()) {
                 *flag = true;
             }
             let Some(sp) = self.graph.start_point(func) else {
                 continue;
             };
-            let fact_id = self.intern_fact(fact);
-            self.fg.seed_normal(ZERO_ANCHOR_ID, sp, zero_id);
+            let fact_id = self.try_intern_fact(fact)?;
+            self.fg.try_seed_normal(ZERO_ANCHOR_ID, sp, zero_id)?;
             if self.is_global_channel(fact_id) {
-                self.publish_global(fact_id, sp, zero_id, true);
+                self.try_publish_global(fact_id, sp, zero_id, true)?;
             } else {
-                self.fg.seed_normal(ZERO_ANCHOR_ID, sp, fact_id);
+                self.fg.try_seed_normal(ZERO_ANCHOR_ID, sp, fact_id)?;
             }
         }
 
         loop {
+            self.check_cancelled()?;
             // Phase 1: 4-stage batched fixed point:
             //   0) Drain pending monotone global channel publications (`GlobalLane`);
             //   1) Drain all intraprocedural `VId` anchor deltas so `CallSiteId`
@@ -985,17 +1052,20 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             //   2) Drain `site_replay_worklist` (`ΔR ⋈ S_settled`);
             //   3) Drain `exit_worklist` (`R_new ⋈ ΔS`, advancing `S_settled`).
             loop {
+                self.check_cancelled()?;
                 while self.global_lane.has_work() {
+                    self.check_cancelled()?;
                     if !self.try_charge_step() {
                         break;
                     }
-                    self.drain_one_global_publication();
+                    self.try_drain_one_global_publication()?;
                 }
                 if self.capped {
                     break;
                 }
 
                 while self.fg.has_work() {
+                    self.check_cancelled()?;
                     if !self.try_charge_step() {
                         break;
                     }
@@ -1004,24 +1074,25 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     };
                     let (n, _) = self.fg.node_of(vid);
                     let flags = if !self.fg.is_expanded(vid) {
-                        self.expand_vertex_once(vid)
+                        self.try_expand_vertex_once(vid)?
                     } else {
                         self.graph.node_flags(n)
                     };
-                    self.drain_vid_delta(vid, flags);
+                    self.try_drain_vid_delta(vid, flags)?;
                 }
                 if self.capped {
                     break;
                 }
 
                 while self.summaries.has_site_replay() {
+                    self.check_cancelled()?;
                     if !self.try_charge_step() {
                         break;
                     }
                     let Some(sid) = self.summaries.pop_site_replay() else {
                         break;
                     };
-                    self.process_site_replay(sid);
+                    self.try_process_site_replay(sid)?;
                     if self.capped {
                         break;
                     }
@@ -1031,13 +1102,14 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 }
 
                 while self.summaries.has_exit_work() {
+                    self.check_cancelled()?;
                     if !self.try_charge_step() {
                         break;
                     }
                     let Some(ev) = self.summaries.pop_exit_work() else {
                         break;
                     };
-                    self.process_exit_vid(ev);
+                    self.try_process_exit_vid(ev)?;
                     if self.capped {
                         break;
                     }
@@ -1058,6 +1130,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             // Phase 2: drain any newly reopened unbalanced functions, then pop one
             // pending `Zero`-anchored unbalanced exit and loop back to Phase 1 so
             // any balanced helper calls triggered in callers run to fixed point (`#99`).
+            self.check_cancelled()?;
             self.drain_reopened_unbalanced_funcs();
             if self.pending_unbalanced_exits.is_empty() {
                 break;
@@ -1067,22 +1140,32 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             }
             if let Some(unbal) = self.pending_unbalanced_exits.pop_front() {
                 self.queued_unbalanced_exits.remove(&unbal);
-                self.process_unbalanced_exit(unbal);
+                self.try_process_unbalanced_exit(unbal)?;
                 if self.capped {
                     break;
                 }
             }
         }
 
-        let (node_facts, node_anchors, mut total_path_edges) = self.fg.into_settled();
+        self.check_cancelled()?;
+        let SettledFactoredGraph {
+            node_facts,
+            node_anchors,
+            mut total_path_edges,
+        } = self.fg.try_into_settled()?;
         let node_funcs: Box<[u32]> = node_facts
             .iter()
             .map(|&(inst, _)| self.graph.func_of(inst).map_or(u32::MAX, FuncId::raw))
             .collect();
         let settled_global = self.global_lane.into_settled(&node_facts);
-        total_path_edges += settled_global.unreached_count;
+        total_path_edges = total_path_edges
+            .checked_add(settled_global.unreached_count)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: "IFDS total path edge count overflowed usize".to_owned(),
+            })?;
         let sparse_bypassed_calls = self.sparse.into_bypassed_calls();
-        IfdsResult {
+        Ok(IfdsResult {
             facts: self.facts,
             fact_ids: self.fact_ids,
             anchors: self.anchors,
@@ -1099,15 +1182,15 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             path_edges: OnceLock::new(),
             steps_taken: self.steps_taken,
             capped: self.capped,
-        }
+        })
     }
 
-    fn drain_vid_delta(&mut self, vid: VId, flags: u8) {
+    fn try_drain_vid_delta(&mut self, vid: VId, flags: u8) -> Result<(), ExecutionError> {
         let mut v_delta = std::mem::take(&mut self.scratch_v_delta);
-        self.fg.drain_vertex_delta(vid, &mut v_delta);
+        self.fg.try_drain_vertex_delta(vid, &mut v_delta)?;
         if v_delta.set.is_empty() {
             self.scratch_v_delta = v_delta;
-            return;
+            return Ok(());
         }
         if (flags & FLAG_IS_CALL) != 0 {
             self.summaries.notify_call_delta(vid, &v_delta.set);
@@ -1118,7 +1201,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 && let Some(sp) = self.graph.start_point(func)
             {
                 let is_ret_exit = (flags & FLAG_IS_RETURN) != 0;
-                if let Some(ev) = self.summaries.resolve_exit_vid(
+                let opt_ev = match self.summaries.try_resolve_exit_vid(
                     self.module,
                     self.problem,
                     &self.facts,
@@ -1129,6 +1212,13 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     false,
                     d2,
                 ) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        self.scratch_v_delta = v_delta;
+                        return Err(err);
+                    }
+                };
+                if let Some(ev) = opt_ev {
                     let newly_added_zero = self.summaries.propagate_exit_anchors(ev, &v_delta.set);
                     if newly_added_zero
                         && self.config.follow_returns_past_seeds
@@ -1145,11 +1235,12 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             }
         }
         self.scratch_v_delta = v_delta;
+        Ok(())
     }
 
     /// Execute the anchor-independent outgoing-edge expansion of `vid` (`VId(n, d2)`)
     /// at most once across the entire solve (`#99`).
-    fn expand_vertex_once(&mut self, vid: VId) -> u8 {
+    fn try_expand_vertex_once(&mut self, vid: VId) -> Result<u8, ExecutionError> {
         self.fg.begin_out_edges();
         let (n, d2) = self.fg.node_of(vid);
         let (flags, succ_len) = self.graph.classify_node(n);
@@ -1167,7 +1258,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 &self.facts[d2 as usize],
             )
         {
-            let span = self.sparse.resolve_after_irrelevant(
+            let span = self.sparse.try_resolve_after_irrelevant(
                 &mut self.graph,
                 self.module,
                 self.problem,
@@ -1175,29 +1266,34 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 n,
                 FactId(d2),
                 &self.facts[d2 as usize],
-            );
+            )?;
             for idx in 0..span.len() {
                 let dst = self.sparse.target_at(span, n, idx);
-                let dst_vid = self.fg.intern_vid(dst, d2);
+                let dst_vid = self.fg.try_intern_vid(dst, d2)?;
                 self.fg.push_out_edge(dst_vid);
             }
-            self.fg.finish_out_edges(vid);
+            self.fg.try_finish_out_edges(vid)?;
             self.fg.mark_expanded(vid);
-            return flags;
+            return Ok(flags);
         }
         if (flags & FLAG_IS_CALL) != 0 {
-            self.expand_call_vertex(vid, n, d2);
+            self.try_expand_call_vertex(vid, n, d2)?;
         } else if succ_len > 0 {
-            self.expand_normal_vertex(n, d2, succ_len);
+            self.try_expand_normal_vertex(n, d2, succ_len)?;
         }
-        self.fg.finish_out_edges(vid);
+        self.fg.try_finish_out_edges(vid)?;
         self.fg.mark_expanded(vid);
-        flags
+        Ok(flags)
     }
 
     /// Normal flow over intraprocedural successors (including exceptional edges),
     /// evaluated once per `VId(n, d2)`.
-    fn expand_normal_vertex(&mut self, n: InstId, d2: u32, succ_len: usize) {
+    fn try_expand_normal_vertex(
+        &mut self,
+        n: InstId,
+        d2: u32,
+        succ_len: usize,
+    ) -> Result<(), ExecutionError> {
         let func = self
             .sparse
             .is_enabled()
@@ -1205,32 +1301,33 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             .flatten();
         for i in 0..succ_len {
             let succ = self.graph.normal_succ_at(n, i);
-            let targets = self.compute_targets(d2, |p, m, src_id, src, out| {
+            let targets = self.try_compute_targets(d2, |p, m, src_id, src, out| {
                 p.normal_flow_out(m, n, succ, src_id, src, out);
-            });
+            })?;
             for &t in &targets {
                 if self.is_global_channel(t) {
                     if t != d2 {
-                        self.publish_global(t, n, d2, false);
+                        self.try_publish_global(t, n, d2, false)?;
                     }
                 } else {
-                    self.add_sparse_out_edges(func, succ, t);
+                    self.try_add_sparse_out_edges(func, succ, t)?;
                 }
             }
             self.scratch_ids = targets;
         }
+        Ok(())
     }
 
     /// Evaluate and memoize anchor-independent sparse-resolved caller `ret_vids`
     /// and `unc_vids` for `(call_site, callee, exit, d_exit)` (`#99`), returning
     /// the `return_arena` index (`0` when no facts were emitted).
-    fn eval_return_site(
+    fn try_eval_return_site(
         &mut self,
         call_site: InstId,
         callee: FuncId,
         exit: InstId,
         d_exit: u32,
-    ) -> u32 {
+    ) -> Result<u32, ExecutionError> {
         let exit_flags = self.graph.node_flags(exit);
         let is_ret_exit = (exit_flags & FLAG_IS_RETURN) != 0;
         let cache_exit = if d_exit != self.zero_id
@@ -1248,10 +1345,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         } else {
             exit
         };
-        self.eval_return_site_with_key(call_site, callee, exit, cache_exit, is_ret_exit, d_exit)
+        self.try_eval_return_site_with_key(call_site, callee, exit, cache_exit, is_ret_exit, d_exit)
     }
 
-    fn eval_return_site_with_key(
+    fn try_eval_return_site_with_key(
         &mut self,
         call_site: InstId,
         callee: FuncId,
@@ -1259,10 +1356,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         cache_exit: InstId,
         is_ret_exit: bool,
         d_exit: u32,
-    ) -> u32 {
+    ) -> Result<u32, ExecutionError> {
         let key = (call_site, callee, cache_exit, d_exit);
         if let Some(&idx) = self.cached_returns.get(&key) {
-            return idx;
+            return Ok(idx);
         }
 
         let caller_func = self
@@ -1282,8 +1379,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             let keep_zero = d_exit == self.zero_id;
             for ri in 0..ret_len {
                 let ret_site = self.graph.return_site_at(call_site, ri);
-                let d5s =
-                    self.compute_targets_with_zero(d_exit, keep_zero, |p, m, src_id, src, out| {
+                let d5s = self.try_compute_targets_with_zero(
+                    d_exit,
+                    keep_zero,
+                    |p, m, src_id, src, out| {
                         p.return_flow_out(
                             m,
                             Some(call_site),
@@ -1294,7 +1393,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                             src,
                             out,
                         );
-                    });
+                    },
+                )?;
                 let mut seen_d5 = std::mem::take(&mut self.scratch_seen);
                 seen_d5.clear();
                 for &d5 in &d5s {
@@ -1314,13 +1414,13 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         had_emission = true;
                         if self.is_global_channel(d5) {
                             if d5 != d_exit {
-                                self.publish_global(d5, exit, d_exit, false);
+                                self.try_publish_global(d5, exit, d_exit, false)?;
                             }
                         } else if !self.sparse.is_enabled() || d5 == self.zero_id {
-                            let dst_vid = self.fg.intern_vid(ret_site, d5);
+                            let dst_vid = self.fg.try_intern_vid(ret_site, d5)?;
                             ret_vids.insert(dst_vid.0);
                         } else if let Some(cf) = caller_func {
-                            let span = self.sparse.resolve_at(
+                            let span = self.sparse.try_resolve_at(
                                 &mut self.graph,
                                 self.module,
                                 self.problem,
@@ -1328,14 +1428,14 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                                 ret_site,
                                 FactId(d5),
                                 &self.facts[d5 as usize],
-                            );
+                            )?;
                             for idx in 0..span.len() {
                                 let dst = self.sparse.target_at(span, ret_site, idx);
-                                let dst_vid = self.fg.intern_vid(dst, d5);
+                                let dst_vid = self.fg.try_intern_vid(dst, d5)?;
                                 ret_vids.insert(dst_vid.0);
                             }
                         } else {
-                            let dst_vid = self.fg.intern_vid(ret_site, d5);
+                            let dst_vid = self.fg.try_intern_vid(ret_site, d5)?;
                             ret_vids.insert(dst_vid.0);
                         }
                     }
@@ -1348,15 +1448,15 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let mut unc_vids = std::mem::take(&mut self.scratch_unc_vids);
         unc_vids.clear();
         if self.call_may_throw_uncaught(call_site) {
-            let d_uncaughts = self.compute_uncaught_targets(call_site, callee, exit, d_exit);
+            let d_uncaughts = self.try_compute_uncaught_targets(call_site, callee, exit, d_exit)?;
             for &d_unc in &d_uncaughts {
                 had_emission = true;
                 if self.is_global_channel(d_unc) {
                     if d_unc != d_exit {
-                        self.publish_global(d_unc, exit, d_exit, false);
+                        self.try_publish_global(d_unc, exit, d_exit, false)?;
                     }
                 } else {
-                    let uv = self.fg.intern_unc_vid(call_site, d_unc);
+                    let uv = self.fg.try_intern_unc_vid(call_site, d_unc)?;
                     unc_vids.insert(uv.0);
                 }
             }
@@ -1366,7 +1466,16 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let idx = if !had_emission && ret_vids.is_empty() && unc_vids.is_empty() {
             0
         } else {
-            let idx = self.return_arena.len() as u32;
+            let idx = u32::try_from(self.return_arena.len())
+                .ok()
+                .filter(|&i| i < u32::MAX)
+                .ok_or_else(|| ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "TabulationState return_arena overflow ({})",
+                        self.return_arena.len()
+                    ),
+                })?;
             self.return_arena.push(CachedReturnSite {
                 ret_vids: ret_vids.items().into(),
                 unc_vids: unc_vids.items().into(),
@@ -1377,14 +1486,14 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         self.scratch_ret_vids = ret_vids;
         self.scratch_unc_vids = unc_vids;
         self.cached_returns.insert(key, idx);
-        idx
+        Ok(idx)
     }
 
     #[expect(
         clippy::too_many_arguments,
         reason = "evaluates and caches uncaught-only identity/other transitions keyed by (sid, cache_exit, d_exit)"
     )]
-    fn eval_uncaught_only(
+    fn try_eval_uncaught_only(
         &mut self,
         sid: CallSiteId,
         call_site: InstId,
@@ -1393,19 +1502,19 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         rep_exit: InstId,
         cache_exit: InstId,
         d_exit: u32,
-    ) -> UncaughtOnlyCache {
+    ) -> Result<UncaughtOnlyCache, ExecutionError> {
         let key = (sid, cache_exit, d_exit);
         let mut other_uvs = std::mem::take(&mut self.scratch_unc_vids);
         other_uvs.clear();
         let mut saw_self = false;
-        let d_uncaughts = self.compute_uncaught_targets(call_site, callee, rep_exit, d_exit);
+        let d_uncaughts = self.try_compute_uncaught_targets(call_site, callee, rep_exit, d_exit)?;
         for &d_unc in &d_uncaughts {
             if d_unc == d_exit {
                 saw_self = true;
             } else if self.is_global_channel(d_unc) {
-                self.publish_global(d_unc, rep_exit, d_exit, false);
+                self.try_publish_global(d_unc, rep_exit, d_exit, false)?;
             } else {
-                let uv = self.fg.intern_unc_vid(call_site, d_unc);
+                let uv = self.fg.try_intern_unc_vid(call_site, d_unc)?;
                 other_uvs.insert(uv.0);
             }
         }
@@ -1415,7 +1524,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             && let Some(cf) = caller_func
             && let Some(caller_sp) = self.graph.start_point(cf)
         {
-            self.summaries.resolve_exit_vid(
+            self.summaries.try_resolve_exit_vid(
                 self.module,
                 self.problem,
                 &self.facts,
@@ -1425,7 +1534,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 false,
                 true,
                 d_exit,
-            )
+            )?
         } else {
             None
         };
@@ -1436,9 +1545,31 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 None => UncaughtOnlyCache::Empty,
             }
         } else {
-            let start = self.uncaught_only_arena.len() as u32;
+            let start = u32::try_from(self.uncaught_only_arena.len()).map_err(|_| {
+                ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "TabulationState uncaught_only_arena overflow ({})",
+                        self.uncaught_only_arena.len()
+                    ),
+                }
+            })?;
             let items = other_uvs.items();
-            let len = u16::try_from(items.len()).unwrap_or(u16::MAX);
+            let len = u16::try_from(items.len()).map_err(|_| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "TabulationState uncaught_only span overflow ({})",
+                    items.len()
+                ),
+            })?;
+            if u64::from(start) + u64::from(len) > u64::from(u32::MAX) {
+                return Err(ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "TabulationState uncaught_only_arena overflow ({start} + {len})"
+                    ),
+                });
+            }
             self.uncaught_only_arena
                 .extend_from_slice(&items[..len as usize]);
             UncaughtOnlyCache::Other {
@@ -1449,7 +1580,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         };
         self.scratch_unc_vids = other_uvs;
         self.cached_uncaught_only.insert(key, entry);
-        entry
+        Ok(entry)
     }
 
     #[inline]
@@ -1483,23 +1614,23 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
 
     /// Propagate bulk caller anchors onto an `UncVId(call_site, d_unc)` and its
     /// owning caller `ExitVId` (`#99`).
-    fn propagate_uncaught_anchors(
+    fn try_propagate_uncaught_anchors(
         &mut self,
         unc_vid: UncVId,
         caller_func: Option<FuncId>,
         anchors: &HybridBitSet,
-    ) {
+    ) -> Result<(), ExecutionError> {
         if self.fg.union_unc_anchors(unc_vid, anchors) == 0 {
-            return;
+            return Ok(());
         }
         let Some(cf) = caller_func else {
-            return;
+            return Ok(());
         };
         let Some(caller_sp) = self.graph.start_point(cf) else {
-            return;
+            return Ok(());
         };
         let (call_site, d_unc) = self.fg.unc_node_of(unc_vid);
-        if let Some(caller_ev) = self.summaries.resolve_exit_vid(
+        if let Some(caller_ev) = self.summaries.try_resolve_exit_vid(
             self.module,
             self.problem,
             &self.facts,
@@ -1509,7 +1640,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             false,
             true,
             d_unc,
-        ) {
+        )? {
             let newly_added_zero = self.summaries.propagate_exit_anchors(caller_ev, anchors);
             if newly_added_zero
                 && self.config.follow_returns_past_seeds
@@ -1523,26 +1654,27 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 self.enqueue_unbalanced_exit(cf, rep_exit, d_unc);
             }
         }
+        Ok(())
     }
 
     /// Zero-copy single-contributor uncaught propagation from `src_vid` (`#99`).
-    fn propagate_uncaught_from_vid(
+    fn try_propagate_uncaught_from_vid(
         &mut self,
         unc_vid: UncVId,
         src_vid: VId,
         caller_func: Option<FuncId>,
-    ) {
+    ) -> Result<(), ExecutionError> {
         if self.fg.union_unc_from_vid(unc_vid, src_vid) == 0 {
-            return;
+            return Ok(());
         }
         let Some(cf) = caller_func else {
-            return;
+            return Ok(());
         };
         let Some(caller_sp) = self.graph.start_point(cf) else {
-            return;
+            return Ok(());
         };
         let (call_site, d_unc) = self.fg.unc_node_of(unc_vid);
-        if let Some(caller_ev) = self.summaries.resolve_exit_vid(
+        if let Some(caller_ev) = self.summaries.try_resolve_exit_vid(
             self.module,
             self.problem,
             &self.facts,
@@ -1552,7 +1684,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             false,
             true,
             d_unc,
-        ) {
+        )? {
             let newly_added_zero = self
                 .summaries
                 .propagate_exit_anchors(caller_ev, self.fg.anchors_of(src_vid));
@@ -1568,30 +1700,31 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 self.enqueue_unbalanced_exit(cf, rep_exit, d_unc);
             }
         }
+        Ok(())
     }
 
     /// Zero-copy `site.all_caller_anchors` uncaught propagation onto `unc_vid` (`#99`).
-    fn propagate_uncaught_site_all_ca(
+    fn try_propagate_uncaught_site_all_ca(
         &mut self,
         unc_vid: UncVId,
         sid: CallSiteId,
         caller_func: Option<FuncId>,
-    ) {
+    ) -> Result<(), ExecutionError> {
         if self
             .fg
             .union_unc_anchors(unc_vid, &self.summaries.site(sid).all_caller_anchors)
             == 0
         {
-            return;
+            return Ok(());
         }
         let Some(cf) = caller_func else {
-            return;
+            return Ok(());
         };
         let Some(caller_sp) = self.graph.start_point(cf) else {
-            return;
+            return Ok(());
         };
         let (call_site, d_unc) = self.fg.unc_node_of(unc_vid);
-        if let Some(caller_ev) = self.summaries.resolve_exit_vid(
+        if let Some(caller_ev) = self.summaries.try_resolve_exit_vid(
             self.module,
             self.problem,
             &self.facts,
@@ -1601,7 +1734,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             false,
             true,
             d_unc,
-        ) {
+        )? {
             let newly_added_zero = self.summaries.propagate_site_all_ca_to_exit(sid, caller_ev);
             if newly_added_zero
                 && self.config.follow_returns_past_seeds
@@ -1615,43 +1748,50 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 self.enqueue_unbalanced_exit(cf, rep_exit, d_unc);
             }
         }
+        Ok(())
     }
 
     #[inline]
-    fn propagate_join_all_ca(&mut self, sid: CallSiteId, r_idx: u32, caller_func: Option<FuncId>) {
+    fn try_propagate_join_all_ca(
+        &mut self,
+        sid: CallSiteId,
+        r_idx: u32,
+        caller_func: Option<FuncId>,
+    ) -> Result<(), ExecutionError> {
         {
             let all_ca = &self.summaries.site(sid).all_caller_anchors;
             for &rv in &self.return_arena[r_idx as usize].ret_vids {
-                self.fg.propagate_vid_anchors(VId(rv), all_ca);
+                self.fg.try_propagate_vid_anchors(VId(rv), all_ca)?;
             }
         }
         if !self.summaries.site(sid).all_caller_anchors.is_empty() {
             let unc_len = self.return_arena[r_idx as usize].unc_vids.len();
             for uti in 0..unc_len {
                 let raw_uv = self.return_arena[r_idx as usize].unc_vids[uti];
-                self.propagate_uncaught_site_all_ca(UncVId(raw_uv), sid, caller_func);
+                self.try_propagate_uncaught_site_all_ca(UncVId(raw_uv), sid, caller_func)?;
             }
         }
+        Ok(())
     }
 
     /// Seed a single `anchor` onto `unc_vid` and its caller `ExitVId` (Phase 2).
-    fn seed_uncaught_anchor_to_caller(
+    fn try_seed_uncaught_anchor_to_caller(
         &mut self,
         anchor: u32,
         unc_vid: UncVId,
         caller_func: Option<FuncId>,
-    ) {
+    ) -> Result<(), ExecutionError> {
         if !self.fg.insert_unc_anchor(unc_vid, anchor) {
-            return;
+            return Ok(());
         }
         let Some(cf) = caller_func else {
-            return;
+            return Ok(());
         };
         let Some(caller_sp) = self.graph.start_point(cf) else {
-            return;
+            return Ok(());
         };
         let (call_site, d_unc) = self.fg.unc_node_of(unc_vid);
-        if let Some(caller_ev) = self.summaries.resolve_exit_vid(
+        if let Some(caller_ev) = self.summaries.try_resolve_exit_vid(
             self.module,
             self.problem,
             &self.facts,
@@ -1661,7 +1801,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             false,
             true,
             d_unc,
-        ) {
+        )? {
             let newly_added_zero = self.summaries.seed_exit_anchor(caller_ev, anchor);
             if newly_added_zero
                 && self.config.follow_returns_past_seeds
@@ -1675,11 +1815,17 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 self.enqueue_unbalanced_exit(cf, rep_exit, d_unc);
             }
         }
+        Ok(())
     }
 
     /// Caller-side one-time expansion for `VId(n, d2)` (`#99`): callee entry
     /// self-loops + `(CallSiteId, d3)` registration + call-to-return bypass.
-    fn expand_call_vertex(&mut self, vid: VId, n: InstId, d2: u32) {
+    fn try_expand_call_vertex(
+        &mut self,
+        vid: VId,
+        n: InstId,
+        d2: u32,
+    ) -> Result<(), ExecutionError> {
         let caller_func = self.graph.func_of(n);
         let may_throw_uncaught = self.call_may_throw_uncaught(n);
         let has_exc_handler = self.graph.call_has_exc_handler(n);
@@ -1702,7 +1848,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 let Some(sp) = self.graph.start_point(callee) else {
                     continue;
                 };
-                let d3s = self.compute_call_targets(n, callee, d2);
+                let d3s = self.try_compute_call_targets(n, callee, d2)?;
                 if d3s.is_empty() {
                     self.scratch_call_ids = d3s;
                     continue;
@@ -1716,20 +1862,25 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     }
                     if self.is_global_channel(d3) {
                         if d3 != d2 {
-                            self.publish_global(d3, n, d2, false);
+                            self.try_publish_global(d3, n, d2, false)?;
                         }
                         continue;
                     }
-                    let sid = *opt_sid.get_or_insert_with(|| {
-                        self.summaries.intern_call_site(
-                            n,
-                            callee,
-                            caller_func,
-                            may_throw_uncaught,
-                            skip_all_non_ret,
-                        )
-                    });
-                    let d3_aid = self.anchors.intern(Some(callee), d3);
+                    let sid = match opt_sid {
+                        Some(sid) => sid,
+                        None => {
+                            let sid = self.summaries.try_intern_call_site(
+                                n,
+                                callee,
+                                caller_func,
+                                may_throw_uncaught,
+                                skip_all_non_ret,
+                            )?;
+                            opt_sid = Some(sid);
+                            sid
+                        }
+                    };
+                    let d3_aid = self.anchors.try_intern(Some(callee), d3)?;
                     let is_id = d2 == d3;
                     let (sub_ret, sub_non_ret) = if is_id {
                         self.problem.classify_identity_ctr_subsumption(
@@ -1742,9 +1893,15 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     } else {
                         (false, false)
                     };
-                    self.fg.seed_normal(d3_aid, sp, d3);
-                    self.summaries
-                        .register_call_d3(sid, d3_aid, vid, is_id, sub_ret, sub_non_ret);
+                    self.fg.try_seed_normal(d3_aid, sp, d3)?;
+                    self.summaries.try_register_call_d3(
+                        sid,
+                        d3_aid,
+                        vid,
+                        is_id,
+                        sub_ret,
+                        sub_non_ret,
+                    )?;
                     regs.push((sid, d3_aid));
                 }
                 self.scratch_seen = seen_d3;
@@ -1759,9 +1916,9 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let ret_len = self.graph.return_site_len(n);
         for ri in 0..ret_len {
             let ret_site = self.graph.return_site_at(n, ri);
-            let d6s = self.compute_targets(d2, |p, m, src_id, src, out| {
+            let d6s = self.try_compute_targets(d2, |p, m, src_id, src, out| {
                 p.call_to_return_flow_out(m, n, ret_site, src_id, src, out);
-            });
+            })?;
             let mut seen_d6 = std::mem::take(&mut self.scratch_seen);
             seen_d6.clear();
             for &d6 in &d6s {
@@ -1770,33 +1927,35 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 }
                 if self.is_global_channel(d6) {
                     if d6 != d2 {
-                        self.publish_global(d6, n, d2, false);
+                        self.try_publish_global(d6, n, d2, false)?;
                     }
                 } else {
-                    self.add_sparse_out_edges(sparse_caller_func, ret_site, d6);
+                    self.try_add_sparse_out_edges(sparse_caller_func, ret_site, d6)?;
                 }
             }
             self.scratch_seen = seen_d6;
             self.scratch_ids = d6s;
         }
+        Ok(())
     }
 
     /// Join one `(site_id, exit_vid)` pair over `cand_d3s ∩ site_filter_d3s`
     /// (`cand_d3s = e_delta, site_filter_d3s = site.d3_set` in Direction 1;
     /// `cand_d3s = pending_d3s, site_filter_d3s = e_settled` in Direction 2),
-    /// returning `false` only if `step_budget` stopped mid-join.
-    fn join_site_and_exit(
+    /// returning `Ok(false)` only if `step_budget` stopped mid-join.
+    fn try_join_site_and_exit(
         &mut self,
         sid: CallSiteId,
         ev: ExitVId,
         cand_d3s: &HybridBitSet,
         is_exit_dir: bool,
         any_joined: &mut bool,
-    ) -> bool {
+    ) -> Result<bool, ExecutionError> {
+        self.check_cancelled()?;
         let en = self.summaries.exit_node(ev);
         let site = self.summaries.site(sid);
         if site.skip_all_non_ret && !en.is_ret_exit {
-            return true;
+            return Ok(true);
         }
         let filter_set = if is_exit_dir {
             &site.d3_set
@@ -1804,7 +1963,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             self.summaries.exit_settled_anchors(ev)
         };
         if !filter_set.intersects(cand_d3s) {
-            return true;
+            return Ok(true);
         }
 
         let call_site = site.call_site;
@@ -1896,17 +2055,17 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 Some(UncaughtOnlyCache::Empty) => UncaughtOnlyCache::Empty,
                 Some(cached) => {
                     if *any_joined && !self.try_charge_step() {
-                        return false;
+                        return Ok(false);
                     }
                     *any_joined = true;
                     cached
                 }
                 None => {
                     if *any_joined && !self.try_charge_step() {
-                        return false;
+                        return Ok(false);
                     }
                     *any_joined = true;
-                    self.eval_uncaught_only(
+                    self.try_eval_uncaught_only(
                         sid,
                         call_site,
                         callee,
@@ -1914,7 +2073,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         rep_exit,
                         cache_exit,
                         d_exit,
-                    )
+                    )?
                 }
             };
             match resolved {
@@ -1944,7 +2103,11 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         let end = start as usize + usize::from(len);
                         for idx in (start as usize)..end {
                             let raw_uv = self.uncaught_only_arena[idx];
-                            self.propagate_uncaught_from_vid(UncVId(raw_uv), id_cv, caller_func);
+                            self.try_propagate_uncaught_from_vid(
+                                UncVId(raw_uv),
+                                id_cv,
+                                caller_func,
+                            )?;
                         }
                     }
                 }
@@ -1952,29 +2115,29 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         }
 
         if !has_normal_contributors {
-            return true;
+            return Ok(true);
         }
         if let Some(&0) = self
             .cached_returns
             .get(&(call_site, callee, cache_exit, d_exit))
         {
-            return true;
+            return Ok(true);
         }
         if *any_joined && !self.try_charge_step() {
-            return false;
+            return Ok(false);
         }
         *any_joined = true;
 
-        let r_idx = self.eval_return_site_with_key(
+        let r_idx = self.try_eval_return_site_with_key(
             call_site,
             callee,
             rep_exit,
             cache_exit,
             is_ret_exit,
             d_exit,
-        );
+        )?;
         if r_idx == 0 {
-            return true;
+            return Ok(true);
         }
 
         // Saturation short-circuit: if every `rv` and `uv` already contains
@@ -1992,7 +2155,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     .all(|&uv| all_ca.is_subset_of(self.fg.unc_anchors_of(UncVId(uv))))
         };
         if saturated {
-            return true;
+            return Ok(true);
         }
 
         // Fast path when every `d3` of `site` is active and `id_cv` is not excluded:
@@ -2011,8 +2174,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         };
 
         if use_all_ca {
-            self.propagate_join_all_ca(sid, r_idx, caller_func);
-            return true;
+            self.try_propagate_join_all_ca(sid, r_idx, caller_func)?;
+            return Ok(true);
         }
 
         // General path: sandwich short-circuit as soon as any contributor `cv`
@@ -2076,50 +2239,63 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             });
         }
         if reached_all_ca {
-            self.propagate_join_all_ca(sid, r_idx, caller_func);
-            return true;
+            self.try_propagate_join_all_ca(sid, r_idx, caller_func)?;
+            return Ok(true);
         }
         if !multi_used {
             let Some(only_cv) = single_cv else {
-                return true;
+                return Ok(true);
             };
             for &rv in &self.return_arena[r_idx as usize].ret_vids {
-                self.fg.propagate_vid_from_vid(VId(rv), only_cv);
+                self.fg.try_propagate_vid_from_vid(VId(rv), only_cv)?;
             }
             let unc_len = self.return_arena[r_idx as usize].unc_vids.len();
             for uti in 0..unc_len {
                 let raw_uv = self.return_arena[r_idx as usize].unc_vids[uti];
-                self.propagate_uncaught_from_vid(UncVId(raw_uv), only_cv, caller_func);
+                self.try_propagate_uncaught_from_vid(UncVId(raw_uv), only_cv, caller_func)?;
             }
-            return true;
+            return Ok(true);
         }
 
         if self.scratch_ca_acc.is_empty() {
-            return true;
+            return Ok(true);
         }
         let mut ca_delta = std::mem::take(&mut self.scratch_ca_delta);
         self.scratch_ca_acc.drain_into_scratch(&mut ca_delta);
+        let mut join_res = Ok(());
         if !ca_delta.set.is_empty() {
             for &rv in &self.return_arena[r_idx as usize].ret_vids {
-                self.fg.propagate_vid_anchors(VId(rv), &ca_delta.set);
+                if let Err(err) = self.fg.try_propagate_vid_anchors(VId(rv), &ca_delta.set) {
+                    join_res = Err(err);
+                    break;
+                }
             }
-            let unc_len = self.return_arena[r_idx as usize].unc_vids.len();
-            for uti in 0..unc_len {
-                let raw_uv = self.return_arena[r_idx as usize].unc_vids[uti];
-                self.propagate_uncaught_anchors(UncVId(raw_uv), caller_func, &ca_delta.set);
+            if join_res.is_ok() {
+                let unc_len = self.return_arena[r_idx as usize].unc_vids.len();
+                for uti in 0..unc_len {
+                    let raw_uv = self.return_arena[r_idx as usize].unc_vids[uti];
+                    if let Err(err) = self.try_propagate_uncaught_anchors(
+                        UncVId(raw_uv),
+                        caller_func,
+                        &ca_delta.set,
+                    ) {
+                        join_res = Err(err);
+                        break;
+                    }
+                }
             }
         }
         self.scratch_ca_delta = ca_delta;
-        true
+        join_res.map(|()| true)
     }
 
     /// Direction 1: callee `ExitVId` delta joined against matching `(call_site, callee)` sites (`#99`).
-    fn process_exit_vid(&mut self, ev: ExitVId) {
+    fn try_process_exit_vid(&mut self, ev: ExitVId) -> Result<(), ExecutionError> {
         let mut e_delta = std::mem::take(&mut self.scratch_e_delta);
         self.summaries.drain_and_settle_exit(ev, &mut e_delta);
         if e_delta.set.is_empty() {
             self.scratch_e_delta = e_delta;
-            return;
+            return Ok(());
         }
         let callee = self.summaries.exit_node(ev).func;
         let mut match_sids = std::mem::take(&mut self.scratch_match_sids);
@@ -2130,22 +2306,29 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             &mut self.scratch_match_sid_seen,
         );
         let mut any_joined = false;
+        let mut res = Ok(());
         for &sid in &match_sids {
-            if !self.join_site_and_exit(sid, ev, &e_delta.set, true, &mut any_joined) {
-                break;
+            match self.try_join_site_and_exit(sid, ev, &e_delta.set, true, &mut any_joined) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
             }
         }
         self.scratch_match_sids = match_sids;
         self.scratch_e_delta = e_delta;
+        res
     }
 
     /// Direction 2: caller `CallSiteId` `pending_d3s` joined against matching settled `ExitVId`s (`#99`).
-    fn process_site_replay(&mut self, sid: CallSiteId) {
+    fn try_process_site_replay(&mut self, sid: CallSiteId) -> Result<(), ExecutionError> {
         let mut pending_d3s = std::mem::take(&mut self.scratch_site_d3s);
         self.summaries.drain_site_pending_d3s(sid, &mut pending_d3s);
         if pending_d3s.set.is_empty() {
             self.scratch_site_d3s = pending_d3s;
-            return;
+            return Ok(());
         }
         let callee = self.summaries.site(sid).callee;
         let mut replay_evs = std::mem::take(&mut self.scratch_replay_evs);
@@ -2156,20 +2339,31 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             &mut self.scratch_replay_ev_seen,
         );
         let mut any_joined = false;
+        let mut res = Ok(());
         for &ev in &replay_evs {
-            if !self.join_site_and_exit(sid, ev, &pending_d3s.set, false, &mut any_joined) {
-                break;
+            match self.try_join_site_and_exit(sid, ev, &pending_d3s.set, false, &mut any_joined) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
             }
         }
         self.scratch_replay_evs = replay_evs;
         self.scratch_site_d3s = pending_d3s;
+        res
     }
 
     /// Phase-2 unbalanced return propagation for `(func, exit, d2)` (`#99`).
-    fn process_unbalanced_exit(&mut self, item: (FuncId, InstId, u32)) {
+    fn try_process_unbalanced_exit(
+        &mut self,
+        item: (FuncId, InstId, u32),
+    ) -> Result<(), ExecutionError> {
+        self.check_cancelled()?;
         let (func, exit, d2) = item;
         if self.graph.start_point(func).is_none() {
-            return;
+            return Ok(());
         }
         let callgraph = self.callgraph;
         let callers = callgraph.callers_of(func);
@@ -2186,17 +2380,17 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 )
             {
                 let ignored =
-                    self.compute_targets_with_zero(d2, false, |p, m, src_id, src, out| {
+                    self.try_compute_targets_with_zero(d2, false, |p, m, src_id, src, out| {
                         p.return_flow_out(m, None, func, exit, None, src_id, src, out);
-                    });
+                    })?;
                 for &d5 in &ignored {
                     if self.is_global_channel(d5) && d5 != d2 {
-                        self.publish_global(d5, exit, d2, false);
+                        self.try_publish_global(d5, exit, d2, false)?;
                     }
                 }
                 self.scratch_ids = ignored;
             }
-            return;
+            return Ok(());
         }
 
         let is_ret_exit = self.graph.is_return(exit);
@@ -2204,8 +2398,9 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             !is_ret_exit && self.problem.uncaught_exit_requires_handler_or_observer();
 
         for (ci_idx, &call_site) in callers.iter().enumerate() {
+            self.check_cancelled()?;
             if ci_idx > 0 && !self.try_charge_step() {
-                return;
+                return Ok(());
             }
             let call_has_handler = self.graph.call_has_exc_handler(call_site);
             if uncaught_needs_handler_or_obs
@@ -2240,23 +2435,23 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
 
             let mut returned_to_caller = false;
             if d2 != self.zero_id {
-                let r_idx = self.eval_return_site(call_site, func, exit, d2);
+                let r_idx = self.try_eval_return_site(call_site, func, exit, d2)?;
                 if r_idx != 0 {
                     returned_to_caller = self.return_arena[r_idx as usize].had_emission;
                     if !already_balanced_from_zero {
                         let ret_len = self.return_arena[r_idx as usize].ret_vids.len();
                         for rti in 0..ret_len {
                             let dst_vid = VId(self.return_arena[r_idx as usize].ret_vids[rti]);
-                            self.fg.seed_vid_anchor(dst_vid, ZERO_ANCHOR_ID);
+                            self.fg.try_seed_vid_anchor(dst_vid, ZERO_ANCHOR_ID)?;
                         }
                         let unc_len = self.return_arena[r_idx as usize].unc_vids.len();
                         for uti in 0..unc_len {
                             let unc_vid = UncVId(self.return_arena[r_idx as usize].unc_vids[uti]);
-                            self.seed_uncaught_anchor_to_caller(
+                            self.try_seed_uncaught_anchor_to_caller(
                                 ZERO_ANCHOR_ID,
                                 unc_vid,
                                 caller_func,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -2265,8 +2460,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     let ret_len = self.graph.return_site_len(call_site);
                     for ri in 0..ret_len {
                         let ret_site = self.graph.return_site_at(call_site, ri);
-                        let d5s =
-                            self.compute_targets_with_zero(d2, false, |p, m, src_id, src, out| {
+                        let d5s = self.try_compute_targets_with_zero(
+                            d2,
+                            false,
+                            |p, m, src_id, src, out| {
                                 p.return_flow_out(
                                     m,
                                     Some(call_site),
@@ -2277,7 +2474,8 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                                     src,
                                     out,
                                 );
-                            });
+                            },
+                        )?;
                         for &d5 in &d5s {
                             if d5 == self.zero_id
                                 || self.problem.retain_returned_fact(
@@ -2292,15 +2490,15 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                                 returned_to_caller = true;
                                 if self.is_global_channel(d5) {
                                     if d5 != d2 {
-                                        self.publish_global(d5, exit, d2, false);
+                                        self.try_publish_global(d5, exit, d2, false)?;
                                     }
                                 } else if !already_balanced_from_zero {
-                                    self.seed_sparse_anchor(
+                                    self.try_seed_sparse_anchor(
                                         ZERO_ANCHOR_ID,
                                         caller_func,
                                         ret_site,
                                         d5,
-                                    );
+                                    )?;
                                 }
                             }
                         }
@@ -2308,21 +2506,22 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     }
                 }
                 if self.call_may_throw_uncaught(call_site) {
-                    let d_uncaughts = self.compute_uncaught_targets(call_site, func, exit, d2);
+                    let d_uncaughts =
+                        self.try_compute_uncaught_targets(call_site, func, exit, d2)?;
                     if !d_uncaughts.is_empty() {
                         returned_to_caller = true;
                         for &d_unc in &d_uncaughts {
                             if self.is_global_channel(d_unc) {
                                 if d_unc != d2 {
-                                    self.publish_global(d_unc, exit, d2, false);
+                                    self.try_publish_global(d_unc, exit, d2, false)?;
                                 }
                             } else if !already_balanced_from_zero {
-                                let uv = self.fg.intern_unc_vid(call_site, d_unc);
-                                self.seed_uncaught_anchor_to_caller(
+                                let uv = self.fg.try_intern_unc_vid(call_site, d_unc)?;
+                                self.try_seed_uncaught_anchor_to_caller(
                                     ZERO_ANCHOR_ID,
                                     uv,
                                     caller_func,
-                                );
+                                )?;
                             }
                         }
                     }
@@ -2334,5 +2533,6 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 self.mark_func_seeded_or_unbalanced(cf);
             }
         }
+        Ok(())
     }
 }

@@ -3,7 +3,18 @@
 
 use super::*;
 
-pub(in crate::structure) type TryPrologue = (BTreeSet<BlockId>, Vec<RegionId>, Follow);
+#[derive(Clone)]
+pub(in crate::structure) struct TryPrologue {
+    pub(in crate::structure) protected: BTreeSet<BlockId>,
+    pub(in crate::structure) regions: Vec<RegionId>,
+    pub(in crate::structure) follow: Follow,
+}
+
+#[derive(Clone)]
+pub(in crate::structure) struct JoinLevel {
+    pub(in crate::structure) head: BlockId,
+    pub(in crate::structure) set: JoinSet,
+}
 
 pub(in crate::structure) struct DeabsorbState {
     pub(in crate::structure) region: usize,
@@ -11,7 +22,7 @@ pub(in crate::structure) struct DeabsorbState {
     pub(in crate::structure) chain: Vec<(usize, usize)>,
     pub(in crate::structure) chain_prots: Vec<BTreeSet<BlockId>>,
     pub(in crate::structure) prologues: Vec<TryPrologue>,
-    pub(in crate::structure) joins: Vec<Option<(BlockId, BTreeSet<BlockId>)>>,
+    pub(in crate::structure) joins: Vec<Option<JoinLevel>>,
     pub(in crate::structure) enclosed: Vec<(BlockId, BlockId)>,
     pub(in crate::structure) follow_chain: Vec<BlockId>,
     pub(in crate::structure) join_union: BTreeSet<BlockId>,
@@ -832,7 +843,7 @@ impl<'m> Ctx<'m> {
         j: BlockId,
         tower: &[BlockId],
         clause: &[usize],
-        joins: &[Option<(BlockId, BTreeSet<BlockId>)>],
+        joins: &[Option<JoinLevel>],
         m: usize,
     ) -> bool {
         let Some(qs) = self.handler_root_plans.get(&hp).cloned() else {
@@ -854,7 +865,7 @@ impl<'m> Ctx<'m> {
                 let Some(first) = (c..=m).find(|&lvl_x| joins[lvl_x].is_some()) else {
                     return false;
                 };
-                let Some((head, set)) = &joins[first] else {
+                let Some(JoinLevel { head, set }) = &joins[first] else {
                     return false;
                 };
                 if set.contains(&j) && (*head == j || self.trampoline_only_path(*head, j)) {
@@ -864,10 +875,10 @@ impl<'m> Ctx<'m> {
             // Site inside a join set: the fall-out lands mid-tree; the
             // top-level check (the caller's tree walk) owns the rest.
             for jl in joins.iter().flatten() {
-                let site: BTreeSet<BlockId> = prot.intersection(&jl.1).copied().collect();
+                let site: BTreeSet<BlockId> = prot.intersection(&jl.set.blocks).copied().collect();
                 if !site.is_empty()
-                    && jl.1.contains(&j)
-                    && self.trampoline_tail(&site, j, &jl.1, &prot)
+                    && jl.set.contains(&j)
+                    && self.trampoline_tail(&site, j, &jl.set.blocks, &prot)
                 {
                     return true;
                 }
@@ -910,8 +921,8 @@ impl<'m> Ctx<'m> {
     pub(in crate::structure) fn join_tree(
         &mut self,
         head: BlockId,
-        set: &BTreeSet<BlockId>,
-    ) -> Option<(RegionTree, Vec<Plan>)> {
+        set: &JoinSet,
+    ) -> Option<JoinResolution> {
         if let Some(r) = self.join_memo.get(set) {
             return r.clone();
         }
@@ -923,8 +934,8 @@ impl<'m> Ctx<'m> {
     pub(in crate::structure) fn build_join_tree(
         &mut self,
         head: BlockId,
-        set: &BTreeSet<BlockId>,
-    ) -> Option<(RegionTree, Vec<Plan>)> {
+        set: &JoinSet,
+    ) -> Option<JoinResolution> {
         let f = self.module.func(self.rf.func)?;
         let mut blocks: Vec<BlockId> = vec![head];
         blocks.extend(set.iter().copied().filter(|b| *b != head));
@@ -971,7 +982,7 @@ impl<'m> Ctx<'m> {
             },
         );
         // The set must be exactly the tree's universe (no strays).
-        if tree_blocks(&tree) != *set {
+        if tree_blocks(&tree) != set.blocks {
             return None;
         }
         // The head must be the tree's entry.
@@ -994,7 +1005,7 @@ impl<'m> Ctx<'m> {
             })
             .collect();
         self.absorb_pure_return_islands(&tree, &mut plans);
-        Some((tree, plans))
+        Some(JoinResolution { tree, plans })
     }
 
     /// De-absorbed tower analysis + iterative task scheduling.
@@ -1135,7 +1146,7 @@ impl<'m> Ctx<'m> {
         // Per level (ascending): pick the head (reaches every pool
         // target through trampoline-only paths), close over the level's
         // blocks, and feed boundary targets to outer levels' pools.
-        let mut joins: Vec<Option<(BlockId, BTreeSet<BlockId>)>> = (0..=m).map(|_| None).collect();
+        let mut joins: Vec<Option<JoinLevel>> = (0..=m).map(|_| None).collect();
         for lvl in 0..=m {
             if pools[lvl].is_empty() {
                 continue;
@@ -1193,7 +1204,10 @@ impl<'m> Ctx<'m> {
                 let ls = level_of(self, bt);
                 pools[ls].insert(bt);
             }
-            joins[lvl] = Some((head, set));
+            joins[lvl] = Some(JoinLevel {
+                head,
+                set: JoinSet::new(set),
+            });
         }
         let non_empty = |lvl_x: usize| joins[lvl_x].is_some();
         // Every local cut must target the first non-empty level at or
@@ -1210,7 +1224,7 @@ impl<'m> Ctx<'m> {
         let join_union: BTreeSet<BlockId> = joins
             .iter()
             .flatten()
-            .flat_map(|(_, s)| s.iter().copied())
+            .flat_map(|jl| jl.set.iter().copied())
             .collect();
         // Foreign cut edges into this tower's joins (a NESTED tower's
         // handler — its plan's protected set sits inside a tower
@@ -1267,7 +1281,7 @@ impl<'m> Ctx<'m> {
         // top level, and the foreign/enclosed targets must be top-level
         // in their sets.
         let mut join_blocks_total = 0usize;
-        for (head, set) in joins.iter().flatten() {
+        for JoinLevel { head, set } in joins.iter().flatten() {
             // Loops inside a join are beyond v1 (the fall-out physics
             // of a join that iterates).
             if set.iter().any(|b| {
@@ -1275,11 +1289,11 @@ impl<'m> Ctx<'m> {
             }) {
                 bail!("loop header inside a join level");
             }
-            let Some((tree, _plans)) = self.join_tree(*head, set) else {
+            let Some(JoinResolution { tree, .. }) = self.join_tree(*head, set) else {
                 bail!("join set did not structure");
             };
             let top = tree_top_blocks(&tree);
-            for &b in set {
+            for &b in set.iter() {
                 // The head is the tree's entry (verified by
                 // `build_join_tree`): cut edges to it land at the
                 // tree's start by construction.
@@ -1305,7 +1319,7 @@ impl<'m> Ctx<'m> {
             let Some(js) = self.pending_joins.iter().find(|js| js.contains(&s)) else {
                 continue;
             };
-            let Some(Some((tree, _))) = self.join_memo.get(js) else {
+            let Some(Some(JoinResolution { tree, .. })) = self.join_memo.get(js) else {
                 bail!("enclosed cut target in an unverified pending join");
             };
             if !tree_top_blocks(tree).contains(&s) {
@@ -1335,8 +1349,8 @@ impl<'m> Ctx<'m> {
                 }
             }
         }
-        if let Some((_, aset)) = &joins[m] {
-            for &b in aset {
+        if let Some(JoinLevel { set: aset, .. }) = &joins[m] {
+            for &b in aset.iter() {
                 for s in block_succs(self.module, b) {
                     if self.shared_join.contains(&s) {
                         continue;
@@ -1406,14 +1420,14 @@ impl<'m> Ctx<'m> {
 
     pub(in crate::structure) fn deabsorb_chain_at(
         &self,
-        joins: &[Option<(BlockId, BTreeSet<BlockId>)>],
+        joins: &[Option<JoinLevel>],
         c: usize,
     ) -> Vec<BlockId> {
         let m = joins.len().saturating_sub(1);
         let Some(lvl_x) = (c..=m).find(|&lvl_x| joins[lvl_x].is_some()) else {
             return Vec::new();
         };
-        let Some((head, set)) = &joins[lvl_x] else {
+        let Some(JoinLevel { head, set }) = &joins[lvl_x] else {
             return Vec::new();
         };
         let mut out = vec![*head];
@@ -1506,7 +1520,11 @@ impl<'m> Ctx<'m> {
                 break;
             }
             let next_fl = self.entry_of(next_child);
-            prologues.push((cur_prot, children[cur_start..cur_end].to_vec(), next_fl));
+            prologues.push(TryPrologue {
+                protected: cur_prot,
+                regions: children[cur_start..cur_end].to_vec(),
+                follow: next_fl,
+            });
             cur_p = next_p;
             cur_start = cur_end;
             cur_end = next_end;
@@ -1516,10 +1534,10 @@ impl<'m> Ctx<'m> {
         }
         let handlers = self.f().plans[cur_p].handlers.clone();
         let chain = self.select_wrap_chain(cur_p, &handlers);
-        if !prologues.iter().all(|(qp_prot, _, _)| {
+        if !prologues.iter().all(|pr| {
             chain
                 .iter()
-                .any(|&(fq, q)| self.frames[fq].plans[q].protected == *qp_prot)
+                .any(|&(fq, q)| self.frames[fq].plans[q].protected == pr.protected)
         }) {
             return None;
         }
@@ -1696,7 +1714,7 @@ impl<'m> Ctx<'m> {
                     self.pending_wraps.push(cp.clone());
                 }
                 for j in st.joins.iter().flatten() {
-                    self.pending_joins.push(j.1.clone());
+                    self.pending_joins.push(j.set.clone());
                 }
                 for &b in &st.follow_chain {
                     self.verified_fallout.push(b);
@@ -1766,7 +1784,7 @@ impl<'m> Ctx<'m> {
                     let prologue_match = st
                         .prologues
                         .iter()
-                        .find(|(qp, _, _)| *qp == st.chain_prots[k])
+                        .find(|pr| pr.protected == st.chain_prots[k])
                         .cloned();
                     let join_k = st.joins[k].clone();
                     let extra_suppress: Vec<BTreeSet<BlockId>> = st.chain_prots[k + 1..].to_vec();
@@ -1777,14 +1795,23 @@ impl<'m> Ctx<'m> {
                         qregion,
                         qhandlers,
                     });
-                    if let Some((jhead, jset)) = join_k {
+                    if let Some(JoinLevel {
+                        head: jhead,
+                        set: jset,
+                    }) = join_k
+                    {
                         ts.tasks.push(StructTask::EmitJoinLevel {
                             head: jhead,
                             set: jset,
                         });
                     }
                     ts.tasks.push(StructTask::PushNodeToSink(node));
-                    if let Some((qp, pre_ids, next_fl)) = prologue_match {
+                    if let Some(TryPrologue {
+                        protected: qp,
+                        regions: pre_ids,
+                        follow: next_fl,
+                    }) = prologue_match
+                    {
                         let active_q = self.f().plans.iter().position(|pl| pl.protected == qp);
                         let psuppress = self.suppress_wraps.len();
                         for cp in extra_suppress {
@@ -1810,7 +1837,11 @@ impl<'m> Ctx<'m> {
                         follow_chain_len: st.follow_chain.len(),
                         join_union: st.join_union,
                     });
-                    if let Some((ahead, aset)) = after_join {
+                    if let Some(JoinLevel {
+                        head: ahead,
+                        set: aset,
+                    }) = after_join
+                    {
                         ts.tasks.push(StructTask::EmitJoinLevel {
                             head: ahead,
                             set: aset,
@@ -1958,7 +1989,7 @@ impl<'m> Ctx<'m> {
                 let prologue_match = st
                     .prologues
                     .iter()
-                    .find(|(qp, _, _)| *qp == st.chain_prots[k])
+                    .find(|pr| pr.protected == st.chain_prots[k])
                     .cloned();
                 let extra_suppress: Vec<BTreeSet<BlockId>> = st.chain_prots[k + 1..].to_vec();
                 ts.sinks.push(Vec::new());
@@ -1970,7 +2001,12 @@ impl<'m> Ctx<'m> {
                     qcatches,
                 });
                 ts.tasks.push(StructTask::PushNodeToSink(node));
-                if let Some((qp, pre_ids, next_fl)) = prologue_match {
+                if let Some(TryPrologue {
+                    protected: qp,
+                    regions: pre_ids,
+                    follow: next_fl,
+                }) = prologue_match
+                {
                     let active_q = self.f().plans.iter().position(|pl| pl.protected == qp);
                     let psuppress = self.suppress_wraps.len();
                     for cp in extra_suppress {

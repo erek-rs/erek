@@ -1,7 +1,7 @@
-//! [`Const`] → [`Lit`] conversion and literal rendering (f64 bit-exact,
+//! [`erek_ir::consts::Const`] → [`Lit`] conversion and literal rendering (f64 bit-exact,
 //! shortest round-trip; JS string escaping).
 //!
-//! Number rendering contract (design/decompile.md §5 row 5): raw bits are
+//! Number rendering contract: raw bits are
 //! preserved, so NaN payloads and `-0.0` round-trip exactly; the printed
 //! form is the **shortest round-trip representation** — Rust's `Debug`
 //! formatter for `f64` emits exactly that (with exponent notation when
@@ -12,7 +12,9 @@ use std::collections::HashSet;
 #[cfg(test)]
 use std::sync::Arc;
 
-use erek_ir::consts::{Const, ConstMethodIndex, ConstView, ObjectEntry, TypedArrayTag};
+#[cfg(test)]
+use erek_ir::consts::Const;
+use erek_ir::consts::{ConstMethodIndex, ConstView, ObjectEntry, TypedArrayTag};
 use erek_ir::module::Module;
 use erek_ir::{ConstId, FuncId, Sym};
 
@@ -63,13 +65,6 @@ pub fn lit_of_sym(module: &Module, sym: Sym) -> Lit {
     } else {
         Lit::String(format!("<sym#{}>", sym.index()))
     }
-}
-
-/// Convert a [`Const`] entry (and any child [`ConstId`]s in `module.consts`)
-/// to a [`Lit`] tree iteratively with an active-ancestor cycle guard.
-pub fn const_to_lit(module: &Module, c: &Const) -> Option<Lit> {
-    let mut active = HashSet::new();
-    const_to_lit_with_active(module, c.as_view(), &mut active, false, false)
 }
 
 enum ConstBuildFrame<'a> {
@@ -285,7 +280,7 @@ fn const_to_lit_with_active<'a>(
 }
 
 /// Module-wide memoized lookup table mapping each [`ConstId`] in `module.consts`
-/// to the sorted, deduplicated [`FuncId`]s reachable via nested [`Const::MethodRef`]
+/// to the sorted, deduplicated [`FuncId`]s reachable via nested [`erek_ir::Const::MethodRef`]
 /// entries (`#103` `P3-DEC-1`, `#148`).
 ///
 /// Wraps [`ConstMethodIndex`] with output-sensitive build complexity
@@ -321,7 +316,7 @@ impl ConstMethodRefCache {
         }
     }
 
-    /// Return the sorted, deduplicated [`FuncId`]s reachable via [`Const::MethodRef`]
+    /// Return the sorted, deduplicated [`FuncId`]s reachable via [`erek_ir::Const::MethodRef`]
     /// from `cid` in `O(1)` time (`&[]` when none or when `cid` is out of bounds).
     #[inline]
     #[must_use]
@@ -550,6 +545,7 @@ pub(crate) fn escape_regexp_body(pattern: &str) -> String {
 
 /// Render raw MUTF-8 bytes of a REGEXP pattern: no quotes, unescaped `/`
 /// escaped as `\/`, lone surrogates as `\uXXXX` escapes.
+#[cfg(test)]
 pub fn render_mutf8_regexp(raw: &[u8]) -> String {
     let units = mutf8_units(raw);
     let mut body = String::with_capacity(units.len());

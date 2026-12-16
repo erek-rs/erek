@@ -123,13 +123,17 @@ fn steady_state_lifecycle_loop_propagates_on_background_write_to_next_on_foregro
         ModuleLinkTable::build_with_policy(aug, Some(harness_fid), OHOS_SPECIFIER_POLICY);
     let aug_reactive = Arc::new(build_ohos_reactive_index(aug, &aug_links));
     let base_cg = CallGraph::build_with_reactive(aug, &aug_links, &aug_reactive);
-    let (cg, tables, stats) = analyze(
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze(
         aug,
         &base_cg,
         &PtaConfig {
             harness_func: Some(harness_fid),
             reactive_model: Some(aug_reactive.clone()),
-            canary_policy: OHOS_CHANNEL_CANARY_POLICY,
+            canary_policy: OhosChannels::CANARY_POLICY,
             ..PtaConfig::default()
         },
     )
@@ -341,7 +345,7 @@ fn decoy_user_function_named_ohos_harness_does_not_spoof_entry_plan() {
     let (f_decoy, b_decoy, _) = add_fn(
         &mut m,
         ClassId::new(1),
-        OHOS_HARNESS_FUNC,
+        OhosSymbols::HARNESS_FUNC,
         FunctionKind::Function,
         3,
     );

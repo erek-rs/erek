@@ -440,7 +440,7 @@ fn arkui_non_view_method_gating_subclass_custom_getter_and_consume_write_sync() 
 
     let links = ohos_links(&m);
     let base_cg = ohos_cg_with_links(&m, &links);
-    let (pta_cg, _, _) =
+    let PtaParts { graph: pta_cg, .. } =
         analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
             .into_parts();
     let closed = ohos_closed_dispatch_default(&m, &links, &base_cg, &NoAliasOracle, None);

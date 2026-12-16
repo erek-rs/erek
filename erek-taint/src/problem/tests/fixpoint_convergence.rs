@@ -15,7 +15,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{CmpOp, DefineClassData, EnvBase};
@@ -542,9 +542,12 @@ fn partially_unknown_receiver_and_new_ctor_rung2_store_heap_subsumed_preserve_so
     // `has_unknown == true`) while `rung2_store_site_subsumed == true`!
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (_cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: _cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats));
     assert!(
         oracle.site_info_at(p_cp_this, store_cnt_iid).has_unknown,
@@ -883,7 +886,11 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
         let links_c = ModuleLinkTable::build(&m_const);
         let ps_c = ClassPropStores::build(&m_const);
         let base_cg_c = CallGraph::build_with_links(&m_const, &links_c);
-        let (cg_c, tables_c, stats_c) = analyze_with_links_and_roots(
+        let PtaParts {
+            graph: cg_c,
+            tables: tables_c,
+            stats: stats_c,
+        } = analyze_with_links_and_roots(
             &m_const,
             &links_c,
             &base_cg_c,
@@ -1227,9 +1234,12 @@ fn dyn_global_store_preserves_math_any_index_and_immutable_nan_while_honoring_nu
     let links = ModuleLinkTable::build(&m);
     let ps = ClassPropStores::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = build_rung2_problem(
         &m,
@@ -1430,9 +1440,12 @@ fn get_resume_mode_stays_untainted_with_tainted_genobj_and_matches_dense() {
     let links = ModuleLinkTable::build(&m);
     let ps = ClassPropStores::build(&m);
     let base_cg = CallGraph::build_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
-            .into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &PtaConfig::default(), None)
+        .into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = build_rung2_problem(
         &m,

@@ -248,11 +248,11 @@ fn synthesize_harness_wires_ability_extension_and_viewpu_with_distinct_receivers
         &PtaConfig {
             harness_func: Some(harness_fid),
             reactive_model: Some(aug_reactive.clone()),
-            canary_policy: OHOS_CHANNEL_CANARY_POLICY,
+            canary_policy: OhosChannels::CANARY_POLICY,
             ..PtaConfig::default()
         },
     );
-    let (_, tables, stats) = outcome.into_parts();
+    let erek_analysis::dataflow::pta::PtaParts { tables, stats, .. } = outcome.into_parts();
     let r2 = Rung2AliasOracle::new(&aug, tables, stats);
     let this1 = r2.site_info_at(p_fg1[2], fg1_last);
     let this2 = r2.site_info_at(p_fg2[2], fg2_last);
@@ -528,5 +528,5 @@ fn parse_manifest_supports_json5_comments_trailing_commas_pages_and_routermap() 
     assert!(entries.contains("pages/Index"), "entries: {entries:?}");
     assert!(entries.contains("pages/Detail"), "entries: {entries:?}");
     assert!(entries.contains("ets/pages/Login"), "entries: {entries:?}");
-    assert_eq!(OHOS_HARNESS_FUNC, "__erek_ohos_harness__");
+    assert_eq!(OhosSymbols::HARNESS_FUNC, "__erek_ohos_harness__");
 }

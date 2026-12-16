@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
     AttachedClassAccessor, DYNAMIC_CONTEXT_CHANNEL_SYM, ReactiveAccessorBridge,
-    ReactiveWrapperKind, ViewRenderCall, recognize_reactive_getter_body,
+    ReactiveWrapperKind, RecognizedReactiveGetter, ViewRenderCall, recognize_reactive_getter_body,
     recognize_reactive_setter_body,
 };
-use erek_analysis::dataflow::const_strings::{AccessorKey, AccessorPair, is_nullish_val};
+use erek_analysis::dataflow::const_strings::{
+    AccessorKey, AccessorPair, Placement, is_nullish_val,
+};
 use erek_analysis::dataflow::{StaticLexEnvIndex, peel_movs};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
@@ -76,8 +78,10 @@ pub(super) fn finalize_bridges_and_escaped_views(
         let Some(gfid) = acc.getter else {
             continue;
         };
-        if let Some((backing_prop, unwraps_observed)) =
-            recognize_reactive_getter_body(module, gfid, get_raw_object_calls)
+        if let Some(RecognizedReactiveGetter {
+            backing_prop,
+            unwraps_observed,
+        }) = recognize_reactive_getter_body(module, gfid, get_raw_object_calls)
         {
             let setter_ok = acc
                 .setter
@@ -115,13 +119,17 @@ pub(super) fn finalize_bridges_and_escaped_views(
             own_non_bridge_inst_members.insert((acc.class_site, acc.prop));
         }
         let entry = accessor_lookup
-            .entry((acc.class_site, acc.is_static, acc.prop))
-            .or_insert((None, None));
+            .entry(AccessorKey {
+                class_site: acc.class_site,
+                placement: Placement::from_is_static(acc.is_static),
+                prop: acc.prop,
+            })
+            .or_default();
         if let Some(g) = acc.getter {
-            entry.0 = Some(g);
+            entry.getter = Some(g);
         }
         if let Some(s) = acc.setter {
-            entry.1 = Some(s);
+            entry.setter = Some(s);
         }
     }
     let accessors_by_class: HashMap<InstId, Box<[AttachedClassAccessor]>> = by_cls_tmp

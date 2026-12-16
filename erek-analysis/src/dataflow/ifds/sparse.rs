@@ -3,6 +3,8 @@
 
 use erek_ir::{FuncId, InstId, Module};
 
+use crate::execution::ExecutionError;
+
 use super::solver::{DetHashMap, Supergraph};
 use super::{FactId, IfdsProblem};
 
@@ -127,7 +129,7 @@ impl SparseJumpCache {
         clippy::too_many_arguments,
         reason = "borrows disjoint solver fields without cloning client facts"
     )]
-    pub(super) fn resolve_at<P: IfdsProblem>(
+    pub(super) fn try_resolve_at<P: IfdsProblem>(
         &mut self,
         graph: &mut Supergraph<'_, '_>,
         module: &Module,
@@ -136,24 +138,24 @@ impl SparseJumpCache {
         start_inst: InstId,
         fact_id: FactId,
         fact: &P::Fact,
-    ) -> JumpSpan {
+    ) -> Result<JumpSpan, ExecutionError> {
         let Some(fg) = graph.ensure_func(func) else {
-            return JumpSpan::SELF;
+            return Ok(JumpSpan::SELF);
         };
         let Some(start_slot) = fg.local_slot(start_inst) else {
-            return JumpSpan::SELF;
+            return Ok(JumpSpan::SELF);
         };
         if fg.slot_is_exit(start_slot) {
-            return JumpSpan::SELF;
+            return Ok(JumpSpan::SELF);
         }
         let start_is_call = fg.slot_is_call(start_slot);
         let cls_opt = self.fact_class_of(module, problem, func, fact_id, fact);
         if let Some(cls) = cls_opt {
             if let Some(&span) = self.at_by_class.get(&(start_inst, cls)) {
-                return span;
+                return Ok(span);
             }
         } else if let Some(&span) = self.at_by_fact.get(&(start_inst, fact_id.0)) {
-            return span;
+            return Ok(span);
         }
 
         if problem.is_sparse_relevant(module, func, start_inst, fact_id, fact) {
@@ -163,7 +165,7 @@ impl SparseJumpCache {
             } else {
                 self.at_by_fact.insert((start_inst, fact_id.0), span);
             }
-            return span;
+            return Ok(span);
         }
         if start_is_call {
             self.mark_bypassed_call(start_inst);
@@ -176,9 +178,9 @@ impl SparseJumpCache {
         };
         let span = match cached_after {
             Some(s) => s,
-            None => self.search_after_span(
+            None => self.try_search_after_span(
                 fg, module, problem, func, start_inst, start_slot, fact_id, fact,
-            ),
+            )?,
         };
         if let Some(cls) = cls_opt {
             self.after_by_class.insert((start_inst, cls), span);
@@ -187,7 +189,7 @@ impl SparseJumpCache {
             self.after_by_fact.insert((start_inst, fact_id.0), span);
             self.at_by_fact.insert((start_inst, fact_id.0), span);
         }
-        span
+        Ok(span)
     }
 
     /// Resolve the first relevant/exit instructions in `func` reachable strictly
@@ -196,7 +198,7 @@ impl SparseJumpCache {
         clippy::too_many_arguments,
         reason = "borrows disjoint solver fields without cloning client facts"
     )]
-    pub(super) fn resolve_after_irrelevant<P: IfdsProblem>(
+    pub(super) fn try_resolve_after_irrelevant<P: IfdsProblem>(
         &mut self,
         graph: &mut Supergraph<'_, '_>,
         module: &Module,
@@ -205,24 +207,24 @@ impl SparseJumpCache {
         origin_inst: InstId,
         fact_id: FactId,
         fact: &P::Fact,
-    ) -> JumpSpan {
+    ) -> Result<JumpSpan, ExecutionError> {
         let cls_opt = self.fact_class_of(module, problem, func, fact_id, fact);
         if let Some(cls) = cls_opt {
             if let Some(&span) = self.after_by_class.get(&(origin_inst, cls)) {
-                return span;
+                return Ok(span);
             }
         } else if let Some(&span) = self.after_by_fact.get(&(origin_inst, fact_id.0)) {
-            return span;
+            return Ok(span);
         }
 
         let Some(fg) = graph.ensure_func(func) else {
-            return JumpSpan::EMPTY;
+            return Ok(JumpSpan::EMPTY);
         };
         let Some(origin_slot) = fg.local_slot(origin_inst) else {
-            return JumpSpan::EMPTY;
+            return Ok(JumpSpan::EMPTY);
         };
 
-        let span = self.search_after_span(
+        let span = self.try_search_after_span(
             fg,
             module,
             problem,
@@ -231,7 +233,7 @@ impl SparseJumpCache {
             origin_slot,
             fact_id,
             fact,
-        );
+        )?;
         if let Some(cls) = cls_opt {
             self.after_by_class.insert((origin_inst, cls), span);
             self.at_by_class.insert((origin_inst, cls), span);
@@ -239,14 +241,14 @@ impl SparseJumpCache {
             self.after_by_fact.insert((origin_inst, fact_id.0), span);
             self.at_by_fact.insert((origin_inst, fact_id.0), span);
         }
-        span
+        Ok(span)
     }
 
     #[expect(
         clippy::too_many_arguments,
         reason = "iterative workstack search over FuncSupergraph"
     )]
-    fn search_after_span<P: IfdsProblem>(
+    fn try_search_after_span<P: IfdsProblem>(
         &mut self,
         fg: &super::solver::FuncSupergraph,
         module: &Module,
@@ -256,7 +258,7 @@ impl SparseJumpCache {
         origin_slot: usize,
         fact_id: FactId,
         fact: &P::Fact,
-    ) -> JumpSpan {
+    ) -> Result<JumpSpan, ExecutionError> {
         if fg.slot_is_call(origin_slot) {
             self.mark_bypassed_call(origin_inst);
         }
@@ -285,14 +287,29 @@ impl SparseJumpCache {
         }
 
         if self.hits.is_empty() {
-            return JumpSpan::EMPTY;
+            return Ok(JumpSpan::EMPTY);
         }
         if self.hits.len() > 1 {
             self.hits.sort_unstable();
         }
-        let start = self.arena.len() as u32;
-        let len = self.hits.len() as u32;
+        let start = u32::try_from(self.arena.len())
+            .ok()
+            .filter(|&s| s < u32::MAX)
+            .ok_or_else(|| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("SparseJumpCache arena overflow ({})", self.arena.len()),
+            })?;
+        let len = u32::try_from(self.hits.len()).map_err(|_| ExecutionError::ResourceLimit {
+            stage: "ifds",
+            detail: format!("SparseJumpCache hit span overflow ({})", self.hits.len()),
+        })?;
+        if u64::from(start) + u64::from(len) > u64::from(u32::MAX) {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("SparseJumpCache arena overflow ({start} + {len})"),
+            });
+        }
         self.arena.extend_from_slice(&self.hits);
-        JumpSpan { start, len }
+        Ok(JumpSpan { start, len })
     }
 }

@@ -2,8 +2,8 @@
 //! script entry `this` binding, and guard/coercion emission pins.
 
 use crate::common::*;
-use erek_decompile::consts::{render_mutf8_string, render_pool_string, render_sym_string};
 use erek_decompile::emit::{EmitOptions, decompile_module};
+use erek_decompile::sugar::{render_mutf8_string, render_pool_string, render_sym_string};
 use erek_ir::consts::Const;
 use erek_ir::module::{FunctionKind, Module};
 use erek_ir::op::{BinOp, DefineClassData, Op, UnOp};

@@ -14,7 +14,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::FieldKey;
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{DefineClassData, EnvBase};
@@ -28,6 +28,7 @@ use crate::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint_with_sparse_for
 use crate::fact::{Fact, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{ChannelValueOperand, ChannelValueWrite, ScopedPropKey, WrapperOwnerProp};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -207,8 +208,11 @@ fn build_rung2_parts<'m>(
         reactive_model: rm.clone(),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     (cg, links, prop_stores, oracle, rm)
 }
@@ -582,20 +586,31 @@ fn reactive_dense_vs_sparse_exact_and_non_operand_local_skips_view_calls() {
             idx.wrapper_sites.extend([pw_iid, init_cons_iid]);
             idx.wrapper_val_sites.extend([v_pw, v_cons_w, v_cw, v_pr_w]);
             idx.wrapper_init_args.insert(pw_iid, v_prov_init);
-            idx.wrapper_owner_props
-                .insert(pw_iid, vec![(p_store_iid, p_pc_this, s_dunder_tok)]);
+            idx.wrapper_owner_props.insert(
+                pw_iid,
+                vec![WrapperOwnerProp::new(p_store_iid, p_pc_this, s_dunder_tok)],
+            );
             idx.wrapper_get_calls.insert(c_wget_iid, v_cw);
             idx.wrapper_get_calls.insert(wget_iid, v_pr_w);
             idx.bookkeeping_noop_calls.insert(add_prov_iid);
-            idx.writable_channel_props
-                .insert((cid, Some(parent_cls_iid), s_dunder_tok), vec![ctx_tok]);
-            idx.readable_channel_props
-                .insert((cid, Some(child_cls_iid), s_dunder_tok), vec![ctx_tok]);
+            idx.writable_channel_props.insert(
+                ScopedPropKey::new(cid, Some(parent_cls_iid), s_dunder_tok),
+                vec![ctx_tok],
+            );
+            idx.readable_channel_props.insert(
+                ScopedPropKey::new(cid, Some(child_cls_iid), s_dunder_tok),
+                vec![ctx_tok],
+            );
             idx.readable_wrapper_vals.insert(v_cw, vec![ctx_tok]);
-            idx.channel_write_calls
-                .insert(add_prov_iid, vec![(ctx_tok, v_prov_init)]);
-            idx.channel_value_operands
-                .push((ctx_tok, add_prov_iid, v_prov_init));
+            idx.channel_write_calls.insert(
+                add_prov_iid,
+                vec![ChannelValueOperand::new(ctx_tok, v_prov_init)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                ctx_tok,
+                add_prov_iid,
+                v_prov_init,
+            ));
             idx.channel_global_readers.push((ctx_tok, child_render));
             idx.domain_handle_new_calls[crate::reactive::ChannelDomain::DOMAIN_1.idx()]
                 .insert(ls_new_iid);
@@ -2221,20 +2236,34 @@ fn scoped_param_sym_exact_channel_flow_isolates_from_context_any_and_sibling_par
                 }
                 idx.func_class_sites[rf.index()] = Some(cs);
             }
-            idx.channel_write_calls
-                .insert(write_ctx_any_iid, vec![(ctx_any_sym, v_src_ctx)]);
-            idx.channel_value_operands
-                .push((ctx_any_sym, write_ctx_any_iid, v_src_ctx));
+            idx.channel_write_calls.insert(
+                write_ctx_any_iid,
+                vec![ChannelValueOperand::new(ctx_any_sym, v_src_ctx)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                ctx_any_sym,
+                write_ctx_any_iid,
+                v_src_ctx,
+            ));
 
-            idx.channel_write_calls
-                .insert(write_p0_iid, vec![(p0_sym, v_loaded_title)]);
-            idx.channel_value_operands
-                .push((p0_sym, write_p0_iid, v_loaded_title));
+            idx.channel_write_calls.insert(
+                write_p0_iid,
+                vec![ChannelValueOperand::new(p0_sym, v_loaded_title)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                p0_sym,
+                write_p0_iid,
+                v_loaded_title,
+            ));
 
-            idx.readable_channel_props
-                .insert((cid, Some(cls_p0_iid), s_title), vec![p0_sym]);
-            idx.readable_channel_props
-                .insert((cid, Some(cls_p1_iid), s_title), vec![p1_sym]);
+            idx.readable_channel_props.insert(
+                ScopedPropKey::new(cid, Some(cls_p0_iid), s_title),
+                vec![p0_sym],
+            );
+            idx.readable_channel_props.insert(
+                ScopedPropKey::new(cid, Some(cls_p1_iid), s_title),
+                vec![p1_sym],
+            );
             idx.channel_read_calls
                 .insert(read_ctx_named_iid, ctx_named_sym);
             idx.channel_read_calls.insert(read_ctx_any_iid, ctx_any_sym);

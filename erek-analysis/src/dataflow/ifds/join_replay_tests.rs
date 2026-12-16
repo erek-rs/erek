@@ -558,6 +558,7 @@ fn wave23_single_and_multi_contributor_joins_and_inverted_index_site_replay() {
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
     let prob = W23Problem {
         root,
@@ -577,8 +578,8 @@ fn wave23_single_and_multi_contributor_joins_and_inverted_index_site_replay() {
     };
 
     let ref_edges = reference_two_phase_rhs(&m, &prob, &cg);
-    let res1 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
-    let res2 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+    let res1 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
+    let res2 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
     // Key reachability assertions across single-contributor, `WordAcc` multi-contributor,
     // `UncaughtOnlyCache::Other`, `use_all_ca`, `process_site_replay`, and Phase-2 unbalanced return:
@@ -1084,11 +1085,12 @@ fn wave24_indexed_callee_sites_exit_dispatch_and_single_lookup_uncaught_cache() 
         let cfg = IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            ..IfdsConfig::default()
         };
 
         let ref_edges = reference_two_phase_rhs(&m, &prob, &cg);
-        let res1 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
-        let res2 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+        let res1 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
+        let res2 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
         for idx in 0..num_sites {
             let i = idx as u8;
@@ -1124,9 +1126,10 @@ fn wave24_indexed_callee_sites_exit_dispatch_and_single_lookup_uncaught_cache() 
         let half_cfg = IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(res1.steps_taken() / 2),
+            ..IfdsConfig::default()
         };
-        let half1 = IfdsSolver::new(&m, &prob, &cg, half_cfg).solve();
-        let half2 = IfdsSolver::new(&m, &prob, &cg, half_cfg).solve();
+        let half1 = IfdsSolver::new(&m, &prob, &cg, half_cfg.clone()).solve();
+        let half2 = IfdsSolver::new(&m, &prob, &cg, half_cfg.clone()).solve();
         assert!(half1.is_capped());
         assert_eq!(half1.steps_taken(), half2.steps_taken());
         assert_eq!(half1.raw_path_edges(), half2.raw_path_edges());
@@ -1508,11 +1511,12 @@ fn wave26_sandwich_all_ca_short_circuit_and_id_vid_lookup() {
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
 
     let ref_edges = reference_two_phase_rhs(&m, &prob, &cg);
-    let res1 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
-    let res2 = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+    let res1 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
+    let res2 = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
     assert!(res1.is_reached(root_after_callee, &W26Fact::RetMerged));
     assert!(res1.is_reached(mc_after_call, &W26Fact::RetMerged));

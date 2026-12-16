@@ -1,5 +1,4 @@
-//! Control-flow analyses over the SSA IR (`design/ir.md`,
-//! `design/analysis.md`, `D1`).
+//! Control-flow analyses over the SSA IR (`D1`).
 //!
 //! Successor relations and Reverse Post-Order delegate directly to
 //! [`erek_ir::cfg`]:

@@ -19,7 +19,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsConfig, IfdsProblem, IfdsSolver};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::consts::LitMethodKind;
 use erek_ir::module::{ClassData, EsModule, ExportDecl};
@@ -36,6 +36,7 @@ use crate::driver::{
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::ClassPropStores;
 use crate::oracle::Oracle;
+use crate::reactive::{WrapperOwnerProp, WrapperSetCall};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -195,8 +196,11 @@ fn build_rung2_problem<'m>(
     if pta_cfg.reactive_model.is_none() {
         pta_cfg.reactive_model = rm.clone();
     }
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     let cg_box = Box::leak(Box::new(cg));
     let links_clone = links.clone();
@@ -250,7 +254,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
     let s_secret = m.sym.intern("secret");
     let s_idx0 = m.sym.intern("0");
     let s_box = m.sym.intern("box");
-    let s_viewpu = m.sym.intern("BaseView");
+    let s_base_view = m.sym.intern("BaseView");
     let s_obs_cls = m.sym.intern("StateCell");
     let s_get = m.sym.intern("get");
     let s_set = m.sym.intern("set");
@@ -603,7 +607,7 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
         false,
     );
 
-    let v_vp = get_global(&mut m, b_main, s_viewpu);
+    let v_vp = get_global(&mut m, b_main, s_base_view);
     let (_, v_comp_cls) = push_op(
         &mut m,
         b_main,
@@ -654,12 +658,13 @@ fn site_observer_postings_partitions_props_lex_slots_bridged_peers_and_call_spec
             idx.wrapper_owner_props.insert(
                 w_iid,
                 vec![
-                    (v_store_iid, p_vc_this, s_bstate),
-                    (v_store_iid, p_vc_this, s_state),
+                    WrapperOwnerProp::new(v_store_iid, p_vc_this, s_bstate),
+                    WrapperOwnerProp::new(v_store_iid, p_vc_this, s_state),
                 ],
             );
             idx.wrapper_get_calls.insert(vg_get_iid, v_vg_w);
-            idx.wrapper_set_calls.insert(vs_set_iid, (v_vs_w, p_vs_val));
+            idx.wrapper_set_calls
+                .insert(vs_set_iid, WrapperSetCall::new(v_vs_w, p_vs_val));
         })
         .into_arc();
 
@@ -1565,8 +1570,11 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
         harness_func: Some(h_fid),
         ..PtaConfig::default()
     };
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
     let reg = SummaryRegistry::with_builtins();
     let prob = TaintProblem::new_with_indexed(
         &m,
@@ -1759,10 +1767,11 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
     let ifds_cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        cancel: None,
     };
     let gap_sparse = crate::gap::GapCallGraph::new(&cg, prob.gap_edges());
     let gap_dense = crate::gap::GapCallGraph::new(&cg, prob_dense.gap_edges());
-    let res_sparse = IfdsSolver::new(&m, &prob, &gap_sparse, ifds_cfg).solve();
+    let res_sparse = IfdsSolver::new(&m, &prob, &gap_sparse, ifds_cfg.clone()).solve();
     let res_dense = IfdsSolver::new(&m, &prob_dense, &gap_dense, ifds_cfg).solve();
     for (fi, fd) in m.functions.iter().enumerate() {
         if FuncId::new(fi as u32) == h_fid {

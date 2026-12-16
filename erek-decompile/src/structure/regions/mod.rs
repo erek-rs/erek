@@ -1,4 +1,4 @@
-//! Region structuring over the Normal-edge CFG (`design/decompile.md` §4.2):
+//! Region structuring over the Normal-edge CFG:
 //! iterative region reduction producing a region tree per function.
 //!
 //! The algorithm is pattern-independent in the sense of Yakdan et al.
@@ -118,7 +118,7 @@ impl RegionId {
     }
 }
 
-/// Loop classification by header-test position (design §4.2.3).
+/// Loop classification by header-test position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopKind {
     /// The header carries an exit test (`while (c) { … }` / `for (…)`).
@@ -184,7 +184,7 @@ pub enum RegionNode {
     },
     /// Escape hatch: a subgraph that resisted structuring (irreducible or
     /// multi-entry). Kept as raw blocks + internal edges for the
-    /// state-variable-dispatch fallback of design §4.2.4.
+    /// state-variable-dispatch fallback.
     Irreducible {
         /// Member blocks, sorted.
         blocks: Vec<BlockId>,
@@ -311,8 +311,8 @@ pub struct LoopInfo {
     pub parent: Option<usize>,
 }
 
-/// Projection of one `TryRegion` onto the region tree (design §4.2.5:
-/// the try is one region with multiple exits; the protected blocks are
+/// Projection of one `TryRegion` onto the region tree (the try is one
+/// region with multiple exits; the protected blocks are
 /// structured as a sub-CFG).
 pub struct TryPlan {
     /// Index into `func.try_regions`.

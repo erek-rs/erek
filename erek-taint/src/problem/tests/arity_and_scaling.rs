@@ -22,6 +22,10 @@ use crate::driver::{
 };
 use crate::fact::{Fact, TaintBase, TaintFact};
 use crate::oracle::Oracle;
+use crate::reactive::{
+    ChannelValueOperand, ChannelValueWrite, ContextProviderEdge, ScopedPropKey, WrapperOwnerProp,
+    WrapperSetCall,
+};
 use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
@@ -572,7 +576,7 @@ fn rung2_self_store_subsumes_redundant_cyclic_heap_chains_soundly() {
 #[test]
 fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
     let (mut m, cid) = mk_esm_module("Lentry/src/app/pages/Wave19ChannelAndHeap1;");
-    let s_viewpu = m.sym.intern("BaseView");
+    let s_base_view = m.sym.intern("BaseView");
     let s_create = m.sym.intern("create");
     let s_app_storage = m.sym.intern("GlobalStore");
     let s_set_or_create = m.sym.intern("setOrCreate");
@@ -922,7 +926,7 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
         .push_array(vec![c_sh_n, c_sh_g, c_rr_n, c_rr_m, c_cnt2]);
 
     let (_, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
-    let v_vp = get_global(&mut m, b_main, s_viewpu);
+    let v_vp = get_global(&mut m, b_main, s_base_view);
     let (_, fn_vp_create) = push_op(
         &mut m,
         b_main,
@@ -1084,37 +1088,53 @@ fn preindexed_channel_heap_writes_and_tag_heap1_sparse_classes_match_dense() {
             idx.wrapper_owner_props.insert(
                 w_prov_iid,
                 vec![
-                    (p_store_sh_iid, p_pc_this, s_bshared),
-                    (p_store_sh_iid, p_pc_this, s_shared),
+                    WrapperOwnerProp::new(p_store_sh_iid, p_pc_this, s_bshared),
+                    WrapperOwnerProp::new(p_store_sh_iid, p_pc_this, s_shared),
                 ],
             );
             idx.wrapper_get_calls.insert(cg_get_iid, v_cgw);
-            idx.wrapper_set_calls.insert(ps_set_iid, (v_psw, p_ps_val));
+            idx.wrapper_set_calls
+                .insert(ps_set_iid, WrapperSetCall::new(v_psw, p_ps_val));
             idx.bookkeeping_noop_calls.insert(add_prov_iid);
             for prop in [s_shared, s_bshared] {
-                idx.writable_channel_props
-                    .insert((cid, Some(p_cls_iid), prop), vec![ctx_sym]);
-                idx.readable_channel_props
-                    .insert((cid, Some(c_cls_iid), prop), vec![ctx_sym]);
+                idx.writable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(p_cls_iid), prop),
+                    vec![ctx_sym],
+                );
+                idx.readable_channel_props.insert(
+                    ScopedPropKey::new(cid, Some(c_cls_iid), prop),
+                    vec![ctx_sym],
+                );
             }
             idx.writable_wrapper_vals.insert(v_psw, vec![ctx_sym]);
             idx.readable_wrapper_vals.insert(v_cgw, vec![ctx_sym]);
-            idx.context_provider_links
-                .push((init_cons_iid, add_prov_iid, v_pw));
+            idx.context_provider_links.push(ContextProviderEdge::new(
+                init_cons_iid,
+                add_prov_iid,
+                v_pw,
+            ));
             idx.channel_write_calls
-                .insert(add_prov_iid, vec![(ctx_sym, v_u0)]);
+                .insert(add_prov_iid, vec![ChannelValueOperand::new(ctx_sym, v_u0)]);
             idx.channel_value_operands
-                .push((ctx_sym, add_prov_iid, v_u0));
+                .push(ChannelValueWrite::new(ctx_sym, add_prov_iid, v_u0));
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                ctx_sym,
+                pa_store_sh_iid,
+                v_prov_box,
+            ));
             idx.channel_value_operands
-                .push((ctx_sym, pa_store_sh_iid, v_prov_box));
-            idx.channel_value_operands
-                .push((ctx_sym, ps_set_iid, p_ps_val));
+                .push(ChannelValueWrite::new(ctx_sym, ps_set_iid, p_ps_val));
             idx.channel_global_readers.push((ctx_sym, f_c_get));
             idx.channel_global_readers.push((ctx_sym, f_c_rr));
-            idx.channel_write_calls
-                .insert(soc_iid, vec![(store_sym, v_store_box)]);
-            idx.channel_value_operands
-                .push((store_sym, soc_iid, v_store_box));
+            idx.channel_write_calls.insert(
+                soc_iid,
+                vec![ChannelValueOperand::new(store_sym, v_store_box)],
+            );
+            idx.channel_value_operands.push(ChannelValueWrite::new(
+                store_sym,
+                soc_iid,
+                v_store_box,
+            ));
             idx.channel_read_calls.insert(get_store_iid, store_sym);
             idx.channel_global_readers.push((store_sym, f_c_rr));
         })
@@ -1547,7 +1567,7 @@ fn rung2_notify_data_loaded_mixed_phi_unknown_and_known_self_store_subsumption()
     let probe_iid = call_sink(&mut m, b_join, s_sink_ext, v_rd_ext_tok);
     let _ = push_op(&mut m, b_join, Op::Return { value: None }, false);
 
-    // `MediaDataSource` class (`DefineClass` + `CallKind::New`, matching `modules.abc`):
+    // `MediaDataSource` class (`DefineClass` + `CallKind::New`, matching large production bundles):
     let (f_ds_ctor, b_ds_ctor) =
         add_fn_in(&mut m, cid, "MediaDataSource", FunctionKind::Constructor, 3);
     let p_ctor_this = m.functions[f_ds_ctor.index()].params[2];

@@ -22,7 +22,7 @@ use super::{
     ReactiveTaintViewCtx, TaintPlatformModel,
 };
 use crate::reactive::ReactiveTaintIndex;
-use crate::summary::Summary;
+use crate::summary::{ArityMatch, Summary, SummaryRule};
 
 pub(crate) const TEST_HOST_CTX_GLOBAL: &str = "__erek_host_ctx__";
 pub(crate) const TEST_HOST_INTENT_GLOBAL: &str = "__erek_host_intent__";
@@ -179,11 +179,12 @@ pub(crate) fn populate_test_reactive_bridges(module: &Module, reactive: &mut Rea
         let Some(gf) = getter else {
             continue;
         };
-        let Some((gbp, unwraps_observed)) =
-            recognize_reactive_getter_body(module, gf, &reactive.get_raw_object_calls)
+        let Some(rec) = recognize_reactive_getter_body(module, gf, &reactive.get_raw_object_calls)
         else {
             continue;
         };
+        let gbp = rec.backing_prop;
+        let unwraps_observed = rec.unwraps_observed;
         if let Some(sf) = setter
             && !recognize_reactive_setter_body(module, sf, gbp)
         {
@@ -249,7 +250,7 @@ pub(crate) fn populate_test_reactive_bridges(module: &Module, reactive: &mut Rea
 #[derive(Clone, Default)]
 pub(crate) struct TestHostModel {
     name_rules: Option<Arc<dyn PlatformNameRules>>,
-    summaries: Vec<(&'static str, Option<usize>, Summary)>,
+    summaries: Vec<SummaryRule>,
     on_reactive_model: Option<ReactiveModelHook>,
     on_build_taint: Option<BuildTaintHook>,
     on_view_edges: Option<ViewEdgesHook>,
@@ -281,7 +282,11 @@ impl TestHostModel {
         arity: Option<usize>,
         summary: Summary,
     ) -> Self {
-        self.summaries.push((name, arity, summary));
+        self.summaries.push(SummaryRule::new(
+            name,
+            ArityMatch::from_option(arity),
+            summary,
+        ));
         self
     }
 
@@ -548,10 +553,10 @@ impl TaintPlatformModel for TestHostModel {
             .unwrap_or(&EmptyPlatformNameRules)
     }
 
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
-        let mut out = vec![(
+    fn framework_summaries(&self) -> Vec<SummaryRule> {
+        let mut out = vec![SummaryRule::exact(
             "BaseView.create",
-            Some(1),
+            1,
             Summary::new("BaseView.create").exclusive(),
         )];
         out.extend(self.summaries.iter().cloned());

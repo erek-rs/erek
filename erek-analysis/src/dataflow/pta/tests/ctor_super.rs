@@ -418,8 +418,11 @@ fn collapsed_0cfa_ctor_and_derived_super_do_not_cross_contaminate_sites_while_pr
         harness_func: Some(harness_fid),
         ..PtaConfig::default()
     };
-    let (_pta_cg, tables, stats) =
-        analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _pta_cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
     assert!(
         stats.collapsed_0cfa_funcs >= 2,
         "expected Base and Derived constructors to collapse to 0-CFA, got {stats:?}"
@@ -618,8 +621,11 @@ fn multilevel_derived_default_ctor_super_spread_on_implicit_func_param0_stays_cl
         harness_func: Some(harness_fid),
         ..PtaConfig::default()
     };
-    let (_pta_cg, tables, stats) =
-        analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _pta_cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&aug, &links, &base, &cfg, None).into_parts();
     assert_eq!(stats.call_sites_partial, 0);
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 

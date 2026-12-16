@@ -21,7 +21,7 @@ use erek_analysis::callgraph::CallGraph;
 use erek_analysis::dataflow::Rung2AliasOracle;
 use erek_analysis::dataflow::heap::{FieldChain, FieldKey};
 use erek_analysis::dataflow::ifds::{FactId, IfdsProblem};
-use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::{ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind};
 use erek_ir::op::{DefineClassData, EnvBase};
@@ -226,8 +226,11 @@ fn build_rung2_problem<'m>(
     let links = ModuleLinkTable::build(m);
     let prop_stores = ClassPropStores::build(m);
     let base_cg = CallGraph::build_with_links(m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
     let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables, stats));
     let cg_box = Box::leak(Box::new(cg));
     let links_clone = links.clone();
@@ -332,7 +335,7 @@ fn match_flow_endpoint_sticky_wildcard_prefix_matches_3_field_summary_and_reject
         sinks: vec![SinkSpec::Call {
             name: "sink_sticky".to_owned(),
         }],
-        extra_summaries: vec![("readDeep3".to_owned(), Some(0), sum3)],
+        extra_summaries: vec![crate::summary::SummaryRule::exact("readDeep3", 0, sum3)],
         lifecycle_harness: false,
         ..TaintConfig::default()
     };
@@ -900,8 +903,11 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
         harness_func: Some(h_fid),
         ..PtaConfig::default()
     };
-    let (cg2, tables2, stats2) =
-        analyze_with_links_and_roots(&m2, &links2, &base_cg2, &pta_cfg2, None).into_parts();
+    let PtaParts {
+        graph: cg2,
+        tables: tables2,
+        stats: stats2,
+    } = analyze_with_links_and_roots(&m2, &links2, &base_cg2, &pta_cfg2, None).into_parts();
     let reg2 = SummaryRegistry::with_builtins();
     let mut prob_sparse = TaintProblem::new_with_indexed(
         &m2,
@@ -964,6 +970,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
         erek_analysis::dataflow::ifds::IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            cancel: None,
         },
     )
     .solve();
@@ -993,6 +1000,7 @@ fn reopened_unbalanced_funcs_delivers_settled_return_on_late_min_seeded_pos_lowe
         erek_analysis::dataflow::ifds::IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            cancel: None,
         },
     )
     .solve();
@@ -1244,7 +1252,11 @@ fn call_return_skipped_summary_and_dead_branch_summary_exact_dense_parity() {
             sinks: vec![SinkSpec::Call {
                 name: "sink_lastuse".to_owned(),
             }],
-            extra_summaries: vec![("mkUnkCarrier".to_owned(), Some(1), mk_sum)],
+            extra_summaries: vec![crate::summary::SummaryRule::exact(
+                "mkUnkCarrier",
+                1,
+                mk_sum,
+            )],
             ..TaintConfig::default()
         };
         let (dense, sparse) = assert_dense_vs_sparse_equiv(&m, &cfg);
@@ -1519,6 +1531,7 @@ fn first_field_local_sparse_skips_50_other_prop_ops_and_0cfa_cycle_widens() {
         erek_analysis::dataflow::ifds::IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: None,
+            cancel: None,
         },
     )
     .with_block_func(links.block_func_slice())

@@ -1,7 +1,7 @@
 //! Terminal-free `.abc` and `.hbc` (`v84`–`v99`) -> JavaScript / TypeScript /
 //! ArkTS decompilation pipeline (`ADR-27`, `#125`).
 //!
-//! Consumes lifted pre-`erek-opt` SSA IR directly (`design/decompile.md` §1)
+//! Consumes lifted pre-`erek-opt` SSA IR directly
 //! with automatic OpenHarmony (`OHOS_SPLIT_POLICY` + optional ArkUI) vs
 //! React Native Metro (`RN_SPLIT_POLICY`) split-path policy selection.
 
@@ -81,6 +81,7 @@ impl From<DecompileOptions> for EmitOptions {
             extension: o.arkui.then(erek_model_ohos::decompile::arkui_extension),
             split_policy: Some(erek_model_ohos::decompile::OHOS_SPLIT_POLICY),
             record_path_map: None,
+            ..EmitOptions::default()
         }
     }
 }
@@ -120,6 +121,7 @@ pub fn emit_options_for_with_name_cache(
             extension: None,
             split_policy: Some(erek_model_rn::RN_SPLIT_POLICY),
             record_path_map: None,
+            ..EmitOptions::default()
         })
     } else {
         let mut emit_opts: EmitOptions = opts.into();

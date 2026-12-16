@@ -1,4 +1,5 @@
-//! Imperative `AppStorage` / `LocalStorage` instance & monkey-patching pre-scan (`ADR-26` §3).
+//! Imperative `AppStorage` / `LocalStorage` / `AppStorageV2` instance &
+//! global-shadowing pre-scan for OpenHarmony reactive taint propagation.
 
 use std::collections::{HashMap, HashSet};
 

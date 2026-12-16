@@ -31,7 +31,7 @@ pub(crate) use erek_ir::{
     ValueDef, ValueId,
 };
 pub(crate) use erek_model_ohos::{
-    OHOS_CHANNEL_CANARY_POLICY, OHOS_SPECIFIER_POLICY, OhosPlatformModel, attach_ohos_model,
+    OHOS_SPECIFIER_POLICY, OhosChannels, OhosPlatformModel, attach_ohos_model,
     build_ohos_reactive_index, ohos_platform_model, ohos_preset, plan_ohos_entry_model,
     synthesize_ohos_harness,
 };
@@ -105,14 +105,20 @@ impl<'m> TestTaintInspector<'m> {
         let pta_cfg = PtaConfig {
             harness_func: harness_fid,
             reactive_model: Some(reactive),
-            canary_policy: OHOS_CHANNEL_CANARY_POLICY,
+            canary_policy: OhosChannels::CANARY_POLICY,
             ..PtaConfig::default()
         };
-        let (cg, tables, stats) =
-            analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            graph: cg,
+            tables,
+            stats,
+        } = analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
         let r2 = Rung2AliasOracle::new(m, tables, stats);
-        let (_, tables2, stats2) =
-            analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
+        let erek_analysis::dataflow::pta::PtaParts {
+            tables: tables2,
+            stats: stats2,
+            ..
+        } = analyze_with_links_and_roots(m, &links, &base_cg, &pta_cfg, None).into_parts();
         let oracle = Oracle::rung2(Rung2AliasOracle::new(m, tables2, stats2));
         let mut reg = if cfg.builtin_summaries {
             SummaryRegistry::with_builtins_and_platform(
@@ -123,8 +129,8 @@ impl<'m> TestTaintInspector<'m> {
         } else {
             SummaryRegistry::new()
         };
-        for (name, arity, sum) in &cfg.extra_summaries {
-            reg.register(name, *arity, sum.clone());
+        for rule in &cfg.extra_summaries {
+            reg.register_rule(rule.clone());
         }
         let prob = TaintProblem::new_with_harness(m, links, &cg, oracle, &reg, cfg, harness_fid);
 

@@ -1807,6 +1807,7 @@ impl<'m> Ctx<'m> {
                     let midtail = st.midtail;
                     let test = st.test;
                     ts.tasks.push(StructTask::LoopCutFinish {
+                        test,
                         kept_main: st.kept_main,
                         while_cond: st.while_cond,
                         phi_exit: st.phi_exit,
@@ -1869,6 +1870,7 @@ impl<'m> Ctx<'m> {
                 let midtail = st.midtail;
                 let test = st.test;
                 ts.tasks.push(StructTask::LoopCutFinish {
+                    test,
                     kept_main: st.kept_main,
                     while_cond: st.while_cond,
                     phi_exit: st.phi_exit,
@@ -1888,12 +1890,14 @@ impl<'m> Ctx<'m> {
                 }
             }
             StructTask::LoopCutFinish {
+                test,
                 kept_main,
                 while_cond,
                 phi_exit,
                 exit_break_label,
             } => {
                 let mut loop_body = ts.sinks.pop().unwrap_or_default();
+                self.emitted_blocks.push(test);
                 Self::push_stmts(&mut loop_body, Self::stmts_leaves(&kept_main));
                 self.stats.loops_do_while += 1;
                 self.stats.loop_cut_rewrites += 1;

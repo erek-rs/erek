@@ -315,7 +315,7 @@ fn ohos_uiability_super_ctor_and_super_hook_stay_sealed_without_albums_explosion
     let cfg = TaintConfig {
         lifecycle_harness: true,
         sources: vec![SourceSpec::GlobalLoad {
-            name: erek_model_ohos::OHOS_WANT_GLOBAL.to_owned(),
+            name: erek_model_ohos::OhosSymbols::WANT_GLOBAL.to_owned(),
         }],
         sinks: vec![
             SinkSpec::Call {

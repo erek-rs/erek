@@ -401,9 +401,8 @@ fn gap_edges_dedup_against_base_graph() {
     emit_void(&mut m, join, Op::Return { value: None });
 
     let mut config = std_config();
-    config.extra_summaries.push((
-        "each".to_owned(),
-        None,
+    config.extra_summaries.push(erek_taint::SummaryRule::any(
+        "each",
         erek_taint::Summary::new("gap at param 1")
             .callback(1)
             .gap_enter(erek_taint::Endpoint::Param(0), 0),

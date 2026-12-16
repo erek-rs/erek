@@ -1,9 +1,22 @@
 //! Metro bundler & React Native `--split-modules` path policy
-//! (`feature = "decompile"`, `ADR-27`, `#125`).
+//! (`feature = "decompile"`).
 //!
-//! Supplies [`RN_SPLIT_POLICY`] for [`erek_decompile::decompile_module_split`]
-//! and [`erek_decompile::decompile_module_split_each`] without pulling in
-//! `erek-analysis` or `erek-taint`.
+//! Supplies [`RN_SPLIT_POLICY`] ([`SplitPathPolicy`]) and [`rn_emit_options`]
+//! ([`EmitOptions`]) for [`erek_decompile::decompile_module_split`] and
+//! [`erek_decompile::decompile_module_split_each`] without pulling in
+//! `erek-analysis` or `erek-taint`:
+//! - Strips `L...;` class descriptors and peels `metro://`, `./`, and `/` logical
+//!   path prefixes via [`strip_rn_descriptor`] and [`peel_rn_logical_path`];
+//! - Excludes synthetic external native stubs (`native://*`, `turbomodule://*`,
+//!   `rn-native://*`) via [`is_rn_external_sdk`];
+//! - Indexes extra record lookup keys for `/index` directory shorthands, React
+//!   Native `.ios` / `.android` / `.native` platform-specific file stems, nested
+//!   `node_modules/` / pnpm package subpaths, and collapsed intra-package build
+//!   roots (`lib/module/`, `lib/commonjs/`, `dist/`, `build/`, `src/`);
+//! - Rewrites intra-bundle `metro://` specifiers, bare/deep package specifiers,
+//!   and numeric Metro module IDs (`"42"` -> `"metro_module_42"`) into relative
+//!   POSIX imports across recovered [`erek_ir::ModuleRecordKind::Metro`] and ESM
+//!   records.
 
 use erek_decompile::split::strip_known_ext;
 use erek_decompile::{EmitOptions, SplitPathPolicy};

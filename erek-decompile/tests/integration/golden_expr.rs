@@ -1,4 +1,4 @@
-//! Golden expression-tree dumps (design/decompile.md §7 d-P2 gate): one
+//! Golden expression-tree dumps (d-P2 gate): one
 //! crafted case per §5 taxonomy family — the trivial + needs-work
 //! families, the guard-elision family, phi/handler-phi, lexenv naming,
 //! the legalizer, and the documented hard-7 fallbacks.

@@ -1,5 +1,5 @@
 //! First-class [`erek_ir::ModuleRecord`] and [`erek_ir::ClassRole::ModuleRecord`]
-//! support for `--split-modules` (`#110`, `ADR-26`).
+//! support for `--split-modules` (`#110`).
 //!
 //! Promotes cross-record `ModuleRecord` entry functions out of the inline
 //! closure set in split mode, maps numeric `ModuleRecordKind` identifiers to
@@ -17,7 +17,9 @@ use crate::consts::lit_of;
 use crate::emit::PreparedFunc;
 use crate::expr::{Expr, Lit};
 use crate::recover::{Stmt, chase_mov, const_id_of};
-use crate::split::{PlannedRecord, SplitPathPolicy, relative_module_specifier, rewrite_specifier};
+use crate::split::{
+    PlannedRecord, RecordPathMap, SplitPathPolicy, relative_module_specifier, rewrite_specifier,
+};
 use crate::structure::{Leaf, SNode};
 
 /// Collect every non-external `entry_func` owned by a [`ClassRole::ModuleRecord`]
@@ -88,6 +90,7 @@ pub(crate) struct SplitRequireContext<'a> {
     pub(crate) spec_to_idx: &'a HashMap<String, usize>,
     pub(crate) active_ext: &'a str,
     pub(crate) policy: &'a SplitPathPolicy,
+    pub(crate) path_map: Option<&'a RecordPathMap>,
 }
 
 fn expr_has_require_call(root: &Expr) -> bool {
@@ -216,6 +219,7 @@ fn resolve_require_lit(ctx: &SplitRequireContext<'_>, lit: &Lit) -> Option<Strin
             ctx.my_idx,
             ctx.active_ext,
             ctx.policy,
+            ctx.path_map,
         );
     }
     None
@@ -248,6 +252,7 @@ fn resolve_dynamic_import_arg(
             ctx.my_idx,
             ctx.active_ext,
             ctx.policy,
+            ctx.path_map,
         )
         .map(|s| (s, None)),
         Expr::Temp { value, .. } => {
@@ -264,6 +269,7 @@ fn resolve_dynamic_import_arg(
                 ctx.my_idx,
                 ctx.active_ext,
                 ctx.policy,
+                ctx.path_map,
             )
             .map(|s| (s, Some(*value)))
         }

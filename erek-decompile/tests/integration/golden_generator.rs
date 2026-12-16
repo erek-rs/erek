@@ -1,5 +1,4 @@
-//! Golden generator/async driver-fold tests (d-P11, R4 —
-//! design/decompile.md §8): the es2abc generator state machine
+//! Golden generator/async driver-fold tests (d-P11, R4): the es2abc generator state machine
 //! (`CreateGenerator` + entry `SuspendGenerator(undefined)` + per-yield
 //! `CreateIterResultObj(v, false)` + the `ResumeGenerator`/
 //! `GetResumeMode` completion pair + the `mode == RETURN → return` /

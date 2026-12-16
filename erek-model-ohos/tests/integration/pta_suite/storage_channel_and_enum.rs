@@ -452,8 +452,11 @@ fn storage_channel_separation_and_exact_storage_all_flow_without_taint_escape() 
     assert!(!arkui.has_any_dyn_channel_read(ChannelDomain::DOMAIN_1));
 
     let base = ohos_cg_with_links(&m, &links);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), None).into_parts();
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), None).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -873,7 +876,7 @@ fn typescript_export_enum_iife_resolves_storage_and_wrapper_keys_across_esm_impo
         harness_func: Some(hfunc),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) =
+    let PtaParts { tables, stats, .. } =
         analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
     let oracle = Rung2AliasOracle::new(&aug, tables, stats);
 

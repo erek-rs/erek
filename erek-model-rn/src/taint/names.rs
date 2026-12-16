@@ -1,12 +1,27 @@
-//! React Native, Metro, TurboModule, NativeModules, and Expo specifier/callee
-//! canonicalization rules ([`RnNameRules`], `ADR-26` §3, `ADR-27`, `#110`, `#125`).
+//! React Native, Metro, `TurboModuleRegistry`, `NativeModules`, and Expo
+//! specifier/callee canonicalization rules ([`RnNameRules`]).
+//!
+//! Supplies cold-path [`PlatformNameRules`] hooks for [`super::RnPlatformModel`]:
+//! - Specifier, import-binding, and two-step factory return-type canonicalization
+//!   delegated to [`crate::specifier`];
+//! - Cross-VM bridge singleton preservation mapping
+//!   `__erek_bridge_mod_<Mod>` ([`BRIDGE_MODULE_GLOBAL_PREFIX`]) globals rewritten
+//!   by [`erek_analysis::bridge::link_bridge_modules`] back onto
+//!   `NativeModules.<Mod>` so `RN008` sink rules fire across hybrid bundles;
+//! - Wildcard field-depth seeding (`depth = 2`) on
+//!   [`RnSymbols::INITIAL_PROPS_GLOBAL`], [`RnSymbols::DEEP_LINK_GLOBAL`], and
+//!   [`RnSymbols::BRIDGE_PAYLOAD_GLOBAL`] (covering nested `props.route.params.*`
+//!   and `ev.nativeEvent.data` accesses);
+//! - `BatchedBridge.registerCallableModule` [`JsBridgeRegistrationSpec`] exposure,
+//!   `Promise`-returning async SDK classification, and non-escaping `Systrace` /
+//!   `LogBox` telemetry filtering.
 
 use std::borrow::Cow;
 
 use erek_analysis::bridge::BRIDGE_MODULE_GLOBAL_PREFIX;
 use erek_taint::platform::{JsBridgeRegistrationSpec, PlatformNameRules};
 
-use crate::lifecycle::{RN_BRIDGE_PAYLOAD_GLOBAL, RN_DEEP_LINK_GLOBAL, RN_INITIAL_PROPS_GLOBAL};
+use crate::lifecycle::RnSymbols;
 pub use crate::specifier::{
     normalize_rn_specifier, rn_canonical_import_alias, rn_factory_return_type,
 };
@@ -165,7 +180,9 @@ impl PlatformNameRules for RnNameRules {
     fn global_source_wildcard_depth(&self, global_name: &str) -> u8 {
         if matches!(
             global_name,
-            RN_INITIAL_PROPS_GLOBAL | RN_DEEP_LINK_GLOBAL | RN_BRIDGE_PAYLOAD_GLOBAL
+            RnSymbols::INITIAL_PROPS_GLOBAL
+                | RnSymbols::DEEP_LINK_GLOBAL
+                | RnSymbols::BRIDGE_PAYLOAD_GLOBAL
         ) {
             2
         } else {

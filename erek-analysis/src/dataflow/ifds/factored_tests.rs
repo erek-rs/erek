@@ -465,7 +465,10 @@ fn factored_d6_uncaught_and_normal_same_fact_at_call_stay_disjoint_until_merged(
 
     // Merged `raw_path_edges` has zero duplicate triples.
     let raw = res.raw_path_edges();
-    let unique: BTreeSet<(u32, u32, u32)> = raw.iter().map(|&(a, i, b)| (a, i.raw(), b)).collect();
+    let unique: BTreeSet<(u32, u32, u32)> = raw
+        .iter()
+        .map(|e| (e.source_fact_id, e.target_node.raw(), e.target_fact_id))
+        .collect();
     assert_eq!(unique.len(), raw.len());
 }
 
@@ -1107,6 +1110,7 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
 
     // 1. Run `IfdsSolver` with hooks DISABLED (`enable_hooks = false`): must match `ref_edges` 100%!
@@ -1120,7 +1124,7 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
         enable_hooks: false,
         out_return_evals: Cell::new(0),
     };
-    let res_no_hooks = IfdsSolver::new(&m, &prob_no_hooks, &cg, cfg).solve();
+    let res_no_hooks = IfdsSolver::new(&m, &prob_no_hooks, &cg, cfg.clone()).solve();
     let no_hooks_edges: BTreeSet<(DiffFact, u32, DiffFact)> = res_no_hooks
         .path_edges()
         .iter()
@@ -1144,7 +1148,7 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
         enable_hooks: true,
         out_return_evals: Cell::new(0),
     };
-    let res_hooks = IfdsSolver::new(&m, &prob_hooks, &cg, cfg).solve();
+    let res_hooks = IfdsSolver::new(&m, &prob_hooks, &cg, cfg.clone()).solve();
     let hooks_edges: BTreeSet<(DiffFact, u32, DiffFact)> = res_hooks
         .path_edges()
         .iter()
@@ -1174,7 +1178,7 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
         enable_hooks: true,
         out_return_evals: Cell::new(0),
     };
-    let res_repeat = IfdsSolver::new(&m, &prob_repeat, &cg, cfg).solve();
+    let res_repeat = IfdsSolver::new(&m, &prob_repeat, &cg, cfg.clone()).solve();
     assert_eq!(res_hooks.raw_path_edges(), res_repeat.raw_path_edges());
 
     let total_steps = res_hooks.steps_taken();
@@ -1195,6 +1199,7 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(mid),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1214,6 +1219,7 @@ fn factored_exit_summaries_and_batched_call_join_match_reference_rhs_on_64x64_gr
         IfdsConfig {
             follow_returns_past_seeds: true,
             step_budget: Some(mid),
+            ..IfdsConfig::default()
         },
     )
     .solve();
@@ -1543,8 +1549,9 @@ fn wave20_dense_anchor_bijection_identity_bitsets_and_inline_call_vid_regs() {
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
-    let res = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+    let res = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
     // Verify `hub`'s per-function `FuncAnchorTable` slot compacted `2,101` local
     // anchors (`Zero` + `2,100` `Anchor(k)`, `33` `64`-bit words -> `HybridRepr::Dense`!)
@@ -2282,6 +2289,7 @@ fn wave22_zero_unc_vid_self_passthrough_and_other_uncaught_cache() {
     let cfg = IfdsConfig {
         follow_returns_past_seeds: true,
         step_budget: None,
+        ..IfdsConfig::default()
     };
 
     for coalesce_unc in [false, true] {
@@ -2294,7 +2302,7 @@ fn wave22_zero_unc_vid_self_passthrough_and_other_uncaught_cache() {
             coalesce_unc,
         };
         let ref_edges = reference_two_phase_rhs(&m, &prob, &cg);
-        let res = IfdsSolver::new(&m, &prob, &cg, cfg).solve();
+        let res = IfdsSolver::new(&m, &prob, &cg, cfg.clone()).solve();
 
         assert!(res.is_reached(f3_catch_probe, &W22Fact::State(0)));
         assert!(res.is_reached(f3_catch_probe, &W22Fact::State(15)));

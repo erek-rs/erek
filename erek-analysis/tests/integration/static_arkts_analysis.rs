@@ -202,7 +202,11 @@ fn assert_valid_ir(m: &Module, label: &str) {
 }
 
 fn run_rung2<'m>(m: &'m Module, base_cg: &CallGraph) -> (CallGraph, Rung2AliasOracle<'m>) {
-    let (cg, tables, stats) = analyze(m, base_cg, &PtaConfig::default()).into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze(m, base_cg, &PtaConfig::default()).into_parts();
     (cg, Rung2AliasOracle::new(m, tables, stats))
 }
 
@@ -212,9 +216,12 @@ fn run_rung2_with_roots<'m>(
     roots: &[FuncId],
 ) -> (CallGraph, Rung2AliasOracle<'m>) {
     let links = ModuleLinkTable::build(m);
-    let (cg, tables, stats) =
-        analyze_with_links_and_roots(m, &links, base_cg, &PtaConfig::default(), Some(roots))
-            .into_parts();
+    let erek_analysis::dataflow::pta::PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(m, &links, base_cg, &PtaConfig::default(), Some(roots))
+        .into_parts();
     (cg, Rung2AliasOracle::new(m, tables, stats))
 }
 

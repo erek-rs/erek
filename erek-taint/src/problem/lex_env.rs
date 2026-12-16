@@ -375,7 +375,7 @@ enum EnvHopTask {
 }
 
 /// Whole-module explicit SSA lexical-environment resolver (`EnvBase::Value` +
-/// `Op::GetEnv`; `#107`, `ADR-26`).
+/// `Op::GetEnv` across nested closure scopes; `#107`).
 ///
 /// Zero-cost (`empty()`) when the module contains only `EnvBase::Current` and
 /// zero `Op::GetEnv` instructions.

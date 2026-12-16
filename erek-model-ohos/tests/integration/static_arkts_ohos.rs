@@ -433,7 +433,7 @@ fn esvalue_and_jsruntime_summaries_are_registered_under_qualified_and_short_name
     assert!(
         ohos_summaries()
             .iter()
-            .any(|(name, _, _)| *name == "std.interop.ESValue.wrapString")
+            .any(|rule| rule.name == "std.interop.ESValue.wrapString")
     );
 }
 

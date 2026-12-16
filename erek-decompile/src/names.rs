@@ -1,4 +1,4 @@
-//! Name resolution for Stage A (design/decompile.md §4.1 "Naming"):
+//! Name resolution for Stage A:
 //!
 //! 1. [`NameScopes`] — the lexical-environment chain, propagated over the
 //!    CFG, resolving `GetLexVar`/`PutLexVar` `{level, slot}` and the
@@ -276,6 +276,19 @@ impl DecompileIndex {
     pub fn build_split(module: &Module) -> Self {
         let mut base = Self::build(module);
         base.is_single_file_build = false;
+        base.split_record_entries =
+            Some(crate::split_records::collect_module_record_entries(module));
+        if base.per_class_env.is_none() {
+            base.per_class_env = Some(build_per_class_module_envs(module, &base.const_method_refs));
+        }
+        base
+    }
+
+    /// Build decompile lookup tables suitable for both single-file and
+    /// `--split-modules` on-demand rendering (`PreparedDecompile`, `#148`),
+    /// always populating `per_class_env` and `split_record_entries`.
+    pub(crate) fn build_unified(module: &Module) -> Self {
+        let mut base = Self::build(module);
         base.split_record_entries =
             Some(crate::split_records::collect_module_record_entries(module));
         if base.per_class_env.is_none() {
@@ -1406,20 +1419,132 @@ pub fn local_name_in(module: &Module, debug: &DebugData, inst: InstId) -> Option
     None
 }
 
-/// A raw name hint from the defining op's own `Sym` payload (§4.1:
-/// "`Sym`s on the defining ops (`LoadProp.name`, etc.) as hints").
+/// Return `Some(ov)` when `overlay` is `Some` and `!ov.is_empty()`.
+#[inline]
+#[must_use]
+pub(crate) fn active_symbol_overlay(
+    overlay: Option<&erek_ir::SymbolOverlay>,
+) -> Option<&erek_ir::SymbolOverlay> {
+    overlay.filter(|ov| !ov.is_empty())
+}
+
+/// Extract the unqualified leaf stem of a qualified function display string
+/// (splitting from the right on `"::"`, `"#"`, `"."`, or `"/"`).
+#[must_use]
+pub(crate) fn display_name_leaf_stem(display: &str) -> Option<&str> {
+    let trimmed = display.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stem = trimmed
+        .rsplit([':', '#', '.', '/'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(trimmed);
+    (!stem.is_empty()).then_some(stem)
+}
+
+/// Resolve a zero-mutation [`erek_ir::SymbolOverlay`] leaf identifier override
+/// for `func`, checking [`erek_ir::SymbolOverlay::function_leaf_name`] first and
+/// falling back to the leaf stem of
+/// [`erek_ir::SymbolOverlay::function_display_name`].
+#[must_use]
+pub(crate) fn overlay_func_leaf_name(
+    overlay: Option<&erek_ir::SymbolOverlay>,
+    func: FuncId,
+) -> Option<String> {
+    let ov = active_symbol_overlay(overlay)?;
+    if let Some(leaf) = ov.function_leaf_name(func)
+        && !leaf.is_empty()
+    {
+        return Some(leaf.to_string());
+    }
+    ov.function_display_name(func)
+        .and_then(display_name_leaf_stem)
+        .map(str::to_string)
+}
+
+/// Resolve a property [`erek_ir::Sym`] inside `class_id` against `overlay`
+/// without mutating `module`.
+#[inline]
+#[must_use]
+pub(crate) fn resolve_prop_sym(
+    module: &Module,
+    overlay: Option<&erek_ir::SymbolOverlay>,
+    class_id: ClassId,
+    prop_sym: erek_ir::Sym,
+) -> String {
+    if let Some(ov) = active_symbol_overlay(overlay)
+        && let Some(restored) = ov.property_sym_in_class(&module.sym, class_id, prop_sym)
+    {
+        return restored.to_string();
+    }
+    sym_str(module, prop_sym)
+}
+
+/// Resolve a lossless UTF-8 property name inside `class_id` against `overlay`
+/// (`None` when `prop_sym` is a lone-surrogate MUTF-8 symbol).
+#[inline]
+#[must_use]
+pub(crate) fn resolve_prop_sym_lossless<'a>(
+    module: &'a Module,
+    overlay: Option<&'a erek_ir::SymbolOverlay>,
+    class_id: ClassId,
+    prop_sym: erek_ir::Sym,
+) -> Option<&'a str> {
+    if let Some(ov) = active_symbol_overlay(overlay)
+        && let Some(restored) = ov.property_sym_in_class(&module.sym, class_id, prop_sym)
+    {
+        return Some(restored);
+    }
+    module.sym.as_str(prop_sym)
+}
+
+/// Resolve a raw property name string inside `class_id` against `overlay`
+/// without mutating `module`.
+#[inline]
+#[must_use]
+pub(crate) fn resolve_prop_str(
+    overlay: Option<&erek_ir::SymbolOverlay>,
+    class_id: ClassId,
+    raw_name: &str,
+) -> String {
+    if let Some(ov) = active_symbol_overlay(overlay)
+        && let Some(restored) = ov.property_name_in_class(class_id, raw_name)
+    {
+        return restored.to_string();
+    }
+    raw_name.to_string()
+}
+
+/// A raw name hint from the defining op's own `Sym` payload
+/// (`Sym`s on the defining ops such as `LoadProp.name` as hints).
+#[cfg(test)]
 pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
+    op_name_hint_with_overlay(module, op, ClassId::new(0), None)
+}
+
+/// [`op_name_hint`] consulting an optional zero-mutation [`erek_ir::SymbolOverlay`].
+pub(crate) fn op_name_hint_with_overlay(
+    module: &Module,
+    op: &Op,
+    enclosing_class: ClassId,
+    overlay: Option<&erek_ir::SymbolOverlay>,
+) -> Option<String> {
+    let ov = active_symbol_overlay(overlay);
     match op {
         Op::LoadProp { name, .. }
         | Op::StoreProp { name, .. }
-        | Op::StoreOwnPropName { name, .. }
-        | Op::TryGetGlobal { name, .. }
+        | Op::StoreOwnPropName { name, .. } => {
+            Some(resolve_prop_sym(module, ov, enclosing_class, *name))
+        }
+        Op::TryGetGlobal { name, .. }
         | Op::StoreGlobal { name, .. }
         | Op::StoreGlobalRecord { name, .. }
         | Op::TryStoreGlobal { name, .. } => Some(sym_str(module, *name)),
         Op::EtsLoadByName { field: name, .. } | Op::EtsStoreByName { field: name, .. } => {
             let s = sym_str(module, *name);
-            Some(s.strip_prefix("%%property-").unwrap_or(&s).to_string())
+            let peeled = s.strip_prefix("%%property-").unwrap_or(&s);
+            Some(resolve_prop_str(ov, enclosing_class, peeled))
         }
         Op::EtsCallByName { method: name, .. } => {
             let s = sym_str(module, *name);
@@ -1428,12 +1553,11 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
             {
                 None
             } else {
-                Some(
-                    s.strip_prefix("%%get-")
-                        .or_else(|| s.strip_prefix("%%set-"))
-                        .unwrap_or(&s)
-                        .to_string(),
-                )
+                let peeled = s
+                    .strip_prefix("%%get-")
+                    .or_else(|| s.strip_prefix("%%set-"))
+                    .unwrap_or(&s);
+                Some(resolve_prop_str(ov, enclosing_class, peeled))
             }
         }
         Op::LoadField { class, field, .. } | Op::LoadStaticField { class, field } => module
@@ -1441,15 +1565,18 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
             .and_then(|c| c.fields.get(field.index()))
             .map(|fd| {
                 let s = sym_str(module, fd.name);
-                s.strip_prefix("%%property-").unwrap_or(&s).to_string()
+                let peeled = s.strip_prefix("%%property-").unwrap_or(&s);
+                resolve_prop_str(ov, *class, peeled)
             }),
-        Op::DefineFunc { body, .. } => module.func(*body).and_then(|f| {
-            let s = sym_str(module, f.name);
-            match crate::legalize::unmangle_es2abc_name(&s) {
-                Some("") => None,
-                Some(clean) => Some(clean.to_string()),
-                None => Some(s),
-            }
+        Op::DefineFunc { body, .. } => overlay_func_leaf_name(ov, *body).or_else(|| {
+            module.func(*body).and_then(|f| {
+                let s = sym_str(module, f.name);
+                match crate::legalize::unmangle_es2abc_name(&s) {
+                    Some("") => None,
+                    Some(clean) => Some(clean.to_string()),
+                    None => Some(s),
+                }
+            })
         }),
         Op::CallStatic { callee: body, .. } | Op::CallVirt { callee: body, .. } => {
             module.func(*body).and_then(|f| {
@@ -1458,26 +1585,27 @@ pub fn op_name_hint(module: &Module, op: &Op) -> Option<String> {
                     || crate::static_folds::is_ets_function_invoke_name(&s)
                 {
                     None
+                } else if let Some(prop) = s
+                    .strip_prefix("%%get-")
+                    .or_else(|| s.strip_prefix("%%set-"))
+                {
+                    Some(resolve_prop_str(ov, f.class_id, prop))
                 } else {
-                    Some(
-                        s.strip_prefix("%%get-")
-                            .or_else(|| s.strip_prefix("%%set-"))
-                            .unwrap_or(&s)
-                            .to_string(),
-                    )
+                    Some(overlay_func_leaf_name(ov, *body).unwrap_or(s))
                 }
             })
         }
-        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-            module.func(cls.ctor).and_then(|f| {
-                let s = sym_str(module, f.name);
-                match crate::legalize::unmangle_es2abc_name(&s) {
-                    Some("") => None,
-                    Some(clean) => Some(clean.to_string()),
-                    None => Some(s),
-                }
-            })
-        }
+        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => overlay_func_leaf_name(ov, cls.ctor)
+            .or_else(|| {
+                module.func(cls.ctor).and_then(|f| {
+                    let s = sym_str(module, f.name);
+                    match crate::legalize::unmangle_es2abc_name(&s) {
+                        Some("") => None,
+                        Some(clean) => Some(clean.to_string()),
+                        None => Some(s),
+                    }
+                })
+            }),
         _ => None,
     }
 }

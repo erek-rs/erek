@@ -732,8 +732,10 @@ fn inductive_corridor_converges_multihop_relay_and_ctor_this_while_excluding_dec
             idx.wrapper_sites.insert(dp_w_site);
             idx.wrapper_val_sites.extend([dp_w_val, dp_ren_w]);
             idx.wrapper_init_args.insert(dp_w_site, dp_init_t);
-            idx.wrapper_set_calls
-                .insert(dp_set_iid, (dp_ren_w, dp_ren_t));
+            idx.wrapper_set_calls.insert(
+                dp_set_iid,
+                erek_taint::reactive::WrapperSetCall::new(dp_ren_w, dp_ren_t),
+            );
         })
         .into_arc();
 

@@ -831,9 +831,9 @@ fn p3_taint_4a_polymorphic_exclusive_summary_preserves_sibling_user_body() {
         cfg.sources.push(SourceSpec::GlobalLoad {
             name: "SECOND_SECRET".to_owned(),
         });
-        cfg.extra_summaries.push((
-            "cleanSummarized".to_owned(),
-            Some(1),
+        cfg.extra_summaries.push(erek_taint::SummaryRule::exact(
+            "cleanSummarized",
+            1,
             Summary::new("exclusive sanitizer")
                 .clear(Endpoint::Param(0))
                 .exclusive(),
@@ -1194,9 +1194,9 @@ fn p3_taint_4b_transitive_this_return_and_polymorphic_defer_to_callee() {
 
     for rung in [0u8, 1, 2] {
         let mut cfg = cfg_at_rung(rung);
-        cfg.extra_summaries.push((
-            "freshContainer".to_owned(),
-            Some(0),
+        cfg.extra_summaries.push(erek_taint::SummaryRule::exact(
+            "freshContainer",
+            0,
             Summary::new("allocates fresh empty container").exclusive(),
         ));
         let report = run_taint(&m, &cfg);
@@ -1387,9 +1387,9 @@ fn p3_taint_4c_mov_aliased_local_liveness_and_func_alias_loads_containers() {
 
     for rung in [0u8, 1, 2] {
         let mut cfg = cfg_at_rung(rung);
-        cfg.extra_summaries.push((
-            "freshBox".to_owned(),
-            Some(0),
+        cfg.extra_summaries.push(erek_taint::SummaryRule::exact(
+            "freshBox",
+            0,
             Summary::new("returns fresh unkeyed object").exclusive(),
         ));
         let report = run_taint(&m, &cfg);

@@ -4,7 +4,7 @@
 use crate::common::*;
 use erek_ir::op::SuperKey;
 use erek_ir::{CallKind, Edge, EdgeKind, Modifiers, Module, Op, ValueId};
-use erek_taint::{Endpoint, SinkSpec, SourceSpec, Summary, TaintConfig, run_taint};
+use erek_taint::{Endpoint, SinkSpec, SourceSpec, Summary, SummaryRule, TaintConfig, run_taint};
 
 fn base_config() -> TaintConfig {
     TaintConfig {
@@ -755,9 +755,9 @@ fn r4_h3_exclusive_scalar_body_field_writeback_incomplete_edge_and_user_number()
     assert!(!rep_builtin.summary_misses.contains_key("Number"));
 
     let mut cfg_override = base_config();
-    cfg_override.extra_summaries.push((
-        "Number".to_owned(),
-        Some(1),
+    cfg_override.extra_summaries.push(SummaryRule::exact(
+        "Number",
+        1,
         Summary::new("user override: param0 -> return")
             .flow(Endpoint::Param(0), Endpoint::Return)
             .exclusive(),

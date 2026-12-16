@@ -1,5 +1,5 @@
 //! Curated OpenHarmony (`@ohos.*` / `@kit.*` / `@arkts.*` / `@hms.*`) taint
-//! rule pack (`ADR-26` §3, `#109`, `#130`).
+//! source, sink, and summary rule pack (`#109`, `#130`).
 //!
 //! Provides a versioned preset ([`ohos_preset`] / [`apply_ohos_preset`] /
 //! [`attach_ohos_model`]) covering OpenHarmony Stage/FA lifecycle `Want` inputs,
@@ -10,11 +10,11 @@ use std::sync::{Arc, OnceLock};
 
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig};
 use erek_taint::platform::TaintPlatformModel;
-use erek_taint::summary::Summary;
+use erek_taint::summary::SummaryRule;
 
 use super::OhosPlatformModel;
 use crate::generated::sdk_tables::{SDK_CALL_SINKS, SDK_CALL_SOURCES, SDK_CALLBACK_PARAM_SOURCES};
-use crate::lifecycle::OHOS_WANT_GLOBAL;
+use crate::lifecycle::OhosSymbols;
 
 /// Semantic version of the built-in OpenHarmony taint rule pack.
 pub const OHOS_PRESET_VERSION: &str = "2.0.0";
@@ -85,7 +85,7 @@ pub fn ohos_sources() -> Vec<SourceSpec> {
     let mut out = Vec::with_capacity(SDK_CALL_SOURCES.len() + SDK_CALLBACK_PARAM_SOURCES.len() + 3);
     // Stage / FA Ability & ExtensionAbility `Want` (`want`, `want.uri`, `want.parameters.*`).
     out.push(SourceSpec::GlobalLoad {
-        name: OHOS_WANT_GLOBAL.to_owned(),
+        name: OhosSymbols::WANT_GLOBAL.to_owned(),
     });
     // `@ohos.deviceInfo` / `@kit.BasicServicesKit` (`deviceInfo.ODID`, `deviceInfo.serial`, ...).
     out.push(SourceSpec::ModuleImport {
@@ -126,6 +126,6 @@ pub fn ohos_sinks() -> Vec<SinkSpec> {
 /// OpenHarmony & ArkUI in deterministic `N20` order (`SDK_SUMMARY_SPECS`
 /// followed by `ARKUI_EVENT_CALLBACKS`).
 #[must_use]
-pub fn ohos_summaries() -> Vec<(&'static str, Option<usize>, Summary)> {
+pub fn ohos_summaries() -> Vec<SummaryRule> {
     super::sdk_catalog::catalog().all_summaries()
 }

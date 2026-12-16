@@ -31,8 +31,9 @@
 //!   [`Sym`]) backed by contiguous append-only `Vec` tables on [`Module`],
 //!   keeping identifiers `Copy`, hashable, and bit-exact deterministic (`N20`).
 //! - Lossless string interning in [`SymbolTable`] (valid UTF-8 in flat
-//!   `Arc`-shared arenas plus raw MUTF-8 / lone-surrogate side storage) and
-//!   flat [`ConstId`]-linked literal shapes in [`ConstPool`].
+//!   `Arc`-shared arenas plus raw MUTF-8 / lone-surrogate side storage),
+//!   immutable display symbolication overlays in [`SymbolOverlay`], and flat
+//!   [`ConstId`]-linked literal shapes in [`ConstPool`].
 //! - Zero container annotation strings anywhere in `erek-ir` (mechanically
 //!   enforced by `tests/ir_neutrality_gate.rs`): calling-convention slots live
 //!   on [`FunctionData::frame_abi`], execution dialect on
@@ -341,7 +342,7 @@ pub use provenance::{BytecodeProvenance, BytecodeSpan};
 pub use query::peel_movs;
 pub use remap::{IdRemapper, modules_structurally_eq};
 pub use scc::tarjan_scc;
-pub use symbol::SymbolTable;
+pub use symbol::{SymbolOverlay, SymbolTable};
 pub use ty::{DynPrim, StaticTy, Ty};
 pub use usedef::UseDefChains;
 pub use verify::{VerifyErrorKind, VerifyReport, verify_func, verify_module};

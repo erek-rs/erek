@@ -9,7 +9,7 @@ use erek_ir::op::{DefineClassData, MemberAttrs};
 use erek_ir::{CallKind, LitMethodKind, Modifiers, Op};
 use erek_taint::driver::{run_taint, run_taint_full};
 use erek_taint::fact::{Fact, TaintBase};
-use erek_taint::summary::{Endpoint, Summary};
+use erek_taint::summary::{Endpoint, Summary, SummaryRule};
 use erek_taint::{SinkSpec, SourceSpec, TaintConfig};
 
 use super::{emit_print, std_config_at};
@@ -393,9 +393,9 @@ fn t1_exceptional_edge_never_strong_kills_while_normal_edge_does() {
             }],
             ..std_config_at(rung)
         };
-        cfg.extra_summaries.push((
-            "seedFieldK".to_owned(),
-            Some(1),
+        cfg.extra_summaries.push(SummaryRule::exact(
+            "seedFieldK",
+            1,
             Summary::new("param0 -> this.k")
                 .flow(Endpoint::Param(0), Endpoint::Field(k_chain.clone())),
         ));

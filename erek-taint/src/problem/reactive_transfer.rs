@@ -1,5 +1,5 @@
-//! Engine-neutral IFDS transfer, escape-cone, and sparse-relevance helpers
-//! driven by pre-indexed [`crate::reactive::ReactiveTaintIndex`] tables (`ADR-26` §3).
+//! Monomorphic engine-neutral IFDS transfer, escape-cone, and sparse-relevance
+//! helpers driven by pre-indexed [`crate::reactive::ReactiveTaintIndex`] tables.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -12,8 +12,8 @@ use erek_ir::{FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId};
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::reactive::{
-    CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, channel_sym, is_context_sym,
-    is_domain_sym, is_scoped_param_sym, matches_channel_sym,
+    CONTEXT_ANY_SYM, ScopedPropKey, channel_any_sym, channel_domain_of_sym, channel_sym,
+    is_context_sym, is_domain_sym, is_scoped_param_sym, matches_channel_sym,
 };
 
 use super::TaintProblem;
@@ -185,12 +185,15 @@ impl<'m> TaintProblem<'m> {
             let Some(owners) = self.reactive.wrapper_owner_props_of(pw) else {
                 continue;
             };
-            for &(store_iid, parent_obj, p_prop) in owners {
-                let p_sites = self.oracle.borrow().known_sites_at(parent_obj, store_iid);
+            for owner in owners {
+                let p_sites = self
+                    .oracle
+                    .borrow()
+                    .known_sites_at(owner.owner_object, owner.store_inst);
                 if p_sites.is_empty() {
                     continue;
                 }
-                let mut chain = FieldChain::new().pushed(FieldKey::Named(p_prop), self.cap());
+                let mut chain = FieldChain::new().pushed(FieldKey::Named(owner.prop), self.cap());
                 for &k in fact.fields.elements() {
                     chain = chain.pushed(k, self.cap());
                 }
@@ -220,11 +223,14 @@ impl<'m> TaintProblem<'m> {
                 .links
                 .func_class(fid)
                 .or_else(|| self.module.func(fid).map(|f| f.class_id))
-            && let Some(syms) = self.reactive.readable_channel_props.get(&(
-                cid,
-                self.reactive.func_class_site(fid),
-                name,
-            ))
+            && let Some(syms) = self
+                .reactive
+                .readable_channel_props
+                .get(&ScopedPropKey::new(
+                    cid,
+                    self.reactive.func_class_site(fid),
+                    name,
+                ))
             && syms.iter().any(|&sym| self.channel_fact_matches(sym, fact))
         {
             out.emit(Fact::of(fact.rebased(TaintBase::Local(result))));
@@ -260,7 +266,7 @@ impl<'m> TaintProblem<'m> {
         {
             return;
         }
-        let key = (cid, self.reactive.func_class_site(fid), name);
+        let key = ScopedPropKey::new(cid, self.reactive.func_class_site(fid), name);
         if let Some(syms) = self.reactive.writable_channel_props.get(&key) {
             for &sym in syms {
                 out.emit(Fact::of(fact.rebased(TaintBase::Global(sym))));
@@ -447,11 +453,14 @@ impl<'m> TaintProblem<'m> {
                     .links
                     .func_class(fid)
                     .or_else(|| self.module.func(fid).map(|f| f.class_id))
-                && let Some(syms) = self.reactive.readable_channel_props.get(&(
-                    cid,
-                    self.reactive.func_class_site(fid),
-                    *name,
-                ))
+                && let Some(syms) = self
+                    .reactive
+                    .readable_channel_props
+                    .get(&ScopedPropKey::new(
+                        cid,
+                        self.reactive.func_class_site(fid),
+                        *name,
+                    ))
             {
                 matched = syms.iter().any(|&s| self.channel_fact_matches(s, fact));
             }
@@ -461,7 +470,9 @@ impl<'m> TaintProblem<'m> {
         }
 
         if let Some(writes) = self.reactive.channel_write_calls.get(&call) {
-            for &(csym, val_v) in writes {
+            for op in writes {
+                let csym = op.channel_sym;
+                let val_v = op.value;
                 if self.operand_matches_fact(val_v, fact, call) {
                     out.emit(Fact::of(fact.rebased(TaintBase::Global(csym))));
                 } else if is_context_sym(csym) || is_scoped_param_sym(csym) {
@@ -544,7 +555,8 @@ impl<'m> TaintProblem<'m> {
                             .func_class(fid)
                             .or_else(|| self.module.func(fid).map(|f| f.class_id))
                     {
-                        let key = (cid, self.reactive.func_class_site(fid), *name);
+                        let key =
+                            ScopedPropKey::new(cid, self.reactive.func_class_site(fid), *name);
                         if let Some(syms) = self.reactive.writable_channel_props.get(&key) {
                             for &sym in syms {
                                 out.emit(Fact::of(fact.rebased(TaintBase::Global(sym))));
@@ -597,8 +609,8 @@ impl<'m> TaintProblem<'m> {
         let mask_of = |v: ValueId| -> u16 { val_mask.get(&v).copied().unwrap_or(0) };
         if self.reactive.is_specialized_thin_channel_call(iid) {
             let mut m = 0u16;
-            for &(_, val_v) in self.reactive.channel_write_calls_at(iid) {
-                m |= mask_of(val_v);
+            for op in self.reactive.channel_write_calls_at(iid) {
+                m |= mask_of(op.value);
             }
             return Some(m);
         }
@@ -723,11 +735,14 @@ impl<'m> TaintProblem<'m> {
         &self,
         store_edges: &mut HashMap<InstId, Vec<InstId>>,
     ) {
-        for &(store_iid, owner_obj, ref hs_list) in self.reactive.handle_prop_stores() {
-            let owner_known = self.oracle.borrow().known_sites_at(owner_obj, store_iid);
+        for hps in self.reactive.handle_prop_stores() {
+            let owner_known = self
+                .oracle
+                .borrow()
+                .known_sites_at(hps.owner_object, hps.store_inst);
             for cs in owner_known.iter() {
                 let list = store_edges.entry(cs).or_default();
-                for &hs in hs_list {
+                for &hs in &hps.handle_sites {
                     if list.last() != Some(&hs) {
                         list.push(hs);
                     }
@@ -769,7 +784,9 @@ impl<'m> TaintProblem<'m> {
         }
         for (&call_iid, writes) in &self.reactive.channel_write_calls {
             let uses = self.reactive.lazy_pop_uses.entry(call_iid).or_default();
-            for &(csym, val_v) in writes {
+            for op in writes {
+                let csym = op.channel_sym;
+                let val_v = op.value;
                 if !uses.contains(&val_v) {
                     uses.push(val_v);
                 }
@@ -829,7 +846,9 @@ impl<'m> TaintProblem<'m> {
                 .channel_write_calls
                 .get(&call)
                 .is_some_and(|writes| {
-                    writes.iter().any(|&(csym, val_v)| {
+                    writes.iter().any(|op| {
+                        let csym = op.channel_sym;
+                        let val_v = op.value;
                         let pval = peel_movs_fast(module, val_v);
                         val_v == v
                             || pval == pv

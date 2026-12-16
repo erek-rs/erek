@@ -1590,13 +1590,19 @@ impl<'m> Pta<'m> {
                 tj_getters.insert(gfid);
             } else if let Some(sites) = self.inst_classes.get(&loc).cloned() {
                 for cls_site in sites {
-                    if let Some(Err((Some(gfid), _))) =
-                        self.resolve_class_inst_prop(cls_site, tj_sym)
+                    if let Some(Err(crate::dataflow::const_strings::AccessorPair {
+                        getter: Some(gfid),
+                        ..
+                    })) = self.resolve_class_inst_prop(cls_site, tj_sym)
                     {
                         tj_getters.insert(gfid);
                     }
                 }
-            } else if let Some((Some(gfid), _)) = self.static_accessor_for_class_loc(loc, tj_sym) {
+            } else if let Some(crate::dataflow::const_strings::AccessorPair {
+                getter: Some(gfid),
+                ..
+            }) = self.static_accessor_for_class_loc(loc, tj_sym)
+            {
                 tj_getters.insert(gfid);
             }
             for gfid in tj_getters {

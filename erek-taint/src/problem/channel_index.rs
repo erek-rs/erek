@@ -13,7 +13,9 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, Value
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::{CallSiteView, is_call_op, peel_movs_fast, resolve_static_field_sym};
 use crate::oracle::Oracle;
-use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_scoped_param_sym};
+use crate::reactive::{
+    ChannelDomain, ScopedPropKey, channel_domain_of_sym, is_context_sym, is_scoped_param_sym,
+};
 
 use super::channel::{
     ACTIVE_USER_CALL_ROOT_TAG, CandInst, ChannelObserverIndex, DYNAMIC_USER_CALL_PUB_TAG,
@@ -943,7 +945,7 @@ impl<'m> TaintProblem<'m> {
                             if let Some(syms) = self
                                 .reactive
                                 .readable_channel_props
-                                .get(&(func_cid, func_csite, *name))
+                                .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                             {
                                 for &want in syms {
                                     self.for_each_channel_write_heap_site(want, |ws| {
@@ -1538,7 +1540,7 @@ impl<'m> TaintProblem<'m> {
                                         && let Some(syms) = self
                                             .reactive
                                             .readable_channel_props
-                                            .get(&(func_cid, func_csite, *name))
+                                            .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                                     {
                                         for &want in syms {
                                             self.for_each_channel_write_heap_site(want, |ws| {
@@ -1552,7 +1554,9 @@ impl<'m> TaintProblem<'m> {
                                     }
                                 }
                                 if let Some(writes) = self.reactive.channel_write_calls.get(&iid) {
-                                    for &(csym, val_v) in writes {
+                                    for op in writes {
+                                        let csym = op.channel_sym;
+                                        let val_v = op.value;
                                         record_operand_sites(val_v, cand, &mut raw_heap_by_site);
                                         if is_context_sym(csym) || is_scoped_param_sym(csym) {
                                             let pv = peel_movs_fast(module, val_v);

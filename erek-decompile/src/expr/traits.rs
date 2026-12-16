@@ -397,15 +397,15 @@ impl Clone for Expr {
                     ctor,
                     name,
                     heritage: None,
+                    member_buffer,
                     members,
-                    member_attrs,
                     sendable,
                 } => Some(Expr::Class {
                     ctor: *ctor,
                     name: name.clone(),
                     heritage: None,
-                    members: *members,
-                    member_attrs: member_attrs.clone(),
+                    member_buffer: *member_buffer,
+                    members: members.clone(),
                     sendable: *sendable,
                 }),
                 Expr::NewTarget => Some(Expr::NewTarget),
@@ -728,15 +728,15 @@ impl Clone for Expr {
                             ctor,
                             name,
                             heritage: Some(_),
+                            member_buffer,
                             members,
-                            member_attrs,
                             sendable,
                         } => Expr::Class {
                             ctor: *ctor,
                             name: name.clone(),
                             heritage: Some(Box::new(pop_expr(&mut vals))),
-                            members: *members,
-                            member_attrs: member_attrs.clone(),
+                            member_buffer: *member_buffer,
+                            members: members.clone(),
                             sendable: *sendable,
                         },
                         Expr::Yield { .. } => Expr::Yield {
@@ -1246,24 +1246,24 @@ impl PartialEq for Expr {
                         ctor: cx,
                         name: nx,
                         heritage: hx,
+                        member_buffer: mbx,
                         members: mx,
-                        member_attrs: max,
                         sendable: sx,
                     },
                     Expr::Class {
                         ctor: cy,
                         name: ny,
                         heritage: hy,
+                        member_buffer: mby,
                         members: my,
-                        member_attrs: may,
                         sendable: sy,
                     },
                 ) => {
                     if cx != cy
+                        || mbx != mby
                         || mx != my
                         || sx != sy
                         || nx != ny
-                        || max != may
                         || hx.is_some() != hy.is_some()
                     {
                         return false;
@@ -2235,13 +2235,13 @@ fn run_expr_debug_tasks(
                     ctor,
                     name,
                     heritage,
+                    member_buffer,
                     members,
-                    member_attrs,
                     sendable,
                 } => {
                     write!(f, "Class {{ ctor: {ctor:?}, name: {name:?}, heritage: ")?;
                     let tail = format!(
-                        ", members: {members:?}, member_attrs: {member_attrs:?}, sendable: {sendable:?} }}"
+                        ", member_buffer: {member_buffer:?}, members: {members:?}, sendable: {sendable:?} }}"
                     );
                     match heritage {
                         Some(h) => {

@@ -596,7 +596,11 @@ fn cross_module_callgraph_rung1_and_pta_resolve_closures_and_classes() {
 
     // Rung 2 PTA resolves `box_inst.payload` across `new ExportedBox(inner_obj)`.
     let outcome = analyze(&m, &cg, &PtaConfig::default());
-    let (_, tables, stats) = outcome.into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = outcome.into_parts();
     let r2 = Rung2AliasOracle::new(&m, tables, stats);
     let payload_info = r2.site_info_at(loaded_payload, load_payload_iid);
     assert!(!payload_info.has_unknown);
@@ -931,8 +935,8 @@ fn test_peel_logical_path(raw: &str) -> &str {
             return rest;
         }
     }
-    if let Some((_, _, imp)) = test_normalized_bundle_parts(s) {
-        return imp;
+    if let Some(parts) = test_normalized_bundle_parts(s) {
+        return parts.import_path;
     }
     s
 }
@@ -964,7 +968,7 @@ fn test_collapse_package_subpath(path: &str) -> Option<String> {
     None
 }
 
-fn test_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
+fn test_normalized_bundle_parts(raw: &str) -> Option<NormalizedBundleParts<'_>> {
     let s = test_strip_descriptor(raw);
     if let Some(body) = s.strip_prefix("@norm:N&") {
         let mut parts = body.split('&');
@@ -972,9 +976,17 @@ fn test_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
         let second = parts.next()?;
         let third = parts.next()?;
         if parts.next().is_some() {
-            return Some((mod_name, second, third));
+            return Some(NormalizedBundleParts {
+                module_name: mod_name,
+                bundle_name: second,
+                import_path: third,
+            });
         }
-        return Some((mod_name, "", second));
+        return Some(NormalizedBundleParts {
+            module_name: mod_name,
+            bundle_name: "",
+            import_path: second,
+        });
     }
     if let Some(body) = s.strip_prefix('&') {
         let mut parts = body.split('&');
@@ -982,14 +994,30 @@ fn test_normalized_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
         let second = parts.next()?;
         if let Some(third) = parts.next() {
             if parts.next().is_some() {
-                return Some((first, second, third));
+                return Some(NormalizedBundleParts {
+                    module_name: first,
+                    bundle_name: second,
+                    import_path: third,
+                });
             }
             if third.is_empty() {
-                return Some(("", "", first));
+                return Some(NormalizedBundleParts {
+                    module_name: "",
+                    bundle_name: "",
+                    import_path: first,
+                });
             }
-            return Some((first, "", second));
+            return Some(NormalizedBundleParts {
+                module_name: first,
+                bundle_name: "",
+                import_path: second,
+            });
         }
-        return Some(("", "", first));
+        return Some(NormalizedBundleParts {
+            module_name: "",
+            bundle_name: "",
+            import_path: first,
+        });
     }
     None
 }
@@ -2458,11 +2486,15 @@ fn specifier_policy_chain_composes_multi_platform_policies() {
         let s = host_strip(raw);
         s.strip_prefix("@host_arc:com.acme/").unwrap_or(s)
     }
-    fn host_bundle_parts(raw: &str) -> Option<(&str, &str, &str)> {
+    fn host_bundle_parts(raw: &str) -> Option<NormalizedBundleParts<'_>> {
         let rest = raw.strip_prefix("@host_norm:")?;
         let (mname, tail) = rest.split_once('&')?;
         let (bname, imp) = tail.split_once('&')?;
-        Some((mname, bname, imp))
+        Some(NormalizedBundleParts {
+            module_name: mname,
+            bundle_name: bname,
+            import_path: imp,
+        })
     }
 
     fn guest_is_sdk(raw: &str) -> bool {
@@ -2595,7 +2627,11 @@ fn specifier_policy_chain_composes_multi_platform_policies() {
 
     assert_eq!(
         chain.normalized_bundle_parts("@host_norm:auth&com.acme&auth/token"),
-        Some(("auth", "com.acme", "auth/token"))
+        Some(NormalizedBundleParts {
+            module_name: "auth",
+            bundle_name: "com.acme",
+            import_path: "auth/token",
+        })
     );
     assert!(chain.is_package_path("node_modules/chalk/index"));
     assert!(chain.is_package_path("entry/guest_deps/dist/widget"));
@@ -2722,14 +2758,15 @@ fn remap_consts_into_preserves_keys_before_values_forward_ref_and_fallback_order
     let mut dst_consts = ConstPool::new();
     let mut oob_empty = None;
 
-    let const_map = remap_consts_into(
+    let const_map = try_remap_consts_into(
         &src_consts,
         &mut dst_consts,
         &sym_map,
         &mut dst_sym,
         &mut oob_empty,
         0,
-    );
+    )
+    .expect("try_remap_consts_into");
 
     // Keys (k0, k1) must be materialized in dst_consts BEFORE values (v0, v1),
     // followed by the lazy Undefined fallback and finally the ObjectLiteral itself.

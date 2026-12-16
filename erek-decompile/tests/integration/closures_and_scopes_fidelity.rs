@@ -22,11 +22,11 @@
 
 use crate::common::*;
 use erek_decompile::emit::{DecompileExtension, EmitOptions, Emitter, decompile_module};
-use erek_decompile::expr::{ArrayElem, Expr, Lit, ObjEntry, ObjKey};
 use erek_decompile::recover::{Stmt, recover_func};
 use erek_decompile::split::{SplitPathPolicy, decompile_module_split};
 use erek_decompile::structure::regions::{RegionId, TryPlan, structure_regions};
 use erek_decompile::structure::{CatchClause, Leaf, SNode, SwitchCase, structure_func};
+use erek_decompile::sugar::{ArrayElem, Expr, Lit, ObjEntry, ObjKey};
 use erek_ir::consts::Const;
 use erek_ir::function::{Block, FunctionData};
 use erek_ir::id::{BlockId, ClassId, FuncId, ValueId};

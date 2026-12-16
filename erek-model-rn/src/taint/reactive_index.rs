@@ -1,6 +1,6 @@
 //! Phase-1 and Phase-2 [`ReactiveTaintIndex`] builders for React Native
-//! (`DeviceEventEmitter` / `NativeEventEmitter`, `MMKV`, and Metro/CJS callable
-//! export linking; `ADR-26` §3, `ADR-27`, `#110`, `#125`).
+//! (`DeviceEventEmitter` / `NativeEventEmitter` event channels, `MMKV`
+//! synchronous storage handles, and Metro/CommonJS callable export linking).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,10 @@ use erek_ir::module::{Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, LexEnvKind, Op};
 use erek_taint::gap::resolve_callback_funcs;
 use erek_taint::platform::{ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
-use erek_taint::reactive::{DeclareWatchInfo, ReactiveTaintIndex, channel_sym_or_any};
+use erek_taint::reactive::{
+    ChannelValueOperand, ChannelValueWrite, DeclareWatchInfo, ReactiveTaintIndex,
+    channel_sym_or_any,
+};
 
 use crate::lifecycle::resolve_rn_callee_name;
 use crate::metro::{
@@ -112,9 +115,10 @@ fn register_channel_write(
     idx.channel_write_calls
         .entry(iid)
         .or_default()
-        .push((csym, value));
+        .push(ChannelValueOperand::new(csym, value));
     idx.confirmed_channel_writes.insert(iid, domain);
-    idx.channel_value_operands.push((csym, iid, value));
+    idx.channel_value_operands
+        .push(ChannelValueWrite::new(csym, iid, value));
     idx.channel_writes_by_sym
         .entry(csym)
         .or_default()

@@ -1,6 +1,6 @@
 //! Golden async-generator state-machine fold tests (d-P14 — the
 //! AsyncGenerator counterpart of d-P11's generator fold and d-P13's
-//! async fold, design/decompile.md §8 R4): the es2abc
+//! async fold, R4): the es2abc
 //! `async function*` machinery (`CreateAsyncGeneratorObj` entry
 //! protocol + per-yield pre-await + `AsyncGeneratorResolve` yield +
 //! the three-way resume-mode dispatch + the

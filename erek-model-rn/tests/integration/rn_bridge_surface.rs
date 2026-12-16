@@ -1,5 +1,5 @@
 //! Zero-`erek-taint` React Native guest `BridgeSurface` extraction and
-//! `RnAnalysisModel` (`AnalysisPlatform`) integration tests (`ADR-27`, `#125`).
+//! `RnAnalysisModel` (`AnalysisPlatform`) integration tests (`feature = "analysis"`).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -9,7 +9,8 @@ use erek_analysis::bridge::{
     AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeModuleExport, BridgeSurface,
     link_bridge_modules,
 };
-use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
+use erek_analysis::callgraph::{CallGraph, ChannelDomain, ChannelRegistry};
+use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::id::FuncId;
@@ -17,9 +18,8 @@ use erek_ir::module::{FuncRole, FunctionKind, Module};
 use erek_ir::op::Op;
 use erek_ir::verify_module;
 use erek_model_rn::{
-    RN_ASYNC_STORAGE_CHANNEL, RN_BRIDGE_PAYLOAD_GLOBAL, RN_DEVICE_EVENT_CHANNEL,
-    RN_SPECIFIER_POLICY, RnAnalysisModel, RnChannelDomains, extract_rn_bridge_surface,
-    recover_metro_modules,
+    RN_SPECIFIER_POLICY, RnAnalysisModel, RnChannelDomains, RnChannels, RnSymbols,
+    extract_rn_bridge_surface, recover_metro_modules,
 };
 
 #[test]
@@ -231,7 +231,7 @@ fn rn_bridge_surface_extracts_metro_numeric_cjs_lexical_interop_and_events() {
     );
     assert_eq!(
         surface.event_listeners[0].unwired_payload_global,
-        Some(RN_BRIDGE_PAYLOAD_GLOBAL)
+        Some(RnSymbols::BRIDGE_PAYLOAD_GLOBAL)
     );
     assert_eq!(
         surface.event_listeners[0].channel_domain,
@@ -261,15 +261,31 @@ fn rn_bridge_surface_extracts_metro_numeric_cjs_lexical_interop_and_events() {
     assert_eq!(rebound_domains.device_event, ChannelDomain::DOMAIN_2);
     assert_eq!(rebound_domains.async_storage, ChannelDomain::DOMAIN_3);
     assert_eq!(
-        reg.lookup(RN_DEVICE_EVENT_CHANNEL),
+        reg.lookup(RnChannels::DEVICE_EVENT),
         Some(ChannelDomain::DOMAIN_2)
     );
     assert_eq!(
-        reg.lookup(RN_ASYNC_STORAGE_CHANNEL),
+        reg.lookup(RnChannels::ASYNC_STORAGE),
         Some(ChannelDomain::DOMAIN_3)
     );
 
     let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+    assert!(
+        (RN_SPECIFIER_POLICY.normalized_bundle_parts)("src/App.tsx").is_none(),
+        "RN_SPECIFIER_POLICY does not decompose multi-bundle @normalized parts"
+    );
+    let base_cg = CallGraph::build_with_links(&b.module, &links);
+    let pta_cfg = PtaConfig {
+        canary_policy: RnChannels::CANARY_POLICY,
+        ..PtaConfig::default()
+    };
+    let PtaParts {
+        graph: pta_graph,
+        tables: _pta_tables,
+        stats: pta_stats,
+    } = analyze_with_links_and_roots(&b.module, &links, &base_cg, &pta_cfg, None).into_parts();
+    assert!(!pta_stats.capped);
+    assert_eq!(pta_graph.site_count(), base_cg.site_count());
     let rebound_model = RnAnalysisModel::with_channels(rebound_domains);
     let rebound_surface = rebound_model.extract_bridge_surface(&b.module, &links);
     assert_eq!(

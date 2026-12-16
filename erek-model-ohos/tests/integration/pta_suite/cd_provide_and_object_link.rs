@@ -263,8 +263,11 @@ fn arkui_provide_consume_and_storage_link_soundness() {
         harness_func: harness,
         ..PtaConfig::default()
     };
-    let (pta_cg, tables, stats) =
-        analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
+    let PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
     assert!(pta_cg.edge_at(call_cons).unwrap().resolution_complete);
     assert!(!pta_cg.edge_at(call_miss).unwrap().resolution_complete);
     assert!(pta_cg.edge_at(call_stor).unwrap().resolution_complete);
@@ -641,7 +644,8 @@ fn arkui_nesed_object_link_get_raw_object_and_two_way_link() {
         harness_func: harness,
         ..PtaConfig::default()
     };
-    let (pta_cg, _, _) = analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
+    let PtaParts { graph: pta_cg, .. } =
+        analyze_with_links_and_roots(em, links, &base_cg, &cfg, None).into_parts();
     for call_iid in [parent_render_call, oc_render_call] {
         let edge = pta_cg.edge_at(call_iid).unwrap();
         assert_eq!(edge.targets, CallTargets::Resolved(expected.clone()));

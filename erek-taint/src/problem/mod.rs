@@ -1203,6 +1203,44 @@ impl<'m> TaintProblem<'m> {
         reactive_model: Option<Arc<ReactiveModelIndex>>,
         static_lex_env: Option<Arc<StaticLexEnvIndex>>,
     ) -> Box<Self> {
+        match Self::try_new_boxed_with_indexed_reactive_and_lex_env(
+            module,
+            links,
+            prop_stores,
+            callgraph,
+            oracle,
+            registry,
+            config,
+            harness_func,
+            reactive_model,
+            static_lex_env,
+            None,
+        ) {
+            Ok(problem) => problem,
+            Err(_) => unreachable!("uncancelled TaintProblem construction cannot fail"),
+        }
+    }
+
+    /// Fallible, cancellable counterpart to [`Self::new_boxed_with_indexed_reactive_and_lex_env`].
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal boxed constructor accepting prebuilt module indexes, harness handle, reactive model, static lex env, and cancel token"
+    )]
+    pub(crate) fn try_new_boxed_with_indexed_reactive_and_lex_env(
+        module: &'m Module,
+        links: Cow<'m, ModuleLinkTable>,
+        prop_stores: Box<ClassPropStores>,
+        callgraph: &'m CallGraph,
+        oracle: Box<Oracle<'m>>,
+        registry: &'m SummaryRegistry,
+        config: &'m TaintConfig,
+        harness_func: Option<FuncId>,
+        reactive_model: Option<Arc<ReactiveModelIndex>>,
+        static_lex_env: Option<Arc<StaticLexEnvIndex>>,
+        cancel: Option<&erek_analysis::CancelToken>,
+    ) -> Result<Box<Self>, erek_analysis::ExecutionError> {
+        crate::driver::check_cancel(cancel)?;
         let harness_func = harness_func.or_else(|| {
             module
                 .functions
@@ -1222,8 +1260,10 @@ impl<'m> TaintProblem<'m> {
             reactive_model,
             static_lex_env,
         );
+        crate::driver::check_cancel(cancel)?;
         let seeds =
             build_problem_source_seeds(module, &links, &prop_stores, callgraph, &oracle, config);
+        crate::driver::check_cancel(cancel)?;
         let mut problem = alloc_raw_boxed_problem(
             module,
             links,
@@ -1235,17 +1275,21 @@ impl<'m> TaintProblem<'m> {
             core,
             seeds,
         );
-        problem.finalize_boxed_problem();
-        problem
+        problem.try_finalize_boxed_problem(cancel)?;
+        Ok(problem)
     }
 
     #[inline(never)]
-    fn finalize_boxed_problem(&mut self) {
+    fn try_finalize_boxed_problem(
+        &mut self,
+        cancel: Option<&erek_analysis::CancelToken>,
+    ) -> Result<(), erek_analysis::ExecutionError> {
         let module = self.module;
         let callgraph = self.callgraph;
         let config = self.config;
         // Eager gap scan (gap.rs): static edges, counter-free.
         let (mut edges, resolved, unresolved) = self.scan_gap_edges();
+        crate::driver::check_cancel(cancel)?;
         for (call, cb_funcs) in &self.source_cb_edges {
             let entry = edges.entry(*call).or_default();
             for &f in cb_funcs {
@@ -1288,6 +1332,7 @@ impl<'m> TaintProblem<'m> {
             let view_ctx = ReactiveTaintViewCtx::new(self);
             model.populate_reactive_view_edges(&view_ctx, &mut next_reactive, &mut edges);
             self.reactive = next_reactive;
+            crate::driver::check_cancel(cancel)?;
         }
         let (rev_gap_callers, rev_gap_call_insts) = build_rev_gap(&edges, &self.links);
         self.harness
@@ -1301,6 +1346,7 @@ impl<'m> TaintProblem<'m> {
         self.direct_zero_sources = self.compute_direct_zero_sources();
         self.specialize_thin_channel_wrappers();
         self.finalize_reactive_tables();
+        crate::driver::check_cancel(cancel)?;
         {
             let mut nh_memo = self.non_heap_val_memo.borrow_mut();
             nh_memo.0.fill(0);
@@ -1318,8 +1364,10 @@ impl<'m> TaintProblem<'m> {
         self.active_funcs = self.compute_active_funcs();
         self.zero_needed = self.compute_zero_needed();
         self.sink_call_sites = self.build_sink_call_sites();
+        crate::driver::check_cancel(cancel)?;
         self.init_uncaught_state();
         self.init_corridor_and_root_seeds();
+        crate::driver::check_cancel(cancel)
     }
 
     #[inline]

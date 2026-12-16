@@ -284,7 +284,11 @@ fn loop_indexed_store_prop_dyn_routes_to_slot_index_without_polluting_length_or_
     );
     let ret_iid = emit_void(&mut m, b_exit, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = run(&m).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -508,7 +512,11 @@ fn exotic_array_length_ignores_slot_dynamic_and_named_length_writes_unlike_plain
     );
     let ret_iid = emit_void(&mut m, b_join, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = run(&m).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -721,7 +729,11 @@ fn numeric_getter_and_setter_fire_under_read_index_and_slot_index_dyn_ops() {
 
     let ret_iid = emit_void(&mut m, b, Op::Return { value: None });
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = run(&m).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 

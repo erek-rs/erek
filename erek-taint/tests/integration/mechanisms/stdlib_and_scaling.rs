@@ -1082,9 +1082,9 @@ fn liveness_preserves_implicit_uses_and_interprocedural_aliases() {
     emit_void(&mut m, entry, Op::Return { value: None });
 
     let mut cfg = builtin_config();
-    cfg.extra_summaries.push((
-        "makeTaintedRecv.send".to_owned(),
-        Some(0),
+    cfg.extra_summaries.push(erek_taint::SummaryRule::exact(
+        "makeTaintedRecv.send",
+        0,
         Summary::new("base -> return").flow(Endpoint::Base, Endpoint::Return),
     ));
     let report = erek_taint::run_taint(&m, &cfg);
@@ -1319,15 +1319,15 @@ fn bodystep_preserves_caller_scalar_local_and_keeps_field_strong_kill() {
             alias_rung: rung,
             ..std_config()
         };
-        cfg.extra_summaries.push((
-            "mkFieldWrap".to_owned(),
-            Some(1),
+        cfg.extra_summaries.push(erek_taint::SummaryRule::exact(
+            "mkFieldWrap",
+            1,
             Summary::new("param0 -> return.secret")
                 .flow(Endpoint::Param(0), Endpoint::ReturnField(sec_chain)),
         ));
-        cfg.extra_summaries.push((
-            "copyField".to_owned(),
-            Some(2),
+        cfg.extra_summaries.push(erek_taint::SummaryRule::exact(
+            "copyField",
+            2,
             Summary::new("param1 -> param0").flow(Endpoint::Param(1), Endpoint::Param(0)),
         ));
         erek_taint::run_taint(&m, &cfg).hits.len()

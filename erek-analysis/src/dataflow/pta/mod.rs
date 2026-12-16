@@ -1,6 +1,5 @@
 //! Rung 2 — whole-module `k=1` context-sensitive Andersen-style subset
-//! pointer analysis (`design/analysis.md`, `design/ir.md`,
-//! `design/decisions.md` N20/N66).
+//! pointer analysis (`N20`, `N66`).
 //!
 //! ## Core algorithmic model
 //!
@@ -38,6 +37,8 @@ use erek_ir::{ClassId, FuncId, InstId, Module, Sym, ValueId};
 
 use crate::callgraph::CallGraph;
 use crate::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
+use crate::dataflow::alias::Rung1AliasOracle;
+use crate::execution::{CancelToken, ExecutionError, Outcome, check_cancel};
 use crate::module_link::ModuleLinkTable;
 #[cfg(doc)]
 use crate::module_link::ModuleSlotRef;
@@ -502,6 +503,10 @@ pub struct PtaConfig {
     pub reactive_model: Option<std::sync::Arc<ReactiveModelIndex>>,
     /// Canary activation thresholds for high-fan-out [`ChannelDomain`] buckets.
     pub canary_policy: ChannelCanaryPolicy,
+    /// Optional cooperative [`CancelToken`] polled by [`try_analyze`],
+    /// [`try_analyze_with_links_and_roots`], [`try_analyze_adaptive_with_links`],
+    /// [`PtaSession::try_new`], and [`PtaSession::try_expand_roots`].
+    pub cancel: Option<CancelToken>,
 }
 
 impl Default for PtaConfig {
@@ -513,6 +518,7 @@ impl Default for PtaConfig {
             context_collapse_threshold: Some(DEFAULT_CONTEXT_COLLAPSE_THRESHOLD),
             reactive_model: None,
             canary_policy: ChannelCanaryPolicy::default(),
+            cancel: None,
         }
     }
 }
@@ -533,6 +539,9 @@ pub struct PtaStats {
     pub call_sites_partial: usize,
     /// Fixed-point rounds of the lexical-environment capture analysis.
     pub env_rounds: usize,
+    /// Exact propagation steps consumed across `env_analysis` and the
+    /// delta-worklist solver (`<= step_budget`).
+    pub steps_taken: usize,
     /// Number of callees collapsed into `PackedCtx::COLLAPSED` (`0-CFA`; `#98`).
     pub collapsed_0cfa_funcs: usize,
     /// The step budget fired (the driver degrades to rung 1).
@@ -542,8 +551,20 @@ pub struct PtaStats {
     pub root_sliced: bool,
 }
 
+/// Named components extracted from [`PtaOutcome::into_parts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtaParts {
+    /// The co-evolved call graph (base edges ∪ PTA-resolved edges).
+    pub graph: CallGraph,
+    /// Precomputed Rung-2 query tables for [`Rung2AliasOracle`].
+    pub tables: Rung2Tables,
+    /// Engine cost-accounting and completion counters.
+    pub stats: PtaStats,
+}
+
 /// The outcome of [`analyze`]: the co-evolved call graph plus the
 /// query tables and counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtaOutcome {
     pub(super) graph: CallGraph,
     pub(super) tables: Rung2Tables,
@@ -552,45 +573,158 @@ pub struct PtaOutcome {
 
 impl PtaOutcome {
     /// The co-evolved call graph (base edges ∪ PTA-resolved edges).
+    #[must_use]
     pub fn graph(&self) -> &CallGraph {
         &self.graph
     }
 
     /// The engine counters.
+    #[must_use]
     pub fn stats(&self) -> &PtaStats {
         &self.stats
     }
 
-    /// Split into the graph (for the solver), the tables (for the
-    /// oracle), and the counters.
-    pub fn into_parts(self) -> (CallGraph, Rung2Tables, PtaStats) {
-        (self.graph, self.tables, self.stats)
+    /// Split into [`PtaParts`] containing the co-evolved call graph, query
+    /// tables, and counters.
+    #[must_use]
+    pub fn into_parts(self) -> PtaParts {
+        PtaParts {
+            graph: self.graph,
+            tables: self.tables,
+            stats: self.stats,
+        }
     }
 }
 
-/// Run the whole-module PTA: the co-evolution fixed point, then the
-/// graph assembly (base edges ∪ PTA edges), the stripped value answers,
-/// and the lexical-environment tables.
+/// Job-local stage output produced by [`try_analyze_adaptive_with_links`] and
+/// [`analyze_adaptive_with_links`].
+///
+/// Either holds a converged Rung-2 [`PtaOutcome`] (optionally after a single
+/// `0-CFA` retry when `1-CFA` hit [`PtaConfig::step_budget`]) or degrades
+/// cleanly to a Rung-1 [`Rung1AliasOracle`] + refined [`CallGraph`] built over
+/// the **original** `base_graph` (never over the partially solved capped PTA
+/// graph).
+///
+/// # Concurrency
+///
+/// `AdaptivePtaStage<'m>` is **job-local** (`!Sync`) because
+/// [`AdaptivePtaStage::Rung1Fallback`] holds a [`Rung1AliasOracle`] backed by
+/// interior-mutable demand memo cells.
+#[derive(Debug)]
+pub enum AdaptivePtaStage<'m> {
+    /// Whole-module Rung-2 PTA converged within [`PtaConfig::step_budget`].
+    Rung2 {
+        /// Converged Rung-2 outcome (co-evolved graph, query tables, stats).
+        outcome: Box<PtaOutcome>,
+        /// Capped `1-CFA` statistics when this result was obtained via a
+        /// `context_collapse_threshold: Some(0)` (`0-CFA`) retry, or `None` if
+        /// the initial run converged directly.
+        retried_0cfa_from: Option<PtaStats>,
+    },
+    /// Whole-module Rung-2 PTA exceeded [`PtaConfig::step_budget`] and
+    /// degraded to Rung-1 demand-driven points-to refinement over the original
+    /// `base_graph`.
+    Rung1Fallback {
+        /// `base_graph` refined once with `oracle` via
+        /// [`CallGraph::try_refine_with_points_to`].
+        graph: Box<CallGraph>,
+        /// Job-local Rung-1 demand-driven alias oracle borrowing the original
+        /// `base_graph`.
+        oracle: Box<Rung1AliasOracle<'m>>,
+        /// Capped [`PtaStats`] from the final Rung-2 PTA attempt that
+        /// triggered fallback.
+        capped_stats: PtaStats,
+    },
+}
+
+impl AdaptivePtaStage<'_> {
+    /// Borrow the resolved [`CallGraph`] for downstream IFDS or query passes.
+    #[must_use]
+    pub fn graph(&self) -> &CallGraph {
+        match self {
+            Self::Rung2 { outcome, .. } => outcome.graph(),
+            Self::Rung1Fallback { graph, .. } => graph,
+        }
+    }
+
+    /// Effective alias ladder rung selected (`2` for [`Self::Rung2`], `1` for
+    /// [`Self::Rung1Fallback`]).
+    #[must_use]
+    pub const fn alias_rung_used(&self) -> u8 {
+        match self {
+            Self::Rung2 { .. } => 2,
+            Self::Rung1Fallback { .. } => 1,
+        }
+    }
+
+    /// Borrow the [`PtaStats`] of the final Rung-2 PTA attempt.
+    #[must_use]
+    pub fn stats(&self) -> &PtaStats {
+        match self {
+            Self::Rung2 { outcome, .. } => outcome.stats(),
+            Self::Rung1Fallback { capped_stats, .. } => capped_stats,
+        }
+    }
+}
+
+fn outcome_from_pta(out: PtaOutcome) -> Outcome<PtaOutcome> {
+    if out.stats.capped {
+        let steps = out.stats.steps_taken;
+        Outcome::budget_exceeded(out, steps)
+    } else {
+        Outcome::complete(out)
+    }
+}
+
+/// Run whole-module PTA uncancelled (`config.cancel` is forced to `None`):
+/// co-evolution fixed point, call-graph assembly (base edges ∪ PTA edges),
+/// stripped value answers, and lexical-environment tables.
+///
+/// Use [`try_analyze`] when cooperative [`CancelToken`] cancellation is needed.
 ///
 /// # Note
 ///
 /// Constructs an internal [`ModuleLinkTable`] with
-/// [`crate::module_link::SpecifierPolicy::STANDARD`]. Platform-bundle callers
-/// (`@bundle:`, `@normalized:`, Metro, etc.) should build a linkage table via
-/// [`ModuleLinkTable::build_with_policy`] and call [`analyze_with_links_and_roots`]
-/// (or [`PtaSession::new`]).
+/// [`crate::module_link::SpecifierPolicy::STANDARD`]. Custom-specifier bundle
+/// callers should build a linkage table via
+/// [`ModuleLinkTable::build_with_policy`] and call
+/// [`analyze_with_links_and_roots`] or [`try_analyze_with_links_and_roots`].
+#[must_use]
 pub fn analyze(module: &Module, base: &CallGraph, config: &PtaConfig) -> PtaOutcome {
     let links = ModuleLinkTable::build_with_harness(module, config.harness_func);
     analyze_with_links_and_roots(module, &links, base, config, None)
 }
 
+/// Cancellable whole-module PTA entrypoint wrapping [`PtaOutcome`] in an
+/// [`Outcome`] (`Outcome::budget_exceeded` when [`PtaStats::capped`] fires,
+/// `Outcome::complete` otherwise).
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Cancelled`] immediately if `config.cancel` is
+/// triggered.
+pub fn try_analyze(
+    module: &Module,
+    base: &CallGraph,
+    config: &PtaConfig,
+) -> Result<Outcome<PtaOutcome>, ExecutionError> {
+    check_cancel(config.cancel.as_ref())?;
+    let links = ModuleLinkTable::build_with_harness(module, config.harness_func);
+    try_analyze_with_links_and_roots(module, &links, base, config, None)
+}
+
 /// Demand-driven / root-sliced `k=1` pointer analysis reusing a prebuilt
-/// [`ModuleLinkTable`].
+/// [`ModuleLinkTable`], executing **uncancelled** (`config.cancel` forced to
+/// `None`).
+///
+/// Use [`try_analyze_with_links_and_roots`] when cooperative [`CancelToken`]
+/// cancellation is needed.
 ///
 /// - When `roots` is `None`, runs whole-module PTA (identical to [`analyze`]).
 /// - When `roots` is `Some(root_funcs)`, runs demand-driven expansion from
 ///   `root_funcs` via [`PtaSession`] without artificial root-count hop cliffs
 ///   (`#98`).
+#[must_use]
 pub fn analyze_with_links_and_roots(
     module: &Module,
     links: &ModuleLinkTable,
@@ -598,7 +732,140 @@ pub fn analyze_with_links_and_roots(
     config: &PtaConfig,
     roots: Option<&[FuncId]>,
 ) -> PtaOutcome {
-    let mut session = PtaSession::new(module, links, base, config);
-    session.expand_roots(roots);
-    session.finish()
+    let mut uncancelled = config.clone();
+    uncancelled.cancel = None;
+    match try_analyze_with_links_and_roots(module, links, base, &uncancelled, roots) {
+        Ok(outcome) => outcome.into_value(),
+        Err(_) => unreachable!("uncancelled PTA cannot return ExecutionError"),
+    }
+}
+
+/// Cancellable whole-module or root-sliced `k=1` pointer analysis reusing a
+/// prebuilt [`ModuleLinkTable`].
+///
+/// Returns [`Outcome::budget_exceeded`] with `stats.steps_taken` when
+/// [`PtaConfig::step_budget`] terminates propagation early, or
+/// [`Outcome::complete`] when the fixed point converges.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Cancelled`] immediately without partial output if
+/// `config.cancel` is triggered.
+pub fn try_analyze_with_links_and_roots(
+    module: &Module,
+    links: &ModuleLinkTable,
+    base: &CallGraph,
+    config: &PtaConfig,
+    roots: Option<&[FuncId]>,
+) -> Result<Outcome<PtaOutcome>, ExecutionError> {
+    let mut session = PtaSession::try_new(module, links, base, config)?;
+    session.try_expand_roots(roots)?;
+    let out = session.try_finish()?;
+    Ok(outcome_from_pta(out))
+}
+
+/// Canonical job-local adaptive whole-module PTA ladder with optional `1-CFA`
+/// → `0-CFA` retry and Rung-1 fallback (`#148`).
+///
+/// 1. Runs [`try_analyze_with_links_and_roots`] with `roots = None`.
+/// 2. If [`PtaStats::capped`] fired, `allow_0cfa_retry` is `true`, and the
+///    initial whole-module run did not already collapse to `0-CFA`
+///    (`config.context_collapse_threshold != Some(0)` and either
+///    `config.context_collapse_threshold.is_none()` or
+///    `module.functions.len() < 16_384`), records the initial [`PtaStats`],
+///    drops the capped first outcome before allocating a second solver, polls
+///    `config.cancel`, and retries once with
+///    `context_collapse_threshold: Some(0)`. Never retries on
+///    [`ExecutionError::Cancelled`].
+/// 3. If the final PTA attempt converged (`!stats.capped`), returns
+///    `Ok(Outcome::complete(AdaptivePtaStage::Rung2 { .. }))`.
+/// 4. If the final PTA attempt remained budget-capped (`stats.capped`), saves
+///    `capped_stats`, drops the capped [`PtaOutcome`], polls `config.cancel`,
+///    constructs a [`Rung1AliasOracle`] borrowing the **original**
+///    `base_graph` (never the capped PTA graph), refines `base_graph` via
+///    [`CallGraph::try_refine_with_points_to`], and returns
+///    `Ok(Outcome::budget_exceeded(AdaptivePtaStage::Rung1Fallback { .. }, capped_stats.steps_taken))`.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Cancelled`] immediately if `config.cancel` is
+/// triggered at any stage (never retrying or falling back on cancellation).
+pub fn try_analyze_adaptive_with_links<'m>(
+    module: &'m Module,
+    links: &'m ModuleLinkTable,
+    base_graph: &'m CallGraph,
+    config: &PtaConfig,
+    allow_0cfa_retry: bool,
+) -> Result<Outcome<AdaptivePtaStage<'m>>, ExecutionError> {
+    let first = try_analyze_with_links_and_roots(module, links, base_graph, config, None)?;
+    let already_collapsed_to_0cfa = config.context_collapse_threshold == Some(0)
+        || (config.context_collapse_threshold.is_some()
+            && module.functions.len() >= WHOLE_MODULE_0CFA_FUNC_THRESHOLD);
+    let (final_outcome, retried_0cfa_from) =
+        if first.value.stats.capped && allow_0cfa_retry && !already_collapsed_to_0cfa {
+            let first_stats = first.value.stats;
+            drop(first);
+            check_cancel(config.cancel.as_ref())?;
+            let retry_cfg = PtaConfig {
+                context_collapse_threshold: Some(0),
+                ..config.clone()
+            };
+            let retried =
+                try_analyze_with_links_and_roots(module, links, base_graph, &retry_cfg, None)?;
+            (retried.into_value(), Some(first_stats))
+        } else {
+            (first.into_value(), None)
+        };
+
+    if !final_outcome.stats.capped {
+        return Ok(Outcome::complete(AdaptivePtaStage::Rung2 {
+            outcome: Box::new(final_outcome),
+            retried_0cfa_from,
+        }));
+    }
+
+    let capped_stats = final_outcome.stats;
+    drop(final_outcome);
+    check_cancel(config.cancel.as_ref())?;
+    let oracle = Box::new(Rung1AliasOracle::with_links(
+        module,
+        base_graph,
+        links,
+        config.harness_func,
+    ));
+    let graph = Box::new(CallGraph::try_refine_with_points_to(
+        module,
+        base_graph,
+        &oracle,
+        config.cancel.as_ref(),
+    )?);
+    Ok(Outcome::budget_exceeded(
+        AdaptivePtaStage::Rung1Fallback {
+            graph,
+            oracle,
+            capped_stats,
+        },
+        capped_stats.steps_taken,
+    ))
+}
+
+/// Uncancelled convenience wrapper around [`try_analyze_adaptive_with_links`]
+/// (`config.cancel` is forced to `None`).
+///
+/// Use [`try_analyze_adaptive_with_links`] when cooperative [`CancelToken`]
+/// cancellation is needed.
+pub fn analyze_adaptive_with_links<'m>(
+    module: &'m Module,
+    links: &'m ModuleLinkTable,
+    base_graph: &'m CallGraph,
+    config: &PtaConfig,
+    allow_0cfa_retry: bool,
+) -> Outcome<AdaptivePtaStage<'m>> {
+    let mut uncancelled = config.clone();
+    uncancelled.cancel = None;
+    match try_analyze_adaptive_with_links(module, links, base_graph, &uncancelled, allow_0cfa_retry)
+    {
+        Ok(outcome) => outcome,
+        Err(_) => unreachable!("uncancelled adaptive PTA cannot return ExecutionError"),
+    }
 }

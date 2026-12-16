@@ -1793,10 +1793,19 @@ fn scan_expr_graph(
                 child_set.insert(*body);
                 closure_parents.entry(*body).or_default().insert(owner);
             }
-            Expr::Class { ctor, members, .. } => {
+            Expr::Class {
+                ctor,
+                member_buffer,
+                members,
+                ..
+            } => {
                 child_set.insert(*ctor);
                 non_arrow_funcs.insert(*ctor);
-                for &m in method_refs.get(*members) {
+                for m in members {
+                    child_set.insert(m.func);
+                    non_arrow_funcs.insert(m.func);
+                }
+                for &m in method_refs.get(*member_buffer) {
                     child_set.insert(m);
                     non_arrow_funcs.insert(m);
                 }

@@ -982,18 +982,30 @@ fn ts_decorator_recovery_es2abc_tslib_and_sugar_void_allowlist() {
     let members = m
         .consts
         .push_array(vec![ck_run, cm_run, ck_gv, cm_gv, ck_sv, cm_sv]);
-    let member_attrs = vec![
-        MemberAttrs {
-            kind: FunctionKind::Function,
-            is_static: false,
+    let class_members = vec![
+        crate::expr::ClassMember {
+            name: "run".to_string(),
+            func: run_m,
+            attrs: Some(MemberAttrs {
+                kind: FunctionKind::Function,
+                is_static: false,
+            }),
         },
-        MemberAttrs {
-            kind: FunctionKind::Getter,
-            is_static: false,
+        crate::expr::ClassMember {
+            name: "val".to_string(),
+            func: get_v,
+            attrs: Some(MemberAttrs {
+                kind: FunctionKind::Getter,
+                is_static: false,
+            }),
         },
-        MemberAttrs {
-            kind: FunctionKind::Setter,
-            is_static: false,
+        crate::expr::ClassMember {
+            name: "val".to_string(),
+            func: set_v,
+            attrs: Some(MemberAttrs {
+                kind: FunctionKind::Setter,
+                is_static: false,
+            }),
         },
     ];
 
@@ -1002,8 +1014,8 @@ fn ts_decorator_recovery_es2abc_tslib_and_sugar_void_allowlist() {
         ctor,
         name: "Service".to_string(),
         heritage: None,
-        members,
-        member_attrs: member_attrs.clone(),
+        member_buffer: members,
+        members: class_members,
         sendable: false,
     };
     let proto_expr = Expr::PropName {
@@ -1986,16 +1998,19 @@ fn wave4c_p0_3_p1_2_p2_3_decorator_non_class_guard_outer_store_order_and_parens(
     let ck_run = m.consts.intern(Const::String(s_run));
     let cm_run = m.consts.intern(Const::method_ref(run_m));
     let members = m.consts.push_array(vec![ck_run, cm_run]);
-    let member_attrs = vec![MemberAttrs {
-        kind: FunctionKind::Function,
-        is_static: false,
-    }];
     let cls_expr = Expr::Class {
         ctor,
         name: "Widget".to_string(),
         heritage: None,
-        members,
-        member_attrs,
+        member_buffer: members,
+        members: vec![crate::expr::ClassMember {
+            name: "run".to_string(),
+            func: run_m,
+            attrs: Some(MemberAttrs {
+                kind: FunctionKind::Function,
+                is_static: false,
+            }),
+        }],
         sendable: false,
     };
     let proto_expr = Expr::PropName {
@@ -3722,16 +3737,16 @@ fn ts_decorator_two_arg_calls_builtin_helpers_contiguity_and_unknown_class_guard
         ctor: widget_ctor,
         name: "Widget".to_string(),
         heritage: None,
-        members: empty_members,
-        member_attrs: vec![],
+        member_buffer: empty_members,
+        members: vec![],
         sendable: false,
     };
     let foo_cls = Expr::Class {
         ctor: foo_ctor,
         name: "Foo".to_string(),
         heritage: None,
-        members: empty_members,
-        member_attrs: vec![],
+        member_buffer: empty_members,
+        members: vec![],
         sendable: false,
     };
     let foo_proto = Expr::PropName {
@@ -5028,8 +5043,8 @@ fn ts_decorator_helper_captured_by_nested_closure_or_lex_store_stays_alive() {
             ctor,
             name: "OuterCls".to_string(),
             heritage: None,
-            members: empty_members,
-            member_attrs: vec![],
+            member_buffer: empty_members,
+            members: vec![],
             sendable: false,
         };
         let lex_nodes = vec![SNode::Stmts(vec![

@@ -511,7 +511,7 @@ fn define_method_static_initializer_in_cyclic_esm_resolves_const_strings_and_pro
         0
     );
 
-    let (_, tables, stats) = run(&m).into_parts();
+    let PtaParts { tables, stats, .. } = run(&m).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let q_exact = oracle.query(read_exact, read_exact_iid);

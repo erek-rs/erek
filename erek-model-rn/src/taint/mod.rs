@@ -1,6 +1,21 @@
-//! React Native, Metro, TurboModule/NativeModules, WebView, and Expo taint
-//! platform model ([`RnPlatformModel`]), name rules ([`RnNameRules`]), reactive
-//! channel index, and curated rule pack ([`rn_preset`]; `ADR-26` §3, `ADR-27`, `#110`, `#125`).
+//! React Native, Metro, `TurboModuleRegistry` / `NativeModules`, `WebView`, and
+//! Expo taint platform model ([`RnPlatformModel`]), name rules ([`RnNameRules`]),
+//! reactive channel index, and curated rule pack ([`rn_preset`], `RN001`–`RN008`).
+//!
+//! [`RnPlatformModel`] implements [`TaintPlatformModel`] on top of
+//! [`RnAnalysisModel`]:
+//! - Allocates disjoint [`erek_analysis::callgraph::ChannelDomain`] slots via
+//!   [`TaintPlatformModel::bind_channels`] ([`RnChannelDomains::allocate`]) when
+//!   composed inside [`erek_taint::platform::CompositePlatform`];
+//! - Registers [`rn_summaries`] ([`SummaryRule`]) at the framework summary tier;
+//! - Builds Phase-1 [`ReactiveTaintIndex`] tables for
+//!   [`crate::RnChannels::DEVICE_EVENT`] and [`crate::RnChannels::ASYNC_STORAGE`]
+//!   (including Rung-2 pointer-analysis confirmation of `MMKV` candidate receiver
+//!   calls);
+//! - Wires Phase-2 `DeviceEventEmitter` / `NativeEventEmitter` `.emit(event, payload)`
+//!   sites to matching `.addListener(event, cb)` callbacks via
+//!   [`erek_taint::reactive::DeclareWatchInfo`] and links cross-module Metro/CJS
+//!   [`erek_ir::Op::RequireModule`] callable exports into `gap_edges`.
 
 pub mod names;
 pub mod preset;
@@ -20,7 +35,7 @@ use erek_taint::platform::{
     PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx, TaintPlatformModel,
 };
 use erek_taint::reactive::ReactiveTaintIndex;
-use erek_taint::summary::Summary;
+use erek_taint::summary::SummaryRule;
 
 use crate::bridge::RnAnalysisModel;
 use crate::reactive::{RnChannelDomains, build_rn_reactive_index_with_lex_env_and_channels};
@@ -138,7 +153,7 @@ impl TaintPlatformModel for RnPlatformModel {
         )
     }
 
-    fn framework_summaries(&self) -> Vec<(&'static str, Option<usize>, Summary)> {
+    fn framework_summaries(&self) -> Vec<SummaryRule> {
         rn_summaries()
     }
 

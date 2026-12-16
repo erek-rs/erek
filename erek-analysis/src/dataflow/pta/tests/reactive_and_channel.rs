@@ -273,7 +273,11 @@ fn channel_domains_and_candidate_handles_isolate_keys_and_preserve_non_escape() 
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // `DOMAIN_0["sharedKey"]` and `DOMAIN_1["sharedKey"]` stay completely isolated!
@@ -415,7 +419,11 @@ fn custom_channel_canary_policy_promotes_catchall_without_escaping_clean_const_k
         },
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // Clean `JSON.stringify` over mega-channel canary does NOT mark any stored object escaped,
@@ -567,7 +575,11 @@ fn data_source_iter_call_wires_methods_and_generators_without_escaping_component
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (pta_cg, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     assert_eq!(oracle.site_may_escape_to_host(parent_site), Some(false));
@@ -813,7 +825,11 @@ fn root_sliced_pta_unrelated_map_get_and_set_do_not_activate_map_writers() {
     reactive.rebuild_derived_tables();
 
     let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
-    let (_, _, stats) = analyze_with_links_and_roots(
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables: _,
+        stats,
+    } = analyze_with_links_and_roots(
         &m,
         &links,
         &base_cg,
@@ -1055,7 +1071,11 @@ fn domain0_handle_passed_into_cand_channel_handle_call_propagates_through_domain
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let q_d0 = oracle.query(d0_read, d0_read_iid);
@@ -1266,8 +1286,11 @@ fn rebuild_derived_tables_with_module_derives_non_primitive_writers_for_root_sli
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (_, tables, stats) =
-        analyze_with_links_and_roots(&m, &links, &base_cg, &cfg, Some(&[root_reader])).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &cfg, Some(&[root_reader])).into_parts();
     assert!(stats.root_sliced);
     assert_eq!(
         stats.activations, 2,
@@ -1648,7 +1671,11 @@ fn domain2_and_domain3_isolate_writers_readers_and_canaries_across_all_four_doma
         },
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     // Every domain reads ONLY its own `"sharedKey"` allocation site (zero cross-domain collision).
@@ -1989,7 +2016,11 @@ fn channel_registry_16_domains_and_reactive_model_merge_preserve_msb_canary_isol
         },
         ..PtaConfig::default()
     };
-    let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: _,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
     let q9 = oracle.query(r9_val, r9_iid);
@@ -2200,7 +2231,11 @@ fn for_each_wrapped_update_dispatches_element_method_and_skips_unset_sibling_unk
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (pta_cg, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     assert!(!stats.capped);
     let oracle = Rung2AliasOracle::new(&m, tables, stats);
 
@@ -2539,7 +2574,11 @@ fn view_render_callbacks_activates_all_callbacks_and_seals_local_allocs() {
         reactive_model: Some(Arc::new(reactive)),
         ..PtaConfig::default()
     };
-    let (pta_cg, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
     assert!(!stats.capped);
     let closed = tables
         .closed_dispatch()
@@ -3446,18 +3485,30 @@ fn mega_channel_canary_postings_match_exact_catchall_and_scale_2000x2000() {
             ..PtaConfig::default()
         };
 
-        let (_, exact_tables, exact_stats) = analyze(&m, &base, &exact_cfg).into_parts();
+        let crate::dataflow::pta::PtaParts {
+            graph: _,
+            tables: exact_tables,
+            stats: exact_stats,
+        } = analyze(&m, &base, &exact_cfg).into_parts();
         assert!(!exact_stats.capped);
         let exact_oracle = Rung2AliasOracle::new(&m, exact_tables, exact_stats);
 
-        let (_, canary_tables, canary_stats) = analyze(&m, &base, &canary_cfg).into_parts();
+        let crate::dataflow::pta::PtaParts {
+            graph: _,
+            tables: canary_tables,
+            stats: canary_stats,
+        } = analyze(&m, &base, &canary_cfg).into_parts();
         assert!(!canary_stats.capped);
         let canary_oracle = Rung2AliasOracle::new(&m, canary_tables, canary_stats);
 
         let mut session = PtaSession::new(&m, &links, &base, &canary_cfg);
         session.expand_roots(Some(&[main_fn]));
         session.expand_roots(None);
-        let (_, promoted_tables, promoted_stats) = session.finish().into_parts();
+        let crate::dataflow::pta::PtaParts {
+            graph: _,
+            tables: promoted_tables,
+            stats: promoted_stats,
+        } = session.finish().into_parts();
         assert!(!promoted_stats.capped);
         let promoted_oracle = Rung2AliasOracle::new(&m, promoted_tables, promoted_stats);
 
@@ -3652,7 +3703,11 @@ fn mega_channel_canary_postings_match_exact_catchall_and_scale_2000x2000() {
         };
 
         let t0 = std::time::Instant::now();
-        let (_, tables, stats) = analyze(&m, &base, &cfg).into_parts();
+        let crate::dataflow::pta::PtaParts {
+            graph: _,
+            tables,
+            stats,
+        } = analyze(&m, &base, &cfg).into_parts();
         let elapsed = t0.elapsed();
         assert!(!stats.capped);
         assert!(

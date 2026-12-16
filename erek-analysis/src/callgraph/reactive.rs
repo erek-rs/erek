@@ -1,5 +1,5 @@
 //! Engine-neutral pre-indexed reactive component, prototype accessor, wrapper
-//! cell, context provider/consumer, and storage channel model (`ADR-26` §3).
+//! cell, context provider/consumer, and storage channel model.
 //!
 //! [`ReactiveModelIndex`] is a 100% monomorphic (`0` `dyn Trait`) dense lookup
 //! table consumed by `ClassHierarchyIndex`, [`super::ClosedDispatchIndex`],
@@ -23,7 +23,7 @@ use erek_ir::{
 
 use crate::dataflow::callable::{ParamBinding, classify_dyn_prop_key, param_binding};
 use crate::dataflow::const_strings::{
-    AccessorKey, AccessorPair, ConstStringAnalysis, is_definitely_pure_primitive_val,
+    AccessorKey, AccessorPair, ConstStringAnalysis, Placement, is_definitely_pure_primitive_val,
     is_nullish_val, peel_movs_and_hole_checks,
 };
 use crate::dataflow::heap::{FieldKey, peel_movs};
@@ -479,8 +479,40 @@ pub struct CandChannelHandleCall {
     pub op: CandChannelOp,
 }
 
+/// Lifecycle method entry declared directly on a reactive component class site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewLifecycleEntry {
+    /// Method property symbol on the class prototype.
+    pub prop: Sym,
+    /// Lifecycle method function body.
+    pub func: FuncId,
+    /// Whether formal parameter `0` receives a component parameter bag object.
+    pub takes_params_obj: bool,
+}
+
+/// Effective unshadowed lifecycle method resolved along a reactive component's
+/// internal superclass chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LifecycleMethod {
+    /// Lifecycle method function body.
+    pub func: FuncId,
+    /// Whether formal parameter `0` receives a component parameter bag object.
+    pub takes_params_obj: bool,
+}
+
+/// Recognized reactive prototype getter body forwarding `this.<prop>` to
+/// `this.<backing_prop>.get()` (or `.getUnmonitored()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecognizedReactiveGetter {
+    /// Backing wrapper field symbol on `this`.
+    pub backing_prop: Sym,
+    /// Whether the getter unwraps raw proxy objects before returning.
+    pub unwraps_observed: bool,
+}
+
 /// Whole-module pre-indexed reactive model consumed monomorphically (`0` `dyn Trait`)
-/// by call-graph, closed-dispatch, and Rung-2 pointer analysis (`ADR-26` §3).
+/// by call-graph, closed-dispatch, and Rung-2 pointer analysis without
+/// embedding framework-specific dispatch rules in solver hot loops.
 #[derive(Clone, Debug, Default)]
 pub struct ReactiveModelIndex {
     /// `DefineClass` / `DefineSendableClass` sites extending a reactive view base class.
@@ -580,8 +612,8 @@ pub struct ReactiveModelIndex {
     pub view_method_loads: HashMap<InstId, ValueId>,
     /// Method symbols recognized as pure reactive component bookkeeping no-ops.
     pub bookkeeping_syms: HashSet<Sym>,
-    /// `class_site` → `(method_sym, func_id, takes_params_obj)` lifecycle methods on reactive views.
-    pub view_lifecycle_methods: HashMap<InstId, Vec<(Sym, FuncId, bool)>>,
+    /// `class_site` → [`ViewLifecycleEntry`] lifecycle methods on reactive views.
+    pub view_lifecycle_methods: HashMap<InstId, Vec<ViewLifecycleEntry>>,
     /// Call sites returning the singleton subscriber-registry object.
     pub subscriber_registry_get_calls: HashSet<InstId>,
     /// Pure no-op method symbols on the singleton subscriber-registry object.
@@ -1094,13 +1126,17 @@ impl ReactiveModelIndex {
             }
             let entry = self
                 .accessor_lookup
-                .entry((acc.class_site, acc.is_static, acc.prop))
-                .or_insert((None, None));
+                .entry(AccessorKey {
+                    class_site: acc.class_site,
+                    placement: Placement::from_is_static(acc.is_static),
+                    prop: acc.prop,
+                })
+                .or_default();
             if let Some(g) = acc.getter {
-                entry.0 = Some(g);
+                entry.getter = Some(g);
             }
             if let Some(s) = acc.setter {
-                entry.1 = Some(s);
+                entry.setter = Some(s);
             }
         }
         self.accessors_by_class = by_cls_tmp
@@ -1478,21 +1514,32 @@ impl ReactiveModelIndex {
                 }
             }
         }
-        for (k, (og, os)) in accessor_lookup {
-            if !k.1 && sorted_bridges.contains_key(&(k.0, k.2)) {
+        for (
+            k,
+            AccessorPair {
+                getter: og,
+                setter: os,
+            },
+        ) in accessor_lookup
+        {
+            if !k.placement.is_static() && sorted_bridges.contains_key(&(k.class_site, k.prop)) {
                 continue;
             }
-            let entry = self.accessor_lookup.entry(k).or_insert((None, None));
-            if entry.0.is_none() {
-                entry.0 = og;
+            let entry = self.accessor_lookup.entry(k).or_default();
+            if entry.getter.is_none() {
+                entry.getter = og;
             }
-            if entry.1.is_none() {
-                entry.1 = os;
+            if entry.setter.is_none() {
+                entry.setter = os;
             }
         }
         for &(cls_site, prop) in sorted_bridges.keys() {
             self.own_non_bridge_inst_members.remove(&(cls_site, prop));
-            self.accessor_lookup.remove(&(cls_site, false, prop));
+            self.accessor_lookup.remove(&AccessorKey {
+                class_site: cls_site,
+                placement: Placement::Instance,
+                prop,
+            });
         }
         let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
         for &acc in &self.class_accessors {
@@ -1506,13 +1553,17 @@ impl ReactiveModelIndex {
             }
             let entry = self
                 .accessor_lookup
-                .entry((acc.class_site, acc.is_static, acc.prop))
-                .or_insert((None, None));
-            if entry.0.is_none() {
-                entry.0 = acc.getter;
+                .entry(AccessorKey {
+                    class_site: acc.class_site,
+                    placement: Placement::from_is_static(acc.is_static),
+                    prop: acc.prop,
+                })
+                .or_default();
+            if entry.getter.is_none() {
+                entry.getter = acc.getter;
             }
-            if entry.1.is_none() {
-                entry.1 = acc.setter;
+            if entry.setter.is_none() {
+                entry.setter = acc.setter;
             }
         }
         self.accessors_by_class = by_cls_tmp
@@ -1912,7 +1963,7 @@ impl ReactiveModelIndex {
             .map_or(&[], Box::as_ref)
     }
 
-    /// Look up a non-bridge `(getter, setter)` pair on `(class_site, is_static, prop)`.
+    /// Look up a non-bridge [`AccessorPair`] on `(class_site, is_static, prop)`.
     #[must_use]
     #[inline]
     pub fn non_bridge_accessor_on(
@@ -1920,9 +1971,13 @@ impl ReactiveModelIndex {
         class_site: InstId,
         is_static: bool,
         prop: Sym,
-    ) -> Option<(Option<FuncId>, Option<FuncId>)> {
+    ) -> Option<AccessorPair> {
         self.accessor_lookup
-            .get(&(class_site, is_static, prop))
+            .get(&AccessorKey {
+                class_site,
+                placement: Placement::from_is_static(is_static),
+                prop,
+            })
             .copied()
     }
 
@@ -2219,7 +2274,11 @@ impl ReactiveModelIndex {
             if self.own_non_bridge_inst_members.contains(&(cur, prop))
                 || self.opaque_inst_member_classes.contains(&cur)
                 || self.bridges_by_class_prop.contains_key(&(cur, prop))
-                || self.accessor_lookup.contains_key(&(cur, false, prop))
+                || self.accessor_lookup.contains_key(&AccessorKey {
+                    class_site: cur,
+                    placement: Placement::Instance,
+                    prop,
+                })
             {
                 return true;
             }
@@ -2263,23 +2322,31 @@ impl ReactiveModelIndex {
             || self.view_render_calls.contains_key(&call_inst)
     }
 
-    /// Unshadowed `(func_id, takes_params_obj)` lifecycle methods along `class_site`'s
-    /// internal superclass chain.
+    /// Unshadowed [`LifecycleMethod`] entries along `class_site`'s internal
+    /// superclass chain.
     #[must_use]
-    pub fn view_lifecycle_methods_of(&self, class_site: InstId) -> Vec<(FuncId, bool)> {
-        let mut out: Vec<(FuncId, bool)> = Vec::new();
+    pub fn view_lifecycle_methods_of(&self, class_site: InstId) -> Vec<LifecycleMethod> {
+        let mut out: Vec<LifecycleMethod> = Vec::new();
         let mut shadowed_syms: HashSet<Sym> = HashSet::new();
         let mut cur = class_site;
         let mut visited = HashSet::new();
         while visited.len() < 32 && visited.insert(cur) {
             if let Some(list) = self.view_lifecycle_methods.get(&cur) {
-                for &(sym, mfid, takes_params) in list {
-                    if !shadowed_syms.contains(&sym) && !out.iter().any(|&(f, _)| f == mfid) {
-                        out.push((mfid, takes_params));
+                for &ViewLifecycleEntry {
+                    prop: sym,
+                    func: mfid,
+                    takes_params_obj: takes_params,
+                } in list
+                {
+                    if !shadowed_syms.contains(&sym) && !out.iter().any(|m| m.func == mfid) {
+                        out.push(LifecycleMethod {
+                            func: mfid,
+                            takes_params_obj: takes_params,
+                        });
                     }
                 }
-                for &(sym, _, _) in list {
-                    shadowed_syms.insert(sym);
+                for entry in list {
+                    shadowed_syms.insert(entry.prop);
                 }
             }
             match self.class_super_site.get(&cur) {
@@ -2329,13 +2396,13 @@ pub fn peel_callable_func(module: &Module, cur: ValueId) -> Option<FuncId> {
 
 /// Match `get <prop>() { return this.<backing_prop>.get(); }` (or `.getUnmonitored()`,
 /// optionally wrapped in a `get_raw_object_calls` unwrap call), returning
-/// `Some((backing_prop, unwraps_observed))`.
+/// [`RecognizedReactiveGetter`].
 #[must_use]
 pub fn recognize_reactive_getter_body(
     module: &Module,
     getter_fid: FuncId,
     get_raw_object_calls: &BTreeMap<InstId, ValueId>,
-) -> Option<(Sym, bool)> {
+) -> Option<RecognizedReactiveGetter> {
     let fd = module.func(getter_fid)?;
     if fd.is_external || fd.blocks.is_empty() {
         return None;
@@ -2457,7 +2524,10 @@ pub fn recognize_reactive_getter_body(
             }
         }
     }
-    Some((bp, unwraps_observed))
+    Some(RecognizedReactiveGetter {
+        backing_prop: bp,
+        unwraps_observed,
+    })
 }
 
 /// Verify `set <prop>(newValue) { this.<backing_prop>.set(newValue); }` (allowing

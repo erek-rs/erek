@@ -1740,7 +1740,7 @@ impl DecompileExtension for MockWidgetExtension {
                             Expr::Class {
                                 ctor,
                                 heritage: Some(h),
-                                members,
+                                member_buffer,
                                 sendable: false,
                                 ..
                             },
@@ -1748,7 +1748,7 @@ impl DecompileExtension for MockWidgetExtension {
                     }) = leaf
                         && matches!(h.as_ref(), Expr::Ident(s) | Expr::Temp { name: s, .. } if s.starts_with("BaseWidget"))
                     {
-                        cands.push((name.clone(), *ctor, *members));
+                        cands.push((name.clone(), *ctor, *member_buffer));
                     }
                 }
             }
@@ -2653,13 +2653,16 @@ fn wave2a_guard_pass_through_and_extension_hooks() {
             em: &mut Emitter<'_>,
             func: FuncId,
             out: &mut String,
-        ) -> Option<(String, String)> {
+        ) -> Option<TopLevelSugarEmit> {
             let raw = sym_str(em.module(), em.module().func(func)?.name);
             if raw == "myBuilder" {
                 let _ = em.peek_prepared(func, true);
                 let legal = em.fn_names_mut().mint(&raw);
                 out.push_str(&format!("/* custom-fn */ function {legal}() {{}}\n\n"));
-                return Some((legal, raw));
+                return Some(TopLevelSugarEmit {
+                    emitted_name: legal,
+                    raw_name: raw,
+                });
             }
             None
         }
