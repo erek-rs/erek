@@ -173,13 +173,7 @@ pub(crate) enum SuperKeyForm {
             reason = "exercised by white-box unit test guarding UnsupportedSuperByIndex"
         )
     )]
-    Index(
-        #[expect(
-            dead_code,
-            reason = "matched via wildcard in super_key to reject UnsupportedSuperByIndex"
-        )]
-        u32,
-    ),
+    Index(u32),
 }
 
 /// Convert a super-property key form to the IR key. The constant-index
@@ -190,7 +184,10 @@ pub(crate) fn super_key(form: SuperKeyForm) -> Result<SuperKey, LiftError> {
     match form {
         SuperKeyForm::Name(n) => Ok(SuperKey::Name(n)),
         SuperKeyForm::Dynamic(k) => Ok(SuperKey::Dynamic(k)),
-        SuperKeyForm::Index(_) => Err(LiftError::UnsupportedSuperByIndex),
+        SuperKeyForm::Index(idx) => {
+            let _ = idx;
+            Err(LiftError::UnsupportedSuperByIndex)
+        }
     }
 }
 
