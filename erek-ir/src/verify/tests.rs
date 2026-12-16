@@ -17,7 +17,7 @@ pub(super) use super::*;
 pub(super) use crate::consts::{Const, ObjectEntry};
 pub(super) use crate::function::{Block, Catch, FunctionData, Inst, TryRegion, Value};
 pub(super) use crate::module::{ClassData, FunctionKind};
-pub(super) use crate::op::BinOp;
+pub(super) use crate::op::{BinOp, PhiInput, SwitchCase, SwitchData};
 pub(super) use crate::ty::Ty;
 
 // ── Shared test scaffolding (hand-built modules) ─────────────────────────

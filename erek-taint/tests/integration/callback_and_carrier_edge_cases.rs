@@ -20,8 +20,8 @@ use erek_ir::function::FunctionData;
 use erek_ir::module::{ClassData, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRequest};
 use erek_ir::op::{DefineClassData, MemberAttrs, ModuleVarKind};
 use erek_ir::{
-    CallKind, ClassId, Edge, EdgeKind, FuncId, InstId, LexEnvKind, LitMethodKind, Modifiers,
-    Module, Op, UnOp, ValueId,
+    CallKind, ClassId, FuncId, InstId, LexEnvKind, LitMethodKind, Modifiers, Module, Op, UnOp,
+    ValueId,
 };
 use erek_taint::summary::{Endpoint, Summary};
 use erek_taint::{
@@ -357,20 +357,8 @@ fn p3_taint_2_multi_symbol_store_private_weak_update_propagates_and_preserves() 
         b_merge,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_cls_a,
-                        kind: EdgeKind::Normal,
-                    },
-                    clo_a,
-                ),
-                (
-                    Edge {
-                        from: b_cls_b,
-                        kind: EdgeKind::Normal,
-                    },
-                    clo_b,
-                ),
+                erek_ir::PhiInput::normal(b_cls_a, clo_a),
+                erek_ir::PhiInput::normal(b_cls_b, clo_b),
             ],
         },
     );
@@ -819,20 +807,8 @@ fn p3_taint_4a_polymorphic_exclusive_summary_preserves_sibling_user_body() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_left,
-                        kind: EdgeKind::Normal,
-                    },
-                    clo_left,
-                ),
-                (
-                    Edge {
-                        from: b_right,
-                        kind: EdgeKind::Normal,
-                    },
-                    clo_right,
-                ),
+                erek_ir::PhiInput::normal(b_left, clo_left),
+                erek_ir::PhiInput::normal(b_right, clo_right),
             ],
         },
     );
@@ -1130,20 +1106,8 @@ fn p3_taint_4b_transitive_this_return_and_polymorphic_defer_to_callee() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_a,
-                        kind: EdgeKind::Normal,
-                    },
-                    inst_a,
-                ),
-                (
-                    Edge {
-                        from: b_b,
-                        kind: EdgeKind::Normal,
-                    },
-                    inst_b,
-                ),
+                erek_ir::PhiInput::normal(b_a, inst_a),
+                erek_ir::PhiInput::normal(b_b, inst_b),
             ],
         },
     );
@@ -1385,20 +1349,8 @@ fn p3_taint_4c_mov_aliased_local_liveness_and_func_alias_loads_containers() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_k,
-                        kind: EdgeKind::Normal,
-                    },
-                    k_mov,
-                ),
-                (
-                    Edge {
-                        from: b_u,
-                        kind: EdgeKind::Normal,
-                    },
-                    u_obj,
-                ),
+                erek_ir::PhiInput::normal(b_k, k_mov),
+                erek_ir::PhiInput::normal(b_u, u_obj),
             ],
         },
     );

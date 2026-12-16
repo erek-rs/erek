@@ -34,7 +34,7 @@ use erek_ir::ssa_build::{
 use erek_ir::{
     Block, BlockId, Catch, ClassId, ColumnEntry, Const, ConstId, ConstPool, DebugData, DynPrim,
     Edge, EdgeKind, FuncId, FunctionData, Inst, InstId, LineEntry, Loc, LocalName, LocalScope,
-    Modifiers, Module, Op, StaticTy, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
+    Modifiers, Module, Op, PhiInput, StaticTy, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
 };
 
 use super::cfg::{RawCfg, build_static_cfg, static_may_throw_ir};
@@ -1241,7 +1241,7 @@ fn propagate_static_phi_types<A: IrArenas>(fd: &FunctionData, table: &StaticTabl
             let mut deferred_untyped_phi = false;
             let mut incompatible = false;
 
-            for &(_, op_val) in entries {
+            for &PhiInput { value: op_val, .. } in entries {
                 if op_val == phi_val {
                     continue;
                 }

@@ -31,8 +31,6 @@ use crate::lower::layout::{BlockEmit, EdgeTrampoline, LayoutResult, finalize_fun
 use crate::lower::pool::PoolInterner;
 use crate::lower::regalloc::{COPY_TEMP_REG, ISEL_SCRATCH_REGS, RegAlloc};
 
-pub(crate) use calls_cls::extract_class_member_fids;
-
 /// Immutable module-wide metadata shared across per-function instruction selection.
 pub(crate) struct ModuleLowerInfo<'a> {
     /// `true` for root functions invoked without a closure environment (`global` & CJS entries).
@@ -976,7 +974,9 @@ pub(crate) fn lower_function(
                     let Some(&phi_r) = alloc.allocation.get(&phi_res) else {
                         continue;
                     };
-                    for &(edge, src_v) in entries {
+                    for entry in entries {
+                        let edge = entry.edge;
+                        let src_v = entry.value;
                         let is_own = excs.contains(&src_v)
                             || module
                                 .value(src_v)
@@ -1239,9 +1239,8 @@ fn select_inst(ctx: &mut IselCtx<'_, '_>, res: Option<ValueId>, op: &Op) -> Resu
             captures,
             length,
         } => calls_cls::lower_define_func(ctx, res, *body, *env, captures, *length),
-        Op::DefineClass(data) | Op::DefineSendableClass(data) => {
-            calls_cls::lower_define_class(ctx, res, data)
-        }
+        Op::DefineClass(data) => calls_cls::lower_define_class(ctx, res, data, false),
+        Op::DefineSendableClass(data) => calls_cls::lower_define_class(ctx, res, data, true),
         Op::LoadPrivate { level, slot, obj } => {
             calls_cls::lower_load_private(ctx, res, *level, *slot, *obj)
         }

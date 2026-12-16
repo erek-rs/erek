@@ -31,9 +31,9 @@ use erek_abc_ir::lower::{
 };
 use erek_ir::{
     BinOp, CallKind, Catch, ClassData, ClassId, CmpOp, ColumnEntry as IrColumnEntry, Const,
-    DebugData, Edge, EdgeKind, FuncId, FunctionKind, LexEnvKind, LineEntry as IrLineEntry,
-    LitMethodKind, Loc, Modifiers, Module, Op, OwnStoreKind, SourceLang as IrSourceLang, SuperKey,
-    TryRegion, Ty, TypedArrayTag, UnOp, verify_module,
+    DebugData, FuncId, FunctionKind, LexEnvKind, LineEntry as IrLineEntry, LitMethodKind, Loc,
+    Modifiers, Module, Op, OwnStoreKind, PhiInput, SourceLang as IrSourceLang, SuperKey, TryRegion,
+    Ty, TypedArrayTag, UnOp, verify_module,
 };
 
 use crate::lower_suite::common::{Halt, Machine, V2Builder};
@@ -267,19 +267,21 @@ fn competing_nested_catch_handler_phis_receive_disjoint_registers_and_cycle_safe
         let v200 = b.emit_val(Op::LoadConst(c200));
         b.emit_void(Op::Return { value: Some(v100) });
 
-        let exc_edge = |from| Edge {
-            from,
-            kind: EdgeKind::Exceptional,
-        };
         b.set_insert_block(h1);
         phi1 = b.emit_val(Op::Phi {
-            entries: vec![(exc_edge(entry), v10), (exc_edge(prot), v100)],
+            entries: vec![
+                PhiInput::exceptional(entry, v10),
+                PhiInput::exceptional(prot, v100),
+            ],
         });
         b.emit_void(Op::Return { value: Some(phi1) });
 
         b.set_insert_block(h2);
         phi2 = b.emit_val(Op::Phi {
-            entries: vec![(exc_edge(entry), v20), (exc_edge(prot), v200)],
+            entries: vec![
+                PhiInput::exceptional(entry, v20),
+                PhiInput::exceptional(prot, v200),
+            ],
         });
         b.emit_void(Op::Return { value: Some(phi2) });
 
@@ -439,20 +441,8 @@ fn catch_handler_with_normal_loop_backedge_preserves_exception_param_across_iter
 
         module.insts[phi_iid.index()].op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v0,
-                ),
-                (
-                    Edge {
-                        from: loop_body,
-                        kind: EdgeKind::Normal,
-                    },
-                    i_next,
-                ),
+                PhiInput::exceptional(entry, v0),
+                PhiInput::normal(loop_body, i_next),
             ],
         };
         module.functions[func.index()].try_regions.push(TryRegion {
@@ -1600,20 +1590,8 @@ fn catch_handler_with_normal_backedge_reloads_exception_param_into_acc() {
 
         module.insts[phi_iid.index()].op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v0,
-                ),
-                (
-                    Edge {
-                        from: loop_body,
-                        kind: EdgeKind::Normal,
-                    },
-                    i_next,
-                ),
+                PhiInput::exceptional(entry, v0),
+                PhiInput::normal(loop_body, i_next),
             ],
         };
         module.functions[func.index()].try_regions.push(TryRegion {

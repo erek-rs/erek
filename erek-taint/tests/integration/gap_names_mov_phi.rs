@@ -7,7 +7,7 @@
 
 use crate::common;
 use common::*;
-use erek_ir::{CallKind, Const, Edge, EdgeKind, Op, ValueDef, ValueId};
+use erek_ir::{CallKind, Const, Op, ValueDef, ValueId};
 use erek_taint::driver::run_taint;
 use erek_taint::{SinkSpec, SourceSpec, TaintConfig};
 
@@ -141,20 +141,8 @@ fn gap_callback_through_mov_and_phi() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    clo_t,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    clo_e,
-                ),
+                erek_ir::PhiInput::normal(t, clo_t),
+                erek_ir::PhiInput::normal(els, clo_e),
             ],
         },
     );
@@ -321,20 +309,8 @@ fn gap_const_callback_slots_are_not_sites() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    c1,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    c2,
-                ),
+                erek_ir::PhiInput::normal(t, c1),
+                erek_ir::PhiInput::normal(els, c2),
             ],
         },
     );
@@ -406,20 +382,8 @@ fn gap_edges_dedup_against_base_graph() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    mr_each,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    mr_cb,
-                ),
+                erek_ir::PhiInput::normal(t, mr_each),
+                erek_ir::PhiInput::normal(els, mr_cb),
             ],
         },
     );
@@ -560,20 +524,8 @@ fn names_phi_and_loop_rotated_callees() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    la,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    lb,
-                ),
+                erek_ir::PhiInput::normal(t, la),
+                erek_ir::PhiInput::normal(els, lb),
             ],
         },
     );
@@ -609,20 +561,8 @@ fn names_phi_and_loop_rotated_callees() {
         head,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: latch,
-                        kind: EdgeKind::Normal,
-                    },
-                    phi_val,
-                ),
-                (
-                    Edge {
-                        from: join,
-                        kind: EdgeKind::Normal,
-                    },
-                    lp,
-                ),
+                erek_ir::PhiInput::normal(latch, phi_val),
+                erek_ir::PhiInput::normal(join, lp),
             ],
         },
     );
@@ -774,20 +714,8 @@ fn names_guards_and_const_callee_names() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    g1,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    g2,
-                ),
+                erek_ir::PhiInput::normal(t, g1),
+                erek_ir::PhiInput::normal(els, g2),
             ],
         },
     );

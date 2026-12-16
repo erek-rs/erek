@@ -2,9 +2,9 @@
 //! and exception guards (`ADR-26` §2.2, `#111`).
 
 use erek_hbc::isa::{FunctionId, HbcBuiltin, HbcOp, Reg};
+use erek_ir::op::ClassMemberValue;
 use erek_ir::{
-    CallKind, ConstId, ConstView, DefineClassData, EnvBase, FuncId, FunctionKind, LitMethodKind,
-    SuperCheck, Sym, ValueId,
+    CallKind, Capture, ConstId, ConstView, DefineClassData, EnvBase, FuncId, SuperCheck, ValueId,
 };
 
 use crate::lower::error::LowerError;
@@ -26,7 +26,7 @@ pub(super) fn lower_define_func(
     res: Option<ValueId>,
     body: FuncId,
     env: EnvBase,
-    captures: &[(Sym, ValueId)],
+    captures: &[Capture],
     _length: u16,
 ) -> Result<(), LowerError> {
     if let Some(res_val) = res {
@@ -91,10 +91,10 @@ pub(super) fn lower_define_func(
                 size,
             });
         }
-        for (slot_idx, &(_sym, cap_val)) in captures.iter().enumerate() {
+        for (slot_idx, cap) in captures.iter().enumerate() {
             let slot =
                 u16::try_from(slot_idx).map_err(|_| LowerError::RegisterOverflow(ctx.func_id))?;
-            let val_r = ctx.read_reg8(cap_val, 3)?;
+            let val_r = ctx.read_reg8(cap.value, 3)?;
             ctx.emit(HbcOp::StoreToEnvironment {
                 env: s_cap_env,
                 slot,
@@ -118,7 +118,7 @@ pub(super) fn resolve_closure_parent_env_reg8(
     ctx: &mut IselCtx<'_, '_>,
     body: FuncId,
     env: EnvBase,
-    captures: &[(Sym, ValueId)],
+    captures: &[Capture],
     scratch_slot: usize,
 ) -> Result<Reg, LowerError> {
     let needs_parent = ctx
@@ -154,7 +154,7 @@ pub(super) fn alloc_self_env_reg8(
     ctx: &mut IselCtx<'_, '_>,
     callee: FuncId,
     parent_env: EnvBase,
-    captures: &[(Sym, ValueId)],
+    captures: &[Capture],
     outer_scratch: usize,
     env_scratch: usize,
 ) -> Result<Reg, LowerError> {
@@ -208,10 +208,10 @@ pub(super) fn alloc_self_env_reg8(
                 size: cap_size,
             });
         }
-        for (slot_idx, &(_sym, cap_val)) in captures.iter().enumerate() {
+        for (slot_idx, cap) in captures.iter().enumerate() {
             let slot =
                 u16::try_from(slot_idx).map_err(|_| LowerError::RegisterOverflow(ctx.func_id))?;
-            let val_r = ctx.read_reg8(cap_val, env_scratch)?;
+            let val_r = ctx.read_reg8(cap.value, env_scratch)?;
             ctx.emit(HbcOp::StoreToEnvironment {
                 env: s_par,
                 slot,
@@ -689,82 +689,11 @@ fn lower_super_spread_call(
     });
     ctx.write_result_reg(res, s_out)
 }
-pub(crate) fn extract_class_member_fids(
-    module: &erek_ir::Module,
-    data: &DefineClassData,
-) -> Vec<FuncId> {
-    extract_class_member_pairs(module, data)
-        .into_iter()
-        .map(|(_, fid, _, _)| fid)
-        .collect()
-}
-
-fn extract_class_member_pairs(
-    module: &erek_ir::Module,
-    data: &DefineClassData,
-) -> Vec<(ConstId, FuncId, bool, LitMethodKind)> {
-    let mut raw_pairs: Vec<(ConstId, FuncId, LitMethodKind)> = Vec::new();
-    let mut non_static_num: Option<usize> = None;
-
-    match module.consts.get(data.members) {
-        Some(ConstView::ArrayLiteral(elems)) => {
-            let mut idx = 0usize;
-            while idx < elems.len() {
-                let cid = elems[idx];
-                match module.consts.get(cid) {
-                    Some(ConstView::MethodAffiliate(_)) => {
-                        idx += 1;
-                    }
-                    Some(ConstView::Int32(n)) if idx + 1 >= elems.len() => {
-                        non_static_num = Some(n as usize);
-                        break;
-                    }
-                    _ => {
-                        if idx + 1 < elems.len()
-                            && let Some(ConstView::MethodRef { func, kind }) =
-                                module.consts.get(elems[idx + 1])
-                        {
-                            raw_pairs.push((cid, func, kind));
-                            idx += 2;
-                            continue;
-                        }
-                        idx += 1;
-                    }
-                }
-            }
-        }
-        Some(ConstView::ObjectLiteral(entries)) => {
-            for &entry in entries {
-                if let Some(ConstView::MethodRef { func, kind }) = module.consts.get(entry.value) {
-                    raw_pairs.push((entry.key, func, kind));
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let mut out = Vec::with_capacity(raw_pairs.len());
-    for (m_idx, (k_cid, fid, lit_kind)) in raw_pairs.into_iter().enumerate() {
-        let (is_static, eff_kind) = if let Some(attr) = data.member_attrs.get(m_idx) {
-            let k = match attr.kind {
-                FunctionKind::Getter => LitMethodKind::Getter,
-                FunctionKind::Setter => LitMethodKind::Setter,
-                _ => lit_kind,
-            };
-            (attr.is_static, k)
-        } else {
-            let st = non_static_num.is_some_and(|ns| m_idx >= ns);
-            (st, lit_kind)
-        };
-        out.push((k_cid, fid, is_static, eff_kind));
-    }
-    out
-}
-
 pub(super) fn lower_define_class(
     ctx: &mut IselCtx<'_, '_>,
     res: Option<ValueId>,
     data: &DefineClassData,
+    is_sendable: bool,
 ) -> Result<(), LowerError> {
     let ctor_has_self = ctx.has_self_env(data.ctor);
     let env_r = if ctor_has_self {
@@ -810,18 +739,18 @@ pub(super) fn lower_define_class(
         });
     }
 
-    let members = extract_class_member_pairs(ctx.module, data);
-    if !members.is_empty() {
-        let s_fn = ISEL_SCRATCH_REGS[3];
-        let s_key = ISEL_SCRATCH_REGS[4];
-        for (key_cid, m_fid, is_static, m_kind) in members {
-            let target_obj = if is_static { s_cls } else { s_home };
-            if ctx.has_self_env(m_fid) {
-                let s_menv = alloc_self_env_reg8(ctx, m_fid, EnvBase::Current, &[], 4, 2)?;
+    let module = ctx.module;
+    data.try_for_each_member(module, is_sendable, |m| -> Result<(), LowerError> {
+        let target_obj = if m.is_static { s_cls } else { s_home };
+        if let Some(mm) = m.as_method() {
+            let s_fn = ISEL_SCRATCH_REGS[3];
+            let s_key = ISEL_SCRATCH_REGS[4];
+            if ctx.has_self_env(mm.func) {
+                let s_menv = alloc_self_env_reg8(ctx, mm.func, EnvBase::Current, &[], 4, 2)?;
                 ctx.emit(HbcOp::CreateClosure {
                     dst: s_fn,
                     env: s_menv,
-                    func_id: FunctionId(m_fid.index() as u32),
+                    func_id: FunctionId(mm.func.index() as u32),
                 });
                 ctx.emit(HbcOp::StoreToEnvironment {
                     env: s_menv,
@@ -835,53 +764,80 @@ pub(super) fn lower_define_class(
                 });
             } else {
                 let m_env_r =
-                    resolve_closure_parent_env_reg8(ctx, m_fid, EnvBase::Current, &[], 2)?;
+                    resolve_closure_parent_env_reg8(ctx, mm.func, EnvBase::Current, &[], 2)?;
                 ctx.emit(HbcOp::CreateClosure {
                     dst: s_fn,
                     env: m_env_r,
-                    func_id: FunctionId(m_fid.index() as u32),
+                    func_id: FunctionId(mm.func.index() as u32),
                 });
             }
-            if !super::compute::try_emit_scalar_const_reg8(ctx, key_cid, s_key, 2, None, false)? {
+            if matches!(module.consts.get(mm.key), Some(ConstView::Hole))
+                || !super::compute::try_emit_scalar_const_reg8(ctx, mm.key, s_key, 2, None, false)?
+            {
                 return Err(LowerError::UnsupportedInstruction {
                     func: ctx.func_id,
-                    message: format!("non-scalar class member key constant {key_cid:?}"),
+                    message: format!("non-scalar class member key constant {:?}", mm.key),
                 });
             }
-            match m_kind {
-                LitMethodKind::Getter => {
-                    let s_undef = ISEL_SCRATCH_REGS[2];
-                    ctx.emit(HbcOp::LoadConstUndefined { dst: s_undef });
-                    ctx.emit(HbcOp::DefineOwnGetterSetterByVal {
-                        obj: target_obj,
-                        key: s_key,
-                        getter: s_fn,
-                        setter: s_undef,
-                        enumerable: 0,
-                    });
-                }
-                LitMethodKind::Setter => {
-                    let s_undef = ISEL_SCRATCH_REGS[2];
-                    ctx.emit(HbcOp::LoadConstUndefined { dst: s_undef });
-                    ctx.emit(HbcOp::DefineOwnGetterSetterByVal {
-                        obj: target_obj,
-                        key: s_key,
-                        getter: s_undef,
-                        setter: s_fn,
-                        enumerable: 0,
-                    });
-                }
-                _ => {
-                    ctx.emit(HbcOp::DefineOwnByVal {
-                        obj: target_obj,
-                        value: s_fn,
-                        key: s_key,
-                        enumerable: 0,
-                    });
-                }
+            if mm.is_getter() {
+                let s_undef = ISEL_SCRATCH_REGS[2];
+                ctx.emit(HbcOp::LoadConstUndefined { dst: s_undef });
+                ctx.emit(HbcOp::DefineOwnGetterSetterByVal {
+                    obj: target_obj,
+                    key: s_key,
+                    getter: s_fn,
+                    setter: s_undef,
+                    enumerable: 0,
+                });
+            } else if mm.is_setter() {
+                let s_undef = ISEL_SCRATCH_REGS[2];
+                ctx.emit(HbcOp::LoadConstUndefined { dst: s_undef });
+                ctx.emit(HbcOp::DefineOwnGetterSetterByVal {
+                    obj: target_obj,
+                    key: s_key,
+                    getter: s_undef,
+                    setter: s_fn,
+                    enumerable: 0,
+                });
+            } else {
+                ctx.emit(HbcOp::DefineOwnByVal {
+                    obj: target_obj,
+                    value: s_fn,
+                    key: s_key,
+                    enumerable: 0,
+                });
             }
+        } else if let ClassMemberValue::Value(val_cid) = m.value {
+            if matches!(module.consts.get(val_cid), Some(ConstView::Accessor(_))) {
+                return Ok(());
+            }
+            let s_val = ISEL_SCRATCH_REGS[3];
+            let s_key = ISEL_SCRATCH_REGS[4];
+            if matches!(module.consts.get(val_cid), Some(ConstView::Hole))
+                || !super::compute::try_emit_scalar_const_reg8(ctx, val_cid, s_val, 2, None, false)?
+            {
+                return Err(LowerError::UnsupportedInstruction {
+                    func: ctx.func_id,
+                    message: format!("non-scalar class data member value constant {val_cid:?}"),
+                });
+            }
+            if matches!(module.consts.get(m.key), Some(ConstView::Hole))
+                || !super::compute::try_emit_scalar_const_reg8(ctx, m.key, s_key, 2, None, false)?
+            {
+                return Err(LowerError::UnsupportedInstruction {
+                    func: ctx.func_id,
+                    message: format!("non-scalar class member key constant {:?}", m.key),
+                });
+            }
+            ctx.emit(HbcOp::DefineOwnByVal {
+                obj: target_obj,
+                value: s_val,
+                key: s_key,
+                enumerable: 1,
+            });
         }
-    }
+        Ok(())
+    })?;
 
     ctx.write_result_reg(res, s_cls)
 }

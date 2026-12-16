@@ -419,7 +419,7 @@ fn body_only(m: &Module) -> String {
     out
 }
 
-fn wire_phi(m: &mut Module, phi_val: ValueId, entries: Vec<(Edge, ValueId)>) {
+fn wire_phi(m: &mut Module, phi_val: ValueId, entries: Vec<erek_ir::PhiInput>) {
     let erek_ir::ValueDef::Inst(iid) = m.value(phi_val).unwrap().def else {
         panic!("expected instruction-defined phi value");
     };

@@ -444,22 +444,25 @@ impl<'m> TaintProblem<'m> {
                 if phi_inst.result.is_none() {
                     continue;
                 }
-                for (edge, val) in entries {
-                    let Some(pb) = module.block(edge.from) else {
+                for entry in entries {
+                    let Some(pb) = module.block(entry.edge.from) else {
                         continue;
                     };
                     if let Some(&last_iid) = pb.insts.last() {
-                        raw_phi_feeders.entry(*val).or_default().push(last_iid);
+                        raw_phi_feeders
+                            .entry(entry.value)
+                            .or_default()
+                            .push(last_iid);
                     }
-                    if edge.kind == EdgeKind::Exceptional
-                        || self.protected_blocks.get(edge.from.index())
+                    if entry.edge.kind == EdgeKind::Exceptional
+                        || self.protected_blocks.get(entry.edge.from.index())
                     {
                         for &piid in &pb.insts {
                             if module
                                 .inst(piid)
                                 .is_some_and(|pi| pi.op.effects_in(module).may_throw)
                             {
-                                raw_phi_feeders.entry(*val).or_default().push(piid);
+                                raw_phi_feeders.entry(entry.value).or_default().push(piid);
                             }
                         }
                     }

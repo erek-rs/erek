@@ -13,8 +13,8 @@ pub(crate) use erek_analysis::dataflow::is_any_index_compatible_prop_str;
 use erek_analysis::module_link::ModuleLinkTable;
 pub(crate) use erek_ir::query::const_string_sym;
 use erek_ir::{
-    BlockId, CallKind, ClassId, ConstView, DefineClassData, Dialect, FuncId, InstId, LitMethodKind,
-    Modifiers, Module, ObjectEntry, Op, Sym, ValueDef, ValueId,
+    BlockId, CallKind, ClassId, ConstView, Dialect, FuncId, InstId, LitMethodKind, Modifiers,
+    Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
@@ -340,8 +340,8 @@ pub(super) fn build_harness_guard(module: &Module, harness_fid: Option<FuncId>) 
                 Op::Phi { entries } => {
                     if let Some(r) = inst.result {
                         let mut merged = HashSet::new();
-                        for (_, inc) in entries {
-                            if let Some(sites) = val_sites.get(inc) {
+                        for entry in entries {
+                            if let Some(sites) = val_sites.get(&entry.value) {
                                 merged.extend(sites.iter().copied());
                             }
                         }
@@ -998,57 +998,18 @@ pub(super) fn build_global_stores_map(module: &Module) -> (HashMap<Sym, Vec<Valu
 
 pub(super) fn collect_class_static_method_sites(
     module: &Module,
-    cls: &DefineClassData,
+    op: &Op,
     class_site: InstId,
     static_method_class_sites: &mut HashMap<FuncId, Vec<InstId>>,
 ) {
-    match module.consts.get(cls.members) {
-        Some(ConstView::ArrayLiteral(items)) => {
-            let mut has_pending_name = false;
-            let mut pair_idx = 0usize;
-            for &item_cid in items {
-                match module.consts.get(item_cid) {
-                    Some(ConstView::String(_)) => has_pending_name = true,
-                    Some(ConstView::MethodRef { func: mfid, .. }) => {
-                        let is_static = cls
-                            .member_attrs
-                            .get(pair_idx)
-                            .is_some_and(|attr| attr.is_static);
-                        if has_pending_name && is_static {
-                            let entry = static_method_class_sites.entry(mfid).or_default();
-                            if entry.last() != Some(&class_site) {
-                                entry.push(class_site);
-                            }
-                        }
-                        has_pending_name = false;
-                        pair_idx += 1;
-                    }
-                    _ => {}
-                }
+    op.for_each_class_method(module, |m| {
+        if m.is_static && m.key_sym.is_some() {
+            let entry = static_method_class_sites.entry(m.func).or_default();
+            if entry.last() != Some(&class_site) {
+                entry.push(class_site);
             }
         }
-        Some(ConstView::ObjectLiteral(entries)) => {
-            for (
-                idx,
-                &ObjectEntry {
-                    key: k_cid,
-                    value: v_cid,
-                },
-            ) in entries.iter().enumerate()
-            {
-                if let (Some(ConstView::String(_)), Some(ConstView::MethodRef { func: mfid, .. })) =
-                    (module.consts.get(k_cid), module.consts.get(v_cid))
-                    && cls.member_attrs.get(idx).is_some_and(|attr| attr.is_static)
-                {
-                    let entry = static_method_class_sites.entry(mfid).or_default();
-                    if entry.last() != Some(&class_site) {
-                        entry.push(class_site);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 impl<'m> TaintProblem<'m> {
@@ -1362,8 +1323,8 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                     Some(Op::Phi { entries }) => {
-                        for (_, inc) in entries {
-                            stack.push(*inc);
+                        for entry in entries {
+                            stack.push(entry.value);
                         }
                     }
                     _ => {}
@@ -1450,8 +1411,8 @@ impl<'m> TaintProblem<'m> {
                 match self.module.inst(diid).map(|i| &i.op) {
                     Some(Op::LoadProp { object, .. }) => stack.push(*object),
                     Some(Op::Phi { entries }) if !entries.is_empty() => {
-                        for (_, inc) in entries {
-                            stack.push(*inc);
+                        for entry in entries {
+                            stack.push(entry.value);
                         }
                     }
                     Some(Op::TryGetGlobal { name, .. }) => {

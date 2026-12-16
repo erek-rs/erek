@@ -564,11 +564,11 @@ impl<'m> TaintProblem<'m> {
                             continue;
                         };
                         match &inst.op {
-                            Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            Op::DefineClass(_) | Op::DefineSendableClass(_) => {
                                 class_def_sites.entry(f.class_id).or_default().push(iid);
                                 collect_class_static_method_sites(
                                     self.module,
-                                    cls,
+                                    &inst.op,
                                     iid,
                                     &mut static_method_class_sites,
                                 );

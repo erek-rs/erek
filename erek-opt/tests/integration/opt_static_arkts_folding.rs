@@ -5,7 +5,7 @@
 use erek_ir::{
     BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, ClassRole, CmpOp, Const, ConstId,
     ConstView, Dialect, Edge, EdgeKind, FrameAbi, FuncId, FunctionData, FunctionKind, Inst, InstId,
-    Modifiers, Module, Op, Signature, SourceLang, StaticBinOp, StaticCmpOp, StaticCmpTy,
+    Modifiers, Module, Op, PhiInput, Signature, SourceLang, StaticBinOp, StaticCmpOp, StaticCmpTy,
     StaticScalarTy, StaticTy, StaticUnOp, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
     verify_module,
 };
@@ -989,20 +989,8 @@ fn optimize_module_folds_static_branches_phis_loops_and_preserves_f32_signed_zer
         join_bb,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: live_arm,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_live_c,
-                ),
-                (
-                    Edge {
-                        from: dead_arm,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_dead_c,
-                ),
+                PhiInput::normal(live_arm, v_live_c),
+                PhiInput::normal(dead_arm, v_dead_c),
             ],
         },
         Ty::Static(StaticTy::I64),
@@ -1087,22 +1075,23 @@ fn optimize_module_folds_static_branches_phis_loops_and_preserves_f32_signed_zer
     sb.emit_void(loop_body, Op::Branch { dest: loop_hdr });
 
     // Patch loop_hdr phis
-    let e_join = Edge {
-        from: join_bb,
-        kind: EdgeKind::Normal,
-    };
-    let e_latch = Edge {
-        from: loop_body,
-        kind: EdgeKind::Normal,
-    };
     if let Op::Phi { entries } = &mut sb.module.insts[i_inv_phi.index()].op {
-        *entries = vec![(e_join, v_42), (e_latch, v_inv_back)];
+        *entries = vec![
+            PhiInput::normal(join_bb, v_42),
+            PhiInput::normal(loop_body, v_inv_back),
+        ];
     }
     if let Op::Phi { entries } = &mut sb.module.insts[i_zero_phi.index()].op {
-        *entries = vec![(e_join, v_p0_f32), (e_latch, v_n0_f32)];
+        *entries = vec![
+            PhiInput::normal(join_bb, v_p0_f32),
+            PhiInput::normal(loop_body, v_n0_f32),
+        ];
     }
     if let Op::Phi { entries } = &mut sb.module.insts[i_idx_phi.index()].op {
-        *entries = vec![(e_join, p_n), (e_latch, v_next_idx)];
+        *entries = vec![
+            PhiInput::normal(join_bb, p_n),
+            PhiInput::normal(loop_body, v_next_idx),
+        ];
     }
 
     // exit_bb: combine inv_phi (42) + f32toi64(1.0f32 / zero_phi) so zero_phi stays live!
@@ -1203,20 +1192,8 @@ fn static_div_try_region_prunes_proven_nonzero_handler_and_preserves_zero_diviso
         try_bb,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: arm_t,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_seven,
-                ),
-                (
-                    Edge {
-                        from: arm_f,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_zero_dead,
-                ),
+                PhiInput::normal(arm_t, v_seven),
+                PhiInput::normal(arm_f, v_zero_dead),
             ],
         },
         Ty::Static(StaticTy::I32),
@@ -1259,20 +1236,8 @@ fn static_div_try_region_prunes_proven_nonzero_handler_and_preserves_zero_diviso
         exit_bb,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: try_bb,
-                        kind: EdgeKind::Normal,
-                    },
-                    q_val,
-                ),
-                (
-                    Edge {
-                        from: catch_bb,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_fallback,
-                ),
+                PhiInput::normal(try_bb, q_val),
+                PhiInput::normal(catch_bb, v_fallback),
             ],
         },
         Ty::Static(StaticTy::I32),
@@ -1334,20 +1299,8 @@ fn static_div_try_region_prunes_proven_nonzero_handler_and_preserves_zero_diviso
         exit_trap,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: try_trap,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_ok,
-                ),
-                (
-                    Edge {
-                        from: catch_trap,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_caught,
-                ),
+                PhiInput::normal(try_trap, v_ok),
+                PhiInput::normal(catch_trap, v_caught),
             ],
         },
         Ty::Static(StaticTy::I32),
@@ -1526,32 +1479,33 @@ fn sccp_ref_compare_and_ets_isnullvalue_stay_monotone_across_phi_lowering() {
     let v_null_b = sb.emit_const(arm_b, Const::Null, box_ty.clone());
     sb.emit_void(arm_b, Op::Branch { dest: join });
 
-    let e_a = Edge {
-        from: arm_a,
-        kind: EdgeKind::Normal,
-    };
-    let e_b = Edge {
-        from: arm_b,
-        kind: EdgeKind::Normal,
-    };
     let (_, phi_both_null) = sb.emit_val(
         join,
         Op::Phi {
-            entries: vec![(e_a, v_null_a), (e_b, v_null_b)],
+            entries: vec![
+                PhiInput::normal(arm_a, v_null_a),
+                PhiInput::normal(arm_b, v_null_b),
+            ],
         },
         box_ty.clone(),
     );
     let (_, phi_mixed_ref) = sb.emit_val(
         join,
         Op::Phi {
-            entries: vec![(e_a, v_null_a), (e_b, p_ref)],
+            entries: vec![
+                PhiInput::normal(arm_a, v_null_a),
+                PhiInput::normal(arm_b, p_ref),
+            ],
         },
         box_ty.clone(),
     );
     let (_, phi_mixed_any) = sb.emit_val(
         join,
         Op::Phi {
-            entries: vec![(e_a, v_null_a), (e_b, p_any)],
+            entries: vec![
+                PhiInput::normal(arm_a, v_null_a),
+                PhiInput::normal(arm_b, p_any),
+            ],
         },
         Ty::Any,
     );

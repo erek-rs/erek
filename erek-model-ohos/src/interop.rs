@@ -435,7 +435,8 @@ fn plan_static_func_rewrites(
                     Op::Phi { entries } => {
                         let mut joined: Option<InteropVal> = None;
                         let mut conflict = false;
-                        for (_, v) in entries {
+                        for entry in entries {
+                            let v = &entry.value;
                             if *v == res {
                                 continue;
                             }
@@ -1259,8 +1260,8 @@ fn is_static_array_carrier_val(module: &Module, start: ValueId) -> bool {
                     match &inst.op {
                         Op::NewArray { .. } | Op::AllocArray { .. } => return true,
                         Op::Phi { entries } if visited.len() < 32 => {
-                            for (_, inc) in entries {
-                                work.push(*inc);
+                            for entry in entries {
+                                work.push(entry.value);
                             }
                         }
                         _ => {}

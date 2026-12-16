@@ -577,8 +577,8 @@ pub(super) fn env_analysis(
                                 val_changed |=
                                     join_val_chain(&mut val_env, res, &EnvChain::unknown());
                             } else {
-                                for (_, inc) in entries {
-                                    if let Some(inc_ch) = lookup_val_chain(&val_env, *inc) {
+                                for entry in entries {
+                                    if let Some(inc_ch) = lookup_val_chain(&val_env, entry.value) {
                                         val_changed |= join_val_chain(&mut val_env, res, &inc_ch);
                                     }
                                 }

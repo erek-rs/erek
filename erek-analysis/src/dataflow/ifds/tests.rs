@@ -97,7 +97,9 @@ impl MicroTaint {
             Op::BinaryOp { lhs, rhs, .. } if *lhs == v || *rhs == v => out.extend(result()),
             Op::UnaryOp { operand, .. } if *operand == v => out.extend(result()),
             Op::Compare { lhs, rhs, .. } if *lhs == v || *rhs == v => out.extend(result()),
-            Op::Phi { entries } if entries.iter().any(|(_, e)| *e == v) => out.extend(result()),
+            Op::Phi { entries } if entries.iter().any(|entry| entry.value == v) => {
+                out.extend(result());
+            }
             Op::LoadProp { object, .. } if *object == v => out.extend(result()),
             _ => {}
         }
@@ -650,14 +652,14 @@ fn phi_merge_propagates_taint() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     erek_ir::Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     x,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     erek_ir::Edge {
                         from: e,
                         kind: EdgeKind::Normal,
@@ -2347,7 +2349,10 @@ fn switch_multiway_and_require_module_interprocedural_ifds_propagation() {
         b0,
         Op::Switch(Box::new(erek_ir::SwitchData {
             discriminant: disc,
-            cases: vec![(c1, b_case1), (c2, b_case2)],
+            cases: vec![
+                erek_ir::SwitchCase::new(c1, b_case1),
+                erek_ir::SwitchCase::new(c2, b_case2),
+            ],
             default_dest: b_def,
         })),
     );
@@ -2373,27 +2378,9 @@ fn switch_multiway_and_require_module_interprocedural_ifds_propagation() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b_case1,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    req_val,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_case2,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    clean_val,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_def,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    def_val,
-                ),
+                erek_ir::PhiInput::normal(b_case1, req_val),
+                erek_ir::PhiInput::normal(b_case2, clean_val),
+                erek_ir::PhiInput::normal(b_def, def_val),
             ],
         },
     );

@@ -9,7 +9,7 @@ use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
     BinOp, BlockId, CallKind, ConstView, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FunctionKind,
-    Loc, Module, Op, Sym, UnOp, ValueDef, ValueId,
+    Loc, Module, Op, PhiInput, Sym, UnOp, ValueDef, ValueId,
 };
 use erek_opt::inline::{InlinePolicy, InlineReport, SkipReason, inline_module};
 
@@ -140,11 +140,8 @@ fn build_n44_probe() -> N44Probe {
 
         b.set_insert_block(successor);
         let phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: call_block,
-                    kind: EdgeKind::Normal,
-                },
+            entries: vec![PhiInput::normal(
+                call_block,
                 module_mul_result_placeholder(),
             )],
         });
@@ -156,13 +153,7 @@ fn build_n44_probe() -> N44Probe {
         // register state visible at the call).
         handler_phi_value = c0;
         let hphi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: call_block,
-                    kind: EdgeKind::Exceptional,
-                },
-                c0,
-            )],
+            entries: vec![PhiInput::exceptional(call_block, c0)],
         });
         b.emit_void(Op::Return { value: Some(hphi) });
         b.add_try(vec![call_block], handler);
@@ -172,7 +163,7 @@ fn build_n44_probe() -> N44Probe {
     let mul_result = module.insts[mul_inst.index()].result.expect("mul result");
     let succ_phi = module.blocks[successor.index()].insts[0];
     if let Op::Phi { entries } = &mut module.insts[succ_phi.index()].op {
-        entries[0].1 = mul_result;
+        entries[0].value = mul_result;
     }
 
     N44Probe {
@@ -660,7 +651,7 @@ fn n44_probe_inlines_verifier_clean() {
     assert!(
         entries
             .iter()
-            .all(|(e, _)| e.from == cont && e.kind == EdgeKind::Normal),
+            .all(|entry| entry.edge.from == cont && entry.edge.kind == EdgeKind::Normal),
         "successor phi entries re-keyed to the continuation: {entries:?}"
     );
     // The call block now branches into the callee clone and no longer
@@ -713,20 +704,8 @@ fn self_loop_successor_rekeyed_to_continuation() {
         });
         let loop_phi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    seed,
-                ),
-                (
-                    Edge {
-                        from: loop_block,
-                        kind: EdgeKind::Normal,
-                    },
-                    back,
-                ),
+                PhiInput::normal(entry, seed),
+                PhiInput::normal(loop_block, back),
             ],
         });
         let arg = b.emit_val(Op::BinaryOp {
@@ -785,7 +764,7 @@ fn self_loop_successor_rekeyed_to_continuation() {
     assert!(
         entries
             .iter()
-            .any(|(e, _)| e.from == cont && e.kind == EdgeKind::Normal),
+            .any(|entry| entry.edge.from == cont && entry.edge.kind == EdgeKind::Normal),
         "loop phi back entry re-keyed: {entries:?}"
     );
 }
@@ -852,7 +831,9 @@ fn try_region_caller_exception_participation() {
         "phi arity tracks preds"
     );
     assert!(
-        entries.iter().all(|(_, v)| *v == probe.handler_phi_value),
+        entries
+            .iter()
+            .all(|entry| entry.value == probe.handler_phi_value),
         "every exceptional edge carries the call-site value: {entries:?}"
     );
     let post = verify_module(&module);
@@ -929,8 +910,8 @@ fn multi_return_callee_flows_through_phi() {
     assert_eq!(entries.len(), 2, "one entry per return: {entries:?}");
     let mut consts: Vec<f64> = entries
         .iter()
-        .map(|(_, v)| {
-            let ValueDef::Inst(def) = module.values[v.index()].def else {
+        .map(|entry| {
+            let ValueDef::Inst(def) = module.values[entry.value.index()].def else {
                 panic!("return values are inst-defined");
             };
             let Op::LoadConst(c) = &module.insts[def.index()].op else {
@@ -942,10 +923,10 @@ fn multi_return_callee_flows_through_phi() {
     consts.sort_by(f64::total_cmp);
     assert_eq!(consts, vec![1.0, 2.0]);
     assert!(
-        entries
-            .iter()
-            .all(|(e, _)| e.kind == EdgeKind::Normal
-                && !module.blocks[e.from.index()].preds.is_empty()),
+        entries.iter().all(|entry| {
+            entry.edge.kind == EdgeKind::Normal
+                && !module.blocks[entry.edge.from.index()].preds.is_empty()
+        }),
         "phi edges come from cloned return blocks: {entries:?}"
     );
     // f's Return uses the phi.

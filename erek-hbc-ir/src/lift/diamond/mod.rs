@@ -16,7 +16,9 @@ pub(crate) use value::{TypeOfClause, decompose_typeof_mask};
 
 use erek_ir::cfg::normal_succs;
 use erek_ir::ssa_build::{IrArenas, emit_inst};
-use erek_ir::{Block, BlockId, ConstId, Edge, EdgeKind, FunctionData, InstId, Loc, Op, ValueId};
+use erek_ir::{
+    Block, BlockId, ConstId, Edge, EdgeKind, FunctionData, InstId, Loc, Op, PhiInput, ValueId,
+};
 
 use crate::lift::backend::HbcLiftBackend;
 
@@ -253,9 +255,9 @@ pub(super) fn split_block_tail<A: IrArenas>(
             }
             for &phi_iid in &blocks[succ.index()].insts {
                 if let Op::Phi { entries } = &mut insts[phi_iid.index()].op {
-                    for (edge, _) in entries.iter_mut() {
-                        if edge.kind == EdgeKind::Normal && edge.from == cur_blk {
-                            edge.from = cont_blk;
+                    for entry in entries.iter_mut() {
+                        if entry.edge.kind == EdgeKind::Normal && entry.edge.from == cur_blk {
+                            entry.edge.from = cont_blk;
                         }
                     }
                 } else {
@@ -315,14 +317,14 @@ pub(super) fn inherit_outer_try_regions<A: IrArenas>(
         }
         for &phi_iid in &blocks[h_bb.index()].insts {
             if let Op::Phi { entries } = &mut insts[phi_iid.index()].op {
-                if let Some(&(_, val)) = entries.iter().find(|(e, _)| *e == src_edge) {
+                if let Some(val) = entries.iter().find(|p| p.edge == src_edge).map(|p| p.value) {
                     for &nb in new_blocks {
                         let new_edge = Edge {
                             from: nb,
                             kind: EdgeKind::Exceptional,
                         };
-                        if !entries.iter().any(|(e, _)| *e == new_edge) {
-                            entries.push((new_edge, val));
+                        if !entries.iter().any(|p| p.edge == new_edge) {
+                            entries.push(PhiInput::new(new_edge, val));
                         }
                     }
                 }
@@ -337,7 +339,7 @@ pub(super) fn finish_marker_as_phi<A: IrArenas>(
     arenas: &mut A,
     marker_iid: InstId,
     cont_blk: BlockId,
-    entries: Vec<(Edge, ValueId)>,
+    entries: Vec<PhiInput>,
 ) {
     let inst = &mut arenas.insts_mut()[marker_iid.index()];
     inst.op = Op::Phi { entries };

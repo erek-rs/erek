@@ -10,7 +10,7 @@ use crate::sugar::{
     extract_ts_decorators,
 };
 use erek_ir::function::{Edge, EdgeKind};
-use erek_ir::op::{CallKind, MemberAttrs, ModuleVarKind};
+use erek_ir::op::{CallKind, MemberAttrs, ModuleVarKind, PhiInput};
 
 fn add_block(m: &mut Module, f: FuncId) -> BlockId {
     let b = BlockId::new(m.blocks.len() as u32);
@@ -350,7 +350,10 @@ fn phi_diamond_folds_nullish_optional_logical_ternary_and_bailouts() {
         &mut m,
         b_merge,
         Op::Phi {
-            entries: vec![(norm(b_null), def_p), (norm(b_keep), call_v)],
+            entries: vec![
+                PhiInput::new(norm(b_null), def_p),
+                PhiInput::new(norm(b_keep), call_v),
+            ],
         },
     );
     push_inst(&mut m, b_merge, Op::Return { value: Some(phi_v) });
@@ -426,7 +429,10 @@ fn phi_diamond_folds_nullish_optional_logical_ternary_and_bailouts() {
         &mut m,
         ob_merge,
         Op::Phi {
-            entries: vec![(norm(ob_undef), undef_v), (norm(ob_chain), abc_call)],
+            entries: vec![
+                PhiInput::new(norm(ob_undef), undef_v),
+                PhiInput::new(norm(ob_chain), abc_call),
+            ],
         },
     );
     push_inst(
@@ -726,20 +732,8 @@ fn ts_enum_iife_recovery_es2abc_and_tsc_respects_ts_and_extension_gating() {
             b_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur,
-                    ),
-                    (
-                        Edge {
-                            from: b_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        empty_obj,
-                    ),
+                    PhiInput::normal(b_have, cur),
+                    PhiInput::normal(b_init, empty_obj),
                 ],
             },
         );
@@ -2822,20 +2816,8 @@ fn wave4c_p1_1_ts_enum_lossless_initializers_and_boolean_rejection() {
             b1_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b1_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur1,
-                    ),
-                    (
-                        Edge {
-                            from: b1_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj1,
-                    ),
+                    PhiInput::normal(b1_have, cur1),
+                    PhiInput::normal(b1_init, obj1),
                 ],
             },
         );
@@ -2895,20 +2877,8 @@ fn wave4c_p1_1_ts_enum_lossless_initializers_and_boolean_rejection() {
             b2_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b2_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur2,
-                    ),
-                    (
-                        Edge {
-                            from: b2_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj2,
-                    ),
+                    PhiInput::normal(b2_have, cur2),
+                    PhiInput::normal(b2_init, obj2),
                 ],
             },
         );
@@ -3102,20 +3072,8 @@ fn ts_enum_module_hoist_split_sibling_reader_and_conditional_global_outer_lex_gu
             b_g_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_g_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur_g,
-                    ),
-                    (
-                        Edge {
-                            from: b_g_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj_g,
-                    ),
+                    PhiInput::normal(b_g_have, cur_g),
+                    PhiInput::normal(b_g_init, obj_g),
                 ],
             },
         );
@@ -3180,20 +3138,8 @@ fn ts_enum_module_hoist_split_sibling_reader_and_conditional_global_outer_lex_gu
             b_l_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_l_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur_l,
-                    ),
-                    (
-                        Edge {
-                            from: b_l_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj_l,
-                    ),
+                    PhiInput::normal(b_l_have, cur_l),
+                    PhiInput::normal(b_l_init, obj_l),
                 ],
             },
         );
@@ -3282,20 +3228,8 @@ fn ts_enum_module_hoist_split_sibling_reader_and_conditional_global_outer_lex_gu
             b_c_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_c_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur_col,
-                    ),
-                    (
-                        Edge {
-                            from: b_c_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj_col,
-                    ),
+                    PhiInput::normal(b_c_have, cur_col),
+                    PhiInput::normal(b_c_init, obj_col),
                 ],
             },
         );
@@ -3364,20 +3298,8 @@ fn ts_enum_module_hoist_split_sibling_reader_and_conditional_global_outer_lex_gu
             b_if_merge,
             Op::Phi {
                 entries: vec![
-                    (
-                        Edge {
-                            from: b_if_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur_cond,
-                    ),
-                    (
-                        Edge {
-                            from: b_if_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj_cond,
-                    ),
+                    PhiInput::normal(b_if_have, cur_cond),
+                    PhiInput::normal(b_if_init, obj_cond),
                 ],
             },
         );
@@ -3711,22 +3633,7 @@ fn ts_enum_namespace_reverse_map_bare_or_arg_prior_binding_and_ts2452_guards() {
                 m,
                 b_merge,
                 Op::Phi {
-                    entries: vec![
-                        (
-                            Edge {
-                                from: b_have,
-                                kind: EdgeKind::Normal,
-                            },
-                            cur,
-                        ),
-                        (
-                            Edge {
-                                from: b_init,
-                                kind: EdgeKind::Normal,
-                            },
-                            obj,
-                        ),
-                    ],
+                    entries: vec![PhiInput::normal(b_have, cur), PhiInput::normal(b_init, obj)],
                 },
             );
             let _ = emit_val(
@@ -4585,22 +4492,7 @@ fn ts_enum_symmetric_string_members_and_extension_call_entry_let_suppression() {
             &mut m,
             b_merge,
             Op::Phi {
-                entries: vec![
-                    (
-                        Edge {
-                            from: b_have,
-                            kind: EdgeKind::Normal,
-                        },
-                        cur,
-                    ),
-                    (
-                        Edge {
-                            from: b_init,
-                            kind: EdgeKind::Normal,
-                        },
-                        obj,
-                    ),
-                ],
+                entries: vec![PhiInput::normal(b_have, cur), PhiInput::normal(b_init, obj)],
             },
         );
         let _ = emit_val(
@@ -4764,22 +4656,7 @@ fn ts_enum_module_hoist_rejects_early_side_effects_merged_enums_and_strict_null_
                 &mut m,
                 b_merge,
                 Op::Phi {
-                    entries: vec![
-                        (
-                            Edge {
-                                from: b_have,
-                                kind: EdgeKind::Normal,
-                            },
-                            cur,
-                        ),
-                        (
-                            Edge {
-                                from: b_init,
-                                kind: EdgeKind::Normal,
-                            },
-                            obj,
-                        ),
-                    ],
+                    entries: vec![PhiInput::normal(b_have, cur), PhiInput::normal(b_init, obj)],
                 },
             );
             let _ = emit_val(
@@ -5003,20 +4880,8 @@ fn ts_enum_module_hoist_rejects_early_side_effects_merged_enums_and_strict_null_
                 b1_merge,
                 Op::Phi {
                     entries: vec![
-                        (
-                            Edge {
-                                from: b1_have,
-                                kind: EdgeKind::Normal,
-                            },
-                            cur1,
-                        ),
-                        (
-                            Edge {
-                                from: b1_init,
-                                kind: EdgeKind::Normal,
-                            },
-                            obj1,
-                        ),
+                        PhiInput::normal(b1_have, cur1),
+                        PhiInput::normal(b1_init, obj1),
                     ],
                 },
             );
@@ -5105,20 +4970,8 @@ fn ts_enum_module_hoist_rejects_early_side_effects_merged_enums_and_strict_null_
                 b2_merge,
                 Op::Phi {
                     entries: vec![
-                        (
-                            Edge {
-                                from: b2_have,
-                                kind: EdgeKind::Normal,
-                            },
-                            cur2,
-                        ),
-                        (
-                            Edge {
-                                from: b2_init,
-                                kind: EdgeKind::Normal,
-                            },
-                            obj2,
-                        ),
+                        PhiInput::normal(b2_have, cur2),
+                        PhiInput::normal(b2_init, obj2),
                     ],
                 },
             );

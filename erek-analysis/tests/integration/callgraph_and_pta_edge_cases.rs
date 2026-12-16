@@ -724,14 +724,14 @@ fn rung1_new_ctor_returning_phi_cached_and_undefined_retains_both_sites() {
             b_join,
             Op::Phi {
                 entries: vec![
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_hit,
                             kind: EdgeKind::Normal,
                         },
                         cached,
                     ),
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_miss,
                             kind: EdgeKind::Normal,
@@ -777,14 +777,14 @@ fn rung1_new_ctor_returning_phi_cached_and_undefined_retains_both_sites() {
             b_join,
             Op::Phi {
                 entries: vec![
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_hit,
                             kind: EdgeKind::Normal,
                         },
                         cached,
                     ),
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_miss,
                             kind: EdgeKind::Normal,

@@ -688,8 +688,8 @@ fn compute_open_caller_funcs(module: &Module, base: &CallGraph) -> Vec<bool> {
                     }
                     Op::Phi { entries } => {
                         if let Some(r) = inst.result {
-                            for (_, inc) in entries {
-                                if let Some(outs) = copy_edges.get_mut(inc.index()) {
+                            for entry in entries {
+                                if let Some(outs) = copy_edges.get_mut(entry.value.index()) {
                                     outs.push(r);
                                 }
                             }
@@ -931,8 +931,8 @@ fn trace(
                     _ => complete = false,
                 },
                 Some(Op::Phi { entries }) => {
-                    for (_, v) in entries {
-                        stack.push((current, *v));
+                    for entry in entries {
+                        stack.push((current, entry.value));
                     }
                 }
                 Some(Op::AllocClosure { func }) => stack.push((current, *func)),

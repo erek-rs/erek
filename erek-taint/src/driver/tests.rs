@@ -330,7 +330,7 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
     let s_oc = m.sym.intern("onCreate");
     let c_oc_name = m.consts.push(Const::String(s_oc));
     let c_oc_ref = m.consts.push(Const::method_ref(on_create));
-    let c_aff = m.consts.push(Const::Int32(2));
+    let c_aff = m.consts.push(Const::MethodAffiliate(2));
     let c_cnt = m.consts.push(Const::Int32(1));
     let members = m.consts.push_array(vec![c_oc_name, c_oc_ref, c_aff, c_cnt]);
     let _ = emit_val(
@@ -515,7 +515,7 @@ fn decoy_user_func_named_lifecycle_harness_is_never_suppressed_or_scrubbed() {
             let s_oc = m.sym.intern("onCreate");
             let c_oc_name = m.consts.push(Const::String(s_oc));
             let c_oc_ref = m.consts.push(Const::method_ref(on_create));
-            let c_aff = m.consts.push(Const::Int32(2));
+            let c_aff = m.consts.push(Const::MethodAffiliate(2));
             let c_cnt = m.consts.push(Const::Int32(1));
             let members = m.consts.push_array(vec![c_oc_name, c_oc_ref, c_aff, c_cnt]);
             let _ = emit_val(
@@ -923,7 +923,7 @@ fn local_new_lex_env_does_not_leak_across_harness_or_shared_base_caller() {
         |m: &mut Module, method_sym: erek_ir::Sym, method_fid: FuncId| -> erek_ir::ConstId {
             let c_name = m.consts.push(Const::String(method_sym));
             let c_ref = m.consts.push(Const::method_ref(method_fid));
-            let c_aff = m.consts.push(Const::Int32(2));
+            let c_aff = m.consts.push(Const::MethodAffiliate(2));
             let c_cnt = m.consts.push(Const::Int32(1));
             m.consts.push_array(vec![c_name, c_ref, c_aff, c_cnt])
         };
@@ -1398,7 +1398,7 @@ fn escaped_lex_env_closures_on_global_module_var_this_and_loop_reentry_reach_sin
         let c_m1_r = m.consts.push(Const::method_ref(ca_method));
         let c_m2_n = m.consts.push(Const::String(s_render));
         let c_m2_r = m.consts.push(Const::method_ref(ca_render));
-        let c_aff = m.consts.push(Const::Int32(2));
+        let c_aff = m.consts.push(Const::MethodAffiliate(2));
         let c_cnt2 = m.consts.push(Const::Int32(2));
         let ca_members = m
             .consts
@@ -1603,7 +1603,7 @@ fn local_new_lex_env_downward_callbacks_and_sibling_isolation() {
         let (_main_h, b_mh, _) = add_fn(&mut m, cid_h, "func_main_0", FunctionKind::Function, 3);
         let c_run_n = m.consts.push(Const::String(s_run));
         let c_run_r = m.consts.push(Const::method_ref(h_run));
-        let c_aff = m.consts.push(Const::Int32(2));
+        let c_aff = m.consts.push(Const::MethodAffiliate(2));
         let c_cnt1 = m.consts.push(Const::Int32(1));
         let h_members = m.consts.push_array(vec![c_run_n, c_run_r, c_aff, c_cnt1]);
         let h_cls_v = emit_val(

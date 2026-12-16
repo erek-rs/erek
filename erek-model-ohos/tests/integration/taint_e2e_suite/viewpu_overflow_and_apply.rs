@@ -211,10 +211,9 @@ fn arkui_viewpu_overflow_proto_accessor_and_static_apply_closed_dispatch() {
                 kind: LitMethodKind::Method,
             },
         );
-        let n_stat = push_const(&mut m, Const::Int32(2));
         push_const(
             &mut m,
-            Const::ArrayLiteral(vec![n_inst, k_join, v_join, k_info, v_info, n_stat]),
+            Const::ArrayLiteral(vec![k_join, v_join, k_info, v_info, n_inst]),
         )
     };
 

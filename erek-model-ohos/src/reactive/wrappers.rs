@@ -61,6 +61,11 @@ pub(super) fn scan_wrappers_and_ui_calls(
     let view_related_funcs = &acc_state.view_related_funcs;
     let class_accessors = &mut acc_state.class_accessors;
     let sealed_accessor_attach_insts = &mut acc_state.sealed_accessor_attach_insts;
+    let opaque_inst_member_classes = &mut acc_state.opaque_inst_member_classes;
+    let mut pending_preloaded_attach_insts: HashSet<InstId> = class_accessors
+        .iter()
+        .filter_map(|acc| acc.attach_inst)
+        .collect();
     let mut wrapper_calls: BTreeMap<InstId, WrapperCallSite> = BTreeMap::new();
     let mut provide_calls_by_inst: BTreeMap<InstId, ContextProvideSite> = BTreeMap::new();
     let mut providers_by_alias: BTreeMap<Sym, Vec<ContextProvideSite>> = BTreeMap::new();
@@ -246,10 +251,49 @@ pub(super) fn scan_wrappers_and_ui_calls(
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
+                pending_preloaded_attach_insts.remove(&iid);
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
                 match &inst.op {
+                    Op::StorePropDyn { object, .. }
+                    | Op::StoreOwnPropDyn { object, .. }
+                    | Op::StorePropIdx { object, .. }
+                    | Op::StoreOwnPropIdx { object, .. }
+                    | Op::CopyDataProps { dst: object, .. }
+                    | Op::StoreElem { arr: object, .. } => {
+                        let pobj = peel_movs(module, *object);
+                        if let Some(&cls_site) =
+                            proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                        {
+                            class_accessors.retain(|a| {
+                                let remove = a.class_site == cls_site
+                                    && !a.is_static
+                                    && a.attach_inst.is_none_or(|att| {
+                                        !pending_preloaded_attach_insts.contains(&att)
+                                    });
+                                if remove && let Some(att_iid) = a.attach_inst {
+                                    sealed_accessor_attach_insts.remove(&att_iid);
+                                }
+                                !remove
+                            });
+                            opaque_inst_member_classes.insert(cls_site);
+                        } else if let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
+                            && let [cls_site] = cs.as_slice()
+                        {
+                            class_accessors.retain(|a| {
+                                let remove = a.class_site == *cls_site
+                                    && a.is_static
+                                    && a.attach_inst.is_none_or(|att| {
+                                        !pending_preloaded_attach_insts.contains(&att)
+                                    });
+                                if remove && let Some(att_iid) = a.attach_inst {
+                                    sealed_accessor_attach_insts.remove(&att_iid);
+                                }
+                                !remove
+                            });
+                        }
+                    }
                     Op::DefineGetterSetterByValue {
                         obj,
                         key,
@@ -257,12 +301,6 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         setter,
                         ..
                     } => {
-                        let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key) else {
-                            continue;
-                        };
-                        if matches!(module.sym.resolve(prop), Some("__proto__" | "constructor")) {
-                            continue;
-                        }
                         let pobj = peel_movs(module, *obj);
                         let target = if let Some(&cls_site) =
                             proto_to_cls.get(obj).or_else(|| proto_to_cls.get(&pobj))
@@ -270,44 +308,66 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             Some((cls_site, false))
                         } else if let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj))
                             && let [cls_site] = cs.as_slice()
-                            && module.sym.resolve(prop) != Some("prototype")
                         {
                             Some((*cls_site, true))
                         } else {
                             None
                         };
-                        if let Some((cls_site, is_static)) = target {
-                            let g_opt = if is_nullish_val(module, *getter) {
-                                Some(None)
-                            } else {
-                                peel_closure_func_with_policy(
-                                    module,
-                                    *getter,
-                                    CarrierPolicy::CALLABLE_NO_GENERATORS,
-                                )
-                                .map(Some)
-                            };
-                            let s_opt = if is_nullish_val(module, *setter) {
-                                Some(None)
-                            } else {
-                                peel_closure_func_with_policy(
-                                    module,
-                                    *setter,
-                                    CarrierPolicy::CALLABLE_NO_GENERATORS,
-                                )
-                                .map(Some)
-                            };
-                            if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
-                                sealed_accessor_attach_insts.insert(iid);
-                                class_accessors.push(AttachedClassAccessor {
-                                    attach_inst: Some(iid),
-                                    class_site: cls_site,
-                                    is_static,
-                                    prop,
-                                    getter: gf,
-                                    setter: sf,
-                                });
+                        let Some((cls_site, is_static)) = target else {
+                            continue;
+                        };
+                        let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key) else {
+                            class_accessors.retain(|a| {
+                                let remove = a.class_site == cls_site
+                                    && a.is_static == is_static
+                                    && a.attach_inst.is_none_or(|att| {
+                                        !pending_preloaded_attach_insts.contains(&att)
+                                    });
+                                if remove && let Some(att_iid) = a.attach_inst {
+                                    sealed_accessor_attach_insts.remove(&att_iid);
+                                }
+                                !remove
+                            });
+                            if !is_static {
+                                opaque_inst_member_classes.insert(cls_site);
                             }
+                            continue;
+                        };
+                        if matches!(module.sym.resolve(prop), Some("__proto__" | "constructor"))
+                            || (is_static && module.sym.resolve(prop) == Some("prototype"))
+                        {
+                            continue;
+                        }
+                        let g_opt = if is_nullish_val(module, *getter) {
+                            Some(None)
+                        } else {
+                            peel_closure_func_with_policy(
+                                module,
+                                *getter,
+                                CarrierPolicy::CALLABLE_NO_GENERATORS,
+                            )
+                            .map(Some)
+                        };
+                        let s_opt = if is_nullish_val(module, *setter) {
+                            Some(None)
+                        } else {
+                            peel_closure_func_with_policy(
+                                module,
+                                *setter,
+                                CarrierPolicy::CALLABLE_NO_GENERATORS,
+                            )
+                            .map(Some)
+                        };
+                        if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
+                            sealed_accessor_attach_insts.insert(iid);
+                            class_accessors.push(AttachedClassAccessor {
+                                attach_inst: Some(iid),
+                                class_site: cls_site,
+                                is_static,
+                                prop,
+                                getter: gf,
+                                setter: sf,
+                            });
                         }
                     }
                     Op::Call {

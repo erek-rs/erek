@@ -15,8 +15,8 @@ use erek_abc::isa::{Bytecode, Imm};
 use erek_abc_ir::lower::regalloc::{RegAlloc, RegSlot};
 use erek_abc_ir::lower::{LowerError, fusion, isel, lower_function};
 use erek_ir::{
-    BinOp, CallKind, Const, ConstId, DefineClassData, FuncId, FunctionKind, InstId, Module, Op,
-    PropKey, Ty, Value, ValueDef, ValueId,
+    BinOp, CallKind, Capture, Const, ConstId, DefineClassData, FuncId, FunctionKind, InstId,
+    Module, Op, PropKey, Ty, Value, ValueDef, ValueId,
 };
 
 use common::V2Builder;
@@ -449,7 +449,7 @@ fn define_func_with_explicit_captures_is_rejected() {
             // The body id is never traced on the error path.
             env: erek_ir::EnvBase::Current,
             body: FuncId::new(0),
-            captures: vec![(cap, p)],
+            captures: vec![Capture::new(cap, p)],
             length: 0,
         });
     });

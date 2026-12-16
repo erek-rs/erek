@@ -146,7 +146,7 @@ pub fn prune_non_throwing_exceptional_edges<A: IrArenas>(
                 };
                 let result = inst.result;
                 if let Op::Phi { entries } = &mut inst.op {
-                    entries.retain(|(e, _)| keep_edge(e));
+                    entries.retain(|entry| keep_edge(&entry.edge));
                     if entries.is_empty()
                         && let Some(phi_val) = result
                     {
@@ -273,7 +273,7 @@ pub fn sweep_dead_blocks<A: IrArenas>(fd: &mut FunctionData, arenas: &mut A, blo
                     continue;
                 };
                 if let Op::Phi { entries } = &mut inst.op {
-                    entries.retain(|(e, _)| !is_dead(e.from));
+                    entries.retain(|entry| !is_dead(entry.edge.from));
                 } else {
                     break;
                 }

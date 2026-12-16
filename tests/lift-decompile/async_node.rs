@@ -200,7 +200,7 @@ fn async_fold_node_behavior() {
 use crate::common::decompile_scaffold::*;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::{BinOp, CmpOp, UnOp};
-use erek_ir::{Const, Edge, EdgeKind, FuncId, Module, Op, ValueId};
+use erek_ir::{Const, Edge, EdgeKind, FuncId, Module, Op, PhiInput, ValueId};
 
 /// `AsyncFunctionAwaitUncaught(funcobj, acc=v)` + `SuspendGenerator` +
 /// the completion pair; returns (resume, mode).
@@ -315,14 +315,14 @@ fn case_d() -> erek_ir::Module {
         &mut m,
         hdr,
         Op::Phi {
-            entries: vec![(norm(b0), s0), (norm(back), s0)], // back: placeholder
+            entries: vec![PhiInput::new(norm(b0), s0), PhiInput::new(norm(back), s0)], // back: placeholder
         },
     );
     let i_phi = emit(
         &mut m,
         hdr,
         Op::Phi {
-            entries: vec![(norm(b0), i0), (norm(back), i0)], // back: placeholder
+            entries: vec![PhiInput::new(norm(b0), i0), PhiInput::new(norm(back), i0)], // back: placeholder
         },
     );
     let zero = load_number(&mut m, hdr, 0.0);
@@ -387,7 +387,7 @@ fn case_d() -> erek_ir::Module {
             _ => panic!("phi must be an inst"),
         };
         if let Op::Phi { entries } = &mut m.inst_mut(iid).expect("inst").op {
-            entries[1].1 = v;
+            entries[1].value = v;
         }
     }
     async_resolve_return(&mut m, exit, funcobj, s_phi);

@@ -1364,4 +1364,386 @@ mod tests {
             "valid AllocClosure defaultCreator must seed channel taint"
         );
     }
+
+    #[test]
+    fn deep_literal_buffer_ref_and_object_literal_view_methods_propagate_taint() {
+        use erek_ir::consts::{LitMethodKind, ObjectEntry};
+
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let s_src = m.sym.intern("secret_source");
+        let s_sink_deep = m.sym.intern("sink_deep");
+        let s_sink_obj = m.sym.intern("sink_obj");
+        let s_sink_static = m.sym.intern("sink_static");
+        let s_declare_watch = m.sym.intern("declareWatch");
+        let s_initial_render = m.sym.intern("initialRender");
+        let s_render_deep = m.sym.intern("renderDeep");
+        let s_render_obj = m.sym.intern("renderObj");
+
+        let add_js_fn =
+            |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, params: u16| {
+                let (fid, bid) = add_fn(m, cid, name, kind, params);
+                m.functions[fid.index()].modifiers =
+                    erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+                (fid, bid)
+            };
+
+        // 1) `DeepView` (`DefineSendableClass` extending `ViewV2`) with 20 `LiteralBufferRef` hops
+        //    (> 16-hop legacy cap) + trailing `nonStaticNum = 2` + sendable layout ref.
+        let (ctor_deep, b_cd) = add_js_fn(&mut m, cid, "DeepView", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_cd, Op::Return { value: None });
+
+        let (f_render_a, b_ra) = add_js_fn(&mut m, cid, "initialRender", FunctionKind::Function, 3);
+        let p_ra_this = m.functions[f_render_a.index()].params[2];
+        let v_src_a = emit_val(
+            &mut m,
+            b_ra,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let v_sec_a = emit_val(
+            &mut m,
+            b_ra,
+            Op::Call {
+                callee: v_src_a,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let v_dw_a = emit_val(
+            &mut m,
+            b_ra,
+            Op::LoadProp {
+                object: p_ra_this,
+                name: s_declare_watch,
+            },
+        );
+        let v_cb_deep = emit_val(
+            &mut m,
+            b_ra,
+            Op::LoadProp {
+                object: p_ra_this,
+                name: s_render_deep,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_ra,
+            Op::Call {
+                callee: v_dw_a,
+                this: Some(p_ra_this),
+                args: vec![v_sec_a, v_cb_deep],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_ra, Op::Return { value: None });
+
+        let (f_leaf_a, b_la) = add_js_fn(&mut m, cid, "renderDeep", FunctionKind::Function, 4);
+        let p_la_item = m.functions[f_leaf_a.index()].params[3];
+        let v_sink_deep_fn = emit_val(
+            &mut m,
+            b_la,
+            Op::TryGetGlobal {
+                name: s_sink_deep,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_la,
+            Op::Call {
+                callee: v_sink_deep_fn,
+                this: None,
+                args: vec![p_la_item],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_la, Op::Return { value: None });
+
+        // Static method with the same name (`pair_index = 2 >= nonStaticNum = 2`) must NOT be
+        // registered as an instance method target on `this.renderDeep`.
+        let (f_static_a, b_sa) =
+            add_js_fn(&mut m, cid, "renderDeepStatic", FunctionKind::Function, 4);
+        let p_sa_item = m.functions[f_static_a.index()].params[3];
+        let v_sink_st_fn = emit_val(
+            &mut m,
+            b_sa,
+            Op::TryGetGlobal {
+                name: s_sink_static,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_sa,
+            Op::Call {
+                callee: v_sink_st_fn,
+                this: None,
+                args: vec![p_sa_item],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_sa, Op::Return { value: None });
+
+        let c_k_ir = m.consts.push(Const::String(s_initial_render));
+        let c_m_ra = m.consts.push(Const::MethodRef {
+            func: f_render_a,
+            kind: LitMethodKind::Method,
+        });
+        let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
+        let c_aff1 = m.consts.push(Const::MethodAffiliate(1));
+        let c_k_rd = m.consts.push(Const::String(s_render_deep));
+        let c_m_la = m.consts.push(Const::MethodRef {
+            func: f_leaf_a,
+            kind: LitMethodKind::Method,
+        });
+        let c_m_sa = m.consts.push(Const::MethodRef {
+            func: f_static_a,
+            kind: LitMethodKind::Method,
+        });
+        let c_ns = m.consts.push(Const::Int32(2));
+        let c_layout = m.consts.push_array(vec![c_k_rd, c_ns]);
+        let c_layout_ref = m.consts.push(Const::LiteralBufferRef(c_layout));
+
+        let mut members_deep = m.consts.push_array(vec![
+            c_k_ir,
+            c_m_ra,
+            c_aff0,
+            c_k_rd,
+            c_m_la,
+            c_aff1,
+            c_k_rd,
+            c_m_sa,
+            c_aff1,
+            c_ns,
+            c_layout_ref,
+        ]);
+        for _ in 0..20 {
+            members_deep = m.consts.push(Const::LiteralBufferRef(members_deep));
+        }
+
+        // 2) `ObjView` (`DefineClass` extending `ViewV2`) backed by `Const::ObjectLiteral`.
+        let (ctor_obj, b_co) = add_js_fn(&mut m, cid, "ObjView", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_co, Op::Return { value: None });
+
+        let (f_render_b, b_rb) =
+            add_js_fn(&mut m, cid, "initialRenderObj", FunctionKind::Function, 3);
+        let p_rb_this = m.functions[f_render_b.index()].params[2];
+        let v_src_b = emit_val(
+            &mut m,
+            b_rb,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let v_sec_b = emit_val(
+            &mut m,
+            b_rb,
+            Op::Call {
+                callee: v_src_b,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let v_dw_b = emit_val(
+            &mut m,
+            b_rb,
+            Op::LoadProp {
+                object: p_rb_this,
+                name: s_declare_watch,
+            },
+        );
+        let v_cb_obj = emit_val(
+            &mut m,
+            b_rb,
+            Op::LoadProp {
+                object: p_rb_this,
+                name: s_render_obj,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_rb,
+            Op::Call {
+                callee: v_dw_b,
+                this: Some(p_rb_this),
+                args: vec![v_sec_b, v_cb_obj],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_rb, Op::Return { value: None });
+
+        let (f_leaf_b, b_lb) = add_js_fn(&mut m, cid, "renderObj", FunctionKind::Function, 4);
+        let p_lb_item = m.functions[f_leaf_b.index()].params[3];
+        let v_sink_obj_fn = emit_val(
+            &mut m,
+            b_lb,
+            Op::TryGetGlobal {
+                name: s_sink_obj,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_lb,
+            Op::Call {
+                callee: v_sink_obj_fn,
+                this: None,
+                args: vec![p_lb_item],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_lb, Op::Return { value: None });
+
+        let c_m_rb = m.consts.push(Const::MethodRef {
+            func: f_render_b,
+            kind: LitMethodKind::Method,
+        });
+        let c_k_ro = m.consts.push(Const::String(s_render_obj));
+        let c_m_lb = m.consts.push(Const::MethodRef {
+            func: f_leaf_b,
+            kind: LitMethodKind::Method,
+        });
+        let members_obj = m.consts.push_object([
+            ObjectEntry::new(c_k_ir, c_m_rb),
+            ObjectEntry::new(c_k_ro, c_m_lb),
+        ]);
+
+        let (_, b_main) = add_js_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let s_view = m.sym.intern("ViewV2");
+        let view_base = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_view,
+                default: None,
+            },
+        );
+        let cls_deep = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineSendableClass(Box::new(DefineClassData {
+                ctor: ctor_deep,
+                heritage: Some(view_base),
+                members: members_deep,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let cls_obj = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_obj,
+                heritage: Some(view_base),
+                members: members_obj,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+
+        let inst_deep = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: cls_deep,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let ir_deep = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: inst_deep,
+                name: s_initial_render,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: ir_deep,
+                this: Some(inst_deep),
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+
+        let inst_obj = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: cls_obj,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let ir_obj = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: inst_obj,
+                name: s_initial_render,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: ir_obj,
+                this: Some(inst_obj),
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        let mut cfg = TaintConfig {
+            sources: vec![SourceSpec::CallReturn {
+                name: "secret_source".to_owned(),
+            }],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_deep".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_obj".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_static".to_owned(),
+                },
+            ],
+            builtin_summaries: false,
+            ..TaintConfig::default()
+        };
+        attach_ohos_model(&mut cfg);
+        let report = run_taint(&m, &cfg);
+
+        assert!(
+            report.hits.iter().any(|h| h.sink.contains("sink_deep")),
+            "20-hop LiteralBufferRef sendable ViewV2 methods must resolve in taint hierarchy: {:?}",
+            report.hits
+        );
+        assert!(
+            report.hits.iter().any(|h| h.sink.contains("sink_obj")),
+            "ObjectLiteral ViewV2 methods must resolve in taint hierarchy"
+        );
+        assert!(
+            !report.hits.iter().any(|h| h.sink.contains("sink_static")),
+            "static method past nonStaticNum must not be dispatched as an instance method"
+        );
+    }
 }

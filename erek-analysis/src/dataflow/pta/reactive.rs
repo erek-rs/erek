@@ -381,7 +381,9 @@ impl<'m> Pta<'m> {
             if let Some(pair) = self.reactive.non_bridge_accessor_on(cur, false, prop) {
                 return Some(Err(pair));
             }
-            if self.reactive.has_own_non_bridge_inst_member(cur, prop) {
+            if self.reactive.has_own_non_bridge_inst_member(cur, prop)
+                || self.reactive.has_opaque_inst_member(cur)
+            {
                 return None;
             }
             match self.class_super_sites.get(&cur).copied() {

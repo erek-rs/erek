@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet};
 use erek_abc::isa::{Bytecode, BytecodeFlags, EntityId, EntityKind, Imm, Label, Reg};
 use erek_ir::{
     BinOp, BlockId, CallKind, CmpOp, ConstId, ConstView, DefineClassData, DynPrim, EnvBase, FuncId,
-    InstId, LexEnvKind, Module, Op, OwnStoreKind, StaticTy, SuperCheck, SuperKey, SwitchData, Sym,
-    Ty, UnOp, ValueDef, ValueId,
+    InstId, LexEnvKind, Module, Op, OwnStoreKind, PhiInput, StaticTy, SuperCheck, SuperKey,
+    SwitchCase, SwitchData, Sym, Ty, UnOp, ValueDef, ValueId,
 };
 
 use crate::lower::LowerError;
@@ -509,7 +509,7 @@ pub fn select_with_options(
                 continue;
             };
             if let Op::Phi { entries } = &inst.op {
-                for &(edge, v) in entries {
+                for &PhiInput { edge, value: v } in entries {
                     if suppression.values.contains(&v) || is_own_exc_on_exc_edge(bb, edge, v) {
                         continue;
                     }
@@ -630,7 +630,7 @@ pub fn select_with_options(
                 }
                 if entries
                     .iter()
-                    .any(|&(edge, src)| is_own_exc_on_exc_edge(bb, edge, src))
+                    .any(|&PhiInput { edge, value: src }| is_own_exc_on_exc_edge(bb, edge, src))
                 {
                     let phi_home = home_of(func_id, res, alloc)?;
                     if !homed_in_prol.contains(&phi_home) {
@@ -2688,8 +2688,12 @@ impl<'a> IselCtx<'a> {
                         codes,
                     )?;
                     let disc_reg = regs[0];
-                    for (case_cid, target_bb) in cases {
-                        let load_bc = const_load_bytecode(module, *case_cid, func_id, self.tracer)?;
+                    for &SwitchCase {
+                        value: case_cid,
+                        target: target_bb,
+                    } in cases
+                    {
+                        let load_bc = const_load_bytecode(module, case_cid, func_id, self.tracer)?;
                         codes.push(load_bc);
                         codes.push(Bytecode::Stricteq(self.ic.one(), disc_reg));
                         codes.push(Bytecode::Jnez(Label(target_bb.0)));

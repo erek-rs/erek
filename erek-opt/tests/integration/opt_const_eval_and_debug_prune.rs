@@ -19,9 +19,9 @@
 
 use crate::common::V2Builder;
 use erek_ir::{
-    BinOp, CallKind, CmpOp, ColumnEntry, Const, ConstView, DebugData, DefineClassData, Edge,
-    EdgeKind, EnvBase, FunctionKind, InstId, LexEnvKind, LineEntry, LocalName, LocalScope,
-    Modifiers, Module, ObjectEntry, Op, UnOp, ValueDef, ValueId, verify_module,
+    BinOp, CallKind, CmpOp, ColumnEntry, Const, ConstView, DebugData, DefineClassData, EnvBase,
+    FunctionKind, InstId, LexEnvKind, LineEntry, LocalName, LocalScope, Modifiers, Module,
+    ObjectEntry, Op, PhiInput, UnOp, ValueDef, ValueId, verify_module,
 };
 use erek_opt::const_eval::CANONICAL_NAN_BITS;
 use erek_opt::copyprop::CopyProp;
@@ -281,13 +281,7 @@ fn same_target_condbranch_dedups_preds_and_preserves_throwing_cond_side_effects(
 
         b.set_insert_block(target);
         let phi_v = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Normal,
-                },
-                v1,
-            )],
+            entries: vec![PhiInput::normal(entry, v1)],
         });
         b.emit_void(Op::Return { value: Some(phi_v) });
     }
@@ -325,22 +319,7 @@ fn same_target_condbranch_dedups_preds_and_preserves_throwing_cond_side_effects(
         });
         b.set_insert_block(d_target);
         let pv = b.emit_val(Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: d_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: d_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-            ],
+            entries: vec![PhiInput::normal(d_entry, v1), PhiInput::normal(d_entry, v1)],
         });
         b.emit_void(Op::Return { value: Some(pv) });
     }
@@ -394,20 +373,8 @@ fn sccp_entry_condbranch_seeding_folds_downstream_phi_and_keeps_handler() {
         b.set_insert_block(join);
         let phi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: live_arm,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_live,
-                ),
-                (
-                    Edge {
-                        from: dead_arm,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_dead,
-                ),
+                PhiInput::normal(live_arm, v_live),
+                PhiInput::normal(dead_arm, v_dead),
             ],
         });
         let two = b.emit_number(2.0);

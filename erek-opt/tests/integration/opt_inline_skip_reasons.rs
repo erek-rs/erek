@@ -10,8 +10,8 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    AnnValue, BlockId, CallKind, ClassId, Const, ConstView, DefineClassData, Edge, EdgeKind,
-    EnvBase, FrameAbi, FuncId, FunctionKind, Module, Op, ValueId,
+    AnnValue, BlockId, CallKind, ClassId, Const, ConstView, DefineClassData, EnvBase, FrameAbi,
+    FuncId, FunctionKind, Module, Op, PhiInput, ValueId,
 };
 use erek_opt::inline::{InlineReport, SkipReason, inline_module};
 
@@ -186,13 +186,7 @@ fn callee_foreign_value_all_emit_sites() {
         let mut b = V2Builder::new(&mut module, g4);
         let p = b.create_param();
         b.emit_void(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: foreign,
-                    kind: EdgeKind::Normal,
-                },
-                p,
-            )],
+            entries: vec![PhiInput::normal(foreign, p)],
         });
         b.emit_void(Op::Return { value: Some(p) });
     }
@@ -573,22 +567,7 @@ fn multi_block_callee_phi_and_multi_return() {
         b.add_predecessor(join, bb);
         b.set_insert_block(join);
         let phi = b.emit_val(Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: a,
-                        kind: EdgeKind::Normal,
-                    },
-                    x,
-                ),
-                (
-                    Edge {
-                        from: bb,
-                        kind: EdgeKind::Normal,
-                    },
-                    x,
-                ),
-            ],
+            entries: vec![PhiInput::normal(a, x), PhiInput::normal(bb, x)],
         });
         b.emit_void(Op::Return { value: Some(phi) });
     }
@@ -688,26 +667,14 @@ fn inline_inside_try_region_extends_region_and_handler_phis() {
         b.emit_void(Op::Return { value: Some(exc) });
         // A handler phi keyed by the call block's exceptional edge…
         b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: call_block,
-                    kind: EdgeKind::Exceptional,
-                },
-                exc,
-            )],
+            entries: vec![PhiInput::exceptional(call_block, exc)],
         });
         // …and one NOT keyed by it (the find-None skip).
         let some_other = b.create_block();
         b.set_insert_block(some_other);
         b.emit_void(Op::Return { value: None });
         b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: some_other,
-                    kind: EdgeKind::Exceptional,
-                },
-                exc,
-            )],
+            entries: vec![PhiInput::exceptional(some_other, exc)],
         });
     }
 
@@ -866,22 +833,7 @@ fn successor_phi_entries_rekey_to_continuation() {
         b.add_predecessor(j, s2);
         b.set_insert_block(j);
         let (iid, phi) = b.emit(Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    r,
-                ),
-                (
-                    Edge {
-                        from: s2,
-                        kind: EdgeKind::Normal,
-                    },
-                    r,
-                ),
-            ],
+            entries: vec![PhiInput::normal(entry, r), PhiInput::normal(s2, r)],
         });
         phi_iid = iid;
         let _ = phi;
@@ -898,11 +850,11 @@ fn successor_phi_entries_rekey_to_continuation() {
         panic!("the phi survived")
     };
     assert!(
-        entries.iter().all(|(e, _)| e.from != entry),
+        entries.iter().all(|inp| inp.edge.from != entry),
         "no entry names the truncated call block: {entries:?}"
     );
     assert!(
-        entries.iter().any(|(e, _)| e.from == cont),
+        entries.iter().any(|inp| inp.edge.from == cont),
         "an entry names the continuation: {entries:?}"
     );
     let errors = verify_module(&module);

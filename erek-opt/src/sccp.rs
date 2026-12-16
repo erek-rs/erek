@@ -11,8 +11,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::{
-    BlockId, Const, ConstView, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, ValueDef,
-    ValueId, normal_succs,
+    BlockId, Const, ConstView, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, PhiInput,
+    SwitchCase, ValueDef, ValueId, normal_succs,
 };
 
 use crate::FuncPass;
@@ -566,11 +566,11 @@ fn evaluate_phi(
     }
     if let Op::Phi { entries } = &module.inst(phi_id)?.op {
         let mut result = LatticeVal::Top;
-        for (edge, val) in entries {
+        for &PhiInput { edge, value: val } in entries {
             if !reachable_edges.contains(&(edge.from, phi_block, edge.kind)) {
                 continue;
             }
-            let v = get_lattice(module, lattice, *val);
+            let v = get_lattice(module, lattice, val);
             result = meet(&result, &v);
         }
         Some(result)
@@ -645,7 +645,10 @@ fn add_cfg_edges(
                                 cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
                             }
                             SwitchEval::UnknownFrom(start_idx) => {
-                                for &(_, target_bb) in &data.cases[start_idx..] {
+                                for &SwitchCase {
+                                    target: target_bb, ..
+                                } in &data.cases[start_idx..]
+                                {
                                     cfg_worklist.push_back((block, target_bb, EdgeKind::Normal));
                                 }
                                 cfg_worklist.push_back((

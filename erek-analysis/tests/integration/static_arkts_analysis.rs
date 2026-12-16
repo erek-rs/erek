@@ -1053,14 +1053,14 @@ fn rung1_and_rung2_pta_virtual_dispatch_and_checkcast_narrowing() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_then,
                         kind: EdgeKind::Normal,
                     },
                     a2_val,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_else,
                         kind: EdgeKind::Normal,

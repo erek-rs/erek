@@ -1226,20 +1226,8 @@ fn irreducible_dispatch_preserves_try_region_partitions_cond_phis_and_labels_loo
         b2,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b0,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    n0,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b1,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    n1,
-                ),
+                erek_ir::PhiInput::normal(b0, n0),
+                erek_ir::PhiInput::normal(b1, n1),
             ],
         },
     );
@@ -1311,20 +1299,8 @@ fn conditional_phi_blocks_impure_inlining_and_degen_cond_branch_preserves_side_e
         b_then,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b0,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    coerced,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_else,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    zero,
-                ),
+                erek_ir::PhiInput::normal(b0, coerced),
+                erek_ir::PhiInput::normal(b_else, zero),
             ],
         },
     );
@@ -1798,13 +1774,7 @@ fn stmt_parens_lexical_block_scoping_and_fallback_may_throw() {
         &mut m,
         h,
         Op::Phi {
-            entries: vec![(
-                erek_ir::Edge {
-                    from: b_next,
-                    kind: erek_ir::EdgeKind::Exceptional,
-                },
-                phi_val,
-            )],
+            entries: vec![erek_ir::PhiInput::exceptional(b_next, phi_val)],
         },
     );
     let h_ret = add(&mut m, h, h_phi, exc);

@@ -90,14 +90,14 @@ fn names_and_prototype_diamond_dag_sharing_and_call_base_mov_peeling() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b1,
                         kind: EdgeKind::Normal,
                     },
                     lp1,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b2,
                         kind: EdgeKind::Normal,
@@ -112,14 +112,14 @@ fn names_and_prototype_diamond_dag_sharing_and_call_base_mov_peeling() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b1,
                         kind: EdgeKind::Normal,
                     },
                     a1,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b2,
                         kind: EdgeKind::Normal,

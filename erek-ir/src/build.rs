@@ -9,8 +9,8 @@ use crate::module::{
     ClassData, ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, Module, Signature,
 };
 use crate::op::{
-    EtsAsyncKind, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy,
-    StaticUnOp,
+    EtsAsyncKind, Op, PhiInput, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
+    StaticScalarTy, StaticUnOp,
 };
 use crate::ty::{DynPrim, StaticTy, Ty};
 
@@ -408,7 +408,7 @@ impl<'a> FuncBuilder<'a> {
             .blocks
             .get(self.cur_block.index())
             .map_or(&[][..], |blk| blk.preds.as_slice());
-        let entries: Vec<(Edge, ValueId)> = inputs
+        let entries: Vec<PhiInput> = inputs
             .into_iter()
             .map(|(pred_bb, val)| {
                 let has_normal = preds
@@ -422,7 +422,7 @@ impl<'a> FuncBuilder<'a> {
                 } else {
                     EdgeKind::Normal
                 };
-                (
+                PhiInput::new(
                     Edge {
                         from: pred_bb,
                         kind,
@@ -434,9 +434,9 @@ impl<'a> FuncBuilder<'a> {
         self.emit_phi_edges(entries, ty)
     }
 
-    /// Emit an [`Op::Phi`] with explicit kind-qualified [`Edge`] entries at the
+    /// Emit an [`Op::Phi`] with explicit kind-qualified [`PhiInput`] entries at the
     /// leading phi prefix of [`Self::current_block`].
-    pub fn emit_phi_edges(&mut self, entries: Vec<(Edge, ValueId)>, ty: Ty) -> ValueId {
+    pub fn emit_phi_edges(&mut self, entries: Vec<PhiInput>, ty: Ty) -> ValueId {
         self.emit_val(Op::Phi { entries }, ty)
     }
 

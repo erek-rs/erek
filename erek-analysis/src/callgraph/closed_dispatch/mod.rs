@@ -7,6 +7,7 @@
 
 mod eval;
 mod harvest;
+mod param_flow;
 mod pta_sealing;
 mod reactive_sealing;
 mod sealing;
@@ -15,24 +16,28 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use erek_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::op::SuperKey;
+use erek_ir::query::{ConstPropKey, const_id_of, resolve_const_prop_key};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
 use self::eval::{
     ClosedClassInfo, ClosedEvalCtx, ClosedProvItem, ClosedSelfSlot, ClosedSuperRef,
-    MAX_CLASS_HIERARCHY, MAX_CLOSED_PROV, SdkBaseKind, eval_closed_prov_iter,
-    is_clean_external_base_val, is_fresh_plain_alloc_val, is_nullish_const_val, is_subclass_or_eq,
-    merge_closed_prov_set, peel_closure_func_val,
+    MAX_CLASS_HIERARCHY, MAX_CLOSED_PROV, SdkBaseKind, edge_is_pruned_exceptional,
+    eval_closed_prov_iter, is_clean_external_base_val, is_fresh_plain_alloc_val,
+    is_nullish_const_val, is_subclass_or_eq, merge_closed_prov_set, peel_closure_func_val,
+    plain_alloc_inst_id,
 };
 pub use self::eval::{func_or_lit_defines_prop, is_closed_local_cb_arg};
-use self::harvest::ClosedHarvest;
+use self::harvest::{
+    ClosedHarvest, PlainContainerEntry, WrapperEscapeSite, unique_home_owner,
+    unique_inst_or_ctor_class,
+};
 use crate::callgraph::CallGraph;
 use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
 use crate::control::CoroutineIndex;
 use crate::dataflow::alias::Rung1AliasOracle;
-use crate::dataflow::callable::{
-    ParamBinding, classify_dyn_prop_key, definitely_not_callable, param_binding,
-};
-use crate::dataflow::heap::{AllocSiteSet, FieldKey, Rung0AliasOracle, peel_movs};
+use crate::dataflow::callable::{ParamBinding, definitely_not_callable, param_binding};
+use crate::dataflow::heap::{AllocSiteSet, Rung0AliasOracle, peel_movs};
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::dataflow::lex_env::StaticLexEnvIndex;
 use crate::dataflow::pta::Rung2AliasOracle;
@@ -131,6 +136,8 @@ pub struct ClosedDispatchIndex {
     resolved_callees: BTreeMap<InstId, Vec<FuncId>>,
     lex_explicit_readers: HashMap<(InstId, u16), Vec<(FuncId, ValueId)>>,
     unsealed_lex_env_sites: HashSet<InstId>,
+    has_pta_unmodeled_hazard: bool,
+    pta_unmodeled_reopened_calls: HashSet<InstId>,
 }
 
 impl ClosedDispatchIndex {
@@ -246,7 +253,7 @@ impl ClosedDispatchIndex {
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
-        has_dyn_global_store: bool,
+        mut has_dyn_global_store: bool,
     ) -> Self {
         let n_insts = module.insts.len();
         let harness_fid = harness_fid.or_else(|| {
@@ -265,12 +272,25 @@ impl ClosedDispatchIndex {
             harness_fid,
             has_dyn_global_store,
         );
+        has_dyn_global_store |= harvest.has_dyn_global_store;
+        let has_pta_unmodeled_hazard = !harvest.pta_unmodeled_unsealed_ctors.is_empty();
+        harvest.pta_unmodeled_reopened_calls = param_flow::compute_pta_unmodeled_reopened_calls(
+            module,
+            links,
+            static_lex_env,
+            callgraph,
+            oracle,
+            harness_fid,
+            &harvest.pta_unmodeled_unsealed_ctors,
+        );
         let classes = std::mem::take(&mut harvest.classes);
         let mut round_state = RoundState::new(module, &harvest, classes);
 
         let mut base_closed_callees: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
         for (call_iid, edge) in callgraph.sites() {
-            if edge.resolution_complete {
+            let pre_complete = edge.resolution_complete
+                && !harvest.pta_unmodeled_reopened_calls.contains(&call_iid);
+            if pre_complete {
                 let callees = callgraph.callees_of_call_at(call_iid);
                 if !callees.is_empty()
                     && callees.iter().all(|&f| {
@@ -362,6 +382,10 @@ impl ClosedDispatchIndex {
                     if base_closed_callees.contains_key(&call_iid) {
                         continue;
                     }
+                    if harvest.pta_unmodeled_reopened_calls.contains(&call_iid) {
+                        shrunk = true;
+                        continue;
+                    }
                     let Some(edge) = callgraph.edge_at(call_iid) else {
                         shrunk = true;
                         continue;
@@ -401,6 +425,8 @@ impl ClosedDispatchIndex {
             resolved_callees: call_closed_callees,
             lex_explicit_readers: harvest.lex_explicit_readers,
             unsealed_lex_env_sites: harvest.unsealed_lex_env_sites,
+            has_pta_unmodeled_hazard,
+            pta_unmodeled_reopened_calls: harvest.pta_unmodeled_reopened_calls,
         }
     }
 
@@ -438,6 +464,18 @@ impl ClosedDispatchIndex {
         self.lex_explicit_readers
             .get(&(env_site, slot))
             .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn has_pta_unmodeled_hazard(&self) -> bool {
+        self.has_pta_unmodeled_hazard
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn should_reopen_pta_prop_call(&self, call_iid: InstId) -> bool {
+        !self.is_call_closed(call_iid) && self.pta_unmodeled_reopened_calls.contains(&call_iid)
     }
 }
 
@@ -657,8 +695,8 @@ impl RoundState {
                     if let Some(ValueDef::Inst(ciid)) = module.value(pcal).map(|v| v.def)
                         && let Some(Op::LoadProp { name, .. }) = module.inst(ciid).map(|i| &i.op)
                     {
-                        for (mfi, msym_opt) in harvest.method_sym_of.iter().enumerate() {
-                            if *msym_opt == Some(*name) {
+                        for (mfi, msyms) in harvest.method_syms_of.iter().enumerate() {
+                            if msyms.contains(name) {
                                 let mf = FuncId::new(mfi as u32);
                                 if !target_methods.contains(&mf) {
                                     target_methods.push(mf);
@@ -668,21 +706,36 @@ impl RoundState {
                     }
                 }
                 for mf in target_methods {
-                    if let Some((owner_cidx, is_static)) =
-                        harvest.method_owner.get(mf.index()).copied().flatten()
-                    {
-                        let recv_ok = cal_prov.is_some()
-                            && this_prov.as_ref().is_some_and(|tp| {
-                                !tp.is_empty()
-                                    && tp.iter().all(|it| {
-                                        receiver_item_matches_owner(
-                                            &self.classes,
-                                            *it,
-                                            owner_cidx,
-                                            is_static,
-                                        )
-                                    })
-                            });
+                    let m_own = harvest
+                        .method_owner
+                        .get(mf.index())
+                        .copied()
+                        .unwrap_or_default();
+                    let c_own = harvest
+                        .ctor_owner
+                        .get(mf.index())
+                        .copied()
+                        .unwrap_or_default();
+                    if m_own.is_any() || c_own.is_any() {
+                        let recv_ok = unique_home_owner(
+                            &harvest.ctor_owner,
+                            &harvest.method_owner,
+                            mf.index(),
+                        )
+                        .is_some_and(|(owner_cidx, is_static)| {
+                            cal_prov.is_some()
+                                && this_prov.as_ref().is_some_and(|tp| {
+                                    !tp.is_empty()
+                                        && tp.iter().all(|it| {
+                                            receiver_item_matches_owner(
+                                                &self.classes,
+                                                *it,
+                                                owner_cidx,
+                                                is_static,
+                                            )
+                                        })
+                                })
+                        });
                         if !recv_ok && let Some(slot) = next_open.get_mut(mf.index()) {
                             *slot = true;
                         }
@@ -1058,7 +1111,12 @@ impl RoundState {
                     continue;
                 }
                 let mut calls = cg_callers.to_vec();
-                let ok = if let Some(cidx) = harvest.ctor_owner[fi] {
+                let ok = if harvest.ctor_owner[fi].is_conflict()
+                    || harvest.method_owner[fi].is_conflict()
+                    || (harvest.ctor_owner[fi].is_any() && harvest.method_owner[fi].is_any())
+                {
+                    false
+                } else if let Some(cidx) = harvest.ctor_owner[fi].unique() {
                     let cls = &self.classes[cidx as usize];
                     let ctor_prop_ok = harvest.ctor_sym.is_none_or(|cs| {
                         !harvest.torn_off_prop_syms.contains(&cs)
@@ -1095,20 +1153,22 @@ impl RoundState {
                         }
                         all_ok
                     }
-                } else if let Some((cidx, is_static)) = harvest.method_owner[fi] {
-                    harvest.method_sym_of[fi].is_some_and(|msym| {
-                        !harvest.torn_off_prop_syms.contains(&msym)
-                            && !unclosed_prop_calls.contains(&msym)
+                } else if let Some((cidx, is_static)) = harvest.method_owner[fi].unique() {
+                    if let [msym] = harvest.method_syms_of[fi].as_slice() {
+                        !harvest.torn_off_prop_syms.contains(msym)
+                            && !unclosed_prop_calls.contains(msym)
                             && if is_static {
                                 self.classes[cidx as usize].class_obj_sealed
-                                    && !harvest.static_written[cidx as usize].contains(&msym)
+                                    && !harvest.static_written[cidx as usize].contains(msym)
                             } else {
                                 self.classes[cidx as usize].class_obj_sealed
                                     && self.classes[cidx as usize].class_inst_sealed
-                                    && !self.open_callable_written.contains(&msym)
-                                    && !self.inst_callable_written[cidx as usize].contains(&msym)
+                                    && !self.open_callable_written.contains(msym)
+                                    && !self.inst_callable_written[cidx as usize].contains(msym)
                             }
-                    })
+                    } else {
+                        false
+                    }
                 } else if harvest.obj_lit_method_funcs.get(fi) {
                     false
                 } else {
@@ -1434,8 +1494,15 @@ impl RoundState {
             self.inst_field_prov = next_inst_field_prov;
         }
 
-        // 5b. reactive reactive wrapper & `@Provide` / `@Consume` provenance (`#97(a)`).
+        // 5b. Reactive wrapper & `@Link` / `@Provide` / `@Consume` undirected connected-component
+        //     semilattice provenance (`#97(a)`, `S10.5`).
         {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            enum ReactiveSyncNode {
+                Wrapper(InstId),
+                Alias(Sym),
+            }
+
             let ctx = self.eval_ctx(
                 module,
                 links,
@@ -1473,70 +1540,1086 @@ impl RoundState {
                 Some(out)
             };
 
-            let mut wrapper_acc: BTreeMap<InstId, Option<BTreeSet<ClosedProvItem>>> =
-                BTreeMap::new();
-            let mut two_way_links: Vec<(InstId, InstId)> = Vec::new();
+            let mut round_unsealed_wrappers: HashSet<InstId> = harvest.unsealed_wrappers.clone();
+            let mut escaped_view_cidxs: HashSet<u32> = self
+                .classes
+                .iter()
+                .enumerate()
+                .filter_map(|(cidx_u, cls)| {
+                    (!cls.all_subclasses_sealed || reactive.is_view_class_escaped(cls.def_inst))
+                        .then_some(cidx_u as u32)
+                })
+                .collect();
 
-            for (w_iid, wcall) in reactive.wrapper_calls_iter() {
-                if harvest.unsealed_wrappers.contains(&w_iid) {
-                    continue;
+            if !harvest.wrapper_escape_sites.is_empty() {
+                #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+                enum EscapeDemand {
+                    Direct { inst_escapes: bool },
+                    NamedProp { prop: Sym, inst_escapes: bool },
+                    AllProps { inst_escapes: bool },
                 }
-                match wcall.kind {
-                    ReactiveWrapperKind::ChannelBacked => {}
-                    ReactiveWrapperKind::ObservedLocal
-                    | ReactiveWrapperKind::SynchedOneWay
-                    | ReactiveWrapperKind::SynchedTwoWay
-                    | ReactiveWrapperKind::SynchedObjectLink => {
-                        let entry = wrapper_acc
-                            .entry(w_iid)
-                            .or_insert_with(|| Some(BTreeSet::new()));
-                        if let Some(init_v) = wcall.init_arg
-                            && !is_nullish_const_val(module, init_v)
-                        {
-                            let raw = eval_closed_prov_iter(&ctx, None, wcall.func, init_v);
-                            if let Some(ref raw_set) = raw {
-                                if raw_set.is_empty() {
+
+                impl EscapeDemand {
+                    #[inline]
+                    const fn inst_escapes(self) -> bool {
+                        match self {
+                            Self::Direct { inst_escapes }
+                            | Self::NamedProp { inst_escapes, .. }
+                            | Self::AllProps { inst_escapes } => inst_escapes,
+                        }
+                    }
+                }
+
+                let push_plain_container_entries =
+                    |stack: &mut Vec<(FuncId, ValueId, EscapeDemand)>,
+                     alloc_iid: InstId,
+                     demand: EscapeDemand| {
+                        let Some(entries) = harvest.plain_container_entries.get(&alloc_iid) else {
+                            return;
+                        };
+                        for &entry in entries {
+                            match entry {
+                                PlainContainerEntry::Named { func, prop, value } => {
+                                    if let EscapeDemand::NamedProp {
+                                        prop: req_prop,
+                                        inst_escapes,
+                                    } = demand
+                                    {
+                                        if prop == req_prop {
+                                            stack.push((
+                                                func,
+                                                value,
+                                                EscapeDemand::Direct { inst_escapes },
+                                            ));
+                                        }
+                                    } else {
+                                        stack.push((
+                                            func,
+                                            value,
+                                            EscapeDemand::Direct { inst_escapes: true },
+                                        ));
+                                    }
+                                }
+                                PlainContainerEntry::ElemOrDyn { func, value } => {
+                                    stack.push((
+                                        func,
+                                        value,
+                                        EscapeDemand::Direct { inst_escapes: true },
+                                    ));
+                                }
+                                PlainContainerEntry::SpreadProps { func, src } => {
+                                    let next_demand = match demand {
+                                        EscapeDemand::NamedProp { prop, inst_escapes } => {
+                                            EscapeDemand::NamedProp { prop, inst_escapes }
+                                        }
+                                        EscapeDemand::Direct { .. }
+                                        | EscapeDemand::AllProps { .. } => {
+                                            EscapeDemand::AllProps { inst_escapes: true }
+                                        }
+                                    };
+                                    stack.push((func, src, next_demand));
+                                }
+                            }
+                        }
+                    };
+
+                let inspect_prov_items =
+                    |fset: &BTreeSet<ClosedProvItem>,
+                     inst_escapes: bool,
+                     stack: &mut Vec<(FuncId, ValueId, EscapeDemand)>,
+                     unsealed: &mut HashSet<InstId>,
+                     escaped_cidxs: &mut HashSet<u32>,
+                     changed_flag: &mut bool| {
+                        for &fit in fset {
+                            match fit {
+                                ClosedProvItem::ReactiveWrapper(w_iid) => {
+                                    unsealed.insert(w_iid);
+                                }
+                                ClosedProvItem::ClassInstExact(fc)
+                                | ClosedProvItem::ClassInstSubtree(fc)
+                                    if inst_escapes =>
+                                {
+                                    for frc in related_class_family(&self.classes, fc) {
+                                        *changed_flag |= escaped_cidxs.insert(frc);
+                                    }
+                                }
+                                ClosedProvItem::ObjLit(nli) if inst_escapes => {
+                                    if let Some(info) = harvest.obj_lits.get(&nli) {
+                                        for stores in info.stores.values() {
+                                            for &(sfid, sval) in stores {
+                                                stack.push((
+                                                    sfid,
+                                                    sval,
+                                                    EscapeDemand::Direct { inst_escapes },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    push_plain_container_entries(
+                                        stack,
+                                        nli,
+                                        EscapeDemand::Direct { inst_escapes },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    };
+
+                let mut closed_callers_of: HashMap<FuncId, Vec<InstId>> = HashMap::new();
+                for (&ciid, cals) in call_closed_callees {
+                    for &cf in cals {
+                        closed_callers_of.entry(cf).or_default().push(ciid);
+                    }
+                }
+
+                let mut esc_changed = true;
+                let mut esc_iters = 0usize;
+                let max_esc_iters = self.classes.len().saturating_add(2);
+                let mut workstack: Vec<(FuncId, ValueId, EscapeDemand)> = Vec::new();
+                let mut seen: HashSet<(FuncId, ValueId, EscapeDemand)> = HashSet::new();
+
+                while esc_changed && esc_iters < max_esc_iters {
+                    esc_changed = false;
+                    esc_iters += 1;
+                    workstack.clear();
+                    seen.clear();
+
+                    for &site in &harvest.wrapper_escape_sites {
+                        match site {
+                            WrapperEscapeSite::Direct { func, value } => {
+                                workstack.push((
+                                    func,
+                                    value,
+                                    EscapeDemand::Direct { inst_escapes: true },
+                                ));
+                            }
+                            WrapperEscapeSite::AllProps { func, value } => {
+                                workstack.push((
+                                    func,
+                                    value,
+                                    EscapeDemand::AllProps { inst_escapes: true },
+                                ));
+                            }
+                            WrapperEscapeSite::NamedStore {
+                                func,
+                                object,
+                                value,
+                            } => {
+                                let obj_sealed = eval_closed_prov_iter(&ctx, None, func, object)
+                                    .is_some_and(|obj_set| {
+                                        !obj_set.is_empty()
+                                            && obj_set.iter().all(|it| match *it {
+                                                ClosedProvItem::ObjLit(li) => harvest
+                                                    .obj_lits
+                                                    .get(&li)
+                                                    .is_some_and(|l| l.sealed),
+                                                ClosedProvItem::ClassInstExact(c)
+                                                | ClosedProvItem::ClassInstSubtree(c) => {
+                                                    !escaped_view_cidxs.contains(&c)
+                                                        && self.classes.get(c as usize).is_some_and(
+                                                            |cls| cls.all_subclasses_sealed,
+                                                        )
+                                                }
+                                                _ => false,
+                                            })
+                                    });
+                                if !obj_sealed {
+                                    workstack.push((
+                                        func,
+                                        value,
+                                        EscapeDemand::Direct { inst_escapes: true },
+                                    ));
+                                }
+                            }
+                            WrapperEscapeSite::CallOperand {
+                                func,
+                                call_iid,
+                                operand,
+                                inst_escapes,
+                            } => {
+                                if !call_closed_callees.contains_key(&call_iid) {
+                                    workstack.push((
+                                        func,
+                                        operand,
+                                        EscapeDemand::Direct { inst_escapes },
+                                    ));
+                                }
+                            }
+                            WrapperEscapeSite::ReturnVal { func, value } => {
+                                let callers = callgraph.callers_of(func);
+                                let closed_callers =
+                                    closed_callers_of.get(&func).map_or(&[][..], Vec::as_slice);
+                                let ret_escapes = harvest.func_escaped_as_val.get(func.index())
+                                    || (callers.is_empty() && closed_callers.is_empty())
+                                    || callers.iter().any(|&ci| {
+                                        links.inst_func(module, ci) != harness_fid
+                                            && !call_closed_callees.contains_key(&ci)
+                                    });
+                                if !ret_escapes {
                                     continue;
                                 }
-                                if wcall.kind == ReactiveWrapperKind::SynchedTwoWay {
-                                    for it in raw_set {
-                                        if let ClosedProvItem::ReactiveWrapper(src_w) = *it {
-                                            two_way_links.push((w_iid, src_w));
+                                let non_ctor_inst_esc = !harvest
+                                    .ctor_owner
+                                    .get(func.index())
+                                    .is_some_and(|c| c.is_any())
+                                    && !reactive.is_route_factory_func(func);
+                                workstack.push((
+                                    func,
+                                    value,
+                                    EscapeDemand::Direct {
+                                        inst_escapes: non_ctor_inst_esc,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+
+                    while let Some((func, cur_v, demand)) = workstack.pop() {
+                        let pv = peel_movs(module, cur_v);
+                        if !seen.insert((func, pv, demand)) || is_nullish_const_val(module, pv) {
+                            continue;
+                        }
+                        match eval_closed_prov_iter(&ctx, None, func, pv) {
+                            Some(pset) => match demand {
+                                EscapeDemand::Direct { inst_escapes } => {
+                                    inspect_prov_items(
+                                        &pset,
+                                        inst_escapes,
+                                        &mut workstack,
+                                        &mut round_unsealed_wrappers,
+                                        &mut escaped_view_cidxs,
+                                        &mut esc_changed,
+                                    );
+                                }
+                                EscapeDemand::NamedProp { prop, inst_escapes } => {
+                                    for item in pset {
+                                        match item {
+                                            ClosedProvItem::ClassInstExact(c)
+                                            | ClosedProvItem::ClassInstSubtree(c) => {
+                                                let family = related_class_family(&self.classes, c);
+                                                for &rc in &family {
+                                                    if let Some(fset) =
+                                                        self.inst_field_prov.get(&(rc, prop))
+                                                    {
+                                                        inspect_prov_items(
+                                                            fset,
+                                                            inst_escapes,
+                                                            &mut workstack,
+                                                            &mut round_unsealed_wrappers,
+                                                            &mut escaped_view_cidxs,
+                                                            &mut esc_changed,
+                                                        );
+                                                    }
+                                                }
+                                                let any_unsealed = family.iter().any(|&rc| {
+                                                    !self.classes[rc as usize].class_inst_sealed
+                                                });
+                                                if any_unsealed {
+                                                    for &(sfid, _sobj, sname, sval) in
+                                                        &harvest.all_named_stores
+                                                    {
+                                                        if sname == prop {
+                                                            workstack.push((
+                                                                sfid,
+                                                                sval,
+                                                                EscapeDemand::Direct {
+                                                                    inst_escapes,
+                                                                },
+                                                            ));
+                                                        }
+                                                    }
+                                                } else if family.iter().any(|&rc| {
+                                                    !self.inst_field_prov.contains_key(&(rc, prop))
+                                                }) {
+                                                    for &(sfid, sobj, sname, sval) in
+                                                        &harvest.all_named_stores
+                                                    {
+                                                        if sname == prop
+                                                            && eval_closed_prov_iter(
+                                                                &ctx, None, sfid, sobj,
+                                                            )
+                                                            .is_none_or(|oset| {
+                                                                oset.iter().any(|oit| {
+                                                                    matches!(
+                                                                        *oit,
+                                                                        ClosedProvItem::ClassInstExact(sc)
+                                                                            | ClosedProvItem::ClassInstSubtree(sc)
+                                                                            if family.contains(&sc)
+                                                                    )
+                                                                })
+                                                            })
+                                                        {
+                                                            workstack.push((
+                                                                sfid,
+                                                                sval,
+                                                                EscapeDemand::Direct {
+                                                                    inst_escapes,
+                                                                },
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ClosedProvItem::ObjLit(li) => {
+                                                if let Some(lset) =
+                                                    self.obj_lit_prop_prov.get(&(li, prop))
+                                                {
+                                                    inspect_prov_items(
+                                                        lset,
+                                                        inst_escapes,
+                                                        &mut workstack,
+                                                        &mut round_unsealed_wrappers,
+                                                        &mut escaped_view_cidxs,
+                                                        &mut esc_changed,
+                                                    );
+                                                }
+                                                if let Some(st) = harvest
+                                                    .obj_lits
+                                                    .get(&li)
+                                                    .and_then(|o| o.stores.get(&prop))
+                                                {
+                                                    for &(sfid, sval) in st {
+                                                        workstack.push((
+                                                            sfid,
+                                                            sval,
+                                                            EscapeDemand::Direct { inst_escapes },
+                                                        ));
+                                                    }
+                                                }
+                                                push_plain_container_entries(
+                                                    &mut workstack,
+                                                    li,
+                                                    demand,
+                                                );
+                                            }
+                                            ClosedProvItem::ClassObj(c) => {
+                                                if let Some(fset) =
+                                                    self.static_field_prov.get(&(c, prop))
+                                                {
+                                                    inspect_prov_items(
+                                                        fset,
+                                                        inst_escapes,
+                                                        &mut workstack,
+                                                        &mut round_unsealed_wrappers,
+                                                        &mut escaped_view_cidxs,
+                                                        &mut esc_changed,
+                                                    );
+                                                }
+                                                if !self.classes[c as usize].class_obj_sealed
+                                                    || !self
+                                                        .static_field_prov
+                                                        .contains_key(&(c, prop))
+                                                {
+                                                    for &(sfid, sobj, sname, sval) in
+                                                        &harvest.all_named_stores
+                                                    {
+                                                        if sname == prop
+                                                            && eval_closed_prov_iter(
+                                                                &ctx, None, sfid, sobj,
+                                                            )
+                                                            .is_none_or(|oset| {
+                                                                oset.contains(
+                                                                    &ClosedProvItem::ClassObj(c),
+                                                                )
+                                                            })
+                                                        {
+                                                            workstack.push((
+                                                                sfid,
+                                                                sval,
+                                                                EscapeDemand::Direct {
+                                                                    inst_escapes,
+                                                                },
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
-                            }
-                            let unwrapped = unwrap_items(raw, &self.wrapper_prov);
-                            let _ = merge_closed_prov_set(entry, unwrapped.as_ref());
-                        }
-                    }
-                    ReactiveWrapperKind::ContextConsume { alias } => {
-                        if reactive.has_dynamic_provide_alias() || !reactive.has_provider_for(alias)
-                        {
-                            wrapper_acc.insert(w_iid, None);
-                        } else {
-                            let entry = wrapper_acc
-                                .entry(w_iid)
-                                .or_insert_with(|| Some(BTreeSet::new()));
-                            if let Some(prov) = self.provide_prov.get(&alias) {
-                                let _ = merge_closed_prov_set(entry, Some(prov));
-                            }
+                                EscapeDemand::AllProps { inst_escapes } => {
+                                    for item in pset {
+                                        match item {
+                                            ClosedProvItem::ClassInstExact(c)
+                                            | ClosedProvItem::ClassInstSubtree(c) => {
+                                                let family = related_class_family(&self.classes, c);
+                                                for &rc in &family {
+                                                    for (&(cls_i, _), fset) in &self.inst_field_prov
+                                                    {
+                                                        if cls_i == rc {
+                                                            inspect_prov_items(
+                                                                fset,
+                                                                inst_escapes,
+                                                                &mut workstack,
+                                                                &mut round_unsealed_wrappers,
+                                                                &mut escaped_view_cidxs,
+                                                                &mut esc_changed,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                for &(w_iid, store_fi) in
+                                                    &harvest.wrapper_this_store_funcs
+                                                {
+                                                    let hits_family = unique_inst_or_ctor_class(
+                                                        &harvest.ctor_owner,
+                                                        &harvest.method_owner,
+                                                        store_fi,
+                                                    )
+                                                    .is_none_or(|oc| family.contains(&oc))
+                                                        || harvest
+                                                            .all_owner_classes_of
+                                                            .get(store_fi)
+                                                            .is_some_and(|ocs| {
+                                                                ocs.iter()
+                                                                    .any(|oc| family.contains(oc))
+                                                            });
+                                                    if hits_family {
+                                                        round_unsealed_wrappers.insert(w_iid);
+                                                    }
+                                                }
+                                                let any_unsealed = family.iter().any(|&rc| {
+                                                    !self.classes[rc as usize].class_inst_sealed
+                                                });
+                                                if any_unsealed {
+                                                    for &(sfid, _sobj, _sname, sval) in
+                                                        &harvest.all_named_stores
+                                                    {
+                                                        workstack.push((
+                                                            sfid,
+                                                            sval,
+                                                            EscapeDemand::Direct { inst_escapes },
+                                                        ));
+                                                    }
+                                                } else {
+                                                    for &(sfid, sobj, _sname, sval) in
+                                                        &harvest.all_named_stores
+                                                    {
+                                                        if eval_closed_prov_iter(
+                                                            &ctx, None, sfid, sobj,
+                                                        )
+                                                        .is_none_or(|oset| {
+                                                            oset.iter().any(|oit| {
+                                                                matches!(
+                                                                    *oit,
+                                                                    ClosedProvItem::ClassInstExact(sc)
+                                                                        | ClosedProvItem::ClassInstSubtree(sc)
+                                                                        if family.contains(&sc)
+                                                                )
+                                                            })
+                                                        }) {
+                                                            workstack.push((
+                                                                sfid,
+                                                                sval,
+                                                                EscapeDemand::Direct {
+                                                                    inst_escapes,
+                                                                },
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ClosedProvItem::ObjLit(li) => {
+                                                if let Some(info) = harvest.obj_lits.get(&li) {
+                                                    for stores in info.stores.values() {
+                                                        for &(sfid, sval) in stores {
+                                                            workstack.push((
+                                                                sfid,
+                                                                sval,
+                                                                EscapeDemand::Direct {
+                                                                    inst_escapes,
+                                                                },
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                push_plain_container_entries(
+                                                    &mut workstack,
+                                                    li,
+                                                    demand,
+                                                );
+                                            }
+                                            ClosedProvItem::ClassObj(c) => {
+                                                for (&(cls_i, _), fset) in &self.static_field_prov {
+                                                    if cls_i == c {
+                                                        inspect_prov_items(
+                                                            fset,
+                                                            inst_escapes,
+                                                            &mut workstack,
+                                                            &mut round_unsealed_wrappers,
+                                                            &mut escaped_view_cidxs,
+                                                            &mut esc_changed,
+                                                        );
+                                                    }
+                                                }
+                                                for &(sfid, sobj, _sname, sval) in
+                                                    &harvest.all_named_stores
+                                                {
+                                                    if !self.classes[c as usize].class_obj_sealed
+                                                        || eval_closed_prov_iter(
+                                                            &ctx, None, sfid, sobj,
+                                                        )
+                                                        .is_none_or(|oset| {
+                                                            oset.contains(
+                                                                &ClosedProvItem::ClassObj(c),
+                                                            )
+                                                        })
+                                                    {
+                                                        workstack.push((
+                                                            sfid,
+                                                            sval,
+                                                            EscapeDemand::Direct { inst_escapes },
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            },
+                            None => match module.value(pv).map(|v| v.def) {
+                                None | Some(ValueDef::Const(_)) => {}
+                                Some(ValueDef::Param(_) | ValueDef::ExceptionParam(_)) => {
+                                    if harvest.this_param_of.get(func.index()).copied().flatten()
+                                        == Some(pv)
+                                        && let Some(ocs) =
+                                            harvest.all_owner_classes_of.get(func.index())
+                                    {
+                                        for &oc in ocs {
+                                            for rc in related_class_family(&self.classes, oc) {
+                                                esc_changed |= escaped_view_cidxs.insert(rc);
+                                            }
+                                        }
+                                    }
+                                    if let Some(fd) = module.func(func)
+                                        && let Some(pos) = fd.params.iter().position(|&p| p == pv)
+                                    {
+                                        let binding = param_binding(module, func);
+                                        let caller_iter = callgraph
+                                            .callers_of(func)
+                                            .iter()
+                                            .copied()
+                                            .chain(
+                                                harvest
+                                                    .direct_func_calls
+                                                    .get(&func)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .copied(),
+                                            )
+                                            .chain(
+                                                closed_callers_of
+                                                    .get(&func)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .copied(),
+                                            );
+                                        for ciid in caller_iter {
+                                            let Some(cf) = links.inst_func(module, ciid) else {
+                                                continue;
+                                            };
+                                            let Some(Op::Call {
+                                                this, args, kind, ..
+                                            }) = module.inst(ciid).map(|i| &i.op)
+                                            else {
+                                                continue;
+                                            };
+                                            match binding {
+                                                ParamBinding::Precise {
+                                                    this_slot,
+                                                    formal_base,
+                                                } => {
+                                                    if Some(pos) == this_slot {
+                                                        if let Some(t) = *this {
+                                                            workstack.push((cf, t, demand));
+                                                        }
+                                                    } else if let Some(arg_i) =
+                                                        pos.checked_sub(formal_base)
+                                                    {
+                                                        match kind {
+                                                            CallKind::Direct
+                                                            | CallKind::Dynamic
+                                                            | CallKind::New
+                                                            | CallKind::Super
+                                                            | CallKind::SuperArrow => {
+                                                                if let Some(&av) = args.get(arg_i) {
+                                                                    workstack
+                                                                        .push((cf, av, demand));
+                                                                }
+                                                            }
+                                                            CallKind::Apply
+                                                            | CallKind::NewSpread
+                                                            | CallKind::SuperSpread => {
+                                                                if let Some(&arr_v) = args.first() {
+                                                                    workstack.push((
+                                                                        cf,
+                                                                        arr_v,
+                                                                        EscapeDemand::AllProps {
+                                                                            inst_escapes: true,
+                                                                        },
+                                                                    ));
+                                                                }
+                                                            }
+                                                            CallKind::SuperForwardAllArgs
+                                                            | CallKind::ClassInit => {}
+                                                        }
+                                                    }
+                                                }
+                                                ParamBinding::OverApproxAll => {
+                                                    if let Some(t) = *this {
+                                                        workstack.push((cf, t, demand));
+                                                    }
+                                                    for &av in args {
+                                                        workstack.push((cf, av, demand));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(ValueDef::Inst(def_iid)) => {
+                                    match module.inst(def_iid).map(|i| &i.op) {
+                                        Some(
+                                            Op::Mov { src }
+                                            | Op::AllocClosure { func: src }
+                                            | Op::Await { value: src }
+                                            | Op::AwaitUncaught { value: src, .. },
+                                        ) => {
+                                            workstack.push((func, *src, demand));
+                                        }
+                                        Some(Op::ResumeGenerator { .. }) => {
+                                            if !coroutines.is_pairing_incomplete(def_iid) {
+                                                for &av in coroutines.awaited_values(def_iid) {
+                                                    workstack.push((func, av, demand));
+                                                }
+                                            }
+                                        }
+                                        Some(Op::Phi { entries }) => {
+                                            for entry in entries {
+                                                if !edge_is_pruned_exceptional(module, &entry.edge)
+                                                {
+                                                    workstack.push((func, entry.value, demand));
+                                                }
+                                            }
+                                        }
+                                        Some(Op::LoadProp { object, name })
+                                        | Some(Op::LoadSuper {
+                                            this_value: object,
+                                            key: SuperKey::Name(name),
+                                            ..
+                                        }) => {
+                                            let prop_demand = EscapeDemand::NamedProp {
+                                                prop: *name,
+                                                inst_escapes: demand.inst_escapes(),
+                                            };
+                                            workstack.push((func, *object, prop_demand));
+                                            if let Some(ai) = plain_alloc_inst_id(module, *object) {
+                                                push_plain_container_entries(
+                                                    &mut workstack,
+                                                    ai,
+                                                    prop_demand,
+                                                );
+                                            }
+                                        }
+                                        Some(Op::LoadSuper {
+                                            this_value: object,
+                                            key: SuperKey::Dynamic(_),
+                                            ..
+                                        }) => {
+                                            workstack.push((
+                                                func,
+                                                *object,
+                                                EscapeDemand::AllProps { inst_escapes: true },
+                                            ));
+                                        }
+                                        Some(Op::LoadPropDyn { object, key }) => {
+                                            let resolved = const_id_of(module, *key)
+                                                .map_or(ConstPropKey::Opaque, |cid| {
+                                                    resolve_const_prop_key(module, cid)
+                                                });
+                                            match resolved {
+                                                ConstPropKey::Sym(sym) => {
+                                                    let prop_demand = EscapeDemand::NamedProp {
+                                                        prop: sym,
+                                                        inst_escapes: demand.inst_escapes(),
+                                                    };
+                                                    workstack.push((func, *object, prop_demand));
+                                                    if let Some(ai) =
+                                                        plain_alloc_inst_id(module, *object)
+                                                    {
+                                                        push_plain_container_entries(
+                                                            &mut workstack,
+                                                            ai,
+                                                            prop_demand,
+                                                        );
+                                                    }
+                                                }
+                                                ConstPropKey::UninternedScalar
+                                                | ConstPropKey::Opaque => {
+                                                    workstack.push((
+                                                        func,
+                                                        *object,
+                                                        EscapeDemand::AllProps {
+                                                            inst_escapes: true,
+                                                        },
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Some(Op::LoadPropIdx { object, .. }) => {
+                                            workstack.push((
+                                                func,
+                                                *object,
+                                                EscapeDemand::AllProps { inst_escapes: true },
+                                            ));
+                                        }
+                                        Some(
+                                            Op::CopyDataProps { src, .. }
+                                            | Op::CreateObjectWithExcludedKeys { obj: src, .. },
+                                        ) => {
+                                            workstack.push((
+                                                func,
+                                                *src,
+                                                EscapeDemand::AllProps { inst_escapes: true },
+                                            ));
+                                            push_plain_container_entries(
+                                                &mut workstack,
+                                                def_iid,
+                                                demand,
+                                            );
+                                        }
+                                        Some(Op::AllocArray { .. } | Op::AllocObject { .. }) => {
+                                            push_plain_container_entries(
+                                                &mut workstack,
+                                                def_iid,
+                                                demand,
+                                            );
+                                            if let Some(info) = harvest.obj_lits.get(&def_iid) {
+                                                match demand {
+                                                    EscapeDemand::NamedProp {
+                                                        prop,
+                                                        inst_escapes,
+                                                    } => {
+                                                        if let Some(st) = info.stores.get(&prop) {
+                                                            for &(sfid, sval) in st {
+                                                                workstack.push((
+                                                                    sfid,
+                                                                    sval,
+                                                                    EscapeDemand::Direct {
+                                                                        inst_escapes,
+                                                                    },
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    EscapeDemand::Direct { inst_escapes }
+                                                    | EscapeDemand::AllProps { inst_escapes } => {
+                                                        for stores in info.stores.values() {
+                                                            for &(sfid, sval) in stores {
+                                                                workstack.push((
+                                                                    sfid,
+                                                                    sval,
+                                                                    EscapeDemand::Direct {
+                                                                        inst_escapes,
+                                                                    },
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(Op::GetLexVar { slot, kind, .. }) => {
+                                            let f_cid =
+                                                links.func_class(func).unwrap_or_else(|| {
+                                                    module
+                                                        .func(func)
+                                                        .map_or(ClassId::new(0), |fd| fd.class_id)
+                                                });
+                                            let eids = static_lex_env.env_ids_at(def_iid);
+                                            if *kind != LexEnvKind::Patch
+                                                && !harvest
+                                                    .unmapped_lex_put_classes
+                                                    .contains(&f_cid)
+                                                && !eids.is_empty()
+                                            {
+                                                for &eid in eids {
+                                                    if let Some(stores) =
+                                                        harvest.lex_stores.get(&(eid, *slot))
+                                                    {
+                                                        for &(sfid, sval) in stores {
+                                                            workstack.push((sfid, sval, demand));
+                                                        }
+                                                    }
+                                                }
+                                            } else if *kind != LexEnvKind::Patch {
+                                                for (&(_, s), stores) in &harvest.lex_stores {
+                                                    if s == *slot {
+                                                        for &(sfid, sval) in stores {
+                                                            let sf_cid = links
+                                                                .func_class(sfid)
+                                                                .unwrap_or_else(|| {
+                                                                    module.func(sfid).map_or(
+                                                                        ClassId::new(0),
+                                                                        |fd| fd.class_id,
+                                                                    )
+                                                                });
+                                                            if sf_cid == f_cid {
+                                                                workstack
+                                                                    .push((sfid, sval, demand));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(Op::LoadModuleVar { index, kind })
+                                            if links.has_multi_record_esm() =>
+                                        {
+                                            let f_cid =
+                                                links.func_class(func).unwrap_or_else(|| {
+                                                    module
+                                                        .func(func)
+                                                        .map_or(ClassId::new(0), |fd| fd.class_id)
+                                                });
+                                            if kind.is_local() {
+                                                let sr = ModuleSlotRef {
+                                                    class_id: f_cid,
+                                                    slot: *index,
+                                                };
+                                                for &(sfid, sval) in links.stored_values(sr) {
+                                                    workstack.push((sfid, sval, demand));
+                                                }
+                                            } else if let Some(t) =
+                                                links.external_load(f_cid, *index)
+                                                && !t.unresolved_external
+                                            {
+                                                for &sr in &t.slots {
+                                                    for &(sfid, sval) in links.stored_values(sr) {
+                                                        workstack.push((sfid, sval, demand));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(Op::Call { args, .. }) => {
+                                            if let Some(raw_arg) =
+                                                reactive.get_raw_object_arg(def_iid)
+                                            {
+                                                workstack.push((func, raw_arg, demand));
+                                            } else if reactive.is_observed_decorator_call(def_iid)
+                                                && let [arg0] = args.as_slice()
+                                            {
+                                                workstack.push((func, *arg0, demand));
+                                            }
+                                            let cal_iter = callgraph
+                                                .callees_of_call_at(def_iid)
+                                                .iter()
+                                                .copied()
+                                                .chain(
+                                                    call_closed_callees
+                                                        .get(&def_iid)
+                                                        .into_iter()
+                                                        .flatten()
+                                                        .copied(),
+                                                );
+                                            for cf in cal_iter {
+                                                if let Some(rets) =
+                                                    harvest.func_sync_returns.get(cf.index())
+                                                {
+                                                    for &rv in rets {
+                                                        workstack.push((cf, rv, demand));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            },
                         }
                     }
                 }
             }
 
-            // Direct `.set(v)` / `.reset(v)` writes (ignoring getter/setter bridge bodies
-            // only when `v` is the setter's own formal parameter AND already accounted for
-            // via `bridged_setter_writes`? No: evaluating `wsite` in setter uses `param_prov`,
-            // EXCEPT bridged setters are called implicitly via `this.prop = v`, not `Op::Call`,
-            // so `param_prov` of setter's `newValue` would be `None`! Skip recognized bridge
-            // setter functions here since `bridged_setter_writes` handles `this.prop = v`!).
+            for &(w_iid, fi) in &harvest.wrapper_this_store_funcs {
+                let owner_sealed =
+                    unique_inst_or_ctor_class(&harvest.ctor_owner, &harvest.method_owner, fi)
+                        .is_some_and(|cidx| {
+                            !self.method_this_open.get(fi).copied().unwrap_or(true)
+                                && !escaped_view_cidxs.contains(&cidx)
+                                && self
+                                    .classes
+                                    .get(cidx as usize)
+                                    .is_some_and(|cls| cls.all_subclasses_sealed)
+                        });
+                if !owner_sealed {
+                    round_unsealed_wrappers.insert(w_iid);
+                }
+            }
+            for (&(rc, _), fset) in &self.inst_field_prov {
+                if escaped_view_cidxs.contains(&rc) {
+                    for item in fset {
+                        if let ClosedProvItem::ReactiveWrapper(w_iid) = *item {
+                            round_unsealed_wrappers.insert(w_iid);
+                        }
+                    }
+                }
+            }
+
+            let mut node_seeds: BTreeMap<ReactiveSyncNode, Option<BTreeSet<ClosedProvItem>>> =
+                BTreeMap::new();
+            let mut adj: BTreeMap<ReactiveSyncNode, BTreeSet<ReactiveSyncNode>> = BTreeMap::new();
+            let has_dyn_provide = reactive.has_dynamic_provide_alias();
+            let mut has_unresolved_twoway_source = false;
+
+            let add_edge =
+                |seeds: &mut BTreeMap<ReactiveSyncNode, Option<BTreeSet<ClosedProvItem>>>,
+                 edges: &mut BTreeMap<ReactiveSyncNode, BTreeSet<ReactiveSyncNode>>,
+                 u: ReactiveSyncNode,
+                 v: ReactiveSyncNode| {
+                    seeds.entry(u).or_insert_with(|| Some(BTreeSet::new()));
+                    seeds.entry(v).or_insert_with(|| Some(BTreeSet::new()));
+                    if u != v {
+                        edges.entry(u).or_default().insert(v);
+                        edges.entry(v).or_default().insert(u);
+                    }
+                };
+            let insert_seed_item =
+                |seeds: &mut BTreeMap<ReactiveSyncNode, Option<BTreeSet<ClosedProvItem>>>,
+                 node: ReactiveSyncNode,
+                 item: ClosedProvItem| {
+                    let entry = seeds.entry(node).or_insert_with(|| Some(BTreeSet::new()));
+                    if let Some(set) = entry {
+                        set.insert(item);
+                        if set.len() > MAX_CLOSED_PROV {
+                            *entry = None;
+                        }
+                    }
+                };
+
+            for &uw in &round_unsealed_wrappers {
+                node_seeds.insert(ReactiveSyncNode::Wrapper(uw), None);
+            }
+
+            for (w_iid, wcall) in reactive.wrapper_calls_iter() {
+                let w_node = ReactiveSyncNode::Wrapper(w_iid);
+                let is_unsealed = round_unsealed_wrappers.contains(&w_iid);
+                if is_unsealed {
+                    node_seeds.insert(w_node, None);
+                }
+                match wcall.kind {
+                    ReactiveWrapperKind::ChannelBacked => {
+                        node_seeds.insert(w_node, None);
+                    }
+                    ReactiveWrapperKind::ObservedLocal
+                    | ReactiveWrapperKind::SynchedOneWay
+                    | ReactiveWrapperKind::SynchedObjectLink => {
+                        if is_unsealed {
+                            continue;
+                        }
+                        node_seeds
+                            .entry(w_node)
+                            .or_insert_with(|| Some(BTreeSet::new()));
+                        if let Some(init_v) = wcall.init_arg
+                            && !is_nullish_const_val(module, init_v)
+                        {
+                            let raw = eval_closed_prov_iter(&ctx, None, wcall.func, init_v);
+                            if let Some(ref raw_set) = raw
+                                && raw_set.is_empty()
+                            {
+                                continue;
+                            }
+                            let unwrapped = unwrap_items(raw, &self.wrapper_prov);
+                            let entry = node_seeds
+                                .entry(w_node)
+                                .or_insert_with(|| Some(BTreeSet::new()));
+                            let _ = merge_closed_prov_set(entry, unwrapped.as_ref());
+                        }
+                    }
+                    ReactiveWrapperKind::SynchedTwoWay => {
+                        if !is_unsealed {
+                            node_seeds
+                                .entry(w_node)
+                                .or_insert_with(|| Some(BTreeSet::new()));
+                        }
+                        match wcall.init_arg {
+                            None => {
+                                node_seeds.insert(w_node, None);
+                                has_unresolved_twoway_source = true;
+                            }
+                            Some(init_v) if !is_nullish_const_val(module, init_v) => {
+                                match eval_closed_prov_iter(&ctx, None, wcall.func, init_v) {
+                                    None => {
+                                        node_seeds.insert(w_node, None);
+                                        has_unresolved_twoway_source = true;
+                                    }
+                                    Some(raw_set) => {
+                                        for it in raw_set {
+                                            match it {
+                                                ClosedProvItem::ReactiveWrapper(src_w) => {
+                                                    let src_node = ReactiveSyncNode::Wrapper(src_w);
+                                                    add_edge(
+                                                        &mut node_seeds,
+                                                        &mut adj,
+                                                        w_node,
+                                                        src_node,
+                                                    );
+                                                    if round_unsealed_wrappers.contains(&src_w)
+                                                        || reactive.wrapper_kind(src_w)
+                                                            == Some(
+                                                                ReactiveWrapperKind::ChannelBacked,
+                                                            )
+                                                        || reactive.wrapper_call(src_w).is_none()
+                                                    {
+                                                        node_seeds.insert(src_node, None);
+                                                    }
+                                                }
+                                                other => {
+                                                    insert_seed_item(
+                                                        &mut node_seeds,
+                                                        w_node,
+                                                        other,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    ReactiveWrapperKind::ContextConsume { alias } => {
+                        let alias_node = ReactiveSyncNode::Alias(alias);
+                        add_edge(&mut node_seeds, &mut adj, w_node, alias_node);
+                        if has_dyn_provide || !reactive.has_provider_for(alias) {
+                            node_seeds.insert(alias_node, None);
+                        }
+                    }
+                }
+            }
+
+            // Direct `.set(v)` / `.reset(v)` writes (skipping recognized bridge setter bodies
+            // only on sealed classes whose setter `this` is closed).
             let bridge_setter_funcs: HashSet<FuncId> = self
                 .classes
                 .iter()
-                .flat_map(|cls| reactive.bridges_of_class(cls.def_inst).iter())
+                .enumerate()
+                .filter(|&(cidx_u, cls)| {
+                    cls.all_subclasses_sealed && !escaped_view_cidxs.contains(&(cidx_u as u32))
+                })
+                .flat_map(|(_, cls)| reactive.bridges_of_class(cls.def_inst).iter())
                 .filter_map(|b| b.setter)
+                .filter(|&setter_fid| {
+                    !self
+                        .method_this_open
+                        .get(setter_fid.index())
+                        .copied()
+                        .unwrap_or(true)
+                })
                 .collect();
 
             for (_call_iid, wsite) in reactive.wrapper_method_calls_iter() {
@@ -1546,10 +2629,6 @@ impl RoundState {
                 if bridge_setter_funcs.contains(&wsite.func) {
                     continue;
                 }
-                let Some(recv_prov) = eval_closed_prov_iter(&ctx, None, wsite.func, wsite.recv)
-                else {
-                    continue;
-                };
                 if is_nullish_const_val(module, val_arg) {
                     continue;
                 }
@@ -1562,12 +2641,23 @@ impl RoundState {
                 {
                     continue;
                 }
-                for r_item in recv_prov {
-                    if let ClosedProvItem::ReactiveWrapper(target_w) = r_item {
-                        let entry = wrapper_acc
-                            .entry(target_w)
-                            .or_insert_with(|| Some(BTreeSet::new()));
-                        let _ = merge_closed_prov_set(entry, val_prov.as_ref());
+                if let Some(recv_prov) = eval_closed_prov_iter(&ctx, None, wsite.func, wsite.recv) {
+                    for r_item in recv_prov {
+                        if let ClosedProvItem::ReactiveWrapper(target_w) = r_item {
+                            let entry = node_seeds
+                                .entry(ReactiveSyncNode::Wrapper(target_w))
+                                .or_insert_with(|| Some(BTreeSet::new()));
+                            let _ = merge_closed_prov_set(entry, val_prov.as_ref());
+                        }
+                    }
+                } else {
+                    for (target_w, _) in reactive.wrapper_calls_iter() {
+                        if !round_unsealed_wrappers.contains(&target_w) {
+                            let entry = node_seeds
+                                .entry(ReactiveSyncNode::Wrapper(target_w))
+                                .or_insert_with(|| Some(BTreeSet::new()));
+                            let _ = merge_closed_prov_set(entry, val_prov.as_ref());
+                        }
                     }
                 }
             }
@@ -1575,11 +2665,16 @@ impl RoundState {
             // Bridged `this.<prop> = val` writes and open-receiver poison on bridged props.
             for (rc, backing_prop, val_prov_raw) in bridged_setter_writes {
                 let unwrapped = unwrap_items(val_prov_raw, &self.wrapper_prov);
+                if let Some(ref us) = unwrapped
+                    && us.is_empty()
+                {
+                    continue;
+                }
                 if let Some(bset) = self.inst_field_prov.get(&(rc, backing_prop)) {
                     for bitem in bset {
                         if let ClosedProvItem::ReactiveWrapper(target_w) = *bitem {
-                            let entry = wrapper_acc
-                                .entry(target_w)
+                            let entry = node_seeds
+                                .entry(ReactiveSyncNode::Wrapper(target_w))
                                 .or_insert_with(|| Some(BTreeSet::new()));
                             let _ = merge_closed_prov_set(entry, unwrapped.as_ref());
                         }
@@ -1598,167 +2693,118 @@ impl RoundState {
                     {
                         for bitem in bset {
                             if let ClosedProvItem::ReactiveWrapper(target_w) = *bitem {
-                                wrapper_acc.insert(target_w, None);
+                                node_seeds.insert(ReactiveSyncNode::Wrapper(target_w), None);
                             }
                         }
                     }
                 }
             }
 
-            // Propagate two-way `@Link` writes back to source wrapper.
-            for (child_w, parent_w) in two_way_links {
-                let child_val = wrapper_acc.get(&child_w).cloned().flatten();
-                let entry = wrapper_acc
-                    .entry(parent_w)
+            // `@Provide` (`addProvidedVar(alias, wrapper_or_val)`) seeds & undirected edges.
+            let mut unresolved_provider_aliases: HashSet<Sym> = HashSet::new();
+            for (&alias, sites) in reactive.all_providers() {
+                let alias_node = ReactiveSyncNode::Alias(alias);
+                node_seeds
+                    .entry(alias_node)
                     .or_insert_with(|| Some(BTreeSet::new()));
-                let _ = merge_closed_prov_set(entry, child_val.as_ref());
-            }
-
-            // Collect `@Consume(alias)` writes (and unsealed `@Consume` wrappers) so
-            // bidirectional `@Provide(alias)` <-> `@Consume(alias)` sync stays sound (`S10.5`).
-            let mut consume_writes_by_alias: BTreeMap<Sym, Option<BTreeSet<ClosedProvItem>>> =
-                BTreeMap::new();
-            for &unsealed_w in &harvest.unsealed_wrappers {
-                if let Some(ReactiveWrapperKind::ContextConsume { alias }) =
-                    reactive.wrapper_kind(unsealed_w)
-                {
-                    consume_writes_by_alias.insert(alias, None);
+                if sites.is_empty() || has_dyn_provide {
+                    node_seeds.insert(alias_node, None);
                 }
-            }
-            for (&w_iid, opt_set) in &wrapper_acc {
-                if let Some(ReactiveWrapperKind::ContextConsume { alias }) =
-                    reactive.wrapper_kind(w_iid)
-                {
-                    match opt_set {
-                        None => {
-                            consume_writes_by_alias.insert(alias, None);
-                        }
-                        Some(s) if !s.is_empty() => {
-                            let entry = consume_writes_by_alias
-                                .entry(alias)
-                                .or_insert_with(|| Some(BTreeSet::new()));
-                            let _ = merge_closed_prov_set(entry, Some(s));
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-
-            let mut next_wrapper_prov = BTreeMap::new();
-            for (w_iid, opt_set) in wrapper_acc {
-                if !harvest.unsealed_wrappers.contains(&w_iid)
-                    && let Some(s) = opt_set
-                    && !s.is_empty()
-                {
-                    next_wrapper_prov.insert(w_iid, s);
-                }
-            }
-            drop(ctx);
-            let prev_wrapper_prov = std::mem::replace(&mut self.wrapper_prov, next_wrapper_prov);
-
-            // Compute `provide_prov` from `addProvidedVar(alias, wrapper_or_val)` + `@Consume` writes,
-            // and propagate merged provider provenance (or open-write poison) back to `@Provide`
-            // and `@Consume` wrappers.
-            let mut provider_wrappers_by_alias: BTreeMap<Sym, Vec<InstId>> = BTreeMap::new();
-            let ctx = self.eval_ctx(
-                module,
-                links,
-                static_lex_env,
-                coroutines,
-                reactive,
-                callgraph,
-                oracle,
-                harness_fid,
-                harvest,
-                call_closed_callees,
-            );
-            let mut next_provide_prov = BTreeMap::new();
-            let mut poisoned_provide_aliases: HashSet<Sym> = HashSet::new();
-            if !reactive.has_dynamic_provide_alias() {
-                for (&alias, sites) in reactive.all_providers() {
-                    if sites.is_empty() {
+                for psite in sites {
+                    if is_nullish_const_val(module, psite.value) {
                         continue;
                     }
-                    let mut acc: Option<BTreeSet<ClosedProvItem>> = Some(BTreeSet::new());
-                    let mut any_non_null = false;
-                    for psite in sites {
-                        if is_nullish_const_val(module, psite.value) {
-                            continue;
+                    match eval_closed_prov_iter(&ctx, None, psite.func, psite.value) {
+                        None => {
+                            node_seeds.insert(alias_node, None);
+                            unresolved_provider_aliases.insert(alias);
                         }
-                        let raw = eval_closed_prov_iter(&ctx, None, psite.func, psite.value);
-                        if let Some(ref raw_set) = raw {
+                        Some(raw_set) => {
                             for it in raw_set {
-                                if let ClosedProvItem::ReactiveWrapper(pw) = *it {
-                                    provider_wrappers_by_alias
-                                        .entry(alias)
-                                        .or_default()
-                                        .push(pw);
+                                match it {
+                                    ClosedProvItem::ReactiveWrapper(pw) => {
+                                        let pw_node = ReactiveSyncNode::Wrapper(pw);
+                                        add_edge(&mut node_seeds, &mut adj, pw_node, alias_node);
+                                        if round_unsealed_wrappers.contains(&pw)
+                                            || reactive.wrapper_kind(pw)
+                                                == Some(ReactiveWrapperKind::ChannelBacked)
+                                            || reactive.wrapper_call(pw).is_none()
+                                        {
+                                            node_seeds.insert(pw_node, None);
+                                        }
+                                    }
+                                    other => {
+                                        insert_seed_item(&mut node_seeds, alias_node, other);
+                                    }
                                 }
                             }
                         }
-                        let unwrapped = unwrap_items(raw, &self.wrapper_prov);
-                        if let Some(ref us) = unwrapped
-                            && us.is_empty()
-                        {
-                            continue;
-                        }
-                        any_non_null = true;
-                        if !merge_closed_prov_set(&mut acc, unwrapped.as_ref()) {
-                            break;
-                        }
-                    }
-                    if let Some(cons_write) = consume_writes_by_alias.get(&alias) {
-                        any_non_null = true;
-                        let _ = merge_closed_prov_set(&mut acc, cons_write.as_ref());
-                    }
-                    match acc {
-                        Some(s) if any_non_null && !s.is_empty() => {
-                            next_provide_prov.insert(alias, s);
-                        }
-                        None => {
-                            poisoned_provide_aliases.insert(alias);
-                        }
-                        _ => {}
                     }
                 }
             }
             drop(ctx);
-            for alias in &poisoned_provide_aliases {
-                if let Some(pws) = provider_wrappers_by_alias.get(alias) {
-                    for &pw in pws {
-                        self.wrapper_prov.remove(&pw);
+
+            // Non-recursive LIFO workstack DFS connected-component join over `ReactiveSyncNode`.
+            let mut next_wrapper_prov = BTreeMap::new();
+            let mut next_provide_prov = BTreeMap::new();
+            if !has_dyn_provide
+                && unresolved_provider_aliases.is_empty()
+                && !has_unresolved_twoway_source
+            {
+                let mut visited: BTreeSet<ReactiveSyncNode> = BTreeSet::new();
+                let mut work: Vec<ReactiveSyncNode> = Vec::new();
+                let mut comp_nodes: Vec<ReactiveSyncNode> = Vec::new();
+                for &start in node_seeds.keys() {
+                    if !visited.insert(start) {
+                        continue;
                     }
-                }
-            }
-            for (&alias, pset) in &next_provide_prov {
-                if let Some(pws) = provider_wrappers_by_alias.get(&alias) {
-                    for &pw in pws {
-                        if !harvest.unsealed_wrappers.contains(&pw) {
-                            let entry = self.wrapper_prov.entry(pw).or_default();
-                            entry.extend(pset.iter().copied());
-                            if entry.len() > MAX_CLOSED_PROV {
-                                self.wrapper_prov.remove(&pw);
+                    comp_nodes.clear();
+                    let mut comp_prov: Option<BTreeSet<ClosedProvItem>> = Some(BTreeSet::new());
+                    work.push(start);
+                    while let Some(cur) = work.pop() {
+                        comp_nodes.push(cur);
+                        match node_seeds.get(&cur) {
+                            Some(Some(s)) if s.is_empty() => {}
+                            Some(Some(s)) => {
+                                let _ = merge_closed_prov_set(&mut comp_prov, Some(s));
+                            }
+                            Some(None) | None => {
+                                comp_prov = None;
+                            }
+                        }
+                        if let Some(neighbors) = adj.get(&cur) {
+                            for &nb in neighbors {
+                                if visited.insert(nb) {
+                                    work.push(nb);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(union_set) = comp_prov
+                        && !union_set.is_empty()
+                    {
+                        for &node in &comp_nodes {
+                            match node {
+                                ReactiveSyncNode::Wrapper(w) => {
+                                    if !round_unsealed_wrappers.contains(&w)
+                                        && reactive.wrapper_kind(w)
+                                            != Some(ReactiveWrapperKind::ChannelBacked)
+                                        && reactive.wrapper_call(w).is_some()
+                                    {
+                                        next_wrapper_prov.insert(w, union_set.clone());
+                                    }
+                                }
+                                ReactiveSyncNode::Alias(a) => {
+                                    next_provide_prov.insert(a, union_set.clone());
+                                }
                             }
                         }
                     }
                 }
             }
-            for (w_iid, wcall) in reactive.wrapper_calls_iter() {
-                if harvest.unsealed_wrappers.contains(&w_iid) {
-                    continue;
-                }
-                if let ReactiveWrapperKind::ContextConsume { alias } = wcall.kind {
-                    if reactive.has_dynamic_provide_alias()
-                        || !reactive.has_provider_for(alias)
-                        || poisoned_provide_aliases.contains(&alias)
-                    {
-                        self.wrapper_prov.remove(&w_iid);
-                    } else if let Some(pset) = next_provide_prov.get(&alias) {
-                        self.wrapper_prov.insert(w_iid, pset.clone());
-                    }
-                }
-            }
-            changed |= self.wrapper_prov != prev_wrapper_prov;
+
+            changed |= next_wrapper_prov != self.wrapper_prov;
+            self.wrapper_prov = next_wrapper_prov;
             changed |= next_provide_prov != self.provide_prov;
             self.provide_prov = next_provide_prov;
         }
@@ -1846,7 +2892,9 @@ impl RoundState {
         );
         let mut next = base_closed_callees.clone();
         for (call_iid, edge) in callgraph.sites() {
-            if edge.resolution_complete {
+            if base_closed_callees.contains_key(&call_iid)
+                || harvest.pta_unmodeled_reopened_calls.contains(&call_iid)
+            {
                 continue;
             }
             let base_cals = callgraph.callees_of_call_at(call_iid);
@@ -2074,20 +3122,11 @@ fn certify_call_site_callees(
             Some(targets.into_iter().collect())
         }
         CallKind::Super | CallKind::SuperForwardAllArgs => {
-            let owner_cidx = ctx
-                .harvest
-                .method_owner
-                .get(caller.index())
-                .copied()
-                .flatten()
-                .map(|(c, _)| c)
-                .or_else(|| {
-                    ctx.harvest
-                        .ctor_owner
-                        .get(caller.index())
-                        .copied()
-                        .flatten()
-                })?;
+            let owner_cidx = unique_inst_or_ctor_class(
+                &ctx.harvest.ctor_owner,
+                &ctx.harvest.method_owner,
+                caller.index(),
+            )?;
             let ClosedSuperRef::Internal(sup) = ctx.classes.get(owner_cidx as usize)?.super_ref
             else {
                 return None;
@@ -2150,13 +3189,24 @@ fn certify_call_site_callees(
                 if !is_internal_body_func(ctx.module, mfid) {
                     return None;
                 }
-                if let Some((owner_cidx, is_static)) = ctx
+                let m_own = ctx
                     .harvest
                     .method_owner
                     .get(mfid.index())
                     .copied()
-                    .flatten()
-                {
+                    .unwrap_or_default();
+                let c_own = ctx
+                    .harvest
+                    .ctor_owner
+                    .get(mfid.index())
+                    .copied()
+                    .unwrap_or_default();
+                if m_own.is_any() || c_own.is_any() {
+                    let (owner_cidx, is_static) = unique_home_owner(
+                        &ctx.harvest.ctor_owner,
+                        &ctx.harvest.method_owner,
+                        mfid.index(),
+                    )?;
                     let t_val = (*this)?;
                     let tp_opt = this_prov_lazy
                         .get_or_insert_with(|| eval_closed_prov_iter(ctx, None, caller, t_val));
@@ -2182,29 +3232,14 @@ fn certify_call_site_callees(
 
 pub(crate) fn scan_has_dyn_global_store(module: &Module) -> bool {
     for fd in &module.functions {
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                if let Op::StorePropDyn { object, key, .. }
-                | Op::StoreOwnPropDyn { object, key, .. } = &inst.op
-                {
-                    let po = peel_movs(module, *object);
-                    let is_glob = matches!(
-                        module.value(po).and_then(|v| match v.def {
-                            ValueDef::Inst(gi) => module.inst(gi).map(|i| &i.op),
-                            _ => None,
-                        }),
-                        Some(Op::LoadGlobalObject)
-                    );
-                    if is_glob && !matches!(classify_dyn_prop_key(module, *key), FieldKey::Named(_))
-                    {
-                        return true;
-                    }
-                }
-            }
+        if fd.blocks.is_empty() {
+            continue;
+        }
+        let carriers = eval::collect_func_global_obj_carriers(module, fd);
+        if !carriers.is_empty()
+            && eval::scan_func_global_obj_carrier_writes(module, fd, &carriers, |_| {})
+        {
+            return true;
         }
     }
     false

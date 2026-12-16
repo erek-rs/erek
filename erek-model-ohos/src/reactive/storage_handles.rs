@@ -81,6 +81,7 @@ pub(super) fn propagate_storage_handles(
     let class_super_site = ctx.class_super_site;
     let val_cls = ctx.val_cls;
     let own_non_bridge_inst_members = ctx.own_non_bridge_inst_members;
+    let opaque_inst_member_classes = ctx.opaque_inst_member_classes;
     let bridges_by_class_prop = ctx.bridges_by_class_prop;
     let carrier_insts = ctx.carrier_insts;
     let resolve_storage_global = |in_func: FuncId, v: ValueId| -> Option<&'static str> {
@@ -520,6 +521,7 @@ pub(super) fn propagate_storage_handles(
                                             class_super_site,
                                             &class_sub_sites,
                                             own_non_bridge_inst_members,
+                                            opaque_inst_member_classes,
                                             bridges_by_class_prop,
                                             accessor_lookup,
                                         ) && fam.iter().all(|&fcs| {
@@ -681,6 +683,7 @@ pub(super) fn propagate_storage_handles(
                         class_super_site,
                         &class_sub_sites,
                         own_non_bridge_inst_members,
+                        opaque_inst_member_classes,
                         bridges_by_class_prop,
                         accessor_lookup,
                     ) {
@@ -730,12 +733,12 @@ pub(super) fn propagate_storage_handles(
                         if let Some(r) = inst.result
                             && !ls_base_seeds.contains(&r)
                         {
-                            let has_ls = entries
-                                .iter()
-                                .any(|(_, inc)| confirmed_ls_vals.contains(inc));
+                            let has_ls =
+                                entries.iter().any(|e| confirmed_ls_vals.contains(&e.value));
                             let all_ok = !entries.is_empty()
-                                && entries.iter().all(|(_, inc)| {
-                                    is_nullish_val(module, *inc) || confirmed_ls_vals.contains(inc)
+                                && entries.iter().all(|e| {
+                                    is_nullish_val(module, e.value)
+                                        || confirmed_ls_vals.contains(&e.value)
                                 });
                             if has_ls && all_ok {
                                 confirmed_ls_vals.insert(r);

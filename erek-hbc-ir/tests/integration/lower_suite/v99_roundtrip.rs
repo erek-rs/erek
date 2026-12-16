@@ -11,11 +11,12 @@ use erek_hbc_ir::lower::{
 };
 use erek_ir::verify::verify_module;
 use erek_ir::{
-    BinOp, Block, BlockId, CallKind, Catch, ClassData, ClassId, ClassRole, CmpOp, Const, DebugData,
-    DefineClassData, Dialect, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole, FunctionData,
-    FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Loc, MemberAttrs, Modifiers, Module,
-    ModuleRecord, ModuleRecordKind, ModuleVarKind, ObjectEntry, Op, OwnStoreKind, PropKey,
-    SuperCheck, SuperKey, SwitchData, TryRegion, Ty, UnOp, Value, ValueDef, ValueId,
+    BinOp, Block, BlockId, CallKind, Capture, Catch, ClassData, ClassId, ClassRole, CmpOp, Const,
+    DebugData, DefineClassData, Dialect, Edge, EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole,
+    FunctionData, FunctionKind, Inst, InstId, LexEnvKind, LitMethodKind, Loc, MemberAttrs,
+    Modifiers, Module, ModuleRecord, ModuleRecordKind, ModuleVarKind, ObjectEntry, Op,
+    OwnStoreKind, PhiInput, PropKey, SuperCheck, SuperKey, SwitchCase, SwitchData, TryRegion, Ty,
+    UnOp, Value, ValueDef, ValueId,
 };
 
 struct IrTestBuilder {
@@ -513,7 +514,7 @@ fn closures_scopes_props_globals_modules_and_super_roundtrip() {
         Op::DefineFunc {
             body: inner_fid,
             env: EnvBase::Current,
-            captures: vec![(cap_sym, forty_two)],
+            captures: vec![Capture::new(cap_sym, forty_two)],
             length: 1,
         },
         6,
@@ -1100,7 +1101,11 @@ fn classes_private_calls_switches_exceptions_and_iteration_roundtrip() {
         b_uint_sw,
         Op::Switch(Box::new(SwitchData {
             discriminant: gparams[1],
-            cases: vec![(c0, b_str_sw), (c1, b_swap_hdr), (c2, b_dead_throws)],
+            cases: vec![
+                SwitchCase::new(c0, b_str_sw),
+                SwitchCase::new(c1, b_swap_hdr),
+                SwitchCase::new(c2, b_dead_throws),
+            ],
             default_dest: b_str_sw,
         })),
         12,
@@ -1114,7 +1119,10 @@ fn classes_private_calls_switches_exceptions_and_iteration_roundtrip() {
         b_str_sw,
         Op::Switch(Box::new(SwitchData {
             discriminant: gparams[1],
-            cases: vec![(sa, b_swap_hdr), (sb_c, b_swap_hdr)],
+            cases: vec![
+                SwitchCase::new(sa, b_swap_hdr),
+                SwitchCase::new(sb_c, b_swap_hdr),
+            ],
             default_dest: b_swap_hdr,
         })),
         13,
@@ -1148,52 +1156,16 @@ fn classes_private_calls_switches_exceptions_and_iteration_roundtrip() {
     };
     b.m.insts[iid_px.index()].op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: b_uint_sw,
-                    kind: EdgeKind::Normal,
-                },
-                inst,
-            ),
-            (
-                Edge {
-                    from: b_str_sw,
-                    kind: EdgeKind::Normal,
-                },
-                inst,
-            ),
-            (
-                Edge {
-                    from: b_swap_hdr,
-                    kind: EdgeKind::Normal,
-                },
-                p_y,
-            ),
+            PhiInput::normal(b_uint_sw, inst),
+            PhiInput::normal(b_str_sw, inst),
+            PhiInput::normal(b_swap_hdr, p_y),
         ],
     };
     b.m.insts[iid_py.index()].op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: b_uint_sw,
-                    kind: EdgeKind::Normal,
-                },
-                sub_cls,
-            ),
-            (
-                Edge {
-                    from: b_str_sw,
-                    kind: EdgeKind::Normal,
-                },
-                sub_cls,
-            ),
-            (
-                Edge {
-                    from: b_swap_hdr,
-                    kind: EdgeKind::Normal,
-                },
-                p_x,
-            ),
+            PhiInput::normal(b_uint_sw, sub_cls),
+            PhiInput::normal(b_str_sw, sub_cls),
+            PhiInput::normal(b_swap_hdr, p_x),
         ],
     };
     let f_cond = b.const_val(b_swap_hdr, Const::Bool(false));
@@ -1252,20 +1224,8 @@ fn classes_private_calls_switches_exceptions_and_iteration_roundtrip() {
         b_catch,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_uint_sw,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    inst,
-                ),
-                (
-                    Edge {
-                        from: b_str_sw,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    exc_val,
-                ),
+                PhiInput::exceptional(b_uint_sw, inst),
+                PhiInput::exceptional(b_str_sw, exc_val),
             ],
         },
         0,
@@ -1664,22 +1624,7 @@ fn small_stack_256kib_500_block_cfg_roundtrip() {
                 cur_val = b.emit_val(
                     b_join,
                     Op::Phi {
-                        entries: vec![
-                            (
-                                Edge {
-                                    from: b_left,
-                                    kind: EdgeKind::Normal,
-                                },
-                                lv,
-                            ),
-                            (
-                                Edge {
-                                    from: b_right,
-                                    kind: EdgeKind::Normal,
-                                },
-                                rv,
-                            ),
-                        ],
+                        entries: vec![PhiInput::normal(b_left, lv), PhiInput::normal(b_right, rv)],
                     },
                     0,
                 );
@@ -1952,7 +1897,7 @@ fn ra4a_m4_m7_m8_low_honest_rejection_and_delegated_yield() {
             bb,
             Op::Switch(Box::new(SwitchData {
                 discriminant: gp[1],
-                cases: vec![(arr_cid, extra_bb)],
+                cases: vec![SwitchCase::new(arr_cid, extra_bb)],
                 default_dest: extra_bb,
             })),
             1,

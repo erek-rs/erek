@@ -680,20 +680,8 @@ fn wave24_scanned_concrete_sites_at_preserves_sites_despite_mega_storage_canary(
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b_left,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    concrete_obj,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_right,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    dyn_info,
-                ),
+                erek_ir::PhiInput::normal(b_left, concrete_obj),
+                erek_ir::PhiInput::normal(b_right, dyn_info),
             ],
         },
     );

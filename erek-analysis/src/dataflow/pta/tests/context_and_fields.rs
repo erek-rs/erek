@@ -413,20 +413,8 @@ fn phi_unions_sites_and_marks_has_phi() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: t,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    a,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: e,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    b,
-                ),
+                erek_ir::PhiInput::normal(t, a),
+                erek_ir::PhiInput::normal(e, b),
             ],
         },
     );

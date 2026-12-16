@@ -877,7 +877,7 @@ fn synthetic_lex_and_private_slots_are_never_subsumed_by_sticky_any_dynamic() {
 
     let c_rm_n = m.consts.push(Const::String(s_read_m));
     let c_rm_r = m.consts.push(Const::method_ref(f_read_priv));
-    let c_aff = m.consts.push(Const::Int32(2));
+    let c_aff = m.consts.push(Const::MethodAffiliate(2));
     let c_cnt1 = m.consts.push(Const::Int32(1));
     let members = m.consts.push_array(vec![c_rm_n, c_rm_r, c_aff, c_cnt1]);
     let (_, v_cls) = push_op(
@@ -1744,7 +1744,7 @@ fn call_sparse_info_reactive_mask_classifies_watch_foreach_storagelink_and_rende
     let c_ow_r = m.consts.push(Const::method_ref(f_watch));
     let c_ir_n = m.consts.push(Const::String(s_initial_render));
     let c_ir_r = m.consts.push(Const::method_ref(f_render));
-    let c_aff = m.consts.push(Const::Int32(2));
+    let c_aff = m.consts.push(Const::MethodAffiliate(2));
     let c_cnt2 = m.consts.push(Const::Int32(2));
     let members = m
         .consts

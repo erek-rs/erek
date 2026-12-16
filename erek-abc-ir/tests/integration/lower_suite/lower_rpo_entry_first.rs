@@ -10,7 +10,7 @@ use crate::lower_suite::common;
 use erek_abc::isa::{Bytecode, Imm};
 use erek_abc_ir::lower::lower_function;
 use erek_abc_ir::lower::regalloc::compute_rpo;
-use erek_ir::{Catch, Edge, EdgeKind, FunctionKind, Module, Op, TryRegion, ValueDef};
+use erek_ir::{Catch, FunctionKind, Module, Op, PhiInput, TryRegion, ValueDef};
 
 use common::{Halt, Machine, V2Builder};
 
@@ -223,12 +223,8 @@ fn reachable_only_diamond_matches_v0_1_byte_shape() {
         builder.emit_void(Op::Branch { dest: join });
 
         builder.set_insert_block(join);
-        let normal = |from: erek_ir::BlockId| Edge {
-            from,
-            kind: EdgeKind::Normal,
-        };
         p = builder.emit_val(Op::Phi {
-            entries: vec![(normal(a), x), (normal(b), y)],
+            entries: vec![PhiInput::normal(a, x), PhiInput::normal(b, y)],
         });
         builder.emit_void(Op::Return { value: Some(p) });
     }

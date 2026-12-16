@@ -222,7 +222,11 @@ mod tests {
         let c3 = m.consts.push(erek_ir::Const::Int32(3));
         let sw_op = Op::Switch(Box::new(erek_ir::SwitchData {
             discriminant: disc,
-            cases: vec![(c1, b1), (c2, b2), (c3, b1)],
+            cases: vec![
+                erek_ir::SwitchCase::new(c1, b1),
+                erek_ir::SwitchCase::new(c2, b2),
+                erek_ir::SwitchCase::new(c3, b1),
+            ],
             default_dest: b_def,
         }));
         emit_void(&mut m, b0, sw_op.clone());

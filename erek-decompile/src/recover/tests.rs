@@ -852,9 +852,27 @@ fn parallel_phi_swap_cycle_and_bridge() {
         kind: EdgeKind::Normal,
     };
     for (pv, entries) in [
-        (v_m, vec![(e0, p_x), (e1, p_z)]),
-        (v_a, vec![(e0, p_x), (e1, mb)]),
-        (v_b, vec![(e0, p_y), (e1, v_a)]),
+        (
+            v_m,
+            vec![
+                erek_ir::PhiInput::new(e0, p_x),
+                erek_ir::PhiInput::new(e1, p_z),
+            ],
+        ),
+        (
+            v_a,
+            vec![
+                erek_ir::PhiInput::new(e0, p_x),
+                erek_ir::PhiInput::new(e1, mb),
+            ],
+        ),
+        (
+            v_b,
+            vec![
+                erek_ir::PhiInput::new(e0, p_y),
+                erek_ir::PhiInput::new(e1, v_a),
+            ],
+        ),
     ] {
         let ValueDef::Inst(iid) = m.value(pv).unwrap().def else {
             panic!("phi inst");

@@ -2297,7 +2297,6 @@ fn multi_record_exported_singleton_scopes_harness_and_upward_observability() {
 #[test]
 fn closed_caller_numeric_dyn_key_and_define_class_static_singleton_precision_and_soundness() {
     use crate::common::{alloc_array, link};
-    use erek_ir::function::{Edge, EdgeKind};
     use erek_ir::module::{ClassData, EsModule};
     use erek_ir::{CmpOp, Sym, UnOp};
 
@@ -2438,12 +2437,11 @@ fn closed_caller_numeric_dyn_key_and_define_class_static_singleton_precision_and
         );
         emit_void(&mut m, b_body, Op::Branch { dest: b_loop });
         link(&mut m, b_body, b_loop);
-        let edge = |from| Edge {
-            from,
-            kind: EdgeKind::Normal,
-        };
         m.insts[phi_iid.index()].op = Op::Phi {
-            entries: vec![(edge(b_entry), upd_params[0]), (edge(b_body), next_i)],
+            entries: vec![
+                erek_ir::PhiInput::normal(b_entry, upd_params[0]),
+                erek_ir::PhiInput::normal(b_body, next_i),
+            ],
         };
         emit_void(
             &mut m,

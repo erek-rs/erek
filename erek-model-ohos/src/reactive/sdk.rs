@@ -45,6 +45,7 @@ pub(super) struct SdkStorageCtx<'a> {
     pub(super) proto_to_cls: &'a HashMap<ValueId, InstId>,
     pub(super) val_cls: &'a HashMap<ValueId, Vec<InstId>>,
     pub(super) own_non_bridge_inst_members: &'a HashSet<(InstId, Sym)>,
+    pub(super) opaque_inst_member_classes: &'a HashSet<InstId>,
     pub(super) bridges_by_class_prop: &'a HashMap<(InstId, Sym), ReactiveAccessorBridge>,
     pub(super) accessor_lookup: &'a AccessorLookup,
     pub(super) observed_decorator_calls: &'a HashSet<InstId>,
@@ -322,11 +323,12 @@ pub(super) fn build_sdk_ident_carriers(
                     {
                         let mut merged: Option<Option<String>> = None;
                         let mut poisoned = false;
-                        for (_, inc) in entries {
-                            if is_nullish_val(module, *inc) {
+                        for entry in entries {
+                            let inc = entry.value;
+                            if is_nullish_val(module, inc) {
                                 continue;
                             }
-                            if let Some(id_s) = val_ident.get(inc) {
+                            if let Some(id_s) = val_ident.get(&inc) {
                                 merge_ident(&mut merged, id_s);
                             } else {
                                 poisoned = true;
@@ -518,6 +520,7 @@ pub(super) fn init_and_index_sdk_super(
     let proto_to_cls = ctx.proto_to_cls;
     let val_cls = ctx.val_cls;
     let own_non_bridge_inst_members = ctx.own_non_bridge_inst_members;
+    let opaque_inst_member_classes = ctx.opaque_inst_member_classes;
     let bridges_by_class_prop = ctx.bridges_by_class_prop;
     let accessor_lookup = ctx.accessor_lookup;
     let mut out = IndexedSdkAndStorage {
@@ -544,7 +547,7 @@ pub(super) fn init_and_index_sdk_super(
 
     // 1. Detect prototypes with dynamic/open mutations so `super.<m>(...)` stays
     //    conservative if an intermediate user prototype was dynamically mutated.
-    let mut open_proto_classes: HashSet<InstId> = HashSet::new();
+    let mut open_proto_classes: HashSet<InstId> = opaque_inst_member_classes.clone();
     for fd in &module.functions {
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -619,44 +622,16 @@ pub(super) fn init_and_index_sdk_super(
         } else {
             non_sdk_func_owners.insert(ctor);
         }
-        if let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
-            module.inst(cls_site).map(|i| &i.op)
-            && let Some(erek_ir::ConstView::ArrayLiteral(items)) = module.consts.get(cls.members)
-        {
-            let tail_count = items.last().and_then(|&tc| match module.consts.get(tc) {
-                Some(erek_ir::ConstView::Int8(v)) if (v as i8) >= 0 => Some(v as usize),
-                Some(erek_ir::ConstView::Int32(v)) if (v as i32) >= 0 => Some(v as usize),
-                Some(erek_ir::ConstView::Number(bits)) => {
-                    let v = f64::from_bits(bits);
-                    (v.is_finite() && v >= 0.0).then_some(v as usize)
-                }
-                _ => None,
-            });
-            let mut idx = 0usize;
-            let mut pair_idx = 0usize;
-            while idx + 1 < items.len() {
-                if let (
-                    Some(erek_ir::ConstView::String(_)),
-                    Some(erek_ir::ConstView::MethodRef { func: mfid, .. }),
-                ) = (
-                    module.consts.get(items[idx]),
-                    module.consts.get(items[idx + 1]),
-                ) {
-                    let is_static = cls.member_attrs.get(pair_idx).map_or_else(
-                        || tail_count.is_some_and(|n| pair_idx >= n),
-                        |a| a.is_static,
-                    );
-                    if !is_static && is_sdk_sub {
-                        push_owner(&mut sdk_inst_func_owners, mfid, cls_site);
+        if let Some(inst) = module.inst(cls_site) {
+            inst.op.for_each_class_method(module, |m| {
+                if m.key_sym.is_some() {
+                    if !m.is_static && is_sdk_sub {
+                        push_owner(&mut sdk_inst_func_owners, m.func, cls_site);
                     } else {
-                        non_sdk_func_owners.insert(mfid);
+                        non_sdk_func_owners.insert(m.func);
                     }
-                    pair_idx += 1;
-                    idx += 2;
-                } else {
-                    idx += 1;
                 }
-            }
+            });
         }
     }
     for fd in &module.functions {
@@ -760,6 +735,7 @@ pub(super) fn init_and_index_sdk_super(
                 prop,
                 class_super_site,
                 own_non_bridge_inst_members,
+                opaque_inst_member_classes,
                 bridges_by_class_prop,
                 accessor_lookup,
             ) {

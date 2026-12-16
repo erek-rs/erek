@@ -1064,8 +1064,8 @@ fn step_inst(
         Op::Phi { entries } => {
             if let Some(res) = inst_result {
                 let mut meet_chain: Option<(Vec<Arc<EnvFrame>>, usize)> = None;
-                for (_, incoming) in entries {
-                    if let Some(ev) = val_envs.get(incoming) {
+                for entry in entries {
+                    if let Some(ev) = val_envs.get(&entry.value) {
                         let (rc, rs) = ev.realized_chain();
                         meet_chain = Some(match meet_chain {
                             None => (rc, rs),

@@ -125,8 +125,8 @@ impl<'m> TaintProblem<'m> {
                                 add_m |= val_mask.get(src).copied().unwrap_or(0);
                             }
                             Op::Phi { entries } => {
-                                for (_, inc) in entries {
-                                    add_m |= val_mask.get(inc).copied().unwrap_or(0);
+                                for entry in entries {
+                                    add_m |= val_mask.get(&entry.value).copied().unwrap_or(0);
                                 }
                             }
                             Op::ResumeGenerator { genobj } => {

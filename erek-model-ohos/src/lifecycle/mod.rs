@@ -14,9 +14,7 @@ use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::function::Inst;
 use erek_ir::module::{ClassData, ClassRole, Dialect, FunctionKind, Modifiers};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_movs};
-use erek_ir::{
-    CallKind, ClassId, ConstId, ConstView, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
-};
+use erek_ir::{CallKind, ClassId, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::ohmurl::OhmUrl;
 
@@ -122,7 +120,7 @@ pub(crate) fn discover_components_with_v2_views(
         let fid = FuncId::new(fi as u32);
         let cid = f.class_id;
 
-        let mut class_defs: Vec<(ValueId, FuncId, Option<ValueId>, ConstId)> = Vec::new();
+        let mut class_defs: Vec<(ValueId, FuncId, Option<ValueId>, InstId)> = Vec::new();
         let mut class_def_vals: HashSet<ValueId> = HashSet::new();
         for &b in &f.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -133,7 +131,7 @@ pub(crate) fn discover_components_with_v2_views(
                     ..
                 }) = module.inst(iid)
                 {
-                    class_defs.push((*res, cls.ctor, cls.heritage, cls.members));
+                    class_defs.push((*res, cls.ctor, cls.heritage, iid));
                     class_def_vals.insert(*res);
                 }
             }
@@ -265,11 +263,13 @@ pub(crate) fn discover_components_with_v2_views(
             .iter()
             .any(|e| record_desc.contains(e.as_str()));
 
-        for (cls_val, ctor, heritage, members) in class_defs {
+        for (cls_val, ctor, heritage, cls_iid) in class_defs {
             if module.func(ctor).is_none() || !seen_ctors.insert(ctor) {
                 continue;
             }
-            let mut methods = collect_member_methods(module, members);
+            let mut methods = module.inst(cls_iid).map_or_else(BTreeMap::new, |inst| {
+                collect_member_methods(module, &inst.op)
+            });
             if let Some(extras) = extra_methods.get(&cls_val) {
                 for (mname, mfid) in extras {
                     if module.func(*mfid).is_none() {
@@ -552,30 +552,20 @@ fn classify_static_view_annotations(module: &Module, cls: &ClassData) -> Option<
     None
 }
 
-fn collect_member_methods(module: &Module, members: ConstId) -> BTreeMap<String, Vec<FuncId>> {
+fn collect_member_methods(module: &Module, op: &Op) -> BTreeMap<String, Vec<FuncId>> {
     let mut map: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
-    let Some(ConstView::ArrayLiteral(items)) = module.consts.get(members) else {
-        return map;
-    };
-    let mut pending_name: Option<String> = None;
-    for &item_cid in items {
-        match module.consts.get(item_cid) {
-            Some(ConstView::String(s)) => {
-                pending_name = Some(sym_str(module, s).to_owned());
+    op.for_each_class_method(module, |m| {
+        let Some(s) = m.key_sym else {
+            return;
+        };
+        let name = sym_str(module, s);
+        if !name.is_empty() {
+            let list = map.entry(name.to_owned()).or_default();
+            if !list.contains(&m.func) {
+                list.push(m.func);
             }
-            Some(ConstView::MethodRef { func: fid, .. }) => {
-                if let Some(name) = pending_name.take()
-                    && !name.is_empty()
-                {
-                    let list = map.entry(name).or_default();
-                    if !list.contains(&fid) {
-                        list.push(fid);
-                    }
-                }
-            }
-            _ => {}
         }
-    }
+    });
     map
 }
 

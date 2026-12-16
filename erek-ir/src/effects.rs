@@ -914,7 +914,7 @@ mod tests {
         assert_eq!(
             Op::Switch(Box::new(crate::op::SwitchData {
                 discriminant: v,
-                cases: vec![(ConstId::new(0), BlockId::new(1))],
+                cases: vec![crate::op::SwitchCase::new(ConstId::new(0), BlockId::new(1))],
                 default_dest: BlockId::new(0),
             }))
             .effects(),

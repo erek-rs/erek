@@ -31,7 +31,9 @@ use erek_ir::regalloc::verify_coloring_with_hooks;
 use erek_ir::regalloc::{
     ColorConfig, ColorError, ColorResult, HandlerStorePlan, allocate_registers_with_hooks,
 };
-use erek_ir::{BlockId, CallKind, ConstView, FuncId, Module, Op, StaticTy, Ty, ValueId};
+use erek_ir::{
+    BlockId, CallKind, ConstView, FuncId, Module, Op, StaticTy, SwitchCase, Ty, ValueId,
+};
 
 use super::fusion::{StaticFusion, resolve_any_call_this_target};
 use super::reg_kind::{RegKind, RegKindMap};
@@ -356,7 +358,7 @@ fn scan_function_needs(
                 Op::Switch(data) => {
                     // Non-zero `I32` or `I64`/`U64`/`F32`/`F64`/`String` switch cases
                     // materialize case constants into a low scratch register for `Jeq*` / `*cmp`.
-                    for &(cid, _) in &data.cases {
+                    for &SwitchCase { value: cid, .. } in &data.cases {
                         if !matches!(
                             module.consts.get(cid),
                             Some(

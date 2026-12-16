@@ -451,8 +451,8 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
                         ValueDef::Inst(iid) => match self.module.inst(iid).map(|i| &i.op) {
                             Some(Op::Mov { src }) => steps.push(ProtoStep::Walk(*src)),
                             Some(Op::Phi { entries }) => {
-                                for (_, incoming) in entries.iter().rev() {
-                                    steps.push(ProtoStep::Walk(*incoming));
+                                for entry in entries.iter().rev() {
+                                    steps.push(ProtoStep::Walk(entry.value));
                                 }
                             }
                             Some(Op::LoadConst(c)) => {
@@ -541,8 +541,8 @@ impl<'o, 'm> PrototypeResolver<'o, 'm> {
             match self.module.inst(iid).map(|i| &i.op) {
                 Some(Op::Mov { src }) => stack.push(*src),
                 Some(Op::Phi { entries }) => {
-                    for (_, incoming) in entries.iter().rev() {
-                        stack.push(*incoming);
+                    for entry in entries.iter().rev() {
+                        stack.push(entry.value);
                     }
                 }
                 Some(Op::TryGetGlobal { name, .. }) => {

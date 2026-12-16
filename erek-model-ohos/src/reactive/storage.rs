@@ -108,6 +108,7 @@ pub(super) fn index_sdk_super_and_storage(
     proto_to_cls: &HashMap<ValueId, InstId>,
     val_cls: &HashMap<ValueId, Vec<InstId>>,
     own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
+    opaque_inst_member_classes: &HashSet<InstId>,
     bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
     accessor_lookup: &AccessorLookup,
     observed_decorator_calls: &HashSet<InstId>,
@@ -130,6 +131,7 @@ pub(super) fn index_sdk_super_and_storage(
         proto_to_cls,
         val_cls,
         own_non_bridge_inst_members,
+        opaque_inst_member_classes,
         bridges_by_class_prop,
         accessor_lookup,
         observed_decorator_calls,
@@ -177,6 +179,7 @@ fn classify_storage_calls(
     let accessor_lookup = ctx.accessor_lookup;
     let observed_decorator_calls = ctx.observed_decorator_calls;
     let own_non_bridge_inst_members = ctx.own_non_bridge_inst_members;
+    let opaque_inst_member_classes = ctx.opaque_inst_member_classes;
     let bridges_by_class_prop = ctx.bridges_by_class_prop;
     let resolve_storage_global = |in_func: FuncId, v: ValueId| -> Option<&'static str> {
         resolve_storage_global_with_carriers(
@@ -383,6 +386,7 @@ fn classify_storage_calls(
                                 class_super_site,
                                 class_sub_sites,
                                 own_non_bridge_inst_members,
+                                opaque_inst_member_classes,
                                 bridges_by_class_prop,
                                 accessor_lookup,
                             )

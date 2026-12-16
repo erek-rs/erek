@@ -20,8 +20,8 @@ use erek_ir::op::{
 use erek_ir::verify::verify_module;
 use erek_ir::{
     Catch, ClassData, ClassId, ClassRole, Const, Dialect, Edge, EdgeKind, FieldData, FieldId,
-    FrameAbi, FuncId, FunctionData, FunctionKind, Modifiers, Module, Op, Signature, SourceLang,
-    StaticTy, SwitchData, TryRegion, Ty,
+    FrameAbi, FuncId, FunctionData, FunctionKind, Modifiers, Module, Op, PhiInput, Signature,
+    SourceLang, StaticTy, SwitchCase, SwitchData, TryRegion, Ty,
 };
 
 fn roundtrip_rewrite_and_verify(base_bytes: &[u8]) -> (erek_abc::File, Module) {
@@ -957,7 +957,7 @@ fn static_loops_swap_phis_across_all_banks_and_switch_multiway() {
     let k7 = fb.module_mut().consts.intern(Const::Int32(7));
     let _ = fb.emit_void(Op::Switch(Box::new(SwitchData {
         discriminant: phi_a,
-        cases: vec![(k0, c0_bb), (k7, c7_bb)],
+        cases: vec![SwitchCase::new(k0, c0_bb), SwitchCase::new(k7, c7_bb)],
         default_dest: d_bb,
     })));
 
@@ -1021,7 +1021,7 @@ fn static_loops_swap_phis_across_all_banks_and_switch_multiway() {
     let back_vals = [next_n, phi_b, phi_a, phi_lb, phi_la, phi_sb, phi_sa];
     for (idx, &back_v) in back_vals.iter().enumerate() {
         if let Op::Phi { entries } = &mut m2.insts[h_insts[idx].index()].op {
-            entries.push((back_edge, back_v));
+            entries.push(PhiInput::new(back_edge, back_v));
         }
     }
 
@@ -1827,10 +1827,16 @@ fn static_try_catch_catchall_and_n21_handler_phis_across_widths() {
         from: prot2,
         kind: EdgeKind::Exceptional,
     };
-    let h_i32 = fb.emit_phi_edges(vec![(e1, i32_a), (e2, r1)], Ty::Static(StaticTy::I32));
-    let h_i64 = fb.emit_phi_edges(vec![(e1, i64_a), (e2, i64_b)], Ty::Static(StaticTy::I64));
+    let h_i32 = fb.emit_phi_edges(
+        vec![PhiInput::new(e1, i32_a), PhiInput::new(e2, r1)],
+        Ty::Static(StaticTy::I32),
+    );
+    let h_i64 = fb.emit_phi_edges(
+        vec![PhiInput::new(e1, i64_a), PhiInput::new(e2, i64_b)],
+        Ty::Static(StaticTy::I64),
+    );
     let h_str = fb.emit_phi_edges(
-        vec![(e1, str_a), (e2, str_b)],
+        vec![PhiInput::new(e1, str_a), PhiInput::new(e2, str_b)],
         Ty::Static(StaticTy::Reference(str_cid)),
     );
     let exc_ok = fb.emit_val(
@@ -2990,7 +2996,7 @@ fn forensic_dyn_bank_and_wide_string_switch_domains_roundtrip() {
     let k_i64_2 = fb.module_mut().consts.intern(Const::Int64(-42));
     let _ = fb.emit_void(Op::Switch(Box::new(SwitchData {
         discriminant: p_i64,
-        cases: vec![(k_i64_1, c_a), (k_i64_2, c_b)],
+        cases: vec![SwitchCase::new(k_i64_1, c_a), SwitchCase::new(k_i64_2, c_b)],
         default_dest: str_sw,
     })));
 
@@ -3008,7 +3014,10 @@ fn forensic_dyn_bank_and_wide_string_switch_domains_roundtrip() {
     let k_null = fb.module_mut().consts.intern(Const::Null);
     let _ = fb.emit_void(Op::Switch(Box::new(SwitchData {
         discriminant: p_str,
-        cases: vec![(k_null, s_null), (k_str, s_hit)],
+        cases: vec![
+            SwitchCase::new(k_null, s_null),
+            SwitchCase::new(k_str, s_hit),
+        ],
         default_dest: s_def,
     })));
 
@@ -3838,7 +3847,10 @@ fn switch_acc_invalidation_unused_cmp_phi_splice_readonly_synth_call_and_any_cal
     let k_null = sb.module_mut().consts.intern(Const::Null);
     let _ = sb.emit_void(Op::Switch(Box::new(SwitchData {
         discriminant: disc,
-        cases: vec![(k_a, hit_a_bb), (k_null, hit_null_bb)],
+        cases: vec![
+            SwitchCase::new(k_a, hit_a_bb),
+            SwitchCase::new(k_null, hit_null_bb),
+        ],
         default_dest: def_bb,
     })));
 
@@ -4187,7 +4199,7 @@ fn switch_acc_invalidation_unused_cmp_phi_splice_readonly_synth_call_and_any_cal
                                 );
                             }
                             Op::Phi { entries } => {
-                                for &(_, sv) in entries {
+                                for &PhiInput { value: sv, .. } in entries {
                                     stack.push(sv);
                                 }
                             }
@@ -4599,7 +4611,10 @@ fn try_range_reconstruction_excludes_pre_store_ldastr_and_non_throwing_isinstanc
         from: prot_other_throw,
         kind: EdgeKind::Exceptional,
     };
-    let phi_log = fb.emit_phi_edges(vec![(e_pre, s_re), (e_other, s_init)], str_ty.clone());
+    let phi_log = fb.emit_phi_edges(
+        vec![PhiInput::new(e_pre, s_re), PhiInput::new(e_other, s_init)],
+        str_ty.clone(),
+    );
     let out = fb.emit_val(
         Op::CallStatic {
             callee: concat_fid,

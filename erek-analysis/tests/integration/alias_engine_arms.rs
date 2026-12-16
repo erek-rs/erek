@@ -66,14 +66,14 @@ fn const_values_are_not_heap_objects() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     a,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: e,
                         kind: EdgeKind::Normal,
@@ -236,14 +236,14 @@ fn call_result_two_callee_hops() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     ca,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: e,
                         kind: EdgeKind::Normal,
@@ -357,14 +357,14 @@ fn phi_self_cycle_is_cut() {
         entry,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: latch,
                         kind: EdgeKind::Normal,
                     },
                     phi_val,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: entry,
                         kind: EdgeKind::Normal,
@@ -460,14 +460,14 @@ fn partially_resolved_edge_marks_unknown() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     ca,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: e,
                         kind: EdgeKind::Normal,

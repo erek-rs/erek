@@ -13,7 +13,7 @@ use erek_abc::{
 use erek_abc_ir::lift::lift_file;
 use erek_ir::module::FunctionKind;
 use erek_ir::op::MemberAttrs;
-use erek_ir::{Edge, EdgeKind, Module, Op, ValueDef};
+use erek_ir::{Edge, EdgeKind, Module, Op, PhiInput, ValueDef};
 
 fn verify_clean(m: &Module) {
     let report = erek_ir::verify_module(m);
@@ -150,17 +150,8 @@ fn loop_backedge_to_offset_zero_synthesizes_pre_entry_and_param_phi() {
     };
     assert_eq!(entries.len(), 2);
     let param0 = f.params[0];
-    assert_eq!(
-        entries[0],
-        (
-            Edge {
-                from: pre_entry,
-                kind: EdgeKind::Normal,
-            },
-            param0
-        )
-    );
-    let latch_val = entries[1].1;
+    assert_eq!(entries[0], PhiInput::normal(pre_entry, param0));
+    let latch_val = entries[1].value;
     assert_ne!(
         latch_val, param0,
         "back-edge carries updated parameter value"
@@ -209,8 +200,8 @@ fn single_block_self_loop_at_offset_zero_preserves_loop_phi() {
         panic!("expected Phi on self-loop header0, got {:?}", first_inst.op);
     };
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].1, f.params[0]);
-    assert_ne!(entries[1].1, f.params[0]);
+    assert_eq!(entries[0].value, f.params[0]);
+    assert_ne!(entries[1].value, f.params[0]);
 }
 
 #[test]

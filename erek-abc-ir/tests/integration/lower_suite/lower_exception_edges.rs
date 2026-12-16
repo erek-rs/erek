@@ -21,8 +21,8 @@ use erek_abc_ir::lift::lift_file;
 use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
 use erek_abc_ir::lower::{fusion, isel, layout, lower_function};
 use erek_ir::{
-    BinOp, BlockId, Catch, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, TryRegion, ValueDef,
-    ValueId, verify_module,
+    BinOp, BlockId, Catch, EdgeKind, FuncId, FunctionKind, Module, Op, PhiInput, TryRegion,
+    ValueDef, ValueId, verify_module,
 };
 
 use common::{Halt, Machine, V2Builder};
@@ -419,14 +419,14 @@ fn lifted_mixed_normal_and_exceptional_handler_phi_preserves_both_paths() {
         panic!("expected accumulator Op::Phi at mixed handler head");
     };
     assert!(
-        entries.iter().any(|&(e, v)| {
+        entries.iter().any(|&PhiInput { edge: e, value: v }| {
             e.kind == EdgeKind::Exceptional
                 && module.values[v.index()].def == ValueDef::ExceptionParam(handler)
         }),
         "expected Exceptional arm carrying ExceptionParam(handler): {entries:?}"
     );
     assert!(
-        entries.iter().any(|&(e, v)| {
+        entries.iter().any(|&PhiInput { edge: e, value: v }| {
             e.kind == EdgeKind::Normal
                 && matches!(
                     module.values[v.index()].def,
@@ -617,12 +617,8 @@ fn handler_phi_produces_no_edge_copies() {
         builder.emit_void(Op::Return { value: None });
 
         builder.set_insert_block(h);
-        let exc_edge = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Exceptional,
-        };
         phi = builder.emit_val(Op::Phi {
-            entries: vec![(exc_edge(a), x41), (exc_edge(b), x43)],
+            entries: vec![PhiInput::exceptional(a, x41), PhiInput::exceptional(b, x43)],
         });
         builder.emit_void(Op::Return { value: Some(phi) });
 
@@ -709,12 +705,8 @@ fn handler_phi_param_incoming_detaches_from_param_home() {
         builder.emit_void(Op::Return { value: None });
 
         builder.set_insert_block(h);
-        let exc_edge = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Exceptional,
-        };
         phi = builder.emit_val(Op::Phi {
-            entries: vec![(exc_edge(a), p0), (exc_edge(b), vb)],
+            entries: vec![PhiInput::exceptional(a, p0), PhiInput::exceptional(b, vb)],
         });
         builder.emit_void(Op::Return { value: Some(phi) });
 
@@ -881,13 +873,7 @@ fn build_condbranch_try_module() -> (Module, FuncId, BlockId, BlockId, ValueId, 
 
         builder.set_insert_block(h);
         phi = builder.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Exceptional,
-                },
-                v,
-            )],
+            entries: vec![PhiInput::exceptional(entry, v)],
         });
         builder.emit_void(Op::Return { value: Some(phi) });
 

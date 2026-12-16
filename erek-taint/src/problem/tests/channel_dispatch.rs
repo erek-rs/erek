@@ -291,7 +291,10 @@ fn d5_singleton_strong_kill_vs_weak_multi_site_survival() {
         &mut m,
         b_join,
         Op::Phi {
-            entries: vec![(e_t, v_a), (e_f, v_b)],
+            entries: vec![
+                erek_ir::PhiInput::new(e_t, v_a),
+                erek_ir::PhiInput::new(e_f, v_b),
+            ],
         },
         true,
     );

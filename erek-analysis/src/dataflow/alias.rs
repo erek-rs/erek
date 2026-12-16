@@ -740,7 +740,8 @@ impl<'m> Rung1AliasOracle<'m> {
                         has_phi: true,
                         ..QueryAnswer::default()
                     };
-                    let mut pending: VecDeque<ValueId> = entries.iter().map(|(_, v)| *v).collect();
+                    let mut pending: VecDeque<ValueId> =
+                        entries.iter().map(|entry| entry.value).collect();
                     match pending.pop_front() {
                         Some(v) => {
                             stack.push(QueryTask::Phi {

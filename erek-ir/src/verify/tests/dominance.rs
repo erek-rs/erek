@@ -136,22 +136,7 @@ fn phi_with_param_entries_passes() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    p0, // entry-defined: exempt
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    p0,
-                ),
-            ],
+            entries: vec![PhiInput::normal(b1, p0), PhiInput::normal(b2, p0)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -191,22 +176,7 @@ fn phi_use_not_dominated_is_error() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: b1,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: b2,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-            ],
+            entries: vec![PhiInput::normal(b1, v1), PhiInput::normal(b2, v1)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -302,22 +272,7 @@ fn entry_defined_use_in_handler_is_exempt() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    v,
-                ),
-                (
-                    Edge {
-                        from: h,
-                        kind: EdgeKind::Normal,
-                    },
-                    w,
-                ),
-            ],
+            entries: vec![PhiInput::normal(t, v), PhiInput::normal(h, w)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -481,13 +436,7 @@ fn exception_param_phi_out_of_scope_is_error() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: n2,
-                    kind: EdgeKind::Normal,
-                },
-                exc,
-            )],
+            entries: vec![PhiInput::normal(n2, exc)],
         },
     );
     emit_void(&mut m, join, Op::Return { value: Some(phi) });
@@ -557,20 +506,8 @@ fn mixed_normal_and_exceptional_handler_phi_accepts_dispatch_and_rejects_normal_
         h,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_norm,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_norm,
-                ),
-                (
-                    Edge {
-                        from: b_try,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    exc,
-                ),
+                PhiInput::normal(b_norm, v_norm),
+                PhiInput::exceptional(b_try, exc),
             ],
         },
     );
@@ -593,20 +530,8 @@ fn mixed_normal_and_exceptional_handler_phi_accepts_dispatch_and_rejects_normal_
     let phi_inst = m.block(h).unwrap().insts[0];
     m.inst_mut(phi_inst).unwrap().op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: b_norm,
-                    kind: EdgeKind::Normal,
-                },
-                exc,
-            ),
-            (
-                Edge {
-                    from: b_try,
-                    kind: EdgeKind::Exceptional,
-                },
-                exc,
-            ),
+            PhiInput::normal(b_norm, exc),
+            PhiInput::exceptional(b_try, exc),
         ],
     };
     let bad_norm_report = verify_module(&m);
@@ -626,20 +551,8 @@ fn mixed_normal_and_exceptional_handler_phi_accepts_dispatch_and_rejects_normal_
     // outer handler `h2 != h` (where `h` does not dominate `b_try`) also fails.
     m.inst_mut(phi_inst).unwrap().op = Op::Phi {
         entries: vec![
-            (
-                Edge {
-                    from: b_norm,
-                    kind: EdgeKind::Normal,
-                },
-                v_norm,
-            ),
-            (
-                Edge {
-                    from: b_try,
-                    kind: EdgeKind::Exceptional,
-                },
-                exc,
-            ),
+            PhiInput::normal(b_norm, v_norm),
+            PhiInput::exceptional(b_try, exc),
         ],
     };
     let h2 = add_block(&mut m, f);
@@ -649,13 +562,7 @@ fn mixed_normal_and_exceptional_handler_phi_accepts_dispatch_and_rejects_normal_
         &mut m,
         h2,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: b_try,
-                    kind: EdgeKind::Exceptional,
-                },
-                exc,
-            )],
+            entries: vec![PhiInput::exceptional(b_try, exc)],
         },
     );
     emit_void(
@@ -711,22 +618,7 @@ fn handler_phi_with_distinct_exceptional_values_warns() {
         &mut m,
         h,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: t1,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: t2,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v2,
-                ),
-            ],
+            entries: vec![PhiInput::exceptional(t1, v1), PhiInput::exceptional(t2, v2)],
         },
     );
     emit_void(&mut m, h, Op::Return { value: Some(phi) });
@@ -774,8 +666,6 @@ fn handler_with_out_of_arena_inst_skips_n38_scan() {
 
 #[test]
 fn env_base_value_and_switch_diamond_enforce_ssa_dominance() {
-    use crate::op::SwitchData;
-
     let mut m = mk_module();
     let f = add_func(&mut m);
     let entry = entry_of(&m, f);
@@ -801,7 +691,7 @@ fn env_base_value_and_switch_diamond_enforce_ssa_dominance() {
         entry,
         Op::Switch(Box::new(SwitchData {
             discriminant: disc,
-            cases: vec![(c0, arm0), (c1, arm1)],
+            cases: vec![SwitchCase::new(c0, arm0), SwitchCase::new(c1, arm1)],
             default_dest: arm_def,
         })),
     );

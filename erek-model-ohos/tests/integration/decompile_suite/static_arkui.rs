@@ -1235,14 +1235,14 @@ fn static_arkui_256k_stack_deep_build_cfg_and_rich_annotation_elements() {
                 Ty::Static(StaticTy::I32),
                 Op::Phi {
                     entries: vec![
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: b_t,
                                 kind: EdgeKind::Normal,
                             },
                             vt,
                         ),
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: b_f,
                                 kind: EdgeKind::Normal,

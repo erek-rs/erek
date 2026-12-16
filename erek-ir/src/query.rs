@@ -1,5 +1,6 @@
 //! Cycle-safe (`O(1)` stack and `O(1)` space via Floyd's tortoise-and-hare)
-//! SSA definition-chain query helpers over [`Module`].
+//! SSA definition-chain and canonical constant property-key query helpers over
+//! [`Module`].
 //!
 //! [`CarrierPolicy`] unifies SSA value-carrier peeling across dynamic
 //! ECMAScript and [`crate::Dialect::StaticArkTS`] instructions without heap
@@ -398,6 +399,171 @@ pub fn const_string_sym(module: &Module, val: ValueId) -> Option<Sym> {
 #[must_use]
 pub fn const_str(module: &Module, val: ValueId) -> Option<&str> {
     const_str_with_policy(module, val, CarrierPolicy::MOVS)
+}
+
+/// Result of resolving a [`ConstPool`](crate::ConstPool) entry to a canonical
+/// ECMAScript `ToPropertyKey` symbol via [`resolve_const_prop_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstPropKey {
+    /// Property key resolved to an existing interned [`Sym`] in [`Module::sym`].
+    Sym(Sym),
+    /// Deterministic scalar property key whose canonical ECMAScript
+    /// `ToPropertyKey` string is not interned in [`Module::sym`].
+    UninternedScalar,
+    /// Non-scalar, non-key, non-canonical/out-of-range numeric, or missing
+    /// constant whose runtime `ToPropertyKey` string cannot be statically
+    /// proven absent from [`Module::sym`].
+    Opaque,
+}
+
+impl ConstPropKey {
+    /// Extract the resolved [`Sym`] when [`Self::Sym`], or `None` otherwise.
+    #[must_use]
+    #[inline]
+    pub const fn as_sym(self) -> Option<Sym> {
+        match self {
+            Self::Sym(sym) => Some(sym),
+            Self::UninternedScalar | Self::Opaque => None,
+        }
+    }
+}
+
+const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
+#[inline]
+fn lookup_scalar_key(module: &Module, key: &str) -> ConstPropKey {
+    match module.sym.lookup(key) {
+        Some(sym) => ConstPropKey::Sym(sym),
+        None => ConstPropKey::UninternedScalar,
+    }
+}
+
+#[inline]
+fn is_canonical_decimal_bigint(text: &str) -> bool {
+    if text == "0" {
+        return true;
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let mut bytes = digits.bytes();
+    matches!(bytes.next(), Some(b'1'..=b'9')) && bytes.all(|b| b.is_ascii_digit())
+}
+
+fn parse_non_canonical_bigint_i128(text: &str) -> Option<i128> {
+    let trimmed = text.trim();
+    let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    let (digits, radix) =
+        if let Some(d) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (d, 16)
+        } else if let Some(d) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+            (d, 2)
+        } else if let Some(d) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+            (d, 8)
+        } else {
+            (body, 10)
+        };
+    if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+        return None;
+    }
+    let mag = u128::from_str_radix(digits, radix).ok()?;
+    if neg {
+        if mag == 0 {
+            Some(0)
+        } else if mag == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(mag).ok()
+    }
+}
+
+fn resolve_float_prop_key(module: &Module, f: f64) -> ConstPropKey {
+    if f.is_nan() {
+        lookup_scalar_key(module, "NaN")
+    } else if f == f64::INFINITY {
+        lookup_scalar_key(module, "Infinity")
+    } else if f == f64::NEG_INFINITY {
+        lookup_scalar_key(module, "-Infinity")
+    } else if f == 0.0 {
+        lookup_scalar_key(module, "0")
+    } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER_F64 {
+        lookup_scalar_key(module, &(f as i64).to_string())
+    } else {
+        ConstPropKey::Opaque
+    }
+}
+
+/// Read-only canonical ECMAScript `ToPropertyKey` resolution of a [`ConstPool`](crate::ConstPool)
+/// entry against [`Module::sym`] (`0` mutations, never rebuilds a dropped [`SymbolTable`](crate::SymbolTable)
+/// index).
+///
+/// - [`ConstView::String`] resolves directly to [`ConstPropKey::Sym`].
+/// - [`ConstView::Null`] and [`ConstView::LitNull`] probe `"null"`;
+///   [`ConstView::Undefined`] probes `"undefined"`; [`ConstView::Bool`] probes
+///   `"true"` / `"false"`.
+/// - Signed [`ConstView::Int8`] (`as i8`), signed [`ConstView::Int32`] (`as i32`),
+///   [`ConstView::Int64`], and [`ConstView::UInt64`] probe their base-10 decimal
+///   strings, returning [`ConstPropKey::UninternedScalar`] when absent.
+/// - [`ConstView::BigInt`] returns [`ConstPropKey::Sym`] directly with zero
+///   allocation when its symbol text is already canonical base-10 (`"0"` or
+///   optional `"-"` + `'1'..='9'` + ASCII digits), normalizes non-canonical
+///   decimal / `0x` / `0b` / `0o` integer strings within `i128` via
+///   [`SymbolTable::lookup`](crate::SymbolTable::lookup), and returns
+///   [`ConstPropKey::Opaque`] otherwise.
+/// - [`ConstView::Float32`] and [`ConstView::Number`] resolve `NaN`,
+///   `±Infinity`, `±0.0` (`"0"`), and exact integers within
+///   `[-9_007_199_254_740_991, 9_007_199_254_740_991]` (`Number.MAX_SAFE_INTEGER`),
+///   returning [`ConstPropKey::Opaque`] on fractional or larger magnitudes.
+/// - All non-scalar/tag/composite [`ConstView`] variants and out-of-bounds
+///   [`ConstId`]s return [`ConstPropKey::Opaque`].
+#[must_use]
+pub fn resolve_const_prop_key(module: &Module, cid: ConstId) -> ConstPropKey {
+    match module.consts.get(cid) {
+        Some(ConstView::String(s)) => ConstPropKey::Sym(s),
+        Some(ConstView::Null | ConstView::LitNull(_)) => lookup_scalar_key(module, "null"),
+        Some(ConstView::Undefined) => lookup_scalar_key(module, "undefined"),
+        Some(ConstView::Bool(b)) => lookup_scalar_key(module, if b { "true" } else { "false" }),
+        Some(ConstView::Int8(v)) => lookup_scalar_key(module, &(v as i8).to_string()),
+        Some(ConstView::Int32(v)) => lookup_scalar_key(module, &(v as i32).to_string()),
+        Some(ConstView::Int64(v)) => lookup_scalar_key(module, &v.to_string()),
+        Some(ConstView::UInt64(v)) => lookup_scalar_key(module, &v.to_string()),
+        Some(ConstView::BigInt(s)) => {
+            let Some(text) = module.sym.as_str(s) else {
+                return ConstPropKey::Opaque;
+            };
+            if is_canonical_decimal_bigint(text) {
+                ConstPropKey::Sym(s)
+            } else if let Some(n) = parse_non_canonical_bigint_i128(text) {
+                lookup_scalar_key(module, &n.to_string())
+            } else {
+                ConstPropKey::Opaque
+            }
+        }
+        Some(ConstView::Float32(bits)) => {
+            resolve_float_prop_key(module, f64::from(f32::from_bits(bits)))
+        }
+        Some(ConstView::Number(bits)) => resolve_float_prop_key(module, f64::from_bits(bits)),
+        Some(
+            ConstView::Hole
+            | ConstView::Accessor(_)
+            | ConstView::MethodAffiliate(_)
+            | ConstView::BuiltinTypeIndex(_)
+            | ConstView::EtsImplements(_)
+            | ConstView::ArrayLiteral(_)
+            | ConstView::TypedArrayLiteral { .. }
+            | ConstView::ObjectLiteral(_)
+            | ConstView::LiteralBufferRef(_)
+            | ConstView::MethodRef { .. },
+        )
+        | None => ConstPropKey::Opaque,
+    }
 }
 
 #[cfg(test)]
@@ -941,5 +1107,230 @@ mod tests {
             assert_eq!(peel_closure_func(&module, start), None);
         }
         assert_eq!(peel_static_carriers(&module, v0), v2);
+    }
+
+    #[test]
+    fn resolve_const_prop_key_covers_scalars_null_tags_bigints_floats_opaque_and_drop_index() {
+        use crate::consts::{ObjectEntry, TypedArrayTag};
+        use crate::id::FuncId;
+
+        // 1. Uninterned scalar keys must report `UninternedScalar` (never mutating `module.sym`!).
+        let mut m_uninterned = Module::new();
+        let c_null_u = m_uninterned.consts.intern(Const::Null);
+        let c_lit_null_u = m_uninterned.consts.intern(Const::LitNull(0));
+        let c_undef_u = m_uninterned.consts.intern(Const::Undefined);
+        let c_true_u = m_uninterned.consts.intern(Const::Bool(true));
+        let c_false_u = m_uninterned.consts.intern(Const::Bool(false));
+        let c_i8_neg_u = m_uninterned.consts.intern(Const::Int8(0xFF));
+        let c_i32_neg_u = m_uninterned.consts.intern(Const::Int32(u32::MAX));
+        let c_nan_u = m_uninterned.consts.intern(Const::number(f64::NAN));
+        let s_hex_big_u = m_uninterned.sym.intern("0x10");
+        let c_hex_big_u = m_uninterned.consts.intern(Const::BigInt(s_hex_big_u));
+
+        for cid in [
+            c_null_u,
+            c_lit_null_u,
+            c_undef_u,
+            c_true_u,
+            c_false_u,
+            c_i8_neg_u,
+            c_i32_neg_u,
+            c_nan_u,
+            c_hex_big_u,
+        ] {
+            let res = resolve_const_prop_key(&m_uninterned, cid);
+            assert_eq!(res, ConstPropKey::UninternedScalar, "cid={cid:?}");
+            assert_eq!(res.as_sym(), None);
+        }
+        assert_eq!(
+            m_uninterned.sym.len(),
+            1,
+            "resolve_const_prop_key must never intern new symbols"
+        );
+
+        // 2. Comprehensive interned-symbol & opaque matrix, verified both BEFORE and AFTER `drop_index()`.
+        let mut m = Module::new();
+        let sym_hello = m.sym.intern("hello");
+        let sym_null = m.sym.intern("null");
+        let sym_undef = m.sym.intern("undefined");
+        let sym_true = m.sym.intern("true");
+        let sym_false = m.sym.intern("false");
+        let sym_neg1 = m.sym.intern("-1");
+        let sym_127 = m.sym.intern("127");
+        let sym_i64_min = m.sym.intern(&i64::MIN.to_string());
+        let sym_u64_max = m.sym.intern(&u64::MAX.to_string());
+        let sym_zero = m.sym.intern("0");
+        let sym_16 = m.sym.intern("16");
+        let sym_neg16 = m.sym.intern("-16");
+        let sym_123 = m.sym.intern("123");
+        let sym_huge_dec = m
+            .sym
+            .intern("-999999999999999999999999999999999999999999999999");
+        let sym_nan = m.sym.intern("NaN");
+        let sym_inf = m.sym.intern("Infinity");
+        let sym_neg_inf = m.sym.intern("-Infinity");
+        let sym_max_safe = m.sym.intern("9007199254740991");
+        let sym_neg_max_safe = m.sym.intern("-9007199254740991");
+        let sym_f32_42 = m.sym.intern("42");
+
+        // Non-canonical & invalid BigInt source texts:
+        let raw_big_hex = m.sym.intern("0x10");
+        let raw_big_neg_hex = m.sym.intern(" -0X10 ");
+        let raw_big_bin = m.sym.intern("0b10000");
+        let raw_big_oct = m.sym.intern("0o20");
+        let raw_big_neg_zero = m.sym.intern("-0");
+        let raw_big_padded = m.sym.intern("+00123");
+        let raw_big_invalid = m.sym.intern("not_a_bigint");
+        let raw_big_overflow_hex = m.sym.intern("0xffffffffffffffffffffffffffffffff");
+        let raw_big_lossy = m.sym.intern_lossy_raw("123", &[0xED, 0xA0, 0x80]);
+        let sym_ets_impl = m.sym.intern("Lpkg/IFoo;");
+
+        let c_str = m.consts.intern(Const::String(sym_hello));
+        let c_null = m.consts.intern(Const::Null);
+        let c_lit_null_0 = m.consts.intern(Const::LitNull(0));
+        let c_lit_null_1 = m.consts.intern(Const::LitNull(1));
+        let c_undef = m.consts.intern(Const::Undefined);
+        let c_true = m.consts.intern(Const::Bool(true));
+        let c_false = m.consts.intern(Const::Bool(false));
+        let c_i8_neg = m.consts.intern(Const::Int8(0xFF));
+        let c_i8_pos = m.consts.intern(Const::Int8(127));
+        let c_i32_neg = m.consts.intern(Const::Int32(u32::MAX));
+        let c_i64_min = m.consts.intern(Const::Int64(i64::MIN));
+        let c_u64_max = m.consts.intern(Const::UInt64(u64::MAX));
+        let c_uninterned_int = m.consts.intern(Const::Int32(77_777));
+
+        let c_big_canon = m.consts.intern(Const::BigInt(sym_123));
+        let c_big_zero = m.consts.intern(Const::BigInt(sym_zero));
+        let c_big_huge = m.consts.intern(Const::BigInt(sym_huge_dec));
+        let c_big_hex = m.consts.intern(Const::BigInt(raw_big_hex));
+        let c_big_neg_hex = m.consts.intern(Const::BigInt(raw_big_neg_hex));
+        let c_big_bin = m.consts.intern(Const::BigInt(raw_big_bin));
+        let c_big_oct = m.consts.intern(Const::BigInt(raw_big_oct));
+        let c_big_neg_zero = m.consts.intern(Const::BigInt(raw_big_neg_zero));
+        let c_big_padded = m.consts.intern(Const::BigInt(raw_big_padded));
+        let c_big_invalid = m.consts.intern(Const::BigInt(raw_big_invalid));
+        let c_big_overflow_hex = m.consts.intern(Const::BigInt(raw_big_overflow_hex));
+        let c_big_lossy = m.consts.intern(Const::BigInt(raw_big_lossy));
+        let c_big_oob_sym = m.consts.intern(Const::BigInt(Sym::new(99_999)));
+
+        let c_num_nan = m.consts.intern(Const::number(f64::NAN));
+        let c_num_inf = m.consts.intern(Const::number(f64::INFINITY));
+        let c_num_neg_inf = m.consts.intern(Const::number(f64::NEG_INFINITY));
+        let c_num_neg_zero = m.consts.intern(Const::number(-0.0));
+        let c_num_pos_zero = m.consts.intern(Const::number(0.0));
+        let c_num_max_safe = m.consts.intern(Const::number(9_007_199_254_740_991.0));
+        let c_num_neg_max_safe = m.consts.intern(Const::number(-9_007_199_254_740_991.0));
+        let c_num_frac = m.consts.intern(Const::number(1.5));
+        let c_num_unsafe = m.consts.intern(Const::number(9_007_199_254_740_992.0));
+        let c_num_1e22 = m.consts.intern(Const::number(1e22));
+
+        let c_f32_nan = m.consts.intern(Const::float32(f32::NAN));
+        let c_f32_inf = m.consts.intern(Const::float32(f32::INFINITY));
+        let c_f32_neg_inf = m.consts.intern(Const::float32(f32::NEG_INFINITY));
+        let c_f32_neg_zero = m.consts.intern(Const::float32(-0.0));
+        let c_f32_42 = m.consts.intern(Const::float32(42.0));
+        let c_f32_frac = m.consts.intern(Const::float32(1.5));
+        let c_f32_huge = m.consts.intern(Const::float32(1e22));
+
+        let c_hole = m.consts.intern(Const::Hole);
+        let c_acc = m.consts.intern(Const::Accessor(0));
+        let c_aff = m.consts.intern(Const::MethodAffiliate(1));
+        let c_bti = m.consts.intern(Const::BuiltinTypeIndex(2));
+        let c_ets = m.consts.intern(Const::EtsImplements(sym_ets_impl));
+        let c_arr = m.consts.push_array([c_str]);
+        let c_tarr = m.consts.push(Const::TypedArrayLiteral {
+            tag: TypedArrayTag::I32,
+            items: vec![c_i8_pos],
+        });
+        let c_obj = m.consts.push_object([ObjectEntry::new(c_str, c_null)]);
+        let c_lref = m.consts.intern(Const::LiteralBufferRef(c_arr));
+        let c_mref = m.consts.intern(Const::method_ref(FuncId::new(0)));
+
+        let check_all = |module: &Module| {
+            let expected_syms = [
+                (c_str, sym_hello),
+                (c_null, sym_null),
+                (c_lit_null_0, sym_null),
+                (c_lit_null_1, sym_null),
+                (c_undef, sym_undef),
+                (c_true, sym_true),
+                (c_false, sym_false),
+                (c_i8_neg, sym_neg1),
+                (c_i8_pos, sym_127),
+                (c_i32_neg, sym_neg1),
+                (c_i64_min, sym_i64_min),
+                (c_u64_max, sym_u64_max),
+                (c_big_canon, sym_123),
+                (c_big_zero, sym_zero),
+                (c_big_huge, sym_huge_dec),
+                (c_big_hex, sym_16),
+                (c_big_neg_hex, sym_neg16),
+                (c_big_bin, sym_16),
+                (c_big_oct, sym_16),
+                (c_big_neg_zero, sym_zero),
+                (c_big_padded, sym_123),
+                (c_num_nan, sym_nan),
+                (c_num_inf, sym_inf),
+                (c_num_neg_inf, sym_neg_inf),
+                (c_num_neg_zero, sym_zero),
+                (c_num_pos_zero, sym_zero),
+                (c_num_max_safe, sym_max_safe),
+                (c_num_neg_max_safe, sym_neg_max_safe),
+                (c_f32_nan, sym_nan),
+                (c_f32_inf, sym_inf),
+                (c_f32_neg_inf, sym_neg_inf),
+                (c_f32_neg_zero, sym_zero),
+                (c_f32_42, sym_f32_42),
+            ];
+            for (cid, want_sym) in expected_syms {
+                let got = resolve_const_prop_key(module, cid);
+                assert_eq!(got, ConstPropKey::Sym(want_sym), "cid={cid:?}");
+                assert_eq!(got.as_sym(), Some(want_sym));
+            }
+
+            assert_eq!(
+                resolve_const_prop_key(module, c_uninterned_int),
+                ConstPropKey::UninternedScalar
+            );
+
+            let expected_opaque = [
+                c_big_invalid,
+                c_big_overflow_hex,
+                c_big_lossy,
+                c_big_oob_sym,
+                c_num_frac,
+                c_num_unsafe,
+                c_num_1e22,
+                c_f32_frac,
+                c_f32_huge,
+                c_hole,
+                c_acc,
+                c_aff,
+                c_bti,
+                c_ets,
+                c_arr,
+                c_tarr,
+                c_obj,
+                c_lref,
+                c_mref,
+                ConstId::new(99_999),
+            ];
+            for cid in expected_opaque {
+                let got = resolve_const_prop_key(module, cid);
+                assert_eq!(got, ConstPropKey::Opaque, "expected Opaque for cid={cid:?}");
+                assert_eq!(got.as_sym(), None);
+            }
+        };
+
+        assert!(m.sym.has_index());
+        check_all(&m);
+
+        m.sym.drop_index();
+        assert!(!m.sym.has_index());
+        check_all(&m);
+        assert!(
+            !m.sym.has_index(),
+            "resolve_const_prop_key must never rebuild dropped SymbolTable index"
+        );
     }
 }

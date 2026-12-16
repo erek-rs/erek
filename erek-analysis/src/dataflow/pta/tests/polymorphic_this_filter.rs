@@ -628,7 +628,11 @@ fn polymorphic_this_filter_stays_sound_on_unknown_monkey_patch_dyn_store_and_cus
         &mut m,
         eb,
         Op::Phi {
-            entries: vec![(edge, inst_a), (edge, unk), (edge, inst_cust)],
+            entries: vec![
+                erek_ir::PhiInput::new(edge, inst_a),
+                erek_ir::PhiInput::new(edge, unk),
+                erek_ir::PhiInput::new(edge, inst_cust),
+            ],
         },
     );
     let fn_v = emit(

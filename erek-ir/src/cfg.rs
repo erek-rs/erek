@@ -120,7 +120,7 @@ pub fn normal_succs(op: &Op) -> NormalSuccs {
             for target in data
                 .cases
                 .iter()
-                .map(|&(_, b)| b)
+                .map(|case| case.target)
                 .chain(std::iter::once(data.default_dest))
             {
                 if let Some(vec) = &mut spilled {
@@ -1706,7 +1706,7 @@ mod tests {
     fn normal_succs_and_domtree_handle_switch_inline_spill_and_large_dedup() {
         use crate::consts::Const;
         use crate::id::ConstId;
-        use crate::op::SwitchData;
+        use crate::op::{SwitchCase, SwitchData};
 
         let b0 = BlockId::new(0);
         let b1 = BlockId::new(1);
@@ -1724,9 +1724,9 @@ mod tests {
         let sw_two = Op::Switch(Box::new(SwitchData {
             discriminant: v0,
             cases: vec![
-                (ConstId::new(0), b1),
-                (ConstId::new(1), b2),
-                (ConstId::new(2), b1),
+                SwitchCase::new(ConstId::new(0), b1),
+                SwitchCase::new(ConstId::new(1), b2),
+                SwitchCase::new(ConstId::new(2), b1),
             ],
             default_dest: b2,
         }));
@@ -1746,10 +1746,10 @@ mod tests {
         let sw_four = Op::Switch(Box::new(SwitchData {
             discriminant: v0,
             cases: vec![
-                (ConstId::new(0), b3),
-                (ConstId::new(1), b1),
-                (ConstId::new(2), b3),
-                (ConstId::new(3), b2),
+                SwitchCase::new(ConstId::new(0), b3),
+                SwitchCase::new(ConstId::new(1), b1),
+                SwitchCase::new(ConstId::new(2), b3),
+                SwitchCase::new(ConstId::new(3), b2),
             ],
             default_dest: b4,
         }));
@@ -1759,10 +1759,10 @@ mod tests {
         assert_eq!(inst_succs(&sw_four), vec![b3, b1, b2, b4]);
 
         // Large >32-target Switch exercises the HashSet dedup path while preserving N20 encounter order.
-        let large_cases: Vec<(ConstId, BlockId)> = (1..=40u32)
+        let large_cases: Vec<SwitchCase> = (1..=40u32)
             .chain(1..=40u32)
             .enumerate()
-            .map(|(ci, bi)| (ConstId::new(ci as u32), BlockId::new(bi)))
+            .map(|(ci, bi)| SwitchCase::new(ConstId::new(ci as u32), BlockId::new(bi)))
             .collect();
         let sw_large = Op::Switch(Box::new(SwitchData {
             discriminant: v0,
@@ -1813,7 +1813,7 @@ mod tests {
             b0,
             Op::Switch(Box::new(SwitchData {
                 discriminant: disc,
-                cases: vec![(c1, b1), (c2, b2)],
+                cases: vec![SwitchCase::new(c1, b1), SwitchCase::new(c2, b2)],
                 default_dest: b3,
             })),
         );

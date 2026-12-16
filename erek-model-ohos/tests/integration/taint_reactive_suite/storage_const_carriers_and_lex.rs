@@ -537,20 +537,8 @@ fn lex_var_closure_keys_phi_undefined_guard_and_mutated_constants_fallback() {
         b_join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b_then,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    v_pk,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_else,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    v_pu,
-                ),
+                erek_ir::PhiInput::normal(b_then, v_pk),
+                erek_ir::PhiInput::normal(b_else, v_pu),
             ],
         },
         true,

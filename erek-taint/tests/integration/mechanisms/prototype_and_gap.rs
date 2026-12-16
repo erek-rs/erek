@@ -132,20 +132,8 @@ fn prototype_multi_site_phi_merge() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: left,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    a,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: right,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    o,
-                ),
+                erek_ir::PhiInput::normal(left, a),
+                erek_ir::PhiInput::normal(right, o),
             ],
         },
     );
@@ -1046,7 +1034,6 @@ fn gap_nested_callbacks_terminate() {
 /// the Base match).
 #[test]
 fn gap_mini_gap_tag_binds_first_formal_on_direct_call() {
-    use erek_ir::{Edge, EdgeKind};
     let mut m = mk_module();
     let (cb, e, cb_entry) = gap_cb_skeleton(&mut m, "cb");
     {
@@ -1081,20 +1068,8 @@ fn gap_mini_gap_tag_binds_first_formal_on_direct_call() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t,
-                        kind: EdgeKind::Normal,
-                    },
-                    arr,
-                ),
-                (
-                    Edge {
-                        from: els,
-                        kind: EdgeKind::Normal,
-                    },
-                    p,
-                ),
+                erek_ir::PhiInput::normal(t, arr),
+                erek_ir::PhiInput::normal(els, p),
             ],
         },
     );

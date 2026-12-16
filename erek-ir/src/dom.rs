@@ -624,7 +624,7 @@ mod tests {
     };
     use crate::id::{ClassId, InstId, ValueId};
     use crate::module::{ClassData, FunctionKind};
-    use crate::op::SwitchData;
+    use crate::op::{SwitchCase, SwitchData};
     use crate::ty::Ty;
 
     fn mk_module() -> Module {
@@ -875,7 +875,7 @@ mod tests {
             entry,
             Op::Switch(Box::new(SwitchData {
                 discriminant: disc,
-                cases: vec![(k0, c0), (k1, c1)],
+                cases: vec![SwitchCase::new(k0, c0), SwitchCase::new(k1, c1)],
                 default_dest: def,
             })),
         );

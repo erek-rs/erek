@@ -17,7 +17,7 @@ use crate::module::{
     AnnValue, Annotation, ClassData, EsModule, ExportDecl, FieldData, ImportDecl, Module,
     ModuleRecord, ModuleRecordKind, ModuleRequest, Signature,
 };
-use crate::op::{EnvBase, Op, SwitchData};
+use crate::op::{EnvBase, Op, SwitchCase, SwitchData};
 use crate::ty::{StaticTy, Ty};
 
 // ============================================================================
@@ -838,7 +838,7 @@ impl EnvBase {
 }
 
 impl SwitchData {
-    /// Remap `discriminant`, all `(ConstId, BlockId)` `cases`, and `default_dest`.
+    /// Remap `discriminant`, all [`SwitchCase`] `cases`, and `default_dest`.
     pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
         let SwitchData {
             discriminant,
@@ -846,9 +846,9 @@ impl SwitchData {
             default_dest,
         } = self;
         *discriminant = remapper.remap_value(*discriminant);
-        for (cid, bid) in cases {
-            *cid = remapper.remap_const(*cid);
-            *bid = remapper.remap_block(*bid);
+        for SwitchCase { value, target } in cases {
+            *value = remapper.remap_const(*value);
+            *target = remapper.remap_block(*target);
         }
         *default_dest = remapper.remap_block(*default_dest);
     }

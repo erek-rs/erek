@@ -296,7 +296,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         Op::DefineFunc {
             body: f_if_cb,
             env: EnvBase::Current,
-            captures: vec![(s_item_src, v_tainted_branch)],
+            captures: vec![erek_ir::Capture::new(s_item_src, v_tainted_branch)],
             length: 0,
         },
         true,
@@ -387,7 +387,7 @@ fn viewpu_render_closures_foreach_update_param_sync_and_bookkeeping_stay_sealed(
         Op::DefineFunc {
             body: f_obs_cb,
             env: EnvBase::Current,
-            captures: vec![(s_item_src, v_tainted_cap)],
+            captures: vec![erek_ir::Capture::new(s_item_src, v_tainted_cap)],
             length: 2,
         },
         true,

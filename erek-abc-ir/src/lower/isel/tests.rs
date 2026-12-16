@@ -720,7 +720,10 @@ fn switch_lowering_empty_multi_case_and_non_scalar_error() {
             b0,
             erek_ir::Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: p0,
-                cases: vec![(c10, b1), (c_hi, b2)],
+                cases: vec![
+                    erek_ir::SwitchCase::new(c10, b1),
+                    erek_ir::SwitchCase::new(c_hi, b2),
+                ],
                 default_dest: b_def,
             })),
             false,
@@ -779,7 +782,7 @@ fn switch_lowering_empty_multi_case_and_non_scalar_error() {
             b0,
             erek_ir::Op::Switch(Box::new(erek_ir::SwitchData {
                 discriminant: p0,
-                cases: vec![(bad_shape, b1)],
+                cases: vec![erek_ir::SwitchCase::new(bad_shape, b1)],
                 default_dest: b1,
             })),
             false,

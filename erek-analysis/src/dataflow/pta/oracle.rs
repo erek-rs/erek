@@ -909,6 +909,11 @@ impl<'m> Pta<'m> {
                 global_dyn_written,
             ));
             graph = CallGraph::refine_with_closed_dispatch(module, links, &graph, &closed);
+            if closed.has_pta_unmodeled_hazard() {
+                graph.mark_edges_incomplete_where(|iid, _edge| {
+                    closed.should_reopen_pta_prop_call(iid)
+                });
+            }
             Some(closed)
         } else {
             None

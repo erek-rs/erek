@@ -136,9 +136,9 @@ fn check_writer_return_val(
                     saw_leaf = true;
                 }
                 Some(Op::Phi { entries }) if !entries.is_empty() => {
-                    for (_, inc) in entries {
-                        if *inc != pv {
-                            stack.push(*inc);
+                    for entry in entries {
+                        if entry.value != pv {
+                            stack.push(entry.value);
                         }
                     }
                 }
@@ -189,9 +189,9 @@ fn check_reader_return_val(
                     saw_leaf = true;
                 }
                 Some(Op::Phi { entries }) if !entries.is_empty() => {
-                    for (_, inc) in entries {
-                        if *inc != pv {
-                            stack.push(*inc);
+                    for entry in entries {
+                        if entry.value != pv {
+                            stack.push(entry.value);
                         }
                     }
                 }
@@ -253,9 +253,9 @@ impl<'m> TaintProblem<'m> {
                         saw_leaf = true;
                     }
                     Some(Op::Phi { entries }) if !entries.is_empty() => {
-                        for (_, inc) in entries {
-                            if *inc != pv {
-                                stack.push(*inc);
+                        for entry in entries {
+                            if entry.value != pv {
+                                stack.push(entry.value);
                             }
                         }
                     }
@@ -317,8 +317,8 @@ impl<'m> TaintProblem<'m> {
                         stack.push(*object);
                     }
                     Some(Op::Phi { entries }) if !entries.is_empty() => {
-                        for (_, inc) in entries {
-                            stack.push(*inc);
+                        for entry in entries {
+                            stack.push(entry.value);
                         }
                     }
                     Some(Op::TryGetGlobal { name, .. }) => {

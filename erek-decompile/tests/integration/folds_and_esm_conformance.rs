@@ -20,7 +20,7 @@ use erek_ir::module::{
 };
 use erek_ir::op::{BinOp, CallKind, CmpOp, LexEnvKind, ModuleVarKind, Op, OwnStoreKind, UnOp};
 use erek_ir::ty::{DynPrim, Ty};
-use erek_ir::{ClassId, Edge, EdgeKind, FuncId, Modifiers, Module, ValueId};
+use erek_ir::{ClassId, FuncId, Modifiers, Module, PhiInput, ValueId};
 
 fn body_only(m: &Module) -> String {
     let d = decompile_module(m, &EmitOptions::default());
@@ -33,7 +33,7 @@ fn body_only(m: &Module) -> String {
     out
 }
 
-fn wire_phi(m: &mut Module, phi_val: ValueId, entries: Vec<(Edge, ValueId)>) {
+fn wire_phi(m: &mut Module, phi_val: ValueId, entries: Vec<PhiInput>) {
     let erek_ir::ValueDef::Inst(iid) = m.value(phi_val).unwrap().def else {
         panic!("expected instruction-defined phi value");
     };
@@ -81,13 +81,7 @@ fn d1_exceptional_phi_hoisted_after_feeding_decl_and_before_first_throw() {
         &mut m,
         h0,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: b0,
-                    kind: EdgeKind::Exceptional,
-                },
-                flag,
-            )],
+            entries: vec![PhiInput::exceptional(b0, flag)],
         },
     );
     emit_void(&mut m, h0, Op::Return { value: Some(xphi) });
@@ -405,20 +399,8 @@ fn d3_do_while_escapes_body_temp_and_bails_when_phi_clobbers_cond_var() {
             &mut m,
             phi_x,
             vec![
-                (
-                    Edge {
-                        from: b_entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    p_x,
-                ),
-                (
-                    Edge {
-                        from: b_latch,
-                        kind: EdgeKind::Normal,
-                    },
-                    next_x,
-                ),
+                PhiInput::normal(b_entry, p_x),
+                PhiInput::normal(b_latch, next_x),
             ],
         );
         link(&mut m, b_entry, b_hdr);

@@ -318,8 +318,8 @@ impl<'m> TaintProblem<'m> {
                             stack.push(*val);
                         }
                         Some(Op::Phi { entries }) => {
-                            for (_, inc) in entries {
-                                stack.push(*inc);
+                            for entry in entries {
+                                stack.push(entry.value);
                             }
                         }
                         _ => {}
@@ -728,7 +728,7 @@ impl<'m> TaintProblem<'m> {
                             }
                         }
                         Op::Phi { entries } => {
-                            if entries.iter().any(|(_, inc)| tracked.contains(inc))
+                            if entries.iter().any(|entry| tracked.contains(&entry.value))
                                 && let Some(r) = inst.result
                             {
                                 changed |= tracked.insert(r);
@@ -1968,7 +1968,7 @@ impl<'m> TaintProblem<'m> {
                 && let Some(v) = tf.local_base()
                 && entries
                     .iter()
-                    .any(|(edge, val)| *val == v && edge.from == from_block)
+                    .any(|entry| entry.value == v && entry.edge.from == from_block)
             {
                 out.emit(Fact::of(tf.rebased(TaintBase::Local(phi_res))));
             }
@@ -1978,7 +1978,7 @@ impl<'m> TaintProblem<'m> {
                         Some(v)
                             if entries
                                 .iter()
-                                .any(|(edge, val)| *val == v && edge.from == from_block) =>
+                                .any(|entry| entry.value == v && entry.edge.from == from_block) =>
                         {
                             Some(Fact::of(tf.rebased(TaintBase::Local(phi_res))))
                         }

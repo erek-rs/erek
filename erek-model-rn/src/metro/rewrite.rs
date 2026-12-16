@@ -122,10 +122,11 @@ pub(super) fn rewrite_factory_requires(
                     Op::Phi { entries } => {
                         if let Some(res) = inst.result {
                             let mut meet: Option<Vec<u32>> = None;
-                            for (_, incoming) in entries {
-                                let pinc = peel_movs(module, *incoming);
-                                if let Some(ch) =
-                                    val_chains.get(incoming).or_else(|| val_chains.get(&pinc))
+                            for entry in entries {
+                                let pinc = peel_movs(module, entry.value);
+                                if let Some(ch) = val_chains
+                                    .get(&entry.value)
+                                    .or_else(|| val_chains.get(&pinc))
                                 {
                                     meet = Some(match meet {
                                         None => ch.clone(),
@@ -327,10 +328,10 @@ pub(super) fn rewrite_factory_requires(
                         {
                             roles.insert(res, ik.into_metro_role());
                         }
-                        for &(cap_sym, cap_val) in captures {
-                            let pcv = peel_movs(module, cap_val);
-                            if let Some(&r) = roles.get(&cap_val).or_else(|| roles.get(&pcv)) {
-                                named_capture_roles.insert((*body, cap_sym), r);
+                        for cap in captures {
+                            let pcv = peel_movs(module, cap.value);
+                            if let Some(&r) = roles.get(&cap.value).or_else(|| roles.get(&pcv)) {
+                                named_capture_roles.insert((*body, cap.name), r);
                             }
                         }
                         let ch = resolve_env_chain(module, *env, &current_chain, &val_chains);

@@ -372,7 +372,7 @@ fn disagreeing_predecessors_force_a_reload_at_the_join() {
 /// ```
 #[test]
 fn dead_phi_result_emits_no_clobbering_copies() {
-    use erek_ir::{Edge, EdgeKind};
+    use erek_ir::PhiInput;
 
     let mut module = Module::new();
     let func = V2Builder::create_function(&mut module, "dead_phi", FunctionKind::Function);
@@ -407,16 +407,12 @@ fn dead_phi_result_emits_no_clobbering_copies() {
         builder.emit_void(Op::Branch { dest: join });
 
         builder.set_insert_block(join);
-        let normal = |from: BlockId| Edge {
-            from,
-            kind: EdgeKind::Normal,
-        };
         phi_dead = builder.emit_val(Op::Phi {
-            entries: vec![(normal(t), x), (normal(f), x)],
+            entries: vec![PhiInput::normal(t, x), PhiInput::normal(f, x)],
         });
         let _ = phi_dead; // never used
         phi_live = builder.emit_val(Op::Phi {
-            entries: vec![(normal(t), obj), (normal(f), y)],
+            entries: vec![PhiInput::normal(t, obj), PhiInput::normal(f, y)],
         });
         builder.emit_void(Op::Return {
             value: Some(phi_live),

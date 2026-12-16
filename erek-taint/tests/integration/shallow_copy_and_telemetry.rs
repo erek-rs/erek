@@ -1274,3 +1274,977 @@ fn locked_screen_boolean_singleton_does_not_escape_while_direct_boolean_coercion
         rep.hits
     );
 }
+
+#[test]
+fn sendable_and_object_literal_classes_with_deep_literal_buffer_refs_flow_end_to_end() {
+    use crate::common::TestHostModel;
+    use erek_ir::consts::ObjectEntry;
+    use erek_ir::module::{
+        ClassData, ClassRole, EsModule, FuncRole, ModuleRecord, ModuleRecordKind,
+    };
+    use erek_ir::op::EnvBase;
+    use erek_ir::{ConstId, Ty};
+    use erek_taint::platform::{JsBridgeRegistrationSpec, PlatformNameRules};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct BridgeRules;
+    const SPECS: &[JsBridgeRegistrationSpec] = &[JsBridgeRegistrationSpec {
+        leaf_name: "bindNativeBridge",
+        canonical_callee: "HostWebView.bindNativeBridge",
+        proxy_obj_arg: 0,
+        method_list_arg: Some(2),
+    }];
+    impl PlatformNameRules for BridgeRules {
+        fn jsbridge_registrars(&self) -> &[JsBridgeRegistrationSpec] {
+            SPECS
+        }
+    }
+
+    let mut m = Module::new();
+    for desc in ["Lsendable_obj_a;", "Lsendable_obj_b;"] {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let dsym = m.sym.intern(desc);
+        let mut cls = ClassData::new(dsym, dsym);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        m.add_module_record(ModuleRecord {
+            name: dsym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+    }
+    let cid_a = ClassId::new(0);
+    let cid_b = ClassId::new(1);
+
+    let wrap_refs = |m: &mut Module, mut cur: ConstId, hops: usize| -> ConstId {
+        for _ in 0..hops {
+            cur = push_const(m, Const::LiteralBufferRef(cur));
+        }
+        cur
+    };
+    let add_method = |m: &mut Module,
+                      cid: ClassId,
+                      name: &str,
+                      kind: FunctionKind,
+                      formals: usize|
+     -> (FuncId, BlockId, ValueId) {
+        let (fid, b, this_v, _) = add_static_fn(m, cid, name, kind, formals);
+        (fid, b, this_v)
+    };
+
+    let sym_box = intern(&mut m, "box");
+    let sym_static_tok = intern(&mut m, "staticEscToken");
+    let sym_decoy_tok = intern(&mut m, "decoyOnlyToken");
+    let sym_tj_tok = intern(&mut m, "tjToken");
+    let sym_state = intern(&mut m, "stateMsg");
+    let sym_backing = intern(&mut m, "__stateMsg");
+    let sym_get = intern(&mut m, "get");
+    let sym_set = intern(&mut m, "set");
+    let sym_publish = intern(&mut m, "publishSecret");
+    let sym_stringify = intern(&mut m, "stringify");
+    let sym_bind_bridge = intern(&mut m, "bindNativeBridge");
+    let sym_create = intern(&mut m, "create");
+
+    // 1. `ExportedSendable`: `DefineSendableClass` wrapped in 40 `LiteralBufferRef` hops +
+    //    trailing sendable field-layout `LiteralBufferRef` + `member_attrs = []` (`nonStaticNum = 0`).
+    //    `static publishSecret()` writes `this.box = { staticEscToken: TAINT }`.
+    let (exp_send_ctor, b_esc_ctor, _) = add_method(
+        &mut m,
+        cid_a,
+        "ExportedSendable",
+        FunctionKind::Constructor,
+        0,
+    );
+    emit_void(&mut m, b_esc_ctor, Op::Return { value: None });
+
+    let (publish_fid, b_pub, pub_this, _) =
+        add_static_fn(&mut m, cid_a, "publishSecret", FunctionKind::Function, 0);
+    {
+        let taint = try_get_global(&mut m, b_pub, "TAINT");
+        let fresh_box = alloc_object(&mut m, b_pub);
+        store_prop(&mut m, b_pub, fresh_box, sym_static_tok, taint);
+        store_prop(&mut m, b_pub, pub_this, sym_box, fresh_box);
+        emit_void(&mut m, b_pub, Op::Return { value: None });
+    }
+
+    // 2. `SendableToJson`: `DefineSendableClass` wrapped in 40 `LiteralBufferRef` hops +
+    //    trailing sendable layout ref + `"toJSON"` method in KEY position.
+    let (stj_ctor, b_stj_c, _) = add_method(
+        &mut m,
+        cid_a,
+        "SendableToJson",
+        FunctionKind::Constructor,
+        0,
+    );
+    emit_void(&mut m, b_stj_c, Op::Return { value: None });
+
+    let (stj_method, b_stj_m, stj_this) =
+        add_method(&mut m, cid_a, "toJSON", FunctionKind::Function, 0);
+    {
+        let v = emit(
+            &mut m,
+            b_stj_m,
+            Op::LoadProp {
+                object: stj_this,
+                name: sym_tj_tok,
+            },
+        );
+        emit_void(&mut m, b_stj_m, Op::Return { value: Some(v) });
+    }
+
+    // 3. `DecoyValueToJson`: `DefineClass` whose `ArrayLiteral` has `"label" -> "toJSON"`
+    //    ONLY in VALUE position; `runDecoyLocal()` calls `JSON.stringify(decoy)` without
+    //    returning `decoy`, so `decoy.decoyOnlyToken = TAINT` must NOT escape globally!
+    let (decoy_ctor, b_dec_c, _) = add_method(
+        &mut m,
+        cid_a,
+        "DecoyValueToJson",
+        FunctionKind::Constructor,
+        0,
+    );
+    emit_void(&mut m, b_dec_c, Op::Return { value: None });
+
+    let (run_decoy_fid, b_rdec, _, _) =
+        add_static_fn(&mut m, cid_a, "runDecoyLocal", FunctionKind::Function, 0);
+    {
+        let s_tj_dec = intern(&mut m, "toJSON");
+        let s_lbl_dec = intern(&mut m, "label");
+        let k_lbl = push_const(&mut m, Const::String(s_lbl_dec));
+        let k_tj_val = push_const(&mut m, Const::String(s_tj_dec));
+        let c_one = push_const(&mut m, Const::Int32(1));
+        let decoy_members = push_const(&mut m, Const::ArrayLiteral(vec![k_lbl, k_tj_val, c_one]));
+        let decoy_cls = emit(
+            &mut m,
+            b_rdec,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: decoy_ctor,
+                heritage: None,
+                members: decoy_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let decoy_inst = emit(
+            &mut m,
+            b_rdec,
+            Op::Call {
+                callee: decoy_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let taint = try_get_global(&mut m, b_rdec, "TAINT");
+        store_prop(&mut m, b_rdec, decoy_inst, sym_decoy_tok, taint);
+        let json_g = try_get_global(&mut m, b_rdec, "JSON");
+        let str_fn = emit(
+            &mut m,
+            b_rdec,
+            Op::LoadProp {
+                object: json_g,
+                name: sym_stringify,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_rdec,
+            Op::Call {
+                callee: str_fn,
+                this: Some(json_g),
+                args: vec![decoy_inst],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_rdec, Op::Return { value: None });
+    }
+
+    // 4. `ObjectLitView extends BaseView`: 24-hop `LiteralBufferRef`-wrapped `ObjectLiteral`
+    //    with reactive getter/setter (`stateMsg` <-> `__stateMsg`), `aboutToAppear`, and
+    //    `initialRender` spawning a nested `Op::DefineFunc` closure reading `this.__stateMsg.get()`.
+    let (view_ctor, b_vc, vc_this) =
+        add_method(&mut m, cid_a, "ObjectLitView", FunctionKind::Constructor, 0);
+    {
+        let cell_cls = try_get_global(&mut m, b_vc, "StateCell");
+        let init_s = load_string(&mut m, b_vc, "");
+        let wrapper = emit(
+            &mut m,
+            b_vc,
+            Op::Call {
+                callee: cell_cls,
+                this: None,
+                args: vec![init_s, vc_this],
+                kind: CallKind::New,
+            },
+        );
+        store_prop(&mut m, b_vc, vc_this, sym_backing, wrapper);
+        emit_void(
+            &mut m,
+            b_vc,
+            Op::Return {
+                value: Some(vc_this),
+            },
+        );
+    }
+    let (view_get, b_vg, vg_this) =
+        add_method(&mut m, cid_a, "get_stateMsg", FunctionKind::Getter, 0);
+    {
+        let w = emit(
+            &mut m,
+            b_vg,
+            Op::LoadProp {
+                object: vg_this,
+                name: sym_backing,
+            },
+        );
+        let gf = emit(
+            &mut m,
+            b_vg,
+            Op::LoadProp {
+                object: w,
+                name: sym_get,
+            },
+        );
+        let rv = emit(
+            &mut m,
+            b_vg,
+            Op::Call {
+                callee: gf,
+                this: Some(w),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_vg, Op::Return { value: Some(rv) });
+    }
+    let (view_set, b_vs, vs_this, vs_args) =
+        add_static_fn(&mut m, cid_a, "set_stateMsg", FunctionKind::Setter, 1);
+    {
+        let w = emit(
+            &mut m,
+            b_vs,
+            Op::LoadProp {
+                object: vs_this,
+                name: sym_backing,
+            },
+        );
+        let sf = emit(
+            &mut m,
+            b_vs,
+            Op::LoadProp {
+                object: w,
+                name: sym_set,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_vs,
+            Op::Call {
+                callee: sf,
+                this: Some(w),
+                args: vec![vs_args[0]],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_vs, Op::Return { value: None });
+    }
+    let (view_appear, b_va, va_this) =
+        add_method(&mut m, cid_a, "aboutToAppear", FunctionKind::Function, 0);
+    {
+        let taint = try_get_global(&mut m, b_va, "TAINT");
+        store_prop(&mut m, b_va, va_this, sym_state, taint);
+        emit_void(&mut m, b_va, Op::Return { value: None });
+    }
+    let reactive_obj_view_sink: InstId;
+    let (render_cb_fid, b_rcb, _, _) = add_static_fn(
+        &mut m,
+        cid_a,
+        "renderNestedClosure",
+        FunctionKind::Function,
+        0,
+    );
+    {
+        let cap_this = emit(
+            &mut m,
+            b_rcb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let w = emit(
+            &mut m,
+            b_rcb,
+            Op::LoadProp {
+                object: cap_this,
+                name: sym_backing,
+            },
+        );
+        let gf = emit(
+            &mut m,
+            b_rcb,
+            Op::LoadProp {
+                object: w,
+                name: sym_get,
+            },
+        );
+        let val = emit(
+            &mut m,
+            b_rcb,
+            Op::Call {
+                callee: gf,
+                this: Some(w),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+        let print_fn = try_get_global(&mut m, b_rcb, "print");
+        reactive_obj_view_sink = emit_inst(
+            &mut m,
+            b_rcb,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![val],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_rcb, Op::Return { value: None });
+    }
+    let (view_render, b_vr, vr_this) =
+        add_method(&mut m, cid_a, "initialRender", FunctionKind::Function, 0);
+    {
+        let _ = emit(
+            &mut m,
+            b_vr,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_vr,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: vr_this,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let cb = emit(
+            &mut m,
+            b_vr,
+            Op::DefineFunc {
+                body: render_cb_fid,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_vr,
+            Op::Call {
+                callee: cb,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_vr, Op::Return { value: None });
+    }
+
+    // 5. `SendableBridge` (40-hop `LiteralBufferRef` `DefineSendableClass` + trailing layout)
+    //    and `ObjectLitBridge` (24-hop `LiteralBufferRef` `ObjectLiteral` `DefineClass`).
+    let (sbridge_ctor, b_sbc, _) = add_method(
+        &mut m,
+        cid_a,
+        "SendableBridge",
+        FunctionKind::Constructor,
+        0,
+    );
+    emit_void(&mut m, b_sbc, Op::Return { value: None });
+
+    let send_bridge_hit_sink: InstId;
+    let (sbridge_hit_fn, b_sbh, _, sbh_args) = add_static_fn(
+        &mut m,
+        cid_a,
+        "onSendablePayload",
+        FunctionKind::Function,
+        1,
+    );
+    {
+        let print_fn = try_get_global(&mut m, b_sbh, "print");
+        send_bridge_hit_sink = emit_inst(
+            &mut m,
+            b_sbh,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![sbh_args[0]],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_sbh, Op::Return { value: None });
+    }
+    let send_bridge_clean_sink: InstId;
+    let (sbridge_clean_fn, b_sbcl, _, sbcl_args) =
+        add_static_fn(&mut m, cid_a, "unlistedSendable", FunctionKind::Function, 1);
+    {
+        let print_fn = try_get_global(&mut m, b_sbcl, "print");
+        send_bridge_clean_sink = emit_inst(
+            &mut m,
+            b_sbcl,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![sbcl_args[0]],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_sbcl, Op::Return { value: None });
+    }
+
+    let (obridge_ctor, b_obc, _) = add_method(
+        &mut m,
+        cid_a,
+        "ObjectLitBridge",
+        FunctionKind::Constructor,
+        0,
+    );
+    emit_void(&mut m, b_obc, Op::Return { value: None });
+
+    let obj_bridge_hit_sink: InstId;
+    let (obridge_hit_fn, b_obh, _, obh_args) =
+        add_static_fn(&mut m, cid_a, "onObjPayload", FunctionKind::Function, 1);
+    {
+        let print_fn = try_get_global(&mut m, b_obh, "print");
+        obj_bridge_hit_sink = emit_inst(
+            &mut m,
+            b_obh,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![obh_args[0]],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_obh, Op::Return { value: None });
+    }
+
+    // 6. Module B (`Lsendable_obj_b;`) probes escaped heap objects via `getUnknown().<prop>`.
+    let (escaped_static_sink, escaped_tojson_sink, decoy_escape_sink);
+    let (probe_b_fid, b_probe, _, _) = add_static_fn(
+        &mut m,
+        cid_b,
+        "probeEscapedObjects",
+        FunctionKind::Function,
+        0,
+    );
+    {
+        let get_unk = try_get_global(&mut m, b_probe, "getUnknown");
+        let unk_obj = emit(
+            &mut m,
+            b_probe,
+            Op::Call {
+                callee: get_unk,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let print_fn = try_get_global(&mut m, b_probe, "print");
+
+        let v_stat = emit(
+            &mut m,
+            b_probe,
+            Op::LoadProp {
+                object: unk_obj,
+                name: sym_static_tok,
+            },
+        );
+        escaped_static_sink = emit_inst(
+            &mut m,
+            b_probe,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![v_stat],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let v_tj = emit(
+            &mut m,
+            b_probe,
+            Op::LoadProp {
+                object: unk_obj,
+                name: sym_tj_tok,
+            },
+        );
+        escaped_tojson_sink = emit_inst(
+            &mut m,
+            b_probe,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![v_tj],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let v_dec = emit(
+            &mut m,
+            b_probe,
+            Op::LoadProp {
+                object: unk_obj,
+                name: sym_decoy_tok,
+            },
+        );
+        decoy_escape_sink = emit_inst(
+            &mut m,
+            b_probe,
+            Op::Call {
+                callee: print_fn,
+                this: None,
+                args: vec![v_dec],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_probe, Op::Return { value: None });
+    }
+
+    // Helper running `new SendableToJson()` + `JSON.stringify(box_tj)` in a non-main function
+    // so upward escape is decided strictly by `to_json_hazard`!
+    let (run_stj_fid, b_rstj, _, _) = add_static_fn(
+        &mut m,
+        cid_a,
+        "runSendableToJsonLocal",
+        FunctionKind::Function,
+        0,
+    );
+    {
+        let layout_arr_stj = push_const(&mut m, Const::ArrayLiteral(Vec::new()));
+        let layout_ref_stj = push_const(&mut m, Const::LiteralBufferRef(layout_arr_stj));
+        let c_aff0_stj = push_const(&mut m, Const::MethodAffiliate(0));
+        let c_one_stj = push_const(&mut m, Const::Int32(1));
+        let sym_to_json = intern(&mut m, "toJSON");
+        let k_tj = push_const(&mut m, Const::String(sym_to_json));
+        let v_stj = push_const(&mut m, Const::method_ref(stj_method));
+        let stj_raw = push_const(
+            &mut m,
+            Const::ArrayLiteral(vec![k_tj, v_stj, c_aff0_stj, c_one_stj, layout_ref_stj]),
+        );
+        let stj_members = wrap_refs(&mut m, stj_raw, 40);
+        let stj_cls = emit(
+            &mut m,
+            b_rstj,
+            Op::DefineSendableClass(Box::new(DefineClassData {
+                ctor: stj_ctor,
+                heritage: None,
+                members: stj_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let stj_inst = emit(
+            &mut m,
+            b_rstj,
+            Op::Call {
+                callee: stj_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let taint = try_get_global(&mut m, b_rstj, "TAINT");
+        store_prop(&mut m, b_rstj, stj_inst, sym_tj_tok, taint);
+        let json_g = try_get_global(&mut m, b_rstj, "JSON");
+        let str_fn = emit(
+            &mut m,
+            b_rstj,
+            Op::LoadProp {
+                object: json_g,
+                name: sym_stringify,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_rstj,
+            Op::Call {
+                callee: str_fn,
+                this: Some(json_g),
+                args: vec![stj_inst],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_rstj, Op::Return { value: None });
+    }
+
+    // 7. Module A `func_main_0`: defines all classes, exports `ExportedSendable` globally,
+    //    invokes `ExportedSendable.publishSecret()`, `runSendableToJsonLocal`, `runDecoyLocal`,
+    //    `BaseView.create(new ObjectLitView())`, and `HostWebView.bindNativeBridge(...)`.
+    let (main_a_fid, b_ma, _, _) =
+        add_static_fn(&mut m, cid_a, "func_main_0", FunctionKind::Function, 0);
+    m.func_mut(main_a_fid).unwrap().role = FuncRole::ModuleInit;
+    m.module_records[0].entry_func = Some(main_a_fid);
+    {
+        let layout_arr = push_const(&mut m, Const::ArrayLiteral(Vec::new()));
+        let layout_ref = push_const(&mut m, Const::LiteralBufferRef(layout_arr));
+        let c_aff0 = push_const(&mut m, Const::MethodAffiliate(0));
+        let c_aff1 = push_const(&mut m, Const::MethodAffiliate(1));
+        let c_zero = push_const(&mut m, Const::Int32(0));
+        let c_two = push_const(&mut m, Const::Int32(2));
+
+        // `ExportedSendable` (40-hop `LiteralBufferRef`, `nonStaticNum = 0`, trailing `layout_ref`).
+        let k_pub = push_const(&mut m, Const::String(sym_publish));
+        let v_pub = push_const(&mut m, Const::method_ref(publish_fid));
+        let exp_raw = push_const(
+            &mut m,
+            Const::ArrayLiteral(vec![k_pub, v_pub, c_aff0, c_zero, layout_ref]),
+        );
+        let exp_members = wrap_refs(&mut m, exp_raw, 40);
+        let exp_cls = emit(
+            &mut m,
+            b_ma,
+            Op::DefineSendableClass(Box::new(DefineClassData {
+                ctor: exp_send_ctor,
+                heritage: None,
+                members: exp_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let s_exp_global = intern(&mut m, "ExportedSendable");
+        emit_void(
+            &mut m,
+            b_ma,
+            Op::StoreGlobal {
+                name: s_exp_global,
+                value: exp_cls,
+            },
+        );
+        let pub_fn = emit(
+            &mut m,
+            b_ma,
+            Op::LoadProp {
+                object: exp_cls,
+                name: sym_publish,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: pub_fn,
+                this: Some(exp_cls),
+                args: Vec::new(),
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let rstj_ref = load_method_const(&mut m, b_ma, run_stj_fid);
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: rstj_ref,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+
+        let rdec_ref = load_method_const(&mut m, b_ma, run_decoy_fid);
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: rdec_ref,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+
+        // `ObjectLitView extends BaseView` (24-hop `LiteralBufferRef` + `ObjectLiteral`).
+        let base_view = try_get_global(&mut m, b_ma, "BaseView");
+        let k_st = push_const(&mut m, Const::String(sym_state));
+        let v_vg = push_const(
+            &mut m,
+            Const::MethodRef {
+                func: view_get,
+                kind: LitMethodKind::Getter,
+            },
+        );
+        let v_vs = push_const(
+            &mut m,
+            Const::MethodRef {
+                func: view_set,
+                kind: LitMethodKind::Setter,
+            },
+        );
+        let s_va = intern(&mut m, "aboutToAppear");
+        let k_va = push_const(&mut m, Const::String(s_va));
+        let v_va = push_const(&mut m, Const::method_ref(view_appear));
+        let s_vr = intern(&mut m, "initialRender");
+        let k_vr = push_const(&mut m, Const::String(s_vr));
+        let v_vr = push_const(&mut m, Const::method_ref(view_render));
+        let view_obj_raw = push_const(
+            &mut m,
+            Const::ObjectLiteral(vec![
+                ObjectEntry {
+                    key: k_st,
+                    value: v_vg,
+                },
+                ObjectEntry {
+                    key: k_st,
+                    value: v_vs,
+                },
+                ObjectEntry {
+                    key: k_va,
+                    value: v_va,
+                },
+                ObjectEntry {
+                    key: k_vr,
+                    value: v_vr,
+                },
+            ]),
+        );
+        let view_members = wrap_refs(&mut m, view_obj_raw, 24);
+        let view_cls = emit(
+            &mut m,
+            b_ma,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: view_ctor,
+                heritage: Some(base_view),
+                members: view_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let view_inst = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: view_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        let create_fn = emit(
+            &mut m,
+            b_ma,
+            Op::LoadProp {
+                object: base_view,
+                name: sym_create,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: create_fn,
+                this: Some(base_view),
+                args: vec![view_inst],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        // `SendableBridge` (40-hop `LiteralBufferRef` + trailing layout) & `ObjectLitBridge` (24-hop `LiteralBufferRef` + `ObjectLiteral`).
+        let s_sb_hit = intern(&mut m, "onSendablePayload");
+        let k_sb_hit = push_const(&mut m, Const::String(s_sb_hit));
+        let v_sb_hit = push_const(&mut m, Const::method_ref(sbridge_hit_fn));
+        let s_sb_cln = intern(&mut m, "unlistedSendable");
+        let k_sb_cln = push_const(&mut m, Const::String(s_sb_cln));
+        let v_sb_cln = push_const(&mut m, Const::method_ref(sbridge_clean_fn));
+        let sb_raw = push_const(
+            &mut m,
+            Const::ArrayLiteral(vec![
+                k_sb_hit, v_sb_hit, c_aff1, k_sb_cln, v_sb_cln, c_aff1, c_two, layout_ref,
+            ]),
+        );
+        let sb_members = wrap_refs(&mut m, sb_raw, 40);
+        let sb_cls = emit(
+            &mut m,
+            b_ma,
+            Op::DefineSendableClass(Box::new(DefineClassData {
+                ctor: sbridge_ctor,
+                heritage: None,
+                members: sb_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let sb_inst = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: sb_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+
+        let s_ob_hit = intern(&mut m, "onObjPayload");
+        let k_ob_hit = push_const(&mut m, Const::String(s_ob_hit));
+        let v_ob_hit = push_const(&mut m, Const::method_ref(obridge_hit_fn));
+        let ob_raw = push_const(
+            &mut m,
+            Const::ObjectLiteral(vec![ObjectEntry {
+                key: k_ob_hit,
+                value: v_ob_hit,
+            }]),
+        );
+        let ob_members = wrap_refs(&mut m, ob_raw, 24);
+        let ob_cls = emit(
+            &mut m,
+            b_ma,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: obridge_ctor,
+                heritage: None,
+                members: ob_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let ob_cls_mov = emit(&mut m, b_ma, Op::Mov { src: ob_cls });
+        let ob_inst = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: ob_cls_mov,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+
+        let host_wv = try_get_global(&mut m, b_ma, "HostWebView");
+        let bind_fn = emit(
+            &mut m,
+            b_ma,
+            Op::LoadProp {
+                object: host_wv,
+                name: sym_bind_bridge,
+            },
+        );
+        let bridge_name = load_string(&mut m, b_ma, "NativeBridge");
+        let sb_list_cid = push_const(&mut m, Const::ArrayLiteral(vec![k_sb_hit]));
+        let sb_list = emit(
+            &mut m,
+            b_ma,
+            Op::AllocArray {
+                shape: Some(sb_list_cid),
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: bind_fn,
+                this: Some(host_wv),
+                args: vec![sb_inst, bridge_name, sb_list],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let ob_list_cid = push_const(&mut m, Const::ArrayLiteral(vec![k_ob_hit]));
+        let ob_list = emit(
+            &mut m,
+            b_ma,
+            Op::AllocArray {
+                shape: Some(ob_list_cid),
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: bind_fn,
+                this: Some(host_wv),
+                args: vec![ob_inst, bridge_name, ob_list],
+                kind: CallKind::Dynamic,
+            },
+        );
+
+        let probe_ref = load_method_const(&mut m, b_ma, probe_b_fid);
+        let _ = emit(
+            &mut m,
+            b_ma,
+            Op::Call {
+                callee: probe_ref,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let _ = Ty::Any;
+        emit_void(&mut m, b_ma, Op::Return { value: None });
+    }
+
+    let vrep = erek_ir::verify_module(&m);
+    assert!(vrep.is_ok(), "invalid IR: {:?}", vrep.errors);
+
+    let model = TestHostModel::new()
+        .with_name_rules(Arc::new(BridgeRules))
+        .into_arc();
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "TAINT".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "print".to_owned(),
+        }],
+        lifecycle_harness: true,
+        platform_model: Some(model),
+        ..TaintConfig::default()
+    };
+    let prepared = PreparedModule::borrowed(&m, &cfg);
+    let rep = run_taint_prepared(&prepared, &cfg);
+    assert_eq!(rep.alias_rung_used, 2);
+
+    assert!(
+        rep.hits.iter().any(|h| h.call == escaped_static_sink),
+        "40-hop LiteralBufferRef DefineSendableClass static method (`nonStaticNum` fallback) must propagate container escape to `escaped_static_sink`: {:?}",
+        rep.hits
+    );
+    assert!(
+        rep.hits.iter().any(|h| h.call == escaped_tojson_sink),
+        "40-hop LiteralBufferRef DefineSendableClass `toJSON` hazard must mark `JSON.stringify` operand escaped: {:?}",
+        rep.hits
+    );
+    assert!(
+        !rep.hits.iter().any(|h| h.call == decoy_escape_sink),
+        "`\"toJSON\"` in ArrayLiteral VALUE position must NOT mark `JSON.stringify(decoy)` operand escaped: {:?}",
+        rep.hits
+    );
+    assert!(
+        rep.hits.iter().any(|h| h.call == reactive_obj_view_sink),
+        "24-hop LiteralBufferRef ObjectLiteral BaseView reactive bridge must flow `this.stateMsg = TAINT` to nested closure `this.__stateMsg.get()`: {:?}",
+        rep.hits
+    );
+    assert!(
+        rep.hits.iter().any(|h| h.call == send_bridge_hit_sink),
+        "40-hop LiteralBufferRef DefineSendableClass JSBridge method must be seeded: {:?}",
+        rep.hits
+    );
+    assert!(
+        !rep.hits.iter().any(|h| h.call == send_bridge_clean_sink),
+        "unlisted DefineSendableClass JSBridge method must stay clean: {:?}",
+        rep.hits
+    );
+    assert!(
+        rep.hits.iter().any(|h| h.call == obj_bridge_hit_sink),
+        "24-hop LiteralBufferRef ObjectLiteral JSBridge method must be seeded: {:?}",
+        rep.hits
+    );
+}

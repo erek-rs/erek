@@ -34,7 +34,7 @@
 
 use crate::lower_suite::common;
 use erek_abc_ir::lower::lower_function;
-use erek_ir::{BinOp, CmpOp, Edge, EdgeKind, FunctionKind, Module, Op, ValueDef};
+use erek_ir::{BinOp, CmpOp, FunctionKind, Module, Op, PhiInput, ValueDef};
 
 use common::{Halt, Machine, V2Builder};
 
@@ -117,14 +117,19 @@ fn phi_swap_across_loop_back_edge_executes_correctly() {
 
         // Fill the phi entries now that every value exists (same pattern as
         // the lift: emit empty phis, then set entries).
-        let normal = |from: erek_ir::BlockId| Edge {
-            from,
-            kind: EdgeKind::Normal,
-        };
         for (phi_val, entries) in [
-            (px, vec![(normal(entry), a), (normal(latch), py)]),
-            (py, vec![(normal(entry), b), (normal(latch), px)]),
-            (i, vec![(normal(entry), n), (normal(latch), dec)]),
+            (
+                px,
+                vec![PhiInput::normal(entry, a), PhiInput::normal(latch, py)],
+            ),
+            (
+                py,
+                vec![PhiInput::normal(entry, b), PhiInput::normal(latch, px)],
+            ),
+            (
+                i,
+                vec![PhiInput::normal(entry, n), PhiInput::normal(latch, dec)],
+            ),
         ] {
             let phi_inst = match module.values[phi_val.index()].def {
                 ValueDef::Inst(inst) => inst,

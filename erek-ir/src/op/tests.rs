@@ -61,7 +61,7 @@ fn operands_and_operands_mut_agree() {
         Op::DefineFunc {
             body: FuncId::new(0),
             env: EnvBase::Current,
-            captures: vec![(s, v())],
+            captures: vec![Capture::new(s, v())],
             length: 2,
         },
         Op::Phi { entries: vec![] },
@@ -88,7 +88,7 @@ fn operands_and_operands_mut_agree() {
         Op::RequireModule { specifier: v() },
         Op::Switch(Box::new(SwitchData {
             discriminant: v(),
-            cases: vec![(ConstId::new(0), BlockId::new(1))],
+            cases: vec![SwitchCase::new(ConstId::new(0), BlockId::new(1))],
             default_dest: BlockId::new(2),
         })),
         Op::PopLexEnv,
@@ -428,13 +428,13 @@ fn all_125_variants_operand_visitors_agree_in_order() {
         Op::DefineFunc {
             body: f,
             env: EnvBase::Current,
-            captures: vec![(s, v()), (s, v())],
+            captures: vec![Capture::new(s, v()), Capture::new(s, v())],
             length: 2,
         },
         Op::DefineFunc {
             body: f,
             env: EnvBase::Value(v()),
-            captures: vec![(s, v()), (s, v())],
+            captures: vec![Capture::new(s, v()), Capture::new(s, v())],
             length: 2,
         },
         Op::DefineClass(Box::new(DefineClassData {
@@ -573,13 +573,16 @@ fn all_125_variants_operand_visitors_agree_in_order() {
         },
         Op::Switch(Box::new(SwitchData {
             discriminant: v(),
-            cases: vec![(c, b), (ConstId::new(1), BlockId::new(2))],
+            cases: vec![
+                SwitchCase::new(c, b),
+                SwitchCase::new(ConstId::new(1), BlockId::new(2)),
+            ],
             default_dest: BlockId::new(3),
         })),
         Op::Return { value: None },
         Op::Return { value: Some(v()) },
         Op::Phi {
-            entries: vec![(edge(0), v()), (edge(1), v())],
+            entries: vec![PhiInput::new(edge(0), v()), PhiInput::new(edge(1), v())],
         },
         Op::Unreachable,
         // Debug (1)
@@ -986,7 +989,10 @@ fn env_base_first_operand_order_and_switch_predicates() {
     let def_fn = Op::DefineFunc {
         body: FuncId::new(0),
         env: EnvBase::Value(env_val),
-        captures: vec![(Sym::new(0), val_a), (Sym::new(1), val_b)],
+        captures: vec![
+            Capture::new(Sym::new(0), val_a),
+            Capture::new(Sym::new(1), val_b),
+        ],
         length: 1,
     };
     assert_eq!(def_fn.arity(), Arity::Variadic);
@@ -1010,8 +1016,8 @@ fn env_base_first_operand_order_and_switch_predicates() {
     let mut sw = Op::Switch(Box::new(SwitchData {
         discriminant: val_a,
         cases: vec![
-            (ConstId::new(1), BlockId::new(5)),
-            (ConstId::new(2), BlockId::new(6)),
+            SwitchCase::new(ConstId::new(1), BlockId::new(5)),
+            SwitchCase::new(ConstId::new(2), BlockId::new(6)),
         ],
         default_dest: BlockId::new(7),
     }));
@@ -1119,13 +1125,19 @@ fn produces_bool_and_produces_bool_in_cover_constants_movs_and_phis() {
     };
     assert!(
         Op::Phi {
-            entries: vec![(edge, v_bool_const), (edge, v_mov)],
+            entries: vec![
+                PhiInput::new(edge, v_bool_const),
+                PhiInput::new(edge, v_mov),
+            ],
         }
         .produces_bool_in(&m)
     );
     assert!(
         !Op::Phi {
-            entries: vec![(edge, v_bool_const), (edge, v_num)],
+            entries: vec![
+                PhiInput::new(edge, v_bool_const),
+                PhiInput::new(edge, v_num)
+            ],
         }
         .produces_bool_in(&m)
     );
@@ -1178,7 +1190,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_eq!(async_res.coroutine_payload(), Some(payload));
     assert_eq!(
         async_res.coroutine_transfer(),
-        Some((CoroutinePayloadKind::AsyncResolve, Some(handle), payload))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::AsyncResolve,
+            handle: Some(handle),
+            payload,
+        })
     );
     assert_eq!(
         async_res.async_settlement(),
@@ -1202,7 +1218,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_eq!(async_rej.coroutine_payload(), Some(payload));
     assert_eq!(
         async_rej.coroutine_transfer(),
-        Some((CoroutinePayloadKind::AsyncReject, Some(handle), payload))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::AsyncReject,
+            handle: Some(handle),
+            payload,
+        })
     );
     assert_eq!(
         async_rej.async_settlement(),
@@ -1229,11 +1249,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_ne!(agen_res.coroutine_payload(), Some(done));
     assert_eq!(
         agen_res.coroutine_transfer(),
-        Some((
-            CoroutinePayloadKind::AsyncGeneratorResolve,
-            Some(handle),
-            payload
-        ))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::AsyncGeneratorResolve,
+            handle: Some(handle),
+            payload,
+        })
     );
     assert_eq!(
         agen_res.async_settlement(),
@@ -1257,11 +1277,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_eq!(agen_rej.coroutine_payload(), Some(payload));
     assert_eq!(
         agen_rej.coroutine_transfer(),
-        Some((
-            CoroutinePayloadKind::AsyncGeneratorReject,
-            Some(handle),
-            payload
-        ))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::AsyncGeneratorReject,
+            handle: Some(handle),
+            payload,
+        })
     );
     assert_eq!(
         agen_rej.async_settlement(),
@@ -1285,7 +1305,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_eq!(suspend.coroutine_payload(), Some(payload));
     assert_eq!(
         suspend.coroutine_transfer(),
-        Some((CoroutinePayloadKind::Suspend, Some(handle), payload))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::Suspend,
+            handle: Some(handle),
+            payload,
+        })
     );
     assert_eq!(suspend.async_settlement(), None);
     assert!(!suspend.is_coroutine_resolve());
@@ -1296,7 +1320,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_eq!(await_op.coroutine_payload(), Some(payload));
     assert_eq!(
         await_op.coroutine_transfer(),
-        Some((CoroutinePayloadKind::Await, None, payload))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::Await,
+            handle: None,
+            payload,
+        })
     );
     assert_eq!(await_op.async_settlement(), None);
 
@@ -1308,7 +1336,11 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
     assert_eq!(await_uncaught.coroutine_payload(), Some(payload));
     assert_eq!(
         await_uncaught.coroutine_transfer(),
-        Some((CoroutinePayloadKind::Await, Some(handle), payload))
+        Some(CoroutineTransfer {
+            kind: CoroutinePayloadKind::Await,
+            handle: Some(handle),
+            payload,
+        })
     );
     assert_eq!(await_uncaught.async_settlement(), None);
 
@@ -1355,4 +1387,826 @@ fn coroutine_helpers_separate_handles_payloads_and_settlements() {
         assert!(!non_transfer.is_coroutine_resolve());
         assert!(!non_transfer.is_coroutine_reject());
     }
+}
+
+// ── Named Op payloads (`PhiInput`, `Capture`, `SwitchCase`, `CoroutineTransfer`) ──
+
+#[test]
+fn named_op_payload_constructors_display_visitors_and_ordered_remapping() {
+    use crate::remap::IdRemapper;
+
+    #[derive(Default)]
+    struct TraceRemapper {
+        events: Vec<(&'static str, u32)>,
+    }
+
+    impl IdRemapper for TraceRemapper {
+        fn remap_sym(&mut self, id: Sym) -> Sym {
+            self.events.push(("sym", id.raw()));
+            Sym::new(id.raw() + 100)
+        }
+        fn remap_const(&mut self, id: ConstId) -> ConstId {
+            self.events.push(("const", id.raw()));
+            ConstId::new(id.raw() + 200)
+        }
+        fn remap_class(&mut self, id: ClassId) -> ClassId {
+            self.events.push(("class", id.raw()));
+            ClassId::new(id.raw() + 300)
+        }
+        fn remap_field(&mut self, _owning_pre_remap_class: ClassId, id: FieldId) -> FieldId {
+            self.events.push(("field", id.raw()));
+            FieldId::new(id.raw() + 400)
+        }
+        fn remap_func(&mut self, id: FuncId) -> FuncId {
+            self.events.push(("func", id.raw()));
+            FuncId::new(id.raw() + 500)
+        }
+        fn remap_block(&mut self, id: BlockId) -> BlockId {
+            self.events.push(("block", id.raw()));
+            BlockId::new(id.raw() + 600)
+        }
+        fn remap_inst(&mut self, id: crate::id::InstId) -> crate::id::InstId {
+            self.events.push(("inst", id.raw()));
+            crate::id::InstId::new(id.raw() + 700)
+        }
+        fn remap_value(&mut self, id: ValueId) -> ValueId {
+            self.events.push(("val", id.raw()));
+            ValueId::new(id.raw() + 800)
+        }
+    }
+
+    // 1. PhiInput constructors, Display, block/value visitors, and remap.
+    let p_norm = PhiInput::normal(BlockId::new(1), ValueId::new(10));
+    let p_exc = PhiInput::exceptional(BlockId::new(2), ValueId::new(20));
+    let p_explicit = PhiInput::new(
+        Edge {
+            from: BlockId::new(3),
+            kind: EdgeKind::Normal,
+        },
+        ValueId::new(30),
+    );
+    assert_eq!(p_norm.edge.kind, EdgeKind::Normal);
+    assert_eq!(p_exc.edge.kind, EdgeKind::Exceptional);
+    assert_eq!(p_explicit.edge.from, BlockId::new(3));
+
+    let mut phi = Op::Phi {
+        entries: vec![p_norm, p_exc],
+    };
+    assert_eq!(
+        format!("{phi}"),
+        "phi [(BlockId(1):Normal, ValueId(10)), (BlockId(2):Exceptional, ValueId(20))]"
+    );
+    let mut phi_blocks = Vec::new();
+    phi.for_each_block_id(|b| phi_blocks.push(b));
+    assert_eq!(phi_blocks, vec![BlockId::new(1), BlockId::new(2)]);
+
+    let mut tr = TraceRemapper::default();
+    phi.remap_ids(&mut tr);
+    assert_eq!(
+        phi,
+        Op::Phi {
+            entries: vec![
+                PhiInput::normal(BlockId::new(601), ValueId::new(810)),
+                PhiInput::exceptional(BlockId::new(602), ValueId::new(820)),
+            ],
+        }
+    );
+
+    // 2. Capture constructor, Display, operand & symbol order (`env` before `captures`).
+    let mut def_fn = Op::DefineFunc {
+        body: FuncId::new(4),
+        env: EnvBase::Value(ValueId::new(1)),
+        captures: vec![
+            Capture::new(Sym::new(7), ValueId::new(2)),
+            Capture::new(Sym::new(8), ValueId::new(3)),
+        ],
+        length: 2,
+    };
+    assert_eq!(
+        format!("{def_fn}"),
+        "define_func FuncId(4), env=ValueId(1), len=2, caps=[Sym(7):ValueId(2), Sym(8):ValueId(3)]"
+    );
+    let mut syms = Vec::new();
+    def_fn.for_each_sym(|s| syms.push(s));
+    assert_eq!(syms, vec![Sym::new(7), Sym::new(8)]);
+    assert_eq!(
+        def_fn.operands(),
+        vec![ValueId::new(1), ValueId::new(2), ValueId::new(3)]
+    );
+    let mut tr_fn = TraceRemapper::default();
+    def_fn.remap_ids(&mut tr_fn);
+    assert_eq!(
+        tr_fn.events,
+        vec![
+            ("val", 1),
+            ("val", 2),
+            ("val", 3),
+            ("func", 4),
+            ("sym", 7),
+            ("sym", 8),
+        ]
+    );
+    assert_eq!(
+        def_fn,
+        Op::DefineFunc {
+            body: FuncId::new(504),
+            env: EnvBase::Value(ValueId::new(801)),
+            captures: vec![
+                Capture::new(Sym::new(107), ValueId::new(802)),
+                Capture::new(Sym::new(108), ValueId::new(803)),
+            ],
+            length: 2,
+        }
+    );
+
+    // 3. SwitchCase constructor, Display, standalone SwitchData::remap_ids, and Op::remap_ids.
+    let mut sw_data = SwitchData {
+        discriminant: ValueId::new(5),
+        cases: vec![
+            SwitchCase::new(ConstId::new(1), BlockId::new(11)),
+            SwitchCase::new(ConstId::new(2), BlockId::new(12)),
+        ],
+        default_dest: BlockId::new(13),
+    };
+    let sw_for_display = Op::Switch(Box::new(sw_data.clone()));
+    assert_eq!(
+        format!("{sw_for_display}"),
+        "switch ValueId(5), default=BlockId(13), [ConstId(1) -> BlockId(11), ConstId(2) -> BlockId(12)]"
+    );
+
+    let mut tr_sw_data = TraceRemapper::default();
+    sw_data.remap_ids(&mut tr_sw_data);
+    assert_eq!(
+        sw_data,
+        SwitchData {
+            discriminant: ValueId::new(805),
+            cases: vec![
+                SwitchCase::new(ConstId::new(201), BlockId::new(611)),
+                SwitchCase::new(ConstId::new(202), BlockId::new(612)),
+            ],
+            default_dest: BlockId::new(613),
+        }
+    );
+    // Case blocks were remapped in order (`11, 12`) before `default_dest` (`13`):
+    let data_blocks: Vec<u32> = tr_sw_data
+        .events
+        .iter()
+        .filter_map(|&(k, id)| (k == "block").then_some(id))
+        .collect();
+    assert_eq!(data_blocks, vec![11, 12, 13]);
+
+    let mut sw_op = sw_for_display;
+    let mut tr_sw_op = TraceRemapper::default();
+    sw_op.remap_ids(&mut tr_sw_op);
+    assert_eq!(sw_op, Op::Switch(Box::new(sw_data)));
+    let op_blocks: Vec<u32> = tr_sw_op
+        .events
+        .iter()
+        .filter_map(|&(k, id)| (k == "block").then_some(id))
+        .collect();
+    assert_eq!(op_blocks, vec![11, 12, 13]);
+}
+
+// ── Cross-Format Class-Member Projection (`DefineClassData` / `Op`) ──────
+
+fn mk_test_module_with_funcs(kinds: &[FunctionKind]) -> (Module, Vec<FuncId>) {
+    use crate::function::FunctionData;
+    use crate::module::ClassData;
+
+    let mut m = Module::new();
+    let cls_sym = m.sym.intern("LTest;");
+    m.classes.push(ClassData::new(cls_sym, cls_sym));
+    let mut ids = Vec::with_capacity(kinds.len());
+    for (i, &kind) in kinds.iter().enumerate() {
+        let fn_sym = m.sym.intern(&format!("f{i}"));
+        let fid = FuncId::new(m.functions.len() as u32);
+        m.functions
+            .push(FunctionData::new(ClassId::new(0), fn_sym, kind));
+        m.classes[0].methods.push(fid);
+        ids.push(fid);
+    }
+    (m, ids)
+}
+
+#[test]
+fn class_member_projection_sendable_literal_buffer_ref_name_accessors_affiliates_and_layout() {
+    let (mut m, fids) = mk_test_module_with_funcs(&[
+        FunctionKind::Function, // ctor
+        FunctionKind::Function, // getter body (tag = Getter)
+        FunctionKind::Function, // setter body (tag = Setter)
+        FunctionKind::Async,    // static async method (tag = Method -> falls back to fd.kind)
+    ]);
+    let ctor = fids[0];
+    let f_get = fids[1];
+    let f_set = fids[2];
+    let f_stat = fids[3];
+
+    let s_name_key = m.sym.intern("NAME");
+    let s_cls_val = m.sym.intern("SharedStore");
+    let s_prop = m.sym.intern("value");
+    let s_stat = m.sym.intern("loadAsync");
+    let s_field = m.sym.intern("count");
+
+    let k_name = m.consts.intern(Const::String(s_name_key));
+    let v_cls_name = m.consts.intern(Const::String(s_cls_val));
+    let k_prop = m.consts.intern(Const::String(s_prop));
+    let k_stat = m.consts.intern(Const::String(s_stat));
+
+    let m_get = m
+        .consts
+        .intern(Const::method_ref_with_kind(f_get, LitMethodKind::Getter));
+    let aff_0 = m.consts.intern(Const::MethodAffiliate(0));
+    let m_set = m
+        .consts
+        .intern(Const::method_ref_with_kind(f_set, LitMethodKind::Setter));
+    let aff_1 = m.consts.intern(Const::MethodAffiliate(1));
+    let m_stat = m
+        .consts
+        .intern(Const::method_ref_with_kind(f_stat, LitMethodKind::Method));
+    let aff_2 = m.consts.intern(Const::MethodAffiliate(2));
+
+    // 4 logical pairs total:
+    //   0: ("NAME", "SharedStore") -> non-static data pair
+    //   1: ("value", Getter(f_get)) -> non-static accessor
+    //   2: ("value", Setter(f_set)) -> non-static accessor
+    //   3: ("loadAsync", Method(f_stat)) -> static (`pair_index = 3 >= nonStaticNum = 3`)
+    let non_static_num = m.consts.intern(Const::Int32(3));
+
+    // Trailing sendable field-layout buffer ref (stripped ONLY when `is_sendable == true`):
+    let k_field = m.consts.intern(Const::String(s_field));
+    let t_mask = m.consts.intern(Const::Int32(1));
+    let field_layout_arr = m.consts.push_array([k_field, t_mask]);
+    let field_layout_ref = m.consts.intern(Const::LiteralBufferRef(field_layout_arr));
+
+    let raw_arr = m.consts.push_array([
+        k_name,
+        v_cls_name,
+        k_prop,
+        m_get,
+        aff_0,
+        k_prop,
+        m_set,
+        aff_1,
+        k_stat,
+        m_stat,
+        aff_2,
+        non_static_num,
+        field_layout_ref,
+    ]);
+    // Wrap root twice in `LiteralBufferRef` to exercise iterative root unwrapping!
+    let wrap1 = m.consts.intern(Const::LiteralBufferRef(raw_arr));
+    let root_ref = m.consts.intern(Const::LiteralBufferRef(wrap1));
+
+    let data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: root_ref,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let sendable_op = Op::DefineSendableClass(Box::new(data.clone()));
+
+    let mut members = Vec::new();
+    sendable_op.for_each_class_member(&m, |cm| members.push(cm));
+    assert_eq!(members.len(), 4);
+    assert_eq!(
+        members[0],
+        ClassMember {
+            pair_index: 0,
+            key: k_name,
+            key_sym: Some(s_name_key),
+            value: ClassMemberValue::Value(v_cls_name),
+            is_static: false,
+        }
+    );
+    assert_eq!(members[0].as_method(), None);
+
+    let mut methods = Vec::new();
+    sendable_op.for_each_class_method(&m, |mm| methods.push(mm));
+    assert_eq!(methods.len(), 3);
+
+    // Pair 1: Getter (`pair_index == 1`, preserving alignment past leading `"NAME"` pair 0!)
+    assert_eq!(
+        methods[0],
+        ClassMethodMember {
+            pair_index: 1,
+            key: k_prop,
+            key_sym: Some(s_prop),
+            func: f_get,
+            kind: FunctionKind::Getter,
+            lit_kind: LitMethodKind::Getter,
+            affiliate: Some(0),
+            is_static: false,
+        }
+    );
+    assert!(methods[0].is_getter());
+    assert!(!methods[0].is_setter());
+    assert!(methods[0].is_accessor());
+    assert_eq!(members[1].as_method(), Some(methods[0]));
+
+    // Pair 2: Setter
+    assert_eq!(
+        methods[1],
+        ClassMethodMember {
+            pair_index: 2,
+            key: k_prop,
+            key_sym: Some(s_prop),
+            func: f_set,
+            kind: FunctionKind::Setter,
+            lit_kind: LitMethodKind::Setter,
+            affiliate: Some(1),
+            is_static: false,
+        }
+    );
+    assert!(!methods[1].is_getter());
+    assert!(methods[1].is_setter());
+    assert!(methods[1].is_accessor());
+
+    // Pair 3: Static async method (`FunctionKind::Async` from `module.func(f_stat)`)
+    assert_eq!(
+        methods[2],
+        ClassMethodMember {
+            pair_index: 3,
+            key: k_stat,
+            key_sym: Some(s_stat),
+            func: f_stat,
+            kind: FunctionKind::Async,
+            lit_kind: LitMethodKind::Method,
+            affiliate: Some(2),
+            is_static: true,
+        }
+    );
+    assert!(!methods[2].is_accessor());
+
+    // Also verify sendable suffix stripping when trailing element is a direct `ArrayLiteral`
+    // AND verify `Op::DefineClass` (`is_sendable = false`) does NOT strip the trailing pair!
+    let zero_count = m.consts.intern(Const::Int32(0));
+    let raw_arr_direct_layout =
+        m.consts
+            .push_array([k_stat, m_stat, aff_2, zero_count, field_layout_arr]);
+    let sendable_direct = DefineClassData {
+        ctor,
+        heritage: None,
+        members: raw_arr_direct_layout,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut sendable_direct_methods = Vec::new();
+    sendable_direct.for_each_method_member(&m, true, |mm| sendable_direct_methods.push(mm));
+    assert_eq!(sendable_direct_methods.len(), 1);
+    assert!(sendable_direct_methods[0].is_static);
+
+    // Non-sendable `Op::DefineClass` treats `[Int32(0), field_layout_arr]` as pair 1!
+    let non_sendable_op = Op::DefineClass(Box::new(sendable_direct));
+    let mut non_sendable_members = Vec::new();
+    non_sendable_op.for_each_class_member(&m, |cm| non_sendable_members.push(cm));
+    assert_eq!(non_sendable_members.len(), 2);
+    assert!(!non_sendable_members[0].is_static);
+    assert_eq!(
+        non_sendable_members[1].value,
+        ClassMemberValue::Value(field_layout_arr)
+    );
+
+    // Fallible short-circuiting & non-class ops:
+    let mut visited_before_err = 0usize;
+    let res = sendable_op.try_for_each_class_method(&m, |mm| {
+        visited_before_err += 1;
+        if mm.pair_index == 2 {
+            Err("stop_at_setter")
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(res, Err("stop_at_setter"));
+    assert_eq!(visited_before_err, 2);
+
+    let mut noop_count = 0usize;
+    Op::Debugger.for_each_class_member(&m, |_| noop_count += 1);
+    Op::Debugger.for_each_class_method(&m, |_| noop_count += 1);
+    assert_eq!(
+        Op::Debugger.try_for_each_class_member(&m, |_| Err::<(), &str>("never")),
+        Ok(())
+    );
+    assert_eq!(
+        Op::Debugger.try_for_each_class_method(&m, |_| Err::<(), &str>("never")),
+        Ok(())
+    );
+    assert_eq!(noop_count, 0);
+}
+
+#[test]
+fn class_member_projection_object_literal_even_odd_disambiguation_and_stray_affiliates() {
+    use crate::consts::ObjectEntry;
+
+    let (mut m, fids) = mk_test_module_with_funcs(&[
+        FunctionKind::Function,
+        FunctionKind::Function,
+        FunctionKind::Generator,
+    ]);
+    let ctor = fids[0];
+    let f_a = fids[1];
+    let f_b = fids[2];
+
+    let s_a = m.sym.intern("alpha");
+    let s_b = m.sym.intern("beta");
+    let k_a = m.consts.intern(Const::String(s_a));
+    let k_num = m.consts.intern(Const::Int32(42));
+    let k_b = m.consts.intern(Const::String(s_b));
+    let v_zero = m.consts.intern(Const::Int32(0));
+    let m_a = m.consts.intern(Const::method_ref(f_a));
+    let m_b = m.consts.intern(Const::method_ref_with_kind(
+        f_b,
+        LitMethodKind::GeneratorMethod,
+    ));
+
+    // 1. `ObjectLiteral` class members (string + numeric keys, methods + data values, `member_attrs`).
+    let obj_lit = m.consts.push_object([
+        ObjectEntry::new(k_a, m_a),
+        ObjectEntry::new(k_num, v_zero),
+        ObjectEntry::new(k_b, m_b),
+    ]);
+    let obj_data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: obj_lit,
+        member_attrs: vec![
+            MemberAttrs {
+                is_static: false,
+                kind: FunctionKind::Function,
+            },
+            MemberAttrs {
+                is_static: true,
+                kind: FunctionKind::Function,
+            },
+            // Omit index 2 from `member_attrs`: `ObjectLiteral` has `trailing_non_static = None` -> `is_static = false`!
+        ],
+        count: 0,
+    };
+    let mut obj_members = Vec::new();
+    obj_data.for_each_member(&m, false, |cm| obj_members.push(cm));
+    assert_eq!(obj_members.len(), 3);
+    assert_eq!(obj_members[0].key_sym, Some(s_a));
+    assert_eq!(
+        obj_members[0].value,
+        ClassMemberValue::Method {
+            func: f_a,
+            kind: FunctionKind::Function,
+            lit_kind: LitMethodKind::Method,
+            affiliate: None,
+        }
+    );
+    assert!(!obj_members[0].is_static);
+
+    assert_eq!(obj_members[1].key, k_num);
+    assert_eq!(obj_members[1].key_sym, None);
+    assert_eq!(obj_members[1].value, ClassMemberValue::Value(v_zero));
+    assert!(obj_members[1].is_static);
+
+    assert_eq!(obj_members[2].key_sym, Some(s_b));
+    assert_eq!(
+        obj_members[2].value,
+        ClassMemberValue::Method {
+            func: f_b,
+            kind: FunctionKind::Generator,
+            lit_kind: LitMethodKind::GeneratorMethod,
+            affiliate: None,
+        }
+    );
+    assert!(!obj_members[2].is_static);
+
+    // 2. Even-length `[key, Int32(0)]` data pair MUST NOT be mistaken for `nonStaticNum`,
+    //    whereas odd-length `[key, MethodRef, Int32(0)]` decodes `nonStaticNum = 0` (`is_static = true`).
+    let even_arr = m.consts.push_array([k_a, v_zero]);
+    let even_data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: even_arr,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut even_members = Vec::new();
+    even_data.for_each_member(&m, false, |cm| even_members.push(cm));
+    assert_eq!(
+        even_members,
+        vec![ClassMember {
+            pair_index: 0,
+            key: k_a,
+            key_sym: Some(s_a),
+            value: ClassMemberValue::Value(v_zero),
+            is_static: false,
+        }]
+    );
+
+    let odd_arr = m.consts.push_array([k_a, m_a, v_zero]);
+    let odd_data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: odd_arr,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut odd_methods = Vec::new();
+    odd_data.for_each_method_member(&m, false, |mm| odd_methods.push(mm));
+    assert_eq!(odd_methods.len(), 1);
+    assert!(odd_methods[0].is_static);
+    assert_eq!(odd_methods[0].affiliate, None);
+
+    // 3. Stray / repeated `MethodAffiliate` invalidates `nonStaticNum` WITHOUT shifting pairs!
+    let aff_1 = m.consts.intern(Const::MethodAffiliate(1));
+    let aff_stray = m.consts.intern(Const::MethodAffiliate(99));
+
+    // (a) Repeated affiliate after MethodRef + leading stray affiliate + value-slot stray affiliate:
+    let stray_arr = m.consts.push_array([
+        aff_stray, // leading stray affiliate at key slot -> skipped (`idx += 1`)
+        k_a, m_a, aff_1,     // consumed by `m_a` (`affiliate = Some(1)`)
+        aff_stray, // second repeated affiliate -> stray (`idx += 1`), does NOT shift `k_num`!
+        k_num,
+        aff_stray, // stray affiliate in value slot -> bogus pair dropped (`idx += 2`), does NOT shift `k_b`!
+        k_b, m_b,
+        v_zero, // would be `nonStaticNum = 0` (`all static`), MUST be invalidated by `saw_stray_affiliate`!
+    ]);
+    let stray_data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: stray_arr,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut stray_members = Vec::new();
+    stray_data.for_each_member(&m, false, |cm| stray_members.push(cm));
+    assert_eq!(stray_members.len(), 2);
+    assert_eq!(stray_members[0].pair_index, 0);
+    assert_eq!(stray_members[0].key, k_a);
+    assert!(!stray_members[0].is_static);
+    assert_eq!(
+        stray_members[0]
+            .as_method()
+            .map(|mm| (mm.func, mm.affiliate)),
+        Some((f_a, Some(1)))
+    );
+    assert_eq!(stray_members[1].pair_index, 1);
+    assert_eq!(stray_members[1].key, k_b);
+    assert!(!stray_members[1].is_static);
+    assert_eq!(
+        stray_members[1]
+            .as_method()
+            .map(|mm| (mm.func, mm.affiliate)),
+        Some((f_b, None))
+    );
+
+    // (b) `MethodAffiliate` following a non-method `Value` is NOT consumed by that pair;
+    //     it is flagged as stray on the next step, invalidating `nonStaticNum` without shifting `k_b`.
+    let val_then_aff = m
+        .consts
+        .push_array([k_a, k_num, aff_stray, k_b, m_b, v_zero]);
+    let val_aff_data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: val_then_aff,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut val_aff_members = Vec::new();
+    val_aff_data.for_each_member(&m, false, |cm| val_aff_members.push(cm));
+    assert_eq!(val_aff_members.len(), 2);
+    assert_eq!(val_aff_members[0].value, ClassMemberValue::Value(k_num));
+    assert!(!val_aff_members[0].is_static);
+    assert_eq!(val_aff_members[1].key, k_b);
+    assert!(!val_aff_members[1].is_static);
+}
+
+#[test]
+fn class_member_projection_numeric_counts_cycles_attr_precedence_and_partial_fallback() {
+    use crate::consts::TypedArrayTag;
+
+    let (mut m, fids) = mk_test_module_with_funcs(&[
+        FunctionKind::Function,
+        FunctionKind::Function,
+        FunctionKind::Function,
+    ]);
+    let ctor = fids[0];
+    let f0 = fids[1];
+    let f1 = fids[2];
+
+    let k0 = m.consts.intern(Const::String(m.sym.intern("m0")));
+    let k1 = m.consts.intern(Const::String(m.sym.intern("m1")));
+    let m0 = m
+        .consts
+        .intern(Const::method_ref_with_kind(f0, LitMethodKind::Getter));
+    let m1 = m.consts.intern(Const::method_ref_with_kind(
+        f1,
+        LitMethodKind::AsyncGeneratorMethod,
+    ));
+    let m_oob = m.consts.intern(Const::method_ref(FuncId::new(9_999)));
+
+    // 1. Valid `nonStaticNum = 1` encodings: Int8(1), Int32(1), Int64(1), UInt64(1), Number(1.0).
+    let valid_ones = [
+        m.consts.intern(Const::Int8(1)),
+        m.consts.intern(Const::Int32(1)),
+        m.consts.intern(Const::Int64(1)),
+        m.consts.intern(Const::UInt64(1)),
+        m.consts.intern(Const::Number(1.0f64.to_bits())),
+    ];
+    for tail in valid_ones {
+        let arr = m.consts.push_array([k0, m0, k1, m1, tail]);
+        let d = DefineClassData {
+            ctor,
+            heritage: None,
+            members: arr,
+            member_attrs: Vec::new(),
+            count: 0,
+        };
+        let mut flags = Vec::new();
+        d.for_each_method_member(&m, false, |mm| flags.push(mm.is_static));
+        assert_eq!(
+            flags,
+            vec![false, true],
+            "tail {tail:?} must set nonStaticNum = 1"
+        );
+    }
+
+    // 2. Invalid `nonStaticNum` tails: negative Int8/Int32/Int64, negative/fractional/NaN/Inf/OOB Number,
+    //    OOB Int32/UInt64, and non-numeric tail -> fallback `trailing_non_static = None` (all `false`).
+    let invalid_tails = [
+        m.consts.intern(Const::Int8((-1i8) as u8)),
+        m.consts.intern(Const::Int32((-1i32) as u32)),
+        m.consts.intern(Const::Int64(-1)),
+        m.consts.intern(Const::Int32(3)), // > pair_count (2)
+        m.consts.intern(Const::UInt64(u64::MAX)),
+        m.consts.intern(Const::Number((-1.0f64).to_bits())),
+        m.consts.intern(Const::Number(1.5f64.to_bits())),
+        m.consts.intern(Const::Number(f64::NAN.to_bits())),
+        m.consts.intern(Const::Number(f64::INFINITY.to_bits())),
+        m.consts.intern(Const::Number(f64::NEG_INFINITY.to_bits())),
+        m.consts.intern(Const::Number(3.0f64.to_bits())), // > pair_count (2)
+        m.consts.intern(Const::String(m.sym.intern("not_a_count"))),
+    ];
+    for tail in invalid_tails {
+        let arr = m.consts.push_array([k0, m0, k1, m1, tail]);
+        let d = DefineClassData {
+            ctor,
+            heritage: None,
+            members: arr,
+            member_attrs: Vec::new(),
+            count: 0,
+        };
+        let mut flags = Vec::new();
+        d.for_each_method_member(&m, false, |mm| flags.push(mm.is_static));
+        assert_eq!(
+            flags,
+            vec![false, false],
+            "invalid tail {tail:?} must yield None"
+        );
+    }
+
+    // 3. Authoritative `member_attrs` (conflicting `attr.kind` vs `lit_kind`) AND partial
+    //    `member_attrs` falling back to `trailing_non_static` + `lit_kind` / OOB `FuncId` default!
+    let c_one = m.consts.intern(Const::Int32(1));
+    let partial_arr = m.consts.push_array([k0, m0, k1, m1, k0, m_oob, c_one]);
+    let partial_data = DefineClassData {
+        ctor,
+        heritage: None,
+        members: partial_arr,
+        // Only covers `pair_index == 0`: overrides `is_static` to `true` (even though `0 < nonStaticNum = 1`)
+        // and overrides `LitMethodKind::Getter` to `FunctionKind::Setter`!
+        member_attrs: vec![MemberAttrs {
+            is_static: true,
+            kind: FunctionKind::Setter,
+        }],
+        count: 0,
+    };
+    let mut partial_methods = Vec::new();
+    partial_data.for_each_method_member(&m, false, |mm| partial_methods.push(mm));
+    assert_eq!(partial_methods.len(), 3);
+    // Pair 0: authoritative `member_attrs[0]` wins!
+    assert!(partial_methods[0].is_static);
+    assert_eq!(partial_methods[0].kind, FunctionKind::Setter);
+    assert_eq!(partial_methods[0].lit_kind, LitMethodKind::Getter);
+    assert!(partial_methods[0].is_setter());
+    // Pair 1 (`1 >= nonStaticNum = 1`): uncovered tail falls back to `trailing_non_static` (`true`) + `lit_kind`!
+    assert!(partial_methods[1].is_static);
+    assert_eq!(partial_methods[1].kind, FunctionKind::AsyncGenerator);
+    // Pair 2 (`2 >= nonStaticNum = 1`): OOB `FuncId` with `LitMethodKind::Method` falls back to `FunctionKind::Function`!
+    assert!(partial_methods[2].is_static);
+    assert_eq!(partial_methods[2].kind, FunctionKind::Function);
+
+    // 4. Missing/scalar/TypedArrayLiteral roots and cyclic `LiteralBufferRef` chains yield 0 members.
+    let typed_arr = m.consts.push(Const::TypedArrayLiteral {
+        tag: TypedArrayTag::I32,
+        items: vec![c_one],
+    });
+    // Build a 2-node `LiteralBufferRef` cycle (`cyc_a -> cyc_b -> cyc_a`) using a fresh pool:
+    let mut cyc_mod = Module::new();
+    // Placeholder at ConstId(0) won't work since ConstPool is append-only; ConstId(1) referenced forward!
+    let cyc_a = cyc_mod
+        .consts
+        .push(Const::LiteralBufferRef(ConstId::new(1)));
+    let cyc_b = cyc_mod.consts.push(Const::LiteralBufferRef(cyc_a));
+    assert_eq!(cyc_a, ConstId::new(0));
+    assert_eq!(cyc_b, ConstId::new(1));
+    let self_cyc = cyc_mod
+        .consts
+        .push(Const::LiteralBufferRef(ConstId::new(2)));
+    assert_eq!(self_cyc, ConstId::new(2));
+
+    for (target_mod, bad_root) in [
+        (&m, ConstId::new(99_999)),
+        (&m, c_one),
+        (&m, typed_arr),
+        (&cyc_mod, cyc_a),
+        (&cyc_mod, self_cyc),
+    ] {
+        let bad_data = DefineClassData {
+            ctor,
+            heritage: None,
+            members: bad_root,
+            member_attrs: Vec::new(),
+            count: 0,
+        };
+        let mut count = 0usize;
+        bad_data.for_each_member(target_mod, true, |_| count += 1);
+        assert_eq!(
+            count, 0,
+            "bad/cyclic root {bad_root:?} must yield 0 members"
+        );
+    }
+}
+
+#[test]
+fn class_member_projection_malformed_positional_pairing_and_count_invalidation() {
+    let (mut m, fids) = mk_test_module_with_funcs(&[
+        FunctionKind::Function,
+        FunctionKind::Function,
+        FunctionKind::Function,
+    ]);
+    let ctor = fids[0];
+    let f_stray = fids[1];
+    let f_method = fids[2];
+
+    let s_key = m.sym.intern("realKey");
+    let k = m.consts.intern(Const::String(s_key));
+    let m_stray = m.consts.intern(Const::method_ref(f_stray));
+    let m_target = m.consts.intern(Const::method_ref(f_method));
+    let aff = m.consts.intern(Const::MethodAffiliate(2));
+    let zero = m.consts.intern(Const::Int32(0));
+
+    // 1. Malformed `[MethodRef, k, M, aff, Int32(0)]`:
+    //    - Positional slot `(0, 1)` pairs `(MethodRef, k)` as non-method `Value(k)` at `pair_index = 0`.
+    //    - Positional slot `(2, 3)` sees `(M, aff)` — stray `MethodAffiliate` in value slot!
+    //      Drops bogus pair `(M, aff)` (`idx += 2`) and sets `saw_stray_affiliate = true`.
+    //    - Unconsumed tail `Int32(0)` is invalidated by `saw_stray_affiliate`, so pair 0 falls
+    //      back to `is_static = false` and zero `ClassMethodMember`s are fabricated.
+    let buf_misaligned_head = m.consts.push_array([m_stray, k, m_target, aff, zero]);
+    let d_head = DefineClassData {
+        ctor,
+        heritage: None,
+        members: buf_misaligned_head,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut head_members = Vec::new();
+    d_head.for_each_member(&m, false, |cm| head_members.push(cm));
+    assert_eq!(
+        head_members,
+        vec![ClassMember {
+            pair_index: 0,
+            key: m_stray,
+            key_sym: None,
+            value: ClassMemberValue::Value(k),
+            is_static: false,
+        }]
+    );
+    let mut head_methods = Vec::new();
+    d_head.for_each_method_member(&m, false, |mm| head_methods.push(mm));
+    assert!(head_methods.is_empty());
+
+    // 2. Malformed `[k, aff, M, Int32(0)]`:
+    //    - Positional slot `(0, 1)` sees `(k, aff)` — stray `MethodAffiliate` in value slot!
+    //      Drops bogus pair `(k, aff)` (`idx += 2`) and sets `saw_stray_affiliate = true`.
+    //    - Positional slot `(2, 3)` pairs `(M, Int32(0))` as non-method `Value(Int32(0))` at
+    //      `pair_index = 0` (`is_static = false`), never misinterpreting `Int32(0)` as `nonStaticNum`
+    //      or `M` as a callable value slot.
+    let buf_aff_val = m.consts.push_array([k, aff, m_target, zero]);
+    let d_aff_val = DefineClassData {
+        ctor,
+        heritage: None,
+        members: buf_aff_val,
+        member_attrs: Vec::new(),
+        count: 0,
+    };
+    let mut aff_val_members = Vec::new();
+    d_aff_val.for_each_member(&m, false, |cm| aff_val_members.push(cm));
+    assert_eq!(
+        aff_val_members,
+        vec![ClassMember {
+            pair_index: 0,
+            key: m_target,
+            key_sym: None,
+            value: ClassMemberValue::Value(zero),
+            is_static: false,
+        }]
+    );
+    let mut aff_val_methods = Vec::new();
+    d_aff_val.for_each_method_member(&m, false, |mm| aff_val_methods.push(mm));
+    assert!(aff_val_methods.is_empty());
 }

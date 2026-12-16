@@ -14,7 +14,8 @@ use erek_ir::frame::this_param_index;
 use erek_ir::{
     Block, BlockId, CallKind, Catch, ClassId, CmpOp, Const, ConstId, ConstView, Dialect, Edge,
     EdgeKind, EnvBase, FrameAbi, FuncId, FuncRole, FunctionData, FunctionKind, Inst, InstId,
-    LexEnvKind, Loc, Modifiers, Module, Op, Sym, TryRegion, Ty, Value, ValueDef, ValueId,
+    LexEnvKind, Loc, Modifiers, Module, Op, SwitchCase, Sym, TryRegion, Ty, Value, ValueDef,
+    ValueId,
 };
 
 use crate::lower::error::LowerError;
@@ -777,7 +778,8 @@ fn build_coro_functions(
             if let Some(res) = inst.result {
                 alloc_slot(res, &mut val_slots)?;
             }
-            for &(_, src_v) in entries {
+            for entry in entries {
+                let src_v = entry.value;
                 if !matches!(m.value(src_v).map(|v| v.def), Some(ValueDef::Const(_))) {
                     alloc_slot(src_v, &mut val_slots)?;
                 }
@@ -839,7 +841,9 @@ fn build_coro_functions(
                 continue;
             };
             let dst_slot = val_slots[&res];
-            for &(edge, src_v) in entries {
+            for entry in entries {
+                let edge = entry.edge;
+                let src_v = entry.value;
                 if src_v == res {
                     continue;
                 }
@@ -1441,9 +1445,8 @@ fn emit_step_state_machine(
 
     // Build resume entry blocks `k = 1..=K` and `b_set_exec` `Switch`.
     let mut resume_throw_blocks_by_orig_bb: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
-    let mut switch_cases: Vec<(ConstId, BlockId)> =
-        Vec::with_capacity(suspend_sub_indices.len() + 1);
-    switch_cases.push((c_zero, b_pc0_chk1));
+    let mut switch_cases: Vec<SwitchCase> = Vec::with_capacity(suspend_sub_indices.len() + 1);
+    switch_cases.push(SwitchCase::new(c_zero, b_pc0_chk1));
 
     for (k_zero, &s_idx) in suspend_sub_indices.iter().enumerate() {
         let k = (k_zero + 1) as u32;
@@ -1457,7 +1460,7 @@ fn emit_step_state_machine(
             .and_then(|r| val_slots.get(&r).copied());
 
         let b_res_entry = alloc_block_for(m, &mut fd);
-        switch_cases.push((k_cid, b_res_entry));
+        switch_cases.push(SwitchCase::new(k_cid, b_res_entry));
 
         if !checks_throw_mode {
             let b_res_thr = alloc_block_for(m, &mut fd);
@@ -1544,8 +1547,8 @@ fn emit_step_state_machine(
         let v2 = ir_emit_val(m, b_set_exec, Op::LoadConst(c_two), None);
         ir_put_coro_slot(m, b_set_exec, coro_env, SLOT_EXEC_STATE, v2);
         let pc_st = ir_get_coro_slot(m, b_set_exec, coro_env, SLOT_PC_STATE);
-        for &(_, dest_bb) in &switch_cases {
-            wire_edge(m, b_set_exec, dest_bb, EdgeKind::Normal);
+        for case in &switch_cases {
+            wire_edge(m, b_set_exec, case.target, EdgeKind::Normal);
         }
         wire_edge(m, b_set_exec, b_completed, EdgeKind::Normal);
         ir_emit_void(
@@ -2084,12 +2087,12 @@ fn translate_single_coro_inst(
             let disc_lv =
                 resolve_sub_operand(m, cur_bb, coro_env, sw.discriminant, val_slots, local_map);
             let mut new_cases = Vec::with_capacity(sw.cases.len());
-            for &(cid, case_dest) in &sw.cases {
+            for case in &sw.cases {
                 let c_bb = resolve_edge_target_with_phis(
                     m,
                     fd,
                     orig_bb,
-                    case_dest,
+                    case.target,
                     coro_env,
                     orig_first_sub,
                     new_sub_bbs,
@@ -2098,7 +2101,7 @@ fn translate_single_coro_inst(
                     outer_protected_bbs,
                 );
                 wire_edge(m, cur_bb, c_bb, EdgeKind::Normal);
-                new_cases.push((cid, c_bb));
+                new_cases.push(SwitchCase::new(case.value, c_bb));
             }
             let def_bb = resolve_edge_target_with_phis(
                 m,

@@ -245,8 +245,8 @@ impl LocalViewHierarchy {
                         Op::Phi { entries } => {
                             if let Some(r) = inst.result {
                                 let mut acc = Vec::new();
-                                for (_, inc) in entries {
-                                    if let Some(cs) = val_cls.get(inc) {
+                                for entry in entries {
+                                    if let Some(cs) = val_cls.get(&entry.value) {
                                         for &c in cs {
                                             push_site(&mut acc, c);
                                         }
@@ -259,19 +259,21 @@ impl LocalViewHierarchy {
                                     }
                                 }
                                 if !entries.is_empty()
-                                    && entries.iter().all(|(_, inc)| {
-                                        *inc == r
-                                            || is_nullish_val(module, *inc)
-                                            || val_sdk.get(inc).is_some_and(Option::is_some)
+                                    && entries.iter().all(|e| {
+                                        e.value == r
+                                            || is_nullish_val(module, e.value)
+                                            || val_sdk.get(&e.value).is_some_and(Option::is_some)
                                     })
-                                    && entries.iter().any(|(_, inc)| {
-                                        *inc != r && val_sdk.get(inc).is_some_and(Option::is_some)
+                                    && entries.iter().any(|e| {
+                                        e.value != r
+                                            && val_sdk.get(&e.value).is_some_and(Option::is_some)
                                     })
                                 {
-                                    for (_, inc) in entries {
-                                        if *inc != r
-                                            && !is_nullish_val(module, *inc)
-                                            && let Some(&sk) = val_sdk.get(inc)
+                                    for entry in entries {
+                                        let inc = entry.value;
+                                        if inc != r
+                                            && !is_nullish_val(module, inc)
+                                            && let Some(&sk) = val_sdk.get(&inc)
                                         {
                                             merge_sdk_kind(&mut val_sdk, r, sk);
                                         }

@@ -1205,8 +1205,8 @@ fn analyze_closure_callability(
                     }
                     Op::Phi { entries } => {
                         if let Some(res) = inst.result {
-                            for (_, incoming) in entries {
-                                if let Some(outs) = copy_edges.get_mut(incoming.index()) {
+                            for entry in entries {
+                                if let Some(outs) = copy_edges.get_mut(entry.value.index()) {
                                     outs.push(res);
                                 }
                             }
@@ -1449,8 +1449,8 @@ fn resolve_into(
                 }) => stack.push(*src),
                 Some(Op::Phi { entries }) => {
                     info.has_phi = true;
-                    for (_, v) in entries {
-                        stack.push(*v);
+                    for entry in entries {
+                        stack.push(entry.value);
                     }
                 }
                 Some(op) if is_keyed_alloc(op) => {

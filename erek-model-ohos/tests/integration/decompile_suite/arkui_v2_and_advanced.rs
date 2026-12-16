@@ -190,14 +190,14 @@ fn emit_v2_init_param_branch(
         b_join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_then,
                         kind: EdgeKind::Normal,
                     },
                     then_val,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b_else,
                         kind: EdgeKind::Normal,
@@ -1900,14 +1900,14 @@ fn arkui_block_deep_render_recycle_builder_param_dialog_extend_and_top_builder()
             b_join,
             Op::Phi {
                 entries: vec![
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_then,
                             kind: EdgeKind::Normal,
                         },
                         parent_p,
                     ),
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_else,
                             kind: EdgeKind::Normal,
@@ -2262,14 +2262,14 @@ fn arkui_block_deep_render_recycle_builder_param_dialog_extend_and_top_builder()
             b_join,
             Op::Phi {
                 entries: vec![
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_then,
                             kind: EdgeKind::Normal,
                         },
                         recycle_p,
                     ),
-                    (
+                    erek_ir::PhiInput::new(
                         Edge {
                             from: b_else,
                             kind: EdgeKind::Normal,
@@ -2875,14 +2875,14 @@ fn arkui_try_unwrapping_preserves_swallowing_recovery_nested_try_notes_and_ui_ca
                 h1,
                 Op::Phi {
                     entries: vec![
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: b_ui_try,
                                 kind: EdgeKind::Exceptional,
                             },
                             undef_b0,
                         ),
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: h0,
                                 kind: EdgeKind::Exceptional,
@@ -2943,14 +2943,14 @@ fn arkui_try_unwrapping_preserves_swallowing_recovery_nested_try_notes_and_ui_ca
                 join,
                 Op::Phi {
                     entries: vec![
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: run,
                                 kind: EdgeKind::Normal,
                             },
                             exc1,
                         ),
-                        (
+                        erek_ir::PhiInput::new(
                             Edge {
                                 from: def,
                                 kind: EdgeKind::Normal,

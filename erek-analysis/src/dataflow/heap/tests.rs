@@ -60,14 +60,14 @@ fn phi_merge_is_weak() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     erek_ir::Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     a,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     erek_ir::Edge {
                         from: e,
                         kind: EdgeKind::Normal,
@@ -622,14 +622,14 @@ fn value_has_local_phi_matches_resolve_alloc_sites_has_phi() {
         join,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     erek_ir::Edge {
                         from: t,
                         kind: EdgeKind::Normal,
                     },
                     left_obj,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     erek_ir::Edge {
                         from: e,
                         kind: EdgeKind::Normal,

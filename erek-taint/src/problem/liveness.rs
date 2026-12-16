@@ -60,8 +60,8 @@ pub(super) fn for_each_local_taint_operand(
         Op::StaticBinary { op, .. } if op.is_three_way_cmp() => {}
         Op::PutLexVar { value, .. } => f(*value),
         Op::DefineFunc { captures, .. } => {
-            for &(_, cv) in captures {
-                f(cv);
+            for c in captures {
+                f(c.value);
             }
         }
         Op::StoreProp { value, .. }
@@ -1420,25 +1420,18 @@ pub(super) fn collect_proxy_bridge_seeds(
                 kind: CallKind::New | CallKind::NewSpread,
                 ..
             } => {
-                if let Some(ValueDef::Inst(cls_iid)) = module.value(*callee).map(|v| v.def)
-                    && let Some(Op::DefineClass(data) | Op::DefineSendableClass(data)) =
-                        module.inst(cls_iid).map(|i| &i.op)
-                    && let Some(ConstView::ArrayLiteral(items)) = module.consts.get(data.members)
+                if let Some(ValueDef::Inst(cls_iid)) =
+                    module.value(peel_movs_fast(module, *callee)).map(|v| v.def)
+                    && let Some(cls_inst) = module.inst(cls_iid)
                 {
-                    let mut pending: Option<&str> = None;
-                    for &it_cid in items {
-                        match module.consts.get(it_cid) {
-                            Some(ConstView::String(s)) => pending = module.sym.resolve(s),
-                            Some(ConstView::MethodRef { func: mfid, .. }) => {
-                                if let Some(mname) = pending.take()
-                                    && name_allowed(mname)
-                                {
-                                    candidate_funcs.push(mfid);
-                                }
-                            }
-                            _ => {}
+                    cls_inst.op.for_each_class_method(module, |m| {
+                        if let Some(sym) = m.key_sym
+                            && let Some(mname) = module.sym.resolve(sym)
+                            && name_allowed(mname)
+                        {
+                            candidate_funcs.push(m.func);
                         }
-                    }
+                    });
                 }
             }
             _ => {}

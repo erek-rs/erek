@@ -1278,3 +1278,293 @@ fn metro_alloc_closure_in_earlier_block_does_not_clobber_define_func_explicit_en
         post_vr.errors
     );
 }
+
+#[test]
+fn metro_switch_phi_env_and_named_captures_rewrite_cleanly() {
+    use erek_ir::FuncBuilder;
+    use erek_ir::op::{Capture, EnvBase, LexEnvKind, PhiInput, SwitchCase, SwitchData};
+    use erek_ir::ty::Ty;
+
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_global, b_global, _) = b.add_func(
+        gcid,
+        "global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    let (f_target_mod, b_target_mod, _) = b.add_func(
+        gcid,
+        "mod7_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    b.ret(b_target_mod, None);
+
+    let (f_lex_child, b_lex_child, _) = b.add_func(
+        gcid,
+        "phi_env_child",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    let (f_cap_child, b_cap_child, _) = b.add_func(
+        gcid,
+        "named_capture_child",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+
+    let cap_req_sym = b.intern("__captured_metro_req");
+    let cap_dm_sym = b.intern("__captured_metro_dm");
+
+    // Build `mod0_factory` via `FuncBuilder` exercising `SwitchData` / `SwitchCase`,
+    // `FuncBuilder::emit_phi_edges` / `PhiInput::normal`, and `Op::DefineFunc` `Capture::new`.
+    let f_factory = {
+        let factory_name = b.intern("mod0_factory");
+        let param_tys = vec![Ty::Any; 8];
+        let mut fb = FuncBuilder::in_class(
+            &mut b.module,
+            gcid,
+            factory_name,
+            FunctionKind::Function,
+            erek_ir::Dialect::DynamicEcma,
+            abi,
+            &param_tys,
+        );
+        let p_req = fb.param(2).expect("param 2 (_$$_REQUIRE)");
+        let p_mid = fb.param(4).expect("param 4 (moduleId)");
+        let p_dm = fb.param(7).expect("param 7 (_dependencyMap)");
+
+        let b_case0 = fb.new_block();
+        let b_default = fb.new_block();
+        let b_join = fb.new_block();
+
+        let entry_env = fb.emit_val(
+            Op::GetEnv {
+                env: EnvBase::Current,
+                level: 0,
+            },
+            Ty::Any,
+        );
+        let shared_env = fb.emit_val(
+            Op::NewLexEnv {
+                parent: EnvBase::Value(entry_env),
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+            Ty::Any,
+        );
+        fb.emit_void(Op::PutLexVar {
+            env: EnvBase::Value(shared_env),
+            level: 0,
+            slot: 0,
+            value: p_req,
+            kind: LexEnvKind::Plain,
+        });
+        fb.emit_void(Op::PutLexVar {
+            env: EnvBase::Value(shared_env),
+            level: 0,
+            slot: 1,
+            value: p_dm,
+            kind: LexEnvKind::Plain,
+        });
+        let case_zero_cid = fb.module_mut().consts.intern(Const::Int32(0));
+        fb.emit_void(Op::Switch(Box::new(SwitchData {
+            discriminant: p_mid,
+            cases: vec![SwitchCase::new(case_zero_cid, b_case0)],
+            default_dest: b_default,
+        })));
+
+        fb.switch_to_block(b_case0);
+        let env_left = fb.emit_val(
+            Op::NewLexEnv {
+                parent: EnvBase::Value(shared_env),
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+            Ty::Any,
+        );
+        fb.branch(b_join);
+
+        fb.switch_to_block(b_default);
+        let env_right = fb.emit_val(
+            Op::NewLexEnv {
+                parent: EnvBase::Value(shared_env),
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+            Ty::Any,
+        );
+        fb.branch(b_join);
+
+        fb.switch_to_block(b_join);
+        let phi_env = fb.emit_phi_edges(
+            vec![
+                PhiInput::normal(b_case0, env_left),
+                PhiInput::normal(b_default, env_right),
+            ],
+            Ty::Any,
+        );
+        let undef = fb.const_val(Const::Undefined);
+        let lex_fn = fb.emit_val(
+            Op::DefineFunc {
+                body: f_lex_child,
+                env: EnvBase::Value(phi_env),
+                captures: Vec::new(),
+                length: 0,
+            },
+            Ty::Any,
+        );
+        let _ = fb.emit_val(
+            Op::Call {
+                callee: lex_fn,
+                this: Some(undef),
+                args: Vec::new(),
+                kind: erek_ir::op::CallKind::Direct,
+            },
+            Ty::Any,
+        );
+        let cap_fn = fb.emit_val(
+            Op::DefineFunc {
+                body: f_cap_child,
+                env: EnvBase::Current,
+                captures: vec![
+                    Capture::new(cap_req_sym, p_req),
+                    Capture::new(cap_dm_sym, p_dm),
+                ],
+                length: 0,
+            },
+            Ty::Any,
+        );
+        let _ = fb.emit_val(
+            Op::Call {
+                callee: cap_fn,
+                this: Some(undef),
+                args: Vec::new(),
+                kind: erek_ir::op::CallKind::Direct,
+            },
+            Ty::Any,
+        );
+        fb.ret(None);
+        fb.func_id()
+    };
+
+    // `f_lex_child`: `GetEnv(Current, 0)` sees the `Phi` LCA `[shared_env]` and loads slots 0 & 1.
+    {
+        let c_env = b
+            .emit_val(
+                b_lex_child,
+                Op::GetEnv {
+                    env: EnvBase::Current,
+                    level: 0,
+                },
+            )
+            .1;
+        let req = b
+            .emit_val(
+                b_lex_child,
+                Op::GetLexVar {
+                    env: EnvBase::Value(c_env),
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            )
+            .1;
+        let dm = b
+            .emit_val(
+                b_lex_child,
+                Op::GetLexVar {
+                    env: EnvBase::Value(c_env),
+                    level: 0,
+                    slot: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            )
+            .1;
+        let dep0 = b.load_idx(b_lex_child, dm, 0);
+        let undef = b.const_undef(b_lex_child);
+        let m = b.call(b_lex_child, req, Some(undef), vec![dep0]);
+        b.ret(b_lex_child, Some(m));
+    }
+
+    // `f_cap_child`: reads `Capture::new` bindings via `TryGetGlobal` and calls `req(dm[0])`.
+    {
+        let req = b
+            .emit_val(
+                b_cap_child,
+                Op::TryGetGlobal {
+                    name: cap_req_sym,
+                    default: None,
+                },
+            )
+            .1;
+        let dm = b
+            .emit_val(
+                b_cap_child,
+                Op::TryGetGlobal {
+                    name: cap_dm_sym,
+                    default: None,
+                },
+            )
+            .1;
+        let dep0 = b.load_idx(b_cap_child, dm, 0);
+        let undef = b.const_undef(b_cap_child);
+        let m = b.call(b_cap_child, req, Some(undef), vec![dep0]);
+        b.ret(b_cap_child, Some(m));
+    }
+
+    {
+        let d_fn = b.get_global(b_global, "__d");
+        let undef = b.const_undef(b_global);
+
+        let c0 = b.define_func(b_global, f_factory, 7);
+        let id0 = b.const_i32(b_global, 0);
+        let dm0 = b.const_u32_array(b_global, &[7]);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0]);
+
+        let c1 = b.define_func(b_global, f_target_mod, 7);
+        let id1 = b.const_i32(b_global, 7);
+        let dm1 = b.const_u32_array(b_global, &[]);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c1, id1, dm1]);
+
+        let r_fn = b.get_global(b_global, "__r");
+        let z = b.const_i32(b_global, 0);
+        let _ = b.call(b_global, r_fn, Some(undef), vec![z]);
+        b.ret(b_global, None);
+    }
+
+    let pre_vr = verify_module(&b.module);
+    assert!(
+        pre_vr.is_ok(),
+        "pre-recovery IR must verify cleanly: {:?}",
+        pre_vr.errors
+    );
+
+    let stats = recover_metro_modules(&mut b.module);
+    assert_eq!(stats.modules_recovered, 2);
+    assert_eq!(stats.functions_rehomed, 4);
+    assert_eq!(
+        stats.factory_requires_rewritten, 2,
+        "both PhiInput env-meet child and Capture::new child must rewrite _$$_REQUIRE"
+    );
+    assert_eq!(stats.global_requires_rewritten, 1);
+
+    let post_vr = verify_module(&b.module);
+    assert!(
+        post_vr.is_ok(),
+        "post-recovery IR must verify cleanly: {:?}",
+        post_vr.errors
+    );
+}

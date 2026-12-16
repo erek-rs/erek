@@ -227,20 +227,8 @@ fn must_alias_honesty_on_phi_and_unbalanced() {
         join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: t,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    a,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: e,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    a,
-                ),
+                erek_ir::PhiInput::normal(t, a),
+                erek_ir::PhiInput::normal(e, a),
             ],
         },
     );
@@ -795,20 +783,8 @@ fn out_of_bounds_ids_and_balanced_module_hop_context_preservation() {
         b_w_join,
         Op::Phi {
             entries: vec![
-                (
-                    erek_ir::Edge {
-                        from: b_w_left,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    imp_val,
-                ),
-                (
-                    erek_ir::Edge {
-                        from: b_w_right,
-                        kind: erek_ir::EdgeKind::Normal,
-                    },
-                    p_w[3],
-                ),
+                erek_ir::PhiInput::normal(b_w_left, imp_val),
+                erek_ir::PhiInput::normal(b_w_right, p_w[3]),
             ],
         },
     );

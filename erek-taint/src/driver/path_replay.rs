@@ -681,7 +681,7 @@ fn can_inst_mint_fact(
                         break;
                     };
                     if phi_i.result == Some(*v)
-                        && entries.iter().any(|(e, _)| e.from == p_inst.block)
+                        && entries.iter().any(|entry| entry.edge.from == p_inst.block)
                     {
                         return true;
                     }

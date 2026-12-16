@@ -80,9 +80,9 @@ impl SsaBuilder {
 
             let mut same: Option<ValueId> = None;
             let mut non_trivial = false;
-            for (_, op_val) in &mut entries {
-                let resolved = self.resolve_alias(*op_val);
-                *op_val = resolved;
+            for entry in &mut entries {
+                let resolved = self.resolve_alias(entry.value);
+                entry.value = resolved;
                 if resolved == p_val {
                     continue; // self-reference
                 }
@@ -99,7 +99,8 @@ impl SsaBuilder {
                 // Keep live non-trivial phi's operands canonicalized and ensure
                 // `p_val` is subscribed to any phi operand it now references
                 // after intermediate forwarding.
-                for &(_, op_val) in &entries {
+                for entry in &entries {
+                    let op_val = entry.value;
                     if op_val != p_val && self.phi_insts.contains_key(&op_val) {
                         let users = self.phi_users.entry(op_val).or_default();
                         if !users.contains(&p_val) {
@@ -186,9 +187,9 @@ impl SsaBuilder {
                     self.phi_insts.entry(phi_val).or_insert(iid);
                     if let Op::Phi { entries } = &mut insts[iid.index()].op {
                         let mut operand_phis: Vec<ValueId> = Vec::new();
-                        for (_, v) in entries.iter_mut() {
-                            let resolved = self.resolve_alias(*v);
-                            *v = resolved;
+                        for entry in entries.iter_mut() {
+                            let resolved = self.resolve_alias(entry.value);
+                            entry.value = resolved;
                             if resolved != phi_val && self.phi_insts.contains_key(&resolved) {
                                 operand_phis.push(resolved);
                             }

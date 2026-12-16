@@ -333,7 +333,7 @@ fn dangling_jump_targets_fail_with_unresolved_label() {
 #[test]
 fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_bit() {
     use erek_abc_ir::lower::{LowerOptions, fusion, isel, regalloc};
-    use erek_ir::{BinOp, CmpOp, Const, Edge, EdgeKind, UnOp, verify_module};
+    use erek_ir::{BinOp, CmpOp, Const, PhiInput, UnOp, verify_module};
 
     // 1. Single-block zero-reallocation buffer reuse check.
     {
@@ -453,38 +453,14 @@ fn layout_owned_reuses_single_block_buffer_and_matches_borrowed_layout_bit_for_b
 
         module.insts[phi_a_iid.index()].op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_true,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_true,
-                ),
-                (
-                    Edge {
-                        from: b_false,
-                        kind: EdgeKind::Normal,
-                    },
-                    p0,
-                ),
+                PhiInput::normal(b_true, v_true),
+                PhiInput::normal(b_false, p0),
             ],
         };
         module.insts[phi_b_iid.index()].op = Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_true,
-                        kind: EdgeKind::Normal,
-                    },
-                    p1,
-                ),
-                (
-                    Edge {
-                        from: b_false,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_false,
-                ),
+                PhiInput::normal(b_true, p1),
+                PhiInput::normal(b_false, v_false),
             ],
         };
         module.functions[func.index()].try_regions.push(TryRegion {

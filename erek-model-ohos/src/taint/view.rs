@@ -174,8 +174,8 @@ pub(super) fn populate_ohos_view_edges(
                 };
                 match &dinst.op {
                     Op::Phi { entries } => {
-                        for (_, inc) in entries {
-                            stack.push(*inc);
+                        for entry in entries {
+                            stack.push(entry.value);
                         }
                     }
                     Op::LoadProp {
@@ -246,7 +246,7 @@ pub(super) fn populate_ohos_view_edges(
                     }
                     Op::Phi { entries } => {
                         if !entries.is_empty()
-                            && entries.iter().all(|(_, inc)| sub_mgr_vals.contains(inc))
+                            && entries.iter().all(|e| sub_mgr_vals.contains(&e.value))
                             && let Some(r) = inst.result
                         {
                             sub_mgr_vals.insert(r);

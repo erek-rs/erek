@@ -22,7 +22,7 @@
 use crate::common::V2Builder;
 use erek_ir::{
     BinOp, BlockId, CallKind, CmpOp, ConstView, DynPrim, Edge, EdgeKind, EnvBase, FuncId,
-    FunctionKind, Modifiers, Module, Op, Ty, UnOp, ValueDef, verify_module,
+    FunctionKind, Modifiers, Module, Op, PhiInput, Ty, UnOp, ValueDef, verify_module,
 };
 use erek_opt::dce::{Adce, CfgSimplify};
 use erek_opt::inline::{InlinePolicy, inline_module};
@@ -77,13 +77,7 @@ fn sccp_and_cfg_simplify_fold_throws_prune_exc_edges_and_sweep_dead_handler() {
         // `may_throw == true` pre-SCCP, and folds to `LoadConst(30.0)` in SCCP!
         b.set_insert_block(try_arith);
         let x = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Normal,
-                },
-                v_ten,
-            )],
+            entries: vec![PhiInput::normal(entry, v_ten)],
         });
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
@@ -112,20 +106,8 @@ fn sccp_and_cfg_simplify_fold_throws_prune_exc_edges_and_sweep_dead_handler() {
         b.set_insert_block(handler);
         let hphi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: try_arith,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v_ten,
-                ),
-                (
-                    Edge {
-                        from: dead_throw,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v_twenty,
-                ),
+                PhiInput::exceptional(try_arith, v_ten),
+                PhiInput::exceptional(dead_throw, v_twenty),
             ],
         });
         b.emit_void(Op::Branch { dest: join });
@@ -133,20 +115,8 @@ fn sccp_and_cfg_simplify_fold_throws_prune_exc_edges_and_sweep_dead_handler() {
         b.set_insert_block(join);
         let (jp_id, jp_val) = b.emit(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: norm_ok,
-                        kind: EdgeKind::Normal,
-                    },
-                    sum,
-                ),
-                (
-                    Edge {
-                        from: handler,
-                        kind: EdgeKind::Normal,
-                    },
-                    hphi,
-                ),
+                PhiInput::normal(norm_ok, sum),
+                PhiInput::normal(handler, hphi),
             ],
         });
         join_phi_iid = jp_id;
@@ -253,13 +223,7 @@ fn sccp_and_cfg_simplify_partial_throw_fold_collapses_catch_phi_and_keeps_protec
 
         b.set_insert_block(p_folded);
         let x = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Normal,
-                },
-                v_a,
-            )],
+            entries: vec![PhiInput::normal(entry, v_a)],
         });
         let folded_sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
@@ -279,20 +243,8 @@ fn sccp_and_cfg_simplify_partial_throw_fold_collapses_catch_phi_and_keeps_protec
         b.set_insert_block(handler);
         let (hid, hval) = b.emit(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: p_folded,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v_a,
-                ),
-                (
-                    Edge {
-                        from: p_live_throw,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v_b,
-                ),
+                PhiInput::exceptional(p_folded, v_a),
+                PhiInput::exceptional(p_live_throw, v_b),
             ],
         });
         hphi_iid = hid;
@@ -301,27 +253,9 @@ fn sccp_and_cfg_simplify_partial_throw_fold_collapses_catch_phi_and_keeps_protec
         b.set_insert_block(exit);
         let out_phi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: p_folded,
-                        kind: EdgeKind::Normal,
-                    },
-                    folded_sum,
-                ),
-                (
-                    Edge {
-                        from: p_live_throw,
-                        kind: EdgeKind::Normal,
-                    },
-                    live_v,
-                ),
-                (
-                    Edge {
-                        from: handler,
-                        kind: EdgeKind::Normal,
-                    },
-                    hval.unwrap(),
-                ),
+                PhiInput::normal(p_folded, folded_sum),
+                PhiInput::normal(p_live_throw, live_v),
+                PhiInput::normal(handler, hval.unwrap()),
             ],
         });
         b.emit_void(Op::Return {
@@ -386,13 +320,7 @@ fn normal_reachable_handler_using_exception_param_retains_try_region_and_verifie
 
         b.set_insert_block(try_bb);
         let x = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Normal,
-                },
-                v5,
-            )],
+            entries: vec![PhiInput::normal(entry, v5)],
         });
         let sum = b.emit_val(Op::BinaryOp {
             op: BinOp::Add,
@@ -405,20 +333,8 @@ fn normal_reachable_handler_using_exception_param_retains_try_region_and_verifie
         b.set_insert_block(handler);
         let hphi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v5,
-                ),
-                (
-                    Edge {
-                        from: try_bb,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v9,
-                ),
+                PhiInput::normal(entry, v5),
+                PhiInput::exceptional(try_bb, v9),
             ],
         });
         let cmp = b.emit_val(Op::Compare {
@@ -556,13 +472,7 @@ fn cfg_simplify_merges_same_throw_status_only_and_preserves_protected_region() {
 
         b.set_insert_block(handler);
         let (hid, hval) = b.emit(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: b_throw,
-                    kind: EdgeKind::Exceptional,
-                },
-                c1,
-            )],
+            entries: vec![PhiInput::exceptional(b_throw, c1)],
         });
         hphi_iid = hid;
         b.emit_void(Op::Return { value: hval });
@@ -652,27 +562,9 @@ fn cfg_simplify_isolates_normal_vs_exceptional_handler_phi_entries() {
         // `(phi, t2)` with `c_norm`!).
         let hphi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: t1,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    c_exc,
-                ),
-                (
-                    Edge {
-                        from: t2,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    c_exc,
-                ),
-                (
-                    Edge {
-                        from: t2,
-                        kind: EdgeKind::Normal,
-                    },
-                    c_norm,
-                ),
+                PhiInput::exceptional(t1, c_exc),
+                PhiInput::exceptional(t2, c_exc),
+                PhiInput::normal(t2, c_norm),
             ],
         });
         b.emit_void(Op::Return { value: Some(hphi) });
@@ -763,13 +655,7 @@ fn inline_pure_and_mixed_callees_in_try_region_prunes_non_throwing_exc_edges() {
         let _exc = b.add_try(vec![call_block], handler);
         b.set_insert_block(handler);
         let hphi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: call_block,
-                    kind: EdgeKind::Exceptional,
-                },
-                fallback,
-            )],
+            entries: vec![PhiInput::exceptional(call_block, fallback)],
         });
         b.emit_void(Op::Return { value: Some(hphi) });
     }
@@ -854,13 +740,7 @@ fn inline_pure_and_mixed_callees_in_try_region_prunes_non_throwing_exc_edges() {
         let _exc = b.add_try(vec![cb], mix_handler);
         b.set_insert_block(mix_handler);
         let hphi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: cb,
-                    kind: EdgeKind::Exceptional,
-                },
-                c0,
-            )],
+            entries: vec![PhiInput::exceptional(cb, c0)],
         });
         b.emit_void(Op::Return { value: Some(hphi) });
     }
@@ -1054,13 +934,7 @@ fn inline_preserves_narrow_call_result_ty_for_downstream_protected_tonumber() {
 
             b.set_insert_block(handler);
             let hphi = b.emit_val(Op::Phi {
-                entries: vec![(
-                    Edge {
-                        from: call_bb,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    init_v,
-                )],
+                entries: vec![PhiInput::exceptional(call_bb, init_v)],
             });
             b.emit_void(Op::Return { value: Some(hphi) });
         }
@@ -1128,23 +1002,11 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
 
         b.set_insert_block(p_abs);
         let typed_phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: p_head,
-                    kind: EdgeKind::Normal,
-                },
-                untyped_in,
-            )],
+            entries: vec![PhiInput::normal(p_head, untyped_in)],
         });
         b.module.values[typed_phi.index()].ty = Ty::DynPrim(DynPrim::Number);
         let untyped_phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: p_head,
-                    kind: EdgeKind::Normal,
-                },
-                side,
-            )],
+            entries: vec![PhiInput::normal(p_head, side)],
         });
         let coerced = b.emit_val(Op::UnaryOp {
             op: UnOp::ToNumber,
@@ -1166,13 +1028,7 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
 
         b.set_insert_block(handler);
         let hphi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: throw_bb,
-                    kind: EdgeKind::Exceptional,
-                },
-                c0,
-            )],
+            entries: vec![PhiInput::exceptional(throw_bb, c0)],
         });
         b.emit_void(Op::Return { value: Some(hphi) });
     }
@@ -1243,53 +1099,17 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
         b.set_insert_block(inner_handler);
         let narrow_phi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: outer_throw,
-                        kind: EdgeKind::Normal,
-                    },
-                    untyped_in,
-                ),
-                (
-                    Edge {
-                        from: inner_non_throwing,
-                        kind: EdgeKind::Normal,
-                    },
-                    untyped_in,
-                ),
-                (
-                    Edge {
-                        from: inner_non_throwing,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    c1,
-                ),
+                PhiInput::normal(outer_throw, untyped_in),
+                PhiInput::normal(inner_non_throwing, untyped_in),
+                PhiInput::exceptional(inner_non_throwing, c1),
             ],
         });
         b.module.values[narrow_phi.index()].ty = Ty::DynPrim(DynPrim::Number);
         let surviving_phi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: outer_throw,
-                        kind: EdgeKind::Normal,
-                    },
-                    c1,
-                ),
-                (
-                    Edge {
-                        from: inner_non_throwing,
-                        kind: EdgeKind::Normal,
-                    },
-                    c2,
-                ),
-                (
-                    Edge {
-                        from: inner_non_throwing,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    c2,
-                ),
+                PhiInput::normal(outer_throw, c1),
+                PhiInput::normal(inner_non_throwing, c2),
+                PhiInput::exceptional(inner_non_throwing, c2),
             ],
         });
         let coerced = b.emit_val(Op::UnaryOp {
@@ -1310,13 +1130,7 @@ fn cfg_simplify_and_adce_preserve_narrow_phi_ty_in_protected_blocks() {
 
         b.set_insert_block(outer_handler);
         let ohphi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: outer_throw,
-                    kind: EdgeKind::Exceptional,
-                },
-                c1,
-            )],
+            entries: vec![PhiInput::exceptional(outer_throw, c1)],
         });
         b.emit_void(Op::Return { value: Some(ohphi) });
     }

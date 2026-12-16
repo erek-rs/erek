@@ -12,7 +12,7 @@ use crate::module::{
     ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, ModuleRecord, ModuleRecordKind,
     SourceLang,
 };
-use crate::op::{BinOp, DefineClassData, EnvBase, LexEnvKind, SwitchData};
+use crate::op::{BinOp, DefineClassData, EnvBase, LexEnvKind, SwitchCase, SwitchData};
 use crate::ty::DynPrim;
 use crate::verify::verify_module;
 
@@ -137,8 +137,8 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
     let mut sw = Op::Switch(Box::new(SwitchData {
         discriminant: ValueId::new(4),
         cases: vec![
-            (ConstId::new(1), BlockId::new(10)),
-            (ConstId::new(2), BlockId::new(20)),
+            SwitchCase::new(ConstId::new(1), BlockId::new(10)),
+            SwitchCase::new(ConstId::new(2), BlockId::new(20)),
         ],
         default_dest: BlockId::new(30),
     }));
@@ -156,8 +156,8 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
         Op::Switch(Box::new(SwitchData {
             discriminant: ValueId::new(104),
             cases: vec![
-                (ConstId::new(51), BlockId::new(15)),
-                (ConstId::new(52), BlockId::new(25)),
+                SwitchCase::new(ConstId::new(51), BlockId::new(15)),
+                SwitchCase::new(ConstId::new(52), BlockId::new(25)),
             ],
             default_dest: BlockId::new(35),
         }))
@@ -550,7 +550,7 @@ fn fragment_remapper_shifts_function_and_module_record_arenas_and_verifies() {
 
     let mut sw_op = Op::Switch(Box::new(SwitchData {
         discriminant: ValueId::new(0),
-        cases: vec![(ConstId::new(0), BlockId::new(0))],
+        cases: vec![SwitchCase::new(ConstId::new(0), BlockId::new(0))],
         default_dest: BlockId::new(1),
     }));
     sw_op.remap_ids(&mut remapper);
@@ -558,7 +558,7 @@ fn fragment_remapper_shifts_function_and_module_record_arenas_and_verifies() {
         sw_op,
         Op::Switch(Box::new(SwitchData {
             discriminant: ValueId::new(2),
-            cases: vec![(const_map[0], BlockId::new(1))],
+            cases: vec![SwitchCase::new(const_map[0], BlockId::new(1))],
             default_dest: BlockId::new(2),
         }))
     );

@@ -27,9 +27,9 @@
 use crate::common;
 use erek_ir::verify_module;
 use erek_ir::{
-    BinOp, CallKind, EnvBase, FuncId, FunctionKind, Module, Op, ValueId, VerifyErrorKind,
+    BinOp, BlockId, CallKind, EnvBase, FuncId, FunctionKind, Module, Op, PhiInput, ValueId,
+    VerifyErrorKind,
 };
-use erek_ir::{BlockId, EdgeKind};
 
 use common::V2Builder;
 
@@ -117,13 +117,7 @@ fn build_n44_probe() -> (Module, FuncId, FuncId, BlockId, BlockId, BlockId) {
         // b_next: a phi fed by the call block, then return.
         b.set_insert_block(b_next);
         let phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                erek_ir::Edge {
-                    from: b_call,
-                    kind: EdgeKind::Normal,
-                },
-                s,
-            )],
+            entries: vec![PhiInput::normal(b_call, s)],
         });
         b.emit_void(Op::Return { value: Some(phi) });
 

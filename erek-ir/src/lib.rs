@@ -68,14 +68,15 @@
 //!      (`Current` or explicit SSA `Value(ValueId)`), [`Op::LoadModuleVar`],
 //!      [`Op::RequireModule`], and [`Op::DynamicImport`];
 //!    - Unified [`Op::Call`] parameterized by [`CallKind`], [`Op::DefineFunc`]
-//!      with explicit captures, and boxed [`DefineClassData`]
+//!      with explicit [`Capture`]s, and boxed [`DefineClassData`]
 //!      ([`Op::DefineClass`], [`Op::DefineSendableClass`]);
-//!    - Generator/async suspension ops, TDZ/super guards, [`Op::Phi`], void
-//!      throwing [`Op::Throw`] (followed by terminator [`Op::Unreachable`] on
-//!      unconditional throw paths), and the five block terminators
-//!      ([`Op::is_terminator`]: [`Op::Branch`], [`Op::CondBranch`],
-//!      [`Op::Switch`]`(Box<`[`SwitchData`]`>)`, [`Op::Return`], and
-//!      [`Op::Unreachable`]).
+//!    - Generator/async suspension ops ([`CoroutineTransfer`]), TDZ/super
+//!      guards, [`Op::Phi`] ([`PhiInput`]), void throwing [`Op::Throw`]
+//!      (followed by terminator [`Op::Unreachable`] on unconditional throw
+//!      paths), and the five block terminators ([`Op::is_terminator`]:
+//!      [`Op::Branch`], [`Op::CondBranch`],
+//!      [`Op::Switch`]`(Box<`[`SwitchData`]`>)` ([`SwitchCase`]),
+//!      [`Op::Return`], and [`Op::Unreachable`]).
 //! 2. **Orthogonal [`Dialect::StaticArkTS`] Typed Operations (`28` variants)**:
 //!    Dynamic JS operators carry `ToPrimitive` / `valueOf` / `Proxy` side
 //!    effects and are **never** overloaded with static fixed-width semantics.
@@ -326,9 +327,10 @@ pub use module::{
     Signature, SourceLang,
 };
 pub use op::{
-    BinOp, CallKind, CmpOp, DefineClassData, EnvBase, EtsAsyncKind, LexEnvKind, MemberAttrs,
-    ModuleVarKind, Op, OwnStoreKind, PropKey, ResumeMode, StaticBinOp, StaticCmpOp, StaticCmpTy,
-    StaticElemTy, StaticScalarTy, StaticUnOp, SuperCheck, SuperKey, SwitchData, UnOp,
+    BinOp, CallKind, Capture, CmpOp, CoroutineTransfer, DefineClassData, EnvBase, EtsAsyncKind,
+    LexEnvKind, MemberAttrs, ModuleVarKind, Op, OwnStoreKind, PhiInput, PropKey, ResumeMode,
+    StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp, SuperCheck,
+    SuperKey, SwitchCase, SwitchData, UnOp,
 };
 pub use query::peel_movs;
 pub use remap::{IdRemapper, modules_structurally_eq};

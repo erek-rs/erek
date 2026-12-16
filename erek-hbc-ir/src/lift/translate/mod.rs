@@ -226,9 +226,9 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
                     if entries.is_empty() {
                         return (None, true);
                     }
-                    for &(_, incoming) in entries {
-                        if visited.insert(incoming) {
-                            stack.push(incoming);
+                    for entry in entries {
+                        if visited.insert(entry.value) {
+                            stack.push(entry.value);
                         }
                     }
                 }
@@ -274,9 +274,9 @@ impl<B: HbcLiftBackend> FnLiftCtx<'_, B> {
                     }
                 }
                 Op::Phi { entries } if !entries.is_empty() => {
-                    for &(_, incoming) in entries {
-                        if visited.insert(incoming) {
-                            stack.push(incoming);
+                    for entry in entries {
+                        if visited.insert(entry.value) {
+                            stack.push(entry.value);
                         }
                     }
                 }

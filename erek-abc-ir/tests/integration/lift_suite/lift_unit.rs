@@ -13,7 +13,7 @@ use erek_abc::{AccessFlags, Builder, FieldValue, SourceLang, Type, decode};
 use erek_abc_ir::lift::{LiftError, SuperKeyForm, lift_file, super_key};
 use erek_ir::{
     self, AnnValue, Const, EdgeKind, ExportDecl, FunctionKind as IrFunctionKind, ImportDecl, Op,
-    ValueDef,
+    PhiInput, ValueDef,
 };
 
 /// Builder helper: run `setup`, finalize, decode.
@@ -1007,7 +1007,7 @@ fn r2_d1_try_splits_before_reg_write_after_throwing_call() {
     let mut joined_bools = Vec::new();
     for &iid in &handler_block.insts {
         if let Op::Phi { entries } = &ir.insts[iid.index()].op {
-            for (edge, val) in entries {
+            for &PhiInput { edge, value: val } in entries {
                 assert_eq!(edge.kind, EdgeKind::Exceptional);
                 if let ValueDef::Inst(def_iid) = ir.values[val.index()].def
                     && let Op::LoadConst(cid) = ir.insts[def_iid.index()].op
@@ -1315,7 +1315,7 @@ fn issue_100a_mixed_throwing_and_non_throwing_protected_blocks_prune_catch_phi()
     for &iid in &h0_block.insts {
         if let Op::Phi { entries } = &seq.insts[iid.index()].op {
             assert_eq!(entries.len(), 2);
-            for (edge, val) in entries {
+            for &PhiInput { edge, value: val } in entries {
                 assert_eq!(edge.kind, EdgeKind::Exceptional);
                 assert!(throwing_prot.contains(&edge.from));
                 let ValueDef::Inst(def_iid) = seq.values[val.index()].def else {
@@ -1934,7 +1934,7 @@ fn issue_100a_mixed_throwing_try_and_normal_jmp_merges_acc_and_exception_param()
     assert_eq!(entries.len(), 2);
     let mut saw_normal_42 = false;
     let mut saw_exc_param = false;
-    for &(edge, val) in entries {
+    for &PhiInput { edge, value: val } in entries {
         match edge.kind {
             EdgeKind::Normal => {
                 if let ValueDef::Inst(di) = ir.values[val.index()].def

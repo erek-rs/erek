@@ -25,8 +25,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::{
-    BlockId, Edge, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, ValueDef, ValueId,
-    normal_succs,
+    BlockId, Edge, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, PhiInput, ValueDef,
+    ValueId, normal_succs,
 };
 
 use crate::FuncPass;
@@ -239,7 +239,7 @@ fn prune_non_throwing_exceptional_edges(module: &mut Module, func: FuncId) -> bo
                 && let Op::Phi { entries } = &mut inst.op
             {
                 let before = entries.len();
-                entries.retain(|(edge, _)| keep_edge(edge));
+                entries.retain(|entry| keep_edge(&entry.edge));
                 if entries.len() != before {
                     changed = true;
                     shrunk_phis.insert(phi_id);
@@ -332,8 +332,8 @@ fn simplify_reduced_phis(module: &mut Module, func: FuncId, seed_phis: &HashSet<
             return None;
         }
         let mut unique: Option<ValueId> = None;
-        for (_, val) in entries {
-            let resolved = resolve_subst(subst, *val);
+        for entry in entries {
+            let resolved = resolve_subst(subst, entry.value);
             if resolved == phi_res {
                 continue;
             }
@@ -390,7 +390,7 @@ fn simplify_reduced_phis(module: &mut Module, func: FuncId, seed_phis: &HashSet<
                         continue;
                     }
                     let uses_subst = module.inst(phi_id).is_some_and(|inst| {
-                        matches!(&inst.op, Op::Phi { entries } if entries.iter().any(|(_, v)| subst.contains_key(v)))
+                        matches!(&inst.op, Op::Phi { entries } if entries.iter().any(|entry| subst.contains_key(&entry.value)))
                     });
                     if !uses_subst {
                         continue;
@@ -577,7 +577,7 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
         }
         for &phi_id in &phis {
             if let Some(Op::Phi { entries }) = module.inst(phi_id).map(|i| &i.op) {
-                for &(edge, val) in entries {
+                for &PhiInput { edge, value: val } in entries {
                     if edge.kind == EdgeKind::Exceptional {
                         handler_phi_vals.insert((phi_id, edge.from), val);
                     }
@@ -643,13 +643,13 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
             let Op::Phi { entries } = &inst.op else {
                 return false;
             };
-            if entries.len() != 1 || entries[0].0.from != bb {
+            if entries.len() != 1 || entries[0].edge.from != bb {
                 return false;
             }
             if let Some(res) = inst.result
-                && entries[0].1 != res
+                && entries[0].value != res
             {
-                let inc = entries[0].1;
+                let inc = entries[0].value;
                 let (Some(res_val), Some(inc_val)) = (module.value(res), module.value(inc)) else {
                     return false;
                 };
@@ -730,7 +730,10 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
                         return None;
                     };
                     let res = inst.result?;
-                    let &(_, inc) = entries.iter().find(|(e, _)| e.from == prev_bb)?;
+                    let inc = entries
+                        .iter()
+                        .find(|entry| entry.edge.from == prev_bb)?
+                        .value;
                     (inc != res).then_some((res, inc))
                 }) else {
                     continue;
@@ -799,9 +802,9 @@ fn contract_chains_once(module: &mut Module, func: FuncId) -> bool {
                 if let Some(inst) = module.inst_mut(phi_id)
                     && let Op::Phi { entries } = &mut inst.op
                 {
-                    for (edge, _) in entries.iter_mut() {
-                        if edge.kind == EdgeKind::Normal && edge.from == tail_bb {
-                            edge.from = head_bb;
+                    for entry in entries.iter_mut() {
+                        if entry.edge.kind == EdgeKind::Normal && entry.edge.from == tail_bb {
+                            entry.edge.from = head_bb;
                         }
                     }
                 }
@@ -926,18 +929,15 @@ fn eliminate_empty_jumps(module: &mut Module, func: FuncId) -> bool {
                 continue;
             };
             if let Op::Phi { entries } = &mut inst.op {
-                let incoming = entries.iter().find(|(e, _)| e.from == bb).map(|(_, v)| *v);
-                entries.retain(|(e, _)| e.from != bb);
+                let incoming = entries
+                    .iter()
+                    .find(|entry| entry.edge.from == bb)
+                    .map(|entry| entry.value);
+                entries.retain(|entry| entry.edge.from != bb);
                 if let Some(value) = incoming {
                     for &pred in &preds {
-                        if !entries.iter().any(|(e, _)| e.from == pred) {
-                            entries.push((
-                                Edge {
-                                    from: pred,
-                                    kind: EdgeKind::Normal,
-                                },
-                                value,
-                            ));
+                        if !entries.iter().any(|entry| entry.edge.from == pred) {
+                            entries.push(PhiInput::normal(pred, value));
                         }
                     }
                 }
@@ -1097,12 +1097,12 @@ fn rebuild_predecessors(module: &mut Module, func: FuncId) {
             if let Op::Phi { entries } = &mut inst.op {
                 let before = entries.len();
                 let mut seen = HashSet::with_capacity(entries.len());
-                entries.retain(|(edge, _)| {
+                entries.retain(|entry| {
                     let valid = match &pred_set {
-                        Some(pset) => pset.contains(edge),
-                        None => preds.contains(edge),
+                        Some(pset) => pset.contains(&entry.edge),
+                        None => preds.contains(&entry.edge),
                     };
-                    valid && seen.insert(*edge)
+                    valid && seen.insert(entry.edge)
                 });
                 if entries.len() != before {
                     shrunk_phis.insert(phi_id);
@@ -1165,12 +1165,15 @@ fn elimination_loses_converging_phi_value(
         let Op::Phi { entries } = &inst.op else {
             return false;
         };
-        let via_bb = entries.iter().find(|(e, _)| e.from == bb).map(|(_, v)| *v);
+        let via_bb = entries
+            .iter()
+            .find(|entry| entry.edge.from == bb)
+            .map(|entry| entry.value);
         converging.iter().any(|&pred| {
             let direct = entries
                 .iter()
-                .find(|(e, _)| e.from == pred)
-                .map(|(_, v)| *v);
+                .find(|entry| entry.edge.from == pred)
+                .map(|entry| entry.value);
             via_bb != direct
         })
     })

@@ -6,7 +6,7 @@
 //! pass-entry guards. Exact post-pass block/phi structure is asserted.
 
 use crate::common;
-use erek_ir::{BlockId, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, ValueId};
+use erek_ir::{BlockId, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, PhiInput, ValueId};
 use erek_opt::FuncPass;
 use erek_opt::dce::{Adce, CfgSimplify};
 
@@ -193,22 +193,7 @@ fn merge_refuses_handler_phi_value_mismatch() {
         let v2 = b.emit_number(2.0);
         // The handler phi disagrees on p and q.
         b.emit_val(Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: p,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: q,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    v2,
-                ),
-            ],
+            entries: vec![PhiInput::exceptional(p, v1), PhiInput::exceptional(q, v2)],
         });
         b.emit_void(Op::Return { value: Some(exc) });
     }
@@ -287,20 +272,8 @@ fn converging_phi_guard_both_arms() {
         b.set_insert_block(t);
         b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: j,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v2, // differs from the via-j value
-                ),
+                PhiInput::normal(j, v1),
+                PhiInput::normal(entry, v2), // differs from the via-j value
             ],
         });
         b.emit_void(Op::Return { value: None });
@@ -335,20 +308,8 @@ fn converging_phi_guard_both_arms() {
         b.set_insert_block(t);
         b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: j,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: entry,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1, // the same value on both converging edges
-                ),
+                PhiInput::normal(j, v1),
+                PhiInput::normal(entry, v1), // the same value on both converging edges
             ],
         });
         b.emit_void(Op::Return { value: None });
@@ -362,7 +323,12 @@ fn converging_phi_guard_both_arms() {
         .iter()
         .flat_map(|&bb| module.blocks[bb.index()].insts.iter())
         .filter_map(|&i| match &module.insts[i.index()].op {
-            Op::Phi { entries } => Some(entries.iter().map(|(e, _)| e.from).collect::<Vec<_>>()),
+            Op::Phi { entries } => Some(
+                entries
+                    .iter()
+                    .map(|entry| entry.edge.from)
+                    .collect::<Vec<_>>(),
+            ),
             _ => None,
         })
         .flatten()
@@ -408,28 +374,10 @@ fn eliminate_empty_jump_rekeys_phi_and_prunes_stale_entries() {
         b.add_predecessor(t, p2);
         let _phi = b.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: j,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: p2,
-                        kind: EdgeKind::Normal,
-                    },
-                    v2,
-                ),
+                PhiInput::normal(j, v1),
+                PhiInput::normal(p2, v2),
                 // A stale entry: `ghost` has no edge into t.
-                (
-                    Edge {
-                        from: BlockId::new(9999),
-                        kind: EdgeKind::Normal,
-                    },
-                    v3,
-                ),
+                PhiInput::normal(BlockId::new(9999), v3),
             ],
         });
         b.emit_void(Op::Return { value: None });
@@ -437,7 +385,7 @@ fn eliminate_empty_jump_rekeys_phi_and_prunes_stale_entries() {
     let changed = run_cfg(&mut module, f);
     assert!(changed);
     assert!(!module.functions[f.index()].blocks.contains(&j));
-    let entries: Vec<(Edge, ValueId)> = module
+    let entries: Vec<PhiInput> = module
         .blocks
         .iter()
         .flat_map(|bb| bb.insts.iter())
@@ -446,7 +394,7 @@ fn eliminate_empty_jump_rekeys_phi_and_prunes_stale_entries() {
             _ => None,
         })
         .expect("the phi survives");
-    let froms: Vec<BlockId> = entries.iter().map(|(e, _)| e.from).collect();
+    let froms: Vec<BlockId> = entries.iter().map(|entry| entry.edge.from).collect();
     let entry = module.functions[f.index()].blocks[0];
     assert!(
         froms.contains(&entry) && froms.contains(&p2),
@@ -629,20 +577,8 @@ fn merge_refuses_mismatched_single_pred_phi() {
         bd.set_insert_block(b);
         let phi = bd.emit_val(Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: a,
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
-                (
-                    Edge {
-                        from: BlockId::new(9999),
-                        kind: EdgeKind::Normal,
-                    },
-                    v1,
-                ),
+                PhiInput::normal(a, v1),
+                PhiInput::normal(BlockId::new(9999), v1),
             ],
         });
         bd.emit_void(Op::Return { value: Some(phi) });
@@ -671,13 +607,7 @@ fn merge_substitutes_nothing_for_self_referential_phi() {
         // Pre-compute the phi's result so the entry can self-reference.
         let phi_val = ValueId::new(bd.module.values.len() as u32);
         let (iid, result) = bd.emit(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: a,
-                    kind: EdgeKind::Normal,
-                },
-                phi_val,
-            )],
+            entries: vec![PhiInput::normal(a, phi_val)],
         });
         assert_eq!(result, Some(phi_val));
         let _ = iid;

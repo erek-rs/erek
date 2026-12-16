@@ -107,8 +107,8 @@ fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
                 Op::Phi { entries } => {
                     let mut unique: Option<ValueId> = None;
                     let mut is_trivial = true;
-                    for (_edge, val) in entries {
-                        let resolved = resolve_subst(&subst, *val);
+                    for entry in entries {
+                        let resolved = resolve_subst(&subst, entry.value);
                         if resolved == result {
                             continue;
                         }

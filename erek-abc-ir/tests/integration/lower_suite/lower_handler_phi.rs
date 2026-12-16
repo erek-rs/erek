@@ -15,7 +15,7 @@ use erek_abc::isa::Bytecode;
 use erek_abc_ir::lower::fusion::{self, Suppression};
 use erek_abc_ir::lower::lower_function;
 use erek_abc_ir::lower::regalloc::{self, RegSlot};
-use erek_ir::{Catch, Const, Edge, EdgeKind, FunctionKind, Module, Op, TryRegion};
+use erek_ir::{Catch, Const, FunctionKind, Module, Op, PhiInput, TryRegion};
 
 use common::{Halt, Machine, V2Builder};
 
@@ -53,13 +53,7 @@ fn handler_phi_pinned_store_after_an_entry_seed_const() {
 
         b.set_insert_block(handler);
         phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Exceptional,
-                },
-                seed,
-            )],
+            entries: vec![PhiInput::exceptional(entry, seed)],
         });
         b.emit_void(Op::Return { value: Some(phi) });
 
@@ -161,13 +155,7 @@ fn handler_phi_self_reference_pins_no_store() {
         b.emit_void(Op::Return { value: Some(phi) });
 
         b.module.insts[phi_iid.index()].op = Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Exceptional,
-                },
-                phi,
-            )],
+            entries: vec![PhiInput::exceptional(entry, phi)],
         };
         b.module.functions[func.index()]
             .try_regions
@@ -216,15 +204,9 @@ fn handler_phi_co_located_with_its_source_pins_no_store() {
 
         b.set_insert_block(handler);
         phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    // No such block: liveness/N21 never add safety edges
-                    // for this pred, so coloring may co-locate src and phi.
-                    from: erek_ir::BlockId::new(999),
-                    kind: EdgeKind::Exceptional,
-                },
-                src,
-            )],
+            // No such block: liveness/N21 never add safety edges
+            // for this pred, so coloring may co-locate src and phi.
+            entries: vec![PhiInput::exceptional(erek_ir::BlockId::new(999), src)],
         });
         b.emit_void(Op::Return { value: Some(phi) });
 
@@ -284,13 +266,7 @@ fn pinned_store_skipped_when_source_and_dest_are_co_located() {
 
         b.set_insert_block(handler);
         phi = b.emit_val(Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: entry,
-                    kind: EdgeKind::Exceptional,
-                },
-                seed,
-            )],
+            entries: vec![PhiInput::exceptional(entry, seed)],
         });
         b.emit_void(Op::Return { value: Some(phi) });
 

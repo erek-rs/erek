@@ -5,7 +5,7 @@
 
 use erek_hbc::isa::{HbcOp, Label, Reg};
 use erek_ir::ssa_build::{IrArenas, RegOrAcc, emit_inst};
-use erek_ir::{BinOp, CmpOp, Const, EdgeKind, Op, SwitchData, UnOp, ValueId};
+use erek_ir::{BinOp, CmpOp, Const, EdgeKind, Op, PhiInput, SwitchCase, SwitchData, UnOp, ValueId};
 
 use crate::lift::backend::HbcLiftBackend;
 use crate::lift::diamond::{PendingDiamond, TypeOfClause, decompose_typeof_mask};
@@ -281,7 +281,7 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                             } else {
                                 undef_v
                             };
-                            (e, val)
+                            PhiInput::new(e, val)
                         })
                         .collect();
                     let (_, phi_res) = emit_inst(
@@ -352,7 +352,7 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
                     ctx.backend
                         .intern_const(Const::Number(f64::from(case_u32).to_bits()))
                 };
-                ir_cases.push((cid, ctx.target_block(lbl)));
+                ir_cases.push(SwitchCase::new(cid, ctx.target_block(lbl)));
             }
             ctx.emit(Op::Switch(Box::new(SwitchData {
                 discriminant,
@@ -372,7 +372,7 @@ pub(super) fn translate_arith_cmp<B: HbcLiftBackend>(
             for &(str_id, lbl) in cases {
                 let sym = ctx.backend.base().sym_of_str_id(str_id)?;
                 let cid = ctx.backend.intern_const(Const::String(sym));
-                ir_cases.push((cid, ctx.target_block(lbl)));
+                ir_cases.push(SwitchCase::new(cid, ctx.target_block(lbl)));
             }
             ctx.emit(Op::Switch(Box::new(SwitchData {
                 discriminant,

@@ -151,11 +151,13 @@ impl<'a> Recover<'a> {
                 name: name.clone(),
                 value_id: result,
             });
-            for (edge, v) in entries {
+            for entry in entries {
+                let edge = entry.edge;
+                let v = entry.value;
                 let value = if edge.kind == EdgeKind::Exceptional
                     && self.is_derived_ctor
                     && matches!(
-                        self.module.value(chase_mov(self.module, *v)),
+                        self.module.value(chase_mov(self.module, v)),
                         Some(Value {
                             def: ValueDef::Param(i),
                             ..
@@ -163,7 +165,7 @@ impl<'a> Recover<'a> {
                     ) {
                     Expr::Lit(Lit::Undefined)
                 } else {
-                    self.expr_of_expected_ty(*v, phi_ty.as_ref())
+                    self.expr_of_expected_ty(v, phi_ty.as_ref())
                 };
                 phi_tail.push(PendingPhiAssign {
                     pred: edge.from,
@@ -739,8 +741,8 @@ impl<'a> Recover<'a> {
                 let cases = data
                     .cases
                     .iter()
-                    .map(|&(cid, target)| {
-                        let case_expr = match self.expr_of_const_dialect(cid) {
+                    .map(|case| {
+                        let case_expr = match self.expr_of_const_dialect(case.value) {
                             Some(expr) => expr,
                             None => Expr::Fallback {
                                 op: "Switch",
@@ -748,7 +750,7 @@ impl<'a> Recover<'a> {
                                 operands: vec![],
                             },
                         };
-                        (case_expr, target)
+                        (case_expr, case.target)
                     })
                     .collect();
                 out.push(Stmt::Switch {
@@ -854,7 +856,7 @@ impl<'a> Recover<'a> {
                         if cand_set.insert(res) {
                             cand_list.push(res);
                         }
-                        copy_inputs.push((res, entries.iter().map(|&(_, v)| v).collect()));
+                        copy_inputs.push((res, entries.iter().map(|e| e.value).collect()));
                     }
                     _ => {}
                 }
@@ -916,7 +918,7 @@ impl<'a> Recover<'a> {
                     }
                     Op::DefineFunc { env, captures, .. }
                         if env.as_value() == Some(cur)
-                            && !captures.iter().any(|&(_, cv)| cv == cur) =>
+                            && !captures.iter().any(|c| c.value == cur) =>
                     {
                         env_consumers.insert(cur);
                     }
@@ -1166,8 +1168,8 @@ impl<'a> Recover<'a> {
                         }
                     }
                     Op::Phi { entries } if !entries.is_empty() => {
-                        for &(_, ev) in entries {
-                            pending.push(ev);
+                        for entry in entries {
+                            pending.push(entry.value);
                         }
                         continue;
                     }
@@ -1235,8 +1237,8 @@ impl<'a> Recover<'a> {
                         _ => None,
                     }),
                 Op::Phi { entries } if !entries.is_empty() => {
-                    for &(_, ev) in entries {
-                        pending.push(ev);
+                    for entry in entries {
+                        pending.push(entry.value);
                     }
                     continue;
                 }
@@ -1452,16 +1454,16 @@ impl<'a> Recover<'a> {
         {
             if entries
                 .iter()
-                .any(|(_, ev)| direct_narrow(*ev) == Some(erek_ir::StaticTy::U16))
+                .any(|e| direct_narrow(e.value) == Some(erek_ir::StaticTy::U16))
             {
                 return Some(erek_ir::Ty::Static(erek_ir::StaticTy::U16));
             }
             if entries
                 .iter()
-                .any(|(_, ev)| direct_narrow(*ev) == Some(erek_ir::StaticTy::U1))
-                && entries.iter().all(|(_, ev)| {
-                    direct_narrow(*ev) == Some(erek_ir::StaticTy::U1)
-                        || matches!(self.const_int64_of(*ev), Some(0 | 1))
+                .any(|e| direct_narrow(e.value) == Some(erek_ir::StaticTy::U1))
+                && entries.iter().all(|e| {
+                    direct_narrow(e.value) == Some(erek_ir::StaticTy::U1)
+                        || matches!(self.const_int64_of(e.value), Some(0 | 1))
                 })
             {
                 return Some(erek_ir::Ty::Static(erek_ir::StaticTy::U1));
@@ -1482,9 +1484,9 @@ impl<'a> Recover<'a> {
                 });
                 if is_directly_returned
                     && (*ret_s == erek_ir::StaticTy::U16
-                        || entries.iter().all(|(_, ev)| {
-                            direct_narrow(*ev) == Some(erek_ir::StaticTy::U1)
-                                || matches!(self.const_int64_of(*ev), Some(0 | 1))
+                        || entries.iter().all(|e| {
+                            direct_narrow(e.value) == Some(erek_ir::StaticTy::U1)
+                                || matches!(self.const_int64_of(e.value), Some(0 | 1))
                         }))
                 {
                     return Some(erek_ir::Ty::Static(*ret_s));
@@ -3114,7 +3116,7 @@ impl<'a> Recover<'a> {
     fn push_closure_node_steps(
         &self,
         body: FuncId,
-        captures: &[(Sym, ValueId)],
+        captures: &[Capture],
         steps: &mut Vec<RecStep>,
         vals: &mut Vec<Expr>,
     ) {
@@ -3123,8 +3125,8 @@ impl<'a> Recover<'a> {
                 vals.push(Expr::Lit(Lit::Undefined));
             } else {
                 steps.push(RecStep::BuildSplitRecordStub(captures.len()));
-                for (_, v) in captures.iter().rev() {
-                    steps.push(RecStep::Val(*v));
+                for cap in captures.iter().rev() {
+                    steps.push(RecStep::Val(cap.value));
                 }
             }
             return;
@@ -3142,7 +3144,7 @@ impl<'a> Recover<'a> {
         let kind = effective_kind(self.module, body);
         let cap_names: Vec<String> = captures
             .iter()
-            .map(|(s, _)| sym_str(self.module, *s))
+            .map(|cap| sym_str(self.module, cap.name))
             .collect();
         steps.push(RecStep::BuildClosure {
             body,
@@ -3150,8 +3152,8 @@ impl<'a> Recover<'a> {
             kind,
             cap_names,
         });
-        for (_, v) in captures.iter().rev() {
-            steps.push(RecStep::Val(*v));
+        for cap in captures.iter().rev() {
+            steps.push(RecStep::Val(cap.value));
         }
     }
 
@@ -4370,7 +4372,7 @@ impl<'a> Recover<'a> {
                     }
                     Op::Phi { entries } => entries
                         .iter()
-                        .any(|(_, ev)| self.is_raw_null_undef_const(*ev)),
+                        .any(|e| self.is_raw_null_undef_const(e.value)),
                     _ => false,
                 }
             }

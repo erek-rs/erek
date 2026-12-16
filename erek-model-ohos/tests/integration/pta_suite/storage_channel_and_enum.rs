@@ -88,7 +88,7 @@ fn emit_phi(m: &mut Module, b: BlockId, entries: Vec<(BlockId, ValueId)>) -> Val
     let edge_entries = entries
         .into_iter()
         .map(|(from, val)| {
-            (
+            erek_ir::PhiInput::new(
                 Edge {
                     from,
                     kind: EdgeKind::Normal,

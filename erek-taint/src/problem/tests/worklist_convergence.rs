@@ -1432,7 +1432,7 @@ fn baseview_get_lex_var_this_prunes_dead_locals_and_filters_named_chains_soundly
     let c_ir_m = m.consts.push(Const::method_ref(f_ir));
     let c_ow_n = m.consts.push(Const::String(s_on_watch));
     let c_ow_m = m.consts.push(Const::method_ref(f_watch_cb));
-    let c_aff = m.consts.push(Const::Int32(2));
+    let c_aff = m.consts.push(Const::MethodAffiliate(2));
     let c_num2 = m.consts.push(Const::Int32(2));
     let members = m
         .consts

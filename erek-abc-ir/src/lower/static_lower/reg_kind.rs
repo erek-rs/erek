@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet};
 
 use erek_abc::isa::{Reg, StaticBytecode};
 use erek_ir::{
-    CmpOp, ConstView, DynPrim, FuncId, Module, Op, StaticElemTy, StaticScalarTy, StaticTy, Ty,
-    ValueDef, ValueId,
+    CmpOp, ConstView, DynPrim, FuncId, Module, Op, PhiInput, StaticElemTy, StaticScalarTy,
+    StaticTy, Ty, ValueDef, ValueId,
 };
 
 /// Physical storage bank for virtual-register moves, accumulator loads/stores,
@@ -288,7 +288,7 @@ impl RegKindMap {
                     Op::Phi { entries } => {
                         let srcs: Vec<ValueId> = entries
                             .iter()
-                            .map(|&(_, v)| v)
+                            .map(|&PhiInput { value: v, .. }| v)
                             .filter(|&v| v != res)
                             .collect();
                         unresolved_flow.push((res, srcs));

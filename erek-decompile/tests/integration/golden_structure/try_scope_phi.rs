@@ -26,13 +26,7 @@ fn s26_try_throw_phi_flush() {
         &mut m,
         handler,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: t1,
-                    kind: EdgeKind::Exceptional,
-                },
-                a2,
-            )],
+            entries: vec![PhiInput::exceptional(t1, a2)],
         },
     );
     let _c1 = call_p1(&mut m, handler, p1);
@@ -205,13 +199,7 @@ fn s29_try_join_hoist_late_rejoin() {
         &mut m,
         merge,
         Op::Phi {
-            entries: vec![(
-                Edge {
-                    from: e,
-                    kind: EdgeKind::Normal,
-                },
-                xv,
-            )],
+            entries: vec![PhiInput::normal(e, xv)],
         },
     );
     emit_void(&mut m, merge, Op::Branch { dest: j });
@@ -222,20 +210,8 @@ fn s29_try_join_hoist_late_rejoin() {
         j,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: merge,
-                        kind: EdgeKind::Normal,
-                    },
-                    mphi,
-                ),
-                (
-                    Edge {
-                        from: handler,
-                        kind: EdgeKind::Normal,
-                    },
-                    exc,
-                ),
+                PhiInput::normal(merge, mphi),
+                PhiInput::normal(handler, exc),
             ],
         },
     );
@@ -349,22 +325,7 @@ fn s31_while_exit_phi_break_bypass() {
         &mut m,
         exit,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: hdr,
-                        kind: EdgeKind::Normal,
-                    },
-                    init,
-                ),
-                (
-                    Edge {
-                        from: tail,
-                        kind: EdgeKind::Normal,
-                    },
-                    tv,
-                ),
-            ],
+            entries: vec![PhiInput::normal(hdr, init), PhiInput::normal(tail, tv)],
         },
     );
     emit_void(&mut m, exit, Op::Return { value: Some(phi) });
@@ -450,20 +411,8 @@ fn s32_finally_fold() {
         h1,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b0,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    undef_b0,
-                ),
-                (
-                    Edge {
-                        from: h0,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    hole_h0,
-                ),
+                PhiInput::exceptional(b0, undef_b0),
+                PhiInput::exceptional(h0, hole_h0),
             ],
         },
     );
@@ -488,22 +437,7 @@ fn s32_finally_fold() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: run,
-                        kind: EdgeKind::Normal,
-                    },
-                    exc1,
-                ),
-                (
-                    Edge {
-                        from: def,
-                        kind: EdgeKind::Normal,
-                    },
-                    exc1,
-                ),
-            ],
+            entries: vec![PhiInput::normal(run, exc1), PhiInput::normal(def, exc1)],
         },
     );
     // join: `if (e$1 != hole) { throw e$1; } else { return; }`.
@@ -588,20 +522,8 @@ fn s33_finally_fold_bails_without_copy() {
         h1,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b0,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    undef_b0,
-                ),
-                (
-                    Edge {
-                        from: h0,
-                        kind: EdgeKind::Exceptional,
-                    },
-                    hole_h0,
-                ),
+                PhiInput::exceptional(b0, undef_b0),
+                PhiInput::exceptional(h0, hole_h0),
             ],
         },
     );
@@ -624,22 +546,7 @@ fn s33_finally_fold_bails_without_copy() {
         &mut m,
         join,
         Op::Phi {
-            entries: vec![
-                (
-                    Edge {
-                        from: run,
-                        kind: EdgeKind::Normal,
-                    },
-                    exc1,
-                ),
-                (
-                    Edge {
-                        from: def,
-                        kind: EdgeKind::Normal,
-                    },
-                    exc1,
-                ),
-            ],
+            entries: vec![PhiInput::normal(run, exc1), PhiInput::normal(def, exc1)],
         },
     );
     let hole_j = load_const(&mut m, join, Const::Hole);
@@ -1396,11 +1303,7 @@ fn run_node_eval(js_module_code: &str, expr: &str) -> String {
     String::from_utf8(out.stdout).expect("utf-8 stdout")
 }
 
-fn wire_phi(
-    m: &mut erek_ir::Module,
-    phi_val: erek_ir::ValueId,
-    entries: Vec<(Edge, erek_ir::ValueId)>,
-) {
+fn wire_phi(m: &mut erek_ir::Module, phi_val: erek_ir::ValueId, entries: Vec<PhiInput>) {
     let erek_ir::ValueDef::Inst(iid) = m.value(phi_val).unwrap().def else {
         panic!("expected instruction-defined phi value");
     };
@@ -1474,8 +1377,16 @@ fn parallel_phi_sum_down() {
         from: b_latch,
         kind: EdgeKind::Normal,
     };
-    wire_phi(&mut m, v_n, vec![(e_init, p_n), (e_back, n_dec)]);
-    wire_phi(&mut m, v_acc, vec![(e_init, c0), (e_back, acc_next)]);
+    wire_phi(
+        &mut m,
+        v_n,
+        vec![PhiInput::new(e_init, p_n), PhiInput::new(e_back, n_dec)],
+    );
+    wire_phi(
+        &mut m,
+        v_acc,
+        vec![PhiInput::new(e_init, c0), PhiInput::new(e_back, acc_next)],
+    );
 
     link(&mut m, b_entry, b_hdr);
     link(&mut m, b_hdr, b_latch);
@@ -1576,9 +1487,21 @@ fn parallel_phi_fibonacci_cycle() {
         from: b_latch,
         kind: EdgeKind::Normal,
     };
-    wire_phi(&mut m, v_a, vec![(e_init, c0), (e_back, v_b)]);
-    wire_phi(&mut m, v_b, vec![(e_init, c1), (e_back, ab)]);
-    wire_phi(&mut m, v_i, vec![(e_init, p_n), (e_back, i_dec)]);
+    wire_phi(
+        &mut m,
+        v_a,
+        vec![PhiInput::new(e_init, c0), PhiInput::new(e_back, v_b)],
+    );
+    wire_phi(
+        &mut m,
+        v_b,
+        vec![PhiInput::new(e_init, c1), PhiInput::new(e_back, ab)],
+    );
+    wire_phi(
+        &mut m,
+        v_i,
+        vec![PhiInput::new(e_init, p_n), PhiInput::new(e_back, i_dec)],
+    );
 
     link(&mut m, b_entry, b_hdr);
     link(&mut m, b_hdr, b_latch);
@@ -1658,20 +1581,8 @@ fn nested_seq_try_path_phi_trampoline_absorbed_before_catch_rejoin() {
         b_try2,
         Op::Phi {
             entries: vec![
-                (
-                    Edge {
-                        from: b_tramp,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_norm,
-                ),
-                (
-                    Edge {
-                        from: h1_ok,
-                        kind: EdgeKind::Normal,
-                    },
-                    v_caught,
-                ),
+                PhiInput::normal(b_tramp, v_norm),
+                PhiInput::normal(h1_ok, v_caught),
             ],
         },
     );

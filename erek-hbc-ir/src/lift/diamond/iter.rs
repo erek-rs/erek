@@ -2,8 +2,8 @@
 
 use erek_ir::ssa_build::{IrArenas, emit_inst};
 use erek_ir::{
-    CallKind, Catch, CmpOp, Edge, EdgeKind, FunctionData, InstId, Loc, Op, TryRegion, Ty, Value,
-    ValueDef, ValueId,
+    CallKind, Catch, CmpOp, Edge, EdgeKind, FunctionData, InstId, Loc, Op, PhiInput, TryRegion, Ty,
+    Value, ValueDef, ValueId,
 };
 
 use crate::lift::backend::HbcLiftBackend;
@@ -77,25 +77,23 @@ pub(super) fn expand_iterator_next<B: HbcLiftBackend>(
     );
     emit_branch(backend, val_blk, cont_blk, loc);
 
-    let e_done = Edge {
-        from: done_blk,
-        kind: EdgeKind::Normal,
-    };
-    let e_val = Edge {
-        from: val_blk,
-        kind: EdgeKind::Normal,
-    };
     finish_marker_as_phi(
         backend.arenas_mut(),
         marker_dst,
         cont_blk,
-        vec![(e_done, undef_val), (e_val, elem)],
+        vec![
+            PhiInput::normal(done_blk, undef_val),
+            PhiInput::normal(val_blk, elem),
+        ],
     );
     finish_marker_as_phi(
         backend.arenas_mut(),
         marker_iter,
         cont_blk,
-        vec![(e_done, undef_val), (e_val, iter)],
+        vec![
+            PhiInput::normal(done_blk, undef_val),
+            PhiInput::normal(val_blk, iter),
+        ],
     );
     backend.arenas_mut().blocks_mut()[cont_blk.index()]
         .insts

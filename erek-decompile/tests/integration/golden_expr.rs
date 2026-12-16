@@ -481,7 +481,7 @@ fn t07_closures_and_classes() {
         Op::DefineFunc {
             env: erek_ir::EnvBase::Current,
             body: inner,
-            captures: vec![(cap, p1)],
+            captures: vec![erek_ir::Capture::new(cap, p1)],
             length: 0,
         },
     );
@@ -643,14 +643,14 @@ fn t09_phi_diamond() {
         b3,
         Op::Phi {
             entries: vec![
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b1,
                         kind: EdgeKind::Normal,
                     },
                     x,
                 ),
-                (
+                erek_ir::PhiInput::new(
                     Edge {
                         from: b2,
                         kind: EdgeKind::Normal,
@@ -711,7 +711,7 @@ fn t10_catch_binding_and_handler_phi() {
         &mut m,
         b1,
         Op::Phi {
-            entries: vec![(
+            entries: vec![erek_ir::PhiInput::new(
                 Edge {
                     from: b0,
                     kind: EdgeKind::Exceptional,

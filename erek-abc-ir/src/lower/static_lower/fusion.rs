@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use erek_ir::regalloc::RegAllocHooks;
 use erek_ir::{
-    BlockId, CallKind, ConstView, EdgeKind, FunctionKind, InstId, Modifiers, Module, Op,
+    BlockId, CallKind, ConstView, EdgeKind, FunctionKind, InstId, Modifiers, Module, Op, PhiInput,
     StaticBinOp, StaticCmpTy, StaticScalarTy, Sym, ValueDef, ValueId,
 };
 
@@ -107,7 +107,7 @@ pub(crate) fn analyze(module: &Module, blocks: &[BlockId]) -> StaticFusion {
                 continue;
             };
             if let Op::Phi { entries } = &inst.op {
-                for &(edge, v) in entries {
+                for &PhiInput { edge, value: v } in entries {
                     *use_counts.entry(v).or_insert(0) += 1;
                     if edge.kind == EdgeKind::Exceptional {
                         exc_phi_inputs.insert(v);

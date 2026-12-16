@@ -19,7 +19,7 @@
 //!   temporaries, which receive per-predecessor assignments and are
 //!   `let`.
 //! - **Phi**: each `Phi` result is a temporary; each incoming
-//!   `(Edge, ValueId)` becomes a [`Stmt::PhiAssign`] appended at the end
+//!   [`erek_ir::PhiInput`] becomes a [`Stmt::PhiAssign`] appended at the end
 //!   of the corresponding predecessor's statement list (out-of-SSA at
 //!   AST level — the placement d-P3 refines).
 //! - **ExceptionParam** values become the `catch (e)` binding directly
@@ -38,8 +38,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use erek_ir::function::{Edge, EdgeKind, Loc, Value, ValueDef};
 use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
 use erek_ir::module::{FunctionKind, Module};
-use erek_ir::op::{CallKind, CmpOp, Op, PropKey, SuperKey};
-use erek_ir::{ConstId, Sym, UseDefChains};
+use erek_ir::op::{CallKind, Capture, CmpOp, Op, PropKey, SuperKey};
+use erek_ir::{ConstId, UseDefChains};
 
 use crate::consts::{
     lit_of, lit_of_static, lit_of_sym, render_regexp_flags, sym_regexp_pattern, sym_str,
@@ -563,7 +563,7 @@ pub(super) fn provably_hole_in_func(module: &Module, func: FuncId, v: ValueId) -
     };
     match &inst.op {
         Op::Phi { entries } => {
-            !entries.is_empty() && entries.iter().all(|(_, iv)| provably_hole(module, *iv))
+            !entries.is_empty() && entries.iter().all(|e| provably_hole(module, e.value))
         }
         Op::GetLexVar {
             env,
@@ -842,7 +842,7 @@ pub(super) fn ordered_eval_operands(op: &Op) -> Vec<ValueId> {
         }
         Op::GetLexVar { .. } | Op::NewLexEnv { .. } | Op::NewLexEnvWithName { .. } => Vec::new(),
         Op::PutLexVar { value, .. } => vec![*value],
-        Op::DefineFunc { captures, .. } => captures.iter().map(|&(_, v)| v).collect(),
+        Op::DefineFunc { captures, .. } => captures.iter().map(|c| c.value).collect(),
         Op::GetEnv { env, .. } => env.as_value().into_iter().collect(),
         Op::TestProp { object, key } => match key {
             PropKey::Name(_) => vec![*object],
@@ -1988,7 +1988,9 @@ impl<'m> Recover<'m> {
                 let Some(phi_res) = tinst.result else {
                     continue;
                 };
-                for (edge, val) in entries {
+                for entry in entries {
+                    let edge = entry.edge;
+                    let val = entry.value;
                     let key = (tb, edge.kind == EdgeKind::Exceptional);
                     let groups = phi_roots_by_pred.entry(edge.from).or_default();
                     let idx_map = phi_root_idx_by_pred.entry(edge.from).or_default();
@@ -1997,7 +1999,7 @@ impl<'m> Recover<'m> {
                         groups.push(Vec::new());
                         idx
                     });
-                    groups[gi].push((phi_res, *val));
+                    groups[gi].push((phi_res, val));
                 }
             }
         }
